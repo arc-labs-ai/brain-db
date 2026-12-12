@@ -3,7 +3,7 @@
     "name": "req_hello",
     "opcode": "0x0001",
     "kind": "request",
-    "payload_len": 133
+    "payload_len": 74
   },
   {
     "name": "req_auth",
@@ -105,7 +105,7 @@
     "name": "req_schema_upload",
     "opcode": "0x0120",
     "kind": "request",
-    "payload_len": 110
+    "payload_len": 94
   },
   {
     "name": "req_materialize_procedural",
@@ -147,7 +147,7 @@
     "name": "resp_welcome",
     "opcode": "0x0081",
     "kind": "response",
-    "payload_len": 245
+    "payload_len": 198
   },
   {
     "name": "resp_auth_ok",
@@ -225,7 +225,7 @@
     "name": "resp_schema_upload",
     "opcode": "0x01A0",
     "kind": "response",
-    "payload_len": 255
+    "payload_len": 210
   },
   {
     "name": "resp_materialize_procedural",
@@ -753,37 +753,37 @@
     "name": "frame_hello",
     "opcode": "0x0001",
     "kind": "frame",
-    "payload_len": 165
+    "payload_len": 74
   },
   {
     "name": "frame_welcome",
     "opcode": "0x0081",
     "kind": "frame",
-    "payload_len": 277
+    "payload_len": 198
   },
   {
     "name": "frame_encode",
     "opcode": "0x0020",
     "kind": "frame",
-    "payload_len": 255
+    "payload_len": 254
   },
   {
     "name": "frame_encode_vector_direct",
     "opcode": "0x002A",
     "kind": "frame",
-    "payload_len": 165
+    "payload_len": 164
   },
   {
     "name": "frame_error",
     "opcode": "0x00FF",
     "kind": "frame",
-    "payload_len": 274
+    "payload_len": 273
   },
   {
     "name": "frame_recall_eos",
     "opcode": "0x00A1",
     "kind": "frame",
-    "payload_len": 324
+    "payload_len": 323
   },
   {
     "name": "req_entity_get",
@@ -801,7 +801,7 @@
     "name": "req_entity_rename",
     "opcode": "0x0133",
     "kind": "request",
-    "payload_len": 80
+    "payload_len": 65
   },
   {
     "name": "req_entity_merge",
@@ -1083,13 +1083,13 @@
     "name": "req_schema_upload_act_as_grant",
     "opcode": "0x0120",
     "kind": "request",
-    "payload_len": 147
+    "payload_len": 131
   },
   {
     "name": "req_schema_upload_space_scope",
     "opcode": "0x0120",
     "kind": "request",
-    "payload_len": 147
+    "payload_len": 131
   },
   {
     "name": "req_schema_replace_act_as_grant",
@@ -1107,13 +1107,13 @@
     "name": "resp_schema_get",
     "opcode": "0x01A1",
     "kind": "response",
-    "payload_len": 318
+    "payload_len": 299
   },
   {
     "name": "resp_schema_list",
     "opcode": "0x01A2",
     "kind": "response",
-    "payload_len": 388
+    "payload_len": 350
   },
   {
     "name": "resp_schema_validate",

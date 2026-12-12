@@ -39,11 +39,10 @@ A more specific error code accompanies each category. The complete table:
 
 | Code | Meaning |
 |---|---|
-| `BadMagic` | Frame's magic bytes aren't "BRN0" |
+| `BadMagic` | Frame's magic bytes aren't "BRNF" |
 | `BadHeaderCrc` | Header CRC32C doesn't match |
 | `BadPayloadCrc` | Payload CRC32C doesn't match |
 | `BadOpcode` | Unknown or wrong-direction opcode |
-| `BadVersion` | Frame's version doesn't match negotiated version |
 | `BadFrame` | Generic malformed frame |
 | `OversizePayload` | Payload exceeds server's max |
 | `ReservedFieldNonZero` | A reserved field had a non-zero value |
@@ -57,7 +56,6 @@ Frame flags carry no cross-flag consistency rule: no combination of the three de
 
 | Code | Meaning |
 |---|---|
-| `VersionNotSupported` | No mutual version between client and server |
 | `NoSuchAuthMethod` | AUTH method not in WELCOME's auth_methods |
 | `Unauthenticated` | AUTH credentials rejected |
 | `NotAuthenticated` | Operation attempted before AUTH_OK |
@@ -173,7 +171,6 @@ Typed-graph opcodes (the `0x01xx` namespace) surface their own error codes. Code
 
 | Code | Name | Family | Category |
 |---|---|---|---|
-| `0x0121` | `SchemaMigrationRequired` | Schema | Conflict |
 | `0x0130` | `EntityNotFound` | Entity | NotFound |
 | `0x0131` | `EntityTypeMismatch` | Entity | Validation |
 | `0x0132` | `EntityAmbiguous` | Entity | Conflict |
@@ -379,7 +376,7 @@ The validation rules MUST be implemented by every conforming server. Clients SHO
 
 Validation happens in three layers, in order:
 
-1. **Frame-level** — the 32-byte header is parsed and structurally validated. Bad framing closes the connection.
+1. **Frame-level** — the 31-byte header is parsed and structurally validated. Bad framing closes the connection.
 2. **Payload-level** — the payload is decoded (CBOR for structured fields, little-endian f32 for vectors) and structurally validated. Bad payloads return an error frame.
 3. **Operation-level** — the parameters of a specific opcode are validated against the data model. Bad parameters return an opcode-specific error frame.
 
@@ -391,20 +388,13 @@ For every incoming frame, the server checks:
 
 #### 14.1 Magic bytes
 
-The first four bytes MUST be `BRN0` (0x42, 0x52, 0x4E, 0x30). Any deviation closes the connection, after one `BadFrame` error frame on `stream_id = 0` naming the mismatch, and the close is recorded as `brain_connections_closed_total{reason="protocol_error"}`.
+The first four bytes MUST be `BRNF` (0x42, 0x52, 0x4E, 0x46). Any deviation closes the connection, after one `BadFrame` error frame on `stream_id = 0` naming the mismatch, and the close is recorded as `brain_connections_closed_total{reason="protocol_error"}`.
 
 **What a client sees.** A magic-byte mismatch usually means the connection got garbled — TLS misconfiguration, or a port serving something else. The one frame the server emits is what tells an operator which it was; a silent close would leave a misconfigured client with nothing but a reset.
 
-#### 14.2 Version field
-
-The version field MUST be a wire-protocol version the server supports (currently 1). Two separate checks reject a version, and they return different codes:
-
-- A header `version` byte the server does not support is rejected at header validation, before the opcode is even read. The codec's internal code for it is `BadVersion`; on the wire the frame reader reports `BadFrame` with the received and expected values in the message, and the connection closes.
-- A HELLO whose `supported_versions` list shares no version with the server's is `VersionNotSupported`, carrying both maxima, and the connection closes. This is the only version failure the handshake itself can raise — the frame carrying the HELLO has already passed the header check above.
-
 #### 14.3 Header CRC32C
 
-The header carries a CRC32C over bytes 0–7 followed by bytes 12–31 — the whole header **except** the four CRC bytes themselves, which are treated as zero during computation. That is 28 bytes of input, but not the contiguous range `[0..28]`. The server recomputes and compares. Mismatch sends `BadFrame` and closes the connection: header corruption typically means deeper transport corruption that further communication cannot recover from.
+The header CRC32C covers bytes 0–6 followed by bytes 11–30. A mismatch produces `BadFrame` and closes the connection.
 
 #### 14.4 Payload length bounds
 
@@ -551,7 +541,7 @@ A qualified name (`predicate`, `relation_type`) is **not** an identifier-ish str
 Two things this table deliberately does not govern:
 
 - **How many**, as opposed to how long. There is no universal collection cap; element counts are per-op policy, they are not uniform (`session_filter` admits 1024 where `predicate_filter` admits 256), and they live with the handler that applies them. §16.9.8 lists them.
-- **Cursors.** A continuation token is not length-capped. It is a fixed-width opaque token carrying a version tag and the minting tenant's scope, and it is refused unless it decodes exactly: wrong length, unrecognized version, or another tenant's scope is a malformed cursor, which is stricter than any byte ceiling.
+- **Cursors.** The opaque entity continuation token is exactly 36 bytes and binds the minting tenant and space. An incorrect width or foreign scope is refused as a malformed cursor (`crates/brain-ops/src/handlers/cursor.rs`).
 
 `name_prefix` (`ENTITY_LIST`) is the one identifier-ish field with no cap enforced on it today. It is normalized and used as a prefix bound on an index walk, never stored, so an over-long prefix costs one normalization and then matches nothing.
 
@@ -587,7 +577,7 @@ Aliases are deduplicated server-side on the normalized form before insertion. A 
 | `entity_id` | non-zero; entity must exist; must not be tombstoned | `EntityNotFound` |
 | `new_canonical_name` | non-empty; ≤ 256 bytes | `InvalidArgument` |
 | `new_canonical_name` (normalized) | must not collide with an existing entity of the same `entity_type_id` | `EntityAmbiguous` |
-| `move_to_alias` | currently must be `true` | `InvalidArgument` |
+| Unexpected request field | Refused by typed decoding | `InvalidArgument` |
 
 **`ENTITY_MERGE` (0x0134).**
 

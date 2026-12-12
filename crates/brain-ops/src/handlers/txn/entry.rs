@@ -1,8 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    DelegatedIdentity, OpError, TxnAuthority, TxnBuffer, TxnFinalAbort, TxnFinalCommit,
-    TxnFinalResponse, TxnState,
+    OpError, TxnAuthority, TxnBuffer, TxnFinalAbort, TxnFinalCommit, TxnFinalResponse, TxnState,
 };
 
 const TERMINAL_RETENTION: Duration = Duration::from_secs(30);
@@ -14,8 +13,7 @@ pub struct TxnEntry {
     timeout_seconds: u32,
     final_response: Option<TxnFinalResponse>,
     buffer: Option<TxnBuffer>,
-    delegated: Option<DelegatedIdentity>,
-    authority: Option<TxnAuthority>,
+    authority: TxnAuthority,
     /// Session that opened the transaction. All-zero denotes an in-process caller.
     connection_id: [u8; 16],
 }
@@ -54,9 +52,8 @@ impl TxnEntry {
         now: Instant,
         started_at_unix_nanos: u64,
         timeout_seconds: u32,
-        delegated: Option<DelegatedIdentity>,
         connection_id: [u8; 16],
-        authority: Option<TxnAuthority>,
+        authority: TxnAuthority,
     ) -> Self {
         let deadline = Self::deadline_after(now, Duration::from_secs(u64::from(timeout_seconds)));
         Self {
@@ -66,7 +63,6 @@ impl TxnEntry {
             timeout_seconds,
             final_response: None,
             buffer: Some(TxnBuffer::default()),
-            delegated,
             authority,
             connection_id,
         }
@@ -92,12 +88,8 @@ impl TxnEntry {
         self.final_response
     }
 
-    pub fn delegated(&self) -> Option<&DelegatedIdentity> {
-        self.delegated.as_ref()
-    }
-
-    pub fn authority(&self) -> Option<&TxnAuthority> {
-        self.authority.as_ref()
+    pub fn authority(&self) -> &TxnAuthority {
+        &self.authority
     }
 
     pub fn connection_id(&self) -> [u8; 16] {
@@ -198,6 +190,26 @@ impl TxnEntry {
 mod tests {
     use super::super::{BufferedForget, BufferedReplay, BufferedUnlink, ForgetMode, PendingEdge};
     use super::*;
+
+    fn authority() -> TxnAuthority {
+        let space = SpaceId::from([1; 16]);
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([2; 16]),
+            space,
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        TxnAuthority::new(
+            identity,
+            brain_core::NamespaceId::from(1),
+            space,
+            "space".into(),
+            None,
+            brain_core::TrustTier::Asserted,
+            [1; 16],
+        )
+        .unwrap()
+    }
     use brain_core::{EdgeKind, MemoryId, SpaceId};
     use brain_protocol::envelope::response::ForgetResponse;
     use std::collections::{HashMap, HashSet};
@@ -230,7 +242,7 @@ mod tests {
     fn txn_deadline_horizon_keeps_buffer_and_terminal_transitions_total() {
         let horizon = super::super::tests::injected_horizon();
         let start = horizon.checked_sub(Duration::from_secs(1)).unwrap();
-        let mut entry = TxnEntry::begin(start, 7, 300, None, [1; 16], None);
+        let mut entry = TxnEntry::begin(start, 7, 300, [1; 16], authority());
         assert_eq!(entry.scheduled_deadline(), Some(horizon));
         let calls = std::cell::Cell::new(0);
         entry
@@ -263,7 +275,7 @@ mod tests {
             .is_err());
         assert_eq!(calls.get(), 1);
         for committing in [false, true] {
-            let mut entry = TxnEntry::begin(start, 7, 300, None, [1; 16], None);
+            let mut entry = TxnEntry::begin(start, 7, 300, [1; 16], authority());
             if committing {
                 entry.mark_committing().unwrap();
                 entry.abort_commit(0, horizon).unwrap();
@@ -273,7 +285,7 @@ mod tests {
             assert_eq!(entry.state(), TxnState::Aborted);
             assert_eq!(entry.scheduled_deadline(), Some(horizon));
         }
-        let mut entry = TxnEntry::begin(start, 7, 300, None, [1; 16], None);
+        let mut entry = TxnEntry::begin(start, 7, 300, [1; 16], authority());
         entry.expire().unwrap();
         assert_eq!(entry.state(), TxnState::Expired);
         assert_eq!(entry.scheduled_deadline(), Some(horizon));
@@ -440,7 +452,7 @@ mod tests {
     }
 
     fn entry_in(state: TxnState) -> TxnEntry {
-        let mut entry = TxnEntry::begin(Instant::now(), 10, 60, None, [1; 16], None);
+        let mut entry = TxnEntry::begin(Instant::now(), 10, 60, [1; 16], authority());
         match state {
             TxnState::Active => entry.buffer = Some(populated_buffer(1)),
             TxnState::Committing => {

@@ -28,9 +28,7 @@ impl ExtractorRegistry {
         Self::default()
     }
 
-    /// Register an extractor. Replaces any prior entry with the same id
-    /// (used when a `SCHEMA_UPLOAD` bumps `extractor_version` — the
-    /// registry swaps in the new impl).
+    /// Register an extractor, replacing any entry with the same id.
     pub fn register(&mut self, ext: Arc<dyn Extractor>) {
         let id = ext.id();
         self.by_id.insert(id, ext);
@@ -89,9 +87,6 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
-        fn extractor_version(&self) -> u32 {
-            1
-        }
         fn run<'a>(
             &'a self,
             _ctx: &'a ExtractionContext<'a>,
@@ -134,8 +129,11 @@ mod tests {
     #[test]
     fn re_register_replaces_impl() {
         let mut r = ExtractorRegistry::new();
-        r.register(stub(1, "v1"));
-        r.register(stub(1, "v2"));
-        assert_eq!(r.lookup(ExtractorId::from(1)).unwrap().name(), "v2");
+        r.register(stub(1, "test:first"));
+        r.register(stub(1, "test:replacement"));
+        assert_eq!(
+            r.lookup(ExtractorId::from(1)).unwrap().name(),
+            "test:replacement"
+        );
     }
 }

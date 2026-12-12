@@ -22,7 +22,7 @@ what it produced and what it cost. Its field set, types and key encoding are in
 | Field | What it records |
 |---|---|
 | `audit_id_bytes` | Identity, and the table's key. |
-| `memory_id_bytes`, `extractor_id`, `extractor_version`, `schema_version` | What ran over what, under which versions. The same four values the idempotency contract holds an extractor to ([`./05_idempotency.md`](./05_idempotency.md) §1). |
+| `memory_id_bytes`, `extractor_id`, `schema_version` | The memory, extractor, and schema revision recorded by the idempotency contract ([`./05_idempotency.md`](./05_idempotency.md) §1). |
 | `started_at_unix_nanos`, `completed_at_unix_nanos` | How long the call took — the only durable record of an LLM round trip's latency. |
 | `status`, `status_reason` | The outcome (§3). `status_reason` is empty on success and carries the operator-actionable text on every other outcome. |
 | `outputs` | The entity / statement / relation ids this call produced — the only durable link from an extraction back to the rows it created. Hard-capped at 64; a row over the cap is refused (§9). |
@@ -125,7 +125,8 @@ more rows than it returns.
 The operator surface is `GET /v1/audit` on the admin plane, selected by a `by`
 parameter — `by=memory`, `by=extractor`, `by=time` and `by=resolution`, the
 last reading the `entity_resolution_audit` table instead of this one. `limit`
-defaults to 100 and is capped at 1000, and a `cursor` pages through. `GET
+defaults to 100 and is capped at 1000, and a `cursor` pages through. Start deployment-wide audit pagination without
+a cursor after a coordinated reset. `GET
 /v1/audit/export` is the bulk convenience over the same selection.
 
 ## 5. Retention
@@ -189,7 +190,7 @@ is about the memory, not about one extractor's invocation. Turning the flag off
 is what lets a backfill drive a second pass over an already-audited memory.
 
 **The LLM call, per input.** The LLM tier's own cache is keyed
-`(input_hash, extractor_id, extractor_version, model_id, credential_scope)`
+`(input_hash, extractor_id, model_id, credential_scope)`
 and is what makes a repeated extraction free rather than merely harmless
 (§20 of [`./01_extractor_tiers.md`](./01_extractor_tiers.md)).
 

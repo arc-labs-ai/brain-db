@@ -4,11 +4,6 @@ The metadata arena: overview, byte-level layout, and growth. Each slot holds
 64 bytes of metadata; embeddings remain sealed in redb during live writes
 and replay. The arena is included in snapshots and must hold no embedding.
 
-The pre-production format remains version **1**, with `slot_size=64`. The
-previous vector-bearing development layout is intentionally unsupported:
-there is no migration or backward reader. A development data directory or
-snapshot with the old stride is rejected, not silently reinterpreted.
-
 ## Overview
 
 ### 1. The arena's purpose
@@ -72,18 +67,17 @@ The first 4096 bytes of `arena.bin` are a header, not a slot. It carries:
 ```
 offset  size  field
 ─────   ───   ─────
-0       4     magic = "BARN"  (Brain ARena)
-4       4     format_version: u32
-8       16    shard_uuid: [u8; 16]
-24      4     vector_dim: u32
-28      4     slot_size: u32
-32      8     slot_count_capacity: u64
-40      8     slot_count_in_use: u64                    (advisory)
-48      16    embedding_model_fp_active: [u8; 16]
-64      8     created_at_unix_nanos: u64
-72      8     last_grow_at_unix_nanos: u64
-80      4     header_crc32c: u32
-84      4012  reserved (zeroed)
+0       4     magic = "BARN"
+4       16    shard_uuid: [u8; 16]
+20      4     vector_dim: u32
+24      8     slot_count_capacity: u64
+32      8     slot_count_in_use: u64 (advisory)
+40      16    embedding_model_fp_active: [u8; 16]
+56      8     created_at_unix_nanos: u64
+64      8     last_grow_at_unix_nanos: u64
+72      4     slot_size: u32
+76      4     header_crc32c: u32
+80      4016  reserved (zeroed)
 ```
 
 The header is read and validated at startup.
@@ -129,7 +123,7 @@ Brain accepts regular 4 KB pages. Beyond very large arenas the answer is more sh
 Replay writes metadata only: Encode and Consolidate set occupancy, version,
 fingerprint and timestamps; Forget stamps tombstone flags; Reclaim advances
 the retirement version and clears flags unless a newer slot version already
-exists; MigrateEmbedding updates fingerprint and timestamp. Each refreshes
+exists. Each refreshes
 the CRC. No operation copies a plaintext or sealed embedding into a slot.
 
 `slot_mut` and `grow_to` require `&mut self`, excluding overlapping borrows.
@@ -173,10 +167,8 @@ is needed here because the slot has no vector field.
 
 Do not repair it by deleting the file and assuming ordinary replay can
 reconstruct all slots: recovery skips through `durable_lsn`, and older WAL
-may have been pruned. A supported future rebuild would need the checkpoint
-image or reconstruction from authoritative metadata, preserving indices
-and retired versions. This pre-production format change supplies no such
-converter; old development directories must be recreated deliberately.
+may have been pruned. Use the checkpoint image for recovery. The arena geometry and slot
+generations must match the recovered metadata.
 
 ### 12. Single arena per shard
 
@@ -213,21 +205,20 @@ The file's total size is **exactly** `4096 + slot_count_capacity × 64`, and tha
 | Offset | Size (bytes) | Field | Type |
 |---|---|---|---|
 | 0 | 4 | magic | ASCII "BARN" (0x42 0x41 0x52 0x4E) |
-| 4 | 4 | format_version | u32, little-endian |
-| 8 | 16 | shard_uuid | UUIDv7 bytes |
-| 24 | 4 | vector_dim | u32 LE, embedding compatibility dimension (1024) |
-| 28 | 4 | slot_size | u32 LE (must be 64) |
-| 32 | 8 | slot_count_capacity | u64 LE |
-| 40 | 8 | slot_count_in_use | u64 LE (advisory) |
-| 48 | 16 | embedding_model_fp_active | [u8; 16] |
-| 64 | 8 | created_at | u64 LE, unix nanoseconds |
-| 72 | 8 | last_grow_at | u64 LE |
-| 80 | 4 | header_crc32c | u32 LE, computed over bytes [0..80] |
-| 84 | 4012 | reserved | zero |
+| 4 | 16 | shard_uuid | UUIDv7 bytes |
+| 20 | 4 | vector_dim | u32 LE (must be 1024) |
+| 24 | 8 | slot_count_capacity | u64 LE |
+| 32 | 8 | slot_count_in_use | u64 LE (advisory) |
+| 40 | 16 | embedding_model_fp_active | [u8; 16] |
+| 56 | 8 | created_at | u64 LE, unix nanoseconds |
+| 64 | 8 | last_grow_at | u64 LE, unix nanoseconds |
+| 72 | 4 | slot_size | u32 LE (must be 64) |
+| 76 | 4 | header_crc32c | u32 LE, computed over bytes [0..76] |
+| 80 | 4016 | reserved | zero |
 
 Endianness is **little-endian** for storage. (The wire protocol uses big-endian; storage uses LE because it matches modern x86_64 and ARM native order.)
 
-The `header_crc32c` covers bytes **`[0..80]`** — every field before the CRC itself, and nothing after it. The boundary is 80 and not 76: 76 would split `last_grow_at_unix_nanos`, which spans bytes 72..80, leaving half a field uncovered for no reason. The constant is `HEADER_CRC_COVERAGE_END = 80`.
+The `header_crc32c` covers bytes **`[0..76]`**, all fields preceding the checksum.
 
 Validating the header at open catches accidental header corruption before anything depends on the file, and the CRC is checked **before** the field-by-field comparisons so a corrupted UUID is not reported as a shard mismatch.
 
@@ -263,7 +254,7 @@ page boundary; with a 64-byte stride no slot straddles a 4096-byte page.
 ### 6. Vector storage format
 
 There is no vector storage format in an arena slot. The header's
-`vector_dim` remains an embedding-compatibility assertion against
+`vector_dim` remains an embedding dimension check against
 `brain_core::VECTOR_DIM` (1024), independently of `slot_size=64`.
 The sealed vector representation belongs to the metadata store.
 
@@ -276,7 +267,7 @@ fn slot_offset(slot_id: u64) -> usize {
 
 const HEADER_SIZE: usize = 4096;
 const SLOT_SIZE: usize = 64;
-const VECTOR_DIM: usize = 1024; // compatibility assertion, not slot geometry
+const VECTOR_DIM: usize = 1024; // embedding dimension check
 ```
 
 Slot ID 0 is the first slot at file offset 4096. Slot ID `slot_count - 1` is the last slot at file offset `4096 + (slot_count - 1) × 64`.
@@ -313,12 +304,11 @@ At startup, after the file is mmap'd, Brain checks the header — not optionally
 
 1. The file is at least `HEADER_LEN` bytes (`FileTooSmall`).
 2. The magic bytes are `"BARN"` (`InvalidMagic`).
-3. The header CRC32C over `[0..80]` matches (`HeaderCrcMismatch`). This comes **before** the field comparisons, so corrupted bytes are reported as corruption rather than as a mismatch.
-4. `format_version` is exactly 1 (`UnsupportedFormatVersion`). There is no supported range and no migration path.
-5. `vector_dim` matches `brain_core::VECTOR_DIM` (1024) (`BadVectorDim`).
-6. `slot_size` is exactly 64 (`BadSlotSize`).
-7. `shard_uuid` equals the shard's own (`ShardUuidMismatch`).
-8. The file size equals `4096 + slot_count_capacity × 64` (`FileSizeInconsistent`).
+3. The header CRC32C over `[0..76]` matches (`HeaderCrcMismatch`). This comes **before** the field comparisons, so corrupted bytes are reported as corruption rather than as a mismatch.
+4. `vector_dim` matches `brain_core::VECTOR_DIM` (1024) (`BadVectorDim`).
+5. `slot_size` is exactly 64 (`BadSlotSize`).
+6. `shard_uuid` equals the shard's own (`ShardUuidMismatch`).
+7. The file size equals `4096 + slot_count_capacity × 64` (`FileSizeInconsistent`).
 
 Every one of these fails shard spawn. Brain does not operate with a malformed arena, and it does not repair one.
 

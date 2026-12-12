@@ -962,8 +962,7 @@ pub struct StatementTombstoneResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StatementRetractResponse {
     pub retracted_at_unix_nanos: u64,
-    /// When the GC sweep will physically reclaim the row. In v1 this
-    /// is "tombstoned_at + 30 days".
+    /// When the GC sweep will physically reclaim the row.
     pub will_zero_at_unix_nanos: u64,
 }
 
@@ -994,8 +993,6 @@ pub struct StatementRetierResponse {
 }
 
 /// Single-frame snapshot reply for `STATEMENT_HISTORY` (`0x01C5`).
-/// v1 collapses the per-item + tail shapes into one frame; a later
-/// cut splits when it streams.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementHistoryResponseFrame {
     /// Chain entries in `version` ascending order (one page).

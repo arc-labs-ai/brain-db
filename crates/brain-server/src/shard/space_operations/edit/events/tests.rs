@@ -169,7 +169,6 @@ fn a_rename_publishes_the_rendered_names_before_and_after() {
     let body = RequestBody::EntityRename(EntityRenameRequest {
         entity_id: [1; 16],
         new_canonical_name: "Acme Inc".into(),
-        move_to_alias: true,
         act_as: None,
     });
     let (mut events, mut receiver) = events(&body);

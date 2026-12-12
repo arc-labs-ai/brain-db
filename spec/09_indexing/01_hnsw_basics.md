@@ -311,7 +311,7 @@ The typed graph's statement index is a per-shard HNSW populated **only** by the 
 
 The wider `ef_search` reflects that statement-corpus queries usually want higher recall — fewer candidates, but each one carries a typed payload the planner can join on. Memory cost per node scales with `M`, so a per-shard statement corpus of 1M rows runs ~300 MB for the graph alone.
 
-**These parameters are compiled in, not configured.** `[hnsw]` governs the memory HNSW alone; the other four corpora are constructed from `StatementHnswParams::default_v1()`, `EntityHnswParams::default_v1()`, `hype_default_params()` and `statement_question_default_params()`. There is no `[ann]` section and no per-corpus TOML block — the config structs use `deny_unknown_fields`, so inventing one is a boot failure. Changing a non-memory corpus's parameters is a code change plus a rebuild of that index (see [`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md)).
+**These parameters are compiled in, not configured.** `[hnsw]` governs the memory HNSW alone; the other four corpora are constructed from `StatementHnswParams::default()`, `EntityHnswParams::default()`, `hype_default_params()` and `statement_question_default_params()`. There is no `[ann]` section and no per-corpus TOML block — the config structs use `deny_unknown_fields`, so inventing one is a boot failure. Changing a non-memory corpus's parameters is a code change plus a rebuild of that index (see [`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md)).
 
 ### 24. The bottom-layer doubling
 

@@ -18,20 +18,19 @@
 //! ```text
 //! offset  size  field
 //! ------  ----  -----
-//!    0    4     magic = b"BHN0"
-//!    4    4     format_version: u32 LE  (= 1)
-//!    8    16    shard_uuid: [u8; 16]
-//!   24    8     taken_at_lsn: u64 LE
-//!   32    8     graph_node_count: u64 LE  (= IdMap.len at save time)
-//!   40    4     m: u32 LE
-//!   44    4     ef_construction: u32 LE
-//!   48    4     ef_search: u32 LE
-//!   52    4     ef_search_max: u32 LE
-//!   56    4     vector_dim: u32 LE  (= D)
-//!   60    4     header_crc32c: u32 LE  (CRC32C over bytes [0..60])
-//!   ─────────────  64-byte header ends ──────────────
-//!   64    4     id_map_count: u32 LE
-//!   68   N×20   id_map entries: [u8; 16] memory_id + u32 LE internal_id
+//!    0    4     magic = b"BHNS"
+//!    4    16    shard_uuid: [u8; 16]
+//!   20    8     taken_at_lsn: u64 LE
+//!   28    8     graph_node_count: u64 LE  (= IdMap.len at save time)
+//!   36    4     m: u32 LE
+//!   40    4     ef_construction: u32 LE
+//!   44    4     ef_search: u32 LE
+//!   48    4     ef_search_max: u32 LE
+//!   52    4     vector_dim: u32 LE  (= D)
+//!   56    4     header_crc32c: u32 LE  (CRC32C over bytes [0..56])
+//!   ─────────────  60-byte header ends ──────────────
+//!   60    4     id_map_count: u32 LE
+//!   64   N×20   id_map entries: [u8; 16] memory_id + u32 LE internal_id
 //!    .    4     next_internal_id: u32 LE
 //!    .    8     tombstone_word_count: u64 LE
 //!    .   M×8   tombstone bitmap: u64 LE words
@@ -63,14 +62,10 @@ use crate::params::IndexParams;
 use crate::tombstones::TombstoneBitmap;
 
 /// Magic bytes at the start of every `.brain` file.
-pub const BRAIN_MAGIC: [u8; 4] = *b"BHN0";
+pub const BRAIN_MAGIC: [u8; 4] = *b"BHNS";
 
-/// On-disk format version. A matching value guarantees that the snapshot
-/// wrapper layout and integrity fields have the expected shape.
-pub const FORMAT_VERSION: u32 = 1;
-
-/// Size of the fixed-width header (bytes 0..=63).
-pub const HEADER_LEN: usize = 64;
+/// Size of the fixed-width header (bytes 0..=59).
+pub const HEADER_LEN: usize = 60;
 
 /// Size of the BLAKE3-truncated footer.
 pub const FOOTER_LEN: usize = 8;
@@ -127,7 +122,7 @@ pub enum SnapshotError {
     #[error("snapshot I/O: {0}")]
     Io(#[from] std::io::Error),
     /// The snapshot bytes, identity, parameters, or sibling files are invalid.
-    #[error("snapshot corrupt or incompatible: {0}")]
+    #[error("snapshot invalid: {0}")]
     Corrupt(String),
     /// The snapshot cache does not describe the current authoritative rows.
     #[error("snapshot is stale: authoritative rows no longer digest to the recorded value")]
@@ -258,7 +253,6 @@ impl ParamsFingerprint {
     #[must_use]
     pub fn header(&self, shard_uuid: [u8; 16], taken_at_lsn: u64, graph_node_count: u64) -> Header {
         Header {
-            format_version: FORMAT_VERSION,
             shard_uuid,
             taken_at_lsn,
             graph_node_count,
@@ -283,7 +277,6 @@ impl ParamsFingerprint {
 /// Parsed `.brain` header. Validated by [`Header::parse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
-    pub format_version: u32,
     pub shard_uuid: [u8; 16],
     pub taken_at_lsn: u64,
     pub graph_node_count: u64,
@@ -304,7 +297,6 @@ impl Header {
         params: IndexParams,
     ) -> Self {
         Self {
-            format_version: FORMAT_VERSION,
             shard_uuid,
             taken_at_lsn,
             graph_node_count,
@@ -320,26 +312,25 @@ impl Header {
         }
     }
 
-    /// Serialize the header into a 64-byte buffer including the CRC.
+    /// Serialize the header into a 60-byte buffer including the CRC.
     #[must_use]
     pub fn encode(&self) -> [u8; HEADER_LEN] {
         let mut out = [0u8; HEADER_LEN];
         out[0..4].copy_from_slice(&BRAIN_MAGIC);
-        out[4..8].copy_from_slice(&self.format_version.to_le_bytes());
-        out[8..24].copy_from_slice(&self.shard_uuid);
-        out[24..32].copy_from_slice(&self.taken_at_lsn.to_le_bytes());
-        out[32..40].copy_from_slice(&self.graph_node_count.to_le_bytes());
-        out[40..44].copy_from_slice(&self.m.to_le_bytes());
-        out[44..48].copy_from_slice(&self.ef_construction.to_le_bytes());
-        out[48..52].copy_from_slice(&self.ef_search.to_le_bytes());
-        out[52..56].copy_from_slice(&self.ef_search_max.to_le_bytes());
-        out[56..60].copy_from_slice(&self.vector_dim.to_le_bytes());
-        let crc = crc32c::crc32c(&out[..60]);
-        out[60..64].copy_from_slice(&crc.to_le_bytes());
+        out[4..20].copy_from_slice(&self.shard_uuid);
+        out[20..28].copy_from_slice(&self.taken_at_lsn.to_le_bytes());
+        out[28..36].copy_from_slice(&self.graph_node_count.to_le_bytes());
+        out[36..40].copy_from_slice(&self.m.to_le_bytes());
+        out[40..44].copy_from_slice(&self.ef_construction.to_le_bytes());
+        out[44..48].copy_from_slice(&self.ef_search.to_le_bytes());
+        out[48..52].copy_from_slice(&self.ef_search_max.to_le_bytes());
+        out[52..56].copy_from_slice(&self.vector_dim.to_le_bytes());
+        let crc = crc32c::crc32c(&out[..56]);
+        out[56..60].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
-    /// Parse and validate the header from a 64-byte prefix.
+    /// Parse and validate the header from a 60-byte prefix.
     pub fn parse(bytes: &[u8]) -> Result<Self, HeaderError> {
         if bytes.len() < HEADER_LEN {
             return Err(HeaderError::Truncated {
@@ -353,20 +344,12 @@ impl Header {
         if magic != BRAIN_MAGIC {
             return Err(HeaderError::BadMagic(magic));
         }
-        let format_version = u32::from_le_bytes(
-            bytes[4..8]
-                .try_into()
-                .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
-        );
-        if format_version != FORMAT_VERSION {
-            return Err(HeaderError::UnsupportedVersion(format_version));
-        }
         let stored_crc = u32::from_le_bytes(
-            bytes[60..64]
+            bytes[56..60]
                 .try_into()
                 .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
         );
-        let computed_crc = crc32c::crc32c(&bytes[..60]);
+        let computed_crc = crc32c::crc32c(&bytes[..56]);
         if stored_crc != computed_crc {
             return Err(HeaderError::BadCrc {
                 expected: computed_crc,
@@ -374,42 +357,41 @@ impl Header {
             });
         }
         Ok(Self {
-            format_version,
-            shard_uuid: bytes[8..24]
+            shard_uuid: bytes[4..20]
                 .try_into()
                 .expect("invariant: HEADER_LEN length checked above guarantees these 16 bytes"),
             taken_at_lsn: u64::from_le_bytes(
-                bytes[24..32]
+                bytes[20..28]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 8 bytes"),
             ),
             graph_node_count: u64::from_le_bytes(
-                bytes[32..40]
+                bytes[28..36]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 8 bytes"),
             ),
             m: u32::from_le_bytes(
-                bytes[40..44]
+                bytes[36..40]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
             ),
             ef_construction: u32::from_le_bytes(
-                bytes[44..48]
+                bytes[40..44]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
             ),
             ef_search: u32::from_le_bytes(
-                bytes[48..52]
+                bytes[44..48]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
             ),
             ef_search_max: u32::from_le_bytes(
-                bytes[52..56]
+                bytes[48..52]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
             ),
             vector_dim: u32::from_le_bytes(
-                bytes[56..60]
+                bytes[52..56]
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
             ),
@@ -421,12 +403,11 @@ impl Header {
 pub enum HeaderError {
     Truncated { expected: usize, got: usize },
     BadMagic([u8; 4]),
-    UnsupportedVersion(u32),
     BadCrc { expected: u32, got: u32 },
 }
 
 /// Encoded payload to write into the `.brain` file body (everything
-/// between the 64-byte header and the 8-byte footer).
+/// between the 60-byte header and the 8-byte footer).
 pub struct Body {
     pub bytes: Vec<u8>,
 }
@@ -470,10 +451,7 @@ impl Body {
             .expect("invariant: tombstone count bounded by u32 internal-id space");
         bytes.extend_from_slice(&set_count.to_le_bytes());
 
-        // Sibling-file hashes. 64 bytes appended after the tombstone
-        // footer; order matches load-time verification. A version
-        // mismatch is caught by the FORMAT_VERSION check before a parse
-        // ever reaches these bytes.
+        // Sibling hashes are stored in graph, data order.
         bytes.extend_from_slice(&graph_hash);
         bytes.extend_from_slice(&data_hash);
 
@@ -739,12 +717,7 @@ mod tests {
     use crate::params::IndexParams;
 
     fn sample_header() -> Header {
-        Header::new::<{ crate::params::VECTOR_DIM }>(
-            [0xAB; 16],
-            12345,
-            100,
-            IndexParams::default_v1(),
-        )
+        Header::new::<{ crate::params::VECTOR_DIM }>([0xAB; 16], 12345, 100, IndexParams::default())
     }
 
     #[test]
@@ -753,7 +726,6 @@ mod tests {
         let bytes = h.encode();
         let parsed = Header::parse(&bytes).unwrap();
         assert_eq!(parsed, h);
-        assert_eq!(parsed.format_version, FORMAT_VERSION);
         assert_eq!(parsed.shard_uuid, [0xAB; 16]);
         assert_eq!(parsed.taken_at_lsn, 12345);
         assert_eq!(parsed.graph_node_count, 100);
@@ -766,7 +738,7 @@ mod tests {
         let mut bytes = sample_header().encode();
         bytes[0] = b'X';
         match Header::parse(&bytes) {
-            Err(HeaderError::BadMagic(m)) => assert_eq!(m, [b'X', b'H', b'N', b'0']),
+            Err(HeaderError::BadMagic(m)) => assert_eq!(m, [b'X', b'H', b'N', b'S']),
             other => panic!("expected BadMagic, got {other:?}"),
         }
     }
@@ -775,7 +747,7 @@ mod tests {
     fn header_rejects_bad_crc() {
         let mut bytes = sample_header().encode();
         // Flip a byte inside the header body (the taken_at_lsn field).
-        bytes[24] ^= 0xFF;
+        bytes[20] ^= 0xFF;
         match Header::parse(&bytes) {
             Err(HeaderError::BadCrc { .. }) => {}
             other => panic!("expected BadCrc, got {other:?}"),
@@ -783,17 +755,15 @@ mod tests {
     }
 
     #[test]
-    fn header_rejects_unsupported_version() {
-        let mut bytes = sample_header().encode();
-        // Bump format_version to 99, then recompute the CRC so we
-        // exercise the version check rather than the CRC check.
-        bytes[4..8].copy_from_slice(&99u32.to_le_bytes());
-        let new_crc = crc32c::crc32c(&bytes[..60]);
-        bytes[60..64].copy_from_slice(&new_crc.to_le_bytes());
-        match Header::parse(&bytes) {
-            Err(HeaderError::UnsupportedVersion(99)) => {}
-            other => panic!("expected UnsupportedVersion(99), got {other:?}"),
-        }
+    fn header_rejects_truncation() {
+        let bytes = sample_header().encode();
+        assert_eq!(
+            Header::parse(&bytes[..HEADER_LEN - 1]),
+            Err(HeaderError::Truncated {
+                expected: HEADER_LEN,
+                got: HEADER_LEN - 1,
+            }),
+        );
     }
 
     #[test]

@@ -17,12 +17,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use brain_protocol::connection::handshake::{
-    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
+    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, PROTOCOL_VERSION,
 };
 use brain_protocol::error::ProtocolError;
 use brain_protocol::{
     carries_envelope, EncodeRequest, Frame, Opcode, RecallRequest, RequestBody, RequestEnvelope,
-    ResponseBody, ResponseEnvelope, VERSION,
+    ResponseBody, ResponseEnvelope,
 };
 
 // EOS marks a complete single-frame message (high bit of the flags byte).
@@ -37,23 +37,15 @@ fn main() {
     // ---- Handshake (stream 0) ----
     let hello = HelloPayload {
         client_id: "wire-smoke".into(),
-        supported_versions: vec![VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send(&mut stream, 0, RequestBody::Hello(hello));
     let welcome = read_response(&mut stream, &mut buf, Opcode::Welcome);
     let ResponseBody::Welcome(w) = welcome else {
         panic!("expected WELCOME, got {welcome:?}");
     };
-    eprintln!(
-        "wire_smoke: WELCOME server={} version={}",
-        w.server_id, w.chosen_version
-    );
+    eprintln!("wire_smoke: WELCOME server={}", w.server_id);
 
     // The secret is minted server-side by `POST /v1/api-keys`, so there is no
     // literal that can authenticate; the caller supplies the one they minted.

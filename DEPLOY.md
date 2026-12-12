@@ -447,31 +447,34 @@ Unset `shard_count` entirely and the server sizes itself to the machine —
 container limited to two CPUs gets one shard rather than the host's core count.
 
 **Pick the count before the first boot.** A `MemoryId` encodes its shard, so
-the count the data directory was created with is recorded in `layout.json` and
-checked on every open: starting with a different count is refused with the
+the count is stored as `{"shard_count": N}` in `layout.json`. Brain strictly
+decodes the object and checks the count on every open: starting with a different count is refused with the
 recorded value in the error, rather than silently routing every existing id at
 a shard that does not hold it. There is no reshard tool.
 
 ---
 
-## Upgrade & rollback
+## Deploy an image
 
-Set `BRAIN_IMAGE` in `.env` to the full GHCR image reference for the
-release you want to run. Use the same commands for an upgrade or rollback:
+Set `BRAIN_IMAGE` to the full GHCR image reference. To recreate the container
+for the same storage layout:
 
 ```bash
 docker compose pull brain
 docker compose up -d --no-build brain
 ```
 
-Both volumes — `brain-data` (rows and keys) and `brain-destruction-log` —
-survive across upgrades; the embedding model rides in the image, so it needs
-no volume and is replaced with the image. A `docker compose up -d` that
-recreates the container keeps them, and anything written outside them does
-not survive the recreate. On restart Brain replays its WAL and recovers to the last fsynced
-write (mechanism: [`spec/18_failure_recovery/`](spec/18_failure_recovery/00_purpose.md)).
-Read the release notes before crossing a minor — pre-1.0, breaking changes to the
-redb layout / wire protocol are made in place without shims.
+Compose retains `brain-data` and `brain-destruction-log` when recreating the
+container. Brain replays its WAL to the last fsynced write.
+
+For a storage or wire cutover, stop the server, clients and extraction workers
+together. Account for receipt and destruction-log retention before authorizing
+disposal. Clear the data roots and associated recovery copies, staged
+generations, derived indexes and caches. Close worker sockets and discard
+in-flight batches and pagination tokens. Deploy the server, clients, worker
+and parity binaries together. Follow the
+[reset procedure](spec/00_overview/03_versioning.md#reset-procedure) for
+provisioning and verification.
 
 ---
 
@@ -482,15 +485,11 @@ metadata, `namespaces.catalog`, and each namespace's own `keystore/` key tree
 inside its directory) and `brain-destruction-log`. Take both in the same stop
 window and restore them as a pair.
 
-`namespaces.catalog` is load-bearing, not a cache. It is the only record of
-which directory holds which namespace: `metadata.redb` says which namespaces
-exist and what they are called, but carries no storage address, so a catalog
-restored without its shard — or lost — orphans every namespace directory on
-it. Boot refuses in that case rather than rebuilding over a populated `ns/`,
-so the failure is loud; it is still a restore nobody can complete. A keystore opens only at
-its own log's head: one restored beside a log from another moment is either
-behind that head or holds a destruction the log does not carry, and both are
-refusals to open, not repairs:
+`namespaces.catalog` binds each numeric namespace ID and name to its storage
+UUID. Boot refuses malformed records, or a missing catalog when namespace
+directories contain data. Restore the catalog with its shard and keep each
+space publication record with its namespace, space and generation. A keystore
+opens only when its state matches the paired destruction log's head.
 
 ```bash
 docker compose stop brain

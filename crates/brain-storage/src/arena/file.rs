@@ -45,17 +45,8 @@ pub const HEADER_LEN: usize = 4096;
 /// Magic bytes at offset 0 of the header.
 pub const HEADER_MAGIC: [u8; 4] = *b"BARN";
 
-/// Pre-production format version written into new metadata-only arenas.
-/// Older development files with vector-bearing slots are rejected by stride;
-/// no backward reader or migration is supported.
-pub const FORMAT_VERSION_V1: u32 = 1;
-
 /// End of the CRC-covered region within the header.
-///
-/// Byte 76 would split the `last_grow_at` u64 (offsets 72..80), so the
-/// coverage is "every header field before `header_crc32c`" — bytes
-/// `[0..80]`.
-pub const HEADER_CRC_COVERAGE_END: usize = 80;
+pub const HEADER_CRC_COVERAGE_END: usize = core::mem::offset_of!(HeaderRaw, header_crc32c);
 
 /// Default initial capacity for a fresh arena.
 pub const DEFAULT_INITIAL_CAPACITY_SLOTS: u64 = 1024;
@@ -73,24 +64,22 @@ pub const NO_MODEL_BOUND: [u8; 16] = [0; 16];
 pub static MSYNC_ALL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Header struct mirroring byte-for-byte. `#[repr(C)]`,
-/// no implicit padding (verified by `bytemuck::Pod` derive and the
-/// const-asserts below).
+/// no implicit padding.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HeaderRaw {
     magic: [u8; 4],
-    format_version: u32,
     shard_uuid: [u8; 16],
-    // Embedding compatibility assertion, independent of metadata-only slot size.
+    // Embedding dimension assertion, independent of metadata-only slot size.
     vector_dim: u32,
-    slot_size: u32,
     slot_count_capacity: u64,
     slot_count_in_use: u64,
     embedding_model_fp_active: [u8; 16],
     created_at_unix_nanos: u64,
     last_grow_at_unix_nanos: u64,
+    slot_size: u32,
     header_crc32c: u32,
-    reserved: [u8; 4012],
+    reserved: [u8; 4016],
 }
 
 // SAFETY: HeaderRaw is `#[repr(C)]`, contains only Pod fields (integers and
@@ -107,17 +96,16 @@ const _: () = {
     assert!(VECTOR_DIM <= u32::MAX as usize);
     assert!(SLOT_SIZE <= u32::MAX as usize);
     assert!(offset_of!(HeaderRaw, magic) == 0);
-    assert!(offset_of!(HeaderRaw, format_version) == 4);
-    assert!(offset_of!(HeaderRaw, shard_uuid) == 8);
-    assert!(offset_of!(HeaderRaw, vector_dim) == 24);
-    assert!(offset_of!(HeaderRaw, slot_size) == 28);
-    assert!(offset_of!(HeaderRaw, slot_count_capacity) == 32);
-    assert!(offset_of!(HeaderRaw, slot_count_in_use) == 40);
-    assert!(offset_of!(HeaderRaw, embedding_model_fp_active) == 48);
-    assert!(offset_of!(HeaderRaw, created_at_unix_nanos) == 64);
-    assert!(offset_of!(HeaderRaw, last_grow_at_unix_nanos) == 72);
-    assert!(offset_of!(HeaderRaw, header_crc32c) == 80);
-    assert!(offset_of!(HeaderRaw, reserved) == 84);
+    assert!(offset_of!(HeaderRaw, shard_uuid) == 4);
+    assert!(offset_of!(HeaderRaw, vector_dim) == 20);
+    assert!(offset_of!(HeaderRaw, slot_count_capacity) == 24);
+    assert!(offset_of!(HeaderRaw, slot_count_in_use) == 32);
+    assert!(offset_of!(HeaderRaw, embedding_model_fp_active) == 40);
+    assert!(offset_of!(HeaderRaw, created_at_unix_nanos) == 56);
+    assert!(offset_of!(HeaderRaw, last_grow_at_unix_nanos) == 64);
+    assert!(offset_of!(HeaderRaw, slot_size) == 72);
+    assert!(offset_of!(HeaderRaw, header_crc32c) == 76);
+    assert!(offset_of!(HeaderRaw, reserved) == 80);
 };
 
 fn unix_nanos_now() -> u64 {
@@ -144,9 +132,6 @@ pub enum ArenaOpenError {
 
     #[error("invalid magic: expected b\"BARN\", got {0:?}")]
     InvalidMagic([u8; 4]),
-
-    #[error("unsupported format_version {0}")]
-    UnsupportedFormatVersion(u32),
 
     #[error(
         "embedding dimension mismatch: arena header declares {found}, build expects {expected}"
@@ -282,17 +267,16 @@ impl ArenaFile {
         // Write the header into the mmap region.
         let header = HeaderRaw {
             magic: HEADER_MAGIC,
-            format_version: FORMAT_VERSION_V1,
             shard_uuid,
             vector_dim: VECTOR_DIM as u32,
-            slot_size: SLOT_SIZE as u32,
             slot_count_capacity: initial_capacity_slots,
             slot_count_in_use: 0,
             embedding_model_fp_active: [0; 16],
             created_at_unix_nanos: unix_nanos_now(),
             last_grow_at_unix_nanos: 0,
+            slot_size: SLOT_SIZE as u32,
             header_crc32c: 0,
-            reserved: [0; 4012],
+            reserved: [0; 4016],
         };
 
         // SAFETY: `base` points to the start of a `file_size`-byte mmap;
@@ -358,7 +342,6 @@ impl ArenaFile {
         // so we can't reference it from the error tuple — that would be
         // use-after-free.
         let magic = header_view.magic;
-        let format_version = header_view.format_version;
         let vector_dim = header_view.vector_dim;
         let slot_size = header_view.slot_size;
         let stored_crc = header_view.header_crc32c;
@@ -374,10 +357,6 @@ impl ArenaFile {
             err
         };
 
-        // validation order: magic, then CRC, then UUID/
-        // version/dim. (CRC before the field-by-field checks so we don't
-        // mistake a corrupted UUID for a real mismatch.)
-
         if magic != HEADER_MAGIC {
             return Err(unmap_then(ArenaOpenError::InvalidMagic(magic)));
         }
@@ -389,11 +368,6 @@ impl ArenaFile {
             }));
         }
 
-        if format_version != FORMAT_VERSION_V1 {
-            return Err(unmap_then(ArenaOpenError::UnsupportedFormatVersion(
-                format_version,
-            )));
-        }
         if vector_dim != VECTOR_DIM as u32 {
             return Err(unmap_then(ArenaOpenError::BadVectorDim {
                 expected: VECTOR_DIM as u32,
@@ -413,8 +387,10 @@ impl ArenaFile {
             }));
         }
 
-        let expected_file_size = HEADER_LEN as u64 + capacity_slots * SLOT_SIZE as u64;
-        if file_size_u64 != expected_file_size {
+        let expected_file_size = capacity_slots
+            .checked_mul(SLOT_SIZE as u64)
+            .and_then(|bytes| bytes.checked_add(HEADER_LEN as u64));
+        if capacity_slots == 0 || expected_file_size != Some(file_size_u64) {
             return Err(unmap_then(ArenaOpenError::FileSizeInconsistent {
                 capacity_slots,
                 file_size: file_size_u64,
@@ -444,9 +420,7 @@ impl ArenaFile {
         self.shard_uuid
     }
 
-    /// Embedding dimension this shard is compatible with, as declared in the
-    /// header. This assertion is independent of the 64-byte slot stride;
-    /// embeddings themselves live sealed in redb.
+    /// Embedding dimension declared in the arena header.
     #[must_use]
     pub fn vector_dim(&self) -> u32 {
         // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
@@ -473,9 +447,8 @@ impl ArenaFile {
     /// Bind the shard's embedding model and report the binding.
     ///
     /// An unbound arena records the first real model offered. A bound arena
-    /// keeps its model; the caller enforces compatibility for the shard's
-    /// sealed vectors in redb. This header is provenance and a compatibility
-    /// guard, independent of the metadata-only slot layout.
+    /// keeps its model. The binding records the shard's model independently
+    /// of the metadata-only slot layout.
     ///
     /// Returns the model the arena holds, or `None` when it holds none
     /// and `fp` is the [`NO_MODEL_BOUND`] sentinel, which cannot be
@@ -604,8 +577,7 @@ impl ArenaFile {
 
     /// Grow the arena to (at least) `new_capacity_slots`.
     ///
-    /// No-op if `new_capacity_slots ≤ current`. Returns `ShrinkRequested`
-    /// if asked to shrink — v1 doesn't support that path.
+    /// No-op at the current capacity. Returns `ShrinkRequested` if asked to shrink.
     ///
     /// On success: file extended via `fallocate`, mapping resized via
     /// `mremap(MREMAP_MAYMOVE)`, header's `slot_count_capacity` and
@@ -744,8 +716,7 @@ fn apply_madvise(base: NonNull<u8>, len: usize) {
     }
 }
 
-/// CRC32C over the header's covered region (`bytes[0..80]`). See
-/// `HEADER_CRC_COVERAGE_END` for the rationale on the `[0..80]` choice.
+/// CRC32C over every header field before the checksum.
 fn compute_header_crc(header: &HeaderRaw) -> u32 {
     let bytes: &[u8] = bytemuck::bytes_of(header);
     crc32c::crc32c(&bytes[0..HEADER_CRC_COVERAGE_END])
@@ -830,19 +801,21 @@ mod tests {
     }
 
     #[test]
-    fn open_with_unsupported_format_version_rejected() {
+    fn open_rejects_an_arena_missing_its_last_byte() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        // Patch format_version (offset 4) to a future version, then fix
-        // CRC so we hit UnsupportedFormatVersion (not HeaderCrcMismatch).
-        patch_field_and_refresh_crc(&path, 4, &(99u32).to_le_bytes());
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let truncated_size = file.metadata().unwrap().len() - 1;
+        file.set_len(truncated_size).unwrap();
+        drop(file);
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
-        assert!(
-            matches!(err, ArenaOpenError::UnsupportedFormatVersion(99)),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            ArenaOpenError::FileSizeInconsistent { capacity_slots: 8, file_size }
+                if file_size == truncated_size
+        ));
     }
 
     #[test]
@@ -850,7 +823,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        patch_field_and_refresh_crc(&path, 24, &(512u32).to_le_bytes());
+        patch_field_and_refresh_crc(
+            &path,
+            core::mem::offset_of!(HeaderRaw, vector_dim) as u64,
+            &(512u32).to_le_bytes(),
+        );
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
         match err {
@@ -885,8 +862,12 @@ mod tests {
             slot.metadata.flags = flags::OCCUPIED;
             slot.refresh_crc();
         }
-        // Dimension is a compatibility assertion even without a vector region.
-        patch_field_and_refresh_crc(&path, 24, &(192u32).to_le_bytes());
+        // Dimension is validated even without a vector region.
+        patch_field_and_refresh_crc(
+            &path,
+            core::mem::offset_of!(HeaderRaw, vector_dim) as u64,
+            &(192u32).to_le_bytes(),
+        );
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
         match err {
@@ -959,11 +940,15 @@ mod tests {
     }
 
     #[test]
-    fn old_vector_bearing_stride_is_rejected_even_with_format_version_one() {
+    fn open_with_wrong_slot_size_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        patch_field_and_refresh_crc(&path, 28, &(4160u32).to_le_bytes());
+        patch_field_and_refresh_crc(
+            &path,
+            core::mem::offset_of!(HeaderRaw, slot_size) as u64,
+            &(4160u32).to_le_bytes(),
+        );
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
         match err {
@@ -982,7 +967,8 @@ mod tests {
         drop(open_fresh(&dir, 8));
         // Flip the stored CRC without recomputing.
         let mut f = OpenOptions::new().write(true).open(&path).unwrap();
-        f.seek(SeekFrom::Start(80)).unwrap();
+        f.seek(SeekFrom::Start(HEADER_CRC_COVERAGE_END as u64))
+            .unwrap();
         f.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap();
         drop(f);
 
@@ -1255,7 +1241,8 @@ mod tests {
         let mut bytes = std::fs::read(path).unwrap();
         bytes[offset as usize..offset as usize + value.len()].copy_from_slice(value);
         let crc = crc32c::crc32c(&bytes[0..HEADER_CRC_COVERAGE_END]);
-        bytes[80..84].copy_from_slice(&crc.to_le_bytes());
+        bytes[HEADER_CRC_COVERAGE_END..HEADER_CRC_COVERAGE_END + core::mem::size_of::<u32>()]
+            .copy_from_slice(&crc.to_le_bytes());
         std::fs::write(path, &bytes).unwrap();
     }
 }

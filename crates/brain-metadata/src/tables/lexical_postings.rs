@@ -8,9 +8,8 @@
 //! - [`LEXICAL_FORWARD_TABLE`]: memory to the term digests it was filed
 //!   under. Removing a memory reads this table, so a removal needs neither
 //!   the term key nor a tokenizer.
-//! - [`LEXICAL_KEY_TABLE`] and [`LEXICAL_STAMP_TABLE`]: the generation's
-//!   term key, sealed under the space payload ring, and the stamp naming
-//!   the analyzer and key the postings were built under.
+//! - [`LEXICAL_KEY_TABLE`] and [`LEXICAL_KEY_ID_TABLE`]: the sealed term key
+//!   and the key identity required by the postings.
 //!
 //! ## The digest is keyed, and the key is erasable
 //!
@@ -20,19 +19,12 @@
 //! is 256-bit stored random, sealed under the space payload ring and stored
 //! beside the rows, so destroying the ring closes the oracle together with
 //! the text.
-//!
-//! ## Stamp
-//!
-//! The stamp records the analyzer language, the tokenizer version and the
-//! id of the key. A generation without a stamp, or with one that differs
-//! from the analyzer in use, has no usable postings: the lexical lane
-//! refuses with [`LexicalPostingsError`] and never reads a partial index.
 
 use std::{collections::HashMap, fmt};
 
 use brain_core::{MemoryId, SpaceId};
 use redb::{
-    MultimapTableDefinition, MultimapValue, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    MultimapTableDefinition, MultimapValue, ReadableMultimapTable, ReadableTable,
     ReadableTableMetadata, TableDefinition,
 };
 use zeroize::Zeroizing;
@@ -60,9 +52,9 @@ const TOKEN_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_toke
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
     TableDefinition::new("lexical_key");
 
-/// The stamp the postings were built under. One row, [`SINGLETON_ROW`].
-pub const LEXICAL_STAMP_TABLE: TableDefinition<'static, u8, &'static [u8]> =
-    TableDefinition::new("lexical_stamp");
+/// The key identity required by the postings. One row, [`SINGLETON_ROW`].
+pub const LEXICAL_KEY_ID_TABLE: TableDefinition<'static, u8, [u8; LEXICAL_KEY_ID_LEN]> =
+    TableDefinition::new("lexical_key_id");
 
 const SINGLETON_ROW: u8 = 0;
 
@@ -72,8 +64,8 @@ pub const LEXICAL_TERM_KEY_LEN: usize = brain_crypto::DATA_KEY_LEN;
 /// Bytes in a key id.
 pub const LEXICAL_KEY_ID_LEN: usize = 16;
 
-const LEXICAL_KEY_PURPOSE: &str = "brain:lexical-term-key:v1";
-const TERM_DIGEST_DOMAIN: &[u8] = b"brain:lexical-term:v1";
+const LEXICAL_KEY_PURPOSE: &str = "brain:lexical-term-key";
+const TERM_DIGEST_DOMAIN: &[u8] = b"brain:lexical-term";
 
 /// The term key one generation's digests are computed under.
 ///
@@ -91,7 +83,7 @@ impl fmt::Debug for LexicalTermKey {
 }
 
 impl LexicalTermKey {
-    /// The id the stamp names this key by.
+    /// The id bound to the key material.
     #[must_use]
     pub fn id(&self) -> [u8; LEXICAL_KEY_ID_LEN] {
         self.id
@@ -130,100 +122,16 @@ impl TermDigest {
     }
 }
 
-/// The analyzer a generation's postings were built under.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LexicalAnalyzerStamp {
-    language: String,
-    tokenizer_version: u32,
-}
-
-impl LexicalAnalyzerStamp {
-    /// A stamp for `language` analyzed by tokenizer `tokenizer_version`.
-    #[must_use]
-    pub fn new(language: impl Into<String>, tokenizer_version: u32) -> Self {
-        Self {
-            language: language.into(),
-            tokenizer_version,
-        }
-    }
-
-    /// The analyzer language.
-    #[must_use]
-    pub fn language(&self) -> &str {
-        &self.language
-    }
-
-    /// The tokenizer version.
-    #[must_use]
-    pub const fn tokenizer_version(&self) -> u32 {
-        self.tokenizer_version
-    }
-}
-
-/// The stored stamp: an analyzer and the id of the key its digests use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StoredStamp {
-    analyzer: LexicalAnalyzerStamp,
-    key_id: [u8; LEXICAL_KEY_ID_LEN],
-}
-
-impl StoredStamp {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(LEXICAL_KEY_ID_LEN + 4 + self.analyzer.language.len());
-        out.extend_from_slice(&self.key_id);
-        out.extend_from_slice(&self.analyzer.tokenizer_version.to_be_bytes());
-        out.extend_from_slice(self.analyzer.language.as_bytes());
-        out
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, LexicalPostingsError> {
-        if bytes.len() < LEXICAL_KEY_ID_LEN + 4 {
-            return Err(LexicalPostingsError::MalformedStamp);
-        }
-        let (id, rest) = bytes.split_at(LEXICAL_KEY_ID_LEN);
-        let (version, language) = rest.split_at(4);
-        let language = String::from_utf8(language.to_vec())
-            .map_err(|_| LexicalPostingsError::MalformedStamp)?;
-        Ok(Self {
-            analyzer: LexicalAnalyzerStamp::new(
-                language,
-                u32::from_be_bytes(version.try_into().expect("split at 4")),
-            ),
-            key_id: id.try_into().expect("split at key id length"),
-        })
-    }
-}
-
 /// Why the postings or their key cannot be used.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum LexicalPostingsError {
-    /// No stamp: the generation's postings were never built.
-    #[error("lexical postings stamp is absent")]
-    StampAbsent,
-
-    /// The stamp names a different analyzer than the one in use.
-    #[error(
-        "lexical postings were built by {found_language} v{found_version}, \
-         analyzer in use is {expected_language} v{expected_version}"
-    )]
-    StampMismatch {
-        /// Language in the stamp.
-        found_language: String,
-        /// Tokenizer version in the stamp.
-        found_version: u32,
-        /// Language of the analyzer in use.
-        expected_language: String,
-        /// Tokenizer version of the analyzer in use.
-        expected_version: u32,
-    },
-
-    /// The stamp row does not decode, which only a corrupt file produces.
-    #[error("lexical postings stamp is malformed")]
-    MalformedStamp,
-
-    /// The stamp exists with no key row: the key was removed.
+    /// The index has no term key.
     #[error("lexical term key is absent")]
     KeyAbsent,
+
+    /// The term key and its identity must be present together.
+    #[error("lexical term key and key identity disagree")]
+    IncompleteKey,
 
     /// No key source was supplied, or the space payload ring it seals under
     /// is absent or destroyed.
@@ -239,10 +147,9 @@ pub enum LexicalPostingsError {
     #[error("lexical term key variant does not match the space ring")]
     VariantMismatch,
 
-    /// The opened key is not key-sized, or names a different key id than the
-    /// stamp.
-    #[error("lexical term key does not match its stamp")]
-    KeyStampMismatch,
+    /// The opened key has the wrong length or identity.
+    #[error("lexical term key does not match its required identity")]
+    KeyIdentityMismatch,
 
     /// The postings and corpus statistics disagree.
     #[error("inconsistent lexical corpus statistics")]
@@ -275,24 +182,9 @@ fn key_aad(namespace_id: u32, space_id: SpaceId) -> RowAad {
     RowAad::new(namespace_id.to_string(), row, LEXICAL_KEY_PURPOSE)
 }
 
-fn check_stamp(
-    stored: &StoredStamp,
-    expected: &LexicalAnalyzerStamp,
-) -> Result<(), LexicalPostingsError> {
-    if &stored.analyzer == expected {
-        return Ok(());
-    }
-    Err(LexicalPostingsError::StampMismatch {
-        found_language: stored.analyzer.language.clone(),
-        found_version: stored.analyzer.tokenizer_version,
-        expected_language: expected.language.clone(),
-        expected_version: expected.tokenizer_version,
-    })
-}
-
 fn open_key(
     payload: &MemoryPayload,
-    stamp: &StoredStamp,
+    key_id: [u8; LEXICAL_KEY_ID_LEN],
     keys: Option<&dyn SubjectDataKeys>,
     namespace_id: u32,
     space_id: SpaceId,
@@ -303,54 +195,71 @@ fn open_key(
     };
     let plain = keys.open_space_payload(&key_aad(namespace_id, space_id), sealed)?;
     if plain.len() != LEXICAL_KEY_ID_LEN + LEXICAL_TERM_KEY_LEN {
-        return Err(LexicalPostingsError::KeyStampMismatch);
+        return Err(LexicalPostingsError::KeyIdentityMismatch);
     }
     let (id, material) = plain.split_at(LEXICAL_KEY_ID_LEN);
-    if id != stamp.key_id {
-        return Err(LexicalPostingsError::KeyStampMismatch);
+    if id != key_id {
+        return Err(LexicalPostingsError::KeyIdentityMismatch);
     }
     let material: [u8; LEXICAL_TERM_KEY_LEN] = material.try_into().expect("length checked above");
     Ok(LexicalTermKey {
-        id: stamp.key_id,
+        id: key_id,
         material: Zeroizing::new(material),
     })
 }
 
-/// The term key, minting it and the stamp on the generation's first indexed
-/// write.
-///
-/// The key is sealed under the space payload ring in this same transaction,
-/// so the postings and the key that can recompute them commit together. An
-/// existing stamp must match `analyzer`.
-///
-/// # Errors
-/// [`LexicalPostingsError`] when the stamp differs from `analyzer`, the ring
-/// is absent or cannot open the stored key, or redb fails. Nothing is
-/// written on error.
+/// Open the term key or mint it on the generation's first indexed write.
+/// The key and its identity commit in the same transaction as the postings.
+/// The caller aborts the transaction on error.
 pub fn ensure_lexical_key(
     wtxn: &redb::WriteTransaction,
     keys: Option<&dyn SubjectDataKeys>,
     namespace_id: u32,
     space_id: SpaceId,
-    analyzer: &LexicalAnalyzerStamp,
 ) -> Result<LexicalTermKey, LexicalPostingsError> {
-    let stored = {
-        let t = wtxn.open_table(LEXICAL_STAMP_TABLE).map_err(storage)?;
-        let row = t.get(&SINGLETON_ROW).map_err(storage)?;
-        row.map(|g| StoredStamp::decode(g.value())).transpose()?
-    };
-    if let Some(stamp) = stored {
-        check_stamp(&stamp, analyzer)?;
-        let payload = {
-            let t = wtxn.open_table(LEXICAL_KEY_TABLE).map_err(storage)?;
-            let row = t.get(&SINGLETON_ROW).map_err(storage)?;
-            row.map(|g| g.value())
+    let mut identities = wtxn.open_table(LEXICAL_KEY_ID_TABLE).map_err(storage)?;
+    let mut payloads = wtxn.open_table(LEXICAL_KEY_TABLE).map_err(storage)?;
+    let key_id = identities
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map(|row| row.value());
+    let payload = payloads
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map(|row| row.value());
+    match (key_id, payload) {
+        (Some(key_id), Some(payload)) => {
+            return open_key(&payload, key_id, keys, namespace_id, space_id)
         }
-        .ok_or(LexicalPostingsError::KeyAbsent)?;
-        return open_key(&payload, &stamp, keys, namespace_id, space_id);
+        (None, None) => {}
+        _ => return Err(LexicalPostingsError::IncompleteKey),
+    }
+    let keys = keys.ok_or(LexicalPostingsError::NoSpaceKey)?;
+    if !wtxn
+        .open_multimap_table(LEXICAL_POSTINGS_TABLE)
+        .map_err(storage)?
+        .is_empty()
+        .map_err(storage)?
+        || !wtxn
+            .open_multimap_table(LEXICAL_FORWARD_TABLE)
+            .map_err(storage)?
+            .is_empty()
+            .map_err(storage)?
+        || !wtxn
+            .open_table(LENGTHS)
+            .map_err(storage)?
+            .is_empty()
+            .map_err(storage)?
+        || wtxn
+            .open_table(TOKEN_TOTAL)
+            .map_err(storage)?
+            .get(SINGLETON_ROW)
+            .map_err(storage)?
+            .is_some()
+    {
+        return Err(LexicalPostingsError::IncompleteKey);
     }
 
-    let keys = keys.ok_or(LexicalPostingsError::NoSpaceKey)?;
     let material =
         brain_crypto::generate_data_key().map_err(|_| LexicalPostingsError::KeyUnreadable)?;
     let id_source =
@@ -364,20 +273,14 @@ pub fn ensure_lexical_key(
     plain.extend_from_slice(&key_id);
     plain.extend_from_slice(material.as_slice());
     let sealed = keys.seal_space_payload(&key_aad(namespace_id, space_id), &plain)?;
-    let stamp = StoredStamp {
-        analyzer: analyzer.clone(),
-        key_id,
-    };
-    {
-        let mut t = wtxn.open_table(LEXICAL_KEY_TABLE).map_err(storage)?;
-        t.insert(&SINGLETON_ROW, &MemoryPayload::Space(sealed))
-            .map_err(storage)?;
-    }
-    {
-        let mut t = wtxn.open_table(LEXICAL_STAMP_TABLE).map_err(storage)?;
-        t.insert(&SINGLETON_ROW, stamp.encode().as_slice())
-            .map_err(storage)?;
-    }
+    payloads
+        .insert(SINGLETON_ROW, &MemoryPayload::Space(sealed))
+        .map_err(storage)?;
+    identities.insert(SINGLETON_ROW, key_id).map_err(storage)?;
+    wtxn.open_table(TOKEN_TOTAL)
+        .map_err(storage)?
+        .insert(SINGLETON_ROW, 0)
+        .map_err(storage)?;
     let mut bytes = [0u8; LEXICAL_TERM_KEY_LEN];
     bytes.copy_from_slice(material.as_slice());
     Ok(LexicalTermKey {
@@ -386,55 +289,48 @@ pub fn ensure_lexical_key(
     })
 }
 
-/// The term key of a generation whose postings exist, for a RECALL
-/// snapshot. Mints nothing.
-///
-/// # Errors
-/// [`LexicalPostingsError::StampAbsent`] when the postings were never built,
-/// [`LexicalPostingsError::StampMismatch`] when they were built by another
-/// analyzer, and the key errors of [`ensure_lexical_key`].
+/// Open the generation's term key from the same snapshot as its postings.
 pub fn lexical_key(
     rtxn: &redb::ReadTransaction,
     keys: Option<&dyn SubjectDataKeys>,
     namespace_id: u32,
     space_id: SpaceId,
-    analyzer: &LexicalAnalyzerStamp,
 ) -> Result<LexicalTermKey, LexicalPostingsError> {
-    let stamp = read_stamp(rtxn)?;
-    check_stamp(&stamp, analyzer)?;
-    let payload = match rtxn.open_table(LEXICAL_KEY_TABLE) {
-        Ok(t) => t.get(&SINGLETON_ROW).map_err(storage)?.map(|g| g.value()),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(e) => return Err(storage(e)),
-    }
-    .ok_or(LexicalPostingsError::KeyAbsent)?;
-    open_key(&payload, &stamp, keys, namespace_id, space_id)
+    let (key_id, payload) = read_key(rtxn)?;
+    open_key(&payload.value(), key_id, keys, namespace_id, space_id)
 }
 
-/// Whether the snapshot's postings exist and were built by `analyzer`,
-/// without opening the key.
-///
-/// # Errors
-/// [`LexicalPostingsError::StampAbsent`], [`LexicalPostingsError::StampMismatch`]
-/// or a storage failure.
-pub fn verify_stamp(
+/// Require the term key and its identity without decrypting the key.
+pub fn require_lexical_key(rtxn: &redb::ReadTransaction) -> Result<(), LexicalPostingsError> {
+    read_key(rtxn).map(|_| ())
+}
+
+fn read_key(
     rtxn: &redb::ReadTransaction,
-    analyzer: &LexicalAnalyzerStamp,
-) -> Result<(), LexicalPostingsError> {
-    check_stamp(&read_stamp(rtxn)?, analyzer)
-}
-
-fn read_stamp(rtxn: &redb::ReadTransaction) -> Result<StoredStamp, LexicalPostingsError> {
-    match rtxn.open_table(LEXICAL_STAMP_TABLE) {
-        Ok(t) => {
-            let row = t.get(&SINGLETON_ROW).map_err(storage)?;
-            match row {
-                Some(g) => StoredStamp::decode(g.value()),
-                None => Err(LexicalPostingsError::StampAbsent),
-            }
-        }
-        Err(redb::TableError::TableDoesNotExist(_)) => Err(LexicalPostingsError::StampAbsent),
-        Err(e) => Err(storage(e)),
+) -> Result<
+    (
+        [u8; LEXICAL_KEY_ID_LEN],
+        redb::OwnedAccessGuard<MemoryPayload>,
+    ),
+    LexicalPostingsError,
+> {
+    let key_id = match rtxn.open_table(LEXICAL_KEY_ID_TABLE) {
+        Ok(table) => table
+            .get(SINGLETON_ROW)
+            .map_err(storage)?
+            .map(|row| row.value()),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(storage(error)),
+    };
+    let payload = match rtxn.open_table(LEXICAL_KEY_TABLE) {
+        Ok(table) => table.get_owned(SINGLETON_ROW).map_err(storage)?,
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(storage(error)),
+    };
+    match (key_id, payload) {
+        (Some(key_id), Some(payload)) => Ok((key_id, payload)),
+        (None, None) => Err(LexicalPostingsError::KeyAbsent),
+        _ => Err(LexicalPostingsError::IncompleteKey),
     }
 }
 
@@ -730,27 +626,12 @@ impl Iterator for PostingIter<'_> {
     }
 }
 
-/// Whether the store holds a sealed lexical key, for the format-stamp gate
-/// that lists the tables whose values are authenticated ciphertext.
-///
-/// # Errors
-/// [`crate::storage_version::SchemaError`] on a redb failure.
-pub fn holds_sealed_lexical_key(
-    db: &redb::Database,
-) -> Result<bool, crate::storage_version::SchemaError> {
-    let rtxn = db.begin_read()?;
-    match rtxn.open_table(LEXICAL_KEY_TABLE) {
-        Ok(t) => Ok(t.iter()?.next().is_some()),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tables::entity_mention::InMemoryEntityKeys;
     use brain_core::ShardId;
+    use redb::ReadableDatabase;
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -766,17 +647,9 @@ mod tests {
         SpaceId(Uuid::from_bytes([seed; 16]))
     }
 
-    fn analyzer() -> LexicalAnalyzerStamp {
-        LexicalAnalyzerStamp::new("english", 1)
-    }
-
-    fn memory(slot: u64) -> MemoryId {
-        MemoryId::pack(ShardId::from(1u16).into(), slot, 1)
-    }
-
     fn mint(db: &redb::Database, keys: &InMemoryEntityKeys) -> LexicalTermKey {
         let w = db.begin_write().unwrap();
-        let key = ensure_lexical_key(&w, Some(keys), NS, space(1), &analyzer()).unwrap();
+        let key = ensure_lexical_key(&w, Some(keys), NS, space(1)).unwrap();
         w.commit().unwrap();
         key
     }
@@ -989,15 +862,14 @@ mod tests {
         let keys = InMemoryEntityKeys::new([0x11; 32]);
         let minted = mint(&db, &keys);
         let r = db.begin_read().unwrap();
-        let opened = lexical_key(&r, Some(&keys), NS, space(1), &analyzer()).unwrap();
+        let opened = lexical_key(&r, Some(&keys), NS, space(1)).unwrap();
         assert_eq!(minted.id(), opened.id());
         assert_eq!(minted.digest("cat"), opened.digest("cat"));
         drop(r);
         let w = db.begin_write().unwrap();
-        let again = ensure_lexical_key(&w, Some(&keys), NS, space(1), &analyzer()).unwrap();
+        let again = ensure_lexical_key(&w, Some(&keys), NS, space(1)).unwrap();
         assert_eq!(again.digest("cat"), minted.digest("cat"));
         drop(w);
-        assert!(holds_sealed_lexical_key(&db).unwrap());
     }
 
     #[test]
@@ -1007,29 +879,22 @@ mod tests {
         let r = db.begin_read().unwrap();
         let foreign = InMemoryEntityKeys::new([0x22; 32]);
         assert_eq!(
-            lexical_key(&r, Some(&foreign), NS, space(1), &analyzer()).unwrap_err(),
+            lexical_key(&r, Some(&foreign), NS, space(1)).unwrap_err(),
             LexicalPostingsError::KeyUnreadable
         );
         let mut destroyed = InMemoryEntityKeys::new([0x11; 32]);
         destroyed.destroy_space();
         assert!(matches!(
-            lexical_key(&r, Some(&destroyed), NS, space(1), &analyzer()).unwrap_err(),
+            lexical_key(&r, Some(&destroyed), NS, space(1)).unwrap_err(),
             LexicalPostingsError::NoSpaceKey | LexicalPostingsError::KeyUnreadable
         ));
         assert_eq!(
-            lexical_key(&r, None, NS, space(1), &analyzer()).unwrap_err(),
+            lexical_key(&r, None, NS, space(1)).unwrap_err(),
             LexicalPostingsError::NoSpaceKey
         );
         // A seal made for another space does not open here.
         assert_eq!(
-            lexical_key(
-                &r,
-                Some(&InMemoryEntityKeys::new([0x11; 32])),
-                NS,
-                space(2),
-                &analyzer()
-            )
-            .unwrap_err(),
+            lexical_key(&r, Some(&InMemoryEntityKeys::new([0x11; 32])), NS, space(2)).unwrap_err(),
             LexicalPostingsError::KeyUnreadable
         );
     }
@@ -1039,59 +904,56 @@ mod tests {
         let (_d, db) = fresh_db();
         let w = db.begin_write().unwrap();
         assert_eq!(
-            ensure_lexical_key(&w, None, NS, space(1), &analyzer()).unwrap_err(),
+            ensure_lexical_key(&w, None, NS, space(1)).unwrap_err(),
             LexicalPostingsError::NoSpaceKey
         );
         w.commit().unwrap();
         let r = db.begin_read().unwrap();
         assert_eq!(
-            verify_stamp(&r, &analyzer()).unwrap_err(),
-            LexicalPostingsError::StampAbsent
+            require_lexical_key(&r).unwrap_err(),
+            LexicalPostingsError::KeyAbsent
         );
     }
 
     #[test]
-    fn postings_stamp_mismatch_refuses() {
+    fn foreign_key_identity_refuses_read_and_write() {
         let (_d, db) = fresh_db();
         let keys = InMemoryEntityKeys::new([0x11; 32]);
-        mint(&db, &keys);
-        let other = LexicalAnalyzerStamp::new("english", 2);
+        let minted = mint(&db, &keys);
+        let mut foreign = minted.id();
+        foreign[0] ^= 1;
+        let w = db.begin_write().unwrap();
+        w.open_table(LEXICAL_KEY_ID_TABLE)
+            .unwrap()
+            .insert(SINGLETON_ROW, foreign)
+            .unwrap();
+        w.commit().unwrap();
+
         let r = db.begin_read().unwrap();
-        let err = verify_stamp(&r, &other).unwrap_err();
-        assert!(matches!(
-            err,
-            LexicalPostingsError::StampMismatch {
-                found_version: 1,
-                expected_version: 2,
-                ..
-            }
-        ));
         assert_eq!(
-            lexical_key(&r, Some(&keys), NS, space(1), &other).unwrap_err(),
-            err
+            lexical_key(&r, Some(&keys), NS, space(1)).unwrap_err(),
+            LexicalPostingsError::KeyIdentityMismatch
         );
-        drop(r);
         let w = db.begin_write().unwrap();
         assert_eq!(
-            ensure_lexical_key(&w, Some(&keys), NS, space(1), &other).unwrap_err(),
-            err
+            ensure_lexical_key(&w, Some(&keys), NS, space(1)).unwrap_err(),
+            LexicalPostingsError::KeyIdentityMismatch
         );
     }
 
     #[test]
-    fn postings_stamp_absent_refuses() {
+    fn postings_without_a_key_refuse() {
         let (_d, db) = fresh_db();
         let r = db.begin_read().unwrap();
         assert_eq!(
-            verify_stamp(&r, &analyzer()).unwrap_err(),
-            LexicalPostingsError::StampAbsent
+            require_lexical_key(&r).unwrap_err(),
+            LexicalPostingsError::KeyAbsent
         );
         assert_eq!(
-            lexical_key(&r, None, NS, space(1), &analyzer()).unwrap_err(),
-            LexicalPostingsError::StampAbsent
+            lexical_key(&r, None, NS, space(1)).unwrap_err(),
+            LexicalPostingsError::KeyAbsent
         );
         assert!(ids_empty_on_unmaterialized(&r));
-        assert!(!holds_sealed_lexical_key(&db).unwrap());
     }
 
     fn ids_empty_on_unmaterialized(r: &redb::ReadTransaction) -> bool {
@@ -1117,6 +979,6 @@ mod tests {
         r.open_multimap_table(LEXICAL_POSTINGS_TABLE).unwrap();
         r.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_TABLE).unwrap();
-        r.open_table(LEXICAL_STAMP_TABLE).unwrap();
+        r.open_table(LEXICAL_KEY_ID_TABLE).unwrap();
     }
 }

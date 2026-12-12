@@ -88,7 +88,7 @@ fn refusal(response: (u16, ResponseBody), what: &str) -> ErrorResponse {
 fn assert_conflict(response: (u16, ResponseBody), detail: &str, what: &str) {
     let error = refusal(response, what);
     assert_eq!(
-        (error.code, error.category),
+        (error.code as u16, error.category as u8),
         (
             ErrorCodeWire::IdempotencyConflict as u16,
             ErrorCategoryWire::Conflict as u8
@@ -645,11 +645,7 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
             .await,
         "ENCODE after the delete",
     );
-    assert_eq!(
-        absent.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{absent:?}"
-    );
+    assert_eq!(absent.code, ErrorCodeWire::InvalidArgument, "{absent:?}");
     assert!(absent.message.starts_with("space not found"), "{absent:?}");
     for (operation, request) in reads(TARGET, &target) {
         let refused = refusal(client.call(request).await, operation);
@@ -718,7 +714,7 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
         empty.nodes.is_empty() && empty.edges.is_empty(),
         "{empty:?}"
     );
-    let old_memory = refusal(
+    let deleted_memory = refusal(
         client
             .call(RequestBody::MemoryInspect(MemoryInspectRequest {
                 memory_id: target.memories[0],
@@ -728,9 +724,9 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
         "MEMORY_INSPECT of a deleted memory",
     );
     assert_eq!(
-        old_memory.code,
-        ErrorCodeWire::MemoryNotFound as u16,
-        "{old_memory:?}"
+        deleted_memory.code,
+        ErrorCodeWire::MemoryNotFound,
+        "{deleted_memory:?}"
     );
 
     drop(client);
@@ -757,7 +753,7 @@ async fn a_delete_needs_forget_and_a_legal_hold_refuses_it_with_nothing_changed(
     );
     assert_eq!(
         unpermitted.code,
-        ErrorCodeWire::PermissionDenied as u16,
+        ErrorCodeWire::PermissionDenied,
         "{unpermitted:?}"
     );
 
@@ -846,11 +842,7 @@ async fn session_delete_forgets_one_session_and_a_hard_delete_under_hold_is_refu
         client.call(session_delete(TARGET, 0, false)).await,
         "SESSION_DELETE of the default session",
     );
-    assert_eq!(
-        default.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{default:?}"
-    );
+    assert_eq!(default.code, ErrorCodeWire::InvalidArgument, "{default:?}");
 
     hold(&server, TARGET, None).await;
     assert_conflict(

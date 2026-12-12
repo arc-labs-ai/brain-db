@@ -7,7 +7,7 @@
 > implementation of PQ training, encoding, ADC/SDC distance and re-ranking that
 > **nothing outside its own module calls.** `IndexParams` has no `pq` field, the
 > published `MainEpoch` has no codebook, and the snapshot format
-> (`format_version = 3`) carries no codebook sibling. This file specifies the
+> carries no codebook sibling. This file specifies the
 > module that exists and is explicit about the integration that does not.
 
 ## Status
@@ -35,8 +35,7 @@ file, because each item is somewhere PQ would have to appear and does not:
 - **No PQ in the graph payload.** The memory index is `Hnsw<f32, DistCosine>`.
   Nodes carry full-precision vectors and `HnswIndex::search` returns exact
   cosine similarity; its own contract states the score needs no re-rank.
-- **No PQ in a snapshot.** The wrapper's `format_version` is `3` —
-  full-precision HNSW, two `hnsw_rs` siblings and no codebook file, with
+- **No PQ in a snapshot.** The snapshot carries full-precision HNSW, two `hnsw_rs` siblings and no codebook file, with
   cross-file BLAKE3 over those two only ([`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md) §5.1).
 - **No activation surface.** `/v1/rebuild?index=` accepts `memory_hnsw`,
   `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`, `all`,
@@ -75,7 +74,7 @@ re-export list returns nothing.
 
 ## 3. Parameters
 
-`PqParams::default_v1()`:
+Default product quantization parameters
 
 | Field | Default | Validated range | Notes |
 |---|---|---|---|
@@ -179,8 +178,7 @@ sequencing is committed:
 2. A codebook and `SdcTable` carried on the published generation, so a reader
    observing a new graph observes the matching quantiser in the same
    `ArcSwap::store`.
-3. A codebook field in the snapshot wrapper and a `format_version` bump, since
-   version 3 states there is no codebook sibling.
+3. A typed codebook field in the snapshot wrapper, with an integrity check for the codebook.
 4. A rebuild target that trains and re-encodes a corpus, reachable from
    `/v1/rebuild?index=`.
 5. A recall evaluation. Nothing measures recall today, so there is no baseline

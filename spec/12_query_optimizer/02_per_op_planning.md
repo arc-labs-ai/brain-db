@@ -34,8 +34,7 @@ Routing depends on the request's `scope`:
 
 - **`Space` (the default)** — one shard, resolved by `shard_for_space`: an
   operator override pin if one exists, otherwise `BLAKE3(space_id) % shard_count`.
-  A space's data lives on exactly one shard; multi-shard spaces are deferred
-  past v1, so there is no extras list to chain.
+  A space's data lives on exactly one shard.
 - **`Namespace`** — fan out to **every** shard. Each shard widens its scope
   filter from `(namespace, space)` to `namespace_id` alone, and the merged pool
   is shaped once rather than per shard. The fan-out spans every space in the
@@ -340,7 +339,7 @@ fn resolve_shard(space_id: SpaceId) -> ShardId {
 }
 ```
 
-Multi-shard spaces are deferred past v1: a space's data lives on exactly one shard, so there is no per-encode shard selection.
+A space's data lives on exactly one shard.
 
 ### 3. The encode plan structure
 
@@ -510,10 +509,7 @@ For very large texts (~1 MB), the plan size is dominated by the text itself (pas
 
 #### 14.1 Re-embedding
 
-There is no `MIGRATE_OF` field and no migration-flavoured ENCODE: the symbol
-does not exist in the tree. A model migration is not expressed as a request on
-this path. See [07. Migration](../07_embedding/06_migration.md) for how a
-re-embed is actually driven.
+Changing the bound model requires a [store reset and ingest](../07_embedding/06_model_cutover.md).
 
 #### 14.2 Bulk encode
 

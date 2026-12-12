@@ -165,7 +165,7 @@ impl ConfidenceSweepWorker {
         Self {
             config,
             knobs: ConfidenceSweepKnobs::default(),
-            confidence_config: ConfidenceConfig::default_v1(),
+            confidence_config: ConfidenceConfig::default(),
             stores,
             metrics: None,
             cursor: Mutex::new(None),
@@ -725,7 +725,7 @@ mod tests {
         // uses `exp(-age / half_life)` — at age =
         // one half-life the decay factor is `1/e ≈ 0.3679`, not 0.5.
         // Confirm both the published number and the formula shape.
-        let cfg = ConfidenceConfig::default_v1();
+        let cfg = ConfidenceConfig::default();
         let one_year_secs: u64 = 365 * 86_400;
         let d = decay(one_year_secs, StatementKind::Fact, &cfg);
         let expected = (-1.0_f32).exp();
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn decay_function_preference_half_life_at_60_days() {
-        let cfg = ConfidenceConfig::default_v1();
+        let cfg = ConfidenceConfig::default();
         let sixty_days_secs: u64 = 60 * 86_400;
         let d = decay(sixty_days_secs, StatementKind::Preference, &cfg);
         let expected = (-1.0_f32).exp();
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn decay_function_event_no_decay() {
-        let cfg = ConfidenceConfig::default_v1();
+        let cfg = ConfidenceConfig::default();
         assert_eq!(decay(1_000_000, StatementKind::Event, &cfg), 1.0);
         assert_eq!(decay(5 * 365 * 86_400, StatementKind::Event, &cfg), 1.0,);
     }
@@ -760,7 +760,7 @@ mod tests {
     fn noisy_or_aggregation_two_evidence_combines() {
         // Two Event-kind evidence rows at c=0.7 and c=0.8, no decay →
         // 1 - (1-0.7)*(1-0.8) = 1 - 0.3 * 0.2 = 0.94.
-        let cfg = ConfidenceConfig::default_v1();
+        let cfg = ConfidenceConfig::default();
         let now = ctx_now();
         let e = [evidence_entry(1, 0.7, now), evidence_entry(2, 0.8, now)];
         let r = aggregate_confidence(&e, now, StatementKind::Event, &cfg);
@@ -859,7 +859,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
         let _statement_hnsw = Arc::new(RwLock::new(
-            StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
+            StatementHnswIndex::new(StatementHnswParams::default()).unwrap(),
         ));
         let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
         // The store the sweep reaches, not the shard store.

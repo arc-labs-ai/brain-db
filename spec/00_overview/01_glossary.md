@@ -53,7 +53,7 @@ The same glossary is also hosted in [`../01_architecture/08_glossary.md`](../01_
 
 **Decay.** The background process that exponentially lowers salience over time, modeling the Ebbinghaus forgetting curve. It is recomputed as a closed form from the memory's immutable initial salience and creation time, so it is idempotent and restart-safe. It clamps at a floor and **never removes anything**: a decayed memory stays queryable at the floor indefinitely.
 
-**Edge.** A directed, typed link between two memories. Eight edge types in v1: `CAUSED`, `FOLLOWED_BY`, `DERIVED_FROM`, `SIMILAR_TO`, `CONTRADICTS`, `SUPPORTS`, `REFERENCES`, `PART_OF`.
+**Edge.** A directed, typed link between two memories. Eight edge types: `CAUSED`, `FOLLOWED_BY`, `DERIVED_FROM`, `SIMILAR_TO`, `CONTRADICTS`, `SUPPORTS`, `REFERENCES`, `PART_OF`.
 
 **Embedding.** The act of converting text to a vector. The result is a 384-dim `f32` vector (for `bge-small-en-v1.5`). Brain owns embedding; clients send text, vectors are internal.
 
@@ -89,7 +89,7 @@ The same glossary is also hosted in [`../01_architecture/08_glossary.md`](../01_
 
 **Metadata store.** The redb-backed B-tree holding non-vector memory data: salience, session, timestamps, edge lists, sessions. Per-shard. See [10. Metadata + Graph Store](../10_metadata/00_purpose.md).
 
-**Model fingerprint.** A 16-byte BLAKE3-derived identifier for an embedding model. Tagged on every memory; used to detect cross-model query attempts and to guide model migration.
+**Model fingerprint.** A 16-byte BLAKE3-derived identifier for an embedding model. Tagged on every memory; used to detect cross-model query attempts.
 
 **Namespace.** The tenant boundary — an organization, product, or environment. Resolved from the API key at AUTH and interned to a `NamespaceId` (`u32`). A hard wall: nothing, including `act_as`, reads or writes across it.
 

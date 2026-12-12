@@ -45,7 +45,6 @@ pub struct PatternExtractor {
     id: ExtractorId,
     name: String,
     target: ExtractorTarget,
-    extractor_version: u32,
     patterns: Vec<CompiledRegex>,
     confidence: f32,
 }
@@ -58,7 +57,6 @@ impl PatternExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         patterns: &[String],
         confidence: f32,
     ) -> Result<Self, ExtractorError> {
@@ -81,7 +79,6 @@ impl PatternExtractor {
             id,
             name,
             target,
-            extractor_version,
             patterns: compiled,
             confidence,
         })
@@ -123,19 +120,17 @@ impl PatternExtractor {
                     end,
                     confidence: self.confidence,
                     extractor_id: id_raw,
-                    extractor_version: self.extractor_version,
                 }))
             }
             ExtractorTarget::Statement { kind } => {
                 Some(ExtractedItem::StatementMention(StatementMention {
                     kind: statement_kind_byte(*kind),
                     subject_text: None,
-                    // Predicate qname inference is out of v1 scope.
+                    // Pattern statements leave the predicate qname unset.
                     predicate_qname: String::new(),
                     object_text: Some(text),
                     confidence: self.confidence,
                     extractor_id: id_raw,
-                    extractor_version: self.extractor_version,
                     // Pattern extractor can't infer statefulness — schemaless
                     // pattern matches default to cumulative.
                     is_stateful: false,
@@ -161,7 +156,6 @@ impl PatternExtractor {
                     end,
                     confidence: self.confidence,
                     extractor_id: id_raw,
-                    extractor_version: self.extractor_version,
                 }))
             }
         }
@@ -179,10 +173,6 @@ impl Extractor for PatternExtractor {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn extractor_version(&self) -> u32 {
-        self.extractor_version
     }
 
     fn run<'a>(&'a self, ctx: &'a ExtractionContext<'a>, mem: &'a Memory) -> ExtractionFuture<'a> {
@@ -205,7 +195,6 @@ impl Extractor for PatternExtractor {
                             object_text: g2.as_str().to_string(),
                             confidence: self.confidence,
                             extractor_id: self.id.raw(),
-                            extractor_version: self.extractor_version,
                         }));
                         continue;
                     }
@@ -275,7 +264,6 @@ mod tests {
             ExtractorId::from(7),
             "test:pat".into(),
             target,
-            1,
             &raw,
             confidence,
         )
@@ -331,7 +319,6 @@ mod tests {
             ExtractorId::from(1),
             "bad".into(),
             entity_target(),
-            1,
             &[r"[a-".into()],
             0.5,
         )
@@ -362,7 +349,6 @@ mod tests {
             ExtractorId::from(1),
             "empty".into(),
             entity_target(),
-            1,
             &[],
             0.5,
         )
@@ -482,7 +468,6 @@ mod tests {
             panic!()
         };
         assert_eq!(m.extractor_id, 7);
-        assert_eq!(m.extractor_version, 1);
     }
 
     #[test]

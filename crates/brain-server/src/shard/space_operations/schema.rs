@@ -5,7 +5,7 @@
 //! them the whole schema, and a drop removes one declared predicate or
 //! relation type. Each change creates the space's next schema version and is
 //! one `SpaceSchema` WAL record, durable before the answer. The record carries
-//! the validated declarations and the validator version that accepted them;
+//! the validated declarations;
 //! replay applies them and never re-reads schema text.
 //!
 //! A document is parsed and its namespace bound to the caller's before the
@@ -65,7 +65,7 @@ use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError
 use super::{now_unix_nanos, require_scope, SpaceOperations};
 
 /// The domain separation of a schema request's digest.
-const DIGEST_CONTEXT: &str = "brain-db space schema request 2026-12-09 v1";
+const DIGEST_CONTEXT: &str = "brain-db space schema request";
 
 /// The entity type name a relation endpoint uses to admit any type.
 const ANY_ENTITY_TYPE: &str = "Any";
@@ -176,8 +176,6 @@ impl Answered {
                 namespace,
                 schema_version: version,
                 validation_errors: Vec::new(),
-                backward_compatible: true,
-                migration_summary_blob: Vec::new(),
             }),
             AnswerKind::Validate => ResponseBody::SchemaValidate(SchemaValidateResponse {
                 namespace,
@@ -234,8 +232,6 @@ fn rejected(
             namespace,
             schema_version: 0,
             validation_errors,
-            backward_compatible: true,
-            migration_summary_blob: Vec::new(),
         }),
         DocumentRequest::Validate => ResponseBody::SchemaValidate(SchemaValidateResponse {
             namespace,

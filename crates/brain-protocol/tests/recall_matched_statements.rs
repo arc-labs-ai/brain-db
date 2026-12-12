@@ -5,7 +5,6 @@ use brain_protocol::{
     RetrieverNameWire, ShapeDispositionWire,
 };
 use ciborium::Value;
-use serde_repr::Deserialize_repr;
 
 fn hit(memory_id: u128) -> MemoryResult {
     MemoryResult {
@@ -127,7 +126,6 @@ fn retriever_numeric_values_are_stable() {
         (RetrieverNameWire::Lexical, &[0x01]),
         (RetrieverNameWire::Graph, &[0x02]),
         (RetrieverNameWire::Statement, &[0x03]),
-        (RetrieverNameWire::Unknown, &[0x18, 0xff]),
     ] {
         let mut bytes = Vec::new();
         ciborium::into_writer(&variant, &mut bytes).expect("encode retriever");
@@ -140,24 +138,8 @@ fn retriever_numeric_values_are_stable() {
 }
 
 #[test]
-fn old_reader_decodes_statement_as_unknown() {
-    #[derive(Debug, PartialEq, Deserialize_repr)]
-    #[repr(u8)]
-    enum OldRetriever {
-        Semantic = 0,
-        Lexical = 1,
-        Graph = 2,
-        #[serde(other)]
-        Unknown = 255,
+fn retriever_decode_refuses_unknown_discriminants() {
+    for bytes in [[0x18, 0xfe], [0x18, 0xff]] {
+        assert!(ciborium::from_reader::<RetrieverNameWire, _>(&bytes[..]).is_err());
     }
-
-    let decoded: OldRetriever = ciborium::from_reader(&[0x03][..]).expect("old reader decodes 3");
-    assert_eq!(decoded, OldRetriever::Unknown);
-}
-
-#[test]
-fn current_reader_decodes_unfamiliar_retriever_as_unknown() {
-    let decoded: RetrieverNameWire =
-        ciborium::from_reader(&[0x18, 0xfe][..]).expect("current reader decodes 254");
-    assert_eq!(decoded, RetrieverNameWire::Unknown);
 }

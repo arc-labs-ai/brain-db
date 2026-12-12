@@ -1332,17 +1332,7 @@ impl super::PhaseReplay for MetadataDb {
             // recovery driver already drops on its
             // `FLAG_SUBSCRIBE_EVENT` before the sink sees it.
             WalRecordKind::Audit | WalRecordKind::StageCompleted => self.bump_next_lsn(lsn),
-            // A PHASE BODY THIS BUILD DOES NOT REPLAY IS A REFUSAL.
-            //
-            // The alternative — advance `next_lsn` and move on — is
-            // the defect this arm exists to close: a record that
-            // moves a claim's currency, skipped in silence, restores
-            // a claim to a state an operator deliberately left. A
-            // boot that stops is recoverable; a boot that silently
-            // disagrees with the log is not. There is no
-            // dual-read and no unknown-kind tolerance: the kind set
-            // is the format, and the format is versioned by
-            // `WAL_SEGMENT_FORMAT_VERSION`.
+            // Every phase body must have an explicit replay policy.
             other => Err(MetadataSinkError::Corruption(format!(
                 "WAL record kind {other:?} (0x{:02X}) at LSN {lsn} carries a phase body \
                  this build does not replay; skipping it would lose whatever state it moved",
@@ -3840,7 +3830,7 @@ mod tests {
             drops: Vec::new(),
         });
         db.apply_schema_update(15, &body).unwrap();
-        // Re-replay: skip-if-(namespace,version)-exists — must NOT mint v2.
+        // Replaying the same upload preserves its schema revision.
         db.apply_schema_update(15, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -4085,7 +4075,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
 
-        // v1 — UPLOAD two predicates (DSL blob, additive).
+        // UPLOAD two predicates (DSL blob, additive).
         let v1_src = "\
 namespace acme
 define predicate likes {
@@ -4099,7 +4089,7 @@ define predicate dislikes {
     stateful: true
 }
 ";
-        let v1 = encode_schema_update(&SchemaUpdateBody {
+        let upload = encode_schema_update(&SchemaUpdateBody {
             namespace: "acme".into(),
             version: 1,
             space: crate::tables::scope::SPACE_BASE,
@@ -4108,7 +4098,7 @@ define predicate dislikes {
             replace_all: false,
             drops: Vec::new(),
         });
-        db.apply_schema_update(10, &v1).unwrap();
+        db.apply_schema_update(10, &upload).unwrap();
         {
             let rtxn = db.read_txn().unwrap();
             assert_eq!(
@@ -4127,7 +4117,7 @@ define predicate dislikes {
             );
         }
 
-        // v2 — DROP predicate `likes`. The narrowed document (item removed,
+        // DROP predicate `likes`. The narrowed document (item removed,
         // source cleared) rides the WAL body as serde_json; the `drops` delta
         // removes the typed-graph row. This is exactly what the live handler
         // submits.
@@ -4136,7 +4126,7 @@ define predicate dislikes {
             .items
             .retain(|it| !matches!(it, SchemaItem::Predicate(p) if p.name == "likes"));
         narrowed.source = None;
-        let v2 = encode_schema_update(&SchemaUpdateBody {
+        let drop_predicate = encode_schema_update(&SchemaUpdateBody {
             namespace: "acme".into(),
             version: 2,
             space: crate::tables::scope::SPACE_BASE,
@@ -4148,7 +4138,7 @@ define predicate dislikes {
                 name: "likes".into(),
             }],
         });
-        db.apply_schema_update(11, &v2).unwrap();
+        db.apply_schema_update(11, &drop_predicate).unwrap();
         {
             let rtxn = db.read_txn().unwrap();
             assert_eq!(
@@ -4169,7 +4159,7 @@ define predicate dislikes {
             );
         }
 
-        // v3 — REPLACE the whole namespace (DSL blob + replace_all).
+        // REPLACE the whole namespace (DSL blob + replace_all).
         let v3_src = "\
 namespace acme
 define predicate admires {
@@ -4178,7 +4168,7 @@ define predicate admires {
     stateful: true
 }
 ";
-        let v3 = encode_schema_update(&SchemaUpdateBody {
+        let replace_all = encode_schema_update(&SchemaUpdateBody {
             namespace: "acme".into(),
             version: 3,
             space: crate::tables::scope::SPACE_BASE,
@@ -4187,7 +4177,7 @@ define predicate admires {
             replace_all: true,
             drops: Vec::new(),
         });
-        db.apply_schema_update(12, &v3).unwrap();
+        db.apply_schema_update(12, &replace_all).unwrap();
         {
             let rtxn = db.read_txn().unwrap();
             assert_eq!(
@@ -4211,7 +4201,7 @@ define predicate admires {
         // Re-replay the whole sequence (crash after commit, before the LSN
         // advanced): the skip-if-(namespace,version)-exists guard makes each
         // replay a no-op, so the final state is unchanged.
-        for (lsn, body) in [(10u64, &v1), (11, &v2), (12, &v3)] {
+        for (lsn, body) in [(10u64, &upload), (11, &drop_predicate), (12, &replace_all)] {
             db.apply_schema_update(lsn, body).unwrap();
         }
         let rtxn = db.read_txn().unwrap();

@@ -1077,7 +1077,6 @@ mod tests {
             end: text.len(),
             confidence,
             extractor_id: 1,
-            extractor_version: 1,
         })
     }
 
@@ -1094,7 +1093,7 @@ mod tests {
             object_text: Some(object.into()),
             confidence,
             extractor_id: 2,
-            extractor_version: 1,
+
             is_stateful: false,
             subject_is_memory: false,
             object_is_entity: false,
@@ -1155,7 +1154,6 @@ mod tests {
                 object_text: "Bob Smith".into(),
                 confidence: 0.7,
                 extractor_id: 3,
-                extractor_version: 1,
             }),
         ];
         let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
@@ -1661,7 +1659,6 @@ mod tests {
                     object_text: "Platform".into(),
                     confidence: 0.7,
                     extractor_id: 3,
-                    extractor_version: 1,
                 }),
             ];
             let graph = plan_space_graph(&input(subject()), &items, &roles()).into_graph();

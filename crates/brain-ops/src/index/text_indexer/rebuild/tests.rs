@@ -506,7 +506,7 @@ fn atomic_swap_leaves_no_stale_dirs() {
     let live = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
         .expect("a lexical directory");
     assert!(live.is_dir());
-    assert!(!path_with_suffix(&live, ".old").exists());
+    assert!(!path_with_suffix(&live, ".backup").exists());
     assert!(!path_with_suffix(&live, ".rebuild").exists());
 }
 
@@ -637,7 +637,7 @@ fn rebuild_statements_reads_only_the_space_rows() {
 // `brain_metadata::tables::statement::confidence_bucket`, 0..=10). A
 // confidence-1.0 statement must land in bucket 10 in the rebuilt index, so
 // a `confidence_bucket: 10` lexical filter matches it — not bucket 9 as the
-// old divergent `.min(9)` produced.
+// backup divergent `.min(9)` produced.
 fn count_bucket_hits(index: &Index, bucket: u64) -> usize {
     use tantivy::query::TermQuery;
     use tantivy::schema::IndexRecordOption;
@@ -700,6 +700,6 @@ fn rebuild_confidence_one_lands_in_bucket_ten_matching_live() {
     assert_eq!(
         count_bucket_hits(index, 9),
         0,
-        "confidence 1.0 must NOT land in bucket 9 (the old divergent behaviour)",
+        "confidence 1.0 must NOT land in bucket 9 (the backup divergent behaviour)",
     );
 }

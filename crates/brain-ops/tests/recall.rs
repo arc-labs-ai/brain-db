@@ -332,7 +332,7 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
         );
         assert_eq!(
             top.last_accessed_at_unix_nanos, top.created_at_unix_nanos,
-            "v1: last_accessed mirrors created_at"
+            "last_accessed mirrors created_at"
         );
         assert!(top.edges.is_none());
         // A plain ENCODE supplies no event time, so the echoed field is

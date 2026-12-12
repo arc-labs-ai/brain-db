@@ -198,7 +198,7 @@ mod tests {
             .unwrap();
             let req = LlmCacheRequest {
                 extractor_id: 1,
-                extractor_version: 1,
+
                 model_id: 7,
                 content: b"input",
             };

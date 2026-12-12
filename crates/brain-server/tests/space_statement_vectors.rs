@@ -83,13 +83,8 @@ async fn retract(server: &Server, id: [u8; 16]) {
         .expect("connect currency editor");
     let hello = RequestBody::Hello(HelloPayload {
         client_id: "statement-vector-currency-editor".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: false,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: false },
     });
     let auth = RequestBody::Auth(AuthPayload {
         method: AuthMethod::Token,

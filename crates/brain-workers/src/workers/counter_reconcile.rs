@@ -1518,6 +1518,10 @@ mod tests {
                 .shutdown
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 2);
+            let txn = fx.metadata.read_txn().unwrap();
+            assert_eq!(counter_reconcile_cursor::read(&txn).unwrap(), None);
+            drop(txn);
+            assert_eq!(do_reconcile_cycle(&worker, &fx.ctx).await.unwrap(), 0);
         });
     }
 

@@ -10,7 +10,6 @@
 //!   `parse_schema` + `validate` + [`schema_active`] (for the
 //!   would-be-next version hint).
 //!
-//! Migration-time compatibility checks are out of scope.
 
 use brain_protocol::schema::{DeclaredContext, Schema, SchemaItem, ValidatedSchema};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
@@ -19,7 +18,7 @@ use super::apply::{apply_schema_definitions, SchemaApplyError};
 use super::predicate::PredicateOpError;
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::schema_version::{
-    SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE, VALIDATOR_VERSION,
+    SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE,
 };
 use crate::tables::scope::{space_chain, DeclScope};
 
@@ -332,7 +331,6 @@ pub fn schema_upload_with_mode(
         uploaded_at_unix_nanos: now_unix_nanos,
         source,
         source_text: schema.source.clone(),
-        validator_version: VALIDATOR_VERSION,
     };
 
     {
@@ -347,18 +345,6 @@ pub fn schema_upload_with_mode(
     // Fan out new + changed definitions into the existing
     // entity_type / predicate / relation_type intern paths.
     apply_schema_definitions(wtxn, validated, space, new_version, now_unix_nanos)?;
-
-    // The OUTSIDE_ACTIVE_SCHEMA flag-sweep runs **outside** this
-    // wtxn — the writer's post-commit fan-out enqueues a
-    // `SchemaFlagSweepJob` to the SchemaMigrationWorker, which opens
-    // its own wtxn against the just-committed schema state. Doing the
-    // sweep inline would couple SCHEMA_UPLOAD ack latency to a full
-    // STATEMENTS_TABLE scan; moving it post-commit keeps the upload
-    // commit bounded while the worker catches up within the next tick.
-
-    // `namespace` was cloned above to construct the row; suppress the
-    // unused-binding lint now that the inline sweep is gone.
-    let _ = namespace;
 
     Ok(new_version)
 }
@@ -845,7 +831,6 @@ mod tests {
                 uploaded_at_unix_nanos: 0,
                 source,
                 source_text: None,
-                validator_version: VALIDATOR_VERSION,
             };
             let mut versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE).unwrap();
             versions.insert(&("acme", SPACE_BASE, 1), &row).unwrap();
@@ -893,23 +878,23 @@ mod tests {
     fn versions_count_per_scope_not_per_namespace() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        assert_eq!(up_at(&db, &acme_schema_v1(), SPACE_BASE), 1);
-        assert_eq!(up_at(&db, &acme_schema_v1(), SPACE_BASE), 2);
+        assert_eq!(up_at(&db, &initial_acme_schema(), SPACE_BASE), 1);
+        assert_eq!(up_at(&db, &initial_acme_schema(), SPACE_BASE), 2);
         // A space's first document is version 1, not 3: the number has to
         // identify a document within its own scope for the WAL's
         // (namespace, space, version) key to mean anything.
-        assert_eq!(up_at(&db, &acme_schema_v1(), SP_A), 1);
-        assert_eq!(up_at(&db, &acme_schema_v1(), SP_A), 2);
-        assert_eq!(up_at(&db, &acme_schema_v1(), SP_B), 1);
+        assert_eq!(up_at(&db, &initial_acme_schema(), SP_A), 1);
+        assert_eq!(up_at(&db, &initial_acme_schema(), SP_A), 2);
+        assert_eq!(up_at(&db, &initial_acme_schema(), SP_B), 1);
     }
 
     #[test]
     fn two_spaces_do_not_overwrite_each_others_active_pointer() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        up_at(&db, &acme_schema_v1(), SPACE_BASE);
-        up_at(&db, &acme_schema_v1(), SP_A);
-        up_at(&db, &acme_schema_v1(), SP_A);
+        up_at(&db, &initial_acme_schema(), SPACE_BASE);
+        up_at(&db, &initial_acme_schema(), SP_A);
+        up_at(&db, &initial_acme_schema(), SP_A);
 
         let rtxn = db.begin_read().unwrap();
         assert_eq!(
@@ -928,7 +913,7 @@ mod tests {
     fn a_space_without_a_document_falls_back_to_the_namespace() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        up_at(&db, &initial_acme_schema(), SPACE_BASE);
         let rtxn = db.begin_read().unwrap();
         assert_eq!(
             schema_active(&rtxn, DeclScope::space("acme", SP_B)).unwrap(),
@@ -943,7 +928,7 @@ mod tests {
     fn an_exact_get_does_not_confuse_a_spaces_version_with_the_bases() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        up_at(&db, &initial_acme_schema(), SPACE_BASE);
 
         let rtxn = db.begin_read().unwrap();
         assert!(
@@ -967,9 +952,9 @@ mod tests {
     fn a_history_listing_stays_within_its_scope() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        up_at(&db, &acme_schema_v1(), SPACE_BASE);
-        up_at(&db, &acme_schema_v1(), SPACE_BASE);
-        up_at(&db, &acme_schema_v1(), SP_A);
+        up_at(&db, &initial_acme_schema(), SPACE_BASE);
+        up_at(&db, &initial_acme_schema(), SPACE_BASE);
+        up_at(&db, &initial_acme_schema(), SP_A);
 
         let rtxn = db.begin_read().unwrap();
         assert_eq!(
@@ -995,15 +980,15 @@ mod tests {
     fn namespaces_are_listed_once_however_many_scopes_they_use() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        up_at(&db, &acme_schema_v1(), SPACE_BASE);
-        up_at(&db, &acme_schema_v1(), SP_A);
-        up_at(&db, &acme_schema_v1(), SP_B);
+        up_at(&db, &initial_acme_schema(), SPACE_BASE);
+        up_at(&db, &initial_acme_schema(), SP_A);
+        up_at(&db, &initial_acme_schema(), SP_B);
 
         let rtxn = db.begin_read().unwrap();
         assert_eq!(schema_namespaces(&rtxn).unwrap(), vec!["acme".to_string()]);
     }
 
-    fn acme_schema_v1() -> ValidatedSchema {
+    fn initial_acme_schema() -> ValidatedSchema {
         validated(
             "
             namespace acme
@@ -1012,7 +997,7 @@ mod tests {
         )
     }
 
-    fn acme_schema_v2() -> ValidatedSchema {
+    fn extended_acme_schema() -> ValidatedSchema {
         validated(
             "
             namespace acme
@@ -1038,7 +1023,7 @@ mod tests {
         let wtxn = db.begin_write().unwrap();
         let v = schema_upload(
             &wtxn,
-            &acme_schema_v1(),
+            &initial_acme_schema(),
             crate::tables::scope::SPACE_BASE,
             1_700_000_000_000_000_000,
         )
@@ -1064,7 +1049,7 @@ mod tests {
             let wtxn = db.begin_write().unwrap();
             schema_upload(
                 &wtxn,
-                &acme_schema_v1(),
+                &initial_acme_schema(),
                 crate::tables::scope::SPACE_BASE,
                 1,
             )
@@ -1075,7 +1060,7 @@ mod tests {
             let wtxn = db.begin_write().unwrap();
             let v = schema_upload(
                 &wtxn,
-                &acme_schema_v2(),
+                &extended_acme_schema(),
                 crate::tables::scope::SPACE_BASE,
                 2,
             )
@@ -1114,7 +1099,10 @@ mod tests {
     fn schema_list_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        for (i, s) in [acme_schema_v1(), acme_schema_v2()].iter().enumerate() {
+        for (i, s) in [initial_acme_schema(), extended_acme_schema()]
+            .iter()
+            .enumerate()
+        {
             let wtxn = db.begin_write().unwrap();
             schema_upload(&wtxn, s, crate::tables::scope::SPACE_BASE, i as u64).unwrap();
             wtxn.commit().unwrap();
@@ -1130,7 +1118,7 @@ mod tests {
     fn namespaces_are_independent() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
-        for s in [acme_schema_v1(), acme_schema_v2(), crm_schema()] {
+        for s in [initial_acme_schema(), extended_acme_schema(), crm_schema()] {
             let wtxn = db.begin_write().unwrap();
             schema_upload(&wtxn, &s, crate::tables::scope::SPACE_BASE, 1).unwrap();
             wtxn.commit().unwrap();
@@ -1157,7 +1145,7 @@ mod tests {
             let wtxn = crate::StatementWriteTransaction::begin(&db, None).unwrap();
             schema_upload(
                 &wtxn,
-                &acme_schema_v1(),
+                &initial_acme_schema(),
                 crate::tables::scope::SPACE_BASE,
                 1,
             )
@@ -1173,177 +1161,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_upload_does_not_run_inline_flag_sweep() {
-        // The OUTSIDE_ACTIVE_SCHEMA flag-sweep is post-commit work
-        // owned by the SchemaMigrationWorker — `schema_upload` must
-        // never mutate flags inside its own wtxn. This test pins that
-        // contract: a pre-existing statement against an
-        // open-vocabulary predicate stays clean immediately after
-        // `schema_upload` commits a schema that doesn't declare its
-        // predicate. The worker (driven by the writer's post-commit
-        // enqueue) is what eventually sets the flag.
-        use crate::schema::apply::flag_statements_outside_schema;
-        use crate::schema::predicate::{predicate_intern_or_get, predicates_active_for_schema};
-        use crate::statement::crud::statement_create;
-        use crate::tables::statement::{statement_flags, OpenStatementRows};
-        use brain_core::{EntityId, ExtractorId, MemoryId, SessionId, StatementId, StatementKind};
-        use brain_core::{
-            EvidenceEntry, EvidenceRef, Statement, StatementObject, StatementValue, SubjectRef,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        // Use the seeded wrapper so EntityTypeId(1) (Person) exists.
-        let md = crate::MetadataDb::open(dir.path().join("test.redb")).unwrap();
-        let db = md.db();
-
-        // Pre-existing schemaless world: intern two predicates and
-        // write a statement for each.
-        let subject = EntityId::new();
-        let (sid_inside, sid_outside) = {
-            let wtxn = crate::StatementWriteTransaction::begin(db, None).unwrap();
-            // Ensure the subject exists.
-            use crate::entity::ops::entity_put_named;
-            use brain_core::Entity;
-            let now = 0u64;
-            entity_put_named(
-                &wtxn,
-                &crate::tables::entity_mention::fixture_entity_keys(),
-                test_scope(),
-                &Entity::new_active(
-                    subject,
-                    brain_core::EntityTypeId(1),
-                    "anchor".into(),
-                    "anchor".into(),
-                    now,
-                ),
-                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
-                brain_core::MemoryId::from_raw(1),
-                now,
-            )
-            .unwrap();
-
-            let p_in =
-                predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "prefers", 0, 0).unwrap();
-            let p_out =
-                predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "ghost", 0, 0).unwrap();
-            let evidence_memory =
-                seed_evidence_memory(&wtxn, MemoryId::pack(1, SessionId::DEFAULT.into(), 0));
-            let mk_stmt = |pid| {
-                let id = StatementId::new();
-                let evidence_entry = EvidenceEntry::from_parts(
-                    evidence_memory,
-                    brain_core::SourceGroup::from_group_id(1),
-                    1.0,
-                    0,
-                    ExtractorId::default(),
-                );
-                Statement::new_root(
-                    id,
-                    StatementKind::Fact,
-                    SubjectRef::Entity(subject),
-                    pid,
-                    StatementObject::Value(StatementValue::Text("x".into())),
-                    brain_core::Polarity::Affirmed,
-                    brain_core::TrustTier::Observed,
-                    brain_core::WriterChannel::first_party(1),
-                    0.9,
-                    EvidenceRef::inline_from_slice(&[evidence_entry]),
-                    ExtractorId::default(),
-                    0,
-                    1,
-                )
-            };
-            let s_in = mk_stmt(p_in);
-            let s_out = mk_stmt(p_out);
-            let sid_in = statement_create(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &s_in,
-                0,
-            )
-            .unwrap();
-            let sid_out = statement_create(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &s_out,
-                0,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            (sid_in, sid_out)
-        };
-
-        // Upload a schema that declares only `prefers`. Immediately
-        // after commit, NEITHER row should be flagged — the worker
-        // hasn't run yet.
-        {
-            let wtxn = db.begin_write().unwrap();
-            schema_upload(
-                &wtxn,
-                &acme_schema_v2(),
-                crate::tables::scope::SPACE_BASE,
-                0,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let rtxn = db.begin_read().unwrap();
-            let t = rtxn.open_statement_rows().unwrap();
-            let inside_pre = t.get(&sid_inside.to_bytes()).unwrap().unwrap().value();
-            let outside_pre = t.get(&sid_outside.to_bytes()).unwrap().unwrap().value();
-            assert!(
-                !inside_pre.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA),
-                "in-vocab row must not be flagged inline: flags={:#b}",
-                inside_pre.flags,
-            );
-            assert!(
-                !outside_pre.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA),
-                "out-of-vocab row must not be flagged inline either — the sweep is post-commit: flags={:#b}",
-                outside_pre.flags,
-            );
-        }
-
-        // Now drive the sweep directly (mirroring what the worker
-        // does on its next tick). The contract: in-vocab stays clean,
-        // out-of-vocab gains the flag.
-        let active = {
-            let rtxn = db.begin_read().unwrap();
-            predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap()
-        };
-        {
-            let wtxn = crate::StatementWriteTransaction::begin(db, None).unwrap();
-            flag_statements_outside_schema(&wtxn, "acme", &active).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_statement_rows().unwrap();
-        let inside = t.get(&sid_inside.to_bytes()).unwrap().unwrap().value();
-        let outside = t.get(&sid_outside.to_bytes()).unwrap().unwrap().value();
-        assert!(
-            !inside.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA),
-            "in-vocabulary statement must not be flagged post-sweep: flags={:#b}",
-            inside.flags,
-        );
-        assert!(
-            outside.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA),
-            "out-of-vocabulary statement must be flagged post-sweep: flags={:#b}",
-            outside.flags,
-        );
-    }
-
-    #[test]
     fn schema_active_row_returns_full_row() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let wtxn = db.begin_write().unwrap();
         schema_upload(
             &wtxn,
-            &acme_schema_v2(),
+            &extended_acme_schema(),
             crate::tables::scope::SPACE_BASE,
             42,
         )
@@ -1357,7 +1181,6 @@ mod tests {
         assert_eq!(row.version, 1);
         assert_eq!(row.namespace, "acme");
         assert_eq!(row.uploaded_at_unix_nanos, 42);
-        assert_eq!(row.validator_version, VALIDATOR_VERSION);
         assert!(row.source_text.is_some());
         // Source is JSON; decode round-trips.
         let decoded: brain_protocol::schema::Schema = serde_json::from_slice(&row.source).unwrap();

@@ -62,8 +62,8 @@ pub const CONSOLIDATED_HALF_LIFE_DAYS: f64 = 90.0;
 
 const NANOS_PER_DAY: f64 = 86_400.0 * 1_000_000_000.0;
 
-const IMPLICIT_REQUEST_DOMAIN: &[u8] = b"brain:space-usage-implicit:v1";
-const IMPLICIT_DIGEST_DOMAIN: &[u8] = b"brain:space-usage-implicit-digest:v1";
+const IMPLICIT_REQUEST_DOMAIN: &[u8] = b"brain:space-usage-implicit";
+const IMPLICIT_DIGEST_DOMAIN: &[u8] = b"brain:space-usage-implicit-digest";
 
 /// The usage row for one memory of a space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

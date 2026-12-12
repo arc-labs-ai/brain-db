@@ -29,7 +29,7 @@ If HNSW returns the perfect set: recall = 1.0. If it misses 2 out of 10: recall 
 | Recall@100 | ≥ 0.90 |
 | Recall@1 | ≥ 0.97 (top-1 should almost always be correct) |
 
-These are benchmark-time targets, verified by measuring against an exhaustive baseline during a benchmark run. They are **advisory for v1.0** — [`06_complete_acceptance.md`](06_complete_acceptance.md) locks on the functional and operational criteria, not on these.
+These are benchmark-time targets, verified by measuring against an exhaustive baseline during a benchmark run. They are **advisory** — [`06_complete_acceptance.md`](06_complete_acceptance.md) locks on the functional and operational criteria, not on these.
 
 ## 3. The conditions
 

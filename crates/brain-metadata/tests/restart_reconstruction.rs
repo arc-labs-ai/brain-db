@@ -21,12 +21,10 @@
 //!
 //! `recover()` applies WAL records to the store it is handed and commits them.
 //! A reopen of that same file is a CLEAN restart of a store that already holds
-//! the rows: it re-runs the schema gate, the sealed-format gate and the table
-//! materialisation, and it re-attaches a key source. So every class is asserted
+//! the rows through typed table admission and re-attaches a key source. So every class is asserted
 //! twice through one fixture — once on the store replay just wrote, and once on
 //! a handle opened fresh over the same bytes with the keys re-attached. The
-//! second pass is not a formality: a payload whose associated data no longer
-//! binds, or a format stamp that refuses at open, fails exactly there.
+//! second pass authenticates the stored payload with the re-attached keys.
 //!
 //! ## The store replay writes into IS the store a tenant read resolves
 //!
@@ -1388,8 +1386,7 @@ fn dropping_the_aid_cache_loses_nothing_the_engine_cannot_recompute() {
         .expect("a dropped cache reopens cold, never refuses");
     assert!(
         aids.is_empty().expect("len"),
-        "an absent aid cache is a COLD CACHE: created empty, not migrated and \
-         not refused",
+        "an absent aid cache opens empty",
     );
     let rtxn = aids.read_txn().expect("aid read txn");
     assert!(
@@ -1428,7 +1425,7 @@ fn dropping_the_aid_cache_loses_nothing_the_engine_cannot_recompute() {
 /// record left behind by a per-memory delete is the same defect as a record
 /// left behind by a file drop, only narrower and quieter: the vectors are
 /// gone, the gate still answers "already generated", and the memory holds no
-/// aids until its text, its neighborhood or the extractor version moves.
+/// aids until its text or neighborhood changes.
 ///
 /// Asserted against `hype_vectors_delete_memory`, the one function erasure
 /// phase 1, a space purge, `FORGET` and slot reclaim all go through, so none of

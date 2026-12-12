@@ -1,6 +1,6 @@
 # 19.06 Combined Acceptance Gate
 
-**This file is the v1.0 gate** — [`../00_overview/00_index.md`](../00_overview/00_index.md) cites it as such, and the lock criterion is stated at the foot of this file: v1.0 locks on the **functional** and **operational** sections, which are hardware-independent and run in CI on any box. The **performance** section is advisory.
+**This file is the gate** — [`../00_overview/00_index.md`](../00_overview/00_index.md) cites it as such, and the lock criterion is stated at the foot of this file: release acceptance depends on the **functional** and **operational** sections, which are hardware-independent and run in CI on any box. The **performance** section is advisory.
 
 What "the typed graph is done" means, as concrete checks.
 
@@ -21,7 +21,7 @@ What "the typed graph is done" means, as concrete checks.
 - [ ] Upload schema with conflicting predicate kind: rejected.
 - [ ] Schema versions queryable by version_id.
 - [ ] Schema update with non-breaking change: accepted.
-- [ ] Schema update with breaking change: requires explicit migration flag.
+- [ ] Schema narrowing refuses an in-use declaration unless explicitly forced.
 
 ### Entity operations
 
@@ -97,19 +97,19 @@ What "the typed graph is done" means, as concrete checks.
 - [ ] Every statement has evidence list and extractor metadata.
 - [ ] FORGET cascade: statements depending on forgotten memory get evidence list updated; orphaned statements get tombstoned.
 - [ ] Confidence aggregation: matches the formula in the spec.
-- [ ] Schema-version flagging: statements from old schema are marked stale after schema update.
+- [ ] Schema classification: after a predicate leaves the active schema, statements using it remain queryable and report stale classification when requested.
 - [ ] Re-extraction: produces new statements supersession-chained from old.
 
 ## Performance acceptance
 
-> **v1.0 status — OPTIONAL / off the critical path.** The performance, throughput,
-> and storage-performance targets in this section are **advisory for v1.0**, not a
+> **Status — OPTIONAL / off the critical path.** The performance, throughput,
+> and storage-performance targets in this section are **advisory**, not a
 > lock gate. They require reference hardware (16-core x86_64, 64 GiB, NVMe) and a
-> quiet measured run that v1.0 deliberately does **not** block on. v1.0 is locked
+> quiet measurement run. Release acceptance depends
 > on the **functional** and **operational** correctness gates above and below —
 > which are hardware-independent and run in CI on any box. The numbers here stay
 > as engineering targets to measure post-lock; a miss is a tuning follow-up, never
-> a v1.0 blocker.
+> a blocker.
 >
 > This status is load-bearing for how every number below should be read. Each is a
 > **reference-hardware** figure. Several of them — the embedding-path latency and
@@ -131,7 +131,7 @@ Targets below assume the default text-input path, whose embed step is ~5–10 ms
 > `Dispatcher` trait exists partly so one can be added without re-spelling the
 > surface, but none is implemented. The GPU targets are retained as the
 > acceptance criteria that path must meet **when** it exists, and they are not
-> part of the v1.0 gate; a run cannot pass or fail them today. They are flagged
+> part of the gate; a run cannot pass or fail them today. They are flagged
 > here rather than deleted because the figures are the specification of that
 > work, and an unexercisable row left unflagged reads as an untested one.
 
@@ -236,7 +236,7 @@ The first and third items are *performance* items and carry the advisory status 
 - [ ] Restart recovery: WAL replays; all derived indexes rebuild or restore from checkpoint. The memory HNSW loads its snapshot and tail-replays from the arena, or rebuilds from the arena when no snapshot exists — the arena being, at that moment, the freshly-replayed image of every durable memory. Every other derived index rebuilds from redb (`crates/brain-server/src/shard/rebuild.rs:1-21`).
 - [ ] Index rebuild (administrative): `POST /v1/rebuild?index=<target>` rebuilds a chosen derived index while the shard keeps serving, and `POST /v1/rebuild-ann` is the memory-HNSW alias. A **runtime** rebuild reads redb, never the arena: the arena is written only by WAL recovery, so rebuilding from it would drop every memory encoded since the last restart (`crates/brain-server/src/shard/adapters.rs:179-193`).
 - [ ] Snapshot restore: `POST /v1/snapshots/<id>/restore?shard=N` with `{"confirm":true}`. It verifies the bundle without touching the data directory, then refuses with `409 Conflict` while the shard is live — restore places files and lets the next spawn recover, so it never swaps a running mmap (`crates/brain-server/src/admin/handlers/snapshot/restore.rs:1-16`).
-- [ ] Schema migration (declared): old extractors removed, new run, statements re-extracted.
+- [ ] Schema classification reflects the active predicate set on read and preserves query behavior.
 - [ ] Backfill: completes for 1M memories in bounded time; resumable on interrupt.
 - [ ] Metrics: the `brain_worker_*`, `brain_extractor_*`, `brain_retriever_*` and `brain_query_*` families emitted and consistent. Every metric carries the `brain_` prefix; a family without it is not Brain's.
 - [ ] Deferred metric families are absent rather than wrong: `brain_hnsw_recall_estimate`, `brain_hnsw_search_visits`, `brain_embedder_duration_ms` and `brain_executor_latency_ms` are not emitted, and nothing reports a placeholder value in their place (`crates/brain-server/src/metrics/mod.rs:31-40`). A dashboard built on them shows no data, which is the correct signal; see [`03_recall_quality.md`](03_recall_quality.md) §8 for what the recall one would have gated.
@@ -288,14 +288,14 @@ cargo test --workspace --doc
 just prod-bench
 ```
 
-**v1.0 lock gate.** v1.0 is locked when the **functional** and **operational**
+**Release gate.** Release is accepted when the **functional** and **operational**
 acceptance sections pass — the workspace regression plus the end-to-end and
 schema-transition tests inside it — on **any** supported box. Those gates are
 hardware-independent and run in CI, which is what makes them a usable lock
 criterion: anyone can reproduce a pass or a failure.
 
 The **performance acceptance** section (and the storage-*performance* items) is
-**optional for v1.0**. Those targets want reference hardware (16 cores, 64 GB RAM,
+**optional**. Those targets want reference hardware (16 cores, 64 GB RAM,
 NVMe SSD, Linux 6.6+) and a quiet measured run, and they are engineering targets
 to capture post-lock rather than lock criteria. The reason is not that performance
 does not matter; it is that a gate nobody can reproduce is not a gate. Several of

@@ -44,7 +44,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("decode header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -68,13 +70,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "merge-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -249,7 +246,7 @@ fn assert_invalid((opcode, body): (u16, ResponseBody), needle: &str) {
     };
     assert_eq!(
         error.code,
-        ErrorCodeWire::InvalidArgument as u16,
+        ErrorCodeWire::InvalidArgument,
         "{needle}: {error:?}"
     );
     assert!(error.message.contains(needle), "{needle}: {error:?}");
@@ -546,7 +543,7 @@ async fn resolve_with_allow_create_is_refused() {
     };
     assert_eq!(
         error.code,
-        ErrorCodeWire::ExactSpaceUnsupported as u16,
+        ErrorCodeWire::ExactSpaceUnsupported,
         "{error:?}"
     );
     assert_eq!(
@@ -612,7 +609,7 @@ async fn list_with_name_prefix_filters() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn list_cursor_rejected_in_v1() {
+async fn entity_list_rejects_cursor() {
     let (server, mut client) = start_in_space().await;
 
     create_person(&mut client, 1, "Alice").await;

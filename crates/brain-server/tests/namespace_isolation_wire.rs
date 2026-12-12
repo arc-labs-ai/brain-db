@@ -68,7 +68,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -128,8 +130,7 @@ async fn round_trip(
         match round_trip_once(client, attempt_stream_id, req.clone()).await {
             (opcode, ResponseBody::Error(error))
                 if opcode == Opcode::Error.as_u16()
-                    && error.code
-                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+                    && error.code == brain_protocol::shared::enums::ErrorCodeWire::Overloaded =>
             {
                 let hint =
                     std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
@@ -147,13 +148,8 @@ async fn round_trip(
 async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload {
     let hello = HelloPayload {
         client_id: "ns-isolation-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,

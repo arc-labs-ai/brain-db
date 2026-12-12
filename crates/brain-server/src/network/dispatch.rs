@@ -77,7 +77,6 @@ pub struct ConnState {
     operation_sequence: u32,
     pub phase: ConnPhase,
     pub connection_id: [u8; 16],
-    pub negotiated_version: u8,
     /// Monotonic instant of the last authoritative revocation check for
     /// this connection's key. Stamped at AUTH (the full credential
     /// resolution) and refreshed by the live re-check in `dispatch_frame`.
@@ -114,7 +113,6 @@ impl ConnState {
             operation_sequence: 0,
             phase: ConnPhase::AwaitingHello,
             connection_id: [0u8; 16],
-            negotiated_version: 0,
             last_revocation_check: Instant::now(),
             opened_txn: false,
             txn_shards: TxnShardRouter::new(),
@@ -840,26 +838,9 @@ fn on_hello(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action 
             return Action::CloseWith(error_frame(0, protocol_error_to_code(&e), &e.to_string()));
         }
     };
-    let negotiated =
-        match brain_protocol::connection::handshake::negotiate(&hello, &topology.server_caps) {
+    let capabilities =
+        match brain_protocol::connection::handshake::accept_hello(&hello, &topology.server_caps) {
             Ok(n) => n,
-            Err(ProtocolError::BadVersion { .. }) => {
-                let server_max = topology
-                    .server_caps
-                    .supported_versions
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or(0);
-                let client_max = hello.supported_versions.iter().copied().max().unwrap_or(0);
-                return Action::CloseWith(error_frame(
-                    0,
-                    ErrorCode::VersionNotSupported,
-                    &format!(
-                        "no mutual version (client max={client_max}, server max={server_max})"
-                    ),
-                ));
-            }
             Err(e) => {
                 return Action::CloseWith(error_frame(
                     0,
@@ -869,17 +850,14 @@ fn on_hello(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action 
             }
         };
 
-    // Allocate a fresh connection_id. uuid v7 + the bytes is fine.
     let connection_id = *uuid::Uuid::now_v7().as_bytes();
     state.connection_id = connection_id;
-    state.negotiated_version = negotiated.chosen_version;
     state.phase = ConnPhase::AwaitingAuth;
 
     let welcome = WelcomePayload {
         server_id: topology.server_caps.server_id.clone(),
-        chosen_version: negotiated.chosen_version,
         connection_id,
-        capabilities: negotiated.capabilities,
+        capabilities,
         server_features: topology.server_caps.server_features.clone(),
     };
     Action::Inline(build_response_frame(
@@ -1422,8 +1400,8 @@ fn encode_response_frame(stream_id: u32, eos: bool, body: ResponseBody) -> (Fram
 fn oversize_response_frame(stream_id: u32, encoded_len: usize) -> Frame {
     let code = ErrorCode::OversizePayload;
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
-        category: ErrorCategoryWire::from(code.category()) as u8,
+        code: ErrorCodeWire::from(code),
+        category: ErrorCategoryWire::from(code.category()),
         message: format!(
             "response body is {encoded_len} bytes, over the \
              {MAX_PAYLOAD_BYTES}-byte frame limit; request fewer items per page"
@@ -1447,8 +1425,8 @@ fn subscribe_spaces_allowed(own: SpaceId, spaces: Option<&[[u8; 16]]>) -> bool {
 
 pub fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
-        category: ErrorCategoryWire::from(code.category()) as u8,
+        code: ErrorCodeWire::from(code),
+        category: ErrorCategoryWire::from(code.category()),
         message: message.to_owned(),
         details: None,
         retry_after_ms: None,
@@ -1546,10 +1524,7 @@ fn outcome_for_code(code: ErrorCode) -> ReceiptOutcome {
 pub fn attach_ingress_receipt(frame: &mut Frame, opcode: u16, id: ServerRequestId) {
     let outcome = if frame.header.opcode_u16() == Opcode::Error.as_u16() {
         match ResponseBody::decode(Opcode::Error, &frame.payload) {
-            Ok(ResponseBody::Error(error)) => match ErrorCodeWire::try_from(error.code) {
-                Ok(code) => outcome_for_code(code.into()),
-                Err(_) => ReceiptOutcome::Failed { code: error.code },
-            },
+            Ok(ResponseBody::Error(error)) => outcome_for_code(error.code.into()),
             _ => outcome_for_code(ErrorCode::Internal),
         }
     } else {
@@ -1590,7 +1565,7 @@ pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) ->
 
     let op_code = e.error_code();
     let (code, retry_after_ms) = wire_error(e);
-    let wire_code = ErrorCodeWire::from(code) as u16;
+    let wire_code = ErrorCodeWire::from(code);
     if matches!(op_code, OpCode::InternalError | OpCode::PermanentFault) {
         let diagnostic = match e {
             OpError::ExecError(ExecError::WriterFailed(source)) => {
@@ -1602,7 +1577,7 @@ pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) ->
         tracing::warn!(
             opcode = %format_args!("{:#06x}", opcode.as_u16()),
             stream_id,
-            code = wire_code,
+            code = wire_code as u16,
             error = %e,
             detail = detail.as_deref(),
             cause_kind = diagnostic.as_ref().map(WriterFaultDiagnostic::cause_kind),
@@ -1613,7 +1588,7 @@ pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) ->
     }
     let body = ResponseBody::Error(ErrorResponse {
         code: wire_code,
-        category: ErrorCategoryWire::from(code.category()) as u8,
+        category: ErrorCategoryWire::from(code.category()),
         message: e.to_string(),
         details: error_details_for(e),
         retry_after_ms,
@@ -1701,8 +1676,8 @@ mod tests {
     fn oversized_response_body_becomes_an_error_frame() {
         let stream_id = 41;
         let body = ResponseBody::Error(ErrorResponse {
-            code: ErrorCodeWire::InvalidArgument as u16,
-            category: ErrorCategoryWire::Validation as u8,
+            code: ErrorCodeWire::InvalidArgument,
+            category: ErrorCategoryWire::Validation,
             message: "x".repeat(MAX_PAYLOAD_BYTES + 1),
             details: None,
             retry_after_ms: None,
@@ -1718,7 +1693,7 @@ mod tests {
         match decoded {
             ResponseBody::Error(error) => {
                 assert_eq!(
-                    error.code,
+                    error.code as u16,
                     ErrorCodeWire::from(ErrorCode::OversizePayload) as u16
                 )
             }
@@ -1743,7 +1718,7 @@ mod tests {
             routing: Arc::new(arc_swap::ArcSwap::from_pointee(
                 RoutingTable::new(1, std::collections::HashMap::new()).unwrap(),
             )),
-            server_caps: Arc::new(ServerCapabilities::v1_default(
+            server_caps: Arc::new(ServerCapabilities::streaming_only(
                 "brain-server/test",
                 vec![AuthMethod::Token],
             )),
@@ -1769,7 +1744,7 @@ mod tests {
             routing: Arc::new(arc_swap::ArcSwap::from_pointee(
                 RoutingTable::new(shard_count, std::collections::HashMap::new()).unwrap(),
             )),
-            server_caps: Arc::new(ServerCapabilities::v1_default(
+            server_caps: Arc::new(ServerCapabilities::streaming_only(
                 "brain-server/test",
                 vec![AuthMethod::Token],
             )),
@@ -1781,13 +1756,8 @@ mod tests {
     fn build_hello_frame() -> Frame {
         let hello = HelloPayload {
             client_id: "tester/0.1".to_owned(),
-            supported_versions: vec![brain_protocol::VERSION],
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
-            client_connection_token: None,
+            protocol_version: brain_protocol::connection::handshake::PROTOCOL_VERSION,
+            capabilities: HelloCapabilities { streaming: true },
         };
         Frame::new(Opcode::Hello.as_u16(), FLAG_EOS, 0, hello.encode())
     }
@@ -1801,7 +1771,6 @@ mod tests {
             Action::Inline(f) => {
                 assert_eq!(f.header.opcode_u16(), Opcode::Welcome.as_u16());
                 assert!(matches!(state.phase, ConnPhase::AwaitingAuth));
-                assert_eq!(state.negotiated_version, 1);
                 assert_ne!(state.connection_id, [0u8; 16]);
             }
             _ => panic!("expected Inline(WELCOME)"),
@@ -1839,19 +1808,48 @@ mod tests {
         let topo = test_topology();
         let bad = HelloPayload {
             client_id: "tester".into(),
-            supported_versions: vec![99],
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
-            client_connection_token: None,
+            protocol_version: 99,
+            capabilities: HelloCapabilities { streaming: true },
         };
         let frame = Frame::new(Opcode::Hello.as_u16(), FLAG_EOS, 0, bad.encode());
         match dispatch_frame(frame, &mut state, &topo) {
-            Action::CloseWith(f) => assert_eq!(f.header.opcode_u16(), Opcode::Error.as_u16()),
+            Action::CloseWith(f) => {
+                let body = ResponseBody::decode(Opcode::Error, &f.payload).unwrap();
+                assert!(matches!(
+                    body,
+                    ResponseBody::Error(ErrorResponse {
+                        code: ErrorCodeWire::MalformedPayload,
+                        ..
+                    })
+                ));
+            }
             _ => panic!("expected CloseWith(ERROR)"),
         }
+        assert!(matches!(state.phase, ConnPhase::AwaitingHello));
+        assert_eq!(state.connection_id, [0; 16]);
+    }
+
+    #[test]
+    fn truncated_hello_closes_before_allocating_a_connection_id() {
+        let mut state = ConnState::new(true);
+        let topo = test_topology();
+        let mut payload = build_hello_frame().payload;
+        payload.truncate(payload.len() - 1);
+        let frame = Frame::new(Opcode::Hello.as_u16(), FLAG_EOS, 0, payload);
+
+        let Action::CloseWith(reply) = dispatch_frame(frame, &mut state, &topo) else {
+            panic!("expected CloseWith(ERROR)");
+        };
+        let body = ResponseBody::decode(Opcode::Error, &reply.payload).unwrap();
+        assert!(matches!(
+            body,
+            ResponseBody::Error(ErrorResponse {
+                code: ErrorCodeWire::MalformedPayload,
+                ..
+            })
+        ));
+        assert!(matches!(state.phase, ConnPhase::AwaitingHello));
+        assert_eq!(state.connection_id, [0; 16]);
     }
 
     #[test]
@@ -2170,7 +2168,7 @@ mod tests {
                 .1
         };
         match ResponseBody::decode(Opcode::Error, body).expect("error body decodes") {
-            ResponseBody::Error(e) => e.code,
+            ResponseBody::Error(e) => e.code as u16,
             other => panic!("expected an error response, got {other:?}"),
         }
     }
@@ -2651,7 +2649,7 @@ mod tests {
                     ResponseEnvelope::decode_prefix(&reply.payload).unwrap().1,
                 ) {
                     Ok(ResponseBody::Error(e)) => assert_eq!(
-                        e.code,
+                        e.code as u16,
                         ErrorCodeWire::from(ErrorCode::TransactionLimitExceeded) as u16,
                         "a begin at the cap must fail as TransactionLimitExceeded"
                     ),
@@ -3163,7 +3161,7 @@ mod tests {
         .unwrap() else {
             panic!("expected a shard-unavailable error");
         };
-        assert_eq!(error.code, ErrorCodeWire::ShardUnavailable as u16);
+        assert_eq!(error.code as u16, ErrorCodeWire::ShardUnavailable as u16);
         router.apply_outcome(rx.try_recv().unwrap());
         assert!(rx.try_recv().is_err());
         assert_eq!(router.route(&txn_id), Some(4));
@@ -3186,7 +3184,7 @@ mod tests {
         else {
             panic!("expected an overload error");
         };
-        assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
+        assert_eq!(error.code as u16, ErrorCodeWire::Overloaded as u16);
         assert_eq!(error.retry_after_ms, Some(1000));
     }
 
@@ -3207,8 +3205,8 @@ mod tests {
         else {
             panic!("expected a not-found error");
         };
-        assert_eq!(error.code, ErrorCodeWire::MemoryNotFound as u16);
-        assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+        assert_eq!(error.code as u16, ErrorCodeWire::MemoryNotFound as u16);
+        assert_eq!(error.category as u8, ErrorCategoryWire::NotFound as u8);
         assert!(
             error.message.starts_with("schema not found"),
             "{}",
@@ -3238,7 +3236,11 @@ mod tests {
             else {
                 panic!("expected an overload error");
             };
-            assert_eq!(error.code, ErrorCodeWire::Overloaded as u16, "{cause:?}");
+            assert_eq!(
+                error.code as u16,
+                ErrorCodeWire::Overloaded as u16,
+                "{cause:?}"
+            );
             assert_eq!(error.retry_after_ms, Some(retry), "{cause:?}");
             assert_eq!(error.message, refused.to_string());
         }
@@ -3781,10 +3783,10 @@ mod tests {
             else {
                 panic!("expected an error response");
             };
-            assert_eq!(error.code, expected as u16, "{op_error}");
+            assert_eq!(error.code as u16, expected as u16, "{op_error}");
             assert_eq!(error.message, op_error.to_string());
             if expected == ErrorCodeWire::TransactionConflict {
-                assert_eq!(error.category, ErrorCategoryWire::Conflict as u8);
+                assert_eq!(error.category as u8, ErrorCategoryWire::Conflict as u8);
             }
         }
     }
@@ -3821,8 +3823,8 @@ mod tests {
             else {
                 panic!("interrupted RECALL must only emit an error, with no hits");
             };
-            assert_eq!(error.code, code);
-            assert_eq!(error.category, category as u8);
+            assert_eq!(error.code as u16, code);
+            assert_eq!(error.category as u8, category as u8);
             assert_eq!(error.message, cause.to_string());
             assert_eq!(error.details, None);
             assert_eq!(error.retry_after_ms, None);
@@ -3946,8 +3948,8 @@ mod tests {
             7,
             true,
             ResponseBody::Error(ErrorResponse {
-                code: 0x0080,
-                category: ErrorCategoryWire::from(ErrorCode::Internal.category()) as u8,
+                code: ErrorCodeWire::Internal,
+                category: ErrorCategoryWire::from(ErrorCode::Internal.category()),
                 message: message.into(),
                 details: None,
                 retry_after_ms: None,
@@ -3959,7 +3961,7 @@ mod tests {
         else {
             panic!("expected native error response");
         };
-        assert_eq!(error.code, 0x0080);
+        assert_eq!(error.code as u16, 0x0080);
         assert_eq!(error.message, message);
         assert!(error.details.is_none());
 
@@ -3986,9 +3988,12 @@ mod tests {
         );
         match ResponseBody::decode(Opcode::Error, &frame.payload).unwrap() {
             ResponseBody::Error(error) => {
-                assert_eq!(error.code, ErrorCodeWire::UnrecoverableInternal as u16);
                 assert_eq!(
-                    error.category,
+                    error.code as u16,
+                    ErrorCodeWire::UnrecoverableInternal as u16
+                );
+                assert_eq!(
+                    error.category as u8,
                     ErrorCategoryWire::OperatorIntervention as u8
                 );
                 assert_eq!(error.retry_after_ms, None);

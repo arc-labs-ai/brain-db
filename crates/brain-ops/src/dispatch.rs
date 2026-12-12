@@ -914,7 +914,7 @@ mod tests {
             let extractor_namespace = stores.admit_namespace("extractor-tenant").unwrap();
             assert!(stores.sweep_namespaces().is_empty());
             let (index, writer_index) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
             let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), writer_index));
             let executor = crate::test_support::executor_sharing_stores(
                 Arc::new(NoEmbedding),

@@ -344,7 +344,7 @@ fn scoped_search(c: &mut Criterion) {
         let shard = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         let query = vector(1);
         let embedder = Arc::new(FixedDispatcher(query));
-        let params = IndexParams::default_v1();
+        let params = IndexParams::default();
         let (shared, _) = SharedHnsw::new(params).unwrap();
         let stores = NamespaceStores::new(shard, dir.path().to_path_buf())
             .with_key_sources(Arc::new(FixtureKeySources));

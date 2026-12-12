@@ -19,6 +19,7 @@ use crate::shared::primitives::{
 /// the trust model (connection-principal-vs-effective-identity, the six
 /// invariants) is enforced server-side, not by this codec.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActAs {
     /// Effective namespace. Must be within the principal's `may_act`
     /// allowlist; anything outside it is rejected.
@@ -83,6 +84,7 @@ fn is_zero_u32(v: &u32) -> bool {
 /// which edges get wired — server-side. Clients do not (and cannot)
 /// dictate that machinery; they say what to remember, not how to file it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncodeRequest {
     pub text: String,
     pub session_id: WireSessionId,
@@ -129,7 +131,7 @@ pub struct EncodeRequest {
 }
 
 /// `skip_serializing_if` predicate — omit `false` from the CBOR map so the
-/// default (dedup-on) encode stays byte-minimal and wire-compatible.
+/// default (dedup-on) encode stays byte-minimal.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(b: &bool) -> bool {
     !*b
@@ -189,6 +191,7 @@ impl WaitMode {
 /// `InvalidArgument` carrying a precise human-readable reason — power
 /// users get to debug their embed pipeline.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncodeVectorDirectRequest {
     /// Text that produced the vector. Stored verbatim (for tantivy +
     /// future re-embedding). May be empty when the upstream embedder
@@ -231,6 +234,7 @@ pub struct EncodeVectorDirectRequest {
 
 /// Edge attached to an `ENCODE_REQ`.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdgeRequest {
     pub target: WireMemoryId,
     pub kind: EdgeKindWire,
@@ -238,6 +242,7 @@ pub struct EdgeRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecallRequest {
     pub cue_text: String,
     /// An optional name that seeds subject statement ranking.
@@ -333,7 +338,6 @@ pub struct RecallRequest {
     /// then the `claims_next_cursor` the previous response carried. A `SET`
     /// is complete and paged, never cut by a candidate bound, and
     /// [`Self::max_results`] bounds the page.
-    #[serde(default)]
     pub claims_cursor: Vec<u8>,
 }
 
@@ -357,6 +361,7 @@ pub enum RecallScopeWire {
 /// column, and a cell may hold rows of several kinds; putting one in the
 /// address would make a declared cell unaddressable.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedCell {
     /// The subject's resolved entity id. `[0; 16]` declares no subject,
     /// which leaves the cell unaddressed.
@@ -409,11 +414,6 @@ pub enum WantWire {
     /// claim-shaped, and the only shape with a bound. Available on request,
     /// and what an omitted `want` resolves to.
     Passages = 3,
-    /// A shape this build cannot name reads as unknown; the request still
-    /// decodes, so the engine refuses a want it does not know rather than
-    /// failing the frame.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 impl WantWire {
@@ -426,6 +426,7 @@ impl WantWire {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanRequest {
     pub start: PlanState,
     pub goal: PlanState,
@@ -452,6 +453,7 @@ pub struct PlanRequest {
 
 /// — plan budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanBudget {
     pub max_steps: u32,
     pub max_wall_time_ms: u32,
@@ -459,6 +461,7 @@ pub struct PlanBudget {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReasonRequest {
     pub observation: ObservationInput,
     pub depth: u32,
@@ -486,6 +489,7 @@ pub struct ReasonRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForgetRequest {
     pub memory_id: WireMemoryId,
     pub mode: ForgetMode,
@@ -536,7 +540,7 @@ pub enum MemoryListDirWire {
 #[repr(u8)]
 pub enum MemoryListTimeAxisWire {
     Created = 0,
-    /// Refused in v1.0: with no index on a memory's occurred_at, a range
+    /// Refused: with no index on a memory's occurred_at, a range
     /// over it would be a full tenant scan.
     Occurred = 1,
 }
@@ -552,8 +556,9 @@ pub enum MemoryListTimeAxisWire {
 /// (`stale_cursor`), because the resumed page would otherwise belong to a
 /// different result set.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryListRequest {
-    /// Only `Created` is served in v1.0; every other order is refused,
+    /// Only `Created` is served; every other order is refused,
     /// because the cursor is a keyset over the creation index.
     pub sort: MemoryListSortWire,
     pub dir: MemoryListDirWire,
@@ -578,7 +583,7 @@ pub struct MemoryListRequest {
     /// Inclusive salience ceiling in `[0, 1]`.
     pub salience_max: f32,
     /// Substring/token filter over memory text; empty = no filter.
-    /// Only the empty value is served in v1.0: a non-empty filter is
+    /// Only the empty value is served: a non-empty filter is
     /// refused rather than answered by scanning every text body. RECALL
     /// is the supported way to find memories by their content.
     pub text_contains: String,
@@ -648,6 +653,7 @@ impl MemoryListResponseFrame {
 /// `MEMORY_INSPECT_REQ` — fetch the durable write-artifact bundle for one
 /// memory. Single-shot (not paginated): the reply carries the whole bundle.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryInspectRequest {
     pub memory_id: WireMemoryId,
     /// Effective identity for the read, on behalf of the connection principal.
@@ -676,21 +682,12 @@ pub struct MemoryInspectRequest {
 /// and `edges_truncated` tell the caller when the view is partial, and
 /// `GRAPH_FETCH` enumerates the rest.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryInspectResponse {
     pub memory_id: WireMemoryId,
     pub text: String,
     pub artifact: EncodeStageArtifact,
     /// Memory↔memory edges anchored at this memory, both directions.
-    ///
-    /// `artifact.graph` is NOT this: it is the knowledge graph the extractor
-    /// produced at ENCODE time, so an edge asserted later with `LINK` never
-    /// appears there. Without this field `LINK`/`UNLINK` were write-only over
-    /// the wire — a client could assert an edge and had no operation that
-    /// could read it back, in `MEMORY_INSPECT` or anywhere else.
-    ///
-    /// `#[serde(default)]` so a newer client decoding an older server's
-    /// response gets an empty list rather than a decode error.
-    #[serde(default)]
     pub edges: Vec<MemoryEdgeWire>,
     /// How many memory↔memory edges are anchored at this memory, both
     /// directions, counted before the per-direction cap is applied.
@@ -700,18 +697,12 @@ pub struct MemoryInspectResponse {
     /// different claims — defaulting an absent total to `0` would tell a
     /// caller that the memory has no edges when the server simply did not
     /// say.
-    #[serde(default)]
     pub edge_total_count: Option<u32>,
     /// True when `edges` carries only part of the set, because at least one
     /// direction holds more edges than this verb returns. A caller that needs
     /// the complete enumeration reads it from `GRAPH_FETCH`, which paginates;
     /// this verb is a single-shot diagnostic and answers with a bounded view
     /// plus the count it did not show.
-    ///
-    /// `false` is a safe default here in a way `0` is not for the count:
-    /// silence about truncation means the view is whole, while silence about
-    /// the number of edges does not mean there are zero edges.
-    #[serde(default)]
     pub edges_truncated: bool,
 }
 
@@ -743,11 +734,6 @@ pub enum EdgeDirectionWire {
     Outgoing = 0,
     /// The inspected memory is the edge's target.
     Incoming = 1,
-    /// An edge direction this build cannot name reads as unknown; the
-    /// surrounding inspection frame still decodes, so a peer one version
-    /// ahead can describe a direction this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 // ============================================================
@@ -885,6 +871,7 @@ impl MemoryFeedbackRequest {
 /// Wire mirror of [`MemoryFeedbackRequest`]; decoding goes through
 /// [`MemoryFeedbackRequest::new`].
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MemoryFeedbackRequestFields {
     #[serde(
         with = "crate::cbor::opt_byte_array16",
@@ -1036,7 +1023,7 @@ pub struct EncodeResponse {
     pub was_deduplicated: bool,
     pub salience: f32,
     pub auto_edges_added: u32,
-    // ── Provenance + chaining (added by the v1 subscribe-replay PR) ──
+    // ── Provenance + chaining ──
     /// WAL LSN the encode was recorded at. `0` for the in-memory
     /// test path / no-schema deployments without a WAL sink.
     /// Production clients chain `encode → subscribe --start-lsn lsn+1`
@@ -1059,7 +1046,7 @@ pub struct EncodeResponse {
     /// this count reflects the survivors).
     pub edges_out_count: u32,
     /// Embedding-model fingerprint stamped on the row. Lets the
-    /// client detect when a model migration would change the vector.
+    /// client detect which model produced the vector.
     #[serde(with = "serde_bytes")]
     pub embedding_model_fp: [u8; 16],
     /// Background stages this write queued. Each entry will emit a
@@ -1290,11 +1277,6 @@ pub enum EncodeTraceStageStatus {
     /// handler's bounded wait window. Its `StageCompleted` event will
     /// still arrive on SUBSCRIBE later.
     Timeout = 3,
-    /// A trace phase status this build cannot name reads as unknown; the
-    /// surrounding trace frame still decodes, so a peer one version ahead can
-    /// report a status this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// What an ENCODE produced, resolved after the async stages drained. Empty
@@ -1439,11 +1421,6 @@ pub enum AnswerShapeWire {
     /// `want` resolves to. An empty `PASSAGES` is a question the engine
     /// could not locate, which is a different answer from `EMPTY`.
     Passages = 5,
-    /// A shape this build cannot name reads as unknown; the surrounding
-    /// frame still decodes, so a peer one version ahead can report a shape
-    /// this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 impl Default for AnswerShapeWire {
@@ -1479,10 +1456,6 @@ pub enum EmptyReasonWire {
     /// never a stored state, so this reason names time rather than a state
     /// and `emptied_by_state` is absent.
     NotInForce = 2,
-    /// A reason this build cannot name reads as unknown; the surrounding
-    /// frame still decodes.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// How the answer's shape came to be the shape it is (§5b, I10).
@@ -1516,10 +1489,6 @@ pub enum ShapeDispositionWire {
     /// names the state that displaced it — asked `SINGULAR`, state
     /// `CONTESTED`, answered `CONTESTED`.
     Displaced = 2,
-    /// A disposition this build cannot name reads as unknown; the
-    /// surrounding frame still decodes.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 impl Default for ShapeDispositionWire {
@@ -1537,6 +1506,7 @@ impl Default for ShapeDispositionWire {
 /// The subject and predicate are not repeated here: every claim in one
 /// answer comes from the one cell the frame echoes in `cell`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimView {
     /// The claim's statement id. This is the handle `STATEMENT_SUPERSEDE`,
     /// `STATEMENT_RETRACT`, `STATEMENT_VOID` and
@@ -1555,7 +1525,6 @@ pub struct ClaimView {
     pub object_entity_id: Option<WireUuid>,
     /// The claim's stored state. `Contested` on every claim of a contested
     /// cell; `Current` on a `SINGULAR` or `SET` member.
-    #[serde(default)]
     pub state: ClaimStateWire,
     /// The claim's trust tier, as a `brain_core::TrustTier` discriminant.
     /// Every operation that moves a claim's currency requires the highest
@@ -1594,13 +1563,12 @@ pub struct ClaimView {
 /// today, so that is a statement about the future rather than a case a
 /// caller meets.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecallResponseFrame {
-    /// The shape of this answer. `PASSAGES` when absent from the wire.
-    #[serde(default)]
+    /// The shape of this answer.
     pub shape: AnswerShapeWire,
     /// Whether the shape was asked for, and whether the truth state
     /// displaced what was asked for.
-    #[serde(default)]
     pub shape_disposition: ShapeDispositionWire,
     /// Which of `EMPTY`'s three reasons applies. `Some` iff `shape` is
     /// `Empty`.
@@ -1630,12 +1598,10 @@ pub struct RecallResponseFrame {
     /// per-memory graph-enrichment caps and **not** filtered to current
     /// rows: a `CONTESTED` cell has no current row and every claim in it
     /// must still be reported.
-    #[serde(default)]
     pub claims: Vec<ClaimView>,
     /// Keyset cursor for the next page of a `SET`'s claims. Empty when the
     /// page is the last one — and `SET` is complete, so an empty cursor
     /// means the caller has the whole cell.
-    #[serde(default)]
     pub claims_next_cursor: Vec<u8>,
     /// Whether every memory the answer's claims cite is present in
     /// `memories`.
@@ -1646,9 +1612,7 @@ pub struct RecallResponseFrame {
     /// it. For `PASSAGES` the candidate set is itself the evidence, so any
     /// drop makes it false; for `SCALAR` the count runs over the complete
     /// filter set, so it is true; for `EMPTY` there is no claim and so
-    /// nothing that could be missing, and it is true. A frame that does not
-    /// carry it asserts nothing, which reads as false.
-    #[serde(default)]
+    /// nothing that could be missing, and it is true.
     pub evidence_complete: bool,
     /// The memories that evidence the answer. For `PASSAGES` these are the
     /// answer; for every claim shape they are its provenance.
@@ -1697,12 +1661,12 @@ impl RecallResponseFrame {
 /// wall-time. Callers use it to see which lane was slow, which filter step
 /// narrowed the pool most, and whether the cross-encoder re-sorted the list.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecallTrace {
     /// One entry per Semantic, Lexical, or Graph lane the plan invoked, in plan order.
     /// Graph appears only when `include_graph` is set.
     pub retrievers: Vec<RecallTraceRetriever>,
     /// Semantic read work, one entry per space in first-read order.
-    #[serde(default)]
     pub space_reads: Vec<RecallTraceSpaceRead>,
     /// Survivor counts after each filter-chain step.
     pub filter_chain: RecallTraceFilterChain,
@@ -1767,9 +1731,6 @@ pub enum RecallTraceCoverage {
     Covered = 1,
     Behind = 2,
     Diverged = 3,
-    /// No coverage proof was available, or the peer reports an unfamiliar value.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// The search used to read a space.
@@ -1784,8 +1745,6 @@ pub enum RecallTraceReadStrategy {
     SharedHnsw = 3,
     /// Repeated reads of this space used different strategies.
     Mixed = 4,
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// The cue's embed stage in a traced RECALL.
@@ -1903,11 +1862,6 @@ pub enum RecallTraceProjectorDropCause {
     /// scope. The lexical and graph lanes do not push the scope down, so this
     /// is where a foreign row is refused.
     OutOfCallerScope = 5,
-    /// A drop cause this build cannot name reads as unknown; the surrounding
-    /// trace still decodes, so a peer one version ahead can report a cause
-    /// this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// One candidate the projector removed, with the cause.
@@ -1951,11 +1905,6 @@ pub enum RecallTraceResolutionOutcome {
     /// The predicate holds several current claims, so one value cannot be
     /// returned without choosing.
     DisplacedMultiValued = 7,
-    /// An outcome this build cannot name reads as unknown; the surrounding
-    /// trace still decodes, so a peer one version ahead can report an outcome
-    /// this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// Which stage removed a row the answer cites, mirroring the
@@ -1977,11 +1926,6 @@ pub enum RecallTraceDropReason {
     /// A lane that declined, timed out or failed, so the row never entered
     /// the candidate set at all.
     LaneDeclined = 4,
-    /// A drop reason this build cannot name reads as unknown; the surrounding
-    /// trace still decodes, so a peer one version ahead can report a reason
-    /// this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// One row the answer cites that the caller did not receive.
@@ -2042,11 +1986,6 @@ pub enum RecallCandidateKind {
     Statement = 1,
     Entity = 2,
     Relation = 3,
-    /// A candidate kind this build cannot name reads as unknown; the
-    /// surrounding trace frame still decodes, so a peer one version ahead can
-    /// report a kind this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// One retriever-lane candidate surfaced in full-detail trace mode. The
@@ -2082,11 +2021,6 @@ pub enum RecallTraceRetrieverStatus {
     /// The lane returned an error and was dropped from fusion.
     /// `status_detail` carries the message.
     Failure = 3,
-    /// A retriever status this build cannot name reads as unknown; the
-    /// surrounding recall trace still decodes, so a peer one version ahead can
-    /// report a status this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// Kind of a [`RecallTraceDroppedId`], disambiguating which id-space the
@@ -2105,11 +2039,6 @@ pub enum RankedItemKindWire {
     Statement = 1,
     Entity = 2,
     Relation = 3,
-    /// A ranked item kind this build cannot name reads as unknown; the
-    /// surrounding trace still decodes, so a peer one version ahead can report
-    /// a kind this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// One id a filter-chain step dropped, tagged with which id-space it came
@@ -2265,7 +2194,7 @@ pub struct MemoryResult {
     /// `Some`, the result list was re-sorted by this score, not by
     /// `fused_score`.
     pub rerank_score: Option<f32>,
-    // ── Memory provenance + decay signals (v1 expansion) ──
+    // ── Memory provenance + decay signals ──
     /// Salience the row was first written with. Together with
     /// `salience` this shows how much decay has happened.
     pub salience_initial: f32,
@@ -2375,19 +2304,7 @@ pub struct EnrichedStatement {
     pub object_label: Option<String>,
     /// The object's entity id when the object IS an entity; `None` for a
     /// literal value.
-    ///
-    /// [`Self::object_label`] alone cannot answer "is this an entity?" — it
-    /// stringifies both cases — so a consumer had to guess by matching the
-    /// label against known entity names. That guess is wrong exactly when a
-    /// literal's text happens to equal an entity's name: a stored
-    /// `clone_status = "trello-clone-v7"` text value was drawn as an edge
-    /// pointing at the `trello-clone-v7` entity, inventing a
-    /// self-referential link the store never held. It also picked
-    /// arbitrarily between two entities sharing a canonical name.
-    ///
-    /// Optional on the wire so an older peer that omits it still decodes;
-    /// absent means "no entity object", which is the safe reading.
-    #[serde(default, with = "crate::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<[u8; 16]>,
     pub confidence: f32,
     /// When the statement's EVENT happened, in unix nanos — the reified
@@ -2631,11 +2548,6 @@ pub enum PlanTraceDirection {
     Forward = 0,
     /// Visited by the backward search, rooted at `goal`.
     Backward = 1,
-    /// A plan traversal direction this build cannot name reads as unknown; the
-    /// surrounding plan trace still decodes, so a peer one version ahead can
-    /// report a direction this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// One node the bidirectional BFS visited, from either direction.
@@ -2679,6 +2591,7 @@ pub struct ForgetResponse {
 
 /// — `LINK_REQ` body. Creates an edge between two memories.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinkRequest {
     pub source: WireMemoryId,
     pub target: WireMemoryId,
@@ -2698,6 +2611,7 @@ pub struct LinkRequest {
 /// — `UNLINK_REQ` body. Removes an edge identified by the
 /// `(source, kind, target)` triple.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnlinkRequest {
     pub source: WireMemoryId,
     pub target: WireMemoryId,
@@ -2862,51 +2776,31 @@ mod serde_smoke {
         );
         assert_eq!(to_cbor_bytes(&RecallTraceCoverage::Behind), vec![2]);
         assert_eq!(to_cbor_bytes(&RecallTraceReadStrategy::Rescore), vec![0]);
-        assert_eq!(
-            from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).unwrap(),
-            RecallTraceCoverage::Unknown
-        );
-        assert_eq!(
-            from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).unwrap(),
-            RecallTraceReadStrategy::Unknown
-        );
+        assert!(from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).is_err());
+        assert!(from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).is_err());
     }
 
-    /// An older server can omit the edge view entirely, and a newer client
-    /// must still receive the memory and artifact rather than lose the whole
-    /// response to a missing optional view.
     #[test]
-    fn memory_inspect_response_accepts_older_server_shape() {
-        use crate::codec::opcode::Opcode;
-        use crate::envelope::response::ResponseBody;
-
+    fn memory_inspect_requires_edge_view() {
         #[derive(serde::Serialize)]
-        struct OlderMemoryInspectResponse {
+        struct InspectionWithoutEdges {
             memory_id: WireMemoryId,
             text: String,
             artifact: EncodeStageArtifact,
+            edges_truncated: bool,
         }
 
-        let older = OlderMemoryInspectResponse {
+        let bytes = crate::cbor::to_cbor_bytes(&InspectionWithoutEdges {
             memory_id: 9,
-            text: "older response".into(),
+            text: "memory".into(),
             artifact: EncodeStageArtifact::default(),
-        };
-        let bytes = crate::cbor::to_cbor_bytes(&older);
-        let decoded = ResponseBody::decode(Opcode::MemoryInspectResp, &bytes)
-            .expect("a missing edge key must not cost the caller the whole response");
-
-        match decoded {
-            ResponseBody::MemoryInspect(response) => {
-                assert!(response.edges.is_empty());
-                assert_eq!(
-                    response.edge_total_count, None,
-                    "an unreported total must not read as zero edges"
-                );
-                assert!(!response.edges_truncated);
-            }
-            other => panic!("wrong response variant: {other:?}"),
-        }
+            edges_truncated: false,
+        });
+        assert!(crate::envelope::response::ResponseBody::decode(
+            crate::codec::opcode::Opcode::MemoryInspectResp,
+            &bytes,
+        )
+        .is_err());
     }
 
     // The raw embedding for ENCODE_VECTOR_DIRECT rides the trailing raw

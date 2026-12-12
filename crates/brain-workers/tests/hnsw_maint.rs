@@ -291,7 +291,7 @@ fn cycle_reports_tombstone_after_forget_and_attempts_rebuild() {
         // FullRebuild. With DisabledRebuildSource, the rebuild is a
         // logged no-op (processed=0); the tombstones remain.
         let fix = build_fixture();
-        let (_other, mut writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_other, mut writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let _ = (_other, &mut writer); // sink unused
                                        // We need to mutate the live index. The fixture's `index` is a
                                        // reader; the writer side is owned by RealWriterHandle. Reach
@@ -301,7 +301,7 @@ fn cycle_reports_tombstone_after_forget_and_attempts_rebuild() {
                                        // tombstone_count > 0 from the worker — we can swap a populated
                                        // index in directly.
         let (replacement_reader, mut replacement_writer) =
-            SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            SharedHnsw::new(IndexParams::default()).unwrap();
         for slot in 1..=4u64 {
             replacement_writer
                 .insert(make_id(slot), &make_vector(slot))
@@ -419,7 +419,7 @@ fn rebuild_carries_unreadable_vector_unless_pending_tombstone_wins() {
         let readable = make_id(2);
         let query = make_vector(1);
         for forgotten in [false, true] {
-            let mut previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+            let mut previous = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
             previous.insert(damaged, &query).unwrap();
             let (index, mut writer) = SharedHnsw::from_index(previous);
             if forgotten {
@@ -466,7 +466,7 @@ fn rebuild_skips_unreadable_graph_tombstone() {
         let damaged = make_id(1);
         let readable = make_id(2);
         let query = make_vector(1);
-        let mut previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut previous = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         previous.insert(damaged, &query).unwrap();
         previous.mark_tombstoned(damaged).unwrap();
         let (index, _writer) = SharedHnsw::from_index(previous);
@@ -496,7 +496,7 @@ fn stale_rebuild_reports_unreadable_rows_after_scan() {
     glommio_run(|| async {
         let damaged = make_id(1);
         let readable = make_id(2);
-        let mut previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut previous = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         previous.insert(damaged, &make_vector(1)).unwrap();
         previous.insert(readable, &make_vector(2)).unwrap();
         let (index, writer) = SharedHnsw::from_index(previous);
@@ -523,7 +523,7 @@ fn stale_rebuild_reports_unreadable_rows_after_scan() {
 #[test]
 fn busy_rebuild_reports_no_scan_count() {
     glommio_run(|| async {
-        let previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let previous = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         let (index, _writer) = SharedHnsw::from_index(previous);
         let _lease = index.try_begin_publication().unwrap();
 
@@ -540,7 +540,7 @@ fn busy_rebuild_reports_no_scan_count() {
 #[test]
 fn disabled_rebuild_reports_debug_summary() {
     glommio_run(|| async {
-        let previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let previous = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         let (index, _writer) = SharedHnsw::from_index(previous);
 
         let (outcome, level, fields) =
@@ -560,7 +560,7 @@ fn disabled_rebuild_reports_debug_summary() {
 #[test]
 fn failing_source_rebuild_reports_error_summary() {
     glommio_run(|| async {
-        let previous = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let previous = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         let (index, _writer) = SharedHnsw::from_index(previous);
 
         let (outcome, level, fields) =
@@ -639,7 +639,7 @@ fn count_fixture<T>(prepare: impl FnOnce(&mut brain_index::Writer) -> T) -> (Fix
     let tempdir = tempfile::tempdir().unwrap();
     let parts = brain_workers::test_support::shard_parts(tempdir.path());
     let (index, mut writer) = SharedHnsw::new_with_pending_capacity(
-        IndexParams::default_v1(),
+        IndexParams::default(),
         PendingCapacity::new(4).unwrap(),
     )
     .unwrap();

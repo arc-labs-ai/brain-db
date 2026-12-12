@@ -61,7 +61,7 @@ pub fn shard_parts(shard_root: &Path) -> ShardParts {
         MetadataDb::open(shard_root.join("metadata.redb")).expect("shard store must open"),
     );
     let (index, hnsw_writer) =
-        SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new must succeed");
+        SharedHnsw::new(IndexParams::default()).expect("SharedHnsw::new must succeed");
     // On the chain from `new`, before anything resolves a store.
     let stores = NamespaceStores::new(shard.clone(), shard_root.to_path_buf())
         .with_key_sources(Arc::new(FixtureKeySources));
@@ -158,7 +158,7 @@ pub fn shard_parts_admitting(
         MetadataDb::open(shard_root.join("metadata.redb")).expect("shard store must open"),
     );
     let (index, hnsw_writer) =
-        SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new must succeed");
+        SharedHnsw::new(IndexParams::default()).expect("SharedHnsw::new must succeed");
     let stores = NamespaceStores::new(shard.clone(), shard_root.to_path_buf())
         .with_key_sources(Arc::new(SubjectsKeySource(subjects.to_vec())));
     ShardParts {

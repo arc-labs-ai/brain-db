@@ -37,9 +37,7 @@ pub struct ForgetResult {
     pub replayed: bool,
 }
 
-/// Outcome of `execute_path` — multiple paths are
-/// computable, but the v1 wire frame carries only the top-1; this
-/// type preserves the full result for the streaming chunker.
+/// Ranked paths and terminal metadata from `execute_path`.
 #[derive(Debug, Clone)]
 pub struct PathResult {
     pub paths: Vec<Path>,
@@ -201,10 +199,7 @@ pub struct ReasonResult {
     /// Which inference pattern drove this result. `AnalogicalInference`
     /// when the VSA structural-fit nudge (see `executor::analogical`)
     /// moved the aggregate confidence materially away from its
-    /// evidence-only baseline; `EvidenceAccumulation` otherwise — the
-    /// v1 default and today's only other reachable value.
-    /// `CausalExplanation` is reserved for a future causal-chain
-    /// executor path that doesn't exist yet.
+    /// evidence-only baseline, and `EvidenceAccumulation` otherwise.
     pub inference_kind: InferenceKind,
     /// The claim the aggregate step evaluates: the observation text for
     /// a `ByText` observation, `None` for `ByMemoryId` (the handler then
@@ -244,7 +239,7 @@ pub enum InferenceKind {
     /// Reserved for a future causal-chain executor path — not
     /// produced by `execute_reason` today.
     CausalExplanation,
-    /// The v1 evidence-traversal walk (`walk_outward` over
+    /// The evidence-traversal walk (`walk_outward` over
     /// Supports/Contradicts edges), unmodified or only mildly nudged
     /// by the analogical-fit term.
     EvidenceAccumulation,
@@ -431,12 +426,7 @@ pub enum ReasonStatus {
     Cancelled,
 }
 
-/// One inference step emitted as REASON streams. In v1 the executor
-/// always produces exactly one step (the aggregate of all supporting
-/// and contradicting evidence), so the stream is length-1. The shape
-/// is kept multi-frame-ready: future iterations that walk supporting
-/// and contradicting passes independently can emit one step per pass
-/// without changing the framing.
+/// One inference step in the REASON stream.
 #[derive(Debug, Clone)]
 pub struct InferenceStep {
     /// Position in the emission order; first emitted step is 0.
@@ -460,9 +450,7 @@ pub struct InferenceStep {
 #[derive(Debug, Clone)]
 pub struct InferenceStreamTerminal {
     pub status: ReasonStatus,
-    /// Aggregate confidence across the whole stream. Equals the lone
-    /// step's confidence in v1; future multi-step iterations will
-    /// average / combine here.
+    /// Aggregate confidence across the whole stream.
     pub confidence: f32,
     pub steps_emitted: u32,
     /// Full per-stage trace, populated only when `execute_reason_stream`

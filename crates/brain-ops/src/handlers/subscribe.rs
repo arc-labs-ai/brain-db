@@ -1,7 +1,5 @@
 //! SUBSCRIBE — change-feed for new memories matching a filter.
 //!
-//! ## v1 scope
-//!
 //! - **EventBus**: in-process [`tokio::sync::broadcast`] of
 //!   [`EventEnvelope`]. The writer publishes one envelope per
 //!   successful committed mutation (single-op encode/forget +
@@ -380,7 +378,7 @@ impl EventEnvelope {
                 vector: None,
             }],
             // TXN brackets, checkpoints, salience updates, reclaims,
-            // consolidations, embedding migrations, kind/context
+            // consolidations, kind/context
             // updates are durable-only — no subscriber event today.
             _ => Vec::new(),
         }
@@ -886,7 +884,7 @@ impl SubscriptionRegistry {
     }
 
     /// Advance the recorded `final_lsn` for a stream. The pump
-    /// task calls this after each event it frames; the v1 dispatcher
+    /// task calls this after each event it frames; the dispatcher
     /// calls it once after the first matching event. An LSN of 0 marks
     /// an event with no durable WAL position, so it is not a resume
     /// point; ignoring it prevents a resuming client from replaying

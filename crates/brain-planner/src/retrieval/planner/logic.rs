@@ -314,8 +314,7 @@ pub enum PlanError {
 ///
 /// Returns [`PlanError::NoSignal`] if the request has neither
 /// text nor an entity anchor — without one of those, no
-/// retriever would match (v1 limitation; filter-only mode
-/// post-v1).
+/// retriever would match.
 pub fn plan(req: &QueryRequest) -> Result<QueryPlan, PlanError> {
     let routing = route(req);
 

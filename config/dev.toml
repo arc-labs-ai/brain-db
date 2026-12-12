@@ -229,12 +229,6 @@ channel_capacity = 1024
 # Skip memories that already have a pipeline audit row. Set to false
 # only for re-extraction backfill scenarios.
 skip_already_extracted = true
-# Re-extract a namespace's already-committed memories when it uploads a new
-# schema version. Policy: off, because one SCHEMA_UPLOAD against a large corpus
-# becomes one paid LLM call per affected memory with no operator in the loop. The
-# migration worker still reports how many memories fall outside the new schema,
-# and POST /v1/extract/backfill runs the same work deliberately.
-reextract_on_schema_change = false
 # Apply/gate infra-failure attempts one memory gets before its extraction is
 # abandoned — a durable FAILURE audit row is written and the memory leaves the
 # queue. Policy, but not a free number: it is the same per-item cap the backfill

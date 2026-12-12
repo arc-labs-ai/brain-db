@@ -581,9 +581,6 @@ pub struct StatementMetadata {
     /// Bit flags. Bits in use:
     /// - bit 0: row was authored from an open-vocabulary write
     ///   (predicate origin is `ImplicitFromWrite`).
-    /// - bit 1: `OUTSIDE_ACTIVE_SCHEMA` — the row's predicate is not in
-    ///   the namespace's active schema version. No production writer
-    ///   sets it.
     pub flags: u32,
     /// `1` if the row is stateful (per-statement signal), `0` otherwise.
     /// Copied from `PredicateDefinition.is_stateful` at write time.
@@ -623,20 +620,8 @@ pub struct StatementMetadata {
 
 /// Bit flags written to [`StatementMetadata::flags`].
 pub mod statement_flags {
-    /// The statement was created against a predicate that was interned
-    /// implicitly (schemaless write path). Distinct from
-    /// `OUTSIDE_ACTIVE_SCHEMA` because a later SCHEMA_UPLOAD might
-    /// adopt the predicate, in which case `OUTSIDE_ACTIVE_SCHEMA` is
-    /// cleared but `IMPLICIT_PREDICATE` remains as historical signal.
+    /// The statement was authored against a predicate interned by an open-vocabulary write.
     pub const IMPLICIT_PREDICATE: u32 = 1 << 0;
-    /// The statement's predicate is not present in the namespace's
-    /// active schema version. Readers must keep returning these rows;
-    /// a strict-mode query uses the flag to decide whether to drop
-    /// them.
-    ///
-    /// No production writer sets or clears it: neither SCHEMA_UPLOAD nor
-    /// STATEMENT_CREATE runs the sweep that would.
-    pub const OUTSIDE_ACTIVE_SCHEMA: u32 = 1 << 1;
 }
 
 impl StatementMetadata {
@@ -941,12 +926,6 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         tombstone_reason,
         record_invalidated_at_unix_nanos: s.record_invalidated_at_unix_nanos,
         is_current,
-        // Flags are owned by the wire handler / sweepers — neither
-        // `IMPLICIT_PREDICATE` nor `OUTSIDE_ACTIVE_SCHEMA` is derivable
-        // from the brain-core `Statement` alone (both need registry
-        // and active-schema lookups). Default to no flags here; the
-        // STATEMENT_CREATE handler / SCHEMA_UPLOAD will OR in the
-        // right bits after `metadata_from_statement` returns.
         flags: 0,
         is_stateful: u8::from(s.is_stateful),
         currency: crate::statement::resolve::currency_to_byte(s.currency),

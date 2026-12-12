@@ -66,7 +66,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("decode header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -125,13 +127,8 @@ async fn round_trip(
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "act-as-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -229,7 +226,7 @@ async fn recall_ids_as(
     );
     match body {
         ResponseBody::Recall(r) => {
-            assert!(r.is_final, "v1 RECALL response must be final");
+            assert!(r.is_final, "RECALL response must be final");
             r.memories.iter().map(|h| h.memory_id).collect()
         }
         other => panic!("expected RecallResp, got {other:?}"),
@@ -1028,7 +1025,7 @@ fn expect_error(opcode: u16, body: &ResponseBody, code: ErrorCodeWire, what: &st
     );
     match body {
         ResponseBody::Error(e) => assert_eq!(
-            e.code, code as u16,
+            e.code, code,
             "{what}: expected {code:?}, got {:?}: {}",
             e.code, e.message
         ),
@@ -1049,7 +1046,6 @@ async fn schema_upload_as(
         RequestBody::SchemaUpload(SchemaUploadRequest {
             schema_document: doc.into(),
             dry_run: false,
-            allow_breaking: false,
             act_as,
             scope: brain_protocol::SchemaScope::Space,
         }),
@@ -1612,7 +1608,7 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
             RequestBody::EntityRename(EntityRenameRequest {
                 entity_id,
                 new_canonical_name: "Renamed By B".into(),
-                move_to_alias: false,
+
                 act_as: as_b(),
             }),
         ),

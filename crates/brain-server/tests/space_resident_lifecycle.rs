@@ -360,7 +360,7 @@ impl Fixture {
                         TableDefinition::new("__space_records_owner");
                     let mut table = txn.open_table(owners).unwrap();
                     let mut bytes = table.get("generation").unwrap().unwrap().value().to_vec();
-                    bytes[52..68].copy_from_slice(&[99; 16]);
+                    bytes[48..64].copy_from_slice(&[99; 16]);
                     table.insert("generation", bytes.as_slice()).unwrap();
                 }
                 5 => {
@@ -387,11 +387,11 @@ impl Fixture {
         {
             let mut table = txn.open_table(placements).unwrap();
             let mut bytes = table.get(&key).unwrap().unwrap().value().to_vec();
-            assert_eq!(&bytes[..2], &[2, 3]);
+            assert_eq!(bytes[0], 3);
             match fault {
-                0 => bytes[2..18].copy_from_slice(&[99; 16]),
-                1 => bytes[78..94].copy_from_slice(&[99; 16]),
-                2 => bytes[102..110].copy_from_slice(&u64::MAX.to_be_bytes()),
+                0 => bytes[1..17].copy_from_slice(&[99; 16]),
+                1 => bytes[77..93].copy_from_slice(&[99; 16]),
+                2 => bytes[101..109].copy_from_slice(&u64::MAX.to_be_bytes()),
                 _ => unreachable!(),
             }
             table.insert(&key, bytes.as_slice()).unwrap();
@@ -1967,8 +1967,8 @@ fn seed_recall_document_rows<'a>(
 }
 
 /// Files `text` under `id` as a committed write would: the generation's term
-/// key and stamp are minted on the first call, sealed under the space ring of
-/// `keys`, which RECALL must then be given for the space.
+/// key is sealed under the space ring supplied by `keys`. RECALL requires
+/// that ring to open the term key.
 fn file_fixture_postings(
     txn: &redb::WriteTransaction,
     published: &Published,
@@ -2510,7 +2510,7 @@ fn exact_recall_analysis_preserves_results() {
 
         let (_, operators) = trace.retrievers[0].status_detail.split_once(" | ").unwrap();
         let mut tokens = operators.split_ascii_whitespace();
-        assert_eq!(tokens.next(), Some("operators=v1"));
+        assert_eq!(tokens.next(), Some("operators"));
         let observations: std::collections::HashMap<_, _> =
             tokens.map(|token| token.split_once(':').unwrap()).collect();
         if cue.is_empty() {
@@ -4183,20 +4183,8 @@ fn exact_recall_postings_forget_removes_entries() {
     }
 }
 
-struct OtherLanguageAnalyzer;
-
-impl brain_metadata::LexicalAnalyzer for OtherLanguageAnalyzer {
-    fn stamp(&self) -> brain_metadata::LexicalAnalyzerStamp {
-        brain_metadata::LexicalAnalyzerStamp::new("zz-other", 99)
-    }
-
-    fn terms(&self, text: &str, out: &mut Vec<String>) {
-        out.extend(text.split_whitespace().map(str::to_owned));
-    }
-}
-
 #[test]
-fn exact_recall_postings_stamp_mismatch_is_refused() {
+fn exact_recall_refuses_a_foreign_postings_key_identity() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let identity = published.paths.identity();
@@ -4210,10 +4198,14 @@ fn exact_recall_postings_stamp_mismatch_is_refused() {
             .unwrap()
             .insert(id.to_be_bytes(), &row)
             .unwrap();
-        let keys = recall_keys(None).unwrap();
-        brain_metadata::LexicalIndexing::new(&OtherLanguageAnalyzer, &keys)
-            .file(&txn, LOCAL_NAMESPACE, identity.space(), id, "orchard")
+        file_fixture_postings(&txn, &published, &recall_keys(None).unwrap(), id, "orchard");
+
+        let mut identities = txn
+            .open_table(brain_metadata::tables::lexical_postings::LEXICAL_KEY_ID_TABLE)
             .unwrap();
+        let mut foreign = identities.get(0).unwrap().unwrap().value();
+        foreign[0] ^= 1;
+        identities.insert(0, foreign).unwrap();
     }
     txn.commit().unwrap();
     drop(db);
@@ -4227,12 +4219,8 @@ fn exact_recall_postings_stamp_mismatch_is_refused() {
             matches!(
                 error,
                 ResidentSpaceRecordsError::LexicalPostings(
-                    brain_metadata::LexicalPostingsError::StampMismatch {
-                        ref found_language,
-                        found_version: 99,
-                        ..
-                    }
-                ) if found_language == "zz-other"
+                    brain_metadata::LexicalPostingsError::KeyIdentityMismatch
+                )
             ),
             "{error:?}"
         );
@@ -4841,7 +4829,7 @@ fn exact_recall_postings_work_is_independent_of_unrelated_rows() {
 }
 
 /// The row budget is refused before the lexical lane reads its postings
-/// stamp. An over-budget text row matched by its postings is refused before
+/// key. An over-budget text row matched by its postings is refused before
 /// any payload key opens its text: the space term key is the only key opened.
 #[test]
 fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
@@ -5894,7 +5882,7 @@ fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
     {
         let mut table = txn.open_table(placements).unwrap();
         let mut bytes = table.get(&key).unwrap().unwrap().value().to_vec();
-        bytes[66..74].copy_from_slice(&201u64.to_be_bytes());
+        bytes[65..73].copy_from_slice(&201u64.to_be_bytes());
         table.insert(&key, bytes.as_slice()).unwrap();
     }
     txn.commit().unwrap();
@@ -6385,7 +6373,6 @@ fn changed_persisted_owner_is_refused_before_resident_installation() {
     let fixture = Fixture::new();
     let first = fixture.publish(2);
     let pin = fixture.pin(&first);
-    // Keep the original checked pin while mutating only the owned fixture stamp.
     fixture.fault_records(&first, 4);
     assert!(matches!(
         ResidentSpaceRecords::open(
@@ -6395,7 +6382,38 @@ fn changed_persisted_owner_is_refused_before_resident_installation() {
             cache(),
         ),
         Err(ResidentSpaceRecordsError::Records(
-            SpaceRecordsError::OwnerStampMismatch
+            SpaceRecordsError::OwnerRecordMismatch
+        ))
+    ));
+}
+
+#[test]
+fn truncated_persisted_owner_is_refused_before_resident_installation() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let pin = fixture.pin(&published);
+    let db = fixture.pin(&published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let owner_table: TableDefinition<&str, &[u8]> =
+            TableDefinition::new("__space_records_owner");
+        let mut owners = txn.open_table(owner_table).unwrap();
+        let mut bytes = owners.get("generation").unwrap().unwrap().value().to_vec();
+        bytes.truncate(bytes.len() - 1);
+        owners.insert("generation", bytes.as_slice()).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+
+    assert!(matches!(
+        ResidentSpaceRecords::open(
+            pin,
+            NamespaceId::from(LOCAL_NAMESPACE),
+            &fixture.catalog,
+            cache(),
+        ),
+        Err(ResidentSpaceRecordsError::Records(
+            SpaceRecordsError::OwnerRecordFormat(_)
         ))
     ));
 }
@@ -7900,8 +7918,8 @@ mod native_encode_owner {
         assert_eq!(fresh.space(), original.space());
         assert_ne!(fresh.generation(), original.generation());
         assert!(!records.exists());
-        let old_memory = owner.call(inspect()).await.unwrap_err();
-        assert_eq!(old_memory.error_code(), ErrorCode::MemoryNotFound);
+        let erased_memory = owner.call(inspect()).await.unwrap_err();
+        assert_eq!(erased_memory.error_code(), ErrorCode::MemoryNotFound);
         assert!(owner.finish((1, 0)).await.is_empty());
     }
 

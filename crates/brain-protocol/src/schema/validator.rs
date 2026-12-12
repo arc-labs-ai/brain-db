@@ -6,7 +6,6 @@
 //! downstream storage code that takes `&ValidatedSchema` cannot be
 //! handed a raw `Schema`.
 //!
-//! Migration-time compatibility checks are out of scope for v1.
 
 use std::collections::HashMap;
 

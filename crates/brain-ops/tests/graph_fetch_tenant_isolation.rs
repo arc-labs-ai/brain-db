@@ -309,10 +309,9 @@ fn graph_fetch_forged_zero_scope_cursor_rejected_and_no_leak() {
         .iter()
         .any(|node| node.label.contains("Confidential")));
     let mut req = request();
-    // Version 1, statements enabled, statement phase, and a zeroed scope/key.
-    req.cursor = vec![0; 61];
+    // Statements enabled, statement phase, and a zeroed scope and key.
+    req.cursor = vec![0; 60];
     req.cursor[0] = 1;
-    req.cursor[1] = 1;
     let err = read(&fixture, space, RequestBody::GraphFetch(req)).unwrap_err();
     assert!(matches!(err, OpError::InvalidRequest(message)
         if message == "cursor does not belong to the caller's tenant"));

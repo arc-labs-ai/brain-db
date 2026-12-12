@@ -1,6 +1,6 @@
 # 19.01 Correctness and Durability
 
-> **TL;DR.** Correctness criteria (wire-protocol, semantic, recovery, idempotency) plus durability criteria (zero data loss on committed writes, RPO=0 / RTO per-shard, CRC + WAL invariants). These are the **lock gates** for v1.0: they are hardware-independent and run in CI on any box, which is what [`06_complete_acceptance.md`](06_complete_acceptance.md) locks on. The performance criteria of [`02_performance_targets.md`](02_performance_targets.md) are advisory by contrast.
+> **TL;DR.** Correctness criteria (wire-protocol, semantic, recovery, idempotency) plus durability criteria (zero data loss on committed writes, RPO=0 / RTO per-shard, CRC + WAL invariants). These are the **lock gates**: they are hardware-independent and run in CI on any box, which is what [`06_complete_acceptance.md`](06_complete_acceptance.md) locks on. The performance criteria of [`02_performance_targets.md`](02_performance_targets.md) are advisory by contrast.
 
 ## Correctness Criteria
 
@@ -11,8 +11,8 @@ Brain behaves as specified. This section enumerates correctness requirements tha
 
 **MUST**: every frame conforms to the protocol spec ([04. Wire Protocol](../04_wire_protocol/00_purpose.md)).
 
-- Magic bytes "BRN0" present.
-- Version byte matches.
+- Magic bytes "BRNF" present.
+- HELLO carries protocol version 1.
 - Header CRC32C valid.
 - Payload CRC32C valid (when included).
 - Length fields match actual payload sizes.
@@ -218,15 +218,13 @@ Tests: change config, verify behavior changes accordingly.
 
 Tests: trigger each error condition; verify the correct code.
 
-## 18. Schema versioning correctness
+## 18. Active-schema classification
 
-**MUST**: schema changes don't break existing data.
+**MUST**: classify statements against the active schema when requested. Statements
+whose predicates fall outside that schema remain stored and queryable.
 
-- New fields default appropriately.
-- Old data reads correctly with new code.
-- Migration (when needed) is correct.
-
-Tests: load v1 data with v1.x code; verify operations work.
+Tests: change the active schema, then verify statement classification and query
+results for predicates inside and outside it.
 
 ## 19. Determinism (where claimed)
 
@@ -251,7 +249,7 @@ Tests: review the spec; for each statement, write a test verifying it. The full 
 
 ## Durability Criteria
 
-The criteria Brain v1 must meet for data durability and consistency.
+The criteria Brain must meet for data durability and consistency.
 
 ## 1. The core promise
 
@@ -467,7 +465,7 @@ Tested: continuous load + periodic crashes + verifications.
 
 ## 20. The combined "no data loss" certification
 
-Brain v1 is certified if:
+Brain is certified if:
 
 ```
 Across all the tests above:

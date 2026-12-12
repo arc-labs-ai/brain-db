@@ -152,7 +152,7 @@ mod tests {
             let mut body = vec![0; peer.read_u32().await.unwrap() as usize];
             peer.read_exact(&mut body).await.unwrap();
             let value: serde_json::Value = ciborium::from_reader(body.as_slice()).unwrap();
-            assert_eq!(value["v"], protocol::VERSION);
+            assert_eq!(value["ok"]["items"], serde_json::json!([]));
             assert_eq!(value["batch_id"], 7);
             drop(pending);
         };

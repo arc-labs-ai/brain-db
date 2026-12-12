@@ -42,17 +42,8 @@
 //! worker drains the queue and skips every entry with
 //! `CausalSkipReason::NonCausalPredicate`.
 //!
-//! ## What's *not* in scope
-//!
-//! - LLM-judge causal inference. The worker only fires on
-//!   extractor-asserted causal statements; the LLM-judge path is a v2
-//!   item.
-//! - Multi-hop causal closure. If A caused B and B caused C, this
-//!   worker does not auto-derive A→C. That's a REASON-verb concern,
-//!   not a write-time materialisation.
-//! - Supersession-driven retraction. When a causal statement is
-//!   superseded the original edge persists. Tracked as a known v1
-//!   limitation; edge_scrub can be extended later.
+//! The worker derives edges from direct extractor assertions. Superseding a
+//! statement leaves its materialized edge in place.
 
 use brain_metadata::DeclScope;
 use redb::ReadableTable;
@@ -594,7 +585,7 @@ fn top_evidence_memory_ids(
         // For now: presence is sufficient — slot reclamation removes
         // tombstoned rows after grace, so a present row is live or
         // within grace. Edge writes against tombstoned-but-present
-        // memories are tolerable in v1 (edge_scrub cleans them).
+        // memories can remain until edge scrubbing.
         out.push(mid);
     }
     Ok(out)
@@ -643,7 +634,7 @@ fn hash_causal_batch(pairs: &[(MemoryId, MemoryId, f32)]) -> [u8; 32] {
     let mut sorted: Vec<(MemoryId, MemoryId)> = pairs.iter().map(|(c, e, _)| (*c, *e)).collect();
     sorted.sort();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"causal_edge:caused:v1");
+    hasher.update(b"causal_edge:caused");
     for (c, e) in &sorted {
         hasher.update(&c.to_be_bytes());
         hasher.update(&e.to_be_bytes());

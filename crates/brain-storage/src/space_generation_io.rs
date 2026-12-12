@@ -1173,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_retired_generation_keeps_a_sibling_generation_namespace_and_legacy_residue() {
+    fn remove_retired_generation_keeps_a_sibling_generation_namespace_and_unrelated_file() {
         let dir = tempfile::tempdir().unwrap();
         let retired = paths(dir.path(), 1, 3);
         let sibling = paths(dir.path(), 1, 4);
@@ -1182,7 +1182,7 @@ mod tests {
             published(generation);
         }
         let space = retired.root().parent().unwrap().parent().unwrap();
-        fs::write(space.join("legacy"), b"legacy residue").unwrap();
+        fs::write(space.join("unrelated"), b"unrelated contents").unwrap();
         let sibling_before = tree(sibling.root());
         let namespace_before = tree(other_namespace.namespace_root());
         let removed = remove_retired_generation(&retired).unwrap();
@@ -1191,10 +1191,16 @@ mod tests {
         assert!(!retired.staged_root().parent().unwrap().exists());
         assert_eq!(tree(sibling.root()), sibling_before);
         assert_eq!(tree(other_namespace.namespace_root()), namespace_before);
-        assert_eq!(fs::read(space.join("legacy")).unwrap(), b"legacy residue");
+        assert_eq!(
+            fs::read(space.join("unrelated")).unwrap(),
+            b"unrelated contents"
+        );
         remove_retired_generation(&sibling).unwrap();
         assert!(!sibling.root().parent().unwrap().exists());
-        assert_eq!(fs::read(space.join("legacy")).unwrap(), b"legacy residue");
+        assert_eq!(
+            fs::read(space.join("unrelated")).unwrap(),
+            b"unrelated contents"
+        );
     }
 
     #[test]

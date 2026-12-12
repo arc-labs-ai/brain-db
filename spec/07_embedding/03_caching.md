@@ -133,7 +133,7 @@ Stale entries are **not** proactively removed. Removing them would mean scanning
 
 A model change requires a restart, and a restart drops the cache entirely — it is in-memory and nothing persists it. That is the whole of cache invalidation in a shipped deployment. What the cache cannot absorb is an endpoint that changed beneath a running process: the fingerprint is derived from the space measured at boot, so a drifted endpoint's new rows are cached under the old fingerprint and read back as hits ([`07_failure_modes.md`](07_failure_modes.md) §15).
 
-`CachingDispatcher::clear` exists for tests and for a future migration path; **nothing in the server calls it**.
+`CachingDispatcher::clear` is used by tests.
 
 ## 10. Cache stats
 

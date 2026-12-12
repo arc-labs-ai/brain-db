@@ -16,7 +16,7 @@
 //!
 //! ## What the key carries, and in which order
 //!
-//! `(namespace, space, subject, row, digest, extractor, version, model)`
+//! `(namespace, space, subject, row, digest, extractor, model)`
 //!
 //! Scope leads, so every reach the rest of the engine needs is a range over a
 //! prefix of one key:
@@ -25,7 +25,7 @@
 //! - a space purge takes the space's — `(ns, space)`
 //! - `FORGET` range-deletes by row id (§9, §2) — `(ns, space, subject, row)`
 //!
-//! The extractor, its version and the model trail the digest so one TTL hint
+//! The extractor and the model trail the digest so one TTL hint
 //! still resolves to every row sharing an input: expiry is a property of the
 //! row, not of which extractor produced it.
 //!
@@ -99,17 +99,17 @@ use crate::tables::scope::RowScope;
 ///
 /// A cache entry and the memory's own text are bound to overlapping row ids,
 /// so the purpose is what stops one opening as the other.
-pub const CACHE_RESPONSE_PURPOSE: &str = "brain:llm-cache-response:v1";
+pub const CACHE_RESPONSE_PURPOSE: &str = "brain:llm-cache-response";
 
 /// The keyed digest's domain, separating this module's digests from every
 /// other user of the same subject key.
-pub const CACHE_DIGEST_DOMAIN: &str = "brain:llm-cache-request:v1";
+pub const CACHE_DIGEST_DOMAIN: &str = "brain:llm-cache-request";
 
 // ---------------------------------------------------------------------------
 // Key and value types.
 // ---------------------------------------------------------------------------
 
-/// `(namespace, space, subject, row, digest, extractor_id, extractor_version,
+/// `(namespace, space, subject, row, digest, extractor_id,
 /// model_id)`.
 ///
 /// Fixed-width throughout, so redb's lexicographic order over the tuple is
@@ -120,7 +120,6 @@ pub type LlmCacheScopedKey = (
     [u8; 16],
     [u8; 16],
     [u8; SUBJECT_DIGEST_LEN],
-    u32,
     u32,
     u64,
 );
@@ -241,8 +240,6 @@ pub struct LlmCacheKeying {
 pub struct LlmCacheRequest<'a> {
     /// The interned extractor id.
     pub extractor_id: u32,
-    /// The extractor's version, bumped when its prompt or parsing changes.
-    pub extractor_version: u32,
     /// The model identifier's digest.
     pub model_id: u64,
     /// The request content the entry is keyed on.
@@ -334,7 +331,7 @@ impl LlmCacheKeying {
 
     /// The keyed digest of one request under the row's subject key.
     ///
-    /// The preimage is scope, subject, row, extractor, version and model —
+    /// The preimage is scope, subject, row, extractor and model —
     /// all fixed-width — followed by the content, so no two requests can
     /// produce one preimage however the content ends.
     ///
@@ -346,13 +343,12 @@ impl LlmCacheKeying {
         keys: &dyn SubjectDataKeys,
         req: &LlmCacheRequest<'_>,
     ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
-        let mut preimage = Vec::with_capacity(68 + req.content.len());
+        let mut preimage = Vec::with_capacity(64 + req.content.len());
         preimage.extend_from_slice(&self.scope.namespace_id.to_be_bytes());
         preimage.extend_from_slice(&self.scope.space_id_bytes);
         preimage.extend_from_slice(&self.subject.to_bytes());
         preimage.extend_from_slice(&self.row.to_be_bytes());
         preimage.extend_from_slice(&req.extractor_id.to_be_bytes());
-        preimage.extend_from_slice(&req.extractor_version.to_be_bytes());
         preimage.extend_from_slice(&req.model_id.to_be_bytes());
         preimage.extend_from_slice(req.content);
         keys.subject_keyed_digest(
@@ -383,12 +379,12 @@ impl LlmCacheKeying {
     /// cache key, rendered.
     ///
     /// Every component of the key is in it, so a ciphertext cannot be moved
-    /// to another space, subject, memory, request, extractor, version or
+    /// to another space, subject, memory, request, extractor or
     /// model and still open. The timestamps are absent on purpose — they add
     /// no binding the key does not already give, and a re-cached row whose
     /// expiry moves would otherwise stop opening.
     fn aad(&self, digest: &[u8; SUBJECT_DIGEST_LEN], req: &LlmCacheRequest<'_>) -> RowAad {
-        let mut row = String::with_capacity(176);
+        let mut row = String::with_capacity(189);
         push_hex(&mut row, &self.scope.space_id_bytes);
         row.push(':');
         push_hex(&mut row, &self.row.to_be_bytes());
@@ -398,8 +394,6 @@ impl LlmCacheKeying {
         push_hex(&mut row, digest);
         row.push(':');
         push_hex(&mut row, &req.extractor_id.to_be_bytes());
-        row.push(':');
-        push_hex(&mut row, &req.extractor_version.to_be_bytes());
         row.push(':');
         push_hex(&mut row, &req.model_id.to_be_bytes());
         RowAad::new(
@@ -422,7 +416,6 @@ impl LlmCacheKeying {
             self.row.to_be_bytes(),
             digest,
             req.extractor_id,
-            req.extractor_version,
             req.model_id,
         )
     }
@@ -643,14 +636,13 @@ pub fn drop_subject(
     let subject = subject.to_bytes();
     drop_range(
         wtxn,
-        (namespace, space, subject, [0u8; 16], [0u8; 32], 0, 0, 0),
+        (namespace, space, subject, [0u8; 16], [0u8; 32], 0, 0),
         (
             namespace,
             space,
             subject,
             [0xFFu8; 16],
             [0xFFu8; 32],
-            u32::MAX,
             u32::MAX,
             u64::MAX,
         ),
@@ -672,14 +664,13 @@ pub fn drop_space(
 ) -> Result<usize, ScopedCacheError> {
     drop_range(
         wtxn,
-        (namespace, space, [0u8; 16], [0u8; 16], [0u8; 32], 0, 0, 0),
+        (namespace, space, [0u8; 16], [0u8; 16], [0u8; 32], 0, 0),
         (
             namespace,
             space,
             [0xFFu8; 16],
             [0xFFu8; 16],
             [0xFFu8; 32],
-            u32::MAX,
             u32::MAX,
             u64::MAX,
         ),
@@ -704,14 +695,13 @@ pub fn drop_row(
     let row = row.to_be_bytes();
     drop_range(
         wtxn,
-        (namespace, space, subject, row, [0u8; 32], 0, 0, 0),
+        (namespace, space, subject, row, [0u8; 32], 0, 0),
         (
             namespace,
             space,
             subject,
             row,
             [0xFFu8; 32],
-            u32::MAX,
             u32::MAX,
             u64::MAX,
         ),
@@ -775,7 +765,7 @@ fn drop_range(
 /// Retire every sealed row whose own expiry has passed, inside `wtxn`.
 ///
 /// Walks the hint index in expiry order and, for each hint, range-scans the
-/// trailing extractor / version / model components so one hint reaches every
+/// trailing extractor and model components so one hint reaches every
 /// row sharing an input. A row is removed only when **its own** expiry has
 /// passed: re-caching the same key with a longer TTL overwrites the row and
 /// leaves the earlier hint behind, and that stale hint must not evict a row
@@ -821,17 +811,9 @@ pub fn sweep_expired_sealed(
             .open_table(LLM_RESPONSES_SEALED_TABLE)
             .map_err(|e| ScopedCacheError::Storage(format!("open sealed: {e}")))?;
         for hint in &hints {
-            let lo: LlmCacheScopedKey = (hint.1, hint.2, hint.3, hint.4, hint.5, 0, 0, 0);
-            let hi: LlmCacheScopedKey = (
-                hint.1,
-                hint.2,
-                hint.3,
-                hint.4,
-                hint.5,
-                u32::MAX,
-                u32::MAX,
-                u64::MAX,
-            );
+            let lo: LlmCacheScopedKey = (hint.1, hint.2, hint.3, hint.4, hint.5, 0, 0);
+            let hi: LlmCacheScopedKey =
+                (hint.1, hint.2, hint.3, hint.4, hint.5, u32::MAX, u64::MAX);
             let iter = table
                 .range(lo..=hi)
                 .map_err(|e| ScopedCacheError::Storage(format!("range sealed: {e}")))?;
@@ -869,27 +851,6 @@ pub fn sweep_expired_sealed(
         }
     }
     Ok(retired)
-}
-
-/// Whether this file already holds a sealed cache row.
-///
-/// The question the sealed-payload format stamp's initialization turns on: a
-/// file with nothing sealed is bound to no format, and stamping it current
-/// claims nothing.
-///
-/// # Errors
-/// [`ScopedCacheError::Storage`] on a redb fault.
-pub fn holds_sealed_rows(db: &redb::Database) -> Result<bool, ScopedCacheError> {
-    let rtxn = db
-        .begin_read()
-        .map_err(|e| ScopedCacheError::Storage(format!("begin_read: {e}")))?;
-    match rtxn.open_table(LLM_RESPONSES_SEALED_TABLE) {
-        Ok(table) => Ok(!table
-            .is_empty()
-            .map_err(|e| ScopedCacheError::Storage(format!("is_empty: {e}")))?),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(ScopedCacheError::Storage(format!("open sealed: {e}"))),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,7 +997,6 @@ mod tests {
     fn request(content: &[u8]) -> LlmCacheRequest<'_> {
         LlmCacheRequest {
             extractor_id: 3,
-            extractor_version: 1,
             model_id: 0x0123_4567_89AB_CDEF,
             content,
         }
@@ -1090,7 +1050,7 @@ mod tests {
     #[test]
     fn two_subjects_with_identical_input_do_not_share_a_row() {
         // The cross-tenant read, asserted closed. Identical content,
-        // identical extractor, version and model: two rows, and neither
+        // identical extractor and model: two rows, and neither
         // subject's lookup reaches the other's.
         let dir = tempfile::tempdir().unwrap();
         let db = db(&dir, "c.redb");
@@ -1357,16 +1317,5 @@ mod tests {
         assert_eq!(retired, 1);
         assert_eq!(get(&db, &keys, &k, b"old"), CacheRead::Miss);
         assert_eq!(get(&db, &keys, &k, b"new"), CacheRead::Hit(b"r2".to_vec()));
-    }
-
-    #[test]
-    fn holds_sealed_rows_sees_a_row_and_an_empty_file_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = db(&dir, "c.redb");
-        assert!(!holds_sealed_rows(&db).unwrap());
-        let keys = TestKeys::new(1);
-        let k = keying(SPACE_A, 0x11, 1);
-        put(&db, &keys, &k, b"x", b"r");
-        assert!(holds_sealed_rows(&db).unwrap());
     }
 }

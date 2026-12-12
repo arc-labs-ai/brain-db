@@ -208,7 +208,7 @@ fn paginates_full_corpus_without_dup_or_skip() {
         req.limit = 7;
         req.cursor = cursor.clone();
         let frame = list(&fix, caller(), req);
-        assert!(frame.is_final, "each MEMORY_LIST frame is final in v1");
+        assert!(frame.is_final, "each MEMORY_LIST frame is final");
         assert!(frame.items.len() <= 7, "page must not exceed limit");
         for it in &frame.items {
             seen.push(it.memory_id);

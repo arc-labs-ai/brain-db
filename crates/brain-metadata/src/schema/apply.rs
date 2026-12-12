@@ -5,15 +5,12 @@
 //! schema-version row is written. The single code path used both
 //! by the system-schema bootstrap and by every user `SCHEMA_UPLOAD`.
 
-use crate::StatementWriteTransaction;
-use std::collections::HashSet;
-
 use brain_core::StatementKind;
-use brain_core::{Cardinality, EntityTypeId, KindCardinality, PredicateId, TemporalModel};
+use brain_core::{Cardinality, EntityTypeId, KindCardinality, TemporalModel};
 use brain_protocol::schema::{
     CardinalityAst, ObjectTypeDecl, SchemaItem, StatementKindAst, SubjectTypeDecl, ValidatedSchema,
 };
-use redb::{ReadableTable, WriteTransaction};
+use redb::WriteTransaction;
 
 use super::hierarchy::{relation_type_set_hierarchy, HierarchyError};
 use super::kind::{kind_intern, KindOpError};
@@ -27,9 +24,7 @@ use crate::relation::types::{
     relation_type_intern, RelationTypeOpError, RelationTypeRedeclaration,
 };
 use crate::schema_extractor_kind::extractor_kind;
-use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
 use crate::tables::scope::{DeclScope, TypeScope};
-use crate::tables::statement::{statement_flags, OpenStatementRows, StatementMetadata};
 
 #[derive(thiserror::Error, Debug)]
 pub enum SchemaApplyError {
@@ -302,79 +297,6 @@ fn map_temporal_model(t: brain_protocol::schema::TemporalModelAst) -> TemporalMo
         A::Event => TemporalModel::Event,
         A::None => TemporalModel::Atemporal,
     }
-}
-
-/// Mark every statement in `namespace` whose predicate isn't in the
-/// just-uploaded schema with [`statement_flags::OUTSIDE_ACTIVE_SCHEMA`]
-/// (and clear the flag from statements that *are* now in-vocabulary).
-///
-/// Cost: O(N) over the predicates table (small) plus O(N) over the
-/// statements table for the namespace's predicate ids.
-///
-/// Returns the count of rows whose flag bit changed.
-///
-/// No production call site: `schema_upload` does not run this sweep, so
-/// `OUTSIDE_ACTIVE_SCHEMA` is never set on a live shard.
-pub fn flag_statements_outside_schema(
-    wtxn: &StatementWriteTransaction,
-    namespace: &str,
-    active_predicate_ids: &HashSet<PredicateId>,
-) -> Result<usize, SchemaApplyError> {
-    // First pass: build the namespace ↔ predicate-id map so we don't
-    // touch every row in every other namespace.
-    let predicate_namespace_map: Vec<(PredicateId, String)> = {
-        let t = wtxn.open_table(PREDICATES_TABLE)?;
-        let mut out = Vec::new();
-        for entry in t.iter()? {
-            let (k, v) = entry?;
-            let pid = PredicateId::from(k.value());
-            let row: PredicateDefinition = v.value();
-            out.push((pid, row.namespace));
-        }
-        out
-    };
-    let in_namespace: HashSet<PredicateId> = predicate_namespace_map
-        .iter()
-        .filter(|(_, ns)| ns == namespace)
-        .map(|(p, _)| *p)
-        .collect();
-
-    let mut changed = 0usize;
-    let updates: Vec<([u8; 16], StatementMetadata)> = {
-        let t = wtxn.open_statement_rows()?;
-        let mut out = Vec::new();
-        for entry in t.iter()? {
-            let (k, v) = entry?;
-            let row: StatementMetadata = v.value();
-            let pid = PredicateId::from(row.predicate_id);
-            // Only inspect rows whose predicate lives in this
-            // namespace — cross-namespace rows are off-topic for
-            // this upload.
-            if !in_namespace.contains(&pid) {
-                continue;
-            }
-            let should_flag = !active_predicate_ids.contains(&pid);
-            let has_flag = row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
-            if should_flag != has_flag {
-                let mut new_row = row;
-                if should_flag {
-                    new_row.set_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
-                } else {
-                    new_row.clear_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
-                }
-                out.push((k.value(), new_row));
-            }
-        }
-        out
-    };
-    {
-        let mut t = wtxn.open_statement_rows_mut()?;
-        for (k, row) in updates {
-            t.put_graph_row(&k, &row)?;
-            changed += 1;
-        }
-    }
-    Ok(changed)
 }
 
 fn map_statement_kind(k: StatementKindAst) -> Option<StatementKind> {

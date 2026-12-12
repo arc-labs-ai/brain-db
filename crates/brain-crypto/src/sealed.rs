@@ -62,20 +62,6 @@ pub enum CryptoError {
     OpenFailed,
 }
 
-/// The version of the authenticated binding encoding below.
-///
-/// Every store that seals a payload stamps this value and refuses a stamp it did
-/// not write, because a change here changes the associated data and **no
-/// previously sealed row opens again**. There is nothing to migrate to: the
-/// material in an old row cannot be read in order to be re-sealed.
-///
-/// It lives beside the encoding rather than in a storage crate so that a change
-/// to the binding's byte encoding and the bump that change requires are one
-/// edit in one file. `binding_encoding_is_pinned_to_its_version` is the guard:
-/// it holds a golden byte string for each kind, so altering the encoding fails
-/// that test, and the fix is to bump this constant and re-pin the goldens.
-pub const BINDING_FORMAT: u32 = 1;
-
 /// The authenticated domain of a ciphertext.
 ///
 /// A structural tag, authenticated with the ciphertext. Without it the two
@@ -801,20 +787,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod binding_format_tests {
+mod binding_encoding_tests {
     use super::*;
 
-    /// The guard that makes [`BINDING_FORMAT`] self-maintaining.
-    ///
-    /// A change to the associated-data encoding stops every previously sealed
-    /// row from opening, so the version must move with it. Pinning the exact
-    /// bytes here means the encoding cannot be altered without this test
-    /// failing, and the only correct way to make it pass again is to bump the
-    /// version and re-pin — which is the bump a storage crate is waiting for.
     #[test]
-    fn binding_encoding_is_pinned_to_its_version() {
-        assert_eq!(BINDING_FORMAT, 1, "re-pin the goldens below when bumping");
-
+    fn binding_encoding_matches_canonical_bytes() {
         let credential = Binding::credential("ns", "provider", "purpose");
         assert_eq!(
             credential.as_bytes(),

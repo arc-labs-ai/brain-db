@@ -39,7 +39,6 @@ typed-graph table on restart.
 | `llm_cache` | Separate redb-backed LLM response cache. |
 | `llm_credential` / `llm_spend` | Tenant provider credentials (sealed) and cumulative spend for the non-extraction model stages. |
 | `page_cache` | How much memory each redb page cache is opened with. |
-| `storage_version` | On-disk storage-version stamping. `CURRENT_SCHEMA_VERSION` is 1, and open-time refusal is symmetric: a newer *or* older stamp is rejected rather than converted. |
 
 ## Where it fits
 

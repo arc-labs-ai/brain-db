@@ -67,6 +67,12 @@ Hourly (`[workers] counter_reconciliation_interval_sec`, default 3 600):
 
 The cycle is bounded by `batch_size` and `max_runtime` (30 s). `batch_size` for this worker **defaults to 1**, so a default deployment checks one memory per hour — the walk is deliberately a trickle, because drift is expected to be absent and the check exists to catch a bug rather than to keep a hot counter honest. An operator who wants real coverage raises the cadence; the batch size is a code default with no key.
 
+The persisted cursor is exactly one 16-byte big-endian memory ID. A malformed
+cursor is reported as storage corruption before any repairs. Repairs and
+cursor advancement commit in one transaction
+(`crates/brain-metadata/src/tables/counter_reconcile_cursor.rs`,
+`crates/brain-workers/src/workers/counter_reconcile.rs`).
+
 ### 2.3 The drift detection
 
 A corrected row is a fixed bug symptom, not a routine event: in normal operation the drift rate is zero. There is no percentage threshold and no alert — the signal is `brain_worker_processed_total{worker="counter_reconcile"}` rising at all, together with the worker's trace output.

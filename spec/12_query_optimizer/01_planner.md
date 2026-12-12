@@ -297,7 +297,7 @@ Latency: < 50 µs typically (network-dependent).
 
 Higher-level frame validation:
 
-- Magic, version, opcode are all valid.
+- Magic, opcode are all valid.
 - Payload length is within limits.
 - Stream ID is acceptable.
 - The session is in a state where this frame is allowed (e.g., not in handshake).
@@ -363,9 +363,9 @@ The marshaller doesn't do work; it copies and rearranges. Fast.
 
 ## 9. Phase 8: Frame response
 
-The response payload is CBOR-encoded. The 32-byte frame header is filled in:
+The response payload is CBOR-encoded. The 31-byte frame header is filled in:
 
-- Magic, version, opcode (the response opcode), flags.
+- Magic, opcode (the response opcode), flags.
 - Stream ID matching the request.
 - Payload length and CRC.
 - Header CRC.

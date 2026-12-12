@@ -2,7 +2,7 @@
 
 Request/response body schemas for the typed-graph "noun" opcodes — the entity (`0x0130–0x013F`), statement (`0x0140–0x014F`), and relation (`0x0150–0x015F`) ranges. The opcodes in these ranges create, read, mutate, and expire the typed records that ride on top of Brain's substrate memory model.
 
-Brain's wire protocol — 32-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the noun opcodes.
+Brain's wire protocol — 31-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the noun opcodes.
 
 Cross-references:
 - [`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md) — entity record semantics.
@@ -173,7 +173,7 @@ pub struct EntityUpdateRequest {
 Semantics:
 
 1. **Replace-not-merge for `aliases` and `attributes_blob`**. The handler reads the current row, replaces these fields, and writes back. Delta-encoded variants are a future option; the shipping shape is full-replace for simplicity.
-2. If `canonical_name` differs from the current row's, the handler triggers the rename path internally (old name moves into `aliases`, `embedding_version` bumps, exact-name index is rewritten). Equivalent to `ENTITY_RENAME` with `move_to_alias = true`.
+2. If `canonical_name` differs from the current row's, the handler triggers the rename path internally (the replaced name moves into `aliases`, `embedding_version` advances, and the exact-name index is rewritten).
 3. `entity_type` is **not mutable** via `ENTITY_UPDATE`. A future `RETYPE_ENTITY` opcode handles type changes.
 4. `updated_at_unix_nanos` is set to the server's clock.
 5. Idempotency via the request envelope’s `idempotency_key`.
@@ -201,16 +201,14 @@ pub struct EntityUpdateResponse {
 pub struct EntityRenameRequest {
     pub entity_id: WireUuid,
     pub new_canonical_name: String,
-    pub move_to_alias: bool,        // default = true; preserves the old name as an alias
 }
 ```
 
 Semantics:
 
-1. Strictly a name change. Attributes and existing aliases are unchanged.
-2. If `move_to_alias = true`, the **old** canonical name is appended to the alias list (deduplicated by normalized form).
+1. The rename preserves attributes and existing aliases.
+2. The replaced canonical spelling is appended to the alias list (deduplicated by normalized form).
 3. `embedding_version` is bumped so the embedding worker re-embeds.
-4. **Current constraint:** the handler rejects `move_to_alias = false` with `INVALID_ARGUMENT`. A "no-trail" rename mode is deferred; the flag is wired through end-to-end so that path is ready when it lands.
 
 #### Response body — `EntityRenameResponse`
 
@@ -224,7 +222,7 @@ pub struct EntityRenameResponse {
 
 - `ENTITY_NOT_FOUND` (`0x30`)
 - `DUPLICATE_CANONICAL_NAME` — `new_canonical_name` collides under the same type.
-- `INVALID_ARGUMENT` — empty name, name too long, or `move_to_alias=false` (currently unsupported).
+- `INVALID_ARGUMENT` — empty name or name too long.
 
 ### ENTITY_MERGE (0x0134)
 
@@ -716,6 +714,10 @@ pub struct StatementHistoryResponseFrame {
 ```
 
 Returns the chain in `version` order (ascending), a page at a time. Suppresses retracted statements regardless of `include_tombstoned`.
+
+For statement history, statement list and relation list, echo only an opaque
+continuation returned for the same request scope and filters. Start with an
+empty cursor after a coordinated reset.
 
 Pagination is keyset (seek), keyed on the **immutable `version` number** of the chain — the cursor is the last version returned, and the next page scans strictly past it. Because `version` never mutates, the exhaustive-tiling contract holds: following `next_cursor` to exhaustion yields the union of the chain with each version exactly once, no gap and no duplicate, even when a new version is appended between page fetches. `total_versions` is the full chain length so a client can render progress; a filtered page (`include_tombstoned = false`) may return fewer than `limit` items while `next_cursor` remains non-empty. The cursor is opaque and encodes the `include_tombstoned` toggle; echoing a cursor back with a different toggle is rejected `STALE_CURSOR`, because the resumed page's filtered tiling would otherwise gap or duplicate.
 

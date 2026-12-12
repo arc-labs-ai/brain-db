@@ -29,7 +29,7 @@
 //! **Cursors.** A single-shard query (`?shard=N`) uses the
 //! simple `base64url(ts_be[8] ++ audit_id[16])` token encoding that shard's
 //! last index key. A deployment-wide query uses a **compound cursor**: a
-//! versioned, per-shard vector of positions (each shard is `Start`,
+//! per-shard vector of positions (each shard is `Start`,
 //! `Resume(index-key)`, or `Exhausted`). Resuming re-queries each
 //! non-exhausted shard from its recorded position and re-merges; the token
 //! goes `null` once every shard is exhausted. The compound cursor is bound
@@ -225,20 +225,19 @@ impl ShardPos {
     }
 }
 
-/// Version tag on the compound cursor wire form. Bumped if the layout
-/// changes so a stale token is rejected rather than misread.
-const COMPOUND_CURSOR_VERSION: u8 = 1;
+const COMPOUND_CURSOR_MAGIC: &[u8; 4] = b"AUDC";
+const COMPOUND_CURSOR_HEADER_BYTES: usize = COMPOUND_CURSOR_MAGIC.len() + 2;
 const FLAG_EXHAUSTED: u8 = 0;
 const FLAG_RESUME: u8 = 1;
 const FLAG_START: u8 = 2;
 
 /// Encode a deployment-wide position vector as
-/// `base64url(ver[1] ++ n[2 BE] ++ (flag[1] ++ [key[24] if RESUME])*)`.
+/// `base64url("AUDC" ++ n[2 BE] ++ (flag[1] ++ [key[24] if RESUME])*)`.
 /// The embedded shard count `n` binds the token to the topology it was
 /// minted under; [`decode_compound_cursor`] rejects a mismatch.
 fn encode_compound_cursor(positions: &[ShardPos]) -> String {
-    let mut buf = Vec::with_capacity(3 + positions.len() * 25);
-    buf.push(COMPOUND_CURSOR_VERSION);
+    let mut buf = Vec::with_capacity(COMPOUND_CURSOR_HEADER_BYTES + positions.len() * 25);
+    buf.extend_from_slice(COMPOUND_CURSOR_MAGIC);
     let n = positions.len() as u16;
     buf.extend_from_slice(&n.to_be_bytes());
     for pos in positions {
@@ -256,33 +255,40 @@ fn encode_compound_cursor(positions: &[ShardPos]) -> String {
 }
 
 /// Decode a compound `cursor=` token for a deployment-wide query. Rejects
-/// any token whose version, embedded shard count (`expected_shards`), or
+/// any token whose embedded shard count differs from `expected_shards` or whose
 /// framing is malformed.
 fn decode_compound_cursor(raw: &str, expected_shards: usize) -> Result<Vec<ShardPos>, String> {
+    let max_bytes = COMPOUND_CURSOR_HEADER_BYTES + expected_shards * 25;
+    if raw.len() > (max_bytes * 4).div_ceil(3) {
+        return Err("invalid cursor: exceeds shard position bound".to_string());
+    }
     let bytes = URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| "invalid cursor: not base64url".to_string())?;
-    if bytes.len() < 3 {
-        return Err("invalid cursor: truncated header".to_string());
-    }
-    if bytes[0] != COMPOUND_CURSOR_VERSION {
-        return Err("invalid cursor: unknown version".to_string());
-    }
-    let n = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
+    let Some([count_hi, count_lo, positions_bytes @ ..]) =
+        bytes.strip_prefix(COMPOUND_CURSOR_MAGIC)
+    else {
+        return Err("invalid cursor: malformed compound header".to_string());
+    };
+    let n = u16::from_be_bytes([*count_hi, *count_lo]) as usize;
     if n != expected_shards {
         return Err("invalid cursor: shard count mismatch".to_string());
     }
     let mut positions = Vec::with_capacity(n);
-    let mut i = 3;
+    let mut i = 0;
     for _ in 0..n {
-        let flag = *bytes.get(i).ok_or("invalid cursor: truncated body")?;
+        let flag = *positions_bytes
+            .get(i)
+            .ok_or("invalid cursor: truncated body")?;
         i += 1;
         match flag {
             FLAG_EXHAUSTED => positions.push(ShardPos::Exhausted),
             FLAG_START => positions.push(ShardPos::Start),
             FLAG_RESUME => {
                 let end = i + 24;
-                let key = bytes.get(i..end).ok_or("invalid cursor: truncated key")?;
+                let key = positions_bytes
+                    .get(i..end)
+                    .ok_or("invalid cursor: truncated key")?;
                 let mut ts = [0u8; 8];
                 ts.copy_from_slice(&key[..8]);
                 let mut audit_id = [0u8; 16];
@@ -296,7 +302,7 @@ fn decode_compound_cursor(raw: &str, expected_shards: usize) -> Result<Vec<Shard
             _ => return Err("invalid cursor: bad flag".to_string()),
         }
     }
-    if i != bytes.len() {
+    if i != positions_bytes.len() {
         return Err("invalid cursor: trailing bytes".to_string());
     }
     Ok(positions)
@@ -417,7 +423,7 @@ async fn fetch_bufs<R>(
 /// K-way merge across per-shard buffers already sorted in `key` order.
 /// Emits up to `limit` rows and computes each shard's next position:
 /// `Exhausted` once its buffer is drained with no more rows, `Resume` at
-/// the last row consumed from it, or its prior position unchanged when this
+/// the last row consumed from it, or its position unchanged when this
 /// round consumed nothing from it.
 fn merge_round<R, K>(
     mut bufs: Vec<ShardBuf<R>>,
@@ -473,7 +479,7 @@ where
             None => {
                 // Consumed nothing this round. If the shard genuinely
                 // returned no rows it is exhausted; otherwise its rows are
-                // still pending and its prior position is preserved.
+                // still pending and its position is preserved.
                 if buf.rows.is_empty() {
                     positions[s] = ShardPos::Exhausted;
                 }
@@ -499,13 +505,12 @@ fn page_to_json(page: &AuditPage, next_cursor: Option<&str>) -> String {
                 write!(
                     &mut out,
                     "{{\"audit_id\":\"{aid}\",\"memory_id\":\"{mid}\",\"extractor_id\":{eid},\
-                     \"extractor_version\":{ev},\"schema_version\":{sv},\
+                     \"schema_version\":{sv},\
                      \"started_at_unix_nanos\":{sa},\"completed_at_unix_nanos\":{ca},\
                      \"status\":{st},\"status_reason\":{sr},\"outputs\":[",
                     aid = hex_encode(&r.audit_id_bytes),
                     mid = hex_encode(&r.memory_id_bytes),
                     eid = r.extractor_id,
-                    ev = r.extractor_version,
                     sv = r.schema_version,
                     sa = r.started_at_unix_nanos,
                     ca = r.completed_at_unix_nanos,
@@ -722,6 +727,10 @@ mod tests {
     fn compound_cursor_rejects_garbage() {
         assert!(decode_compound_cursor("!!!", 1).is_err());
         assert!(decode_compound_cursor(&URL_SAFE_NO_PAD.encode([0u8; 1]), 1).is_err());
+        let truncated_key = URL_SAFE_NO_PAD.encode(b"AUDC\x00\x01\x01");
+        assert!(decode_compound_cursor(&truncated_key, 1).is_err());
+        let foreign = URL_SAFE_NO_PAD.encode(b"XYZ!\x00\x01\x02");
+        assert!(decode_compound_cursor(&foreign, 1).is_err());
     }
 
     #[test]
@@ -769,8 +778,8 @@ mod tests {
     #[test]
     fn merge_round_preserves_untouched_shard_position() {
         // Shard 1 contributes nothing this round (its row sorts after the
-        // page) and stays at its prior Resume position rather than resetting.
-        let prior = AuditCursor {
+        // page) and stays at its Resume position rather than resetting.
+        let resume = AuditCursor {
             ts: 100,
             audit_id: [7u8; 16],
         };
@@ -788,7 +797,7 @@ mod tests {
                 active: true,
             },
         ];
-        let prev = vec![ShardPos::Start, ShardPos::Resume(prior)];
+        let prev = vec![ShardPos::Start, ShardPos::Resume(resume)];
         let (rows, positions) = merge_round(
             bufs,
             &prev,
@@ -801,7 +810,7 @@ mod tests {
         );
         assert_eq!(rows, vec![0]);
         assert_eq!(positions[0], ShardPos::Exhausted);
-        assert_eq!(positions[1], ShardPos::Resume(prior));
+        assert_eq!(positions[1], ShardPos::Resume(resume));
     }
 
     #[test]

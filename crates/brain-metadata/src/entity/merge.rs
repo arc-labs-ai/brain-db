@@ -251,7 +251,7 @@ pub fn merge_audit_id(
     at_unix_nanos: u64,
 ) -> MergeId {
     let mut h = blake3::Hasher::new();
-    h.update(b"brain.entity.merge.audit_id.v1");
+    h.update(b"brain.entity.merge.audit_id");
     h.update(&scope.namespace_id.to_be_bytes());
     h.update(&scope.space_id_bytes);
     h.update(&survivor.to_bytes());

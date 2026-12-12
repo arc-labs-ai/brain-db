@@ -27,14 +27,14 @@ pub const SPACE_BASE: [u8; 16] = [0u8; 16];
 /// Domain separator for the reserved knowledge space of a namespace. Folded
 /// into the derivation so no other 16-byte id in the deployment is computed
 /// from the same material.
-const KNOWLEDGE_SPACE_DOMAIN: &[u8] = b"brain:knowledge-space:v1";
+const KNOWLEDGE_SPACE_DOMAIN: &[u8] = b"brain:knowledge-space";
 
 /// The UUID version nibble a knowledge space id carries.
 ///
 /// `0xF` names no defined UUID version. Every space id a tenant can bring
 /// into being is a UUID of a defined version — see [`knowledge_space`] — so
 /// this nibble is what keeps the reserved space out of their reach.
-const KNOWLEDGE_SPACE_VERSION: u8 = 0xF0;
+const KNOWLEDGE_SPACE_RESERVED_NIBBLE: u8 = 0xF0;
 
 /// The reserved KNOWLEDGE SPACE of one namespace: the space whose rows every
 /// space in that namespace reads, and which no space implicitly writes to.
@@ -68,7 +68,7 @@ pub fn knowledge_space(namespace_id: u32) -> [u8; 16] {
     hasher.update(&namespace_id.to_be_bytes());
     let mut id = [0u8; 16];
     id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    id[6] = (id[6] & 0x0F) | KNOWLEDGE_SPACE_VERSION;
+    id[6] = (id[6] & 0x0F) | KNOWLEDGE_SPACE_RESERVED_NIBBLE;
     id
 }
 
@@ -587,7 +587,7 @@ mod tests {
             "default",
             "knowledge",
             "knowledge-base",
-            "brain:knowledge-space:v1",
+            "brain:knowledge-space",
             "\u{0}",
             "a space with spaces",
             &"x".repeat(4096),

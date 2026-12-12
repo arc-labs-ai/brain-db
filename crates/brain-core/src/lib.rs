@@ -28,7 +28,6 @@ pub mod edges;
 pub mod error;
 pub mod ids;
 mod memory_budget;
-pub mod migration;
 mod namespace_name;
 pub mod nodes;
 pub mod resolution;
@@ -49,9 +48,6 @@ pub use ids::{
     AuditId, EntityId, EntityTypeId, EvidenceOverflowId, ExtractorId, MemoryId, MergeId,
     NamespaceId, PredicateId, RelationId, RelationTypeId, RequestId, SessionId, ShardId, SlotIndex,
     SlotVersion, SpaceId, StatementId, SubjectId, SubjectNameError, TxnId, MAX_SLOT_INDEX,
-};
-pub use migration::{
-    MigrationByReason, MigrationId, MigrationItem, MigrationPlan, MigrationReason, MigrationSummary,
 };
 pub use namespace_name::{
     validate_namespace_name, InvalidNamespaceName, NamespaceName, NAMESPACE_NAME_MAX_LEN,

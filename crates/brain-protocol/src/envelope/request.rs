@@ -1003,13 +1003,8 @@ mod tests {
         for body in [
             RequestBody::Hello(HelloPayload {
                 client_id: "example-client/1.0".into(),
-                supported_versions: vec![crate::VERSION],
-                capabilities: HelloCapabilities {
-                    streaming: true,
-                    compression_zstd: false,
-                    server_push: false,
-                },
-                client_connection_token: None,
+                protocol_version: crate::connection::handshake::PROTOCOL_VERSION,
+                capabilities: HelloCapabilities { streaming: true },
             }),
             RequestBody::Auth(AuthPayload {
                 method: AuthMethod::Token,
@@ -1029,10 +1024,7 @@ mod tests {
         }
     }
 
-    /// `act_as` on capabilities + the schema family: round-trips, is
-    /// surfaced by `act_as_of`, and — when absent — leaves the historical
-    /// byte layout untouched (an old client's bytes still decode, and a new
-    /// encoder with `act_as: None` emits exactly what the old one did).
+    /// The selector round-trips and is exposed by `act_as_of`.
     #[test]
     fn capabilities_and_schema_ops_carry_act_as() {
         let sel = ActAs {
@@ -1048,7 +1040,6 @@ mod tests {
             RequestBody::SchemaUpload(SchemaUploadRequest {
                 schema_document: "namespace acme\n".into(),
                 dry_run: false,
-                allow_breaking: false,
                 act_as: Some(sel.clone()),
                 scope: crate::SchemaScope::Namespace,
             }),
@@ -1460,7 +1451,6 @@ mod tests {
             RequestBody::EntityRename(EntityRenameRequest {
                 entity_id: sample_uuid(1),
                 new_canonical_name: "n2".into(),
-                move_to_alias: true,
                 act_as: sel(),
             }),
             RequestBody::EntityMerge(EntityMergeRequest {

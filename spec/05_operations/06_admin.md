@@ -79,7 +79,7 @@ Specified in this section and **not built**:
 | `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
 | Per-space statistics and space routes | The admin plane registers no `/v1/spaces` route; `GET` and `DELETE` answer 404. Spaces are managed on the data plane (§9) |
 | Moving memories, reclassifying memories, and listing tombstones | No operator routes. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
-| Token inspection and embedding migration | No operator routes. See [07.06 Migration](../07_embedding/06_migration.md) |
+| Token inspection | No operator route |
 
 ## 3. Statistics — `GET /metrics` and the debug snapshot
 
@@ -99,8 +99,7 @@ families is [17.01 Signals](../17_observability/01_signals.md); families that
 are declared but not yet emitted are marked there and in
 [17.03 Alerts](../17_observability/03_alerts.md).
 
-The debug snapshot is a point-in-time structure for one shard, and v1
-populates four fields: `workers` (the scheduler snapshot), `pending_requests`
+The debug snapshot is a point-in-time structure for one shard with four populated fields: `workers` (the scheduler snapshot), `pending_requests`
 (the shard's dispatch-queue depth), `derivation_queue` (the extraction
 backlog), and `in_memory_state_summary` (HNSW plus storage stats).
 `pending_requests` and `derivation_queue` are deliberately separate: the first
@@ -326,6 +325,14 @@ life of the process.
 | `open_namespace_stores_per_shard` | Resident namespace slots per shard, each covering metadata, aids and credentials |
 | `stats_rebuild_scans_per_shard` | Dedicated stats rebuild scan slots per shard, at least 1 |
 | `stats_rebuild_scan_cache_bytes_per_store` | Bytes of scratch page cache per active stats rebuild scan |
+
+### Erasure receipt custody
+
+The receipt store admits the two typed chain tables together and refuses a
+partial or foreign table pair (`crates/brain-metadata/src/erasure_receipt.rs`).
+Before initializing an empty chain at cutover, obtain authorization to archive
+or dispose of the receipt files and replicas. Remove retained copies from the
+runtime path and preserve their audit custody.
 
 ## 14. Cache flush — not an operation
 

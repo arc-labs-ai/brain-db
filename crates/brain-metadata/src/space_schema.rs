@@ -3,9 +3,8 @@
 //! A space's schema lives in its own generation, scoped to that space, so the
 //! predicates its claims and extractions intern carry the cardinality and
 //! volatility the space declared. Each upload, replace or drop is one
-//! `SpaceSchema` WAL record carrying the validated schema and the validator
-//! version that accepted it; replay applies the record and never re-validates
-//! text, so a newer validator cannot change history.
+//! `SpaceSchema` WAL record carrying the typed schema declarations;
+//! replay applies those declarations.
 //!
 //! A record names the version it expects to create. The apply refuses when
 //! the space's next version is a different one, and a repeat of the request
@@ -29,7 +28,7 @@ mod store;
 mod tests;
 
 use crate::StatementWriteTransaction;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use brain_core::{NamespaceId, Predicate, PredicateId, RequestId, StatementKind};
 use brain_storage::wal::Lsn;
@@ -43,7 +42,6 @@ use crate::statement::crud::statement_any_reference_by_predicate;
 use crate::statement::StatementOpError;
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope, SPACE_BASE};
-use crate::tables::statement::{statement_flags, STATEMENTS_BY_PREDICATE_ID_TABLE};
 
 pub use body::SpaceSchemaBodyError;
 pub use decl::{
@@ -109,8 +107,6 @@ pub enum SpaceSchemaCorruption {
     RequestKeyMismatch,
     #[error("stored space schema encoding is invalid")]
     SchemaEncoding,
-    #[error("statement index names a statement with no row")]
-    StatementIndex,
 }
 
 /// A schema request was refused or met a storage fault.
@@ -126,6 +122,8 @@ pub enum SpaceSchemaError {
     Corruption(#[from] SpaceSchemaCorruption),
     #[error("predicate {0:?} has no registry row")]
     UnknownPredicate(PredicateId),
+    #[error("active schema: {0}")]
+    ActiveSchema(#[from] crate::schema::store::EffectiveSchemaError),
     #[error("predicate registry: {0}")]
     Predicate(#[from] crate::schema::predicate::PredicateOpError),
     #[error("statement references: {0}")]
@@ -374,7 +372,6 @@ fn apply(
         check_vocabulary(txn, scope, &request.mode, prior, &next)?;
     }
     store::write(txn, scope, prior, next_version, &next)?;
-    flag_statements_outside(txn, scope, prior, &next)?;
     Ok(next_version)
 }
 
@@ -449,78 +446,43 @@ fn check_vocabulary_change(
     Ok(())
 }
 
-/// Sets [`statement_flags::OUTSIDE_ACTIVE_SCHEMA`] on each of `scope`'s
-/// statements whose predicate is in a namespace `prior` or `next` declares
-/// predicates in and that `next` does not declare, and clears it on each
-/// whose predicate `next` declares. The work is one seek per predicate the
-/// space's statements use plus one row per statement under those namespaces.
-fn flag_statements_outside(
-    txn: &StatementWriteTransaction,
-    scope: RowScope,
-    prior: Option<&SpaceSchemaDecls>,
-    next: &SpaceSchemaDecls,
-) -> Result<(), SpaceSchemaError> {
-    let namespaces: BTreeSet<&str> = prior
-        .into_iter()
-        .flat_map(SpaceSchemaDecls::predicates)
-        .chain(next.predicates())
-        .filter_map(|decl| decl.name().as_str().split_once(':'))
-        .map(|(namespace, _)| namespace)
-        .collect();
-    if namespaces.is_empty() {
-        return Ok(());
-    }
-    let (namespace, space) = (scope.namespace_id, scope.space_id_bytes);
-    let registry = txn.open_table(PREDICATES_TABLE)?;
-    let by_predicate = txn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-    let mut statements = txn.open_statement_rows_mut()?;
-    let mut from = 0u32;
-    loop {
-        let Some(first) = by_predicate
-            .range((namespace, space, from, [0u8; 16])..=(namespace, space, u32::MAX, [0xFF; 16]))?
-            .next()
-        else {
-            return Ok(());
-        };
-        let predicate = first?.0.value().2;
-        let row = registry.get(&predicate)?.map(|row| row.value()).ok_or(
-            SpaceSchemaError::UnknownPredicate(PredicateId::from(predicate)),
-        )?;
-        if namespaces.contains(row.namespace.as_str()) {
-            let outside = next
-                .predicate(&format!("{}:{}", row.namespace, row.name))
-                .is_none();
-            let cell = (namespace, space, predicate, [0u8; 16])
-                ..=(namespace, space, predicate, [0xFF; 16]);
-            for entry in by_predicate.range(cell)? {
-                let id = entry?.0.value().3;
-                let mut statement = statements
-                    .get(id)?
-                    .map(|row| row.value())
-                    .ok_or(SpaceSchemaCorruption::StatementIndex)?;
-                if statement.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA) != outside {
-                    if outside {
-                        statement.set_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
-                    } else {
-                        statement.clear_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
-                    }
-                    statements.put_graph_row(&id, &statement)?;
-                }
-            }
-        }
-        let Some(after) = predicate.checked_add(1) else {
-            return Ok(());
-        };
-        from = after;
-    }
-}
-
 /// `scope`'s active schema, or `None` when the space declared none.
 pub fn read_space_schema(
     rtxn: &ReadTransaction,
     scope: RowScope,
 ) -> Result<Option<ActiveSpaceSchema>, SpaceSchemaError> {
     store::read(&rtxn.open_table(store::SCHEMAS)?, scope)
+}
+
+/// Classify a stored statement against the active vocabulary in its scope.
+pub fn statement_outside_active_schema(
+    rtxn: &ReadTransaction,
+    statement: &crate::tables::statement::StatementMetadata,
+) -> Result<bool, SpaceSchemaError> {
+    let scope = statement.scope();
+    let predicate = rtxn
+        .open_table(PREDICATES_TABLE)?
+        .get(&statement.predicate_id)?
+        .map(|row| row.value())
+        .ok_or(SpaceSchemaError::UnknownPredicate(PredicateId::from(
+            statement.predicate_id,
+        )))?;
+    if predicate.namespace == "brain" {
+        return Ok(false);
+    }
+    if scope.space_id_bytes != SPACE_BASE {
+        if let Some(schema) = read_space_schema(rtxn, scope)? {
+            let name = format!("{}:{}", predicate.namespace, predicate.name);
+            return Ok(schema.decls().predicate(&name).is_none());
+        }
+    }
+    let decl_scope = DeclScope::space(&predicate.namespace, scope.space_id_bytes);
+    let Some(schema) = crate::schema::store::effective_schema(rtxn, decl_scope)? else {
+        return Ok(false);
+    };
+    Ok(!schema.schema().items.iter().any(|item| {
+        matches!(item, brain_protocol::schema::SchemaItem::Predicate(decl) if decl.name == predicate.name)
+    }))
 }
 
 /// `predicate` as the truth ladder weighs it in `scope`: a predicate the

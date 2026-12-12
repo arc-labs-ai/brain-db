@@ -91,7 +91,6 @@ fn rocket_mention() -> ExtractedItem {
         end: 17,
         confidence: 0.8,
         extractor_id: 1,
-        extractor_version: 1,
     })
 }
 

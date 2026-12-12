@@ -11,7 +11,7 @@
 //! `spec_opcode_drift.rs`: the spec declares error codes in at least four
 //! shapes, and a parser that misses one reports correct code as missing.
 //!
-//!   1. `| `BadMagic` | Frame's magic bytes aren't "BRN0" |`
+//!   1. `| `BadMagic` | Frame's magic bytes aren't "BRNF" |`
 //!   2. `| `0x0130` | `EntityNotFound` | Entity | NotFound |`
 //!   3. `| `Internal` (0x0080) | Generic internal error |`
 //!   4. `| Max operations per transaction | 1000 | `TransactionTooLarge` |`

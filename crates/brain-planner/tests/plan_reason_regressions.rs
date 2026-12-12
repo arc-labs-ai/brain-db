@@ -157,7 +157,7 @@ fn build_fixture(
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
 
     let (shared, mut hnsw_writer) = {
-        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let idx = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         brain_index::SharedHnsw::from_index(idx)
     };
     let ctx = ExecutorContext::new(

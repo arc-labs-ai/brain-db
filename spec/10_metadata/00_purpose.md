@@ -169,7 +169,6 @@ The metadata store is accessed through a per-shard wrapper, `MetadataDb`, which 
 impl MetadataDb {
     fn read_txn(&self) -> Result<ReadTransaction, TransactionError>;
     fn write_txn(&self) -> Result<WriteTransaction, TransactionError>;
-    fn schema_version(&self) -> u32;
     fn path(&self) -> &Path;
 }
 ```
@@ -229,7 +228,6 @@ For every derived record:
 |---|---|
 | `evidence: Vec<MemoryId>` | The source memories. |
 | `extractor_id: ExtractorId` | Which extractor produced this. |
-| `extractor_version: u32` | Pinned at extraction time. |
 | `schema_version: u32` | Pinned at extraction time. |
 | `extracted_at: u64` | When the extraction ran. |
 | `model_metadata: Option<ModelMetadata>` | For LLM extractors: model name/version, token counts, cache hit/miss. |
@@ -294,7 +292,7 @@ This cascade is performed by a worker (the FORGET cascade worker), not synchrono
 
 A soft FORGET (tombstone with a grace window) is reversible within grace via an **additive undo log**, not a pending-tombstone flag. The forward cascade applies its mutations immediately — it strips the forgotten memory from each dependent's evidence, drops the reverse-index row, recomputes confidence, and (when the memory was the sole evidence) tombstones the row with reason `SourceMemoryForgotten`. All of that is lossy, so before mutating each dependent the cascade writes one `ForgetUndoRecord` to the `forget_undo_log` table, capturing exactly what is needed to reverse the change: the stripped evidence entry, the row's prior confidence, its prior `is_current` / `tombstone_reason` / evidence-overflow id, and which outcome the cascade applied.
 
-The undo log is keyed `(forgotten_memory_id, dependent_record_id)`, so every dependent of one forgotten memory forms a contiguous key range that the revert executor prefix-scans cheaply. The table is additive — materialized lazily on open, adding no column to any existing row and requiring no `CURRENT_SCHEMA_VERSION` bump.
+The undo log is keyed `(forgotten_memory_id, dependent_record_id)`, so every dependent of one forgotten memory forms a contiguous key range that the revert executor prefix-scans cheaply.
 
 An admin restore within the grace window replays these undo records: it re-attaches the evidence entry, re-adds the reverse-index row, recomputes confidence, re-keys the predicate bucket, and un-tombstones each row still carrying `SourceMemoryForgotten`. Each consumed undo row is deleted in the same write txn, so a re-run is a structural no-op (idempotent, crash-safe replay).
 
@@ -334,31 +332,22 @@ This formula:
 - Monotonic: adding consistent evidence raises confidence.
 - Diminishing returns: 10 pieces of weak evidence don't equal 1 piece of strong.
 
-## Stale extraction detection
+## Statement classification
 
-Each Statement carries the `schema_version` and `extractor_version` it was produced under.
-
-When the current `schema.version` or `extractor.version` advances, statements with older versions are flagged `stale`:
-
-```rust
-fn is_stale(statement: &Statement, current: &SchemaSnapshot) -> bool {
-    statement.schema_version < current.schema_version
-    || statement.extractor_version < current.extractor.version_for(statement.extractor_id)
-}
-```
-
-Stale statements remain queryable, and **nothing surfaces their staleness to a client.** No wire result carries a stale flag and no query parameter admits or excludes on one. The flag's audience is the engine's own re-extraction path: `StaleExtractionDetector` marks rows, and `SchemaMigration` / `Backfill` act on the marks.
+When requested, test the statement predicate against the active schema. This
+read-time classification leaves persisted statement metadata and query
+behavior unchanged.
 
 ## Re-extraction workflow
 
-**There is no `RE_EXTRACT` wire verb.** Re-extraction is driven by the `SchemaMigration` and `Backfill` workers, which enqueue memories for the extractor pipeline; a caller triggers it by admin route, not by an operation. The flow those workers run:
+**There is no `RE_EXTRACT` wire verb.** Re-extraction is driven by the `Backfill` worker, which enqueues memories for the extractor pipeline; a caller triggers it by admin route, not by an operation. The backfill flow:
 
 ```
 re-extract memory_x with extractor_y schema v=5
   │
   ├─ Look up existing statements for (memory_x, extractor_y)
   │
-  ├─ Run extractor_y v5 on memory_x
+  ├─ Run extractor_y on memory_x
   │     Output: new statements
   │
   ├─ Diff: for each new statement:
@@ -393,7 +382,7 @@ The real parameters:
 
 So the as-of axis that ships is **record (transaction) time**, not valid time. `RecallTrace` surfaces `after_as_of` and `dropped_by_as_of` so a caller can see what the anchor removed.
 
-**There is no `include_stale` parameter and no staleness field on any wire result.** A statement's `schema_version` and `extractor_version` are stored (see below) and the `StaleExtractionDetector` worker can set the `STALE` flag, but no query admits or excludes rows on it and no response reports it.
+Schema classification is computed on request from the active schema.
 
 ## Retention
 

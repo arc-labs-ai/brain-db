@@ -25,7 +25,7 @@ const VECTOR_ROWS: usize = 100_000;
 const FRAME_CACHE_BYTES: usize = 512 * std::mem::size_of::<(u128, [f32; VECTOR_DIM])>();
 
 pub enum ReasoningRead<'a> {
-    Legacy(StoreRead, SharedMetadataDb),
+    Namespace(StoreRead, SharedMetadataDb),
     Exact(&'a ReadTransaction, &'a GenerationReadKeys),
 }
 
@@ -34,7 +34,7 @@ impl Deref for ReasoningRead<'_> {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Legacy(txn, _) => txn,
+            Self::Namespace(txn, _) => txn,
             Self::Exact(txn, _) => txn,
         }
     }
@@ -43,14 +43,16 @@ impl Deref for ReasoningRead<'_> {
 impl ReasoningRead<'_> {
     pub fn subject_keys(&self) -> Option<&dyn SubjectDataKeys> {
         match self {
-            Self::Legacy(_, store) => store.subject_keys(),
+            Self::Namespace(_, store) => store.subject_keys(),
             Self::Exact(_, keys) => Some(*keys),
         }
     }
 
     pub fn entity_keys(&self) -> Option<&dyn EntityKeys> {
         match self {
-            Self::Legacy(_, store) => store.entity_keys().ok().map(|keys| keys as &dyn EntityKeys),
+            Self::Namespace(_, store) => {
+                store.entity_keys().ok().map(|keys| keys as &dyn EntityKeys)
+            }
             Self::Exact(_, keys) => Some(*keys),
         }
     }
@@ -148,7 +150,7 @@ impl ReasoningContext for ExecutorContext {
     fn read(&self) -> Result<ReasoningRead<'_>, ExecError> {
         let store = self.tenant_store()?;
         let txn = store.read_txn().map_err(read_error)?;
-        Ok(ReasoningRead::Legacy(txn, store))
+        Ok(ReasoningRead::Namespace(txn, store))
     }
 
     fn scope(&self) -> RowScope {

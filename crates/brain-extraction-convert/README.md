@@ -47,7 +47,7 @@ The bundle contains `encoder.gguf`, `model.safetensors`, `config.json`,
 `SHA256SUMS`. The manifest covers the six payload files. The worker verifies
 those checksums before loading the staged model. [Weight loading](../brain-extraction-worker/src/weights/mod.rs)
 
-The converter sends a length-prefixed CBOR v1 batch over the worker's private
+The converter sends a length-prefixed CBOR batch envelope over the worker's private
 Unix socket and correlates its response by batch ID. The comparison uses the
 item index, byte offsets, and label from each returned span. At least 99% of
 the union of reference and worker spans must match. The recorded corpus result

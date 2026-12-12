@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 use crate::{NamespaceUuid, SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError};
 
-const PUBLICATION_VERSION: u32 = 1;
 const MAX_PUBLICATION_BYTES: usize = 1024;
 const MAX_GENERATION_MEMBERS: usize = 5;
 const MAX_PATH_COMPONENTS: usize = 80;
@@ -44,8 +43,6 @@ pub enum SpaceCatalogError {
     TooLarge,
     #[error("invalid space publication JSON: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("unsupported space publication version {0}")]
-    Version(u32),
     #[error("invalid canonical UUID in space publication field {0}")]
     InvalidUuid(&'static str),
     #[error("space publication does not match the requested namespace, space and generation")]
@@ -65,7 +62,6 @@ pub struct SpacePublicationRecord {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicationWire {
-    version: u32,
     namespace: String,
     space: String,
     generation: String,
@@ -84,7 +80,6 @@ impl SpacePublicationRecord {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, SpaceCatalogError> {
         let bytes = serde_json::to_vec(&PublicationWire {
-            version: PUBLICATION_VERSION,
             namespace: self.identity.namespace().to_string(),
             space: self.identity.space().0.to_string(),
             generation: self.identity.generation().to_string(),
@@ -100,10 +95,13 @@ impl SpacePublicationRecord {
         if bytes.len() > MAX_PUBLICATION_BYTES {
             return Err(SpaceCatalogError::TooLarge);
         }
-        let wire: PublicationWire = serde_json::from_slice(bytes)?;
-        if wire.version != PUBLICATION_VERSION {
-            return Err(SpaceCatalogError::Version(wire.version));
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "expected a space publication object",
+            )
+            .into());
         }
+        let wire: PublicationWire = serde_json::from_slice(bytes)?;
         let namespace = canonical_uuid(&wire.namespace, "namespace")?;
         let identity = SpaceIdentity::new(
             NamespaceUuid::from_bytes(*namespace.as_bytes()),
@@ -447,18 +445,19 @@ mod tests {
         let bytes = SpacePublicationRecord::new(id).to_bytes().unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let extra = text.replacen('{', "{\"path\":\"../foreign\",", 1);
-        let duplicate = text.replacen('{', "{\"version\":1,", 1);
-        for malformed in [extra.as_bytes(), duplicate.as_bytes(), b"{}", b"not-json"] {
+        let duplicate = text.replacen('{', "{\"namespace\":\"foreign\",", 1);
+        for malformed in [
+            extra.as_bytes(),
+            duplicate.as_bytes(),
+            b"{}",
+            b"not-json",
+            &text.as_bytes()[..text.len() - 1],
+        ] {
             assert!(matches!(
                 SpacePublicationRecord::from_bytes(malformed, id),
                 Err(SpaceCatalogError::Json(_)),
             ));
         }
-        let version = text.replace("\"version\":1", "\"version\":2");
-        assert!(matches!(
-            SpacePublicationRecord::from_bytes(version.as_bytes(), id),
-            Err(SpaceCatalogError::Version(2)),
-        ));
     }
 
     #[test]

@@ -102,7 +102,7 @@ When a user changes the schema (adds a new entity type, adds a new predicate, mo
 
 - Existing Entities and Statements are not invalidated.
 - A `schema_version` field tracks which version of the schema each Statement was extracted under.
-- A backfill re-runs the extractors over existing Memories; it is operator-triggered on the admin plane, not automatic on schema change. The new Statements carry the new `schema_version`. Statements extracted under a version whose predicate or relation type is not in the new active schema stay queryable and are flagged as outside it.
+- A backfill re-runs the extractors over existing Memories; it is operator-triggered on the admin plane, not automatic on schema change. The new Statements carry the new `schema_version`. Statements remain queryable. When requested, classification compares each predicate against the active schema.
 - Users can choose to keep stale statements (audit value), supersede them with new extractions, or hard-delete them.
 
 This is detailed in [`../03_schema/`](../03_schema/00_purpose.md) and [`../10_metadata/`](../10_metadata/00_purpose.md) §Provenance.

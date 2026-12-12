@@ -53,7 +53,7 @@ pub mod flags {
     /// in the sealed row store; the arena carries only this marker.
     pub const HARD_FORGOTTEN: u32 = 1 << 3;
 
-    /// Mask of bits that v1 leaves reserved (must be zero on write,
+    /// Mask of reserved bits (must be zero on write,
     /// ignored on read).
     pub const RESERVED_MASK: u32 = !(OCCUPIED | TOMBSTONED | PENDING_WRITE | HARD_FORGOTTEN);
 }

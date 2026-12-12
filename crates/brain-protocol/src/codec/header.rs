@@ -1,4 +1,4 @@
-//! Fixed 32-byte frame header.
+//! Fixed 31-byte frame header.
 //!
 //! All multi-byte header fields are big-endian.
 //!
@@ -9,7 +9,7 @@
 //!
 //! ## Opcode + flags split
 //!
-//! The opcode field is a `u16` (bytes 5-6, big-endian). The high byte is a
+//! The opcode field is a `u16` (bytes 4-5, big-endian). The high byte is a
 //! **namespace**:
 //! - `0x00xx` — cognitive primitives + connection mgmt + admin,
 //! - `0x01xx` — typed-graph ops (schema / entities / statements / relations /
@@ -21,7 +21,7 @@
 //! preserved as `0x002N → 0x00AN`; typed-graph follows the same convention
 //! (e.g. `0x0130 ENTITY_CREATE` ↔ `0x01B0 ENTITY_CREATE_RESP`).
 //!
-//! Flags are a `u8` (byte 7) — three bits are defined (EOS / MPL / CMP) and
+//! Flags are a `u8` (byte 6) — three bits are defined (EOS / MPL / CMP) and
 //! the low five are reserved and rejected by [`Header::validate`].
 
 use bytemuck::{Pod, Zeroable};
@@ -30,21 +30,7 @@ use crate::codec::crc::header_crc;
 use crate::error::ProtocolError;
 use crate::{HEADER_SIZE, MAGIC, MAX_PAYLOAD_BYTES};
 
-/// Wire protocol version.
-///
-/// Brain is pre-release (v0.1.0). The wire protocol is still in flux;
-/// the VERSION byte will lock at `1` when v1.0 ships. Until then,
-/// breaking wire changes are made in place without a version bump.
-pub const VERSION: u8 = 1;
-
-/// Wire-protocol versions this codec decodes.
-///
-/// [`Header::validate`] accepts exactly these, and a handshake may not
-/// settle on a version outside the set: every frame after it would be
-/// rejected on a connection both peers consider established.
-pub const SUPPORTED_VERSIONS: &[u8] = &[VERSION];
-
-/// 32-byte frame header. Layout matches exactly.
+/// 31-byte frame header. Layout matches exactly.
 ///
 /// `Eq`/`PartialEq` are implemented by hand below — deriving them on a
 /// `repr(C, packed)` struct fails because the derive macro takes field
@@ -52,42 +38,40 @@ pub const SUPPORTED_VERSIONS: &[u8] = &[VERSION];
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Header {
-    /// Bytes 0–3: `b"BRN0"`.
+    /// Bytes 0–3: `b"BRNF"`.
     pub magic: [u8; 4],
-    /// Byte 4: protocol version.
-    pub version: u8,
-    /// Bytes 5–6: big-endian `u16` opcode.
+    /// Bytes 4–5: big-endian `u16` opcode.
     pub opcode: [u8; 2],
-    /// Byte 7: flags. Three bits are defined (EOS=0x80, MPL=0x40,
+    /// Byte 6: flags. Three bits are defined (EOS=0x80, MPL=0x40,
     /// CMP=0x20); the remaining five are reserved and MUST be zero.
     pub flags: u8,
-    /// Bytes 8–11: big-endian CRC32C of the rest of the header
-    /// (this field is treated as zero during computation).
+    /// Bytes 7–10: big-endian CRC32C of the rest of the header
+    /// (this field is excluded from computation).
     pub header_crc32c: [u8; 4],
-    /// Bytes 12–15: big-endian `u32` stream id.
+    /// Bytes 11–14: big-endian `u32` stream id.
     pub stream_id: [u8; 4],
-    /// Bytes 16–18: big-endian `u24` payload length.
+    /// Bytes 15–17: big-endian `u24` payload length.
     pub payload_len: [u8; 3],
-    /// Byte 19: reserved; must be zero.
+    /// Byte 18: reserved; must be zero.
     pub reserved_a: u8,
-    /// Bytes 20–23: big-endian CRC32C of the payload.
+    /// Bytes 19–22: big-endian CRC32C of the payload.
     pub payload_crc32c: [u8; 4],
-    /// Bytes 24–31: reserved; must be zero.
+    /// Bytes 23–30: reserved; must be zero.
     pub reserved_b: [u8; 8],
 }
 
 // Compile-time guarantees about the on-wire footprint.
 const _: () = {
-    assert!(core::mem::size_of::<Header>() == 32);
+    assert!(core::mem::size_of::<Header>() == HEADER_SIZE);
     assert!(core::mem::align_of::<Header>() == 1);
 };
 
 /// Bits in [`Header::flags`] that MUST be zero.
 ///
-/// Defined flag bits (after the u16→u8 shrink, see module doc):
+/// Defined flag bits:
 /// - `0x80` — `EOS` (end of stream)
 /// - `0x40` — `MPL` (multi-payload)
-/// - `0x20` — `CMP` (compressed; reserved, not used in v1)
+/// - `0x20` — `CMP` (compressed)
 ///
 /// Bits `0x1F` (the low five) are reserved and rejected by [`Header::validate`].
 pub const FLAGS_RESERVED_MASK: u8 = 0b0001_1111;
@@ -99,8 +83,8 @@ pub const FLAGS_VALID_MASK: u8 = !FLAGS_RESERVED_MASK;
 
 impl PartialEq for Header {
     fn eq(&self, other: &Self) -> bool {
-        let a: &[u8; 32] = bytemuck::cast_ref(self);
-        let b: &[u8; 32] = bytemuck::cast_ref(other);
+        let a: &[u8; HEADER_SIZE] = bytemuck::cast_ref(self);
+        let b: &[u8; HEADER_SIZE] = bytemuck::cast_ref(other);
         a == b
     }
 }
@@ -131,7 +115,6 @@ impl Header {
         let len_be = payload_len.to_be_bytes();
         let mut h = Self {
             magic: MAGIC,
-            version: VERSION,
             opcode: opcode.to_be_bytes(),
             flags,
             header_crc32c: [0; 4],
@@ -154,17 +137,11 @@ impl Header {
         self.header_crc32c = compute_header_crc(self).to_be_bytes();
     }
 
-    /// Validate: magic, version, reserved zeroness,
+    /// Validate: magic, reserved zeroness,
     /// payload-length bound, and header CRC.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if self.magic != MAGIC {
             return Err(ProtocolError::BadMagic);
-        }
-        if !SUPPORTED_VERSIONS.contains(&self.version) {
-            return Err(ProtocolError::BadVersion {
-                got: self.version,
-                expected: VERSION,
-            });
         }
         if self.reserved_a != 0 || self.reserved_b != [0u8; 8] {
             return Err(ProtocolError::ReservedFieldNonZero);
@@ -216,12 +193,12 @@ impl Header {
 }
 
 /// CRC32C over the header excluding the `header_crc32c` field
-/// (bytes 0–7 followed by bytes 12–31).
+/// (bytes 0–6 followed by bytes 11–30).
 fn compute_header_crc(h: &Header) -> u32 {
-    let bytes: &[u8; 32] = bytemuck::cast_ref(h);
-    let mut buf = [0u8; 28];
-    buf[..8].copy_from_slice(&bytes[..8]);
-    buf[8..].copy_from_slice(&bytes[12..32]);
+    let bytes: &[u8; HEADER_SIZE] = bytemuck::cast_ref(h);
+    let mut buf = [0u8; HEADER_SIZE - 4];
+    buf[..7].copy_from_slice(&bytes[..7]);
+    buf[7..].copy_from_slice(&bytes[11..]);
     header_crc(&buf)
 }
 
@@ -231,7 +208,7 @@ mod tests {
 
     #[test]
     fn header_has_correct_size() {
-        assert_eq!(core::mem::size_of::<Header>(), 32);
+        assert_eq!(core::mem::size_of::<Header>(), HEADER_SIZE);
     }
 
     #[test]
@@ -241,7 +218,7 @@ mod tests {
 
     #[test]
     fn magic_bytes_match() {
-        assert_eq!(&MAGIC, b"BRN0");
+        assert_eq!(&MAGIC, b"BRNF");
     }
 
     #[test]
@@ -291,20 +268,6 @@ mod tests {
         let mut h = Header::new(0x0010, 0, 0, 0);
         h.magic = *b"XXXX";
         assert!(matches!(h.validate(), Err(ProtocolError::BadMagic)));
-    }
-
-    #[test]
-    fn validate_rejects_bad_version() {
-        let mut h = Header::new(0x0010, 0, 0, 0);
-        h.version = 99;
-        h.header_crc32c = compute_header_crc(&h).to_be_bytes();
-        assert!(matches!(
-            h.validate(),
-            Err(ProtocolError::BadVersion {
-                got: 99,
-                expected: 1
-            })
-        ));
     }
 
     #[test]
@@ -358,7 +321,7 @@ mod tests {
     #[test]
     fn pod_roundtrip_via_byte_cast() {
         let h = Header::new(0x00A1, 0x80, 7, 64);
-        let bytes: [u8; 32] = bytemuck::cast(h);
+        let bytes: [u8; HEADER_SIZE] = bytemuck::cast(h);
         let h2: Header = bytemuck::cast(bytes);
         h2.validate().unwrap();
         assert_eq!(h2.flags_u8(), 0x80);
@@ -369,12 +332,11 @@ mod tests {
 
     #[test]
     fn on_wire_byte_layout_matches_spec() {
-        // bytes 5-6 = opcode (BE u16), byte 7 = flags (u8).
+        // bytes 4-5 = opcode (BE u16), byte 6 = flags (u8).
         let h = Header::new(0x0130, 0x80, 0, 0);
-        let bytes: [u8; 32] = bytemuck::cast(h);
-        assert_eq!(bytes[4], VERSION, "version");
-        assert_eq!(bytes[5], 0x01, "opcode high byte (typed-graph namespace)");
-        assert_eq!(bytes[6], 0x30, "opcode low byte (ENTITY_CREATE)");
-        assert_eq!(bytes[7], 0x80, "flags = EOS");
+        let bytes: [u8; HEADER_SIZE] = bytemuck::cast(h);
+        assert_eq!(bytes[4], 0x01, "opcode high byte (typed-graph namespace)");
+        assert_eq!(bytes[5], 0x30, "opcode low byte (ENTITY_CREATE)");
+        assert_eq!(bytes[6], 0x80, "flags = EOS");
     }
 }

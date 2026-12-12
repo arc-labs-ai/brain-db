@@ -611,7 +611,7 @@ fn node_to_id(n: NodeRef) -> RankedItemId {
 }
 
 // ---------------------------------------------------------------------------
-// Path (entity-only in v1).
+// Entity paths.
 // ---------------------------------------------------------------------------
 
 fn run_path(
@@ -763,15 +763,8 @@ fn push_statements(
         min_confidence: None,
         limit: cap,
     };
-    // NOTE: the statement pivot stays strictly space-scoped even under a
-    // namespace-wide walk. `statement_list` is the shared workhorse of the
-    // write path (40+ callers) and its by-subject index is keyed
-    // `(ns, space, subject, …)` — space sits *between* namespace and
-    // subject, so a namespace-wide subject scan is not a contiguous range
-    // and would need per-space enumeration. For v1 that is an accepted
-    // completeness gap, never a leak: a sibling-space entity reached over
-    // the mixed edge table is emitted (it passes the namespace wall), but
-    // its statements are pivoted only within the caller's own space.
+    // Statement pivots stay in the caller's space. A namespace-wide walk can
+    // reach sibling-space entities through edges.
     let rows = statement_list(rtxn, scope, &filter).map_err(map_statement_err)?;
     // The session a statement was extracted in lives on its primary row. The
     // by-subject listing is the selective anchor for an entity hop, so the

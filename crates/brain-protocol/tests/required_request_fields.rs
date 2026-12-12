@@ -1,25 +1,9 @@
-//! A mandatory key is one every peer must send, so adding one to an existing
-//! request makes that operation undecodable for every client built before the
-//! key existed. The ordinary way to add a request field is `#[serde(default)]`,
-//! with `#[serde(skip_serializing_if = ...)]` when it is optional.
-//!
-//! The in-scope set is every type reachable from a request body, not every type
-//! whose name ends in `Request`, so a view type is guarded from the moment a
-//! request nests it.
-//!
-//! A tuple-style enum variant's payload struct is followed; inline fields of
-//! struct-like enum variants are not covered by the declaration field scan.
-//!
-//! Response-direction types are not covered here at all.
+//! Required keys of request-reachable named payloads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Each row lists the keys a peer must send today for that operation. A row
-/// grows only when someone argues that no older client can exist for the new
-/// key. The ordinary way to add a request field is `#[serde(default)]` plus
-/// `#[serde(skip_serializing_if = ...)]` when it is optional, not a new line
-/// here.
+/// Keys required by each request-reachable named payload.
 const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("ActAs", &["namespace", "space"]),
     ("AdminApproveMergeRequest", &["proposal_id"]),
@@ -77,10 +61,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "EntityMergeRequest",
         &["survivor", "merged", "confidence", "reason"],
     ),
-    (
-        "EntityRenameRequest",
-        &["entity_id", "new_canonical_name", "move_to_alias"],
-    ),
+    ("EntityRenameRequest", &["entity_id", "new_canonical_name"]),
     (
         "EntityResolveRequest",
         &[
@@ -116,18 +97,10 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "include_tombstoned",
         ],
     ),
-    (
-        "HelloCapabilities",
-        &["streaming", "compression_zstd", "server_push"],
-    ),
+    ("HelloCapabilities", &["streaming"]),
     (
         "HelloPayload",
-        &[
-            "client_id",
-            "supported_versions",
-            "capabilities",
-            "client_connection_token",
-        ],
+        &["client_id", "protocol_version", "capabilities"],
     ),
     (
         "LinkRequest",
@@ -238,6 +211,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "include_graph",
             "include_text",
             "txn_id",
+            "claims_cursor",
         ],
     ),
     (
@@ -305,11 +279,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("ReceiptLookupRequest", &["by"]),
-    // Both halves are mandatory *inside* the struct, which is the argument
-    // the row needs: the struct is itself an optional, defaulted request
-    // field, so no client predating it sends one at all — and a cell is
-    // addressable by the pair alone, so half a declaration addresses
-    // nothing.
     ("ResolvedCell", &["subject", "predicate"]),
     (
         "SchemaDropRequest",
@@ -323,7 +292,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "SchemaUploadRequest",
-        &["schema_document", "dry_run", "allow_breaking", "scope"],
+        &["schema_document", "dry_run", "scope"],
     ),
     ("SchemaValidateRequest", &["schema_document"]),
     ("ServerRequestId", &[]),
@@ -652,9 +621,7 @@ fn every_mandatory_request_key_is_in_the_ledger() {
             .collect();
         for field in mandatory.difference(row) {
             failures.push_str(&format!(
-                "\n`{name}.{field}` is mandatory but absent from the ledger; give it \
-                     `#[serde(default)]`, or add the name with the argument for why \
-                     no client predating it can exist."
+                "\n`{name}.{field}` is mandatory but absent from the ledger."
             ));
         }
         for field in row.difference(&mandatory) {
@@ -665,59 +632,22 @@ fn every_mandatory_request_key_is_in_the_ledger() {
     }
     assert!(
         failures.is_empty(),
-        "request-field forward-compatibility ledger drifted:{failures}"
+        "required request keys differ from the ledger:{failures}"
     );
 }
 
 #[test]
-fn an_omittable_field_is_also_a_defaultable_one() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut omissions = Vec::new();
-    let mut found = 0;
-    for file in rust_files(&src) {
-        let text = std::fs::read_to_string(&file).expect("read source");
-        let mut current_struct = String::new();
-        let mut annotations = Vec::new();
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("pub struct ") {
-                current_struct = rest
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                annotations.clear();
-                continue;
-            }
-            if line.trim_start().starts_with("#[") || line.trim_start().starts_with("//") {
-                annotations.push(line.trim_start().to_string());
-                continue;
-            }
-            if let Some((field, _)) = pub_field(line) {
-                let skipped = annotations.iter().any(|line| {
-                    line.starts_with("#[serde(") && line.contains("skip_serializing_if")
-                });
-                let defaulted = annotations
-                    .iter()
-                    .any(|line| line.starts_with("#[serde(") && line.contains("default"));
-                if skipped {
-                    found += 1;
-                    if !defaulted {
-                        omissions.push(format!("`{current_struct}.{field}`"));
-                    }
-                }
-                annotations.clear();
-                continue;
-            }
-            annotations.clear();
-        }
-    }
-    assert!(
-        found >= 80,
-        "only {found} skip_serializing_if fields found; the parser is broken, not the protocol"
-    );
-    assert!(
-        omissions.is_empty(),
-        "omittable fields must also default when absent; add `#[serde(default)]` to: {}",
-        omissions.join(", ")
-    );
+fn hello_refuses_missing_protocol_and_unknown_keys() {
+    use brain_protocol::codec::opcode::Opcode;
+    use brain_protocol::envelope::request::RequestBody;
+
+    let capabilities = b"\x6ccapabilities\xa1\x69streaming\xf5";
+    let mut missing = b"\xa2\x69client_id\x61c".to_vec();
+    missing.extend_from_slice(capabilities);
+    assert!(RequestBody::decode(Opcode::Hello, &missing).is_err());
+
+    let mut foreign = b"\xa4\x69client_id\x61c\x70protocol_version\x01".to_vec();
+    foreign.extend_from_slice(capabilities);
+    foreign.extend_from_slice(b"\x65extra\xf6");
+    assert!(RequestBody::decode(Opcode::Hello, &foreign).is_err());
 }

@@ -22,7 +22,6 @@ use crate::metrics::counter::Counter;
 use crate::metrics::exposition::{emit_header, emit_histogram, emit_scalar};
 use crate::metrics::histogram::Histogram;
 
-const VERSION: u8 = 2;
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF: Duration = Duration::from_millis(250);
@@ -30,7 +29,6 @@ const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 
 #[derive(Serialize)]
 struct Request<'a> {
-    v: u8,
     batch_id: u64,
     model: &'a str,
     labels: &'a [&'a str],
@@ -47,8 +45,8 @@ struct Input<'a> {
 
 #[cfg_attr(test, derive(Serialize))]
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Response {
-    v: u8,
     batch_id: u64,
     ok: Option<Success>,
     err: Option<Failure>,
@@ -457,7 +455,7 @@ impl Process {
 
 struct Inner {
     config: ExtractionWorkerConfig,
-    version: String,
+    model_identity: String,
     command: Mutex<Command>,
     socket: PathBuf,
     process: Mutex<Process>,
@@ -806,8 +804,7 @@ fn transact(
     let mut cursor = Cursor::new(&bytes);
     let response: Response = ciborium::from_reader(&mut cursor)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid classifier response"))?;
-    if response.v != VERSION || response.batch_id != batch_id || cursor.position() != length as u64
-    {
+    if response.batch_id != batch_id || cursor.position() != length as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "mismatched classifier response",
@@ -865,7 +862,7 @@ impl ExtractionWorkerClient {
             .set(data_dir.join("run/extraction-admission.bin"))
             .map_err(|_| io::Error::other("extraction metrics already bound to a worker"))?;
         let inner = Arc::new(Inner {
-            version: format!("{}-worker-q8_0", config.model),
+            model_identity: format!("{}-worker-q8_0", config.model),
             config,
             command: Mutex::new(command),
             socket: data_dir.join("run/extraction.sock"),
@@ -932,7 +929,6 @@ impl ExtractionWorkerClient {
             )?;
             let (group, rest) = pending.split_at(count);
             let request = Request {
-                v: VERSION,
                 batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
                 model: &self.inner.config.model,
                 labels,
@@ -1112,6 +1108,6 @@ impl ClassifierModel for ExtractionWorkerClient {
     }
 
     fn version(&self) -> &str {
-        &self.inner.version
+        &self.inner.model_identity
     }
 }

@@ -81,7 +81,7 @@ empty text. Semantic space reads report the measured frame and row counts.
 
 The lexical retriever's `status_detail` carries the whole plan even when the
 lexical retriever is skipped. The lane detail comes first, followed by
-` | operators=v1` and one space-separated record for each planned operator.
+` | operators` and one space-separated record for each planned operator.
 An executed record has the form
 `name:estimate:rows,candidates,elapsed_us,bytes,fanout`. A planned operator
 that did not run uses `name:estimate:skipped`. An empty plan has no records.
@@ -541,7 +541,7 @@ RECALL only ever compares memories carrying the shard's current model
 fingerprint. Cross-model cosine is not meaningful, so this is not a filter the
 caller opts into and there is no flag to relax it. Memories stamped with a
 retired fingerprint become searchable again by migrating them
-(a re-embedding migration, which [`../07_embedding/06_migration.md`](../07_embedding/06_migration.md) specifies and nothing implements), not by widening the query.
+using the [model cutover procedure](../07_embedding/06_model_cutover.md).
 
 ### 9. The "salience" effect
 

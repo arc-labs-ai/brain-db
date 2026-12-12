@@ -96,7 +96,7 @@ impl GraphQuery {
 
     /// Anchor (or `from` for `Path`) — used by the router to
     /// resolve `merged_into` redirects on entity anchors. `Path`
-    /// is entity-only in v1 so wraps its `from` as
+    /// is entity-only and wraps its `from` as
     /// `GraphAnchor::Entity`.
     #[must_use]
     pub fn anchor(&self) -> GraphAnchor {

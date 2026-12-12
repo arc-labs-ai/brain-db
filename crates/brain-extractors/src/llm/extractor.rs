@@ -77,7 +77,6 @@ pub struct LlmExtractor {
     id: ExtractorId,
     name: String,
     target: ExtractorTarget,
-    extractor_version: u32,
     confidence_threshold: f32,
     cache_ttl: Duration,
     inner: Option<Arc<LlmExtractorInner>>,
@@ -139,7 +138,6 @@ impl LlmExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         confidence_threshold: f32,
         cache_ttl: Duration,
         inner: LlmExtractorInner,
@@ -148,7 +146,6 @@ impl LlmExtractor {
             id,
             name,
             target,
-            extractor_version,
             confidence_threshold,
             cache_ttl,
             inner: Some(Arc::new(inner)),
@@ -178,7 +175,6 @@ impl LlmExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         resolver: Arc<dyn LlmCredentialResolver>,
         model: String,
         cache: Option<Arc<Mutex<LlmCacheDb>>>,
@@ -193,7 +189,6 @@ impl LlmExtractor {
             id,
             name,
             target,
-            extractor_version,
             confidence_threshold,
             cache_ttl,
             LlmExtractorInner {
@@ -218,7 +213,6 @@ impl LlmExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         confidence_threshold: f32,
         reason: impl Into<String>,
     ) -> Self {
@@ -226,7 +220,6 @@ impl LlmExtractor {
             id,
             name,
             target,
-            extractor_version,
             confidence_threshold,
             cache_ttl: Duration::from_secs(DEFAULT_CACHE_TTL_SECS),
             inner: None,
@@ -433,9 +426,7 @@ impl LlmExtractor {
                 // As its own section it is one decision per thing, made once.
                 if let Some(Value::Array(arr)) = obj.get("entities") {
                     for v in arr {
-                        if let Some(item) =
-                            project_named_entity(v, self.id.raw(), self.extractor_version)
-                        {
+                        if let Some(item) = project_named_entity(v, self.id.raw()) {
                             if item.confidence() >= self.confidence_threshold {
                                 out.push(item);
                             }
@@ -444,9 +435,7 @@ impl LlmExtractor {
                 }
                 if let Some(Value::Array(arr)) = obj.get("statements") {
                     for v in arr {
-                        if let Some(item) =
-                            project_statement_open(v, self.id.raw(), self.extractor_version)
-                        {
+                        if let Some(item) = project_statement_open(v, self.id.raw()) {
                             if item.confidence() >= self.confidence_threshold {
                                 out.push(item);
                             }
@@ -455,9 +444,7 @@ impl LlmExtractor {
                 }
                 if let Some(Value::Array(arr)) = obj.get("relations") {
                     for v in arr {
-                        if let Some(item) =
-                            project_relation_open(v, self.id.raw(), self.extractor_version)
-                        {
+                        if let Some(item) = project_relation_open(v, self.id.raw()) {
                             if item.confidence() >= self.confidence_threshold {
                                 out.push(item);
                             }
@@ -488,22 +475,19 @@ impl LlmExtractor {
     fn project_one(&self, v: &Value) -> Option<ExtractedItem> {
         match &self.target {
             ExtractorTarget::Entity { entity_type } => {
-                project_entity(v, entity_type, self.id.raw(), self.extractor_version)
+                project_entity(v, entity_type, self.id.raw())
             }
-            ExtractorTarget::Statement { kind } => project_statement(
-                v,
-                kind_to_byte(*kind),
-                self.id.raw(),
-                self.extractor_version,
-            ),
+            ExtractorTarget::Statement { kind } => {
+                project_statement(v, kind_to_byte(*kind), self.id.raw())
+            }
             ExtractorTarget::Relation { relation_type } => {
-                project_relation(v, relation_type, self.id.raw(), self.extractor_version)
+                project_relation(v, relation_type, self.id.raw())
             }
             ExtractorTarget::EntityOrStatement => {
                 if v.get("predicate").is_some() {
-                    project_statement(v, 1, self.id.raw(), self.extractor_version)
+                    project_statement(v, 1, self.id.raw())
                 } else if v.is_string() || v.get("name").is_some() {
-                    project_entity(v, "brain:Entity", self.id.raw(), self.extractor_version)
+                    project_entity(v, "brain:Entity", self.id.raw())
                 } else {
                     None
                 }
@@ -1279,11 +1263,7 @@ fn read_event_at(v: &Value) -> Option<u64> {
 /// entity type is offered under. The namespace is rewritten to the caller's
 /// own tenant downstream in `resolver::resolve_entity_type`, so `brain:` here
 /// means "unqualified", not "shared across tenants".
-pub fn project_named_entity(
-    v: &Value,
-    extractor_id: u32,
-    extractor_version: u32,
-) -> Option<ExtractedItem> {
+pub fn project_named_entity(v: &Value, extractor_id: u32) -> Option<ExtractedItem> {
     let text = read_str(v, "name")?;
     let text = text.trim().to_string();
     if text.is_empty() {
@@ -1322,16 +1302,10 @@ pub fn project_named_entity(
         end: 0,
         confidence: read_conf(v),
         extractor_id,
-        extractor_version,
     }))
 }
 
-fn project_entity(
-    v: &Value,
-    entity_type: &str,
-    extractor_id: u32,
-    extractor_version: u32,
-) -> Option<ExtractedItem> {
+fn project_entity(v: &Value, entity_type: &str, extractor_id: u32) -> Option<ExtractedItem> {
     let text = if let Some(s) = v.as_str() {
         s.to_string()
     } else {
@@ -1350,16 +1324,10 @@ fn project_entity(
         end: 0,
         confidence: read_conf(v),
         extractor_id,
-        extractor_version,
     }))
 }
 
-fn project_statement(
-    v: &Value,
-    kind: u8,
-    extractor_id: u32,
-    extractor_version: u32,
-) -> Option<ExtractedItem> {
+fn project_statement(v: &Value, kind: u8, extractor_id: u32) -> Option<ExtractedItem> {
     let predicate = read_str(v, "predicate")?;
     // LLM may emit `"is_stateful": true` to mark a per-extraction
     // statefulness signal. Default false: most LLM-coined facts are
@@ -1385,7 +1353,6 @@ fn project_statement(
         object_text: read_str(v, "object"),
         confidence: read_conf(v),
         extractor_id,
-        extractor_version,
         is_stateful,
         subject_is_memory: false,
         object_is_entity: read_object_is_entity(v),
@@ -1400,11 +1367,7 @@ fn project_statement(
 /// the LLM's emission so a single call can produce statements across
 /// any declared predicate; the schema-gating in the worker takes care
 /// of routing unknown predicates to `brain:fact`.
-fn project_statement_open(
-    v: &Value,
-    extractor_id: u32,
-    extractor_version: u32,
-) -> Option<ExtractedItem> {
+fn project_statement_open(v: &Value, extractor_id: u32) -> Option<ExtractedItem> {
     let predicate = read_str(v, "predicate")?;
     let is_stateful = v
         .get("is_stateful")
@@ -1430,7 +1393,6 @@ fn project_statement_open(
         object_text: read_str(v, "object"),
         confidence: read_conf(v),
         extractor_id,
-        extractor_version,
         is_stateful,
         subject_is_memory: false,
         object_is_entity: read_object_is_entity(v),
@@ -1443,11 +1405,7 @@ fn project_statement_open(
 /// Project a relation entry from the structured-output shape
 /// `{ "relations": [...] }`. Reads the relation_type qname directly
 /// off the LLM's emission.
-fn project_relation_open(
-    v: &Value,
-    extractor_id: u32,
-    extractor_version: u32,
-) -> Option<ExtractedItem> {
+fn project_relation_open(v: &Value, extractor_id: u32) -> Option<ExtractedItem> {
     let relation_type = read_str(v, "relation_type").or_else(|| read_str(v, "type"))?;
     let subject = read_str(v, "from").or_else(|| read_str(v, "subject"))?;
     let object = read_str(v, "to").or_else(|| read_str(v, "object"))?;
@@ -1457,16 +1415,10 @@ fn project_relation_open(
         object_text: object,
         confidence: read_conf(v),
         extractor_id,
-        extractor_version,
     }))
 }
 
-fn project_relation(
-    v: &Value,
-    relation_type: &str,
-    extractor_id: u32,
-    extractor_version: u32,
-) -> Option<ExtractedItem> {
+fn project_relation(v: &Value, relation_type: &str, extractor_id: u32) -> Option<ExtractedItem> {
     let subject = read_str(v, "from").or_else(|| read_str(v, "subject"))?;
     let object = read_str(v, "to").or_else(|| read_str(v, "object"))?;
     Some(ExtractedItem::RelationMention(RelationMention {
@@ -1475,7 +1427,6 @@ fn project_relation(
         object_text: object,
         confidence: read_conf(v),
         extractor_id,
-        extractor_version,
     }))
 }
 impl Extractor for LlmExtractor {
@@ -1489,10 +1440,6 @@ impl Extractor for LlmExtractor {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn extractor_version(&self) -> u32 {
-        self.extractor_version
     }
 
     fn is_wired(&self) -> bool {
@@ -1591,7 +1538,6 @@ impl Extractor for LlmExtractor {
             let input_hash = self.cache_input_hash(ctx, mem);
             let model_id_hash = client.model_id_hash();
             let extractor_id_raw = self.id.raw();
-            let extractor_version = self.extractor_version;
             // The cache is reached only for a memory whose row names a subject:
             // the entry is sealed under that subject's key, and an entry no
             // erasure could reach is one the engine declines to create.
@@ -1607,7 +1553,6 @@ impl Extractor for LlmExtractor {
                 });
             let cache_request = LlmCacheRequest {
                 extractor_id: extractor_id_raw,
-                extractor_version,
                 model_id: model_id_hash,
                 content: &input_hash,
             };

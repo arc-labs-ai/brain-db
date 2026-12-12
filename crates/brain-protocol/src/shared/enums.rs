@@ -53,11 +53,6 @@ pub enum RetrieverNameWire {
     Lexical = 1,
     Graph = 2,
     Statement = 3,
-    /// A retriever family this build cannot name reads as unknown; the
-    /// surrounding response still decodes, so a peer one version ahead can
-    /// describe a retriever this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// — `PlanResponseFrame::PlanStatus` (set on the final frame
@@ -71,11 +66,6 @@ pub enum PlanStatus {
     BudgetExhausted = 1,
     NoPathFound = 2,
     Cancelled = 3,
-    /// A plan result this build cannot name reads as unknown; the surrounding
-    /// response still decodes, so a peer one version ahead can report a result
-    /// this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// — `ReasonResponseFrame::InferenceKind`.
@@ -97,10 +87,6 @@ pub enum ReasonStatus {
     BudgetExhausted = 1,
     DepthLimitReached = 2,
     Cancelled = 3,
-    /// A reason result this build cannot name reads as unknown; the surrounding
-    /// response still decodes, allowing a peer one version ahead to report it.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// `SubscriptionEvent::EventType`.
@@ -154,11 +140,6 @@ pub enum EventType {
     EdgeAdded = 31,
     EdgeRemoved = 32,
     EdgeSuperseded = 33,
-    /// An event kind this build cannot name reads as unknown; the surrounding
-    /// subscription frame still decodes, allowing a peer one version ahead to
-    /// publish an event this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// Background stage a write triggers. A write submission runs N
@@ -205,11 +186,6 @@ pub enum StageOutcome {
     /// Stage errored. The wait helper still unblocks; the failure
     /// reason lives on the per-stage payload (`StagePayload::*`).
     Failed = 2,
-    /// A stage verdict this build cannot name reads as unknown; the surrounding
-    /// completion event still decodes, so a peer one version ahead can report
-    /// a verdict this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// Per-stage detail sidecar on `StageCompleted` events. Discriminated
@@ -374,10 +350,7 @@ pub enum StageAuditStatus {
     Skipped = 3,
 }
 
-/// Wire-encoded mirror of [`crate::error::ErrorCategory`]. The
-/// canonical type is intentionally `#[non_exhaustive]` for forward-
-/// compatibility, so the wire needs a stable repr while received integers
-/// remain open to values introduced by newer peers.
+/// Wire classifications for errors.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -429,8 +402,7 @@ impl From<ErrorCategoryWire> for ErrorCategory {
     }
 }
 
-/// Match an open wire category onto the vocabulary this build knows. An
-/// unfamiliar category must cost one field rather than the whole ERROR frame.
+/// Decode a wire category discriminant.
 impl TryFrom<u8> for ErrorCategoryWire {
     type Error = u8;
 
@@ -451,10 +423,7 @@ impl TryFrom<u8> for ErrorCategoryWire {
     }
 }
 
-/// The wire representation has a stable numeric repr, while received
-/// integers remain open so an unfamiliar code does not destroy its ERROR
-/// frame. This enum is the vocabulary this build constructs and matches
-/// received integers back onto.
+/// Stable numeric codes carried in ERROR payloads.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -465,13 +434,11 @@ pub enum ErrorCodeWire {
     BadHeaderCrc = 0x0002,
     BadPayloadCrc = 0x0003,
     BadOpcode = 0x0004,
-    BadVersion = 0x0005,
     BadFrame = 0x0006,
     OversizePayload = 0x0007,
     ReservedFieldNonZero = 0x0008,
     MalformedPayload = 0x000A,
     // Connection / handshake
-    VersionNotSupported = 0x0020,
     NoSuchAuthMethod = 0x0021,
     Unauthenticated = 0x0022,
     NotAuthenticated = 0x0023,
@@ -532,7 +499,6 @@ pub enum ErrorCodeWire {
 
     // Typed-graph error codes (0x01xx namespace; low-byte family mirrors
     // the typed-graph opcode ranges).
-    SchemaMigrationRequired = 0x0121,
     EntityNotFound = 0x0130,
     EntityTypeMismatch = 0x0131,
     EntityAmbiguous = 0x0132,
@@ -555,12 +521,10 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::BadHeaderCrc => Self::BadHeaderCrc,
             ErrorCode::BadPayloadCrc => Self::BadPayloadCrc,
             ErrorCode::BadOpcode => Self::BadOpcode,
-            ErrorCode::BadVersion => Self::BadVersion,
             ErrorCode::BadFrame => Self::BadFrame,
             ErrorCode::OversizePayload => Self::OversizePayload,
             ErrorCode::ReservedFieldNonZero => Self::ReservedFieldNonZero,
             ErrorCode::MalformedPayload => Self::MalformedPayload,
-            ErrorCode::VersionNotSupported => Self::VersionNotSupported,
             ErrorCode::NoSuchAuthMethod => Self::NoSuchAuthMethod,
             ErrorCode::Unauthenticated => Self::Unauthenticated,
             ErrorCode::NotAuthenticated => Self::NotAuthenticated,
@@ -610,7 +574,6 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::ShardStorageFaulted => Self::ShardStorageFaulted,
             ErrorCode::UnrecoverableInternal => Self::UnrecoverableInternal,
             // Typed-graph codes (0x01xx).
-            ErrorCode::SchemaMigrationRequired => Self::SchemaMigrationRequired,
             ErrorCode::EntityNotFound => Self::EntityNotFound,
             ErrorCode::EntityTypeMismatch => Self::EntityTypeMismatch,
             ErrorCode::EntityAmbiguous => Self::EntityAmbiguous,
@@ -635,12 +598,10 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::BadHeaderCrc => Self::BadHeaderCrc,
             ErrorCodeWire::BadPayloadCrc => Self::BadPayloadCrc,
             ErrorCodeWire::BadOpcode => Self::BadOpcode,
-            ErrorCodeWire::BadVersion => Self::BadVersion,
             ErrorCodeWire::BadFrame => Self::BadFrame,
             ErrorCodeWire::OversizePayload => Self::OversizePayload,
             ErrorCodeWire::ReservedFieldNonZero => Self::ReservedFieldNonZero,
             ErrorCodeWire::MalformedPayload => Self::MalformedPayload,
-            ErrorCodeWire::VersionNotSupported => Self::VersionNotSupported,
             ErrorCodeWire::NoSuchAuthMethod => Self::NoSuchAuthMethod,
             ErrorCodeWire::Unauthenticated => Self::Unauthenticated,
             ErrorCodeWire::NotAuthenticated => Self::NotAuthenticated,
@@ -690,7 +651,6 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::ShardStorageFaulted => Self::ShardStorageFaulted,
             ErrorCodeWire::UnrecoverableInternal => Self::UnrecoverableInternal,
             // Typed-graph codes (0x01xx).
-            ErrorCodeWire::SchemaMigrationRequired => Self::SchemaMigrationRequired,
             ErrorCodeWire::EntityNotFound => Self::EntityNotFound,
             ErrorCodeWire::EntityTypeMismatch => Self::EntityTypeMismatch,
             ErrorCodeWire::EntityAmbiguous => Self::EntityAmbiguous,
@@ -707,8 +667,7 @@ impl From<ErrorCodeWire> for ErrorCode {
     }
 }
 
-/// Match an open wire code onto the vocabulary this build knows. An
-/// unfamiliar code must cost one field rather than the whole ERROR frame.
+/// Decode a wire error code discriminant.
 impl TryFrom<u16> for ErrorCodeWire {
     type Error = u16;
 
@@ -719,12 +678,10 @@ impl TryFrom<u16> for ErrorCodeWire {
             0x0002 => Ok(Self::BadHeaderCrc),
             0x0003 => Ok(Self::BadPayloadCrc),
             0x0004 => Ok(Self::BadOpcode),
-            0x0005 => Ok(Self::BadVersion),
             0x0006 => Ok(Self::BadFrame),
             0x0007 => Ok(Self::OversizePayload),
             0x0008 => Ok(Self::ReservedFieldNonZero),
             0x000A => Ok(Self::MalformedPayload),
-            0x0020 => Ok(Self::VersionNotSupported),
             0x0021 => Ok(Self::NoSuchAuthMethod),
             0x0022 => Ok(Self::Unauthenticated),
             0x0023 => Ok(Self::NotAuthenticated),
@@ -773,7 +730,6 @@ impl TryFrom<u16> for ErrorCodeWire {
             0x0095 => Ok(Self::LlmCredentialUnavailable),
             0x00A0 => Ok(Self::ShardStorageFaulted),
             0x00A1 => Ok(Self::UnrecoverableInternal),
-            0x0121 => Ok(Self::SchemaMigrationRequired),
             0x0130 => Ok(Self::EntityNotFound),
             0x0131 => Ok(Self::EntityTypeMismatch),
             0x0132 => Ok(Self::EntityAmbiguous),
@@ -836,11 +792,7 @@ pub enum ClaimStateWire {
     /// Declared never to have been true, rather than to have stopped being
     /// true. A world-time read excludes the interval instead of reporting it.
     Voided = 6,
-    /// The peer carried no state for this claim. A claim state this build
-    /// cannot name also reads as unspecified, so the surrounding frame still
-    /// decodes and a peer one version ahead can report a state this build
-    /// does not know.
-    #[serde(other)]
+    /// No claim state was supplied.
     Unspecified = 255,
 }
 
@@ -905,8 +857,6 @@ mod tests {
     use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
     use crate::connection::handshake::AuthMethod;
     use crate::error::ErrorCode;
-    use crate::ops::entity::ResolutionOutcomeWire;
-    use crate::ops::graph::{GraphEdgeKindWire, GraphNodeKindWire};
     use crate::ops::memory::{
         EdgeDirectionWire, EncodeTraceStageStatus, PlanTraceDirection, RankedItemKindWire,
         RecallCandidateKind, RecallTraceRetrieverStatus, WaitMode,
@@ -953,87 +903,21 @@ mod tests {
         );
     }
 
-    /// Response enums only describe something the server observed, so an
-    /// unrecognised value costs one field while refusing it costs the whole
-    /// frame.
     #[test]
-    fn response_enums_decode_unknown_values() {
+    fn response_enums_reject_unknown_values() {
         let bytes = to_cbor_bytes(&200u8);
-        assert_eq!(
-            from_cbor_bytes::<RetrieverNameWire>(&bytes).unwrap(),
-            RetrieverNameWire::Unknown,
-            "an unfamiliar retriever must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<PlanStatus>(&bytes).unwrap(),
-            PlanStatus::Unknown,
-            "an unfamiliar plan status must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<ReasonStatus>(&bytes).unwrap(),
-            ReasonStatus::Unknown,
-            "an unfamiliar reason status must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<EventType>(&bytes).unwrap(),
-            EventType::Unknown,
-            "an unfamiliar event type must not discard its subscription frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<StageOutcome>(&bytes).unwrap(),
-            StageOutcome::Unknown,
-            "an unfamiliar stage outcome must not discard its event frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<ResolutionOutcomeWire>(&bytes).unwrap(),
-            ResolutionOutcomeWire::Unknown,
-            "an unfamiliar resolution outcome must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<GraphNodeKindWire>(&bytes).unwrap(),
-            GraphNodeKindWire::Unknown,
-            "an unfamiliar graph node kind must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<GraphEdgeKindWire>(&bytes).unwrap(),
-            GraphEdgeKindWire::Unknown,
-            "an unfamiliar graph edge kind must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<EdgeDirectionWire>(&bytes).unwrap(),
-            EdgeDirectionWire::Unknown,
-            "an unfamiliar edge direction must not discard its inspection frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<EncodeTraceStageStatus>(&bytes).unwrap(),
-            EncodeTraceStageStatus::Unknown,
-            "an unfamiliar trace status must not discard its response frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<RecallCandidateKind>(&bytes).unwrap(),
-            RecallCandidateKind::Unknown,
-            "an unfamiliar candidate kind must not discard its trace frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<RecallTraceRetrieverStatus>(&bytes).unwrap(),
-            RecallTraceRetrieverStatus::Unknown,
-            "an unfamiliar retriever status must not discard its trace frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<RankedItemKindWire>(&bytes).unwrap(),
-            RankedItemKindWire::Unknown,
-            "an unfamiliar ranked-item kind must not discard its trace frame"
-        );
-        assert_eq!(
-            from_cbor_bytes::<PlanTraceDirection>(&bytes).unwrap(),
-            PlanTraceDirection::Unknown,
-            "an unfamiliar plan direction must not discard its trace frame"
-        );
-        assert_eq!(
-            EventType::Unknown as u8,
-            255,
-            "255 must remain reserved for the unknown event fallback"
-        );
+        assert!(from_cbor_bytes::<RetrieverNameWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<PlanStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<ReasonStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<EventType>(&bytes).is_err());
+        assert!(from_cbor_bytes::<StageOutcome>(&bytes).is_err());
+        assert!(from_cbor_bytes::<ClaimStateWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<EdgeDirectionWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<EncodeTraceStageStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<RecallCandidateKind>(&bytes).is_err());
+        assert!(from_cbor_bytes::<RecallTraceRetrieverStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<RankedItemKindWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<PlanTraceDirection>(&bytes).is_err());
     }
 
     /// These values direct the server, so an unrecognised directive means the
@@ -1081,7 +965,6 @@ mod tests {
         // clients retry a dead disk again.
         assert_eq!(ErrorCodeWire::ShardStorageFaulted as u16, 0x00A0);
         assert_eq!(ErrorCodeWire::UnrecoverableInternal as u16, 0x00A1);
-        assert_eq!(ErrorCodeWire::SchemaMigrationRequired as u16, 0x0121);
         assert_eq!(ErrorCodeWire::EntityNotFound as u16, 0x0130);
         assert_eq!(ErrorCodeWire::EntityTypeMismatch as u16, 0x0131);
         assert_eq!(ErrorCodeWire::EntityAmbiguous as u16, 0x0132);
@@ -1108,7 +991,6 @@ mod tests {
             ErrorCode::LlmCredentialUnavailable,
             ErrorCode::ShardStorageFaulted,
             ErrorCode::UnrecoverableInternal,
-            ErrorCode::SchemaMigrationRequired,
             ErrorCode::EntityNotFound,
             ErrorCode::EntityTypeMismatch,
             ErrorCode::EntityAmbiguous,
@@ -1129,28 +1011,25 @@ mod tests {
         }
     }
 
-    /// The point of an ERROR frame is that a peer learns what failed, so an
-    /// unfamiliar classification must cost one field rather than the whole answer.
     #[test]
-    fn unknown_error_classifications_preserve_the_frame() {
-        let original = crate::envelope::error::ErrorResponse {
-            code: 0xFFFE,
-            category: 250,
-            message: "future failure".into(),
-            details: Some(crate::envelope::error::ErrorDetails {
-                field: Some("id".into()),
-                expected: None,
-                actual: Some("bad".into()),
-            }),
-            retry_after_ms: Some(321),
-        };
-        let bytes = to_cbor_bytes(&original);
-        let decoded: crate::envelope::error::ErrorResponse = from_cbor_bytes(&bytes).unwrap();
-        assert_eq!(decoded.code, 0xFFFE);
-        assert_eq!(decoded.category, 250);
-        assert_eq!(decoded.message, original.message);
-        assert_eq!(decoded.details, original.details);
-        assert_eq!(decoded.retry_after_ms, Some(321));
+    fn error_classifications_reject_unknown_values() {
+        use crate::envelope::error::ErrorResponse;
+
+        #[derive(serde::Serialize)]
+        struct ErrorFields {
+            code: u16,
+            category: u8,
+            message: &'static str,
+        }
+
+        for (code, category) in [(0xFFFE, 7), (ErrorCodeWire::Internal as u16, 250)] {
+            let bytes = to_cbor_bytes(&ErrorFields {
+                code,
+                category,
+                message: "failure",
+            });
+            assert!(from_cbor_bytes::<ErrorResponse>(&bytes).is_err());
+        }
     }
 
     #[test]

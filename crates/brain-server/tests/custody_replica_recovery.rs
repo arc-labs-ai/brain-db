@@ -58,13 +58,8 @@ impl Native {
         };
         let hello = RequestBody::Hello(HelloPayload {
             client_id: "custody-recovery".into(),
-            supported_versions: vec![brain_protocol::VERSION],
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
-            client_connection_token: None,
+            protocol_version: brain_protocol::PROTOCOL_VERSION,
+            capabilities: HelloCapabilities { streaming: true },
         });
         let welcome = client.exchange(&hello, 0, hello.encode()).await;
         assert_eq!(welcome.header.opcode_u16(), Opcode::Welcome.as_u16());
@@ -108,7 +103,7 @@ impl Native {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let reply = self.call(request()).await;
-                if !matches!(&reply, ResponseBody::Error(error) if error.code == ErrorCodeWire::Overloaded as u16) {
+                if !matches!(&reply, ResponseBody::Error(error) if error.code == ErrorCodeWire::Overloaded) {
                     return reply;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -352,15 +347,12 @@ fn assert_lost(reply: ResponseBody, namespace: NamespaceUuid) {
     };
     assert_eq!(
         error.code,
-        ErrorCodeWire::UnrecoverableInternal as u16,
+        ErrorCodeWire::UnrecoverableInternal,
         "{namespace}: {error:?}; {:?}",
         operation_failures(&reply)
     );
-    assert_eq!(error.code, 0x00A1);
-    assert_eq!(
-        error.category,
-        ErrorCategoryWire::OperatorIntervention as u8
-    );
+    assert_eq!(error.code as u16, 0x00A1);
+    assert_eq!(error.category, ErrorCategoryWire::OperatorIntervention);
     assert!(error.message.contains(&namespace.to_string()), "{error:?}");
     assert!(error.message.contains("/custody/re-anchor"), "{error:?}");
     assert_eq!(error.retry_after_ms, None);
@@ -1169,7 +1161,7 @@ fn operation_failures(reply: &ResponseBody) -> Vec<Value> {
         .filter(|event| {
             let fields = &event["fields"];
             fields["message"] == "operation failed"
-                && fields["code"] == u64::from(error.code)
+                && fields["code"] == u64::from(error.code as u16)
                 && fields["error"] == error.message
         })
         .collect()
@@ -1664,7 +1656,13 @@ async fn quarantine_lift_reseeds_after_a_rebuild_published_mid_lift() {
     })
     .await
     .expect("lift-paused never appeared");
-    let (status, body) = admin(&server, "/v1/rebuild-ann?shard=0", json!({}), true).await;
+    let (status, body) = admin(
+        &server,
+        "/v1/rebuild?index=memory_hnsw&shard=0",
+        json!({}),
+        true,
+    )
+    .await;
     fs::write(root.join(RESUME), b"").unwrap();
     assert_reanchored(lift.await.unwrap(), address, head, lsns.len());
     assert_eq!(status, 201, "{body}");

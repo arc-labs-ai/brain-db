@@ -51,8 +51,7 @@ pub struct EdgeSpec {
 /// Named `RecallSubStep` to keep it distinct from the top-level
 /// `RecallPlan`.
 ///
-/// Mirrors the recall plan's shape but flattened to one shard (the
-/// only shape v1 needs; cross-shard fan-out arrives later).
+/// Mirrors the recall plan's shape, flattened to one shard.
 #[derive(Debug, Clone)]
 pub struct RecallSubStep {
     pub embedding: super::recall::EmbeddingStep,

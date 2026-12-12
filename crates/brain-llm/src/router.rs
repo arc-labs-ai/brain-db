@@ -62,10 +62,8 @@ impl Provider {
     /// Parse a canonical provider name back into a [`Provider`].
     ///
     /// The inverse of [`Self::name`], so a provider that round-trips through
-    /// storage or a URL comes back as the same variant. Unknown names map to
-    /// [`Provider::Unknown`] rather than erroring: a newer edge may name a
-    /// provider this build cannot serve, which is version skew to degrade on,
-    /// not a malformed input to reject.
+    /// storage or a URL comes back as the same variant. Unsupported provider
+    /// names map to [`Provider::Unknown`].
     #[must_use]
     pub fn from_name(name: &str) -> Self {
         match name {

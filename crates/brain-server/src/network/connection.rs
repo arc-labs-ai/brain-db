@@ -1114,8 +1114,8 @@ fn build_close_error_frame_with_category(
     message: &str,
 ) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
-        category: ErrorCategoryWire::from(category) as u8,
+        code: ErrorCodeWire::from(code),
+        category: ErrorCategoryWire::from(category),
         message: message.to_owned(),
         details: None,
         retry_after_ms: None,
@@ -1132,8 +1132,8 @@ fn build_close_error_frame_with_category(
 /// only part that can be lost.
 fn close_error_fallback_frame(code: ErrorCode, category: ErrorCategory) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
-        category: ErrorCategoryWire::from(category) as u8,
+        code: ErrorCodeWire::from(code),
+        category: ErrorCategoryWire::from(category),
         message: "error detail exceeds the frame limit".to_owned(),
         details: None,
         retry_after_ms: None,

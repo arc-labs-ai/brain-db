@@ -2,7 +2,7 @@
 
 Every extractor MUST be idempotent on its declared inputs. A replay over
 unchanged inputs — the same memory text and prompt context, the same extractor
-at the same version, the same active schema version, the same model, and the
+with the same active schema revision, the same model, and the
 same paying credential — produces byte-identical outputs (or the same
 deterministic skip).
 
@@ -15,11 +15,11 @@ Cross-references:
 
 ## 1. The idempotency tuple
 
-The LLM tier's response cache is keyed on a five-component tuple
+The LLM tier's response cache is keyed on a four-component tuple
 (`crates/brain-extractors/src/llm/cache.rs:22-42`):
 
 ```rust
-(input_hash, extractor_id, extractor_version, model_id_hash, credential_scope)
+(input_hash, extractor_id, model_id_hash, credential_scope)
 ```
 
 `input_hash` is `hash_prompt_context(space, schema_version, prompt_body)`
@@ -76,28 +76,19 @@ rather than failing the audit.
 |---|---|
 | Pattern | Pinned `regex` crate version + pattern source order. |
 | Classifier | Pinned model weights + tokeniser + seed + math library. |
-| LLM | Cache lookup; first uncached call may drift across binary versions; cache hit is bit-identical. |
+| LLM | Cache lookup; a cache hit returns the stored completion byte-for-byte. |
 
-When the source changes, `extractor_version` bumps. Old audit rows
-remain queryable; the next ENCODE produces new outputs and a new
-audit row.
 
 ## 3. Replay semantics
 
-Replay is driven per shard and per plan, not per extractor call. Three
-surfaces reach it, in ascending order of deliberateness:
+Replay is driven per shard and per plan, not per extractor call. Two surfaces reach it:
 
 1. **The queue-replay guard.** `[workers.extractor] skip_already_extracted`
    is on by default, so a memory whose extraction is terminal never runs
    again. Setting it to `false` is what allows a second pass over an
    already-audited memory; it is the switch a re-extraction scenario turns
    off, not a per-call flag.
-2. **Schema-driven re-extraction.** `reextract_on_schema_change` — off by
-   default, because it is one model call per affected memory — re-enqueues a
-   namespace's stale memories when it uploads a new schema version (see
-   [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)
-   §"Schema migration re-extraction gate").
-3. **Operator-triggered backfill.** `POST /v1/extract/backfill` runs the same
+2. **Operator-triggered backfill.** `POST /v1/extract/backfill` runs the same
    work as a checkpointed plan, resumable mid-run and per-item resilient.
    This is the recovery path a memory lands on after its retry budget is
    spent.
@@ -106,7 +97,7 @@ Replay has no per-dispatch form. The dispatch surface carries no replay
 option: `Extractor::run(&self, ctx, mem)` and `Extractor::run_batch(&self,
 ctx, mems)` take only the extraction context and the memories
 (`crates/brain-extractors/src/framework/extractor.rs:140`, `:152-156`), so
-every replay comes from one of the three surfaces above and none of them is a
+every replay comes from one of the two surfaces above and none of them is a
 per-call flag. Nor does any path re-emit an audit row's stored outputs in
 place of running an extractor: a replay re-runs the pipeline and leans on the
 LLM cache and the apply layer's content idempotency (§4) instead of reading
@@ -152,32 +143,11 @@ between a retry and a duplicated edge.
 
 Content-addressed IDs for some kinds may be introduced later.
 
-## 5. Cache invalidation
+## 5. Cache identity
 
-Both `extractor_version` and `schema_version` invalidate the LLM cache, by
-different routes: `extractor_version` is a component of the key tuple
-directly, and `schema_version` is folded into the input hash. Two scenarios:
-
-1. **Extractor changed** (config or model bump). Schema upload bumps
-   `extractor_version`, which is a key component, so the lookup misses, the
-   extractor runs, and new outputs are written. Old outputs remain, and the
-   stale-extraction detector counts them (see
-   [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)
-   §"Stale extraction detector").
-
-2. **Schema changed but the extractor didn't.** The namespace version bumps
-   while the extractor's config bytes stay identical, so `extractor_version`
-   is unchanged — but the active `schema_version` is hashed into the input
-   component, so the lookup **still misses**. A cosmetic schema bump
-   therefore costs a re-run.
-
-That cost is the deliberate trade. A key that tried to hit across schema
-versions would have to decide which version's declared types the cached
-response was still valid under, and a wrong answer there serves a response
-shaped by a vocabulary the namespace no longer has. Missing is cheap and
-self-correcting; a stale hit is neither. The audit row's `schema_version`
-records the version the row was written under, not the current namespace
-version, which is what lets the detector find the gap.
+The cache key binds the materialized prompt, active schema revision, extractor
+identity, model identity, and credential scope. A change to a bound input
+misses the cache. The store reset discards derived cache entries.
 
 ## 6. Concurrency
 
@@ -206,8 +176,6 @@ Unit + integration tests:
 - Two distinct objects for the same `(subject, predicate)` Fact both survive
   — content dedup must not collapse legitimate multi-value cumulation.
 - Two Events differing only in `event_at` both survive.
-- Bumping `extractor_version` between runs misses the LLM cache and writes a
-  fresh `Success` audit.
 - An unchanged memory under a bumped `schema_version` also misses, since the
   active version is folded into the cache's input hash.
 - `hash_prompt_context` is deterministic: two calls on the same `(space,

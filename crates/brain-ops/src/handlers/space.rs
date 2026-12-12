@@ -112,7 +112,7 @@ mod tests {
             }
             wtxn.commit().expect("registry commit");
         }
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
+        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).expect("hnsw");
         let stores = crate::test_support::keyed_stores_for_tests(metadata.clone(), dir.path());
         let cleanup = Arc::new(crate::handlers::HypeCleanup::new());
         let writer = Arc::new(crate::RealWriterHandle::new_with_hype_cleanup(

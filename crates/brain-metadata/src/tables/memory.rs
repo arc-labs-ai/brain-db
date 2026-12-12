@@ -901,8 +901,7 @@ impl redb::Value for MemoryMetadata {
     }
 
     fn type_name() -> redb::TypeName {
-        // Embed schema version so type-confused mismatches surface early.
-        redb::TypeName::new("brain_metadata::MemoryMetadata:v2")
+        redb::TypeName::new("brain_metadata::MemoryMetadata")
     }
 }
 
@@ -915,6 +914,22 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use redb::{Database, ReadableDatabase};
+
+    #[test]
+    fn memories_table_refuses_a_foreign_value_type() {
+        const FOREIGN_MEMORIES: TableDefinition<[u8; 16], u64> = TableDefinition::new("memories");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("memories.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(FOREIGN_MEMORIES).unwrap();
+        txn.commit().unwrap();
+
+        assert!(matches!(
+            db.begin_read().unwrap().open_table(MEMORIES_TABLE),
+            Err(redb::TableError::TableTypeMismatch(_))
+        ));
+    }
 
     #[test]
     fn effective_memory_subject_uses_the_authoritative_knowledge_space() {

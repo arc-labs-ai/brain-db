@@ -660,12 +660,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// GOLDEN: the `space_id` derivation is frozen. A fixed
-    /// `(namespace, space_string)` maps to a fixed 16 bytes forever —
-    /// changing the derivation re-keys every space in every deployment,
-    /// so this test must be updated only by a deliberate, migration-aware
-    /// decision. If it fails, the derivation changed; do not "fix" it by
-    /// editing the expected bytes.
+    /// A fixed namespace and space name derive a fixed 16-byte identity.
     #[test]
     fn derive_space_id_is_frozen_golden() {
         // The root constant is itself pinned — it seeds every derivation.

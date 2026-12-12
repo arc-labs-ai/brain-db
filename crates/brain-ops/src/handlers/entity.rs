@@ -189,7 +189,7 @@ pub fn entity_list_in(
     }
     if req.entity_type_id == 0 {
         return Err(OpError::InvalidRequest(
-            "entity_type_id filter is required in v1.0 ENTITY_LIST".into(),
+            "entity_type_id filter is required for ENTITY_LIST".into(),
         ));
     }
     let resume_after = cursor::decode_opt(scope, &req.cursor)?;

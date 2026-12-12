@@ -13,11 +13,12 @@ use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
 
-use super::space_records::{engine_error, validate_space_records_transaction};
+use super::space_records::{
+    engine_error, validate_space_records_transaction, SpaceRecordsOwnerRecord,
+};
 
 use crate::{
     registry,
-    storage_version::{require_existing_space_stamps, SchemaError, SpaceRecordsOwnerStamp},
     tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE},
     CreatePlacement, GenerationKeySnapshot, MetadataDb, PlacementError, PlacementState,
     RecordsEvidence, SpacePlacement, SpacePlacements, SpaceRecordsError,
@@ -27,8 +28,7 @@ use crate::{
 /// request id the control reservation holds. Registration refuses a second
 /// row, so the table never holds more than the file's own space.
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_create_receipts");
-const RECEIPT_VERSION: u8 = 1;
-const RECEIPT_LENGTH: usize = 106;
+const RECEIPT_LENGTH: usize = 105;
 const DIGEST_DOMAIN: &[u8] = b"brain/space-registration/input\0";
 
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +53,7 @@ pub enum SpaceRegistrationError {
     LocatorMismatch,
     #[error("new staged records already contain a registration result")]
     AlreadyRegistered,
-    #[error("first registration receipt has an invalid length or version")]
+    #[error("first registration receipt has an invalid length")]
     ReceiptFormat,
     #[error("first registration receipt differs from its exact committed result")]
     ReceiptMismatch,
@@ -63,8 +63,6 @@ pub enum SpaceRegistrationError {
     RowMismatch,
     #[error(transparent)]
     Records(#[from] SpaceRecordsError),
-    #[error(transparent)]
-    Schema(#[from] SchemaError),
     #[error(transparent)]
     Registry(#[from] registry::RegistryError),
     #[error("registration transaction: {0}")]
@@ -286,14 +284,13 @@ impl SpaceCreateReceipt {
     #[must_use]
     pub fn to_bytes(self) -> [u8; RECEIPT_LENGTH] {
         let mut bytes = [0; RECEIPT_LENGTH];
-        bytes[0] = RECEIPT_VERSION;
-        bytes[1] = 1; // first-create result, never an existing-space retry
-        bytes[2..18].copy_from_slice(self.identity.namespace().as_bytes());
-        bytes[18..34].copy_from_slice(self.identity.space().0.as_bytes());
-        bytes[34..50].copy_from_slice(self.identity.generation().as_bytes());
-        bytes[50..66].copy_from_slice(&self.request_id);
-        bytes[66..98].copy_from_slice(&self.digest);
-        bytes[98..].copy_from_slice(&self.created_at_unix_nanos.to_le_bytes());
+        bytes[0] = 1; // first-create result, never an existing-space retry
+        bytes[1..17].copy_from_slice(self.identity.namespace().as_bytes());
+        bytes[17..33].copy_from_slice(self.identity.space().0.as_bytes());
+        bytes[33..49].copy_from_slice(self.identity.generation().as_bytes());
+        bytes[49..65].copy_from_slice(&self.request_id);
+        bytes[65..97].copy_from_slice(&self.digest);
+        bytes[97..].copy_from_slice(&self.created_at_unix_nanos.to_le_bytes());
         bytes
     }
 
@@ -305,7 +302,7 @@ impl SpaceCreateReceipt {
     }
 
     pub fn require_exact(&self, bytes: &[u8]) -> Result<(), SpaceRegistrationError> {
-        if bytes.len() != RECEIPT_LENGTH || bytes[0] != RECEIPT_VERSION {
+        if bytes.len() != RECEIPT_LENGTH {
             return Err(SpaceRegistrationError::ReceiptFormat);
         }
         if bytes != self.to_bytes().as_slice() {
@@ -391,10 +388,6 @@ fn register(
     namespace: NamespaceId,
     before_commit: impl FnOnce(&WriteTransaction) -> Result<(), SpaceRegistrationError>,
 ) -> Result<SpaceCreateReceipt, SpaceRegistrationError> {
-    {
-        let txn = db.read_txn()?;
-        require_existing_space_stamps(&txn)?;
-    }
     let receipt = SpaceCreateReceipt::from_intent(intent);
     let row = SpaceMetadata::new(
         request.created_at_unix_nanos,
@@ -560,7 +553,7 @@ pub fn verify_pinned_registration(
     }
     require_locator(paths, namespace, catalog)?;
     let binding = snapshot.binding();
-    let owner = SpaceRecordsOwnerStamp::from_snapshot(snapshot);
+    let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot);
     let receipt = verify_registration_read_only(&pin, &owner, intent, namespace, cache_bytes)?;
     // Construct the positive type only after all checks and engine guards close.
     Ok(VerifiedRegistration {
@@ -575,7 +568,7 @@ pub fn verify_pinned_registration(
 /// Internal concrete read boundary; every engine guard closes before return.
 pub fn verify_registration_read_only(
     pin: &PinnedSpaceGeneration,
-    owner: &SpaceRecordsOwnerStamp,
+    owner: &SpaceRecordsOwnerRecord,
     intent: CreatePlacement,
     namespace: NamespaceId,
     cache_bytes: NonZeroUsize,
@@ -595,11 +588,11 @@ pub fn verify_registration_read_only(
     result
 }
 
-/// One policy for exact schema/owner, initial receipt and fresh scoped row.
+/// One policy for exact owner, initial receipt and fresh scoped row.
 /// Private module-tree seam; no transaction is exposed through the facade.
 pub fn validate_registration_transaction(
     txn: &redb::ReadTransaction,
-    owner: &SpaceRecordsOwnerStamp,
+    owner: &SpaceRecordsOwnerRecord,
     intent: CreatePlacement,
     namespace: NamespaceId,
 ) -> Result<SpaceCreateReceipt, SpaceRegistrationError> {
@@ -623,10 +616,10 @@ pub fn validate_registration_transaction(
 }
 
 /// The receipt remains immutable while the scoped registry row may evolve.
-/// Schema, owner, receipt and row are read from the same snapshot.
+/// Owner, receipt and row are read from the same snapshot.
 pub fn read_active_registration_transaction(
     txn: &redb::ReadTransaction,
-    owner: &SpaceRecordsOwnerStamp,
+    owner: &SpaceRecordsOwnerRecord,
     intent: CreatePlacement,
     namespace: NamespaceId,
 ) -> Result<(SpaceCreateReceipt, SpaceMetadata), SpaceRegistrationError> {
@@ -652,7 +645,6 @@ pub fn read_active_registration_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage_version::{SCHEMA_META_TABLE, SCHEMA_VERSION_KEY, SEALED_FORMAT_KEY};
     use crate::{GenerationRootKeys, ReservePlacement, SpacePlacements};
     use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
     use brain_storage::{NewSpaceStage, SpaceStage};
@@ -863,51 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_required_stamp_refuses_registration_without_row_or_receipt() {
-        for key in [SCHEMA_VERSION_KEY, SEALED_FORMAT_KEY] {
-            let fixture = Fixture::new();
-            let db = MetadataDb::create_staged_space_records(
-                &fixture.paths,
-                fixture.records,
-                fixture.snapshot,
-                cache(),
-            )
-            .unwrap();
-            let txn = db.write_txn().unwrap();
-            txn.open_table(SCHEMA_META_TABLE)
-                .unwrap()
-                .remove(key)
-                .unwrap();
-            txn.commit().unwrap();
-            let outcome = register(
-                &db,
-                request(fixture.paths.identity()),
-                fixture.reserved.intent(),
-                NamespaceId::from(LOCAL),
-                |_| panic!("missing stamp must refuse before write"),
-            );
-            match key {
-                SCHEMA_VERSION_KEY => assert!(matches!(
-                    outcome,
-                    Err(SpaceRegistrationError::Schema(
-                        SchemaError::MissingSchemaStamp
-                    ))
-                )),
-                _ => assert!(matches!(
-                    outcome,
-                    Err(SpaceRegistrationError::Schema(
-                        SchemaError::MissingSealedStamp
-                    ))
-                )),
-            }
-            drop(db);
-            assert_absent(&fixture.paths);
-            assert!(!fixture.paths.root().exists());
-            drop(fixture.stage);
-        }
-    }
-
-    #[test]
     fn a_private_second_registration_never_overwrites_the_initial_result() {
         let fixture = Fixture::new();
         let identity = fixture.paths.identity();
@@ -973,13 +920,10 @@ mod tests {
 
     #[derive(Clone, Copy, Debug)]
     enum Fault {
-        MissingSchema,
-        MissingSealed,
         MissingOwner,
         OwnerChanged,
         MissingReceipt,
         ReceiptShort,
-        ReceiptVersion,
         ReceiptScope,
         ReceiptDigest,
         ReceiptCreated,
@@ -999,13 +943,10 @@ mod tests {
     fn staged_verifier_refuses_changed_owner_receipt_or_row_without_mutating_files() {
         use super::super::space_records::{OWNER_KEY, OWNER_TABLE};
         for fault in [
-            Fault::MissingSchema,
-            Fault::MissingSealed,
             Fault::MissingOwner,
             Fault::OwnerChanged,
             Fault::MissingReceipt,
             Fault::ReceiptShort,
-            Fault::ReceiptVersion,
             Fault::ReceiptScope,
             Fault::ReceiptDigest,
             Fault::ReceiptCreated,
@@ -1063,29 +1004,19 @@ mod tests {
             drop(fixture.stage);
             mutate_closed_stage(&fixture.paths, |txn| {
                 match fault {
-                    Fault::MissingSchema | Fault::MissingSealed => {
-                        txn.open_table(SCHEMA_META_TABLE)?.remove(
-                            if matches!(fault, Fault::MissingSchema) {
-                                SCHEMA_VERSION_KEY
-                            } else {
-                                SEALED_FORMAT_KEY
-                            },
-                        )?;
-                    }
                     Fault::MissingOwner => {
                         txn.open_table(OWNER_TABLE)?.remove(OWNER_KEY)?;
                     }
                     Fault::OwnerChanged => {
                         let mut table = txn.open_table(OWNER_TABLE)?;
                         let mut bytes = table.get(OWNER_KEY)?.unwrap().value().to_vec();
-                        bytes[52] ^= 1;
+                        bytes[48] ^= 1;
                         table.insert(OWNER_KEY, bytes.as_slice())?;
                     }
                     Fault::MissingReceipt => {
                         txn.open_table(RECEIPTS)?.remove(&[4; 16])?;
                     }
                     Fault::ReceiptShort
-                    | Fault::ReceiptVersion
                     | Fault::ReceiptScope
                     | Fault::ReceiptDigest
                     | Fault::ReceiptCreated => {
@@ -1095,10 +1026,9 @@ mod tests {
                             Fault::ReceiptShort => {
                                 bytes.pop();
                             }
-                            Fault::ReceiptVersion => bytes[0] = 2,
-                            Fault::ReceiptScope => bytes[2] ^= 1,
-                            Fault::ReceiptDigest => bytes[66] ^= 1,
-                            Fault::ReceiptCreated => bytes[1] = 0,
+                            Fault::ReceiptScope => bytes[1] ^= 1,
+                            Fault::ReceiptDigest => bytes[65] ^= 1,
+                            Fault::ReceiptCreated => bytes[0] = 0,
                             _ => unreachable!(),
                         }
                         table.insert(&[4; 16], bytes.as_slice())?;
@@ -1148,34 +1078,22 @@ mod tests {
                 .unwrap(),
             );
             match fault {
-                Fault::MissingSchema => assert!(matches!(
-                    result,
-                    Err(SpaceRegistrationError::Records(SpaceRecordsError::Schema(
-                        SchemaError::MissingSchemaStamp
-                    )))
-                )),
-                Fault::MissingSealed => assert!(matches!(
-                    result,
-                    Err(SpaceRegistrationError::Records(SpaceRecordsError::Schema(
-                        SchemaError::MissingSealedStamp
-                    )))
-                )),
                 Fault::MissingOwner => assert!(matches!(
                     result,
                     Err(SpaceRegistrationError::Records(
-                        SpaceRecordsError::MissingOwnerStamp
+                        SpaceRecordsError::MissingOwnerRecord
                     ))
                 )),
                 Fault::OwnerChanged => assert!(matches!(
                     result,
                     Err(SpaceRegistrationError::Records(
-                        SpaceRecordsError::OwnerStampMismatch
+                        SpaceRecordsError::OwnerRecordMismatch
                     ))
                 )),
                 Fault::MissingReceipt | Fault::MissingRow => {
                     assert!(matches!(result, Err(SpaceRegistrationError::MissingResult)))
                 }
-                Fault::ReceiptShort | Fault::ReceiptVersion => {
+                Fault::ReceiptShort => {
                     assert!(matches!(result, Err(SpaceRegistrationError::ReceiptFormat)))
                 }
                 Fault::ReceiptScope | Fault::ReceiptDigest | Fault::ReceiptCreated => assert!(

@@ -196,7 +196,7 @@ async fn start_admin_with_diagnostics(
         connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: shards.clone(),
         routing,
-        server_caps: Arc::new(ServerCapabilities::v1_default(
+        server_caps: Arc::new(ServerCapabilities::streaming_only(
             "brain-server/test",
             vec![AuthMethod::Token],
         )),
@@ -731,8 +731,7 @@ async fn metrics_emits_space_registry_series() {
 async fn metrics_emits_retriever_and_query_series() {
     // The retriever_* / query_* families are always wired (recall runs
     // on every shard), so their series are present at startup with zero
-    // values even before any recall is served — the v1 acceptance gate
-    // requires them emitted and consistent.
+    // values before the first recall.
     let server = start_admin_with_shards(1).await;
     let (code, body) = http_get(server.admin_addr, "/metrics").await;
     assert_eq!(code, 200);
@@ -789,9 +788,7 @@ async fn metrics_increments_connections_total_on_accept() {
 
     let (code, body) = http_get(server.admin_addr, "/metrics").await;
     assert_eq!(code, 200);
-    // The accepted count may also include a third bookkeeping
-    // connection from the prior tests' tokio scheduler; assert
-    // >=2 to keep the test flake-free.
+    // The count includes both test connections.
     let line = body
         .lines()
         .find(|l| l.starts_with("brain_connections_total "))
@@ -937,10 +934,12 @@ async fn worker_control_rejects_c0_and_unknown() {
         "rejection must state the C0 reason; body:\n{body}"
     );
 
-    // Unregistered name → 400.
-    let (code, body) = http_post_authed(server.admin_addr, "/v1/workers/nonesuch/stop").await;
-    assert_eq!(code, 400, "unknown worker must 400; body:\n{body}");
-    assert!(body.contains("unknown worker"), "body:\n{body}");
+    for name in ["nonesuch", "schema_migration"] {
+        let (code, body) =
+            http_post_authed(server.admin_addr, &format!("/v1/workers/{name}/stop")).await;
+        assert_eq!(code, 400, "{name}: {body}");
+        assert!(body.contains("unknown worker"), "{name}: {body}");
+    }
 
     // Registered C2 worker → 200.
     let (code, body) = http_post_authed(server.admin_addr, "/v1/workers/decay/stop").await;
@@ -1368,17 +1367,6 @@ token = "{ADMIN_TOKEN}"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rebuild_ann_alias_still_works() {
-    // Back-compat: POST /v1/rebuild-ann rebuilds the memory HNSW and
-    // returns 201 with an entries/elapsed body.
-    let server = start_admin_with_shards(1).await;
-    let (code, body) = http_post_authed(server.admin_addr, "/v1/rebuild-ann").await;
-    assert_eq!(code, 201, "rebuild-ann should succeed; body:\n{body}");
-    assert!(body.contains("\"entries\""), "body:\n{body}");
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_index_each_target_returns_201() {
     let server = start_admin_with_shards(1).await;
     for target in ["memory_hnsw", "entity_hnsw", "all"] {
@@ -1400,9 +1388,7 @@ async fn rebuild_index_each_target_returns_201() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_index_tantivy_targets_rebuild_live() {
-    // Tantivy (lexical) indexes rebuild live via the shard's quiesce →
-    // rebuild → swap dance; the route must answer 201 with an entries
-    // report, not the old "restart the shard" 501 stopgap.
+    // A live Tantivy rebuild returns an entries report.
     let server = start_admin_with_shards(1).await;
     for target in ["tantivy_memory", "tantivy_statement"] {
         let path = format!("/v1/rebuild?index={target}");
@@ -1496,7 +1482,6 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
                     audit_id,
                     memory,
                     extractor_id,
-                    1,
                     3,
                     started,
                     started + 5,
@@ -1929,7 +1914,6 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
                     audit_id,
                     memory,
                     extractor_id,
-                    1,
                     3,
                     started,
                     started + 5,
@@ -2153,21 +2137,40 @@ async fn audit_export_is_deployment_wide() {
         ts.windows(2).all(|w| w[0] < w[1]),
         "export not in global order: {ts:?}"
     );
+    let (code, page) = http_get_authed(server.admin_addr, "/v1/audit?by=time&limit=2").await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(started_ats(&page), ts[..2]);
+    let cursor = next_cursor(&page).expect("compound continuation");
+    let (code, resumed) = http_get_authed(
+        server.admin_addr,
+        &format!("/v1/audit/export?by=time&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(code, 200, "{resumed}");
+    assert_eq!(started_ats(&resumed), ts[2..]);
+    assert!(next_cursor(&resumed).is_none());
     server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn audit_query_rejects_compound_cursor_topology_mismatch() {
-    // A cursor minted against a 2-shard deployment replayed here (3 shards).
+async fn audit_query_and_export_refuse_foreign_and_truncated_cursors() {
     let (server, _seed) = start_admin_with_multishard_audit(3, 6).await;
-    // base64url of ver=1, n=2, two START flags: [1, 0, 2, 2, 2].
-    let bad = base64_url(&[1u8, 0, 2, 2, 2]);
-    let (code, body) = http_get_authed(
-        server.admin_addr,
-        &format!("/v1/audit?by=time&cursor={bad}"),
-    )
-    .await;
-    assert_eq!(code, 400, "topology mismatch must 400; body:\n{body}");
+    let foreign = base64_url(b"AUDC\x00\x02\x02\x02");
+    let truncated = base64_url(b"AUDC\x00\x03\x02\x02");
+    for route in ["/v1/audit", "/v1/audit/export"] {
+        for (cursor, reason) in [
+            (&foreign, "shard count mismatch"),
+            (&truncated, "truncated body"),
+        ] {
+            let (code, body) = http_get_authed(
+                server.admin_addr,
+                &format!("{route}?by=time&cursor={cursor}"),
+            )
+            .await;
+            assert_eq!(code, 400, "{route}: {body}");
+            assert!(body.contains(reason), "{route}: {body}");
+        }
+    }
     server.stop().await;
 }
 

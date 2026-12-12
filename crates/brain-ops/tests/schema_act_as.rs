@@ -73,7 +73,6 @@ fn upload(grant: u32) -> RequestBody {
     RequestBody::SchemaUpload(SchemaUploadRequest {
         schema_document: SCHEMA.into(),
         dry_run: false,
-        allow_breaking: false,
         act_as: act_as(grant),
         scope: SchemaScope::Space,
     })

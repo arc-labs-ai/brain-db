@@ -36,7 +36,7 @@
 //!
 //! The bundle serialized as JSON text, then sealed: a
 //! [`MemoryPayload`] bound to the scope-qualified row id and the class
-//! `brain:memory-artifacts:v1`, so it does not open as the same memory's
+//! `brain:memory-artifacts`, so it does not open as the same memory's
 //! text. Read and written only through [`crate::tables::memory_payload`].
 //!
 //! ## Population — incremental

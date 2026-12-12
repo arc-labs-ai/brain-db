@@ -81,12 +81,12 @@ fn no_signal_returns_error() {
 
 #[test]
 fn filter_only_request_also_returns_no_signal() {
-    // Rule 4: type-filter alone adds no retriever; v1 plan rejects.
+    // Rule 4: type-filter alone adds no retriever; planning refuses the request.
     let req = QueryRequest {
         kind_filter: vec![StatementKind::Fact],
         ..Default::default()
     };
-    let err = plan(&req).expect_err("filter-only is no-signal in v1");
+    let err = plan(&req).expect_err("filter alone supplies no retrieval signal");
     assert!(matches!(err, PlanError::NoSignal));
 }
 

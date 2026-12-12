@@ -8,7 +8,7 @@ A **model fingerprint** is a 16-byte identifier for a (model, version, configura
 
 When the embedding model changes, vectors produced by the new model are not comparable to vectors produced by the old. A query embedded with the new model and compared against an old-model memory by dot product produces noise — the geometry of the two vector spaces is different.
 
-Tagging every vector with its source model is the prerequisite for doing something about that: it is what makes a mixed corpus *identifiable*. Without the tag, a shard holding two models' vectors would be indistinguishable from one holding a single model's, and there would be nothing for a migration to iterate over and nothing for a diagnostic to count.
+Each vector carries its source model fingerprint. Reads and writes use it to enforce the arena’s model binding, and diagnostics use it to identify mixed model output.
 
 A shard's arena holds exactly one fingerprint, so what the tag changes is whether a write or a query is served at all (§6).
 
@@ -90,8 +90,6 @@ So a model swap on a populated shard no longer degrades recall silently. Every v
 
 The **cue cache** also treats a cached entry whose fingerprint differs from the inner dispatcher's as a miss ([`03_caching.md`](03_caching.md) §8). That is within-process hygiene: the fingerprint is derived once, from the space the startup probe settled, and cannot change while a process runs.
 
-A `STALE` flag bit exists on the memory row (bit 3, documented as "vector is stale; model fingerprint changed, not re-embedded"). Nothing in the engine ever **sets** it. One path clears it — `apply_update_embedding`, on the `MIGRATE_EMBEDDING` record no producer writes.
-
 ## 7. What a model swap actually looks like
 
 Point `[embedder]` at an endpoint serving another model and restart. The first refusal is **the boot**, not a write: the startup probe measures the endpoint's rows against the ones this deployment recorded and refuses to start, naming the space the arena holds, the space the endpoint serves and the cosine that separated them ([`02_inference_pipeline.md`](02_inference_pipeline.md) §16). A deployment therefore cannot reach the state below by configuration alone.
@@ -104,7 +102,7 @@ Were a second model's vectors to reach the store anyway:
 - Every `ENCODE` is refused with `WriterError::InvalidRequest` naming both fingerprints.
 - Every semantic query is refused with `EmbedderFingerprintMismatch`; RECALL falls back to its lexical and graph lanes and reports the semantic lane as failed.
 
-There is no re-embedding pass to run: [`06_migration.md`](06_migration.md) specifies one and nothing implements it. The way out is to point the deployment back at an endpoint serving the space it bound, or to re-ingest into a fresh data set.
+Restore the bound endpoint or [reset the store and ingest](06_model_cutover.md) for the target model.
 
 What is **not** a swap is moving the same model to another host. The new endpoint is probed, its rows compare as the same space, the recorded name is kept, and nothing is re-embedded (§4). A new key from the new host is required, because a key is bound to the `base_url` it was first used with.
 
@@ -169,4 +167,4 @@ Brain uses the fingerprint for correctness; the model name is for human convenie
 
 ---
 
-*Continue to [`06_migration.md`](06_migration.md) for the migration procedure.*
+*Continue to [`06_model_cutover.md`](06_model_cutover.md) for the model cutover procedure.*

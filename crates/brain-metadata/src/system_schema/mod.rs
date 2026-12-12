@@ -7,12 +7,10 @@
 //! 3. If unset (fresh DB), runs `schema_upload` to persist + fan
 //!    out into the entity_type / predicate / relation_type /
 //!    extractor intern paths.
-//! 4. If already active (existing DB), reconciles the embedded
-//!    extractor definitions against `EXTRACTORS_TABLE` so a
-//!    codebase upgrade that adds a built-in extractor back-fills
-//!    on next open. Same-content rows no-op; missing rows land;
-//!    diverged rows surface as a hard error so an operator-visible
-//!    upgrade conflict isn't silently overwritten.
+//! 4. If already active, reconciles the stored vocabulary against the
+//!    embedded definitions. Reconciliation fills missing rows and
+//!    restores built-in extractor definitions in place. Conflicting
+//!    entity types, predicates and relation types cause an error.
 //!
 //! Parse / validate failures **panic** — the source is
 //! `include_str!()` content; a failure is a build bug, not a
@@ -49,15 +47,10 @@ pub enum SystemSchemaError {
     #[error("namespace registry: {0}")]
     Namespace(#[from] crate::namespace::NamespaceOpError),
 
-    #[error("system extractor upgrade: {0}")]
-    ExtractorUpgrade(#[from] crate::extractor::ops::ExtractorOpError),
+    #[error("system extractor reconciliation: {0}")]
+    ExtractorReconcile(#[from] crate::extractor::ops::ExtractorOpError),
 
-    /// A stored `brain:` definition diverges from the embedded
-    /// schema during reconciliation. Surfaced so an operator-edited
-    /// `schema.brain` that breaks a prior definition (entity type,
-    /// predicate, relation type, or extractor) isn't silently
-    /// overwritten. Bumping the schema version (via a real
-    /// SCHEMA_UPLOAD) is the recovery path.
+    /// A stored `brain:` vocabulary definition conflicts with the embedded schema.
     #[error("reconciliation of embedded system schema failed: {0}")]
     Reconcile(#[from] SchemaApplyError),
 }
@@ -68,7 +61,7 @@ pub enum SystemSchemaError {
 pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
     // Ensure every metadata table is materialized before any read.
     // In production this is a no-op (MetadataDb::open already runs
-    // open_or_init_schema which calls materialize_all_tables), but
+    // materialize_all_tables), but
     // direct callers (tests, internal tooling) get the same shape
     // without each site having to remember the dance. The op is
     // idempotent — see `materialize_all_tables_is_idempotent`.
@@ -127,27 +120,15 @@ pub fn seed_system_schema_in(
     Ok(())
 }
 
-/// Re-apply the embedded schema's full vocabulary against the stored
-/// `brain:` namespace on every reopen so a codebase upgrade that adds
-/// entity types, predicates, relation types, or extractors back-fills
-/// the missing rows. Same-content rows no-op (the intern paths are
-/// idempotent at the active version); genuinely diverged rows surface
-/// as an error so an operator-edited definition isn't silently
-/// overwritten.
-///
-/// The earlier reconcile path covered extractors only, which meant a
-/// DB seeded before the rich entity-type vocabulary landed never grew
-/// the new `brain:` entity types. The classifier reads those types as
-/// its classifier label set, so a stale snapshot produced zero labels and
-/// the extraction pipeline yielded zero entities. Re-applying the whole
-/// definition set closes that gap.
+/// Reconcile the stored `brain:` vocabulary with the embedded definitions
+/// at the active schema revision.
 fn reconcile_system_schema(
     wtxn: &WriteTransaction,
     validated: &ValidatedSchema,
     schema_version: u32,
     now_unix_nanos: u64,
 ) -> Result<(), SystemSchemaError> {
-    upgrade_system_extractors(wtxn, validated, schema_version)?;
+    reconcile_system_extractors(wtxn, validated, schema_version)?;
     // SPACE_BASE, always: the built-ins belong to the system namespace as a
     // whole and must be visible from every space in every tenant. An
     // overlay row for them would be unreachable by anyone else.
@@ -161,16 +142,9 @@ fn reconcile_system_schema(
     Ok(())
 }
 
-/// Bring the built-in `brain:` extractor rows up to the compiled definitions.
-///
-/// The system extractors (e.g. the LLM tier's prompt and output schema) are
-/// code, not operator data: nobody can edit the reserved `brain` namespace —
-/// user uploads to it are rejected. But the runtime extractors are
-/// materialised from these stored rows, so without this a changed built-in
-/// definition could never reach an existing database, and the strict
-/// divergence check below would even refuse to open it. Rows are replaced in
-/// place (same id), so audit rows and mention provenance keep resolving.
-fn upgrade_system_extractors(
+/// Restore the compiled definitions while preserving the extractor IDs
+/// referenced by audit rows and mention provenance.
+fn reconcile_system_extractors(
     wtxn: &WriteTransaction,
     validated: &ValidatedSchema,
     schema_version: u32,
@@ -223,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_first_open_creates_brain_v1() {
+    fn seed_first_open_creates_system_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
         let db = Database::create(&path).unwrap();
@@ -239,7 +213,6 @@ mod tests {
             .unwrap();
         assert_eq!(row.namespace, "brain");
         assert_eq!(row.version, 1);
-        assert_eq!(row.validator_version, 1);
     }
 
     #[test]
@@ -466,11 +439,7 @@ mod tests {
         assert_eq!(all.len(), 3, "reopen must not duplicate built-ins");
     }
 
-    /// Reconciliation back-fills a built-in extractor row that's
-    /// missing on reopen. Simulates the upgrade-time silent drift
-    /// case: a deployment booted under a prior codebase version
-    /// that pre-dated the row's introduction; the new boot picks
-    /// it up.
+    /// Reopening restores a missing built-in extractor and its name index.
     #[test]
     fn reconciliation_backfills_missing_extractor() {
         use crate::tables::extractor::{EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE};
@@ -482,11 +451,7 @@ mod tests {
             let db = Database::create(&path).unwrap();
             seed_system_schema(&db).unwrap();
 
-            // Manually drop the `classifier` row + its qname index
-            // entry to simulate a DB that pre-dates that extractor's
-            // addition. The schema-active row stays as-is so the
-            // reconcile branch (not the seed branch) fires on
-            // reopen.
+            // Remove the classifier and its name index from a seeded store.
             let wtxn = db.begin_write().unwrap();
             let removed_id = {
                 let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
@@ -546,12 +511,8 @@ mod tests {
         );
     }
 
-    /// A diverged BUILT-IN extractor row (same qname, different
-    /// definition_blob) is restored to the compiled definition on reopen, in
-    /// place (same id). System extractors are code: the runtime is built from
-    /// these rows, and the reserved `brain` namespace cannot be uploaded to,
-    /// so refusing (the old contract) left a changed built-in prompt unable
-    /// to ever reach an existing database.
+    /// Reopening restores the compiled definition while preserving the
+    /// built-in extractor's ID.
     #[test]
     fn reconciliation_restores_a_diverged_system_extractor_in_place() {
         use crate::tables::extractor::{ExtractorDefinition, EXTRACTORS_TABLE};
@@ -586,7 +547,7 @@ mod tests {
         };
 
         let db = Database::open(&path).unwrap();
-        seed_system_schema(&db).expect("a diverged built-in is upgraded, not refused");
+        seed_system_schema(&db).expect("reconcile the built-in definition");
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(EXTRACTORS_TABLE).unwrap();
         let row = t.get(&1u32).unwrap().unwrap().value();

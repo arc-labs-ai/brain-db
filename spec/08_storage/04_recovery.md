@@ -56,7 +56,7 @@ If no checkpoint exists (a fresh shard or one whose checkpoint is corrupted), re
 
 ## 4. Reading WAL segments
 
-`WalReader::open` enumerates `wal/*.wal`, sorts by sequence number, and validates every segment's header on the calling thread — magic, format version, shard UUID, and that each segment's `starting_lsn` is its predecessor's last plus one, so the LSN range across segments is contiguous and gap-free. The reader is **synchronous and `mmap`-based**; the io_uring path belongs to the writer, not to recovery.
+`WalReader::open` enumerates `wal/*.wal`, sorts by sequence number, and validates every segment's header on the calling thread — magic, CRC, shard UUID, and that each segment's `starting_lsn` is its predecessor's last plus one, so the LSN range across segments is contiguous and gap-free. The reader is **synchronous and `mmap`-based**; the io_uring path belongs to the writer, not to recovery.
 
 The iteration then yields records in strict LSN order. Per record:
 
@@ -82,7 +82,6 @@ For each valid record, recovery applies its effect:
 | CONSOLIDATE | Materialize metadata for the recorded slot, copy sealed payloads to redb, add DERIVED_FROM edges |
 | UPDATE_KIND | Update kind field in metadata |
 | UPDATE_SESSION | Update session_id in metadata |
-| MIGRATE_EMBEDDING | Copy the sealed vector to redb, update fingerprint provenance and clear STALE; arena changes fingerprint, timestamp and CRC only. No producer writes this record ([`02_wal.md`](02_wal.md) §16 under Record Formats) |
 | RESTORE_MEMORY | Re-activate a soft-tombstoned row, clear `tombstoned_at`, re-insert the timeline entry, restore the dedup fingerprint — idempotently. A hard-forgotten row is a defensive no-op |
 | TXN_BEGIN | Note the txn_id; queue subsequent records |
 | TXN_COMMIT | Apply queued records atomically |
@@ -164,8 +163,9 @@ A partial transaction at the end of the WAL is treated as TXN_ABORT — the oper
 
 What recovery *does* validate is structural, and refuses rather than logs:
 
-- The **arena header**: magic, CRC, format version, dimension, slot size, shard UUID, file size ([`01_arena.md`](01_arena.md) §11 under Byte-Level Layout).
-- Every **segment header**: magic, format version, shard UUID, and a contiguous LSN range across segments.
+- The **arena header**: magic, CRC32C over bytes `[0..76)`, dimension, slot size, shard UUID, and exact file geometry ([`01_arena.md`](01_arena.md) §11 under Byte-Level Layout).
+- Every **WAL segment header**: complete 4096-byte header, magic, CRC32C over bytes `[0..44)`, shard UUID, segment sequence, and a contiguous LSN range across segments.
+- Every **vector segment header**: 64 bytes with dimension at byte 8, lane width at 12, space at 13, segment sequence at 29, creation timestamp at 37, CRC at 45 and 15 zero reserved bytes. CRC covers all 64 bytes with the checksum field zeroed. Recovery checks type, space and segment identity before reading frames (`crates/brain-storage/src/frames/segment.rs`).
 - Every **record's CRC**, with truncation and corruption distinguished (§4, §10.3).
 - Every ENCODE payload's **vector dimension**, which must be `VECTOR_DIM` or empty.
 
@@ -214,7 +214,7 @@ If a segment file is missing in the middle of the segment sequence (e.g., segmen
 
 ### 10.2 Segment header invalid
 
-If a segment's header magic, format version, or shard UUID is wrong, recovery refuses to start.
+Recovery refuses a truncated WAL segment header or one with invalid magic, CRC, shard UUID or sequence.
 
 ### 10.3 Mid-segment corruption
 
@@ -239,7 +239,7 @@ redb has its own corruption detection. If redb fails to open the metadata store,
 
 ### 10.5 Arena corruption
 
-The arena's **header** CRC is verified at open, over bytes `[0..80]`, and a mismatch refuses shard spawn — along with a wrong magic, a format version other than 1, an embedding compatibility dimension other than 1024, a slot size other than 64, a foreign shard UUID, and a file size inconsistent with the header's capacity.
+The arena's **header** CRC is verified at open, and a mismatch refuses shard spawn — along with a wrong magic, an embedding dimension other than 1024, a slot size other than 64, a foreign shard UUID, and a file size inconsistent with the header's capacity.
 
 **Slot CRCs are not verified in production.** Header validation does not
 verify slot metadata. A malformed slot can affect allocator bookkeeping or
@@ -247,9 +247,7 @@ a hard-forget version guard; HNSW vectors are read from redb. Replay may
 replace metadata for records above the checkpoint, but MUST NOT be described
 as reconstructing all slots when older records are skipped or pruned.
 
-An old development arena or snapshot with the vector-bearing stride is
-unsupported even if its format version is 1. Open rejects its slot size;
-there is no automatic conversion or silent deletion of the file.
+A file with a slot stride other than 64 bytes fails the geometry check.
 
 ## 11. Recovery and snapshot restore
 

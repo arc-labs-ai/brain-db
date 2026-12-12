@@ -377,7 +377,7 @@ pub enum Phase {
     /// same txn.
     ///
     /// `retain_aliases` / `retain_attributes` are reserved for future
-    /// merge-policy tuning; the v1 metadata helper always merges both.
+    /// merge-policy tuning; the metadata helper always merges both.
     MergeEntities {
         source: EntityId,
         target: EntityId,

@@ -216,7 +216,7 @@ Each inference step includes a claim, supporting memories, contradicting memorie
   the algebra and [05. Operations](../05_operations/00_purpose.md) §REASON
   for the full scoring pipeline.
 
-Future iterations expand the operator set. Brain's architecture supports arbitrary inference DAGs; v1 limits the patterns to what we can confidently calibrate.
+Brain serves the calibrated inference patterns described here.
 
 ### 4.3 Latency
 
@@ -345,7 +345,7 @@ Operations within a transaction carry the `txn_id`. Brain buffers them; on `TXN_
 - Maximum transaction wall time: 60 seconds (configurable).
 - A transaction that exceeds either limit is auto-aborted.
 
-Transactions are local to a single shard. Cross-shard transactions are not supported in v1.
+Transactions are local to a single shard. Cross-shard transactions are not supported.
 
 ---
 

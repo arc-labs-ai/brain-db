@@ -7,11 +7,6 @@ use std::sync::Arc;
 
 use brain_core::SpaceId;
 use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
-use brain_metadata::storage_version::{
-    SchemaError, SpaceRecordsOwnerStampError, CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT,
-    SCHEMA_META_TABLE, SCHEMA_VERSION_KEY, SEALED_FORMAT_KEY, SPACE_RECORDS_OWNER_STAMP_LENGTH,
-    SPACE_RECORDS_OWNER_STAMP_VERSION,
-};
 use brain_metadata::tables::checkpoint::CHECKPOINTS_TABLE;
 use brain_metadata::{
     CreatePlacement, GenerationKeySnapshot, GenerationKeyState, GenerationRootKeys, MetadataDb,
@@ -187,20 +182,13 @@ fn initializes_an_exact_stage_and_reopens_the_same_records_after_publication() {
     assert!(!fixture.paths.root().exists());
     {
         let txn = staged.read_txn().unwrap();
-        let meta = txn.open_table(SCHEMA_META_TABLE).unwrap();
-        let versions = (
-            meta.get(SCHEMA_VERSION_KEY).unwrap().unwrap().value(),
-            meta.get(SEALED_FORMAT_KEY).unwrap().unwrap().value(),
-        );
-        assert_eq!(versions, (CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT));
         let owner_t = txn.open_table(OWNER).unwrap();
         let owner = owner_t.get("generation").unwrap().unwrap();
-        let mut expected = [0u8; SPACE_RECORDS_OWNER_STAMP_LENGTH];
-        expected[..4].copy_from_slice(&SPACE_RECORDS_OWNER_STAMP_VERSION.to_le_bytes());
-        expected[4..20].fill(1);
-        expected[20..36].fill(2);
-        expected[36..52].fill(3);
-        expected[52..].copy_from_slice(fixture.key_snapshot().binding().as_bytes());
+        let mut expected = [0u8; 64];
+        expected[..16].fill(1);
+        expected[16..32].fill(2);
+        expected[32..48].fill(3);
+        expected[48..].copy_from_slice(fixture.key_snapshot().binding().as_bytes());
         assert_eq!(owner.value(), expected.as_slice());
     }
     insert_payload(staged.db(), 41);
@@ -210,7 +198,6 @@ fn initializes_an_exact_stage_and_reopens_the_same_records_after_publication() {
     assert!(!fixture.paths.staged_root().exists());
     let opened = fixture.pin(active).unwrap().open_clean(cache()).unwrap();
     assert_eq!(opened.path(), fixture.paths.records());
-    assert_eq!(opened.schema_version(), CURRENT_SCHEMA_VERSION);
     {
         let txn = opened.read_txn().unwrap();
         assert_eq!(
@@ -434,12 +421,12 @@ fn published_pin_refuses_foreign_scope_and_same_scope_foreign_binding() {
         Err(SpaceRecordsError::KeyBindingMismatch)
     ));
     assert_eq!(fs::read(fixture.paths.records()).unwrap(), before);
-    // Matching evidence still admits the original inode and stamp.
+    // Matching evidence still admits the original inode and owner record.
     drop(fixture.pin(active).unwrap().open_clean(cache()).unwrap());
 }
 
 #[test]
-fn placement_binding_must_equal_both_authenticated_key_and_initialized_stamp() {
+fn placement_binding_must_equal_both_authenticated_key_and_initialized_owner_record() {
     let fixture = Fixture::new(2);
     let mut wrong = *fixture.key_snapshot().binding().as_bytes();
     wrong[0] ^= 1;
@@ -515,36 +502,24 @@ fn existing_open_stays_on_the_pinned_inode_when_the_name_is_replaced() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum StampFault {
-    MissingSchemaTable,
-    MissingSchemaStamp,
-    MissingSealedStamp,
-    WrongSchema,
-    WrongSealed,
+enum AdmissionFault {
     MissingOwner,
     WrongOwner,
     WrongBinding,
     ShortOwner,
     LongOwner,
-    UnknownOwnerVersion,
     MissingCheckpointTable,
 }
 
 #[test]
-fn published_schema_refusals_preserve_the_original_bytes() {
+fn published_records_refusals_preserve_the_original_bytes() {
     for fault in [
-        StampFault::MissingSchemaTable,
-        StampFault::MissingSchemaStamp,
-        StampFault::MissingSealedStamp,
-        StampFault::WrongSchema,
-        StampFault::WrongSealed,
-        StampFault::MissingOwner,
-        StampFault::WrongOwner,
-        StampFault::WrongBinding,
-        StampFault::ShortOwner,
-        StampFault::LongOwner,
-        StampFault::UnknownOwnerVersion,
-        StampFault::MissingCheckpointTable,
+        AdmissionFault::MissingOwner,
+        AdmissionFault::WrongOwner,
+        AdmissionFault::WrongBinding,
+        AdmissionFault::ShortOwner,
+        AdmissionFault::LongOwner,
+        AdmissionFault::MissingCheckpointTable,
     ] {
         let fixture = Fixture::new(2);
         let active = fixture.initialized_and_published();
@@ -553,37 +528,10 @@ fn published_schema_refusals_preserve_the_original_bytes() {
             let raw = Database::open(&path).unwrap();
             let txn = raw.begin_write().unwrap();
             match fault {
-                StampFault::MissingSchemaTable => {
-                    assert!(txn.delete_table(SCHEMA_META_TABLE).unwrap());
-                }
-                StampFault::MissingSchemaStamp => {
-                    txn.open_table(SCHEMA_META_TABLE)
-                        .unwrap()
-                        .remove(SCHEMA_VERSION_KEY)
-                        .unwrap();
-                }
-                StampFault::MissingSealedStamp => {
-                    txn.open_table(SCHEMA_META_TABLE)
-                        .unwrap()
-                        .remove(SEALED_FORMAT_KEY)
-                        .unwrap();
-                }
-                StampFault::WrongSchema => {
-                    txn.open_table(SCHEMA_META_TABLE)
-                        .unwrap()
-                        .insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION + 1)
-                        .unwrap();
-                }
-                StampFault::WrongSealed => {
-                    txn.open_table(SCHEMA_META_TABLE)
-                        .unwrap()
-                        .insert(SEALED_FORMAT_KEY, CURRENT_SEALED_FORMAT + 1)
-                        .unwrap();
-                }
-                StampFault::MissingOwner => {
+                AdmissionFault::MissingOwner => {
                     txn.open_table(OWNER).unwrap().remove("generation").unwrap();
                 }
-                StampFault::WrongOwner => {
+                AdmissionFault::WrongOwner => {
                     let mut bytes = txn
                         .open_table(OWNER)
                         .unwrap()
@@ -592,13 +540,13 @@ fn published_schema_refusals_preserve_the_original_bytes() {
                         .unwrap()
                         .value()
                         .to_vec();
-                    bytes[4] ^= 1;
+                    bytes[0] ^= 1;
                     txn.open_table(OWNER)
                         .unwrap()
                         .insert("generation", bytes.as_slice())
                         .unwrap();
                 }
-                StampFault::WrongBinding => {
+                AdmissionFault::WrongBinding => {
                     let mut bytes = txn
                         .open_table(OWNER)
                         .unwrap()
@@ -607,19 +555,19 @@ fn published_schema_refusals_preserve_the_original_bytes() {
                         .unwrap()
                         .value()
                         .to_vec();
-                    bytes[52] ^= 1;
+                    bytes[48] ^= 1;
                     txn.open_table(OWNER)
                         .unwrap()
                         .insert("generation", bytes.as_slice())
                         .unwrap();
                 }
-                StampFault::ShortOwner => {
+                AdmissionFault::ShortOwner => {
                     txn.open_table(OWNER)
                         .unwrap()
                         .insert("generation", [8; 48].as_slice())
                         .unwrap();
                 }
-                StampFault::LongOwner | StampFault::UnknownOwnerVersion => {
+                AdmissionFault::LongOwner => {
                     let mut bytes = txn
                         .open_table(OWNER)
                         .unwrap()
@@ -628,19 +576,13 @@ fn published_schema_refusals_preserve_the_original_bytes() {
                         .unwrap()
                         .value()
                         .to_vec();
-                    if matches!(fault, StampFault::LongOwner) {
-                        bytes.push(0);
-                    } else {
-                        bytes[..4].copy_from_slice(
-                            &(SPACE_RECORDS_OWNER_STAMP_VERSION + 1).to_le_bytes(),
-                        );
-                    }
+                    bytes.push(0);
                     txn.open_table(OWNER)
                         .unwrap()
                         .insert("generation", bytes.as_slice())
                         .unwrap();
                 }
-                StampFault::MissingCheckpointTable => {
+                AdmissionFault::MissingCheckpointTable => {
                     assert!(txn.delete_table(CHECKPOINTS_TABLE).unwrap());
                 }
             }
@@ -653,52 +595,19 @@ fn published_schema_refusals_preserve_the_original_bytes() {
             .open_clean(cache())
             .unwrap_err();
         match fault {
-            StampFault::MissingSchemaTable | StampFault::MissingSchemaStamp => {
-                assert!(matches!(
-                    error,
-                    SpaceRecordsError::Schema(SchemaError::MissingSchemaStamp)
-                ));
+            AdmissionFault::MissingOwner => {
+                assert!(matches!(error, SpaceRecordsError::MissingOwnerRecord))
             }
-            StampFault::MissingSealedStamp => {
-                assert!(matches!(
-                    error,
-                    SpaceRecordsError::Schema(SchemaError::MissingSealedStamp)
-                ));
+            AdmissionFault::WrongOwner | AdmissionFault::WrongBinding => {
+                assert!(matches!(error, SpaceRecordsError::OwnerRecordMismatch))
             }
-            StampFault::WrongSchema => {
-                assert!(matches!(
-                    error,
-                    SpaceRecordsError::Schema(SchemaError::SchemaVersionTooNew { .. })
-                ));
+            AdmissionFault::ShortOwner | AdmissionFault::LongOwner => {
+                assert!(matches!(error, SpaceRecordsError::OwnerRecordFormat(_)));
             }
-            StampFault::WrongSealed => {
-                assert!(matches!(
-                    error,
-                    SpaceRecordsError::Schema(SchemaError::SealedFormatTooNew { .. })
-                ));
-            }
-            StampFault::MissingOwner => {
-                assert!(matches!(error, SpaceRecordsError::MissingOwnerStamp))
-            }
-            StampFault::WrongOwner | StampFault::WrongBinding => {
-                assert!(matches!(error, SpaceRecordsError::OwnerStampMismatch))
-            }
-            StampFault::ShortOwner | StampFault::LongOwner => {
-                assert!(matches!(
-                    error,
-                    SpaceRecordsError::OwnerStampFormat(SpaceRecordsOwnerStampError::Length(_))
-                ));
-            }
-            StampFault::UnknownOwnerVersion => {
-                assert!(matches!(
-                    error,
-                    SpaceRecordsError::OwnerStampFormat(SpaceRecordsOwnerStampError::Version(_))
-                ));
-            }
-            StampFault::MissingCheckpointTable => assert!(matches!(
+            AdmissionFault::MissingCheckpointTable => assert!(matches!(
                 error,
-                SpaceRecordsError::Metadata(brain_metadata::MetadataDbError::Schema(
-                    SchemaError::Table(redb::TableError::TableDoesNotExist(_))
+                SpaceRecordsError::Metadata(brain_metadata::MetadataDbError::Table(
+                    redb::TableError::TableDoesNotExist(_)
                 ))
             )),
         }

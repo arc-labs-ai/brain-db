@@ -758,7 +758,7 @@ fn same_artifact(before: &fs::Metadata, after: &fs::Metadata) -> bool {
 }
 
 fn model_hasher() -> blake3::Hasher {
-    blake3::Hasher::new_derive_key("Arc Labs Brain DB GLiNER2.5 model fingerprint v1")
+    blake3::Hasher::new_derive_key("Arc Labs Brain DB GLiNER2.5 model fingerprint")
 }
 
 fn verify_model_identity(dir: &Path, expected: Option<&'static str>, actual: &str) -> Result<()> {

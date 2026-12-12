@@ -84,31 +84,11 @@ copy of a running shard's arena is missing this run's writes.
 Also absent, for the same four reasons in reverse. Nothing combines two shard
 directories.
 
-## 5. Shard migration — sketch, does not exist
+## 5. Live shard transfer — design
 
-**Nothing migrates a shard.** A shard's directory name is its routing position
-and its `shard_uuid` is what every bundle is checked against, so a directory
-only ever belongs to the deployment that created it. What a migration *would*
-look like:
-
-```
-1. Mark the shard for migration in the control plane.
-2. Snapshot the shard's data.
-3. Stream the snapshot to the destination node.
-4. Apply the snapshot at the destination.
-5. Replay any WAL records that occurred during transfer.
-6. Atomic switch: update membership table; clients now route to the new node.
-7. Old node removes the shard's files.
-```
-
-Writes would have to be held, or applied to both ends. Neither mechanism
-exists.
-
-What *does* exist, and is the nearest real thing, is per-shard snapshot and
-restore: `POST /v1/snapshots?shard=N` takes a consistent bundle, and
-`POST /v1/snapshots/{id}/restore?shard=N` places it — **only onto a shard with
-the same `shard_uuid`, and only while that shard is offline**. It is same-shard
-recovery, not relocation.
+A transfer would copy live shard data at a durable boundary, catch up writes,
+and publish ownership only after the destination verifies shard identity,
+custody and completeness. Routing remains with the source until publication.
 
 ## 6. The downtime tradeoff — sketch
 
@@ -125,11 +105,11 @@ periodically:
   if std-dev of node loads > threshold:
     pick the most loaded node N_high and least loaded node N_low
     pick a shard on N_high (e.g., one that's not too big)
-    schedule migration: shard → N_low
+    schedule transfer: shard → N_low
 ```
 
 Which shard to pick and how to avoid thrashing are unanswered. Nothing
-schedules a migration because nothing can perform one.
+schedules a transfer because nothing can perform one.
 
 ## 8. The capacity-based placement — sketch, does not exist
 
@@ -144,7 +124,7 @@ Adding a node would:
 ```
 1. The node joins the cluster (registers with control plane).
 2. The control plane assigns existing shards to balance load.
-3. Shards migrate over time (one at a time, to avoid mass disruption).
+3. Shards transfer over time (one at a time, to avoid mass disruption).
 4. Eventually, the new node has its share of work.
 ```
 
@@ -157,7 +137,7 @@ Decommissioning would:
 
 ```
 1. Mark the node for removal in the control plane.
-2. Migrate the node's shards to other nodes.
+2. Transfer the node's shards to other nodes.
 3. Once all shards are off, the node can be safely shut down.
 4. Remove from membership.
 ```
@@ -201,10 +181,10 @@ core wants its own space set, which hashes across more shards — and vertical
 headroom. See [`06_failure_modes.md`](06_failure_modes.md) §9 for what
 saturation actually looks like.
 
-## 13. The migration ordering — sketch, does not exist
+## 13. Transfer ordering — sketch, does not exist
 
 A multi-step rebalance would have to choose between one-at-a-time and
-pipelined. There is no migration to order.
+pipelined. Transfers would require a single owner at each routing boundary.
 
 ## 14. The rebalance lock — sketch, does not exist
 
@@ -213,7 +193,7 @@ control plane to track a lock in and no stuck state to unlock.
 
 ## 15. The rebalance audit — sketch, does not exist
 
-No `shard_migration` event is ever emitted, and the audit trail does not record
+The audit trail does not record
 operator actions at all: it records extraction and entity resolution — which
 extractor ran against which memory, with what outcome, cost and outputs. See
 [17.01 Signals](../17_observability/01_signals.md) §28.

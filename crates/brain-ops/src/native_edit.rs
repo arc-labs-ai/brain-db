@@ -66,7 +66,7 @@ mod graph;
 
 use graph::{merge_refusal, proposal_refusal, relation_refusal, GraphAnswer, GraphRequest};
 
-const DIGEST_CONTEXT: &str = "brain native space edit digest v1";
+const DIGEST_CONTEXT: &str = "brain native space edit digest";
 
 /// An authorized, well-formed claim correction bound to the caller's space.
 #[derive(Clone, Debug, PartialEq)]

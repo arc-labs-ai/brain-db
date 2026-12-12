@@ -98,7 +98,7 @@ define extractor reporting_lines {
     kind: classifier
     target: relation reports_to
     trigger: on encode where memory.text matches /.*report.*to.*/
-    model: "brain-reporting-line-classifier-v3"
+    model: "brain-reporting-line-classifier"
     confidence_threshold: 0.8
 }
 "#;

@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 pub const STATEMENT_BODY_TAG: u8 = 0x53;
 pub const STATEMENT_VECTOR_FRAME_CLASS: &str = "statement_embedding";
-const DIGEST_DOMAIN: &[u8] = b"brain:space-statement-vectors:v1";
-const ENTRY_PURPOSE: &str = "brain:space-statement-vector:v1";
+const DIGEST_DOMAIN: &[u8] = b"brain:space-statement-vectors";
+const ENTRY_PURPOSE: &str = "brain:space-statement-vector";
 const SEALED_VECTOR_BYTES: usize = VECTOR_BYTES + 16;
 
 #[derive(Clone)]

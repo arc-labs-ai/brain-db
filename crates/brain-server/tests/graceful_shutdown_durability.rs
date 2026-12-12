@@ -57,7 +57,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("decode header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -117,8 +119,7 @@ async fn round_trip(
         match round_trip_once(client, attempt_stream_id, req.clone()).await {
             (opcode, ResponseBody::Error(error))
                 if opcode == Opcode::Error.as_u16()
-                    && error.code
-                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+                    && error.code == brain_protocol::shared::enums::ErrorCodeWire::Overloaded =>
             {
                 let hint =
                     std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
@@ -134,13 +135,8 @@ async fn round_trip(
 async fn handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "durability-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -281,7 +277,7 @@ async fn inspect_found(client: &mut TcpStream, stream_id: u32, memory_id: u128) 
         // Absent. `MEMORY_INSPECT` reports a missing memory with the
         // `NotFound` category now, like every sibling read, rather than a
         // success carrying `found: false`.
-        ResponseBody::Error(e) if e.category == ErrorCategoryWire::NotFound as u8 => false,
+        ResponseBody::Error(e) if e.category == ErrorCategoryWire::NotFound => false,
         other => panic!("expected MEMORY_INSPECT_RESP or a NotFound error, got {other:?}"),
     }
 }
@@ -560,8 +556,8 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
                     durable_ids.push((index, r.memory_id));
                 }
                 ResponseBody::Error(e)
-                    if e.category == ErrorCategoryWire::ResourceExhausted as u8
-                        || e.category == ErrorCategoryWire::Unavailable as u8 =>
+                    if e.category == ErrorCategoryWire::ResourceExhausted
+                        || e.category == ErrorCategoryWire::Unavailable =>
                 {
                     refusals += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;

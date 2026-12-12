@@ -22,15 +22,12 @@ use brain_core::{EdgeKind, MemoryId, NamespaceId, SpaceId, SubjectId, TrustTier}
 #[cfg(test)]
 use brain_core::{MemoryKind, SessionId};
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject};
-use brain_protocol::envelope::request::{
-    ForgetMode, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
-};
+use brain_protocol::envelope::request::{ForgetMode, TxnBeginRequest};
 use brain_protocol::envelope::response::{
     ForgetResponse, TxnAbortResponse, TxnBeginResponse, TxnCommitResponse,
 };
 use parking_lot::Mutex;
 
-use crate::context::OpsContext;
 use crate::error::OpError;
 
 pub type TxnId = [u8; 16];
@@ -44,10 +41,7 @@ const DEFAULT_TIMEOUT_SECONDS: u32 = 30;
 /// The limit is 1000. Further requests return `TransactionTooLarge`
 /// and the client splits into multiple transactions.
 ///
-/// Fixed at a compile-time constant in v1.0: the value is a protocol
-/// commitment, not an operational knob. If a future deployment needs a
-/// different cap, it becomes a runtime setting at that point — keeping
-/// it static now avoids accumulating a config knob no one tunes.
+/// This limit is part of the transaction protocol.
 pub const MAX_TXN_OPS: u32 = 1000;
 
 // ---------------------------------------------------------------------------
@@ -97,22 +91,6 @@ impl Admission {
             started_at_unix_nanos: self.started_at_unix_nanos,
         }
     }
-}
-
-/// Effective identity every write buffered in a transaction commits as.
-///
-/// Captured once, at `TXN_BEGIN`, from the authorized `act_as` selector the
-/// begin carried (delegation is fixed for the life of the txn). `TXN_COMMIT`
-/// arrives under the connection's own key-bound identity — it carries no
-/// `act_as` of its own — so the commit path reads the frozen identity from
-/// here to submit the buffered writes as the delegated `(namespace, space)`
-/// rather than the committing connection's identity. The three fields mirror
-/// the per-request `ExecutorContext` caller triple.
-#[derive(Debug, Clone)]
-pub struct DelegatedIdentity {
-    pub space_id: brain_core::SpaceId,
-    pub namespace: brain_core::NamespaceId,
-    pub space_string: String,
 }
 
 /// Authenticated authority frozen for an exact-generation transaction.
@@ -698,7 +676,7 @@ impl TxnBuffer {
     /// op cap. Called at the top of every buffer-mutating in-txn handler
     /// so the 1001st op fails fast — the space learns about the cap
     /// immediately instead of buffering thousands of doomed ops only to
-    /// be rejected at TXN_COMMIT. `handle_txn_commit` runs the same
+    /// be rejected at TXN_COMMIT. The commit path runs the same
     /// check on the taken buffer as defense-in-depth.
     pub fn check_capacity_for_push(&self) -> Result<(), OpError> {
         let current = self.capacity_used();
@@ -742,8 +720,8 @@ use entries::{AdmissionRequest, TxnEntries};
 
 mod entries {
     use super::{
-        Admission, DelegatedIdentity, HashMap, NamespaceId, OpError, TxnAuthority, TxnEntry, TxnId,
-        TxnState, MAX_OPEN_TXNS_PER_NAMESPACE, MAX_TXN_ENTRIES,
+        Admission, HashMap, NamespaceId, OpError, TxnAuthority, TxnEntry, TxnId, TxnState,
+        MAX_OPEN_TXNS_PER_NAMESPACE, MAX_TXN_ENTRIES,
     };
     use std::collections::{hash_map::Entry, BTreeSet};
     use std::time::Instant;
@@ -782,7 +760,7 @@ mod entries {
         pub connection_id: [u8; 16],
         pub now: Instant,
         pub timeout_seconds: u32,
-        pub authority: Option<TxnAuthority>,
+        pub authority: TxnAuthority,
     }
 
     #[derive(Default)]
@@ -820,7 +798,6 @@ mod entries {
             &mut self,
             request: AdmissionRequest,
             started_at_unix_nanos: impl FnOnce() -> u64,
-            delegated: impl FnOnce() -> Option<DelegatedIdentity>,
         ) -> Result<Admission, OpError> {
             let AdmissionRequest {
                 id,
@@ -833,7 +810,7 @@ mod entries {
             if let Some(stored) = self.by_id.get(&id) {
                 if stored.namespace != namespace
                     || stored.entry.connection_id() != connection_id
-                    || stored.entry.authority() != authority.as_ref()
+                    || stored.entry.authority() != &authority
                 {
                     return Err(OpError::TxnNotFound);
                 }
@@ -860,7 +837,6 @@ mod entries {
                 now,
                 started_at_unix_nanos,
                 timeout_seconds,
-                delegated(),
                 connection_id,
                 authority,
             );
@@ -985,19 +961,6 @@ mod entries {
     }
 }
 
-/// What a `TXN_COMMIT` found when it tried to claim the transaction.
-enum CommitClaim {
-    /// The txn already committed; the cached response answers the retry.
-    Replay(TxnCommitResponse),
-    /// This call owns the commit. The buffer is out of the entry and the
-    /// entry is `Committing`. The buffer is boxed so a `Replay` — the
-    /// common retry path — doesn't pay for the buffer's footprint.
-    Claimed {
-        buffer: Box<TxnBuffer>,
-        delegated: Option<DelegatedIdentity>,
-    },
-}
-
 /// A terminal claim for an exact-generation transaction.
 ///
 /// The authority travels with the extracted buffer so a commit adapter cannot
@@ -1061,13 +1024,11 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            let authority = entry
-                .authority()
-                .filter(|authority| {
-                    entry.connection_id() == request.connection_id && request.matches(authority)
-                })
-                .cloned()
-                .ok_or(OpError::TxnNotFound)?;
+            if entry.connection_id() != request.connection_id || !request.matches(entry.authority())
+            {
+                return Err(OpError::TxnNotFound);
+            }
+            let authority = entry.authority().clone();
             entry.touch_active(now)?;
             Ok(authority)
         })
@@ -1085,49 +1046,16 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            entry
-                .authority()
-                .filter(|_| txn_owned_by(entry.connection_id(), connection_id))
-                .cloned()
-                .ok_or(OpError::TxnNotFound)
+            if entry.connection_id() != connection_id {
+                return Err(OpError::TxnNotFound);
+            }
+            Ok(entry.authority().clone())
         })
     }
 
     #[cfg(test)]
     fn sweep_at(&self, now: Instant) -> usize {
         self.entries.lock().sweep(now)
-    }
-
-    /// Validate that `txn_id` exists, is owned by the calling
-    /// connection, and is `Active`. Touches the sweeper inline so a
-    /// stale "Active" entry past its expiry is observed as `Expired`.
-    /// Bumps the txn's `expires_at` to `now + timeout_seconds` — every
-    /// in-flight op resets the deadline, so an interactive REPL session
-    /// doesn't expire while the user is typing. Returns the new monotonic
-    /// deadline on success.
-    ///
-    /// `caller_connection_id` is the wire-level session issuing the op.
-    /// A txn opened by a *different* connection is reported as
-    /// `TxnNotFound` — also returned for an unknown or evicted id, so a
-    /// connection that guesses another's `txn_id` learns nothing about
-    /// its existence and cannot read its uncommitted writes. See
-    /// [`txn_owned_by`].
-    pub fn validate_active(
-        &self,
-        txn_id: TxnId,
-        caller_connection_id: [u8; 16],
-    ) -> Result<Instant, OpError> {
-        let mut entries = self.entries.lock();
-        let now = self.clock.monotonic_now();
-        entries.sweep(now);
-        entries.update(txn_id, |entry| {
-            if entry.authority().is_some()
-                || !txn_owned_by(entry.connection_id(), caller_connection_id)
-            {
-                return Err(OpError::TxnNotFound);
-            }
-            entry.touch_active(now)
-        })
     }
 
     /// Auto-abort every Active txn opened by the given wire session.
@@ -1147,33 +1075,6 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.abort_for_connection(connection_id, now)
-    }
-
-    /// Apply `f` to the mutable buffer of an Active txn owned by the
-    /// calling connection. Errors with `TxnNotFound` if the id is unknown,
-    /// evicted, or belongs to another connection (see
-    /// [`txn_owned_by`]), `TxnExpired` otherwise. Bumps `expires_at` on
-    /// success — every buffer mutation counts as activity.
-    pub fn with_buffer<R>(
-        &self,
-        txn_id: TxnId,
-        caller_connection_id: [u8; 16],
-        f: impl FnOnce(&mut TxnBuffer) -> Result<R, OpError>,
-    ) -> Result<R, OpError> {
-        let mut entries = self.entries.lock();
-        let now = self.clock.monotonic_now();
-        entries.sweep(now);
-        entries.update(txn_id, |entry| {
-            // The connection-only API is reserved for legacy unscoped
-            // transactions. Exact-generation entries require the authority
-            // checked by `with_scoped_buffer`.
-            if entry.authority().is_some()
-                || !txn_owned_by(entry.connection_id(), caller_connection_id)
-            {
-                return Err(OpError::TxnNotFound);
-            }
-            entry.with_active_buffer(now, f)
-        })
     }
 
     /// Apply `f` only when both the opening connection and the frozen exact
@@ -1215,8 +1116,7 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if entry.authority() != Some(authority)
-                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
             {
                 return Err(OpError::TxnNotFound);
             }
@@ -1292,8 +1192,7 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if entry.authority() != Some(authority)
-                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
             {
                 return Err(OpError::TxnNotFound);
             }
@@ -1325,8 +1224,7 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if entry.authority() != Some(authority)
-                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
             {
                 return Err(OpError::TxnNotFound);
             }
@@ -1346,8 +1244,7 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if entry.authority() != Some(authority)
-                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
             {
                 return Err(OpError::TxnNotFound);
             }
@@ -1367,8 +1264,7 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if entry.authority() != Some(authority)
-                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
             {
                 return Err(OpError::TxnNotFound);
             }
@@ -1387,8 +1283,7 @@ impl TxnStore {
         let now = self.clock.monotonic_now();
         entries.sweep(now);
         entries.update(txn_id, |entry| {
-            if entry.authority() != Some(authority)
-                || !txn_owned_by(entry.connection_id(), authority.connection_id())
+            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
             {
                 return Err(OpError::TxnNotFound);
             }
@@ -1404,108 +1299,6 @@ impl TxnStore {
                 operations_discarded,
             })
         })
-    }
-
-    /// Claim `txn_id` for commit: take its buffer and move it to
-    /// `Committing`, both under the one lock, so a concurrent abort can
-    /// never observe an `Active` entry whose writes are already in flight.
-    fn claim_for_commit(
-        &self,
-        txn_id: TxnId,
-        caller_connection_id: [u8; 16],
-    ) -> Result<CommitClaim, OpError> {
-        let mut entries = self.entries.lock();
-        let now = self.clock.monotonic_now();
-        entries.sweep(now);
-        entries.update(txn_id, |entry| {
-            // Connection ownership: only the connection that opened the txn
-            // may commit it. A foreign connection is turned away as
-            // TxnNotFound before it can learn the txn's state or apply the
-            // opener's buffered writes under its own identity.
-            if entry.authority().is_some()
-                || !txn_owned_by(entry.connection_id(), caller_connection_id)
-            {
-                return Err(OpError::TxnNotFound);
-            }
-            // Replay support.
-            if let Some(TxnFinalResponse::Commit(c)) = entry.final_response() {
-                return Ok(CommitClaim::Replay(TxnCommitResponse {
-                    txn_id,
-                    committed_at_unix_nanos: c.committed_at_unix_nanos,
-                    operations_applied: c.operations_applied,
-                }));
-            }
-            let buffer = entry.mark_committing()?;
-            // The identity frozen at begin. `None` for a non-delegated txn.
-            let delegated = entry.delegated().cloned();
-            Ok(CommitClaim::Claimed {
-                buffer: Box::new(buffer),
-                delegated,
-            })
-        })
-    }
-
-    /// Abort `txn_id` on behalf of `caller_connection_id`.
-    fn abort(
-        &self,
-        txn_id: TxnId,
-        caller_connection_id: [u8; 16],
-    ) -> Result<TxnAbortResponse, OpError> {
-        let mut entries = self.entries.lock();
-        let now = self.clock.monotonic_now();
-        entries.sweep(now);
-
-        entries.update(txn_id, |entry| {
-            // Connection ownership: only the opening connection may abort. A
-            // foreign connection is rejected as TxnNotFound so it can neither
-            // discard another connection's buffered work nor probe for its
-            // existence.
-            if entry.authority().is_some()
-                || !txn_owned_by(entry.connection_id(), caller_connection_id)
-            {
-                return Err(OpError::TxnNotFound);
-            }
-            if let Some(TxnFinalResponse::Abort(a)) = entry.final_response() {
-                return Ok(TxnAbortResponse {
-                    txn_id,
-                    operations_discarded: a.operations_discarded,
-                });
-            }
-            let ops = entry.abort(now)?;
-
-            Ok(TxnAbortResponse {
-                txn_id,
-                operations_discarded: ops,
-            })
-        })
-    }
-
-    fn begin(
-        &self,
-        txn_id: TxnId,
-        timeout_seconds: u32,
-        connection_id: [u8; 16],
-        namespace: NamespaceId,
-        delegated: impl FnOnce() -> Option<DelegatedIdentity>,
-    ) -> Result<TxnBeginResponse, OpError> {
-        let mut entries = self.entries.lock();
-        let now = self.clock.monotonic_now();
-        entries.sweep(now);
-
-        entries
-            .admit(
-                AdmissionRequest {
-                    id: txn_id,
-                    namespace,
-                    connection_id,
-                    now,
-                    timeout_seconds,
-                    authority: None,
-                },
-                || self.clock.unix_nanos(),
-                delegated,
-            )
-            .map(|admission| admission.into_response(txn_id))
     }
 
     /// Begin or replay a transaction bound to the exact active generation.
@@ -1526,75 +1319,12 @@ impl TxnStore {
                     connection_id: authority.connection_id(),
                     now,
                     timeout_seconds,
-                    authority: Some(authority),
+                    authority,
                 },
                 || self.clock.unix_nanos(),
-                || None,
             )
             .map(|admission| admission.into_response(txn_id))
     }
-
-    fn abort_commit(&self, txn_id: TxnId, operations_discarded: u32) -> Result<(), OpError> {
-        self.entries.lock().update(txn_id, |entry| {
-            entry.abort_commit(operations_discarded, self.clock.monotonic_now())
-        })
-    }
-
-    fn restore_active_after_refusal(
-        &self,
-        txn_id: TxnId,
-        buffer: TxnBuffer,
-    ) -> Result<(), OpError> {
-        self.entries
-            .lock()
-            .update(txn_id, |entry| entry.restore_active_after_refusal(buffer))
-    }
-
-    fn mark_committed(&self, txn_id: TxnId, response: TxnFinalCommit) -> Result<(), OpError> {
-        self.entries.lock().update(txn_id, |entry| {
-            entry.mark_committed(response, self.clock.monotonic_now())
-        })
-    }
-}
-
-/// True iff a connection presenting `caller_connection_id` may act on a
-/// txn opened by `entry_connection_id`.
-///
-/// A txn opened without a session (`entry_connection_id == [0; 16]` — the
-/// in-process test path) imposes no ownership binding, so any caller may
-/// act on it. Once a txn carries a real opener session, only that exact
-/// session may touch it; every other connection (including a session-less
-/// one) is turned away. Callers surface a rejection as `TxnNotFound` so a
-/// foreign connection can't probe for another's transactions.
-#[must_use]
-pub fn txn_owned_by(entry_connection_id: [u8; 16], caller_connection_id: [u8; 16]) -> bool {
-    entry_connection_id == [0u8; 16] || entry_connection_id == caller_connection_id
-}
-
-// ---------------------------------------------------------------------------
-// Handlers.
-// ---------------------------------------------------------------------------
-
-pub async fn handle_txn_begin(
-    req: TxnBeginRequest,
-    connection_id: [u8; 16],
-    ctx: &OpsContext,
-) -> Result<TxnBeginResponse, OpError> {
-    let timeout_seconds = clamp_timeout(req.timeout_seconds);
-    ctx.txn_store.begin(
-        req.txn_id,
-        timeout_seconds,
-        connection_id,
-        ctx.executor.caller_namespace,
-        || {
-            // Commit uses the authorized identity captured at begin.
-            req.act_as.as_ref().map(|_| DelegatedIdentity {
-                space_id: ctx.executor.caller_space,
-                namespace: ctx.executor.caller_namespace,
-                space_string: ctx.executor.caller_space_string.clone(),
-            })
-        },
-    )
 }
 
 /// Admit a transaction whose exact-generation authority was resolved by the
@@ -1612,153 +1342,6 @@ pub fn begin_scoped(
     )
 }
 
-enum CommitSubmitError {
-    Lookup(OpError),
-    Writer(brain_planner::WriterError),
-}
-
-pub async fn handle_txn_commit(
-    req: TxnCommitRequest,
-    ctx: &OpsContext,
-) -> Result<TxnCommitResponse, OpError> {
-    commit_with_submit(req, ctx, |write| async move {
-        let writer = crate::handlers::writer_handle::real_writer_handle(ctx)
-            .map_err(CommitSubmitError::Lookup)?;
-        writer
-            .submit(write)
-            .await
-            .map(drop)
-            .map_err(CommitSubmitError::Writer)
-    })
-    .await
-}
-
-async fn commit_with_submit<F>(
-    req: TxnCommitRequest,
-    ctx: &OpsContext,
-    submit: impl FnOnce(crate::write::Write) -> F,
-) -> Result<TxnCommitResponse, OpError>
-where
-    F: std::future::Future<Output = Result<(), CommitSubmitError>>,
-{
-    let store = &*ctx.txn_store;
-
-    let (buffer, delegated) = match store.claim_for_commit(req.txn_id, ctx.caller_connection_id)? {
-        CommitClaim::Replay(response) => return Ok(response),
-        CommitClaim::Claimed { buffer, delegated } => (*buffer, delegated),
-    };
-
-    let ops_applied = buffer.ops_count();
-
-    // Defense-in-depth: the append-time guard rejects any push that
-    // would breach `MAX_TXN_OPS`, but a future code path that extends
-    // the buffer through a different route would slip past it. Reject
-    // an oversized buffer here too, before we touch the writer.
-    let capacity_used = buffer.capacity_used();
-    if capacity_used > MAX_TXN_OPS {
-        record_commit_bookkeeping("abort", store.abort_commit(req.txn_id, ops_applied));
-        return Err(OpError::TransactionTooLarge {
-            ops: capacity_used,
-            cap: MAX_TXN_OPS,
-        });
-    }
-
-    // Build a single multi-phase Write from the buffer. The WAL
-    // envelope (TxnBegin/Phase×N/TxnCommit) makes the whole commit
-    // atomic; recovery's existing TXN state machine replays the
-    // batch or discards it.
-    let phases = match build_phases(&buffer) {
-        Ok(phases) => phases,
-        Err(error) => {
-            record_commit_bookkeeping("abort", store.abort_commit(req.txn_id, ops_applied));
-            return Err(error);
-        }
-    };
-    // Deterministic WriteId from txn_id — a retried TXN_COMMIT under the
-    // same txn_id resolves to the same idempotency cache key. The
-    // request hash captures the phase plan so a buffer mutation
-    // between the original commit and the retry surfaces as Conflict
-    // instead of silently returning the cached ack.
-    let write_id = write_id_from_txn(req.txn_id);
-    let request_hash = hash_txn_commit_request(req.txn_id, &phases);
-    // A txn begun with `act_as` commits every buffered write as the delegated
-    // identity frozen at begin — not the identity of the connection that
-    // happens to issue the commit. A non-delegated txn commits as the
-    // committing connection's own key-bound identity (the two coincide when a
-    // txn is opened and committed on one plain connection).
-    let (space_id, namespace, space_string) = match &delegated {
-        Some(d) => (d.space_id, d.namespace, d.space_string.clone()),
-        None => (
-            ctx.executor.caller_space,
-            ctx.executor.caller_namespace,
-            ctx.executor.caller_space_string.clone(),
-        ),
-    };
-    let write = crate::write::Write::from_phases(write_id, space_id, phases)
-        .with_namespace(namespace)
-        .with_space_string(space_string)
-        .with_request_hash(request_hash);
-    match submit(write).await {
-        Ok(()) => {}
-        Err(CommitSubmitError::Lookup(err)) => {
-            record_commit_bookkeeping(
-                "restore",
-                store.restore_active_after_refusal(req.txn_id, buffer),
-            );
-            return Err(err);
-        }
-        Err(CommitSubmitError::Writer(err)) => {
-            if matches!(err, brain_planner::WriterError::PendingIndexFull { .. }) {
-                record_commit_bookkeeping(
-                    "restore",
-                    store.restore_active_after_refusal(req.txn_id, buffer),
-                );
-            } else {
-                record_commit_bookkeeping("abort", store.abort_commit(req.txn_id, ops_applied));
-            }
-            return Err(OpError::ExecError(brain_planner::ExecError::WriterFailed(
-                err,
-            )));
-        }
-    }
-
-    let committed_at = store.clock.unix_nanos();
-    record_commit_bookkeeping(
-        "commit",
-        store.mark_committed(
-            req.txn_id,
-            TxnFinalCommit {
-                committed_at_unix_nanos: committed_at,
-                operations_applied: ops_applied,
-            },
-        ),
-    );
-
-    let response = TxnCommitResponse {
-        txn_id: req.txn_id,
-        committed_at_unix_nanos: committed_at,
-        operations_applied: ops_applied,
-    };
-    Ok(response)
-}
-
-fn record_commit_bookkeeping(transition: &'static str, result: Result<(), OpError>) {
-    if let Err(error) = result {
-        tracing::warn!(transition, error = %error, "transaction commit bookkeeping failed");
-    }
-}
-
-pub async fn handle_txn_abort(
-    req: TxnAbortRequest,
-    ctx: &OpsContext,
-) -> Result<TxnAbortResponse, OpError> {
-    ctx.txn_store.abort(req.txn_id, ctx.caller_connection_id)
-}
-
-// ---------------------------------------------------------------------------
-// Helpers.
-// ---------------------------------------------------------------------------
-
 fn clamp_timeout(req: u32) -> u32 {
     let v = if req == 0 {
         DEFAULT_TIMEOUT_SECONDS
@@ -1768,132 +1351,37 @@ fn clamp_timeout(req: u32) -> u32 {
     v.clamp(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
 }
 
-/// Converts a `TxnBuffer` into the phases of one write, in the order the transaction admitted
-/// its operations. An ENCODE contributes its `UpsertMemory` followed by a `Link` per inline
-/// edge. A LINK or UNLINK can name a memory only after its ENCODE was admitted, so the memory
-/// row lands before any edge that uses it, and the last LINK or UNLINK of an edge decides it.
-fn build_phases(buffer: &TxnBuffer) -> Result<Vec<crate::write::Phase>, OpError> {
-    use crate::write::phase::TombstoneMode as PhaseTombstoneMode;
-    use crate::write::{Phase, TombstoneTarget};
-    use brain_core::{EdgeKindRef, NodeRef, Salience};
-    use brain_metadata::tables::edge::{derived_by, origin, zero_disambiguator};
-
-    let operations = buffer.ordered_operations()?;
-    let inline_edges: usize = buffer.encodes.iter().map(|e| e.edges.len()).sum();
-    let mut phases: Vec<Phase> = Vec::with_capacity(operations.len() + inline_edges);
-
-    for operation in operations {
-        match operation {
-            TxnBufferOperation::Encode(e) => {
-                phases.push(Phase::UpsertMemory {
-                    id: e.memory_id,
-                    text: e.text.clone(),
-                    vector: Box::new(e.vector),
-                    kind: e.kind,
-                    salience: Salience::new(e.salience_initial),
-                    session_id: e.session_id,
-                    subject: e.subject,
-                    tier: e.tier,
-                    created_at_unix_nanos: e.created_at_unix_nanos,
-                    occurred_at_unix_nanos: e.occurred_at_unix_nanos,
-                    arena_slot: e.memory_id.slot(),
-                    embedding_model_fp: e.fingerprint,
-                    content_hash: None,
-                    deduplicate: false,
-                });
-                for edge in &e.edges {
-                    phases.push(Phase::Link {
-                        from: NodeRef::Memory(e.memory_id),
-                        to: NodeRef::Memory(edge.target),
-                        kind: EdgeKindRef::Builtin(edge.kind),
-                        weight: edge.weight,
-                        origin: origin::EXPLICIT,
-                        derived_by: derived_by::CLIENT,
-                        disambiguator: zero_disambiguator(),
-                        created_at_unix_nanos: e.created_at_unix_nanos,
-                    });
-                }
-            }
-            TxnBufferOperation::Link(l) => phases.push(Phase::Link {
-                from: NodeRef::Memory(l.source),
-                to: NodeRef::Memory(l.target),
-                kind: EdgeKindRef::Builtin(l.kind),
-                weight: l.weight,
-                origin: origin::EXPLICIT,
-                derived_by: derived_by::CLIENT,
-                disambiguator: zero_disambiguator(),
-                created_at_unix_nanos: l.created_at_unix_nanos,
-            }),
-            TxnBufferOperation::Unlink(u) => phases.push(Phase::Unlink {
-                from: NodeRef::Memory(u.source),
-                to: NodeRef::Memory(u.target),
-                kind: EdgeKindRef::Builtin(u.kind),
-                disambiguator: zero_disambiguator(),
-            }),
-            TxnBufferOperation::Forget(f) => phases.push(Phase::Tombstone {
-                target: TombstoneTarget::Memory {
-                    id: f.memory_id,
-                    mode: match f.mode {
-                        brain_protocol::envelope::request::ForgetMode::Soft => {
-                            PhaseTombstoneMode::Soft
-                        }
-                        brain_protocol::envelope::request::ForgetMode::Hard => {
-                            PhaseTombstoneMode::Hard
-                        }
-                    },
-                },
-                reason: 1, // ClientRequest
-                at_unix_nanos: f.created_at_unix_nanos,
-            }),
-        }
-    }
-
-    Ok(phases)
-}
-
 // Re-export for the lens.
 pub use self::{
     BufferedEncode as PendingMemory, BufferedForget as PendingForget, BufferedLink as PendingLink,
     BufferedUnlink as PendingUnlink,
 };
 
-/// Deterministic WriteId for a TXN_COMMIT. TxnCommitRequest has no
-/// `request_id`, so we derive the WriteId from the `txn_id` itself —
-/// a retried commit under the same txn_id maps to the same cache slot.
-fn write_id_from_txn(txn_id: TxnId) -> crate::write::WriteId {
-    crate::write::WriteId::from_bytes(txn_id)
-}
-
-/// BLAKE3 over the canonical TXN_COMMIT plan: txn_id plus the Debug
-/// form of every phase. Debug is stable per project convention; the
-/// fold lets the idempotency cache detect a retry against a mutated
-/// buffer (different phases) and surface Conflict instead of silently
-/// returning the cached ack.
-fn hash_txn_commit_request(txn_id: TxnId, phases: &[crate::write::Phase]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"txn_commit:");
-    h.update(&txn_id);
-    h.update(b"\0");
-    for phase in phases {
-        h.update(phase.tag().as_bytes());
-        h.update(b"\0");
-        let dbg = format!("{phase:?}");
-        h.update(dbg.as_bytes());
-        h.update(b"\0");
-    }
-    *h.finalize().as_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::OpsContext;
     use crate::test_support::{keyed_ops_context_for_tests, run_in_glommio};
-    use brain_planner::{ExecError, WriterError};
+    use brain_protocol::envelope::request::{TxnAbortRequest, TxnCommitRequest};
     use std::sync::Arc;
 
     use std::time::Duration;
 
     fn scoped_authority(
+        space_byte: u8,
+        generation_byte: u8,
+        connection_id: [u8; 16],
+    ) -> TxnAuthority {
+        test_authority(
+            NamespaceId::from(17),
+            space_byte,
+            generation_byte,
+            connection_id,
+        )
+    }
+
+    fn test_authority(
+        namespace: NamespaceId,
         space_byte: u8,
         generation_byte: u8,
         connection_id: [u8; 16],
@@ -1907,7 +1395,7 @@ mod tests {
         .unwrap();
         TxnAuthority::new(
             identity,
-            NamespaceId::from(17),
+            namespace,
             space,
             format!("space-{space_byte}"),
             Some(SubjectId::from_bytes([0xB1; 16])),
@@ -2110,58 +1598,6 @@ mod tests {
             store.with_scoped_buffer(txn_id, &authority, |_| Ok(())),
             Ok(())
         ));
-    }
-
-    #[test]
-    fn txn_scope_legacy_access_refuses_without_touching_state_or_buffer() {
-        let store = TxnStore::new();
-        let txn_id = [0xC2; 16];
-        let authority = scoped_authority(8, 9, [7; 16]);
-        store
-            .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
-            .unwrap();
-        store
-            .with_scoped_buffer(txn_id, &authority, |buffer| {
-                fill_buffer(buffer, 2);
-                Ok(())
-            })
-            .unwrap();
-
-        let calls = std::cell::Cell::new(0);
-        assert!(matches!(
-            store.with_buffer(txn_id, [7; 16], |_| {
-                calls.set(calls.get() + 1);
-                Ok(())
-            }),
-            Err(OpError::TxnNotFound)
-        ));
-        assert!(matches!(
-            store.validate_active(txn_id, [7; 16]),
-            Err(OpError::TxnNotFound)
-        ));
-        assert!(matches!(
-            store.claim_for_commit(txn_id, [7; 16]),
-            Err(OpError::TxnNotFound)
-        ));
-        assert!(matches!(
-            store.abort(txn_id, [7; 16]),
-            Err(OpError::TxnNotFound)
-        ));
-
-        {
-            let entries = store.entries.lock();
-            let entry = entries.get(&txn_id).expect("scoped entry remains admitted");
-            assert_eq!(entry.state(), TxnState::Active);
-            assert_eq!(entry.authority(), Some(&authority));
-        }
-        let retained_ops = store
-            .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
-            .unwrap();
-        assert_eq!(
-            retained_ops, 2,
-            "legacy APIs must preserve the scoped buffer"
-        );
-        assert_eq!(calls.get(), 0, "refused access must not invoke its closure");
     }
 
     #[test]
@@ -2439,48 +1875,6 @@ mod tests {
         assert_eq!(full_count, MAX_TXN_OPS);
     }
 
-    #[test]
-    fn txn_scope_authority_refuses_scoped_unscoped_id_collision() {
-        let txn_id = [0xD1; 16];
-        let store = TxnStore::new();
-        store
-            .begin(
-                txn_id,
-                DEFAULT_TIMEOUT_SECONDS,
-                [1; 16],
-                NamespaceId::SYSTEM,
-                || None,
-            )
-            .unwrap();
-        assert!(matches!(
-            store.begin_scoped(
-                txn_id,
-                DEFAULT_TIMEOUT_SECONDS,
-                scoped_authority(1, 2, [1; 16])
-            ),
-            Err(OpError::TxnNotFound)
-        ));
-
-        let other = TxnStore::new();
-        other
-            .begin_scoped(
-                txn_id,
-                DEFAULT_TIMEOUT_SECONDS,
-                scoped_authority(1, 2, [1; 16]),
-            )
-            .unwrap();
-        assert!(matches!(
-            other.begin(
-                txn_id,
-                DEFAULT_TIMEOUT_SECONDS,
-                [1; 16],
-                NamespaceId::SYSTEM,
-                || None,
-            ),
-            Err(OpError::TxnNotFound)
-        ));
-    }
-
     struct TestClock {
         now: Mutex<Instant>,
         unix: std::sync::atomic::AtomicU64,
@@ -2544,6 +1938,64 @@ mod tests {
         horizon
     }
 
+    fn owner(namespace: u32, connection: [u8; 16]) -> TxnAuthority {
+        test_authority(NamespaceId::from(namespace), 1, 2, connection)
+    }
+
+    async fn begin_for_test(
+        req: TxnBeginRequest,
+        connection: [u8; 16],
+        ctx: &OpsContext,
+    ) -> Result<TxnBeginResponse, OpError> {
+        let authority = test_authority(ctx.executor.caller_namespace, 1, 2, connection);
+        begin_scoped(req, authority, &ctx.txn_store)
+    }
+
+    async fn commit_for_test(
+        req: TxnCommitRequest,
+        ctx: &OpsContext,
+    ) -> Result<TxnCommitResponse, OpError> {
+        commit_while_claimed(req, ctx, || async { Ok(()) }).await
+    }
+
+    async fn commit_while_claimed<F: std::future::Future<Output = Result<(), OpError>>>(
+        req: TxnCommitRequest,
+        ctx: &OpsContext,
+        during_claim: impl FnOnce() -> F,
+    ) -> Result<TxnCommitResponse, OpError> {
+        let store = &ctx.txn_store;
+        let authority = test_authority(ctx.executor.caller_namespace, 1, 2, [0; 16]);
+        match store.claim_scoped_for_commit(req.txn_id, &authority)? {
+            ScopedCommitClaim::Replay(response) => Ok(response),
+            ScopedCommitClaim::Claimed { buffer, authority } => {
+                during_claim().await?;
+                let committed_at_unix_nanos = store.clock.unix_nanos();
+                let operations_applied = buffer.ops_count();
+                store.mark_scoped_committed(
+                    req.txn_id,
+                    &authority,
+                    TxnFinalCommit {
+                        committed_at_unix_nanos,
+                        operations_applied,
+                    },
+                )?;
+                Ok(TxnCommitResponse {
+                    txn_id: req.txn_id,
+                    committed_at_unix_nanos,
+                    operations_applied,
+                })
+            }
+        }
+    }
+
+    async fn abort_for_test(
+        req: TxnAbortRequest,
+        ctx: &OpsContext,
+    ) -> Result<TxnAbortResponse, OpError> {
+        let authority = test_authority(ctx.executor.caller_namespace, 1, 2, [0; 16]);
+        ctx.txn_store.abort_scoped(req.txn_id, &authority)
+    }
+
     fn clock_context() -> (tempfile::TempDir, OpsContext, Arc<TestClock>) {
         let clock = TestClock::new();
         let (dir, ctx) = txn_test_context();
@@ -2568,18 +2020,6 @@ mod tests {
 
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
-        }
-    }
-
-    struct WrongWriter;
-
-    impl brain_planner::WriterHandle for WrongWriter {
-        fn reserve_memory_id(
-            &self,
-            _: brain_core::NamespaceId,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<MemoryId, WriterError>> + '_>>
-        {
-            Box::pin(async { unreachable!() })
         }
     }
 
@@ -2955,21 +2395,6 @@ mod tests {
     }
 
     #[test]
-    fn txn_build_phases_follow_admission_order() {
-        use crate::write::Phase;
-
-        let mut buf = TxnBuffer::default();
-        buffer_link(&mut buf, 1, EdgeKind::Caused, 2, 0.6);
-        buffer_unlink(&mut buf, 1, EdgeKind::Caused, 2);
-        buffer_link(&mut buf, 1, EdgeKind::Caused, 2, 0.8);
-        let phases = build_phases(&buf).unwrap();
-        assert_eq!(phases.len(), 3);
-        assert!(matches!(phases[0], Phase::Link { weight, .. } if weight == 0.6));
-        assert!(matches!(phases[1], Phase::Unlink { .. }));
-        assert!(matches!(phases[2], Phase::Link { weight, .. } if weight == 0.8));
-    }
-
-    #[test]
     fn txn_operation_order_preserves_admission_sequence() {
         let authority = scoped_authority(8, 9, [10; 16]);
         let memory_a = MemoryId::pack(authority.namespace().raw(), 1, 1);
@@ -3049,31 +2474,25 @@ mod tests {
         let store = TxnStore::new();
         let id = [1u8; 16];
         store
-            .begin(
-                id,
-                DEFAULT_TIMEOUT_SECONDS,
-                [0u8; 16],
-                NamespaceId::SYSTEM,
-                || None,
-            )
+            .begin_scoped(id, DEFAULT_TIMEOUT_SECONDS, owner(17, [0u8; 16]))
             .unwrap();
         store
-            .with_buffer(id, [0u8; 16], |buffer| {
+            .with_scoped_buffer(id, &owner(17, [0u8; 16]), |buffer| {
                 fill_buffer(buffer, 2);
                 Ok(())
             })
             .unwrap();
 
         match store
-            .claim_for_commit(id, [0u8; 16])
+            .claim_scoped_for_commit(id, &owner(17, [0u8; 16]))
             .expect("active txn must be claimable")
         {
-            CommitClaim::Claimed { buffer, .. } => assert_eq!(buffer.ops_count(), 2),
-            CommitClaim::Replay(_) => panic!("active txn must not replay a commit"),
+            ScopedCommitClaim::Claimed { buffer, .. } => assert_eq!(buffer.ops_count(), 2),
+            ScopedCommitClaim::Replay(_) => panic!("active txn must not replay a commit"),
         }
 
         assert!(matches!(
-            store.abort(id, [0u8; 16]),
+            store.abort_scoped(id, &owner(17, [0u8; 16])),
             Err(OpError::TxnExpired)
         ));
 
@@ -3088,144 +2507,20 @@ mod tests {
         let store = TxnStore::new();
         let id = [2u8; 16];
         store
-            .begin(
-                id,
-                DEFAULT_TIMEOUT_SECONDS,
-                [0u8; 16],
-                NamespaceId::SYSTEM,
-                || None,
-            )
+            .begin_scoped(id, DEFAULT_TIMEOUT_SECONDS, owner(17, [0u8; 16]))
             .unwrap();
         store
-            .with_buffer(id, [0u8; 16], |buffer| {
+            .with_scoped_buffer(id, &owner(17, [0u8; 16]), |buffer| {
                 fill_buffer(buffer, 2);
                 Ok(())
             })
             .unwrap();
 
         let response = store
-            .abort(id, [0u8; 16])
+            .abort_scoped(id, &owner(17, [0u8; 16]))
             .expect("active txn must be abortable");
         assert_eq!(response.txn_id, id);
         assert_eq!(response.operations_discarded, 2);
-    }
-
-    #[test]
-    fn txn_writer_error_survives_bookkeeping_failure() {
-        run_in_glommio(|| async {
-            let (_dir, ctx) = txn_test_context();
-            let store = &*ctx.txn_store;
-            for (id, pre_abort) in [([21; 16], false), ([22; 16], true)] {
-                handle_txn_begin(test_begin_request(id), [0; 16], &ctx)
-                    .await
-                    .unwrap();
-                let result = commit_with_submit(TxnCommitRequest { txn_id: id }, &ctx, |_| async {
-                    assert_eq!(
-                        store.entries.lock().get(&id).unwrap().state(),
-                        TxnState::Committing
-                    );
-                    if pre_abort {
-                        store.abort_commit(id, 0).unwrap();
-                    }
-                    Err(CommitSubmitError::Writer(WriterError::Conflict(
-                        "writer conflict".into(),
-                    )))
-                })
-                .await;
-                assert!(matches!(
-                    result,
-                    Err(OpError::ExecError(ExecError::WriterFailed(WriterError::Conflict(message))))
-                        if message == "writer conflict"
-                ));
-                assert_eq!(
-                    store.entries.lock().get(&id).unwrap().state(),
-                    TxnState::Aborted
-                );
-                assert!(matches!(
-                    store.claim_for_commit(id, [0; 16]),
-                    Err(OpError::TxnExpired)
-                ));
-            }
-
-            let id = [23; 16];
-            handle_txn_begin(test_begin_request(id), [0; 16], &ctx)
-                .await
-                .unwrap();
-            let result = commit_with_submit(TxnCommitRequest { txn_id: id }, &ctx, |_| async {
-                store.abort_commit(id, 0).unwrap();
-                Err(CommitSubmitError::Writer(WriterError::PendingIndexFull {
-                    requested: 1,
-                    available: 0,
-                }))
-            })
-            .await;
-            assert!(matches!(
-                result,
-                Err(OpError::ExecError(ExecError::WriterFailed(
-                    WriterError::PendingIndexFull {
-                        requested: 1,
-                        available: 0,
-                    }
-                )))
-            ));
-            assert_eq!(
-                store.entries.lock().get(&id).unwrap().state(),
-                TxnState::Aborted
-            );
-        });
-    }
-
-    #[test]
-    fn txn_writer_lookup_failure_restores_claim() {
-        run_in_glommio(|| async {
-            let (_dir, mut ctx) = txn_test_context();
-            let id = [24; 16];
-            handle_txn_begin(test_begin_request(id), [0; 16], &ctx)
-                .await
-                .unwrap();
-            let writer = std::mem::replace(&mut ctx.executor.writer, Arc::new(WrongWriter));
-            let req = TxnCommitRequest { txn_id: id };
-            assert!(matches!(
-                handle_txn_commit(req, &ctx).await,
-                Err(OpError::Internal(message)) if message == "unified path requires RealWriterHandle"
-            ));
-            assert!(ctx.txn_store.validate_active(id, [0; 16]).is_ok());
-
-            ctx.executor.writer = writer;
-            let committed = handle_txn_commit(req, &ctx).await.unwrap();
-            assert_eq!(committed.txn_id, id);
-            assert_eq!(committed.operations_applied, 0);
-            let replay = handle_txn_commit(req, &ctx).await.unwrap();
-            assert_eq!(
-                replay.committed_at_unix_nanos,
-                committed.committed_at_unix_nanos
-            );
-        });
-    }
-
-    #[test]
-    fn txn_ack_survives_bookkeeping_failure() {
-        run_in_glommio(|| async {
-            let (_dir, ctx) = txn_test_context();
-            let id = [25; 16];
-            handle_txn_begin(test_begin_request(id), [0; 16], &ctx)
-                .await
-                .unwrap();
-            let response =
-                commit_with_submit(TxnCommitRequest { txn_id: id }, &ctx, |write| async {
-                    crate::handlers::writer_handle::real_writer_handle(&ctx)
-                        .unwrap()
-                        .submit(write)
-                        .await
-                        .unwrap();
-                    ctx.txn_store.abort_commit(id, 0).unwrap();
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            assert_eq!(response.txn_id, id);
-            assert_eq!(response.operations_applied, 0);
-        });
     }
 
     #[test]
@@ -3240,21 +2535,18 @@ mod tests {
                 }
                 let id = (i as u128).to_be_bytes();
                 store
-                    .begin(
-                        id,
-                        MAX_TIMEOUT_SECONDS,
-                        [0; 16],
-                        NamespaceId::SYSTEM,
-                        || None,
-                    )
+                    .begin_scoped(id, MAX_TIMEOUT_SECONDS, owner(17, [0; 16]))
                     .unwrap();
                 assert!(matches!(
-                    store.claim_for_commit(id, [0; 16]).unwrap(),
-                    CommitClaim::Claimed { .. }
+                    store
+                        .claim_scoped_for_commit(id, &owner(17, [0; 16]))
+                        .unwrap(),
+                    ScopedCommitClaim::Claimed { .. }
                 ));
                 store
-                    .mark_committed(
+                    .mark_scoped_committed(
                         id,
+                        &owner(17, [0; 16]),
                         TxnFinalCommit {
                             committed_at_unix_nanos: 1,
                             operations_applied: 0,
@@ -3280,49 +2572,50 @@ mod tests {
     fn txn_retention_reaps_replay_and_preserves_live_claims() {
         run_in_glommio(|| async {
             let (_dir, ctx, clock) = clock_context();
+            let ctx = in_namespace(&ctx, 17);
             let commit_id = [31; 16];
             let abort_id = [32; 16];
             let claimed_id = [33; 16];
             let active_id = [34; 16];
             let commit_req = TxnCommitRequest { txn_id: commit_id };
             let abort_req = TxnAbortRequest { txn_id: abort_id };
-            handle_txn_begin(test_begin_request(commit_id), [0; 16], &ctx)
+            begin_for_test(test_begin_request(commit_id), [0; 16], &ctx)
                 .await
                 .unwrap();
-            let committed = handle_txn_commit(commit_req, &ctx).await.unwrap();
+            let committed = commit_for_test(commit_req, &ctx).await.unwrap();
             assert_eq!(committed.committed_at_unix_nanos, clock.unix_nanos());
-            handle_txn_begin(test_begin_request(abort_id), [0; 16], &ctx)
+            begin_for_test(test_begin_request(abort_id), [0; 16], &ctx)
                 .await
                 .unwrap();
-            let aborted = handle_txn_abort(abort_req, &ctx).await.unwrap();
+            let aborted = abort_for_test(abort_req, &ctx).await.unwrap();
             let short_begin = |txn_id| TxnBeginRequest {
                 timeout_seconds: 1,
                 ..test_begin_request(txn_id)
             };
-            handle_txn_begin(short_begin(active_id), [0; 16], &ctx)
+            begin_for_test(short_begin(active_id), [0; 16], &ctx)
                 .await
                 .unwrap();
-            handle_txn_begin(short_begin(claimed_id), [0; 16], &ctx)
+            begin_for_test(short_begin(claimed_id), [0; 16], &ctx)
                 .await
                 .unwrap();
 
             let claimed =
-                commit_with_submit(TxnCommitRequest { txn_id: claimed_id }, &ctx, |_| async {
+                commit_while_claimed(TxnCommitRequest { txn_id: claimed_id }, &ctx, || async {
                     clock.advance(Duration::from_secs(1));
                     assert!(matches!(
-                        handle_txn_commit(TxnCommitRequest { txn_id: active_id }, &ctx).await,
+                        commit_for_test(TxnCommitRequest { txn_id: active_id }, &ctx).await,
                         Err(OpError::TxnExpired)
                     ));
                     clock.set_unix(0);
                     clock.advance(Duration::from_nanos(28_999_999_999));
-                    let replay = handle_txn_commit(commit_req, &ctx).await.unwrap();
+                    let replay = commit_for_test(commit_req, &ctx).await.unwrap();
                     assert_eq!(
                         replay.committed_at_unix_nanos,
                         committed.committed_at_unix_nanos
                     );
                     assert_eq!(replay.operations_applied, committed.operations_applied);
                     assert_eq!(
-                        handle_txn_abort(abort_req, &ctx)
+                        abort_for_test(abort_req, &ctx)
                             .await
                             .unwrap()
                             .operations_discarded,
@@ -3331,20 +2624,20 @@ mod tests {
                     clock.set_unix(u64::MAX);
                     clock.advance(Duration::from_nanos(1));
                     assert!(matches!(
-                        handle_txn_commit(commit_req, &ctx).await,
+                        commit_for_test(commit_req, &ctx).await,
                         Err(OpError::TxnNotFound)
                     ));
                     assert!(matches!(
-                        handle_txn_abort(abort_req, &ctx).await,
+                        abort_for_test(abort_req, &ctx).await,
                         Err(OpError::TxnNotFound)
                     ));
                     assert!(matches!(
-                        handle_txn_abort(TxnAbortRequest { txn_id: claimed_id }, &ctx).await,
+                        abort_for_test(TxnAbortRequest { txn_id: claimed_id }, &ctx).await,
                         Err(OpError::TxnExpired)
                     ));
                     clock.advance(Duration::from_secs(1));
                     assert!(matches!(
-                        handle_txn_commit(TxnCommitRequest { txn_id: active_id }, &ctx).await,
+                        commit_for_test(TxnCommitRequest { txn_id: active_id }, &ctx).await,
                         Err(OpError::TxnNotFound)
                     ));
                     Ok(())
@@ -3353,7 +2646,7 @@ mod tests {
                 .unwrap();
             assert_eq!(claimed.committed_at_unix_nanos, u64::MAX);
             assert_eq!(
-                handle_txn_commit(TxnCommitRequest { txn_id: claimed_id }, &ctx)
+                commit_for_test(TxnCommitRequest { txn_id: claimed_id }, &ctx)
                     .await
                     .unwrap()
                     .committed_at_unix_nanos,
@@ -3361,13 +2654,13 @@ mod tests {
             );
             clock.advance(Duration::from_nanos(29_999_999_999));
             assert!(
-                handle_txn_commit(TxnCommitRequest { txn_id: claimed_id }, &ctx)
+                commit_for_test(TxnCommitRequest { txn_id: claimed_id }, &ctx)
                     .await
                     .is_ok()
             );
             clock.advance(Duration::from_nanos(1));
             assert!(matches!(
-                handle_txn_commit(TxnCommitRequest { txn_id: claimed_id }, &ctx).await,
+                commit_for_test(TxnCommitRequest { txn_id: claimed_id }, &ctx).await,
                 Err(OpError::TxnNotFound)
             ));
         });
@@ -3380,30 +2673,32 @@ mod tests {
         let id = [1; 16];
         let conn = [2; 16];
         let begin = store
-            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .begin_scoped(id, MAX_TIMEOUT_SECONDS, owner(17, conn))
             .unwrap();
         let initial_deadline =
             clock.monotonic_now() + Duration::from_secs(u64::from(MAX_TIMEOUT_SECONDS));
         let active_keys = |deadline| (vec![(deadline, id)], vec![]);
         assert_eq!(store.entries.lock().keys(), active_keys(initial_deadline));
         let replay = store
-            .begin(id, MIN_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || {
-                panic!("replay must reuse the entry")
-            })
+            .begin_scoped(id, MIN_TIMEOUT_SECONDS, owner(17, conn))
             .unwrap();
         assert_eq!(replay.started_at_unix_nanos, begin.started_at_unix_nanos);
         assert_eq!(replay.timeout_seconds, begin.timeout_seconds);
         assert_eq!(store.entries.lock().keys(), active_keys(initial_deadline));
         clock.advance(Duration::from_secs(1));
-        let refreshed = store.validate_active(id, conn).unwrap();
+        let refreshed = store.scoped_preview_deadline(id, &owner(17, conn)).unwrap();
         assert_eq!(refreshed, initial_deadline + Duration::from_secs(1));
         assert_eq!(store.entries.lock().keys(), active_keys(refreshed));
-        let CommitClaim::Claimed { buffer, .. } = store.claim_for_commit(id, conn).unwrap() else {
+        let ScopedCommitClaim::Claimed { buffer, .. } =
+            store.claim_scoped_for_commit(id, &owner(17, conn)).unwrap()
+        else {
             panic!("active transaction must be claimed");
         };
         let unscheduled = (vec![], vec![]);
         assert_eq!(store.entries.lock().keys(), unscheduled);
-        store.restore_active_after_refusal(id, *buffer).unwrap();
+        store
+            .restore_scoped_commit(id, &owner(17, conn), buffer)
+            .unwrap();
         assert_eq!(store.entries.lock().keys(), active_keys(refreshed));
         assert_eq!(store.sweep_at(refreshed), 1);
         let retention_deadline = refreshed + Duration::from_secs(30);
@@ -3426,14 +2721,16 @@ mod tests {
         let owned_id = [3; 16];
         let foreign_id = [4; 16];
         let claimed_id = [5; 16];
-        for (id, owner) in [(owned_id, conn), (foreign_id, other), (claimed_id, conn)] {
+        for (id, connection) in [(owned_id, conn), (foreign_id, other), (claimed_id, conn)] {
             store
-                .begin(id, MAX_TIMEOUT_SECONDS, owner, NamespaceId::SYSTEM, || None)
+                .begin_scoped(id, MAX_TIMEOUT_SECONDS, owner(17, connection))
                 .unwrap();
         }
         assert!(matches!(
-            store.claim_for_commit(claimed_id, conn).unwrap(),
-            CommitClaim::Claimed { .. }
+            store
+                .claim_scoped_for_commit(claimed_id, &owner(17, conn))
+                .unwrap(),
+            ScopedCommitClaim::Claimed { .. }
         ));
 
         let snapshot = |id| {
@@ -3449,7 +2746,7 @@ mod tests {
         let foreign = snapshot(foreign_id);
         let before = store.entries.lock().keys();
         assert!(matches!(
-            store.abort(claimed_id, conn),
+            store.abort_scoped(claimed_id, &owner(17, conn)),
             Err(OpError::TxnExpired)
         ));
         assert_eq!(snapshot(claimed_id), claimed);
@@ -3479,6 +2776,7 @@ mod tests {
     fn txn_retention_capacity_evicts_oldest_terminal_and_preserves_younger_replay() {
         run_in_glommio(|| async {
             let (_dir, ctx, clock) = clock_context();
+            let ctx = in_namespace(&ctx, 17);
             let store = &*ctx.txn_store;
             let oldest_id = [255; 16];
             let younger_id = [0; 16];
@@ -3492,21 +2790,18 @@ mod tests {
                     ((i - 1) as u128).to_be_bytes()
                 };
                 store
-                    .begin(
-                        id,
-                        MAX_TIMEOUT_SECONDS,
-                        [0; 16],
-                        NamespaceId::SYSTEM,
-                        || None,
-                    )
+                    .begin_scoped(id, MAX_TIMEOUT_SECONDS, owner(17, [0; 16]))
                     .unwrap();
                 assert!(matches!(
-                    store.claim_for_commit(id, [0; 16]).unwrap(),
-                    CommitClaim::Claimed { .. }
+                    store
+                        .claim_scoped_for_commit(id, &owner(17, [0; 16]))
+                        .unwrap(),
+                    ScopedCommitClaim::Claimed { .. }
                 ));
                 store
-                    .mark_committed(
+                    .mark_scoped_committed(
                         id,
+                        &owner(17, [0; 16]),
                         TxnFinalCommit {
                             committed_at_unix_nanos: base + i as u64,
                             operations_applied: 0,
@@ -3521,13 +2816,13 @@ mod tests {
             );
             let oldest = TxnCommitRequest { txn_id: oldest_id };
             assert_eq!(
-                handle_txn_commit(oldest, &ctx)
+                commit_for_test(oldest, &ctx)
                     .await
                     .unwrap()
                     .committed_at_unix_nanos,
                 base
             );
-            let admitted = handle_txn_begin(test_begin_request(fresh_id), [0; 16], &ctx)
+            let admitted = begin_for_test(test_begin_request(fresh_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             assert_eq!(admitted.txn_id, fresh_id);
@@ -3537,14 +2832,14 @@ mod tests {
                 (MAX_TXN_ENTRIES, 1, MAX_TXN_ENTRIES - 1)
             );
             assert!(matches!(
-                handle_txn_commit(oldest, &ctx).await,
+                commit_for_test(oldest, &ctx).await,
                 Err(OpError::TxnNotFound)
             ));
             assert!(matches!(
-                handle_txn_abort(TxnAbortRequest { txn_id: oldest_id }, &ctx).await,
+                abort_for_test(TxnAbortRequest { txn_id: oldest_id }, &ctx).await,
                 Err(OpError::TxnNotFound)
             ));
-            let younger = handle_txn_commit(TxnCommitRequest { txn_id: younger_id }, &ctx)
+            let younger = commit_for_test(TxnCommitRequest { txn_id: younger_id }, &ctx)
                 .await
                 .unwrap();
             assert_eq!(younger.txn_id, younger_id);
@@ -3565,7 +2860,7 @@ mod tests {
         timeout_seconds: u32,
         ctx: &OpsContext,
     ) -> Result<TxnBeginResponse, OpError> {
-        handle_txn_begin(
+        begin_for_test(
             TxnBeginRequest {
                 timeout_seconds,
                 ..test_begin_request(u128::from(i).to_be_bytes())
@@ -3619,7 +2914,7 @@ mod tests {
                 txn_id: committing.txn_id,
             };
             let commit_ctx = &a;
-            commit_with_submit(commit, commit_ctx, |_| async move {
+            commit_while_claimed(commit, commit_ctx, || async move {
                 assert!(matches!(
                     begin_numbered(quota, MAX_TIMEOUT_SECONDS, commit_ctx).await,
                     Err(OpError::NamespaceTxnQuota { .. })
@@ -3629,8 +2924,9 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(
-                store.mark_committed(
+                store.mark_scoped_committed(
                     committing.txn_id,
+                    &owner(1, [0; 16]),
                     TxnFinalCommit {
                         committed_at_unix_nanos: 1,
                         operations_applied: 0,
@@ -3649,8 +2945,8 @@ mod tests {
             let abort = TxnAbortRequest {
                 txn_id: aborting.txn_id,
             };
-            handle_txn_abort(abort, &a).await.unwrap();
-            handle_txn_abort(abort, &a).await.unwrap();
+            abort_for_test(abort, &a).await.unwrap();
+            abort_for_test(abort, &a).await.unwrap();
             begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a)
                 .await
                 .unwrap();
@@ -3688,11 +2984,11 @@ mod tests {
                 timeout_seconds: MAX_TIMEOUT_SECONDS,
                 ..test_begin_request(txn_id)
             };
-            let first = handle_txn_begin(begin(first_id), [0; 16], &ctx)
+            let first = begin_for_test(begin(first_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             for i in 1..MAX_TXN_ENTRIES {
-                handle_txn_begin(
+                begin_for_test(
                     begin((i as u128).to_be_bytes()),
                     [0; 16],
                     &in_namespace(&ctx, i as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
@@ -3702,11 +2998,11 @@ mod tests {
             }
 
             let before = store.entries.lock().keys();
-            let replay = handle_txn_begin(begin(first_id), [0; 16], &ctx)
+            let replay = begin_for_test(begin(first_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             assert_eq!(replay.started_at_unix_nanos, first.started_at_unix_nanos);
-            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &overflow_ctx).await else {
+            let Err(error) = begin_for_test(begin(fresh_id), [0; 16], &overflow_ctx).await else {
                 panic!("all-live store must reject fresh BEGIN");
             };
             assert!(matches!(error, OpError::TxnStoreFull));
@@ -3719,13 +3015,13 @@ mod tests {
             }
 
             let abort = TxnAbortRequest { txn_id: first_id };
-            handle_txn_abort(abort, &ctx).await.unwrap();
-            let admitted = handle_txn_begin(begin(fresh_id), [0; 16], &ctx)
+            abort_for_test(abort, &ctx).await.unwrap();
+            let admitted = begin_for_test(begin(fresh_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             assert_eq!(admitted.txn_id, fresh_id);
             assert!(matches!(
-                handle_txn_abort(abort, &ctx).await,
+                abort_for_test(abort, &ctx).await,
                 Err(OpError::TxnNotFound)
             ));
             assert_eq!(
@@ -3744,18 +3040,24 @@ mod tests {
         let id = [1; 16];
         let conn = [2; 16];
         store
-            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .begin_scoped(id, MAX_TIMEOUT_SECONDS, owner(17, conn))
             .unwrap();
         assert_eq!(store.entries.lock().keys(), (vec![(horizon, id)], vec![]));
         clock.set_instant(horizon.checked_sub(Duration::from_secs(1)).unwrap());
-        assert_eq!(store.validate_active(id, conn).unwrap(), horizon);
-        let CommitClaim::Claimed { .. } = store.claim_for_commit(id, conn).unwrap() else {
+        assert_eq!(
+            store.scoped_preview_deadline(id, &owner(17, conn)).unwrap(),
+            horizon
+        );
+        let ScopedCommitClaim::Claimed { .. } =
+            store.claim_scoped_for_commit(id, &owner(17, conn)).unwrap()
+        else {
             panic!("active claim");
         };
         assert_eq!(store.entries.lock().keys(), (vec![], vec![]));
         store
-            .mark_committed(
+            .mark_scoped_committed(
                 id,
+                &owner(17, conn),
                 TxnFinalCommit {
                     committed_at_unix_nanos: 7,
                     operations_applied: 0,
@@ -3775,17 +3077,11 @@ mod tests {
         clock.set_instant(horizon.checked_sub(Duration::from_secs(1)).unwrap());
         let store = TxnStore::with_clock(clock.clone());
         store
-            .begin(id, MAX_TIMEOUT_SECONDS, conn, NamespaceId::SYSTEM, || None)
+            .begin_scoped(id, MAX_TIMEOUT_SECONDS, owner(17, conn))
             .unwrap();
         let other = [3; 16];
         store
-            .begin(
-                other,
-                MAX_TIMEOUT_SECONDS,
-                [4; 16],
-                NamespaceId::SYSTEM,
-                || None,
-            )
+            .begin_scoped(other, MAX_TIMEOUT_SECONDS, owner(17, [4; 16]))
             .unwrap();
         assert_eq!(store.abort_orphaned_for_connection(conn), [id]);
         assert_eq!(
@@ -3806,12 +3102,10 @@ mod tests {
         let conn = [2; 16];
         for number in 0..MAX_TXN_ENTRIES {
             store
-                .begin(
+                .begin_scoped(
                     (number as u128).to_be_bytes(),
                     MIN_TIMEOUT_SECONDS,
-                    conn,
-                    NamespaceId::from(number as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
-                    || None,
+                    owner(number as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1, conn),
                 )
                 .unwrap();
         }
@@ -3825,13 +3119,7 @@ mod tests {
         );
         let fresh = [255; 16];
         store
-            .begin(
-                fresh,
-                MIN_TIMEOUT_SECONDS,
-                conn,
-                NamespaceId::SYSTEM,
-                || None,
-            )
+            .begin_scoped(fresh, MIN_TIMEOUT_SECONDS, owner(17, conn))
             .unwrap();
         let entries = store.entries.lock();
         assert!(entries.get(&[0; 16]).is_none());
@@ -3858,21 +3146,21 @@ mod tests {
 
             clock.set_unix(7_000);
             assert_eq!(clock.unix_reads(), 0);
-            let first = handle_txn_begin(begin(first_id), [0; 16], &ctx)
+            let first = begin_for_test(begin(first_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             assert_eq!(first.started_at_unix_nanos, 7_000);
             assert_eq!(clock.unix_reads(), 1);
 
             clock.set_unix(9_000);
-            let replay = handle_txn_begin(begin(first_id), [0; 16], &ctx)
+            let replay = begin_for_test(begin(first_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             assert_eq!(replay.started_at_unix_nanos, 7_000);
             assert_eq!(clock.unix_reads(), 1);
 
             for i in 1..MAX_TXN_ENTRIES {
-                handle_txn_begin(
+                begin_for_test(
                     begin((i as u128).to_be_bytes()),
                     [0; 16],
                     &in_namespace(&ctx, i as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
@@ -3882,7 +3170,7 @@ mod tests {
             }
             let reads = clock.unix_reads();
             assert_eq!(reads, MAX_TXN_ENTRIES as u64);
-            let Err(error) = handle_txn_begin(begin(fresh_id), [0; 16], &overflow_ctx).await else {
+            let Err(error) = begin_for_test(begin(fresh_id), [0; 16], &overflow_ctx).await else {
                 panic!("all-live store must reject fresh BEGIN");
             };
             assert!(matches!(error, OpError::TxnStoreFull));

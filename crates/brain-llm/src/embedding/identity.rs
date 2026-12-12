@@ -232,7 +232,7 @@ impl VectorSpaceReference {
     #[must_use]
     pub fn identity(&self) -> VectorSpaceIdentity {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"vector-space-reference:v1:");
+        hasher.update(b"vector-space-reference:");
         hasher.update(b"lanes:");
         hasher.update(&(self.lanes as u64).to_le_bytes());
         hasher.update(b"rows:");

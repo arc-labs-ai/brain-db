@@ -195,7 +195,7 @@ async fn start_with_shards_limits_dispatcher(
         connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: Arc::new(handles.clone()),
         routing,
-        server_caps: Arc::new(ServerCapabilities::v1_default(
+        server_caps: Arc::new(ServerCapabilities::streaming_only(
             "brain-server/test",
             vec![AuthMethod::Token],
         )),
@@ -298,9 +298,9 @@ where
         .read_exact(&mut header)
         .await
         .map_err(|e| format!("header read: {e}"))?;
-    let payload_len_be = [header[16], header[17], header[18]];
-    let payload_len =
-        u32::from_be_bytes([0, payload_len_be[0], payload_len_be[1], payload_len_be[2]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .map_err(|e| format!("frame header: {e}"))?
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -325,13 +325,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -386,9 +381,7 @@ fn subscribe_request(filter: SubscriptionFilter) -> SubscribeRequest {
     }
 }
 
-// `_kind` is accepted for call-site compatibility but ignored: the
-// write router decides the memory kind now (always Episodic).
-fn encode_request(text: &str, _kind: MemoryKindWire) -> EncodeRequest {
+fn encode_request(text: &str) -> EncodeRequest {
     EncodeRequest {
         text: text.into(),
         session_id: 0,
@@ -460,7 +453,7 @@ async fn subscribe_receives_encode_events() {
             Opcode::EncodeReq.as_u16(),
             FLAG_EOS,
             1,
-            RequestBody::Encode(encode_request("hello", MemoryKindWire::Episodic)).encode(),
+            RequestBody::Encode(encode_request("hello")).encode(),
         ),
     )
     .await;
@@ -617,10 +610,7 @@ async fn cancel_stream_terminates_subscription() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_from_lsn_past_tail_is_accepted() {
-    // Locked plan decision: `from_lsn > current_tail` is NOT an error.
-    // The server transitions straight to the live tail (no replay
-    // events). Earlier versions returned `LsnTooOld` here; that was
-    // a placeholder while WAL replay was unimplemented.
+    // A start position beyond the WAL tail subscribes to live events.
     let server = start_with_shards(1).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -732,7 +722,7 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
                 Opcode::EncodeReq.as_u16(),
                 FLAG_EOS,
                 stream_id,
-                RequestBody::Encode(encode_request(text, MemoryKindWire::Episodic)).encode(),
+                RequestBody::Encode(encode_request(text)).encode(),
             ),
         )
         .await;
@@ -833,7 +823,7 @@ async fn subscribe_include_history_replays_historical_encodes() {
                 Opcode::EncodeReq.as_u16(),
                 FLAG_EOS,
                 stream_id,
-                RequestBody::Encode(encode_request(text, MemoryKindWire::Episodic)).encode(),
+                RequestBody::Encode(encode_request(text)).encode(),
             ),
         )
         .await;
@@ -954,7 +944,7 @@ async fn subscribe_spaces_filter_isolates_per_space() {
             Opcode::EncodeReq.as_u16(),
             FLAG_EOS,
             1,
-            RequestBody::Encode(encode_request("from-B", MemoryKindWire::Episodic)).encode(),
+            RequestBody::Encode(encode_request("from-B")).encode(),
         ),
     )
     .await;
@@ -977,7 +967,7 @@ async fn subscribe_spaces_filter_isolates_per_space() {
             Opcode::EncodeReq.as_u16(),
             FLAG_EOS,
             1,
-            RequestBody::Encode(encode_request("from-A", MemoryKindWire::Episodic)).encode(),
+            RequestBody::Encode(encode_request("from-A")).encode(),
         ),
     )
     .await;
@@ -1053,7 +1043,7 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
             Opcode::EncodeReq.as_u16(),
             FLAG_EOS,
             1,
-            RequestBody::Encode(encode_request("first", MemoryKindWire::Episodic)).encode(),
+            RequestBody::Encode(encode_request("first")).encode(),
         ),
     )
     .await;
@@ -1131,7 +1121,7 @@ async fn assert_subscribe_error(client: &mut TcpStream, stream_id: u32, code: Er
     let ResponseBody::Error(error) = body else {
         panic!("expected error, got {body:?}");
     };
-    assert_eq!(error.code, code as u16, "{}", error.message);
+    assert_eq!(error.code, code, "{}", error.message);
 }
 
 /// A history subscription on `sub_stream` finished its setup: the request slot
@@ -1144,18 +1134,14 @@ async fn assert_history_setup_finished(
     encode_stream: u32,
     unsub_stream: u32,
 ) {
-    let request = RequestBody::Encode(encode_request(
-        "written after history setup",
-        MemoryKindWire::Episodic,
-    ))
-    .encode();
+    let request = RequestBody::Encode(encode_request("written after history setup")).encode();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         match encode_once(client, encode_stream, &request).await {
             Ok(_) => break,
             Err(error)
-                if (error.code == ErrorCodeWire::StreamLimitExceeded as u16
-                    || error.code == ErrorCodeWire::Overloaded as u16)
+                if (error.code == ErrorCodeWire::StreamLimitExceeded
+                    || error.code == ErrorCodeWire::Overloaded)
                     && tokio::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1507,11 +1493,11 @@ async fn encode_once(
 /// value. An `Overloaded` refusal is retried after its `retry_after_ms`
 /// with the same request id; any other refusal panics.
 async fn encode_and_get_id(client: &mut TcpStream, stream: u32, text: &str) -> u128 {
-    let request = RequestBody::Encode(encode_request(text, MemoryKindWire::Episodic)).encode();
+    let request = RequestBody::Encode(encode_request(text)).encode();
     for _ in 0..10 {
         match encode_once(client, stream, &request).await {
             Ok(memory_id) => return memory_id,
-            Err(error) if error.code == ErrorCodeWire::Overloaded as u16 => {
+            Err(error) if error.code == ErrorCodeWire::Overloaded => {
                 let wait = error
                     .retry_after_ms
                     .expect("Overloaded carries retry_after_ms");
@@ -1753,12 +1739,7 @@ async fn subscribe_similar_to_bad_reference_is_rejected() {
     )
     .await;
 
-    // This is the first shard interaction in the test (no prior encode
-    // warms the executor), so the reference-resolution round-trip waits
-    // on the shard's cold main-loop startup — which can exceed many seconds
-    // under full-suite CPU contention. Give it a generous window (30s) so
-    // the timeout tests rejection, not cold-start latency; the read returns
-    // the instant the error frame arrives, so a passing case isn't slowed.
+    // The reference-resolution deadline includes shard startup.
     let frame = read_event_within(&mut client, Duration::from_secs(30))
         .await
         .expect("expected an error frame");
@@ -1773,7 +1754,7 @@ async fn subscribe_similar_to_bad_reference_is_rejected() {
     let ResponseBody::Error(error) = body else {
         panic!("expected Error body, got {body:?}");
     };
-    assert_eq!(error.code, ErrorCodeWire::InvalidArgument as u16);
+    assert_eq!(error.code, ErrorCodeWire::InvalidArgument);
     assert!(error.message.contains("similar_to"), "{}", error.message);
 
     server.stop().await;

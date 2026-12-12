@@ -116,7 +116,7 @@ pub const NO_NAME_TAG: NameTag = [0u8; NAME_TAG_LEN];
 /// Domain separator for the name-tag MAC. The entity type is
 /// length-prefixed into the preimage so `(type 1, "ab")` and
 /// `(type 11, "b")` cannot collide.
-const NAME_TAG_DOMAIN: &[u8] = b"brain:entity-name-tag:v1";
+const NAME_TAG_DOMAIN: &[u8] = b"brain:entity-name-tag";
 
 /// Bytes in a space key or a subject data key.
 pub const KEY_LEN: usize = 32;
@@ -977,7 +977,7 @@ pub fn name_tag_with(
 
 /// Domain separator for every subject-keyed digest, whatever its caller's
 /// own domain string is.
-const SUBJECT_DIGEST_DOMAIN: &[u8] = b"brain:subject-keyed-digest:v1";
+const SUBJECT_DIGEST_DOMAIN: &[u8] = b"brain:subject-keyed-digest";
 
 /// Bytes in a subject-keyed digest.
 pub const SUBJECT_DIGEST_LEN: usize = 32;
@@ -1164,46 +1164,6 @@ pub const ENTITY_MENTION_CITATIONS_TABLE: TableDefinition<
     MentionCitationKey,
     MentionCitationRow,
 > = TableDefinition::new("entity_mention_citations");
-
-/// Whether this store already holds a sealed mention payload.
-///
-/// The mention payload is the metadata file's sealed table, and its
-/// ciphertext is bound to the associated data `MentionAad::binding`
-/// renders. A change to that rendering leaves this table's redb types, keys
-/// and row encoding identical and makes every stored payload unopenable, so
-/// the file carries a sealed-payload format stamp
-/// (`crate::storage_version::CURRENT_SEALED_FORMAT`) and is refused at open
-/// when it does not match.
-///
-/// This is the question that stamp's initialization turns on. A store with
-/// no mention is bound to no format: nothing in it was sealed, so stamping
-/// it with the current format claims nothing. A store that holds one and
-/// carries no stamp was sealed before the stamp existed, which is to say
-/// under the untagged binding, and is refused.
-///
-/// An archived mention counts. It is ciphertext under a live key and is
-/// restorable, so its payload is as bound to the format as a live one.
-///
-/// # Errors
-/// [`crate::storage_version::SchemaError`] on a redb failure.
-pub fn holds_sealed_mentions(
-    db: &redb::Database,
-) -> Result<bool, crate::storage_version::SchemaError> {
-    use redb::{ReadableDatabase, ReadableTableMetadata};
-
-    let rtxn = db.begin_read()?;
-    let spelling_rows = match rtxn.open_table(ENTITY_MENTIONS_TABLE) {
-        Ok(table) => !table.is_empty()?,
-        Err(redb::TableError::TableDoesNotExist(_)) => false,
-        Err(e) => return Err(e.into()),
-    };
-    let citation_rows = match rtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE) {
-        Ok(table) => !table.is_empty()?,
-        Err(redb::TableError::TableDoesNotExist(_)) => false,
-        Err(e) => return Err(e.into()),
-    };
-    Ok(spelling_rows || citation_rows)
-}
 
 /// `(namespace_id, space_id_bytes, subject, entity_id, first_seen_at,
 /// sequence)` → `()`.
@@ -1994,8 +1954,6 @@ pub enum AttributeIntent {
 }
 
 /// One spelling and its attribute intent, sealed together.
-/// Unmarked stored payloads decode as Set when the attribute blob is nonempty
-/// and Unchanged when it is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MentionPayload {
     /// The name exactly as the subject spelled it.
@@ -2006,6 +1964,7 @@ pub struct MentionPayload {
 }
 
 impl MentionPayload {
+    const UNCHANGED_MARK: u32 = 1 << 28;
     const SET_MARK: u32 = 1 << 31;
     const CARRIED_MARK: u32 = 1 << 30;
     const LAST_SEEN_MARK: u32 = 1 << 29;
@@ -2073,12 +2032,12 @@ impl MentionPayload {
     }
 
     /// Encode the marked spelling length, spelling, optional last-seen timestamp,
-    /// optional carried attribute timestamp, and attribute bytes, in that order.
+    /// and, for an attribute write, its optional carried timestamp, byte length and bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let (mark, attributes) = match &self.attribute_intent {
             AttributeIntent::Set(bytes) => (Self::SET_MARK, bytes.as_slice()),
-            AttributeIntent::Unchanged => (0, &[][..]),
+            AttributeIntent::Unchanged => (Self::UNCHANGED_MARK, &[][..]),
         };
         let timestamp = self.attribute_recorded_at.map(u64::to_be_bytes);
         let carried = if timestamp.is_some() {
@@ -2094,9 +2053,14 @@ impl MentionPayload {
         };
         let n = u32::try_from(self.spelling.len())
             .unwrap_or(u32::MAX)
-            .min(Self::LAST_SEEN_MARK - 1);
+            .min(Self::UNCHANGED_MARK - 1);
         let n = self.spelling.floor_char_boundary(n as usize);
-        let capacity = 4 + n + last_seen_len + timestamp_len + attributes.len();
+        let attribute_len = if mark == Self::SET_MARK {
+            8 + attributes.len()
+        } else {
+            0
+        };
+        let capacity = 4 + n + last_seen_len + timestamp_len + attribute_len;
         let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(&(n as u32 | mark | carried | last_seen_mark).to_be_bytes());
         out.extend_from_slice(&self.spelling.as_bytes()[..n]);
@@ -2106,7 +2070,10 @@ impl MentionPayload {
         if let Some(timestamp) = timestamp {
             out.extend_from_slice(&timestamp);
         }
-        out.extend_from_slice(attributes);
+        if mark == Self::SET_MARK {
+            out.extend_from_slice(&(attributes.len() as u64).to_be_bytes());
+            out.extend_from_slice(attributes);
+        }
         out
     }
 
@@ -2121,14 +2088,13 @@ impl MentionPayload {
             .ok_or(MentionKeyError::Unreadable)?;
         let header = u32::from_be_bytes(*header);
         let is_set = header & Self::SET_MARK != 0;
-        let is_carried = is_set && header & Self::CARRIED_MARK != 0;
+        let unchanged = header & Self::UNCHANGED_MARK != 0;
+        let is_carried = header & Self::CARRIED_MARK != 0;
         let has_last_seen = header & Self::LAST_SEEN_MARK != 0;
-        let length = header & !Self::LAST_SEEN_MARK;
-        let n = if is_set {
-            length & !(Self::SET_MARK | Self::CARRIED_MARK)
-        } else {
-            length
-        };
+        if is_set == unchanged || (is_carried && !is_set) {
+            return Err(MentionKeyError::Unreadable);
+        }
+        let n = header & (Self::UNCHANGED_MARK - 1);
         let (spelling, bytes) = bytes
             .split_at_checked(n as usize)
             .ok_or(MentionKeyError::Unreadable)?;
@@ -2150,10 +2116,18 @@ impl MentionPayload {
         } else {
             (None, bytes)
         };
-        let attribute_intent = if is_set || !attributes.is_empty() {
-            AttributeIntent::Set(attributes.to_vec())
-        } else {
+        let attribute_intent = if is_set {
+            let (length, bytes) = attributes
+                .split_first_chunk()
+                .ok_or(MentionKeyError::Unreadable)?;
+            if u64::from_be_bytes(*length) != bytes.len() as u64 {
+                return Err(MentionKeyError::Unreadable);
+            }
+            AttributeIntent::Set(bytes.to_vec())
+        } else if attributes.is_empty() {
             AttributeIntent::Unchanged
+        } else {
+            return Err(MentionKeyError::Unreadable);
         };
         Ok(Self {
             spelling,

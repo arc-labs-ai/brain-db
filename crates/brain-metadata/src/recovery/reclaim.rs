@@ -526,7 +526,7 @@ mod tests {
                     &expected,
                     TS + 1,
                     StatementKind::from_u8(before.kind),
-                    &ConfidenceConfig::default_v1(),
+                    &ConfidenceConfig::standard(),
                 );
                 if expected.is_empty() {
                     before.tombstoned = 1;

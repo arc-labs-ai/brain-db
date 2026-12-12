@@ -25,7 +25,7 @@ pub const DEFAULT_CAPACITY_HINT: usize = 1024;
 
 /// HNSW knobs.
 ///
-/// Defaults from [`Self::default_v1`]:
+/// Defaults from [`Self::default`]:
 /// `M=16, ef_construction=200, ef_search=64, ef_search_max=500`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexParams {
@@ -81,18 +81,8 @@ pub struct IndexParams {
 }
 
 impl IndexParams {
-    /// Brain's v1 defaults.
+    /// Default graph parameters.
     #[must_use]
-    pub const fn default_v1() -> Self {
-        Self {
-            m: 16,
-            ef_construction: 200,
-            ef_search: 64,
-            ef_search_max: 500,
-            // 1 = reproduce prior behaviour. See the field's own note.
-            ef_factor: 1,
-        }
-    }
 
     /// Validate fields lie in the accepted ranges. The validation runs once
     /// at [`HnswIndex::new`][crate::hnsw::HnswIndex::new]; downstream code
@@ -124,7 +114,14 @@ impl IndexParams {
 
 impl Default for IndexParams {
     fn default() -> Self {
-        Self::default_v1()
+        Self {
+            m: 16,
+            ef_construction: 200,
+            ef_search: 64,
+            ef_search_max: 500,
+            // 1 = reproduce prior behaviour. See the field's own note.
+            ef_factor: 1,
+        }
     }
 }
 
@@ -154,8 +151,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_v1_matches_spec() {
-        let p = IndexParams::default_v1();
+    fn default_params_match_spec() {
+        let p = IndexParams::default();
         assert_eq!(p.m, 16);
         assert_eq!(p.ef_construction, 200);
         assert_eq!(p.ef_search, 64);
@@ -164,13 +161,13 @@ mod tests {
 
     #[test]
     fn validate_accepts_spec_defaults() {
-        IndexParams::default_v1().validate().unwrap();
+        IndexParams::default().validate().unwrap();
     }
 
     #[test]
     fn validate_rejects_out_of_range() {
         // M too small.
-        let mut p = IndexParams::default_v1();
+        let mut p = IndexParams::default();
         p.m = 3;
         assert!(matches!(
             p.validate(),
@@ -178,7 +175,7 @@ mod tests {
         ));
 
         // M too large.
-        p = IndexParams::default_v1();
+        p = IndexParams::default();
         p.m = 65;
         assert!(matches!(
             p.validate(),
@@ -186,7 +183,7 @@ mod tests {
         ));
 
         // ef_construction below range.
-        p = IndexParams::default_v1();
+        p = IndexParams::default();
         p.ef_construction = 49;
         assert!(matches!(
             p.validate(),
@@ -194,7 +191,7 @@ mod tests {
         ));
 
         // ef_search above range.
-        p = IndexParams::default_v1();
+        p = IndexParams::default();
         p.ef_search = 501;
         assert!(matches!(
             p.validate(),

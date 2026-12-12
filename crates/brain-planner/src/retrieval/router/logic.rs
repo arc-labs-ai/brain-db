@@ -88,10 +88,8 @@ pub struct QueryRequest {
     pub space_filter: Vec<SpaceId>,
     /// Bi-temporal time-travel — return only statements the substrate
     /// believed at this record-time unix-nanos. `None` is the default
-    /// "current state" query. Server-internal in v1.0: not exposed on
-    /// the wire `RecallRequest` (would require an additive rkyv archive
-    /// bump). Callers route through it via the retrieval query API and
-    /// admin / explore tooling.
+    /// "current state" query. The retrieval query API and admin tooling
+    /// expose this selector.
     pub as_of_record_time_unix_nanos: Option<u64>,
     pub limit: u32,
     pub retrievers: RetrieverSelection,

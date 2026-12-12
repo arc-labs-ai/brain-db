@@ -79,7 +79,7 @@ file size  = 4096 + capacity_slots * 64
 One million slots require 64,004,096 bytes; ten million require 640,004,096
 bytes. A 1 GiB file could address 16,777,152 slots after the header, but
 `[shard] arena_capacity_bytes` does not size the arena: creation starts at
-1024 slots and replay grows on demand. Format v1 requires the 64-byte stride.
+1024 slots and replay grows on demand. Slots have a 64-byte stride.
 
 Per-memory storage also includes the sealed redb embedding (4096 plaintext
 bytes for 1024 f32 values, plus sealing and row overhead), text, metadata,

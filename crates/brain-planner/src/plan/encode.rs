@@ -82,7 +82,7 @@ pub struct EdgeStep {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeResponseStep {
-    /// Always `true` in v1 — the response carries the persistent
+    /// Always `true`. The response carries the persistent
     /// `MemoryId` the client uses for future references.
     pub persistent_id: bool,
 }

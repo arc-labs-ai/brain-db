@@ -337,7 +337,7 @@ enum SchemaOrigin {
 - `SchemaDeclared`: the predicate was introduced by a `SCHEMA_UPLOAD` at the given version. Its `kind_constraint`, `object_type_constraint`, and supersession contract are enforced; unknown qnames sent in this declaration scope — the caller's space if it has declared one, otherwise the namespace base — are rejected with `PredicateNotInSchema` (0x004B).
 - `ImplicitFromWrite`: the predicate was interned the first time a `STATEMENT_CREATE` named it in a scope with no active schema. Implicit predicates have no kind or object-type constraint and never enforce supersession on writes. Statements written against an implicit predicate carry the `IMPLICIT_PREDICATE` flag for tooling visibility.
 
-When a `SCHEMA_UPLOAD` declares a predicate whose qname already exists with `ImplicitFromWrite`, the existing `PredicateId` is preserved and the origin flips to `SchemaDeclared{version}`. Previously written statements keep their stored ids; the post-upload flagging sweep marks rows whose predicate is not in the new active schema with `OUTSIDE_ACTIVE_SCHEMA`.
+When a `SCHEMA_UPLOAD` declares a predicate whose qname already exists with `ImplicitFromWrite`, the existing `PredicateId` is preserved and the origin flips to `SchemaDeclared{version}`. Previously written statements keep their stored ids.
 
 **Object type constraint** lets the schema enforce that, e.g., `manages` always has an `Entity<Person>` as object:
 
@@ -538,7 +538,7 @@ For any chain:
 - Versions are dense `1..=N` (no gaps).
 - Exactly one statement per chain has `superseded_by.is_none() && !tombstoned` (the "current" entry). This is the one returned by `is_current=1` index lookups.
 - After tombstoning the current entry, *no* statement in the chain has `is_current=1`. Queries by `(subject, predicate)` return empty.
-- There is no unretire op in v1.0. If one is added, it re-flips `is_current=1` on the entry it unretires, and the one-current-entry invariant above is what it has to re-establish.
+- There is no unretire op. If one is added, it re-flips `is_current=1` on the entry it unretires, and the one-current-entry invariant above is what it has to re-establish.
 
 These invariants are enforced in `brain-metadata::statement::crud` and `::supersede`, and verified by unit tests alongside them.
 
@@ -631,7 +631,7 @@ Returns:
 
 #### Wire surface
 
-In v1.0 contradiction inspection is internal to Brain (used by query routing here) and surfaced by one admin op, `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178` / `0x01F8`, see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §4). That op is served on the wire, admin-gated. There is **no** `STATEMENT_LIST_CONTRADICTIONS` wire opcode in v1.
+contradiction inspection is internal to Brain (used by query routing here) and surfaced by one admin op, `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178` / `0x01F8`, see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §4). That op is served on the wire, admin-gated. There is **no** `STATEMENT_LIST_CONTRADICTIONS` wire opcode.
 
 Clients that want contradictions:
 
@@ -686,7 +686,7 @@ At step "validate" in statement_create (after subject/predicate check):
 
 The post-commit event is **still** `STATEMENT_CREATED` (not a special "contradicting" event). Consumers that subscribe to statement events get the create event and can run their own contradiction check if they care.
 
-There is no discrete `STATEMENT_CONTRADICTED` event; v1.0 keeps the event surface minimal.
+Consumers can inspect contradictions through the admin operation.
 
 ### Time-bounded contradictions
 
@@ -759,7 +759,7 @@ For each new evidence to add to S:
         skip   // duplicate; same vote counted once
 ```
 
-After dedup, the noisy-OR holds. Cross-source overlap (different extractors confirming each other) is still treated as independent — slight optimism, accepted in v1.
+After dedup, the noisy-OR holds. Cross-source overlap (different extractors confirming each other) is still treated as independent — slight optimism, accepted.
 
 ### Decay functions
 
@@ -819,7 +819,7 @@ Three knobs, and only three. **There is no per-predicate decay override** — th
 |---|---|
 | `statement_create` | yes — sets initial confidence based on evidence + 0 age |
 | `statement_supersede` | yes — new statement gets fresh confidence; old's stays frozen at supersession time |
-| Evidence added (post-creation) | yes — via a `statement_add_evidence` op, which v1.0 does not ship |
+| Evidence added (post-creation) | Evidence is set at creation or supersession |
 | Memory forget cascading evidence removal | yes — confidence recomputed without the removed entry |
 | **Time-only** (age increases) | **no** — confidence is **not** lazily recomputed at read time |
 
@@ -827,7 +827,7 @@ The last point is significant. The stored `confidence` field is a **snapshot at 
 
 - The next time the statement is touched (supersede, evidence change), confidence is recomputed against `now`.
 - The periodic **confidence_sweep** worker iterates aging statements and refreshes.
-- Query-time recomputation is opt-in via a future `recompute_at_read` flag — not in v1.0.
+- Query-time recomputation is opt-in via a future `recompute_at_read` flag — not.
 
 This trade buys speed (reads don't run the formula) at the cost of slight staleness for statements that haven't been touched in a long time.
 
@@ -990,9 +990,7 @@ Subsequent reads dereference the pointer transparently — the client / handler 
 
 #### Add-evidence promotion
 
-A `STATEMENT_ADD_EVIDENCE` op, which v1.0 does not ship, would append new evidence to an existing statement. When the post-append count crosses 8, it promotes inline → overflow inside the same redb txn.
-
-For v1.0: evidence is set at create / supersede time only.
+Evidence is set at create / supersede time only.
 
 ### Overflow row shape
 

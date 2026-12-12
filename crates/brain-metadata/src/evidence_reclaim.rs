@@ -100,7 +100,7 @@ pub fn rescore_after_evidence_removal(
             surviving,
             at_unix_nanos,
             StatementKind::from_u8(row.kind),
-            &ConfidenceConfig::default_v1(),
+            &ConfidenceConfig::standard(),
         )
     } else {
         old_confidence

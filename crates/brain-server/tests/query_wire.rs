@@ -50,7 +50,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -75,13 +77,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn exchange_hello(client: &mut TcpStream) {
     let hello = HelloPayload {
         client_id: "query-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -148,7 +145,7 @@ async fn round_trip_admitted(
     if let ResponseBody::Error(error) = &response.1 {
         assert_ne!(
             error.code,
-            ErrorCodeWire::Overloaded as u16,
+            ErrorCodeWire::Overloaded,
             "{opcode:?} answered Overloaded: {error:?}"
         );
     }
@@ -249,7 +246,7 @@ fn expect_error((opcode, body): (u16, ResponseBody), code: ErrorCodeWire) -> Err
     let ResponseBody::Error(error) = body else {
         panic!("expected ERROR, got {body:?}");
     };
-    assert_eq!(error.code, code as u16, "{error:?}");
+    assert_eq!(error.code, code, "{error:?}");
     error
 }
 
@@ -566,7 +563,7 @@ async fn query_explain_and_recall_agree_on_session_filters() {
         if cue.trim().is_empty() {
             let errors = [explained, recalled].map(|response| {
                 let error = expect_error(response, ErrorCodeWire::InvalidArgument);
-                assert_eq!(error.code, 0x0040);
+                assert_eq!(error.code as u16, 0x0040);
                 assert_eq!(
                     error.details.and_then(|details| details.field).as_deref(),
                     Some("cue_text")
@@ -732,7 +729,7 @@ async fn assert_refusal_codes(
         let ResponseBody::Error(error) = body else {
             panic!("{request_opcode:?}: expected ERROR, got {body:?}");
         };
-        assert_eq!(error.code, code, "{request_opcode:?}: {error:?}");
+        assert_eq!(error.code as u16, code, "{request_opcode:?}: {error:?}");
     }
 }
 

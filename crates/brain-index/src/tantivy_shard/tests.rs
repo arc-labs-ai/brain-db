@@ -5,16 +5,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tantivy::schema::{FieldType, Schema, TEXT};
+use tantivy::schema::FieldType;
 use tantivy::{Index, TantivyDocument};
 use tempfile::TempDir;
 
 use super::{
-    active_lexical_language, build_analyzer, fingerprint_inputs, indexed_form_fingerprint,
-    lexical_terms, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,
-    IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes, LexicalScope, RebuildReason,
-    SpaceAddress, SpaceLexical, WriterPermits, BRAIN_TOKENIZER_NAME, OLD_SUFFIX, PROBES,
-    REBUILD_SUFFIX,
+    active_lexical_language, build_analyzer, memory_text_schema, schema_payload_json,
+    statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes,
+    LexicalScope, RebuildReason, SpaceAddress, SpaceLexical, WriterPermits, BACKUP_SUFFIX,
+    BRAIN_TOKENIZER_NAME, REBUILD_SUFFIX,
 };
 
 /// Resolves each space's index directories under one root.
@@ -151,60 +150,7 @@ fn statements_schema_matches_spec() {
 }
 
 // ---------------------------------------------------------------------------
-// Indexed-form fingerprint.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn indexed_form_fingerprint_is_stable_within_a_process() {
-    let first = indexed_form_fingerprint();
-    assert_eq!(first, indexed_form_fingerprint());
-    assert_eq!(first.len(), 16);
-    assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
-}
-
-#[test]
-fn indexed_form_fingerprint_changes_when_either_schema_changes() {
-    fn with_extra_field(schema: &Schema) -> Schema {
-        let mut builder = Schema::builder();
-        for (_, entry) in schema.fields() {
-            builder.add_field(entry.clone());
-        }
-        builder.add_text_field("extra", TEXT);
-        builder.build()
-    }
-
-    let memory = memory_text_schema();
-    let statements = statements_schema();
-    let terms = lexical_terms("running");
-    let original = fingerprint_inputs(&memory, &statements, &terms);
-
-    assert_ne!(
-        original,
-        fingerprint_inputs(&with_extra_field(&memory), &statements, &terms)
-    );
-    assert_ne!(
-        original,
-        fingerprint_inputs(&memory, &with_extra_field(&statements), &terms)
-    );
-}
-
-#[test]
-fn indexed_form_fingerprint_changes_when_emitted_terms_change() {
-    let memory = memory_text_schema();
-    let statements = statements_schema();
-    let mut terms: Vec<String> = PROBES
-        .iter()
-        .map(|probe| lexical_terms(probe).join("\0"))
-        .collect();
-    let original = fingerprint_inputs(&memory, &statements, &terms);
-    assert_eq!(original, indexed_form_fingerprint());
-
-    terms[0].push_str("\0additional-term");
-    assert_ne!(original, fingerprint_inputs(&memory, &statements, &terms));
-}
-
-// ---------------------------------------------------------------------------
-// open(): fresh, reopen, indexed-form mismatch, corrupt payload.
+// open(): fresh, reopen, schema mismatch, corrupt payload.
 // ---------------------------------------------------------------------------
 
 /// An empty lexical directory means the space's rows have not been indexed,
@@ -281,41 +227,37 @@ fn a_committed_index_reopens_ready() {
 }
 
 #[test]
-fn open_returns_needs_rebuild_on_indexed_form_mismatch() {
+fn open_requires_rebuild_for_a_foreign_schema() {
     let dir = TempDir::new().expect("tempdir");
-
-    // A foreign indexed form requires a rebuild even when the language matches.
     let dirs = TestDirs::at(dir.path());
-    let _ = SpaceLexical::open(&dirs, home()).expect("first open");
-
-    let meta_path = dirs
+    let memory_dir = dirs
         .dir(home(), LexicalScope::MemoryText)
-        .expect("a lexical directory")
-        .join("meta.json");
-    let raw = fs::read_to_string(&meta_path).expect("read meta.json");
-    let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
-    let stale_payload = serde_json::to_string(&BrainSchemaPayload {
-        indexed_form: "different-indexed-form".to_string(),
-        lexical_language: brain_index_active_language(),
-    })
-    .expect("serialize stale payload");
-    meta["payload"] = serde_json::Value::String(stale_payload);
-    fs::write(
-        &meta_path,
-        serde_json::to_vec_pretty(&meta).expect("serialize meta"),
-    )
-    .expect("write meta.json");
+        .expect("index directory");
+    fs::create_dir_all(&memory_dir).expect("create directory");
+    let index = Index::create_in_dir(&memory_dir, statements_schema()).expect("create index");
+    let mut writer = index
+        .writer_with_num_threads::<TantivyDocument>(
+            1,
+            usize::try_from(brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES).unwrap(),
+        )
+        .expect("writer");
+    let mut commit = writer.prepare_commit().expect("prepare");
+    commit.set_payload(&schema_payload_json());
+    commit.commit().expect("commit");
+    drop(writer);
+    drop(index);
 
-    let again = SpaceLexical::open(&dirs, home()).expect("re-open");
-    match again.memory_status {
+    let startup = SpaceLexical::open(&dirs, home()).expect("open");
+    assert!(matches!(
+        startup.memory_status,
         IndexStatus::NeedsRebuild {
-            reason: RebuildReason::IndexedFormMismatch { found, expected },
-        } => {
-            assert_eq!(found, "different-indexed-form");
-            assert_eq!(expected, indexed_form_fingerprint());
+            reason: RebuildReason::SchemaMismatch
         }
-        other => panic!("expected IndexedFormMismatch, got {other:?}"),
-    }
+    ));
+    assert_eq!(
+        startup.lexical.memory_text.index.schema(),
+        memory_text_schema()
+    );
 }
 
 #[test]
@@ -356,23 +298,26 @@ fn open_returns_needs_rebuild_on_corrupt_meta() {
 fn schema_payload_json_round_trips() {
     let s = schema_payload_json();
     let parsed: BrainSchemaPayload = serde_json::from_str(&s).expect("parse");
-    assert_eq!(parsed.indexed_form, indexed_form_fingerprint());
     assert_eq!(parsed.lexical_language, active_lexical_language());
 }
 
-/// The language a stamped payload must carry to be accepted by this process.
-fn brain_index_active_language() -> String {
-    active_lexical_language().to_string()
+#[test]
+fn commit_payload_refuses_truncation_and_foreign_fields() {
+    let payload = schema_payload_json();
+    let truncated = &payload[..payload.len() - 1];
+    assert!(serde_json::from_str::<BrainSchemaPayload>(truncated).is_err());
+
+    let mut foreign: serde_json::Value = serde_json::from_str(&payload).expect("parse");
+    foreign["foreign"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<BrainSchemaPayload>(foreign).is_err());
 }
 
 #[test]
-fn lexical_language_mismatch_takes_precedence_over_indexed_form_mismatch() {
+fn lexical_language_mismatch_requires_rebuild() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
     let _ = SpaceLexical::open(&dirs, home()).expect("first open");
 
-    // A language mismatch reports the actionable language names even when
-    // the analyzer's fingerprint also differs.
     let foreign_language = if active_lexical_language() == "turkish" {
         "english"
     } else {
@@ -385,7 +330,6 @@ fn lexical_language_mismatch_takes_precedence_over_indexed_form_mismatch() {
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
-        indexed_form: "foreign-indexed-form".to_string(),
         lexical_language: foreign_language.to_string(),
     })
     .expect("serialize payload");
@@ -410,14 +354,13 @@ fn lexical_language_mismatch_takes_precedence_over_indexed_form_mismatch() {
 
 // ---------------------------------------------------------------------------
 // Crash-safe rebuild swap. The rebuild worker replaces the live index with
-// two non-atomic renames (live→`.old`, then `.rebuild`→live). A crash in
+// two non-atomic renames (live→`.backup`, then `.rebuild`→live). A crash in
 // that window leaves the live dir absent with the completed replacement in
 // `.rebuild`. `open()` must finish the swap, not create a fresh empty index.
 // ---------------------------------------------------------------------------
 
 /// Build a fully-committed memory-text index at `dir` holding one doc whose
-/// `text` field contains `marker`. Stamps the brain schema payload so it
-/// reads as a *completed* index (the swap-recovery completeness check).
+/// `text` field contains `marker`. Records the stemming language in the commit payload.
 fn build_completed_memory_index(dir: &Path, marker: &str) {
     fs::create_dir_all(dir).expect("mkdir index dir");
     let index = Index::create_in_dir(dir, memory_text_schema()).expect("create index");
@@ -710,9 +653,9 @@ fn open_completes_interrupted_swap_from_rebuild_dir() {
         .expect("a lexical directory");
     let rebuild = with_suffix(&live, REBUILD_SUFFIX);
 
-    // Simulate a crash after live→`.old` succeeded but before
-    // `.rebuild`→live: live is absent, the completed new index sits in
-    // `.rebuild`. (No `.old` here — the prior data is irrelevant once the
+    // Simulate a crash after live→`.backup` succeeded but before
+    // `.rebuild`→live: live is absent, the completed replacement index sits in
+    // `.rebuild`. (No `.backup` here — the backup data is irrelevant once the
     // newer complete rebuild exists.)
     build_completed_memory_index(&rebuild, "recovered payments doc");
     assert!(
@@ -738,18 +681,18 @@ fn open_completes_interrupted_swap_from_rebuild_dir() {
 }
 
 #[test]
-fn open_restores_from_old_dir_when_rebuild_absent() {
+fn open_restores_from_backup_dir_when_rebuild_absent() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
     let live = dirs
         .dir(home(), LexicalScope::MemoryText)
         .expect("a lexical directory");
-    let old = with_suffix(&live, OLD_SUFFIX);
+    let backup = with_suffix(&live, BACKUP_SUFFIX);
 
-    // Simulate a crash after live→`.old` but before a complete `.rebuild`
-    // existed (the new index never finished committing). The only complete
-    // index is the prior data in `.old`; open must restore it.
-    build_completed_memory_index(&old, "prior data doc");
+    // Simulate a crash after live→`.backup` but before a complete `.rebuild`
+    // existed (the replacement index never finished committing). The only complete
+    // index is the backup data in `.backup`; open must restore it.
+    build_completed_memory_index(&backup, "backup data doc");
     assert!(!live.exists());
 
     let startup = SpaceLexical::open(&dirs, home()).expect("open");
@@ -758,29 +701,29 @@ fn open_restores_from_old_dir_when_rebuild_absent() {
     assert_eq!(
         num_docs(&startup.lexical.memory_text.index),
         1,
-        "the prior .old index must be restored, not dropped for an empty one",
+        "the backup index must be restored, not dropped for an empty one",
     );
     assert!(live.exists());
     assert!(
-        !old.exists(),
-        "the .old dir must be cleaned up after restore"
+        !backup.exists(),
+        "the .backup dir must be cleaned up after restore"
     );
 }
 
 #[test]
-fn open_prefers_rebuild_over_old_and_cleans_both() {
+fn open_prefers_rebuild_over_backup_and_cleans_both() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
     let live = dirs
         .dir(home(), LexicalScope::MemoryText)
         .expect("a lexical directory");
     let rebuild = with_suffix(&live, REBUILD_SUFFIX);
-    let old = with_suffix(&live, OLD_SUFFIX);
+    let backup = with_suffix(&live, BACKUP_SUFFIX);
 
-    // Both siblings complete: the crash landed after live→`.old` and after
+    // Both siblings complete: the crash landed after live→`.backup` and after
     // `.rebuild` finished committing but before `.rebuild`→live. The newest
     // complete index (`.rebuild`) wins; both scratch dirs are cleaned up.
-    build_completed_memory_index(&old, "stale doc one two three");
+    build_completed_memory_index(&backup, "stale doc one two three");
     build_completed_memory_index(&rebuild, "fresh doc alpha beta gamma");
     assert!(!live.exists());
 
@@ -789,9 +732,9 @@ fn open_prefers_rebuild_over_old_and_cleans_both() {
     assert_eq!(num_docs(&startup.lexical.memory_text.index), 1);
     assert!(live.exists());
     assert!(!rebuild.exists());
-    assert!(!old.exists());
+    assert!(!backup.exists());
 
-    // Confirm it's the rebuild's content, not the old's.
+    // Confirm it's the rebuild's content, not the backup.
     let index = &startup.lexical.memory_text.index;
     index
         .tokenizers()

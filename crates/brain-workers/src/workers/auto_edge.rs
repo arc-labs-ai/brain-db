@@ -609,7 +609,7 @@ fn hash_link_batch(pairs: &[(MemoryId, MemoryId, f32)]) -> [u8; 32] {
     let mut sorted: Vec<(MemoryId, MemoryId)> = pairs.iter().map(|(s, t, _)| (*s, *t)).collect();
     sorted.sort();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"auto_edge:similar_to:v1");
+    hasher.update(b"auto_edge:similar_to");
     for (s, t) in &sorted {
         hasher.update(&s.to_be_bytes());
         hasher.update(&t.to_be_bytes());

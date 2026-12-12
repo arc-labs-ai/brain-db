@@ -7,7 +7,7 @@
 //! The value is a sealed payload, never raw UTF-8. §9a names memory text
 //! among the classes a destroyed subject data key must reach, so the bytes at
 //! rest are ciphertext bound to the scope-qualified row id and the class
-//! `brain:memory-text:v1`. The only way in or out is
+//! `brain:memory-text`. The only way in or out is
 //! [`crate::tables::memory_payload`]: a caller holds a key source or it reads
 //! nothing.
 //!

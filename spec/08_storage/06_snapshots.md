@@ -4,7 +4,7 @@ A **snapshot** is a point-in-time, self-consistent backup of a shard. Snapshots 
 
 - Disaster recovery.
 - Cloning a shard for analysis.
-- Migration between nodes.
+- Transfer to a node serving the same store identity.
 - Long-term archival.
 
 This file specifies the snapshot mechanism.
@@ -109,7 +109,7 @@ The route works by **placing files and then letting normal recovery run.** It ne
 
 1. **Verify, always.** The bundle's `shard_uuid` must equal the target shard's — a snapshot restores only onto the shard it came from — and every file listed in `manifest.json` must match its recorded size and BLAKE3. Verification touches nothing in the data directory, so a corrupt or foreign bundle is rejected before anything is overwritten.
 2. **Place**, only when the shard is confirmed not serving. While it is live the route answers `409 Conflict` with the offline-restore instruction, so a bundle is never swapped out from under a running mapping.
-3. **Recover.** The next shard spawn replays the bundled WAL and restores or rebuilds the HNSW from the restored redb vectors. Arena header validation requires format v1, dimension 1024 and stride 64; legacy development snapshots are not converted.
+3. **Recover.** The next shard spawn replays the bundled WAL and restores or rebuilds the HNSW from the restored redb vectors. Arena header validation requires dimension 1024 and stride 64, the arena type magic, matching checksum and shard UUID, and exact file size.
 
 The one error that can leave the data directory inconsistent is a failure *during* placement; it is reported distinctly, and the shard must not be re-spawned until the directory is repaired. Every other failure is pre-swap.
 

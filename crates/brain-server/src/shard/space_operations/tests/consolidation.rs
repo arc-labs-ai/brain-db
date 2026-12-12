@@ -16,7 +16,7 @@ use super::*;
 const MODEL_FP: [u8; 16] = [1; 16];
 
 fn writer(fixture: &Fixture) -> Arc<RealWriterHandle> {
-    let (_, hnsw) = brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+    let (_, hnsw) = brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
     Arc::new(RealWriterHandle::new(fixture.stores.clone(), hnsw))
 }
 

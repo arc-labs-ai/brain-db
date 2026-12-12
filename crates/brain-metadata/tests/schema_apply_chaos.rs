@@ -9,10 +9,6 @@
 //! 3. Fan-out via `apply_schema_definitions` — predicate / relation
 //!    type / entity type / extractor interns.
 //!
-//! The `OUTSIDE_ACTIVE_SCHEMA` flag-sweep is **not** part of this
-//! wtxn — it runs post-commit in the SchemaMigrationWorker — so the
-//! atomicity contract here covers just the three definition writes.
-//!
 //! If the caller's process were killed before commit, redb's WAL
 //! semantics guarantee none of the three are observable. These tests
 //! simulate that crash by dropping the `WriteTransaction` without
@@ -74,7 +70,7 @@ fn seed_memory(wtxn: &redb::WriteTransaction, scope: RowScope) -> MemoryId {
 /// A raw `redb::Database` with every table materialized but **no**
 /// `MetadataDb::open` seeding — so schema/predicate id allocation stays
 /// deterministic while the read paths see the same "tables always exist"
-/// contract production guarantees (`storage_version::open_or_init_schema`
+/// contract production guarantees (`MetadataDb::open`
 /// → `materialize_all_tables`). Without materialization, a read after a
 /// dropped (never-committed) upload would hit `TableDoesNotExist`, which
 /// the read helpers deliberately don't paper over.
@@ -91,7 +87,7 @@ fn validated_schema(src: &str) -> ValidatedSchema {
     validate(&s).expect("validate")
 }
 
-fn acme_v1() -> ValidatedSchema {
+fn initial_acme_schema() -> ValidatedSchema {
     validated_schema(
         "
         namespace acme
@@ -101,12 +97,12 @@ fn acme_v1() -> ValidatedSchema {
     )
 }
 
-fn acme_v2_extends_v1() -> ValidatedSchema {
-    // v2 keeps every v1 definition unchanged and adds a new one.
+fn extended_acme_schema() -> ValidatedSchema {
+    // the extension keeps every the initial schema definition unchanged and adds a new one.
     // Matching constraints preserve each declaration's id while its
     // schema version advances, so statements written against it remain
     // valid. This schema is additive-only and mirrors
-    // `schema_store::tests::acme_schema_v2`.
+    // `schema_store::tests::extended_acme_schema`.
     validated_schema(
         "
         namespace acme
@@ -135,12 +131,12 @@ fn dropped_txn_leaves_no_version_row_and_no_active_pointer() {
         let wtxn = db.begin_write().unwrap();
         let v = schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0,
         )
         .expect("upload runs");
-        assert_eq!(v, 1, "first upload allocates v1 in-txn");
+        assert_eq!(v, 1, "first upload allocates the initial schema in-txn");
         // Intentional: no commit. `wtxn` drops here.
     }
 
@@ -183,7 +179,7 @@ fn dropped_txn_leaves_no_interned_predicates() {
         let wtxn = db.begin_write().unwrap();
         let v = schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0,
         )
@@ -221,10 +217,10 @@ fn dropped_txn_leaves_no_interned_predicates() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn replay_after_abort_lands_at_v1_not_v2() {
+fn replay_after_abort_applies_committed_schema() {
     // Simulates: operator runs SCHEMA_UPLOAD, server crashes pre-commit,
     // operator retries. Expected: the retry is the *first* committed
-    // upload, lands as v1, not v2 (no ghost increment from the aborted
+    // upload, lands as the initial schema, not the extension (no ghost increment from the aborted
     // attempt).
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
@@ -236,7 +232,7 @@ fn replay_after_abort_lands_at_v1_not_v2() {
         let wtxn = db.begin_write().unwrap();
         let _ = schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0,
         )
@@ -248,7 +244,7 @@ fn replay_after_abort_lands_at_v1_not_v2() {
         let wtxn = db.begin_write().unwrap();
         let _ = schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0 + 1,
         )
@@ -261,12 +257,12 @@ fn replay_after_abort_lands_at_v1_not_v2() {
         let wtxn = db.begin_write().unwrap();
         let v = schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0 + 2,
         )
         .unwrap();
-        assert_eq!(v, 1, "first *committed* upload must be v1");
+        assert_eq!(v, 1, "first *committed* upload must be the initial schema");
         wtxn.commit().unwrap();
     }
 
@@ -282,7 +278,7 @@ fn replay_after_abort_lands_at_v1_not_v2() {
         schema_get(&rtxn, DeclScope::base("acme"), 2)
             .unwrap()
             .is_none(),
-        "no ghost v2 row from aborted attempts",
+        "no ghost the extension row from aborted attempts",
     );
     // Two aborted adoptions and one committed one: the pre-existing row still
     // names the predicate it was written with.
@@ -290,7 +286,7 @@ fn replay_after_abort_lands_at_v1_not_v2() {
 }
 
 #[test]
-fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
+fn aborted_extension_preserves_active_schema() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
 
@@ -298,7 +294,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
         let wtxn = db.begin_write().unwrap();
         schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0,
         )
@@ -356,8 +352,8 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
         sid
     };
 
-    // Aborted v2 upload (additive: keeps v1's definitions, adds
-    // `dislikes` — same shape as the existing `acme_schema_v2`
+    // Aborted the extension upload (additive: keeps the initial declarations, adds
+    // `dislikes` — same shape as the existing `extended_acme_schema`
     // fixture in `schema_store::tests`). The in-txn call succeeds
     // (re-declaring `prefers` at a newer version with unchanged
     // constraints bumps the row in-place), but the txn is dropped
@@ -366,14 +362,14 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
         let wtxn = db.begin_write().unwrap();
         let _ = schema_upload(
             &wtxn,
-            &acme_v2_extends_v1(),
+            &extended_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0 + 1,
         );
         // Drop without commit.
     }
 
-    // Active pointer must still be v1; v2 row must not exist.
+    // Active pointer must still be the initial schema; the extension row must not exist.
     let rtxn = db.begin_read().unwrap();
     assert_eq!(
         schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
@@ -383,7 +379,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
         .unwrap()
         .is_none());
 
-    // The new predicate (`dislikes`) declared only in the aborted v2
+    // The new predicate (`dislikes`) declared only in the aborted the extension
     // must not be visible in the predicate registry.
     let t = rtxn.open_table(PREDICATES_TABLE).unwrap();
     let mut seen_dislikes = false;
@@ -396,19 +392,19 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
     }
     assert!(
         !seen_dislikes,
-        "aborted v2 upload must not have left a `dislikes` row",
+        "aborted the extension upload must not have left a `dislikes` row",
     );
 
-    // The v1 statement survives the aborted upload with its original predicate qname.
+    // The the initial schema statement survives the aborted upload with its original predicate qname.
     let rtxn = db.begin_read().unwrap();
     let statement = statement_get(&rtxn, sid)
         .unwrap()
-        .expect("v1 statement must survive the aborted v2 upload");
+        .expect("the initial schema statement must survive the aborted the extension upload");
     let mut qnames = PredicateQnames::new();
     assert_eq!(
         qnames.resolve(&rtxn, statement.predicate),
         "acme:prefers",
-        "v1 statement predicate must still resolve after the aborted v2 upload",
+        "the initial schema statement predicate must still resolve after the aborted the extension upload",
     );
 }
 
@@ -431,7 +427,7 @@ fn caller_writes_share_atomicity_with_schema_upload() {
         let wtxn = db.begin_write().unwrap();
         schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0,
         )
@@ -487,7 +483,7 @@ fn committed_upload_is_fully_observable() {
         let wtxn = db.begin_write().unwrap();
         let v = schema_upload(
             &wtxn,
-            &acme_v1(),
+            &initial_acme_schema(),
             brain_metadata::tables::scope::SPACE_BASE,
             T0,
         )

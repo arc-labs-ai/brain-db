@@ -201,7 +201,7 @@ pub enum GenerationKeyState {
 }
 
 /// Borrows one existing custody owner for one scope; it never opens a second
-/// store or selects a namespace/legacy fallback after an error.
+/// store or selects a namespace fallback after an error.
 pub struct GenerationRootKeys<'a, R: WriteOnceReplica> {
     scope: GenerationKeyScope,
     custody: &'a mut GenerationKeystore<R>,
@@ -891,7 +891,7 @@ mod tests {
     }
 
     fn aad() -> RowAad {
-        RowAad::new("ns".into(), "row".into(), "brain:test:v1")
+        RowAad::new("ns".into(), "row".into(), "brain:test")
     }
 
     struct Fixture {

@@ -30,8 +30,8 @@ use super::transaction::{PendingTransaction, SettledTransaction};
 use super::writes::{Effect, LaneCtx, Stage, StageError};
 use super::{now_unix_nanos, unavailable, SpaceOperations};
 
-const RESTORE_DOMAIN: &[u8] = b"brain:space-admin-restore:v1";
-const REQUEUE_DOMAIN: &[u8] = b"brain:space-admin-requeue:v1";
+const RESTORE_DOMAIN: &[u8] = b"brain:space-admin-restore";
+const REQUEUE_DOMAIN: &[u8] = b"brain:space-admin-requeue";
 
 /// What a derivation requeue of one space selected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

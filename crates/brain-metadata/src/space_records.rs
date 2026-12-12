@@ -16,14 +16,9 @@ use redb::{
 };
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
-use crate::storage_version::{
-    require_existing_space_stamps, SchemaError, SpaceRecordsOwnerStamp,
-    SpaceRecordsOwnerStampError, CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT, SCHEMA_META_TABLE,
-    SCHEMA_VERSION_KEY, SEALED_FORMAT_KEY,
-};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::lexical_postings::{
-    ensure_lexical_key, insert_terms, LexicalAnalyzerStamp, LexicalPostingsError, TermDigest,
+    ensure_lexical_key, insert_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
@@ -33,6 +28,63 @@ use crate::{
 
 pub const OWNER_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__space_records_owner");
 pub const OWNER_KEY: &str = "generation";
+
+const SPACE_RECORDS_OWNER_LENGTH: usize = 64;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceRecordsOwnerRecordError {
+    #[error(
+        "space records owner record has length {0}; expected {}",
+        SPACE_RECORDS_OWNER_LENGTH
+    )]
+    Length(usize),
+    #[error("space records owner record disagrees with authenticated scope or binding")]
+    Mismatch,
+}
+
+/// Records ownership bound to an authenticated generation key snapshot.
+#[derive(Debug)]
+pub struct SpaceRecordsOwnerRecord {
+    snapshot: crate::GenerationKeySnapshot,
+}
+
+impl SpaceRecordsOwnerRecord {
+    #[must_use]
+    pub fn from_snapshot(snapshot: crate::GenerationKeySnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> brain_storage::SpaceIdentity {
+        self.snapshot.identity()
+    }
+
+    #[must_use]
+    pub fn binding(&self) -> brain_crypto::GenerationBindingId {
+        self.snapshot.binding()
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; SPACE_RECORDS_OWNER_LENGTH] {
+        let identity = self.identity();
+        let mut bytes = [0; SPACE_RECORDS_OWNER_LENGTH];
+        bytes[..16].copy_from_slice(identity.namespace().as_bytes());
+        bytes[16..32].copy_from_slice(identity.space().0.as_bytes());
+        bytes[32..48].copy_from_slice(identity.generation().as_bytes());
+        bytes[48..].copy_from_slice(self.binding().as_bytes());
+        bytes
+    }
+
+    pub fn require_exact(&self, bytes: &[u8]) -> Result<(), SpaceRecordsOwnerRecordError> {
+        if bytes.len() != SPACE_RECORDS_OWNER_LENGTH {
+            return Err(SpaceRecordsOwnerRecordError::Length(bytes.len()));
+        }
+        if bytes != self.to_bytes().as_slice() {
+            return Err(SpaceRecordsOwnerRecordError::Mismatch);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceRecordsError {
@@ -48,12 +100,12 @@ pub enum SpaceRecordsError {
     FileEvidenceMismatch,
     #[error("space records initialization requires an exclusive empty file")]
     InvalidNewFile,
-    #[error("existing space records have no owner stamp")]
-    MissingOwnerStamp,
-    #[error("existing space records have a different owner stamp")]
-    OwnerStampMismatch,
-    #[error("space records owner stamp format: {0}")]
-    OwnerStampFormat(#[source] SpaceRecordsOwnerStampError),
+    #[error("existing space records have no owner record")]
+    MissingOwnerRecord,
+    #[error("existing space records have a different owner record")]
+    OwnerRecordMismatch,
+    #[error("space records owner record format: {0}")]
+    OwnerRecordFormat(#[source] SpaceRecordsOwnerRecordError),
     #[error("existing space records require an authorized repair before opening")]
     RepairRequired,
     #[error("space records I/O: {0}")]
@@ -61,18 +113,12 @@ pub enum SpaceRecordsError {
     #[error("redb space records: {0}")]
     Database(#[source] redb::DatabaseError),
     #[error(transparent)]
-    Schema(#[from] SchemaError),
-    #[error(transparent)]
     Metadata(#[from] MetadataDbError),
 }
 
 /// The text analyzer lexical postings are built with: the port brain-metadata
 /// defines and the tokenizer's owner implements.
 pub trait LexicalAnalyzer: Send + Sync {
-    /// The language and tokenizer version the terms are produced under.
-    /// Postings built under one stamp are refused under another.
-    fn stamp(&self) -> LexicalAnalyzerStamp;
-
     /// Append the analyzed terms of `text` to `out`. Repeats are allowed.
     fn terms(&self, text: &str, out: &mut Vec<String>);
 }
@@ -93,14 +139,9 @@ impl<'a> LexicalIndexing<'a> {
         Self { analyzer, keys }
     }
 
-    /// File `text` under `memory_id` in `wtxn`: the first indexed write of a
-    /// generation mints its term key and stamp, and every later one must
-    /// match that stamp. Filing the same memory again changes nothing.
+    /// File the analyzed terms with the generation's authenticated term key.
     ///
-    /// # Errors
-    /// [`LexicalPostingsError`] when the stamp differs from the analyzer, the
-    /// term key cannot be minted or opened, or redb fails. The caller aborts
-    /// the transaction.
+    /// The caller aborts the transaction on key or storage failure.
     pub fn file(
         &self,
         wtxn: &WriteTransaction,
@@ -109,13 +150,7 @@ impl<'a> LexicalIndexing<'a> {
         memory_id: MemoryId,
         text: &str,
     ) -> Result<(), LexicalPostingsError> {
-        let key = ensure_lexical_key(
-            wtxn,
-            Some(self.keys),
-            namespace_id,
-            space_id,
-            &self.analyzer.stamp(),
-        )?;
+        let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
         let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
@@ -136,7 +171,7 @@ impl MetadataDb {
         if identity != paths.identity() || snapshot.identity() != identity {
             return Err(SpaceRecordsError::WrongGeneration);
         }
-        let owner = SpaceRecordsOwnerStamp::from_snapshot(snapshot);
+        let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot);
         let expected = new_records.file_identity();
         let file = new_records.into_file(paths)?;
         let metadata = file.metadata()?;
@@ -153,12 +188,7 @@ impl MetadataDb {
             .create_with_backend(redb::backends::FileBackend::new(file))
             .map_err(engine_error)?;
         initialize_space_schema(&db, &owner)?;
-        Ok(Self::from_opened(
-            db,
-            paths.staged_records(),
-            CURRENT_SCHEMA_VERSION,
-            0,
-        ))
+        Ok(Self::from_opened(db, paths.staged_records(), 0))
     }
 }
 
@@ -168,7 +198,7 @@ impl MetadataDb {
 pub struct PublishedSpaceRecords {
     generation: PinnedSpaceGeneration,
     diagnostic_path: PathBuf,
-    owner: SpaceRecordsOwnerStamp,
+    owner: SpaceRecordsOwnerRecord,
     statement_maintainers: Option<std::sync::Arc<crate::StatementMaintainers>>,
 }
 
@@ -240,7 +270,7 @@ impl PublishedSpaceRecords {
         Ok(())
     }
 
-    /// Validate the opened owner stamp and existing scoped registry row in
+    /// Validate the opened owner record and existing scoped registry row in
     /// the transaction about to commit an ENCODE.
     pub fn require_encode_owner(
         &self,
@@ -256,7 +286,7 @@ impl PublishedSpaceRecords {
             .get(OWNER_KEY)
             .map_err(encode_owner_storage)?
             .ok_or_else(|| {
-                MetadataSinkError::Corruption("space records owner stamp is missing".into())
+                MetadataSinkError::Corruption("space records owner record is missing".into())
             })?;
         self.owner
             .require_exact(stored.value())
@@ -324,7 +354,7 @@ impl PublishedSpaceRecords {
         Ok(Self {
             generation,
             diagnostic_path: paths.records(),
-            owner: SpaceRecordsOwnerStamp::from_snapshot(snapshot),
+            owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot),
             statement_maintainers: None,
         })
     }
@@ -354,17 +384,17 @@ impl PublishedSpaceRecords {
             let reader = builder
                 .open_read_only(&descriptor_path)
                 .map_err(engine_error)?;
-            validate_space_schema(&reader, &self.owner)?;
+            validate_space_owner(&reader, &self.owner)?;
             load_durable_lsn(&reader)?
         };
         let db = builder.open(&descriptor_path).map_err(engine_error)?;
-        let schema_version = validate_space_schema(&db, &self.owner)?;
-        let db = MetadataDb::from_opened(db, descriptor_path, schema_version, durable_lsn);
+        validate_space_owner(&db, &self.owner)?;
+        let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
         Ok((self.attach_maintainers(db), self))
     }
 
     /// Open the attested Active inode during exclusive replay. redb may
-    /// repair its committed pages before the owner stamp is read.
+    /// repair its committed pages before the owner record is read.
     pub fn open_for_replay(
         self,
         cache_bytes: NonZeroUsize,
@@ -374,9 +404,9 @@ impl PublishedSpaceRecords {
             .set_cache_size(cache_bytes.get())
             .open(&descriptor_path)
             .map_err(engine_error)?;
-        let schema_version = validate_space_schema(&db, &self.owner)?;
+        validate_space_owner(&db, &self.owner)?;
         let durable_lsn = load_durable_lsn(&db)?;
-        let db = MetadataDb::from_opened(db, descriptor_path, schema_version, durable_lsn);
+        let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
         Ok((self.attach_maintainers(db), self))
     }
 }
@@ -397,76 +427,61 @@ pub fn engine_error(error: redb::DatabaseError) -> SpaceRecordsError {
 /// every rebuild, so the seed time is fixed rather than read from the clock.
 const SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS: u64 = 0;
 
-/// Write the stamps, every table and the built-in `brain:` schema in one
-/// transaction: a space's records never exist without the built-in types,
-/// predicates and relation types its writes resolve against.
+/// Materialize the owner record, tables and built-in schema atomically.
 fn initialize_space_schema(
     db: &Database,
-    owner: &SpaceRecordsOwnerStamp,
+    owner: &SpaceRecordsOwnerRecord,
 ) -> Result<(), SpaceRecordsError> {
-    // New write transactions use Immediate durability in redb 4.1.
-    let txn = db.begin_write().map_err(SchemaError::from)?;
-    write_space_stamps(&txn, owner)?;
+    let txn = db.begin_write().map_err(MetadataDbError::from)?;
+    txn.open_table(OWNER_TABLE)
+        .map_err(MetadataDbError::from)?
+        .insert(OWNER_KEY, owner.to_bytes().as_slice())
+        .map_err(MetadataDbError::from)?;
+    crate::tables::materialize_all_tables(&txn).map_err(MetadataDbError::from)?;
     crate::system_schema::seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS)
         .map_err(MetadataDbError::from)?;
-    txn.commit().map_err(SchemaError::from)?;
+    txn.commit().map_err(MetadataDbError::from)?;
     Ok(())
 }
 
-fn write_space_stamps(
-    txn: &WriteTransaction,
-    owner: &SpaceRecordsOwnerStamp,
-) -> Result<(), SchemaError> {
-    {
-        let mut meta = txn.open_table(SCHEMA_META_TABLE)?;
-        meta.insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION)?;
-        meta.insert(SEALED_FORMAT_KEY, CURRENT_SEALED_FORMAT)?;
-    }
-    txn.open_table(OWNER_TABLE)?
-        .insert(OWNER_KEY, owner.to_bytes().as_slice())?;
-    crate::tables::materialize_all_tables(txn)?;
-    Ok(())
-}
-
-fn validate_space_schema(
+fn validate_space_owner(
     db: &impl ReadableDatabase,
-    owner_stamp: &SpaceRecordsOwnerStamp,
-) -> Result<u32, SpaceRecordsError> {
-    let txn = db.begin_read().map_err(SchemaError::from)?;
-    validate_space_records_transaction(&txn, owner_stamp)
+    owner_record: &SpaceRecordsOwnerRecord,
+) -> Result<(), SpaceRecordsError> {
+    let txn = db.begin_read().map_err(MetadataDbError::from)?;
+    validate_space_records_transaction(&txn, owner_record)
 }
 
 /// Internal sibling seam: no database or transaction is returned by the facade.
 pub fn validate_space_records_transaction(
     txn: &ReadTransaction,
-    owner_stamp: &SpaceRecordsOwnerStamp,
-) -> Result<u32, SpaceRecordsError> {
-    let schema = require_existing_space_stamps(txn)?;
+    owner_record: &SpaceRecordsOwnerRecord,
+) -> Result<(), SpaceRecordsError> {
     let owners = match txn.open_table(OWNER_TABLE) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(SpaceRecordsError::MissingOwnerStamp);
+            return Err(SpaceRecordsError::MissingOwnerRecord);
         }
-        Err(error) => return Err(SchemaError::from(error).into()),
+        Err(error) => return Err(MetadataDbError::from(error).into()),
     };
     let owner = owners
         .get(OWNER_KEY)
-        .map_err(SchemaError::from)?
-        .ok_or(SpaceRecordsError::MissingOwnerStamp)?;
-    owner_stamp
+        .map_err(MetadataDbError::from)?
+        .ok_or(SpaceRecordsError::MissingOwnerRecord)?;
+    owner_record
         .require_exact(owner.value())
         .map_err(|error| match error {
-            SpaceRecordsOwnerStampError::Mismatch => SpaceRecordsError::OwnerStampMismatch,
-            other => SpaceRecordsError::OwnerStampFormat(other),
+            SpaceRecordsOwnerRecordError::Mismatch => SpaceRecordsError::OwnerRecordMismatch,
+            other => SpaceRecordsError::OwnerRecordFormat(other),
         })?;
-    Ok(schema)
+    Ok(())
 }
 
 /// Private module-tree owner for one explicitly attested staged inode. Caller
 /// holds current control and custody exclusivity; this never admits Active data.
 pub struct AttestedStageRecords {
     pin: PinnedSpaceGeneration,
-    owner: SpaceRecordsOwnerStamp,
+    owner: SpaceRecordsOwnerRecord,
     initializing: SpacePlacement,
     namespace: brain_core::NamespaceId,
 }
@@ -491,7 +506,7 @@ impl AttestedStageRecords {
     ) -> Result<Self, crate::SpaceRegistrationError> {
         let stage = Self {
             pin,
-            owner: SpaceRecordsOwnerStamp::from_snapshot(snapshot),
+            owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot),
             initializing,
             namespace,
         };
@@ -1439,7 +1454,7 @@ mod space_encode_commit {
     }
 
     #[test]
-    fn refuses_unproven_row_and_refuses_changed_owner_stamp() {
+    fn refuses_unproven_row_and_refuses_changed_owner_record() {
         let fixture = Fixture::new();
         let body = fixture.body();
         let txn = fixture.db.write_txn().unwrap();
@@ -2315,15 +2330,9 @@ mod space_encode_commit {
     type PostingRow = ([u8; 32], ([u8; 16], u32));
     type ForwardRow = ([u8; 16], ([u8; 32], u32));
 
-    struct WordAnalyzer {
-        version: u32,
-    }
+    struct WordAnalyzer;
 
     impl LexicalAnalyzer for WordAnalyzer {
-        fn stamp(&self) -> LexicalAnalyzerStamp {
-            LexicalAnalyzerStamp::new("test", self.version)
-        }
-
         fn terms(&self, text: &str, out: &mut Vec<String>) {
             out.extend(text.split_whitespace().map(str::to_lowercase));
         }
@@ -2428,14 +2437,13 @@ mod space_encode_commit {
             (postings, forward)
         }
 
-        fn memories_for(&self, term: &str, analyzer: &WordAnalyzer) -> Vec<MemoryId> {
+        fn memories_for(&self, term: &str) -> Vec<MemoryId> {
             let txn = self.db.read_txn().unwrap();
             let key = crate::lexical_key(
                 &txn,
                 self.db.subject_keys(),
                 NAMESPACE.raw(),
                 self.pin.identity().space(),
-                &analyzer.stamp(),
             )
             .unwrap();
             crate::PostingsReader::open(&txn)
@@ -2450,7 +2458,7 @@ mod space_encode_commit {
     #[test]
     fn postings_encode_inserts_and_replay_is_a_noop() {
         let fixture = Fixture::new();
-        let analyzer = WordAnalyzer { version: 1 };
+        let analyzer = WordAnalyzer;
         let a = fixture.body_at(0, 81, "Alpha beta alpha");
         let b = fixture.body_at(1, 82, "beta gamma");
         let group = fixture.encode_group(90, &[a.clone(), b.clone()]);
@@ -2458,23 +2466,20 @@ mod space_encode_commit {
             .commit_indexed_transaction(Lsn(50), &group, &analyzer)
             .unwrap();
         assert_eq!(receipts.len(), 2);
-        assert_eq!(fixture.memories_for("alpha", &analyzer), vec![a.memory_id]);
-        assert_eq!(
-            fixture.memories_for("beta", &analyzer),
-            vec![a.memory_id, b.memory_id]
-        );
-        assert_eq!(fixture.memories_for("gamma", &analyzer), vec![b.memory_id]);
+        assert_eq!(fixture.memories_for("alpha"), vec![a.memory_id]);
+        assert_eq!(fixture.memories_for("beta"), vec![a.memory_id, b.memory_id]);
+        assert_eq!(fixture.memories_for("gamma"), vec![b.memory_id]);
         let (postings, forward) = fixture.postings_snapshot();
         assert_eq!(postings.len(), 4, "alpha, beta, beta, gamma");
         assert_eq!(forward.len(), 4);
         let txn = fixture.db.read_txn().unwrap();
-        crate::verify_lexical_stamp(&txn, &analyzer.stamp()).unwrap();
+        crate::tables::lexical_postings::require_lexical_key(&txn).unwrap();
     }
 
     #[test]
     fn postings_replay_matches_live() {
         let fixture = Fixture::new();
-        let analyzer = WordAnalyzer { version: 1 };
+        let analyzer = WordAnalyzer;
         let a = fixture.body_at(0, 83, "one one two three");
         let b = fixture.body_at(1, 84, "three two");
         let ids = [a.memory_id, b.memory_id];
@@ -2512,7 +2517,7 @@ mod space_encode_commit {
     #[test]
     fn postings_single_encode_indexed_then_repeat_is_a_noop() {
         let fixture = Fixture::new();
-        let analyzer = WordAnalyzer { version: 1 };
+        let analyzer = WordAnalyzer;
         let body = fixture.body_at(0, 84, "solo term");
         let record =
             SpaceEncodePayload::new(fixture.pin.identity(), request(), body.clone()).unwrap();
@@ -2532,10 +2537,7 @@ mod space_encode_commit {
                 )
                 .unwrap();
         }
-        assert_eq!(
-            fixture.memories_for("solo", &analyzer),
-            vec![body.memory_id]
-        );
+        assert_eq!(fixture.memories_for("solo"), vec![body.memory_id]);
         assert_eq!(fixture.postings_snapshot().0.len(), 2);
     }
 
@@ -2543,7 +2545,7 @@ mod space_encode_commit {
     fn postings_forget_without_keys_removes_entries() {
         for mode in [ForgetMode::Soft, ForgetMode::Hard] {
             let fixture = Fixture::new();
-            let analyzer = WordAnalyzer { version: 1 };
+            let analyzer = WordAnalyzer;
             let a = fixture.body_at(0, 85, "keep shared");
             let b = fixture.body_at(1, 86, "drop shared");
             let group = fixture.encode_group(92, &[a.clone(), b.clone()]);
@@ -2561,9 +2563,9 @@ mod space_encode_commit {
                     &forget,
                 )
                 .unwrap();
-            assert_eq!(fixture.memories_for("shared", &analyzer), vec![a.memory_id]);
-            assert!(fixture.memories_for("drop", &analyzer).is_empty());
-            assert_eq!(fixture.memories_for("keep", &analyzer), vec![a.memory_id]);
+            assert_eq!(fixture.memories_for("shared"), vec![a.memory_id]);
+            assert!(fixture.memories_for("drop").is_empty());
+            assert_eq!(fixture.memories_for("keep"), vec![a.memory_id]);
             let (postings, forward) = fixture.postings_snapshot();
             assert_eq!(postings.len(), 2);
             assert_eq!(forward.len(), 2);
@@ -2572,21 +2574,27 @@ mod space_encode_commit {
     }
 
     #[test]
-    fn postings_stamp_mismatch_refuses_and_writes_nothing() {
+    fn foreign_postings_key_identity_refuses_and_writes_nothing() {
         let fixture = Fixture::new();
         let first = fixture.body_at(0, 87, "first");
         fixture
-            .commit_indexed_transaction(
-                Lsn(54),
-                &fixture.encode_group(95, &[first]),
-                &WordAnalyzer { version: 1 },
-            )
+            .commit_indexed_transaction(Lsn(54), &fixture.encode_group(95, &[first]), &WordAnalyzer)
             .unwrap();
+        let txn = fixture.db.write_txn().unwrap();
+        {
+            let mut ids = txn
+                .open_table(crate::tables::lexical_postings::LEXICAL_KEY_ID_TABLE)
+                .unwrap();
+            let mut id = ids.get(0).unwrap().unwrap().value();
+            id[0] ^= 1;
+            ids.insert(0, id).unwrap();
+        }
+        txn.commit().unwrap();
         let before = fixture.postings_snapshot();
         let second = fixture.body_at(1, 88, "second");
         let group = fixture.encode_group(96, std::slice::from_ref(&second));
         let error = fixture
-            .commit_indexed_transaction(Lsn(55), &group, &WordAnalyzer { version: 2 })
+            .commit_indexed_transaction(Lsn(55), &group, &WordAnalyzer)
             .unwrap_err();
         assert!(
             matches!(error, MetadataSinkError::Corruption(_)),
@@ -2603,7 +2611,7 @@ mod space_encode_commit {
     }
 
     #[test]
-    fn postings_absent_indexing_leaves_no_stamp() {
+    fn unindexed_write_leaves_no_postings_key() {
         let fixture = Fixture::new();
         let a = fixture.body_at(0, 89, "unindexed text");
         fixture
@@ -2612,8 +2620,8 @@ mod space_encode_commit {
         assert!(fixture.postings_snapshot().0.is_empty());
         let txn = fixture.db.read_txn().unwrap();
         assert_eq!(
-            crate::verify_lexical_stamp(&txn, &WordAnalyzer { version: 1 }.stamp()),
-            Err(LexicalPostingsError::StampAbsent)
+            crate::tables::lexical_postings::require_lexical_key(&txn),
+            Err(LexicalPostingsError::KeyAbsent)
         );
     }
 

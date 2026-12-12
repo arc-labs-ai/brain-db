@@ -2954,7 +2954,6 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
                     "namespace {NAMESPACE}\ndefine entity_type LogbookEntry {{}}\n"
                 ),
                 dry_run: false,
-                allow_breaking: false,
                 act_as: None,
                 scope: brain_protocol::SchemaScope::Space,
             }),

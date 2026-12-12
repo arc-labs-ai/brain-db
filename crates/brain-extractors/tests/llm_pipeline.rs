@@ -85,7 +85,7 @@ fn ok_response(content: &str, tokens: u64) -> LlmResponse {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
         cost_micro_usd: tokens * 2,
-        model_version: "scripted-mock-v1".into(),
+        model_version: "scripted-mock".into(),
     }
 }
 
@@ -94,7 +94,6 @@ fn ok_response(content: &str, tokens: u64) -> LlmResponse {
 // ---------------------------------------------------------------------------
 
 const EXT_ID_RAW: u32 = 7777;
-const EXT_VERSION: u32 = 1;
 
 fn target() -> ExtractorTarget {
     ExtractorTarget::Entity {
@@ -204,7 +203,6 @@ fn build_extractor(
         ExtractorId::from(EXT_ID_RAW),
         "acme:llm_pipeline_test".into(),
         target(),
-        EXT_VERSION,
         Arc::new(brain_llm::FixedResolver::new(client)),
         "claude-haiku-4-5".into(),
         cache,
@@ -446,7 +444,7 @@ fn response_blob_in_cache_persists_across_extractor_rebuilds() {
     }
     assert_eq!(calls_a.load(Ordering::SeqCst), 1);
 
-    // Round 2: brand-new extractor B (same id + version + model) — must
+    // Round 2: extractor B (same id and model) — must
     // hit the cache row written by A.
     let client_b = Arc::new(ScriptedClient::new(
         "claude-haiku-4-5",
@@ -594,7 +592,6 @@ fn build_extractor_prompt(
         ExtractorId::from(EXT_ID_RAW),
         "acme:llm_pipeline_test".into(),
         target(),
-        EXT_VERSION,
         Arc::new(brain_llm::FixedResolver::new(client)),
         "claude-haiku-4-5".into(),
         cache,

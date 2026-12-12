@@ -355,7 +355,7 @@ pub fn keyed_ops_context_for_tests(
         MetadataDb::open(shard_root.join("metadata.redb"))
             .expect("keyed_ops_context_for_tests: shard store must open"),
     );
-    let (index, hnsw_writer) = brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+    let (index, hnsw_writer) = brain_index::SharedHnsw::new(brain_index::IndexParams::default())
         .expect("keyed_ops_context_for_tests: SharedHnsw::new");
     let stores = keyed_stores_for_tests(shard.clone(), shard_root);
     let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), hnsw_writer));

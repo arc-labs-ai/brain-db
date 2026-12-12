@@ -164,11 +164,7 @@ async fn memories(svc: &mut Client, space: Space) -> Vec<u128> {
 async fn assert_space_not_found(svc: &mut Client, space: Space) {
     match svc.call(list_request(space)).await {
         (_, ResponseBody::Error(error)) => {
-            assert_eq!(
-                error.code,
-                ErrorCodeWire::InvalidArgument as u16,
-                "{error:?}"
-            );
+            assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
             assert!(error.message.starts_with("space not found"), "{error:?}");
         }
         (opcode, body) => panic!("MEMORY_LIST {space:?} answered: opcode={opcode} {body:?}"),

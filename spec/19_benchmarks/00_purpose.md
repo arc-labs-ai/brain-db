@@ -1,6 +1,6 @@
 # 19. Benchmarks + Acceptance Criteria
 
-> **TL;DR.** The acceptance criteria for v1.0. **Every number in this chapter is a target or an acceptance criterion, never a measurement.** No latency percentile anywhere in it has been measured on any path — there is no measured p99 for any Brain operation — and no throughput, resource or recall figure below is an observed result unless the text says so in those words. The v1.0 lock gate is [`06_complete_acceptance.md`](06_complete_acceptance.md), which locks on the **functional** and **operational** criteria and holds the performance criteria advisory. The intended measurement shape is a 70/25/5 workload mix on reference hardware (16-core x86_64, 64 GB RAM, NVMe SSD) at 100K/1M/10M memory scales with cold-start and warm-up phases; the harness that would produce it on that hardware does not ship.
+> **TL;DR.** The acceptance criteria. **Every number in this chapter is a target or an acceptance criterion, never a measurement.** No latency percentile anywhere in it has been measured on any path — there is no measured p99 for any Brain operation — and no throughput, resource or recall figure below is an observed result unless the text says so in those words. The lock gate is [`06_complete_acceptance.md`](06_complete_acceptance.md), which locks on the **functional** and **operational** criteria and holds the performance criteria advisory. The intended measurement shape is a 70/25/5 workload mix on reference hardware (16-core x86_64, 64 GB RAM, NVMe SSD) at 100K/1M/10M memory scales with cold-start and warm-up phases; the harness that would produce it on that hardware does not ship.
 
 > **Reading rule.** A target states what Brain must achieve when someone measures it. Quoting one as a measured, customer-facing number is a misreading this chapter has suffered repeatedly, so each table restates the qualifier at its own head rather than relying on an intro paragraph.
 
@@ -16,9 +16,9 @@
 
 ## What this spec defines
 
-The performance and correctness criteria Brain v1 must meet. Both numerical targets (throughput, latency) and qualitative criteria (correctness, recoverability).
+The performance and correctness criteria Brain must meet. Both numerical targets (throughput, latency) and qualitative criteria (correctness, recoverability).
 
-This document specifies what Brain v1 must do — the criteria for "this is done".
+This document specifies what Brain must do — the criteria for "this is done".
 
 ## What this document covers
 
@@ -46,10 +46,10 @@ This spec sets concrete targets so claims can be checked.
 
 ## 2. The two kinds of criteria
 
-- **MUST**: required for v1 release. Not meeting one of these blocks release.
+- **MUST**: required release. Not meeting one of these blocks release.
 - **SHOULD**: aspirational targets. Should aim for; failing one isn't a release blocker but is a known gap.
 
-## 3. The "v1 scope"
+## 3. Scope
 
 Brain is a single-node server. Clustering and replication are **not shipped and not planned**, so every criterion here is stated for one machine, and there is no second set of criteria waiting on a distributed mode.
 
@@ -142,7 +142,7 @@ Stated as a design goal: if a comparison is published, it reports where Brain is
 
 ## 13. The acceptance "gates"
 
-[`06_complete_acceptance.md`](06_complete_acceptance.md) is the v1.0 gate and is authoritative on which of these block a release. It splits them:
+[`06_complete_acceptance.md`](06_complete_acceptance.md) is the gate and is authoritative on which of these block a release. It splits them:
 
 ```
 LOCK GATES (hardware-independent, run in CI on any box):
@@ -161,7 +161,7 @@ A miss on an advisory criterion is a tuning follow-up. The reason is stated in �
 
 ## 14. The "known limitations" disclosure
 
-Brain v1 does not claim:
+Brain does not claim:
 - Sub-millisecond p99 latency.
 - 100K+ ops/s/shard throughput for a text ENCODE. That path pays one embedder forward pass per request, so its per-shard ceiling is a per-core model-inference rate.
 - Cross-shard transactions.
@@ -187,15 +187,13 @@ Benchmarks aren't just for release. In production:
 
 Production should match benchmark performance, modulo workload differences.
 
-## 17. The "what counts as v1"
+## 17. Release requirements
 
-V1 is:
+Release scope includes
 - Single-node.
 - The five cognitive primitives — `ENCODE`, `RECALL`, `PLAN`, `REASON`, `FORGET`.
 - All documented features.
 - The functional and operational lock gates of [`06_complete_acceptance.md`](06_complete_acceptance.md), passing.
-
-Anything beyond is v1.x.
 
 ---
 

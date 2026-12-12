@@ -18,7 +18,7 @@ use brain_metadata::{
 };
 use brain_ops::{
     dispatch,
-    handlers::txn::{begin_scoped, handle_txn_begin, TxnAuthority, TxnStore},
+    handlers::txn::{begin_scoped, TxnAuthority, TxnStore},
     link::{handle_link, handle_unlink},
     test_support::run_in_glommio,
     ErrorCode, NativeSingleOperation, OpError, OpsContext, RequestCaller,
@@ -362,23 +362,35 @@ fn transaction_link_and_unlink_require_an_exact_reader() {
         let fix = Fixture::new();
         let txn_id = [6; 16];
         let connection_id = [7; 16];
-        let ctx = fix
-            .published
-            .context_for(fix.space)
-            .clone()
-            .with_txn_store(Arc::new(TxnStore::default()))
-            .with_caller_connection_id(connection_id);
-        handle_txn_begin(
+        let caller = fix.caller();
+        let authority = TxnAuthority::new(
+            fix.published.read(fix.space).identity(),
+            fix.published.namespace(),
+            fix.space,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            connection_id,
+        )
+        .unwrap();
+        let store = Arc::new(TxnStore::default());
+        begin_scoped(
             TxnBeginRequest {
                 txn_id,
                 timeout_seconds: 60,
                 act_as: None,
             },
-            connection_id,
-            &ctx,
+            authority.clone(),
+            &store,
         )
-        .await
         .unwrap();
+        let ctx = fix
+            .published
+            .context_for(fix.space)
+            .clone()
+            .with_txn_store(store)
+            .with_caller_connection_id(connection_id)
+            .with_transaction_authority(authority);
 
         let mut link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
         link.txn_id = Some(txn_id);

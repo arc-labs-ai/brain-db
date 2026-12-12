@@ -364,8 +364,7 @@ pub struct RelationTombstoneResponse {
     pub tombstoned_at_unix_nanos: u64,
 }
 
-/// Reply to `RELATION_LIST_FROM` (`0x01D4`) — single-frame snapshot
-/// in v1 (cursor pagination + true streaming is a follow-up).
+/// Single-frame reply to `RELATION_LIST_FROM` (`0x01D4`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationListFromResponseFrame {
     pub items: Vec<RelationView>,

@@ -1,4 +1,4 @@
-//! Frame envelope: the 32-byte [`Header`] together with its raw payload bytes.
+//! Frame envelope: the 31-byte [`Header`] together with its raw payload bytes.
 //!
 //! This module gives the wire-protocol codec for a single frame. It does NOT
 //! interpret the payload — that's the job of higher layers (CBOR decoders for
@@ -237,23 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_bad_version() {
-        let mut bytes = sample_frame().encode();
-        bytes[4] = 99;
-        assert!(matches!(
-            Frame::decode(&bytes),
-            Err(ProtocolError::BadVersion {
-                got: 99,
-                expected: 1
-            })
-        ));
-    }
-
-    #[test]
     fn decode_rejects_bad_header_crc() {
         let mut bytes = sample_frame().encode();
-        // Flip a bit inside the header CRC field (offsets 8..12).
-        bytes[8] ^= 0xFF;
+        // Flip a bit inside the header CRC field (offsets 7..11).
+        bytes[7] ^= 0xFF;
         assert!(matches!(
             Frame::decode(&bytes),
             Err(ProtocolError::BadHeaderCrc)
@@ -263,7 +250,7 @@ mod tests {
     #[test]
     fn decode_rejects_bad_payload_crc() {
         let mut bytes = sample_frame().encode();
-        // Flip a payload byte (after the 32-byte header) without touching
+        // Flip a payload byte (after the 31-byte header) without touching
         // any header field; the header CRC remains valid.
         bytes[HEADER_SIZE] ^= 0xFF;
         assert!(matches!(
@@ -275,13 +262,13 @@ mod tests {
     #[test]
     fn decode_rejects_truncated_header() {
         let bytes = sample_frame().encode();
-        let truncated = &bytes[..10];
+        let truncated = &bytes[..HEADER_SIZE - 1];
         assert!(matches!(
             Frame::decode(truncated),
             Err(ProtocolError::Truncated {
-                have: 10,
+                have,
                 need: HEADER_SIZE
-            })
+            }) if have == HEADER_SIZE - 1
         ));
     }
 

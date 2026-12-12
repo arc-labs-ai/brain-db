@@ -92,7 +92,7 @@ pub fn recompute_confidence_from_evidence(
             &entries,
             now_unix_nanos,
             stmt.kind,
-            &brain_core::ConfidenceConfig::default_v1(),
+            &brain_core::ConfidenceConfig::standard(),
         );
     }
     Ok(())

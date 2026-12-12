@@ -39,7 +39,7 @@ Brain runs the embedding model itself (BGE-small via candle, 384-dim). Clients s
 
 Every write goes to the per-shard write-ahead log, durable before the wire ack returns. Durability is `write_at` + `fdatasync`, both through io_uring on the shard's own executor, with group commit batching concurrent appends into one flush. Single-writer-per-shard discipline eliminates write-side locking. CRC32C on every WAL record and arena slot — reads verify, mismatches halt. A failed flush is sticky for the process lifetime: every in-flight and subsequent append fails until the shard restarts.
 
-**What it costs.** No multi-master writes. Brain doesn't support multi-region active-active in v1 (deferred to a future major version if needed). Writes are bounded by fsync latency on the per-shard volume.
+**What it costs.** No multi-master writes. Brain doesn't support multi-region active-active (deferred to a future major version if needed). Writes are bounded by fsync latency on the per-shard volume.
 
 **What it buys.** No "eventually consistent" cliff edges. A successful ack means the write is durable. Recovery is replay from the WAL — deterministic and observable. No silent corruption: every CRC failure halts and alerts; the system never returns wrong data.
 
@@ -166,7 +166,7 @@ The patterns below are the ones with the clearest fit. The design wedges above c
 
 **What it enables.** Big tenants scale horizontally instead of being capped at single-shard throughput. Replication closes the data-loss window when a node fails (today: single-replica per shard, restore from snapshot).
 
-**Deferred because.** Brain shards by fixed `hash(space_id) mod N`. A tenant accumulating 100× more memories than peers stays on one shard. Switching to range-based sharding requires a range descriptor table, per-range Raft groups, a rebalancer, and a cluster control plane — all out of scope for v1.
+**Deferred because.** Brain shards by fixed `hash(space_id) mod N`. A tenant accumulating 100× more memories than peers stays on one shard. Switching to range-based sharding requires a range descriptor table, per-range Raft groups, a rebalancer, and a cluster control plane — all out of scope.
 
 **Path.** Range-based sharding behind range descriptors, Raft per range, a rebalancer that responds to size and load metrics. Major release; gated by a customer hitting the single-shard ceiling, not by an internal target.
 

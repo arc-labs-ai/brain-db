@@ -131,7 +131,7 @@ fn fresh_db() -> (TempDir, MetadataDb) {
 
 fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
     Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
     ))
 }
 

@@ -72,9 +72,6 @@ use brain_protocol::{
 
 use crate::error::OpError;
 
-/// Cursor wire-format version. A mismatch means the cursor is stale.
-const CURSOR_VERSION: u8 = 1;
-
 /// Which walk a cursor resumes.
 ///
 /// The statement spine cannot reach an entity that is not a statement
@@ -106,10 +103,10 @@ const ENTITY_KEY_LEN: usize = 4 + 16 + 4 + 16;
 /// + kind(1) + predicate(4) + is_current(1) + statement_id(16)`.
 const STMT_KEY_LEN: usize = 4 + 16 + 16 + 1 + 4 + 1 + 16;
 
-/// `[version(1)][flags(1)][phase(1)][key(58 | 40)]`.
-const CURSOR_LEN: usize = 1 + 1 + 1 + STMT_KEY_LEN;
+/// `[flags(1)][phase(1)][key(58 | 40)]`.
+const CURSOR_LEN: usize = 1 + 1 + STMT_KEY_LEN;
 /// The same, for an entity-phase cursor.
-const ENTITY_CURSOR_LEN: usize = 1 + 1 + 1 + ENTITY_KEY_LEN;
+const ENTITY_CURSOR_LEN: usize = 1 + 1 + ENTITY_KEY_LEN;
 
 /// Max statements consumed off the spine per page. The wire caps `limit` at
 /// this too; nodes/edges per page are bounded by it via the traversal.
@@ -886,7 +883,6 @@ fn bytes_to_entity_key(b: &[u8]) -> Option<ByTypeKey> {
 
 fn encode_cursor(flags: u8, phase: &Phase) -> Vec<u8> {
     let mut out = Vec::with_capacity(CURSOR_LEN);
-    out.push(CURSOR_VERSION);
     out.push(flags);
     match phase {
         Phase::Statements(key) => {
@@ -908,14 +904,12 @@ fn encode_cursor(flags: u8, phase: &Phase) -> Vec<u8> {
 ///
 /// Without this a forged cursor carrying `ns=0/space=0` would set the scan
 /// floor below the caller's range and walk statements belonging to tenants
-/// sorting beneath it — a cross-tenant read. The version/flags checks stay:
-/// a cursor that survives them but points at another tenant is rejected as
-/// out-of-tenant, not silently honoured.
+/// sorting beneath it — a cross-tenant read.
 fn decode_cursor(cursor: &[u8], flags: u8, scope: RowScope) -> Result<Phase, OpError> {
     let stale = || OpError::InvalidRequest("stale_cursor: layer toggles changed".into());
-    // Version, flags and phase are checked before any key is read, so a
+    // Flags and phase are checked before any key is read, so a
     // cursor minted for a different export shape never reaches the decoders.
-    if cursor.len() < 3 || cursor[0] != CURSOR_VERSION || cursor[1] != flags {
+    if cursor.len() < 2 || cursor[0] != flags {
         return Err(stale());
     }
     let out_of_tenant =
@@ -924,12 +918,12 @@ fn decode_cursor(cursor: &[u8], flags: u8, scope: RowScope) -> Result<Phase, OpE
     // tenant the same way: a cursor naming another one is refused rather than
     // used as a scan floor. Without this a forged cursor sorting below the
     // caller's range would widen the scan onto a neighbour's rows.
-    match cursor[2] {
+    match cursor[1] {
         PHASE_STATEMENTS => {
             if cursor.len() != CURSOR_LEN {
                 return Err(stale());
             }
-            let key = bytes_to_key(&cursor[3..]).ok_or_else(stale)?;
+            let key = bytes_to_key(&cursor[2..]).ok_or_else(stale)?;
             let (ns, ag, ..) = key;
             if ns != scope.namespace_id || ag != scope.space_id_bytes {
                 return Err(out_of_tenant());
@@ -940,7 +934,7 @@ fn decode_cursor(cursor: &[u8], flags: u8, scope: RowScope) -> Result<Phase, OpE
             if cursor.len() != ENTITY_CURSOR_LEN {
                 return Err(stale());
             }
-            let key = bytes_to_entity_key(&cursor[3..]).ok_or_else(stale)?;
+            let key = bytes_to_entity_key(&cursor[2..]).ok_or_else(stale)?;
             let (ns, ag, ..) = key;
             if ns != scope.namespace_id || ag != scope.space_id_bytes {
                 return Err(out_of_tenant());
@@ -1199,11 +1193,9 @@ mod tests {
     }
 
     #[test]
-    fn cursor_rejects_wrong_version_and_length() {
-        let mut cur = encode_cursor(0, &Phase::Statements(key()));
+    fn cursor_rejects_truncated_key() {
+        let cur = encode_cursor(0, &Phase::Statements(key()));
         assert!(decode_cursor(&cur[..CURSOR_LEN - 1], 0, caller_scope()).is_err());
-        cur[0] = CURSOR_VERSION.wrapping_add(1);
-        assert!(decode_cursor(&cur, 0, caller_scope()).is_err());
     }
 
     /// A cursor is bound to the tenant that minted it. Replaying one against a
@@ -1228,17 +1220,14 @@ mod tests {
     /// The specific leak path: a forged cursor claiming the reserved
     /// `ns=0/space=0` scope (which sorts below every real tenant) must be
     /// rejected for any real caller, so it can never become a scan floor that
-    /// walks a neighbour's statements. This is the failure branch the
-    /// length/version/flags checks let through before the tenant bind.
+    /// walks a neighbour's statements.
     #[test]
     fn forged_zero_scope_cursor_rejected_for_real_caller() {
-        // A well-formed cursor (correct len, version, flags) whose embedded
-        // key names the reserved zero scope rather than the caller's.
+        // The key names the reserved zero scope.
         let forged_key: StmtKey = (0, [0u8; 16], [0u8; 16], 0, 0, 1, [0u8; 16]);
         let cur = encode_cursor(0, &Phase::Statements(forged_key));
         assert_eq!(cur.len(), CURSOR_LEN);
-        assert_eq!(cur[0], CURSOR_VERSION);
-        assert_eq!(cur[1], 0);
+        assert_eq!(cur[0], 0);
         // Rejected loudly for a real tenant rather than used as the floor.
         let err = decode_cursor(&cur, 0, caller_scope()).unwrap_err();
         assert!(matches!(err, OpError::InvalidRequest(_)));
@@ -1254,14 +1243,14 @@ mod tests {
     fn entity_cursor_round_trips_and_is_its_own_phase() {
         let cur = encode_cursor(0, &Phase::Entities(entity_key()));
         assert_eq!(cur.len(), ENTITY_CURSOR_LEN);
-        assert_eq!(cur[2], PHASE_ENTITIES);
+        assert_eq!(cur[1], PHASE_ENTITIES);
         assert_eq!(
             decode_cursor(&cur, 0, caller_scope()).unwrap(),
             Phase::Entities(entity_key())
         );
 
         let stmt = encode_cursor(0, &Phase::Statements(key()));
-        assert_eq!(stmt[2], PHASE_STATEMENTS);
+        assert_eq!(stmt[1], PHASE_STATEMENTS);
         assert_ne!(stmt.len(), cur.len());
     }
 
@@ -1284,22 +1273,11 @@ mod tests {
         ));
     }
 
-    /// A cursor minted before the entity phase existed names a position in a
-    /// walk that no longer has that shape. It is refused as stale so the
-    /// export restarts, rather than being read as a phase byte plus a short
-    /// key.
-    #[test]
-    fn a_previous_version_cursor_is_stale() {
-        let mut old = vec![1u8, 0u8];
-        old.extend_from_slice(&key_to_bytes(&key()));
-        assert!(decode_cursor(&old, 0, caller_scope()).is_err());
-    }
-
     /// An unknown phase byte is refused rather than defaulted to a walk.
     #[test]
     fn an_unknown_phase_is_stale() {
         let mut cur = encode_cursor(0, &Phase::Statements(key()));
-        cur[2] = 9;
+        cur[1] = 9;
         assert!(decode_cursor(&cur, 0, caller_scope()).is_err());
     }
 
@@ -1358,8 +1336,7 @@ mod tests {
     }
 
     /// The three node kinds this export emits each name a `GraphNodeKindWire`
-    /// variant and are distinct. A byte this build cannot name decodes as
-    /// `Unknown`, which a node the server itself produced must never be.
+    /// variant and are distinct.
     #[test]
     fn exported_node_kinds_are_named_wire_variants() {
         let kinds = [
@@ -1371,7 +1348,6 @@ mod tests {
         for k in kinds {
             let byte = k as u8;
             assert!(seen.insert(byte), "{k:?} duplicate wire byte {byte}");
-            assert_ne!(k, GraphNodeKindWire::Unknown);
         }
         assert_eq!(seen.len(), 3);
     }

@@ -1,6 +1,6 @@
 # 15. Background Workers
 
-> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 32** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, space graph warming, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, embedder-cache eviction, snapshot — twelve), **write derivation** (auto-edge, temporal-edge, extractor, causal-edge — four), typed-graph maintenance (statement embed, forget cascade, schema migration, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, entity collection, predicate GC, statement reclaim, stale-extraction detector — eleven), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper, frame reclamation, residency — five). HyPE runs inside the extractor worker's cycle. Entity GC, predicate GC, statement reclaim, the supersession sweeper and residency are off by default. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
+> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 30** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, space graph warming, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, embedder-cache eviction, snapshot — twelve), **write derivation** (auto-edge, temporal-edge, extractor, causal-edge — four), typed-graph maintenance (statement embed, forget cascade, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, entity collection, predicate GC, statement reclaim — nine), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper, frame reclamation, residency — five). HyPE runs inside the extractor worker's cycle. Entity GC, predicate GC, statement reclaim, the supersession sweeper and residency are off by default. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
 >
 > **No worker removes a memory.** Nothing in the engine evicts: decay only lowers a salience number and clamps at a floor, and consolidation only skips rows already tombstoned. Removal is always explicit — `forget` tombstones, slot reclamation retires the slot after the grace window, and slot ids are retired rather than recycled.
 
@@ -55,7 +55,6 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 |---|---|
 | Statement embed | drains the statement embed queue into the statement HNSW — without it that corpus stays empty and statement retrieval degenerates to BM25 + graph |
 | FORGET cascade | tears down a tombstoned memory's backing graph rows |
-| Schema migration | re-validates and migrates rows after a schema change |
 | Supersession sweeper *(off by default)* | settles supersession chains |
 | Confidence sweep | re-aggregates stored statement confidence (noisy-OR with kind decay) so aged evidence stops over-ranking |
 | Ambiguity resolver | re-checks `[0.7, 0.78)`-band merge proposals as the entity index grows; promotes, rejects, or expires them |
@@ -63,7 +62,6 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 | Entity collection | collects expired archived entity data and runs the erasure collection pass |
 | Predicate GC *(off by default)* | reclaims coined (`ImplicitFromWrite`) predicates no live statement references |
 | Statement reclaim *(off by default)* | physically deletes retracted statement rows after the grace window |
-| Stale-extraction detector | flags extractions left incomplete |
 
 **Operator-triggered and housekeeping:** backfill (§"Backfill runs"), audit-log sweeper, LLM-cache sweeper, frame reclamation, residency *(off by default)*.
 
@@ -248,13 +246,11 @@ shared I/O budget no single worker can monopolize.
 | **Supersession sweeper** | periodic (daily; off by default, and a zero retention sweeps nothing even when on) | none |
 | **Confidence sweep** | periodic (1 h) | none |
 | **LLM cache sweeper** | periodic (1 h) | none |
-| **Schema migration** | on schema update | none |
 | **Entity GC** | periodic (daily; off by default) | none |
 | **Predicate GC** | periodic (daily; off by default) | none |
 | **Statement reclaim** | periodic (daily; off by default) | none |
 | **Ambiguity resolver** | periodic (1 h) | none |
 | **Audit log sweeper** | periodic (daily) | none |
-| **Stale-extraction detector** | periodic (hourly) | none |
 
 **There is no separate entity-resolver, entity-embedding or tantivy-indexer worker.** Resolution runs inside the extractor's own pipeline, against the resolver gauntlet; entity vectors are written by the same path that creates the entity; and text indexing is a dispatcher on the write path with its own group-commit cadence (`tantivy_commit_n` / `tantivy_commit_ms`), not a scheduled worker. Entity merge is a synchronous admin operation, not a worker at all.
 
@@ -262,8 +258,8 @@ The **drop counters are the ones that matter**. An enqueue dropped because a cha
 
 Detailed mechanics:
 
-- The **extractor pipeline**, the **statement embed worker**, and the **state-carrying workers** (backfill, FORGET cascade, schema migration) are documented in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md).
-- The **periodic typed-graph sweepers** (supersession sweeper, audit log sweeper, LLM cache sweeper, stale-extraction detector, entity GC, confidence sweep) are documented in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md) under "Sweeper workers". [`./03_substrate_sweepers.md`](./03_substrate_sweepers.md) covers the three *substrate* sweepers — idempotency cleanup, slot reclamation and WAL retention.
+- The **extractor pipeline**, the **statement embed worker**, and the **state-carrying workers** (backfill, FORGET cascade) are documented in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md).
+- The **periodic typed-graph sweepers** (supersession sweeper, audit log sweeper, LLM cache sweeper, entity GC, confidence sweep) are documented in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md) under "Sweeper workers". [`./03_substrate_sweepers.md`](./03_substrate_sweepers.md) covers the three *substrate* sweepers — idempotency cleanup, slot reclamation and WAL retention.
 - The **ambiguity resolver** is specified with the resolver it serves, in [`../11_extractors/03_resolver.md`](../11_extractors/03_resolver.md); its cadence and knobs are in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md) §"Sweeper configuration summary".
 
 ### 15.2. Pattern extractor

@@ -132,7 +132,7 @@ The dangerous case is a change that happens **while a process runs**: the probe 
 
 **Operator action.** Point the deployment back at an endpoint serving the space it bound, or re-ingest into a fresh data set. A deployment whose endpoint may be repointed under it should prefer a host it controls.
 
-## 11. Changing the model without migrating
+## 11. Embedding binding mismatch
 
 **Failure mode.** The operator points `[embedder]` at an endpoint serving another model on a populated deployment.
 
@@ -140,7 +140,7 @@ The dangerous case is a change that happens **while a process runs**: the probe 
 
 **Response.** Were vectors from a second model to reach the store anyway, the shard would start and keep serving reads, lexical recall and the graph lanes; every vector-bearing write would be refused with `WriterError::InvalidRequest` before the WAL append, and every semantic query with `EmbedderFingerprintMismatch`, so RECALL fuses its remaining lanes and reports the semantic lane as failed rather than ranking cross-geometry scores. Shard spawn logs the mismatch at `ERROR`, naming both ([`05_fingerprinting.md`](05_fingerprinting.md) §6). No metric carries a fingerprint distribution — there are no embedder metric series at all.
 
-**Operator action.** There is no migration to run ([`06_migration.md`](06_migration.md)). Point the deployment back at an endpoint serving the space it bound — writes and semantic recall resume on restart — or re-ingest the corpus into a fresh data set under the new one.
+**Operator action.** Restore the bound endpoint, or [reset and ingest](06_model_cutover.md) for the target model.
 
 ## 12. The width answered is not the width asked for
 

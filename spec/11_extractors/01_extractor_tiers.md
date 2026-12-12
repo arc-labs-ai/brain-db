@@ -21,7 +21,6 @@ pub struct PatternExtractor {
     id: ExtractorId,
     name: String,                 // qname, e.g. "acme:person_mentions"
     target: ExtractorTarget,      // Entity / Statement / Relation / EntityOrStatement
-    extractor_version: u32,
     patterns: Vec<CompiledRegex>,
     confidence: f32,              // fixed per-match value
 }
@@ -134,7 +133,7 @@ node. Statement and relation targets are unaffected — a temporal object stays
 text.
 
 `ExtractedItem` is the sum type carrying any of the above, each variant with its
-own `extractor_id` and `extractor_version` provenance.
+own `extractor_id` provenance.
 
 ### 5. Confidence
 
@@ -152,11 +151,7 @@ Pattern execution is bit-deterministic given:
 - The same `mem.text` bytes.
 - The same source-order of patterns.
 
-The `regex` crate version is pinned at the workspace level (see
-[`../09_indexing/`](../09_indexing/00_purpose.md) prior pin practice).
-Upgrading the crate is a versioned event: every extractor that
-relies on a particular regex feature gets a `schema_version` bump
-on rebuild.
+The workspace pins the `regex` dependency.
 
 ### 7. Errors
 
@@ -242,10 +237,7 @@ The classifier MUST be bit-deterministic across runs of the same binary:
 | Math library | Pinned (candle, at the workspace version). |
 | Weight format | Q8_0. |
 
-Changing the model is an `extractor_version` bump, which is a component of the
-LLM cache key and is recorded on every audit row written after it — which is
-what lets the stale-extraction detector find rows produced by an older version
-(see [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md)).
+The cache key binds the model identity.
 
 ### 12. Classifier startup and configuration
 
@@ -377,7 +369,6 @@ pub struct LlmExtractor {
     id: ExtractorId,
     name: String,
     target: ExtractorTarget,
-    extractor_version: u32,
     confidence_threshold: f32,
     cache_ttl: Duration,
     /// `None` on a degraded extractor, which carries only `degraded_reason`.
@@ -421,13 +412,13 @@ pub trait LlmClient: Send + Sync {
 
 `LlmCacheDb` is the file-per-shard cache from
 [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md)
-§ 16.3, keyed by the **five**-component tuple `(input_hash, extractor_id,
-extractor_version, model_id, credential_scope)` — §20 has the components and
+§ 16.3, keyed by the **four**-component tuple `(input_hash, extractor_id,
+model_id, credential_scope)` — §20 has the components and
 why each one is there. The wiring just reads and writes through it.
 
 ### 19. Provider routing
 
-Two transports ship in v1:
+Two transports ship:
 - `AnthropicClient` (claude-* models).
 - `OpenAIClient` (gpt-*, o1-*, o3-*), with JSON-schema structured output mode.
 
@@ -470,12 +461,12 @@ Some models also refuse an explicitly-set `temperature`. The tier retries once w
 
 Provider completions run on a Tokio runtime, **not** on the shard executor. The shard's executor is a thread-per-core Glommio runtime with no business blocking on a multi-second HTTP round trip.
 
-Local LLM backends (llama.cpp / vLLM) are post-v1.
+Local LLM backends (llama.cpp / vLLM) are outside this scope.
 
 ### 20. Cache integration
 
 ```text
-LlmCacheKey = (input_hash, extractor_id, extractor_version, model_id, credential_scope)
+LlmCacheKey = (input_hash, extractor_id, model_id, credential_scope)
 ```
 
 **`input_hash` here is not a hash of the memory text.** It is
@@ -502,7 +493,7 @@ The credential scope is what keeps one tenant's paid completion from being serve
 
 ```text
 1. Build LlmCacheKey with cache_input_hash(ctx, memory) as its
-   input component (see above), plus id, extractor_version,
+   input component (see above), plus id,
    model_id_hash and credential_scope.
 2. cache.get(key):
    - Some(row) → decode `response_blob` per response_schema;
@@ -924,5 +915,5 @@ Cost: typically one Claude Haiku call per Tier 2 hit. Cache hits on the role + s
 - Adaptive rate-limit retry (currently `Failure` on 429).
 - Proper tokenizer integration for the projected-spend figure
   (`approx_input_tokens` uses `chars / 4`).
-- Local LLM backends (post-v1).
+- Local LLM backends.
 - `STATEMENT_ADD_EVIDENCE` for richer per-call confidence.

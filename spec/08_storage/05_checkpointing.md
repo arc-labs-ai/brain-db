@@ -24,7 +24,6 @@ pub struct CheckpointMeta {
     pub checkpoint_id: u64,                   // monotonic counter
     pub durable_lsn: u64,                     // highest contiguous prefix accounted for in metadata
     pub arena_capacity_at_checkpoint: u64,
-    pub metadata_version_at_checkpoint: u64,
     pub started_at_unix_nanos: u64,
     pub completed_at_unix_nanos: u64,
 }

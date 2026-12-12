@@ -17,9 +17,7 @@
 //!   `WriterPermits::total()` across the process.
 //! - Group-commit on N=256 writes OR T=1 s, both overridable through
 //!   the `[index]` config keys `tantivy_commit_n` / `tantivy_commit_ms`.
-//! - Stamp the brain schema-version payload on
-//!   every commit so subsequent opens see a current
-//!   version.
+//! - Record the stemming language in every commit payload.
 //! - Retry once on commit failure, then escalate to shard-fatal
 //!   — text indexing is correctness, not best-effort.
 //! - Erase a deleted space by closing its writer and removing its index
@@ -202,7 +200,7 @@ pub const DEFAULT_COMMIT_N: usize = 256;
 pub const DEFAULT_COMMIT_MS: u64 = 1000;
 
 /// Commit cadence config. Built from `[index]` config at shard
-/// startup via [`CommitPolicy::new`]; hot-reload is post-v1.
+/// startup via [`CommitPolicy::new`].
 #[derive(Debug, Clone, Copy)]
 pub struct CommitPolicy {
     pub n_writes: usize,

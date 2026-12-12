@@ -54,7 +54,7 @@ use brain_storage::wal::payload::{
 use brain_storage::SpaceIdentity;
 
 const BODY_SCHEMA: u8 = 2;
-const SPELLINGS_PURPOSE: &str = "brain:space-edit-spellings:v1";
+const SPELLINGS_PURPOSE: &str = "brain:space-edit-spellings";
 const SEALED_SUBJECT: u8 = 0;
 const SEALED_SPACE: u8 = 1;
 

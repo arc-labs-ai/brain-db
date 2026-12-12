@@ -1,8 +1,7 @@
 //! Memory embeddings live only in their space's sealed vector frames.
 //!
-//! Rows written before frames have no pointers and their vectors are unreachable.
-//! There is no backward compatibility; local stores must be rebuilt. Destroying a
-//! subject key makes that subject's vectors unreadable. Frame bytes remain until compaction.
+//! Destroying a subject key makes that subject's vectors unreadable.
+//! Frame bytes remain until compaction.
 
 use brain_core::{MemoryId, NamespaceId, VECTOR_DIM};
 use std::collections::HashMap;

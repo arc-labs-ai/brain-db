@@ -35,7 +35,7 @@
 //! ## Backpressure and failure
 //!
 //! - Full channel: writer drops the enqueue with a warn (encode never
-//!   fails). Backfill is the recovery path (post-v1 admin op).
+//!   fails). Backfill is the recovery path.
 //! - Per-memory apply and gate failures use bounded, widening retries;
 //!   deterministic failures and exhausted retries receive a durable
 //!   terminal failure audit and leave the extraction queue.
@@ -3736,7 +3736,7 @@ where
 }
 
 /// Per-call audit facts for one tier of a pipeline run: which extractor
-/// produced the tier's recorded outcome, its version, the precise
+/// produced the tier's recorded outcome, the precise
 /// [`extraction_status`] byte, and any non-success reason. Captured
 /// alongside the coarse `tier_status` byte so `run_apply_body` can emit
 /// one historical [`ExtractionAudit`] row per extractor that actually ran
@@ -3745,7 +3745,6 @@ where
 #[derive(Clone)]
 struct TierAudit {
     extractor_id: u32,
-    extractor_version: u32,
     /// One of [`extraction_status`] bytes; == `ExtractionStatus::as_u8()`.
     status: u8,
     /// `result.status_reason`; empty on Success.
@@ -4210,7 +4209,6 @@ async fn run_tier_into(
 
     for (extractor, results) in tier_exts.iter().zip(batches) {
         let ext_id = extractor.id().raw();
-        let ext_version = extractor.extractor_version();
         debug_assert_eq!(results.len(), mems.len());
         for (i, row) in results.into_iter().enumerate() {
             let result = match row {
@@ -4279,14 +4277,7 @@ async fn run_tier_into(
                     }
                 },
             };
-            fold_tier_result(
-                &mut outcomes[i],
-                result,
-                tier_kind,
-                mems[i].id,
-                ext_id,
-                ext_version,
-            );
+            fold_tier_result(&mut outcomes[i], result, tier_kind, mems[i].id, ext_id);
         }
     }
 }
@@ -4380,7 +4371,6 @@ fn fold_tier_result(
     tier_kind: brain_core::ExtractorKind,
     memory_id: MemoryId,
     ext_id: u32,
-    ext_version: u32,
 ) {
     use brain_core::ExtractorKind;
     let outcome_byte = tier_outcome_for(&result);
@@ -4416,7 +4406,6 @@ fn fold_tier_result(
         // rather than collapsing to the coarse tier byte.
         let tier_audit = TierAudit {
             extractor_id: ext_id,
-            extractor_version: ext_version,
             status: result.status.as_u8(),
             reason: result.status_reason.clone(),
         };
@@ -4513,7 +4502,6 @@ async fn run_llm_tier_into(
     for ext in llm_exts {
         let ext_ns = ext.namespace();
         let ext_id = ext.id().raw();
-        let ext_version = ext.extractor_version();
         // Build this extractor's sub-batch: the memories it is effective
         // for (namespace rule) AND whose ENCODE trigger fires. Running a
         // per-extractor sub-batch preserves the concurrent-fan-out of
@@ -4546,7 +4534,6 @@ async fn run_llm_tier_into(
                         outcomes[i].llm = tier_status::SKIPPED;
                         outcomes[i].llm_audit = Some(TierAudit {
                             extractor_id: ext_id,
-                            extractor_version: ext_version,
                             status: extraction_status::SKIPPED_FILTER,
                             reason: "encode trigger where-clause did not match".to_string(),
                         });
@@ -4579,7 +4566,6 @@ async fn run_llm_tier_into(
                 ExtractorKind::Llm,
                 mems[i].id,
                 ext_id,
-                ext_version,
             );
         }
     }
@@ -4943,7 +4929,6 @@ fn emit_per_call_extraction_audit(
                 AuditId::new(),
                 memory_id,
                 t.extractor_id,
-                t.extractor_version,
                 1,
                 now,
                 now,
@@ -4955,7 +4940,6 @@ fn emit_per_call_extraction_audit(
                 AuditId::new(),
                 memory_id,
                 t.extractor_id,
-                t.extractor_version,
                 1,
                 now,
                 now,
@@ -8254,7 +8238,6 @@ mod object_normalize_tests {
             object_text: Some(object.into()),
             confidence,
             extractor_id: 7,
-            extractor_version: 1,
             is_stateful: false,
             subject_is_memory: false,
             object_is_entity,
@@ -8376,7 +8359,6 @@ mod object_normalize_tests {
             end: 8,
             confidence: 0.9,
             extractor_id: 7,
-            extractor_version: 1,
         })];
         let out = normalize_statement_items(&items, &metrics);
         assert_eq!(out, items);
@@ -8401,7 +8383,6 @@ mod object_normalize_tests {
             end: 1,
             confidence: conf,
             extractor_id: 0,
-            extractor_version: 1,
         }
     }
 
@@ -9268,10 +9249,6 @@ mod tests {
             &self.name
         }
 
-        fn extractor_version(&self) -> u32 {
-            1
-        }
-
         fn run<'a>(
             &'a self,
             ctx: &'a super::ExtractionContext<'a>,
@@ -9290,7 +9267,6 @@ mod tests {
                 end: 0,
                 confidence: 0.9,
                 extractor_id: self.id.raw(),
-                extractor_version: 1,
             });
             Box::pin(async move {
                 seen.lock().unwrap().push(rec);
@@ -10012,7 +9988,6 @@ mod tests {
             end: 5,
             confidence: 0.9,
             extractor_id: 1,
-            extractor_version: 1,
         });
         // Extractor A: success with one item.
         fold_tier_result(
@@ -10020,7 +9995,6 @@ mod tests {
             ExtractionResult::success(vec![item], 0, 0),
             ExtractorKind::Pattern,
             mem_id,
-            1,
             1,
         );
         assert_eq!(slot.pattern, tier_status::RAN);
@@ -10031,7 +10005,6 @@ mod tests {
             ExtractionResult::skipped(ExtractionStatus::SkippedFilter, "where-clause", 0),
             ExtractorKind::Pattern,
             mem_id,
-            1,
             1,
         );
 
@@ -10064,7 +10037,6 @@ mod tests {
             ExtractorKind::Classifier,
             mem_id,
             1,
-            1,
         );
         assert_eq!(slot.classifier, tier_status::SKIPPED);
 
@@ -10073,7 +10045,6 @@ mod tests {
             ExtractionResult::success(Vec::new(), 0, 0),
             ExtractorKind::Classifier,
             mem_id,
-            1,
             1,
         );
         assert_eq!(
@@ -10478,7 +10449,6 @@ mod tests {
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
-            1,
             0.5,
             model.clone(),
             Arc::new(vec!["brain:Person".into()]),
@@ -10549,7 +10519,6 @@ mod tests {
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
-            1,
             0.5,
             model.clone(),
             Arc::new(vec!["brain:Person".into()]),
@@ -10629,9 +10598,6 @@ mod tests {
             fn name(&self) -> &str {
                 &self.name
             }
-            fn extractor_version(&self) -> u32 {
-                1
-            }
             fn run<'a>(
                 &'a self,
                 _ctx: &'a ExtractionContext<'a>,
@@ -10646,7 +10612,6 @@ mod tests {
                             end: 10,
                             confidence: 0.95,
                             extractor_id: 7,
-                            extractor_version: 1,
                         }),
                         TestExtractedItem::EntityMention(TestEntityMention {
                             entity_type_qname: "brain:Organization".into(),
@@ -10655,7 +10620,6 @@ mod tests {
                             end: 29,
                             confidence: 0.93,
                             extractor_id: 7,
-                            extractor_version: 1,
                         }),
                     ];
                     ExtractionResult::success(items, 0, 0)
@@ -10680,9 +10644,6 @@ mod tests {
             }
             fn name(&self) -> &str {
                 &self.name
-            }
-            fn extractor_version(&self) -> u32 {
-                1
             }
             fn run<'a>(
                 &'a self,
@@ -10838,9 +10799,6 @@ mod tests {
             fn name(&self) -> &str {
                 &self.name
             }
-            fn extractor_version(&self) -> u32 {
-                1
-            }
             fn run<'a>(
                 &'a self,
                 _ctx: &'a ExtractionContext<'a>,
@@ -10984,7 +10942,6 @@ mod tests {
                 end: text.chars().count(),
                 confidence: 0.95,
                 extractor_id: 2,
-                extractor_version: 1,
             })
         };
         PipelineOutcome {
@@ -11005,7 +10962,6 @@ mod tests {
                     object_text: Some(whom.into()),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                     is_stateful: false,
                     object_is_entity: false,
                     event_at_unix_nanos: None,
@@ -11395,7 +11351,6 @@ mod tests {
                 end: text.chars().count(),
                 confidence: 0.95,
                 extractor_id: 2,
-                extractor_version: 1,
             })
         };
         let outcome = PipelineOutcome {
@@ -11422,7 +11377,6 @@ mod tests {
                     object_text: Some("Dana".into()),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                     is_stateful: false,
                     object_is_entity: false,
                     event_at_unix_nanos: None,
@@ -11443,7 +11397,6 @@ mod tests {
                     object_text: Some("Acme".into()),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                     is_stateful: false,
                     object_is_entity: true,
                     event_at_unix_nanos: None,
@@ -11460,7 +11413,6 @@ mod tests {
                     object_text: "Acme".into(),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                 }),
                 // Coined subject not in the entity mentions above — must be
                 // minted so the fact persists. The mention kind is Fact (what
@@ -11475,7 +11427,6 @@ mod tests {
                     object_text: Some("dinosaurs".into()),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                     is_stateful: false,
                     object_is_entity: false,
                     event_at_unix_nanos: None,
@@ -11491,7 +11442,6 @@ mod tests {
                     object_text: Some("noise".into()),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                     is_stateful: false,
                     object_is_entity: false,
                     event_at_unix_nanos: None,
@@ -11768,7 +11718,6 @@ mod tests {
                 end: text.chars().count(),
                 confidence: 0.95,
                 extractor_id: 2,
-                extractor_version: 1,
             })
         };
         let stmt = |subject: &str, predicate: &str, object: &str, kind: StatementKind| {
@@ -11782,7 +11731,6 @@ mod tests {
                 object_text: Some(object.into()),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
                 is_stateful: false,
                 object_is_entity: false,
                 event_at_unix_nanos: None,
@@ -11822,7 +11770,6 @@ mod tests {
                     object_text: "Sam".into(),
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                 }),
             ],
             pattern: tier_status::ABSENT,
@@ -12040,7 +11987,6 @@ mod tests {
                 end: text.chars().count(),
                 confidence: 0.95,
                 extractor_id: 2,
-                extractor_version: 1,
             })
         };
         #[allow(clippy::too_many_arguments)]
@@ -12057,7 +12003,6 @@ mod tests {
                 object_text: Some(object.into()),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
                 is_stateful: false,
                 object_is_entity,
                 event_at_unix_nanos: event_at,
@@ -12395,7 +12340,6 @@ mod tests {
                 end: text.chars().count(),
                 confidence: 0.95,
                 extractor_id: 2,
-                extractor_version: 1,
             })
         };
         // What the LLM tier emits for this sentence: an Event triple with NO
@@ -12409,7 +12353,6 @@ mod tests {
             object_text: Some("billing team".into()),
             confidence: 0.9,
             extractor_id: 3,
-            extractor_version: 1,
             is_stateful: false,
             object_is_entity: true,
             event_at_unix_nanos: None,
@@ -12608,7 +12551,6 @@ mod tests {
                 end: text.chars().count(),
                 confidence: 0.95,
                 extractor_id: 2,
-                extractor_version: 1,
             })
         };
         let stmt = |predicate: &str, object: &str, object_is_entity: bool| {
@@ -12620,7 +12562,6 @@ mod tests {
                 object_text: Some(object.into()),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
                 is_stateful: false,
                 object_is_entity,
                 event_at_unix_nanos: None,
@@ -12810,7 +12751,6 @@ mod tests {
                     end: 5,
                     confidence: 0.95,
                     extractor_id: 2,
-                    extractor_version: 1,
                 }),
                 // The LLM emitted subject + predicate but no "object" key at
                 // all — the exact malformed shape schema validation should
@@ -12823,7 +12763,6 @@ mod tests {
                     object_text: None,
                     confidence: 0.9,
                     extractor_id: 3,
-                    extractor_version: 1,
                     is_stateful: false,
                     object_is_entity: false,
                     event_at_unix_nanos: None,
@@ -12934,7 +12873,6 @@ mod tests {
                 object_text: "Stripe".into(),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
             }),
         ]);
 
@@ -13027,7 +12965,6 @@ mod tests {
                 object_text: Some("ice cream".into()),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
                 is_stateful: false,
                 object_is_entity: false,
                 event_at_unix_nanos: None,
@@ -13125,7 +13062,6 @@ mod tests {
                 end: 15,
                 confidence: 0.9,
                 extractor_id: 2,
-                extractor_version: 1,
             }),
             // The LLM's explicit decision: the role is a VALUE, not a thing.
             __entity_stmt(
@@ -13310,7 +13246,6 @@ mod tests {
             end: 5,
             confidence: 0.95,
             extractor_id: 2,
-            extractor_version: 1,
         })
     }
 
@@ -13331,7 +13266,6 @@ mod tests {
             object_text: Some(object.into()),
             confidence: 0.9,
             extractor_id: 3,
-            extractor_version: 1,
             is_stateful: false,
             object_is_entity,
             event_at_unix_nanos: event_at,
@@ -13353,7 +13287,6 @@ mod tests {
             object_text: Some(date_nanos.to_string()),
             confidence: 0.6,
             extractor_id: 4,
-            extractor_version: 1,
             is_stateful: false,
             object_is_entity: false,
             event_at_unix_nanos: Some(date_nanos),
@@ -13466,14 +13399,12 @@ mod tests {
         ]);
         outcome.pattern_audit = Some(TierAudit {
             extractor_id: 11,
-            extractor_version: 1,
             status: extraction_status::SUCCESS,
             reason: String::new(),
         });
         outcome.classifier_audit = None;
         outcome.llm_audit = Some(TierAudit {
             extractor_id: 22,
-            extractor_version: 3,
             status: extraction_status::SUCCESS,
             reason: String::new(),
         });
@@ -13524,14 +13455,12 @@ mod tests {
         let mut outcome = __outcome(vec![__alice()]);
         outcome.pattern_audit = Some(TierAudit {
             extractor_id: 44,
-            extractor_version: 1,
             status: extraction_status::FAILURE,
             reason: "boom".to_string(),
         });
         outcome.classifier_audit = None;
         outcome.llm_audit = Some(TierAudit {
             extractor_id: 55,
-            extractor_version: 1,
             status: extraction_status::SKIPPED_DISABLED,
             reason: "namespace has no llm credential".to_string(),
         });
@@ -13568,9 +13497,6 @@ mod tests {
         }
         fn name(&self) -> &str {
             &self.name
-        }
-        fn extractor_version(&self) -> u32 {
-            1
         }
         fn run<'a>(
             &'a self,
@@ -14349,13 +14275,11 @@ mod tests {
         let mut outcome = __outcome(Vec::new());
         outcome.pattern_audit = Some(TierAudit {
             extractor_id: 11,
-            extractor_version: 1,
             status: extraction_status::SUCCESS,
             reason: String::new(),
         });
         outcome.llm_audit = Some(TierAudit {
             extractor_id: 22,
-            extractor_version: 1,
             status: extraction_status::SUCCESS,
             reason: String::new(),
         });
@@ -14883,7 +14807,6 @@ mod tests {
                 object_text: "linear-sandbox".into(),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
             }),
         ]);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
@@ -15003,7 +14926,7 @@ mod tests {
         let worker = worker.with_embed_deps(EmbeddingDeps {
             hnsw: std::sync::Arc::new(parking_lot::RwLock::new(
                 brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
+                    brain_index::entity_hnsw::EntityHnswParams::default(),
                 )
                 .unwrap(),
             )),
@@ -15133,7 +15056,7 @@ mod tests {
         let worker = worker.with_embed_deps(EmbeddingDeps {
             hnsw: Arc::new(parking_lot::RwLock::new(
                 brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
+                    brain_index::entity_hnsw::EntityHnswParams::default(),
                 )
                 .unwrap(),
             )),
@@ -15457,9 +15380,6 @@ define kind audit_entry {
             fn name(&self) -> &str {
                 &self.name
             }
-            fn extractor_version(&self) -> u32 {
-                1
-            }
             fn run<'a>(
                 &'a self,
                 ctx: &'a ExtractionContext<'a>,
@@ -15479,7 +15399,6 @@ define kind audit_entry {
                     end: 0,
                     confidence: 0.9,
                     extractor_id: self.id.raw(),
-                    extractor_version: 1,
                 });
                 Box::pin(async move {
                     seen.lock().unwrap().push(rec);
@@ -15660,9 +15579,6 @@ define kind audit_entry {
         fn name(&self) -> &str {
             &self.name
         }
-        fn extractor_version(&self) -> u32 {
-            1
-        }
         fn run<'a>(
             &'a self,
             ctx: &'a ExtractionContext<'a>,
@@ -15685,7 +15601,6 @@ define kind audit_entry {
                     end: 0,
                     confidence: 1.0,
                     extractor_id: ext_id,
-                    extractor_version: 1,
                 });
                 ExtractionResult::success(vec![item], 0, 0)
             })
@@ -15938,9 +15853,7 @@ define kind audit_entry {
     #[test]
     fn extraction_idle_wait_requires_work_or_deadline() {
         let (mut worker, _, _) = __join_env();
-        let (_legacy_tx, legacy_rx) = flume::bounded(1);
         let (space_tx, space_rx) = flume::bounded(1);
-        worker.queue = legacy_rx;
         *worker.next_wake.lock() = None;
         worker = worker.with_space_input(space_rx);
         assert!(worker.event_driven());
@@ -16064,7 +15977,6 @@ define kind audit_entry {
                 end: 9,
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
             }),
             ExtractedItem::StatementMention(brain_extractors::StatementMention {
                 kind: statement_kind_to_byte(StatementKind::Fact),
@@ -16074,7 +15986,6 @@ define kind audit_entry {
                 object_text: Some("lead".into()),
                 confidence: 0.9,
                 extractor_id: 3,
-                extractor_version: 1,
                 is_stateful: false,
                 object_is_entity: false,
                 event_at_unix_nanos: None,
@@ -16530,9 +16441,6 @@ define kind audit_entry {
             fn name(&self) -> &str {
                 "brain:naming"
             }
-            fn extractor_version(&self) -> u32 {
-                1
-            }
             fn run<'a>(
                 &'a self,
                 _ctx: &'a ExtractionContext<'a>,
@@ -16555,7 +16463,6 @@ define kind audit_entry {
                             end: text.len(),
                             confidence: 0.9,
                             extractor_id: 61,
-                            extractor_version: 1,
                         })
                     };
                     ExtractionResult::success(
@@ -16681,7 +16588,6 @@ define kind audit_entry {
                     super::ExtractorTarget::Entity {
                         entity_type: "brain:Person".into(),
                     },
-                    1,
                     0.5,
                     model.clone(),
                     Arc::new(vec!["brain:Person".into()]),
@@ -16954,9 +16860,6 @@ define kind audit_entry {
             fn name(&self) -> &str {
                 "brain:vocabulary"
             }
-            fn extractor_version(&self) -> u32 {
-                1
-            }
             fn run<'a>(
                 &'a self,
                 ctx: &'a ExtractionContext<'a>,
@@ -16978,7 +16881,6 @@ define kind audit_entry {
                         object_text: Some(object.into()),
                         confidence: 0.9,
                         extractor_id: 62,
-                        extractor_version: 1,
                         is_stateful: false,
                         subject_is_memory: false,
                         object_is_entity: false,

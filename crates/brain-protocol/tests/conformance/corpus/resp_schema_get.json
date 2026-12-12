@@ -68,7 +68,6 @@
     "namespace": "org",
     "schema_version": 3,
     "schema_document": "namespace org\ndefine entity_type Person { attributes {} }\n",
-    "uploaded_at_unix_nanos": 1767225600000000000,
-    "validator_version": 2
+    "uploaded_at_unix_nanos": 1767225600000000000
   }
 }

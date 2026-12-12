@@ -98,7 +98,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -165,13 +167,8 @@ async fn round_trip(
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "isolation-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -460,7 +457,7 @@ async fn native_txn_operation_admission() {
     match inspect(&mut target, 25, forgotten_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
-            ErrorCategoryWire::NotFound as u8,
+            ErrorCategoryWire::NotFound,
             "hard FORGET applied in exact transaction"
         ),
         other => panic!("hard FORGET did not apply: {other:?}"),
@@ -799,7 +796,7 @@ async fn native_txn_precommitted_targets() {
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
     assert!(
-        matches!(body, ResponseBody::Error(error) if error.category == ErrorCategoryWire::Validation as u8)
+        matches!(body, ResponseBody::Error(error) if error.category == ErrorCategoryWire::Validation)
     );
     let (opcode, body) = round_trip(
         &mut target,
@@ -819,7 +816,7 @@ async fn native_txn_precommitted_targets() {
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
     assert!(
-        matches!(body, ResponseBody::Error(error) if error.category == ErrorCategoryWire::NotFound as u8)
+        matches!(body, ResponseBody::Error(error) if error.category == ErrorCategoryWire::NotFound)
     );
     let (opcode, body) = round_trip(
         &mut target,
@@ -895,11 +892,11 @@ async fn native_txn_precommitted_targets() {
     assert!(matches!(body, ResponseBody::TxnCommit(response) if response.operations_applied == 2));
 
     match inspect(&mut target, 23, source_id).await {
-        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound as u8),
+        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound),
         other => panic!("target hard FORGET was not applied: {other:?}"),
     }
     match inspect(&mut target, 25, target_id).await {
-        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound as u8),
+        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound),
         other => panic!("target hard FORGET after rejected LINK was not applied: {other:?}"),
     }
     match inspect(&mut sibling, 17, sibling_target_id).await {
@@ -1050,7 +1047,7 @@ async fn native_txn_forget_high_degree() {
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
     assert!(matches!(body, ResponseBody::TxnCommit(response) if response.operations_applied == 3));
     match inspect(&mut client, 11, anchor).await {
-        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound as u8),
+        ResponseBody::Error(error) => assert_eq!(error.category, ErrorCategoryWire::NotFound),
         other => panic!("high-degree FORGET was not applied: {other:?}"),
     }
     server.stop().await;
@@ -1197,7 +1194,7 @@ fn preview_error(response: (u16, ResponseBody), code: ErrorCodeWire) -> ErrorRes
     let ResponseBody::Error(error) = body else {
         panic!("expected {code:?}, got {body:?}");
     };
-    assert_eq!(error.code, code as u16, "{error:?}");
+    assert_eq!(error.code, code, "{error:?}");
     error
 }
 
@@ -1370,7 +1367,7 @@ async fn assert_foreign_preview_matches_absent() {
             round_trip(&mut client, stream, link).await,
             ErrorCodeWire::MemoryNotFound,
         );
-        assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+        assert_eq!(error.category, ErrorCategoryWire::NotFound);
         assert_eq!(
             error.message,
             format!("memory not found: LINK target memory {target} not found")
@@ -1776,7 +1773,7 @@ async fn recall_ids_with_txn(
     );
     match body {
         ResponseBody::Recall(r) => {
-            assert!(r.is_final, "v1 RECALL response must be final");
+            assert!(r.is_final, "RECALL response must be final");
             r.memories.iter().map(|h| h.memory_id).collect()
         }
         other => panic!("expected RecallResp, got {other:?}"),
@@ -2105,7 +2102,7 @@ async fn txn_recall_write_hits_queue_deadline_while_pending_child() {
     let ResponseBody::Error(error) = response else {
         panic!("expected a queued write deadline error")
     };
-    assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
+    assert_eq!(error.code, ErrorCodeWire::Overloaded);
     assert_eq!(
         error.message,
         "overloaded: space write queue cannot meet the deadline"
@@ -2388,8 +2385,8 @@ fn assert_custody_storage_refusal(
     let ResponseBody::Error(error) = body else {
         panic!("{fault:?}: expected storage refusal, got {body:?}");
     };
-    assert_eq!(error.code, ErrorCodeWire::Internal as u16);
-    assert_eq!(error.category, ErrorCategoryWire::Internal as u8);
+    assert_eq!(error.code, ErrorCodeWire::Internal);
+    assert_eq!(error.category, ErrorCategoryWire::Internal);
     assert_eq!(
         error.message,
         "storage for this namespace is temporarily unavailable; retry"
@@ -2464,13 +2461,13 @@ async fn default_recall_does_not_leak_other_spaces_memories() {
     }
     match inspect(&mut b, 3, a1).await {
         ResponseBody::Error(error) => {
-            assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+            assert_eq!(error.category, ErrorCategoryWire::NotFound);
         }
         other => panic!("sibling MEMORY_INSPECT must return NotFound: {other:?}"),
     }
     match inspect(&mut a, 9, b1).await {
         ResponseBody::Error(error) => {
-            assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+            assert_eq!(error.category, ErrorCategoryWire::NotFound);
         }
         other => panic!("reverse sibling MEMORY_INSPECT must return NotFound: {other:?}"),
     }
@@ -2566,7 +2563,7 @@ async fn native_txn_encode_commit_isolated() {
     match inspect(&mut sibling_client, 3, memory_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
-            ErrorCategoryWire::NotFound as u8,
+            ErrorCategoryWire::NotFound,
             "sibling space cannot hydrate the target transaction memory"
         ),
         other => panic!("sibling space unexpectedly read target data: {other:?}"),
@@ -3348,7 +3345,7 @@ async fn native_txn_restart() {
     match inspect(&mut a, 9, forgotten_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
-            ErrorCategoryWire::NotFound as u8,
+            ErrorCategoryWire::NotFound,
             "transaction hard-forget removed the precommitted memory"
         ),
         other => panic!("forgotten memory returned after replay: {other:?}"),
@@ -3416,7 +3413,7 @@ async fn native_txn_restart() {
     let ResponseBody::Error(error) = body else {
         panic!("sibling generation unexpectedly returned the commit receipt: {body:?}");
     };
-    assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+    assert_eq!(error.category, ErrorCategoryWire::NotFound);
     baseline
         .inspect_sibling(&mut b, 5, CRASH_TXN_SIBLING_TEXT)
         .await;
@@ -3435,7 +3432,7 @@ async fn native_txn_restart() {
     let ResponseBody::Error(error) = body else {
         panic!("expected committed transaction ID reuse refusal: {body:?}");
     };
-    assert_eq!(error.category, ErrorCategoryWire::Validation as u8);
+    assert_eq!(error.category, ErrorCategoryWire::Validation);
 
     first.stop().await;
     assert_eq!(
@@ -3506,7 +3503,7 @@ async fn native_txn_restart() {
     match inspect(&mut a, 9, forgotten_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
-            ErrorCategoryWire::NotFound as u8,
+            ErrorCategoryWire::NotFound,
             "second replay preserves the hard forget"
         ),
         other => panic!("forgotten target returned after second restart: {other:?}"),
@@ -3672,7 +3669,7 @@ async fn native_txn_forget_only_restart_child() {
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
     assert!(
-        matches!(response, ResponseBody::Error(error) if error.category == ErrorCategoryWire::NotFound as u8)
+        matches!(response, ResponseBody::Error(error) if error.category == ErrorCategoryWire::NotFound)
     );
     let (opcode, response) = round_trip(
         &mut a,
@@ -3763,7 +3760,7 @@ async fn native_txn_forget_only_restart() {
     match inspect(&mut a, 3, memory_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
-            ErrorCategoryWire::NotFound as u8,
+            ErrorCategoryWire::NotFound,
             "operation-only WAL replay hard-forgot its target"
         ),
         other => panic!("operation-only hard-forget did not recover: {other:?}"),
@@ -3848,7 +3845,7 @@ async fn native_txn_forget_only_restart() {
     match inspect(&mut a, 3, memory_id).await {
         ResponseBody::Error(error) => assert_eq!(
             error.category,
-            ErrorCategoryWire::NotFound as u8,
+            ErrorCategoryWire::NotFound,
             "second operation-only replay preserves hard-forget"
         ),
         other => panic!("memory returned after second operation-only restart: {other:?}"),

@@ -37,13 +37,11 @@ pub struct ExtractorListItem {
     pub created_at_unix_nanos: u64,
 }
 
-/// `EXTRACTOR_LIST_RESP` (`0x01A4`). Single-frame snapshot in v1;
-/// a later cut may split into streaming if registry counts demand.
+/// `EXTRACTOR_LIST_RESP` (`0x01A4`). Single-frame registry snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractorListResponseFrame {
     pub items: Vec<ExtractorListItem>,
     pub total: u32,
-    /// Always `true` in v1. A later streaming cut may set `false` on
-    /// intermediate frames.
+    /// Always `true`.
     pub is_final: bool,
 }

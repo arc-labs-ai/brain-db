@@ -1,7 +1,7 @@
 //! # brain-protocol
 //!
 //! Brain's wire protocol: a custom binary protocol over TCP (with optional
-//! TLS). Frames have a fixed 32-byte header, a magic of `b"BRN0"`, header
+//! TLS). Frames have a fixed 31-byte header, a magic of `b"BRNF"`, header
 //! and payload CRC32C, and a 24-bit payload length cap (16 MiB).
 //!
 //! The crate is laid out by **role**, not by wire direction:
@@ -42,7 +42,7 @@ pub mod shared;
 
 // -- Codec layer --
 pub use codec::frame::Frame;
-pub use codec::header::{Header, SUPPORTED_VERSIONS, VERSION};
+pub use codec::header::Header;
 pub use codec::opcode::Opcode;
 
 // -- Envelope layer --
@@ -58,9 +58,9 @@ pub use error::{ErrorCategory, ErrorCode, ProtocolError};
 
 // -- Connection layer --
 pub use connection::handshake::{
-    negotiate, AuthCredentials, AuthMethod, AuthOkPayload, AuthPayload, HelloCapabilities,
-    HelloPayload, MtlsClaim, NegotiatedSession, ServerCapabilities, ServerFeatures,
-    SpacePermissions, WelcomePayload,
+    accept_hello, AuthCredentials, AuthMethod, AuthOkPayload, AuthPayload, HelloCapabilities,
+    HelloPayload, MtlsClaim, ServerCapabilities, ServerFeatures, SpacePermissions, WelcomePayload,
+    PROTOCOL_VERSION,
 };
 pub use connection::stream::{
     ByeRequest, CancelStreamAck, CancelStreamRequest, ClientPongRequest, PingRequest, PongResponse,
@@ -94,10 +94,10 @@ pub use ops::txn::*;
 pub use schema::ops::*;
 
 /// Frame magic bytes. Identifies a Brain frame on the wire.
-pub const MAGIC: [u8; 4] = *b"BRN0";
+pub const MAGIC: [u8; 4] = *b"BRNF";
 
 /// Fixed frame header size in bytes.
-pub const HEADER_SIZE: usize = 32;
+pub const HEADER_SIZE: usize = 31;
 
 /// Maximum payload size (16 MiB - 1), enforced by the 24-bit length field.
 pub const MAX_PAYLOAD_BYTES: usize = (1 << 24) - 1;
@@ -107,13 +107,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn magic_is_brn0() {
-        assert_eq!(&MAGIC, b"BRN0");
+    fn magic_identifies_brain_frame() {
+        assert_eq!(&MAGIC, b"BRNF");
     }
 
     #[test]
     fn header_size_is_32() {
-        assert_eq!(HEADER_SIZE, 32);
+        assert_eq!(HEADER_SIZE, 31);
     }
 
     #[test]

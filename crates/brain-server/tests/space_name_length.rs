@@ -33,7 +33,9 @@ const NAMESPACE: &str = "tenant_long_space";
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -82,13 +84,8 @@ async fn round_trip(
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "namespace-admission-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -330,7 +327,7 @@ async fn a_space_name_past_the_wire_cap_is_an_invalid_argument() {
     let ResponseBody::Error(error) = body else {
         panic!("expected an error body, got {body:?}");
     };
-    assert_eq!(error.code, 0x0040, "InvalidArgument: {error:?}");
+    assert_eq!(error.code as u16, 0x0040, "InvalidArgument: {error:?}");
     assert!(
         format!("{error:?}").contains("act_as.space"),
         "the refusal names the field: {error:?}"

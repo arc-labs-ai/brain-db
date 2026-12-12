@@ -30,21 +30,12 @@ use crate::write::phase::{
 };
 use crate::write::{WriteAck, WriteId};
 
-/// Codec format version. Bumped only when the on-disk shape changes in
-/// an incompatible way; a mismatched version on decode triggers an
-/// `UnsupportedVersion` error and the writer treats the row as a miss
-/// (the GC worker will reclaim it).
-///
-/// An entity's names and timestamps carry a presence byte, because an unnamed
-/// entity has none of them and an empty value would claim one.
-const FORMAT_VERSION: u8 = 1;
-
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
     #[error("buffer underrun at offset {0}")]
     Underrun(usize),
-    #[error("unsupported format version: got {got}, expected {expected}")]
-    UnsupportedVersion { got: u8, expected: u8 },
+    #[error("trailing bytes at offset {0}")]
+    TrailingBytes(usize),
     #[error("unknown phase ack tag: {0}")]
     UnknownPhaseAckTag(u8),
     #[error("unknown tombstone target tag: {0}")]
@@ -68,7 +59,6 @@ pub enum CodecError {
 #[must_use]
 pub fn encode_write_ack(ack: &WriteAck) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
-    out.push(FORMAT_VERSION);
     out.extend_from_slice(&ack.write_id.to_bytes());
     write_u64(&mut out, ack.committed_at_unix_nanos);
     write_u64(&mut out, ack.lsn_first.raw());
@@ -82,21 +72,17 @@ pub fn encode_write_ack(ack: &WriteAck) -> Vec<u8> {
 
 pub fn decode_write_ack(buf: &[u8]) -> Result<WriteAck, CodecError> {
     let mut c = Cursor::new(buf);
-    let version = c.u8()?;
-    if version != FORMAT_VERSION {
-        return Err(CodecError::UnsupportedVersion {
-            got: version,
-            expected: FORMAT_VERSION,
-        });
-    }
     let write_id = WriteId::from_bytes(c.bytes16()?);
     let committed_at_unix_nanos = c.u64()?;
     let lsn_first = Lsn(c.u64()?);
     let lsn_last = Lsn(c.u64()?);
-    let n = c.len()?;
+    let n = c.count(1)?;
     let mut phase_acks = Vec::with_capacity(n);
     for _ in 0..n {
         phase_acks.push(read_phase_ack(&mut c)?);
+    }
+    if c.pos != buf.len() {
+        return Err(CodecError::TrailingBytes(c.pos));
     }
     Ok(WriteAck {
         write_id,
@@ -550,7 +536,7 @@ fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     let entity_type = EntityTypeId::from(c.u32()?);
     let canonical_name = c.opt_string()?;
     let normalized_name = c.opt_string()?;
-    let alias_count = c.len()?;
+    let alias_count = c.count(4)?;
     let mut aliases = Vec::with_capacity(alias_count);
     for _ in 0..alias_count {
         aliases.push(c.string()?);
@@ -561,9 +547,10 @@ fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     let mention_count = c.u32()?;
     let created_at_unix_nanos = c.opt_u64()?;
     let updated_at_unix_nanos = c.opt_u64()?;
-    let merged_into = match c.u8()? {
-        0 => None,
-        _ => Some(EntityId::from_bytes(c.bytes16()?)),
+    let merged_into = if c.present()? {
+        Some(EntityId::from_bytes(c.bytes16()?))
+    } else {
+        None
     };
     let embedding_version = c.u32()?;
     let flags = c.u32()?;
@@ -678,6 +665,14 @@ impl<'a> Cursor<'a> {
     fn len(&mut self) -> Result<usize, CodecError> {
         let raw = self.u32()?;
         usize::try_from(raw).map_err(|_| CodecError::LengthOverflow(raw))
+    }
+
+    fn count(&mut self, min_item_bytes: usize) -> Result<usize, CodecError> {
+        let count = self.len()?;
+        if count > (self.buf.len() - self.pos) / min_item_bytes {
+            return Err(CodecError::Underrun(self.pos));
+        }
+        Ok(count)
     }
 
     fn string(&mut self) -> Result<String, CodecError> {
@@ -839,11 +834,11 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_version_errors() {
+    fn trailing_bytes_error() {
         let mut bytes = encode_write_ack(&ack_with(vec![PhaseAck::Linked]));
-        bytes[0] = 99;
+        bytes.push(0);
         let err = decode_write_ack(&bytes).unwrap_err();
-        assert!(matches!(err, CodecError::UnsupportedVersion { .. }));
+        assert!(matches!(err, CodecError::TrailingBytes(_)));
     }
 
     #[test]

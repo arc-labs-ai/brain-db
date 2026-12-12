@@ -49,7 +49,7 @@ impl DerivedIndexes {
     pub fn empty() -> Self {
         Self {
             entity: Arc::new(RwLock::new(
-                EntityHnswIndex::new(brain_index::entity_hnsw::EntityHnswParams::default_v1())
+                EntityHnswIndex::new(brain_index::entity_hnsw::EntityHnswParams::default())
                     .expect("default entity HNSW parameters"),
             )),
         }
@@ -508,7 +508,7 @@ pub fn load_or_rebuild_entity_hnsw(
         dir,
         ENTITY_SNAPSHOT_BASENAME,
         shard_uuid,
-        brain_index::entity_hnsw::EntityHnswParams::default_v1(),
+        brain_index::entity_hnsw::EntityHnswParams::default(),
         &digest,
     ) {
         Ok(value) => value,
@@ -680,7 +680,7 @@ mod tests {
 
     fn entity_index() -> Arc<RwLock<EntityHnswIndex>> {
         Arc::new(RwLock::new(
-            EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+            EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
         ))
     }
 
@@ -1002,7 +1002,7 @@ mod tests {
         }
 
         let index = Arc::new(RwLock::new(
-            EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+            EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
         ));
         let entries = rebuild_entity_hnsw(&index, &db, &StubDispatcher).unwrap();
         assert_eq!(entries, 3, "report entries match redb rows");
@@ -1295,7 +1295,7 @@ mod tests {
     fn rebuild_entity_hnsw_empty_converges_to_empty() {
         let (_dir, db) = open_db();
         let index = Arc::new(RwLock::new(
-            EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+            EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
         ));
         let entries = rebuild_entity_hnsw(&index, &db, &StubDispatcher).unwrap();
         assert_eq!(entries, 0);

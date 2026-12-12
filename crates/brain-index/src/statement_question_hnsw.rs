@@ -93,7 +93,7 @@ pub struct StatementQuestionHnswIndex {
 }
 
 impl StatementQuestionHnswIndex {
-    /// Captures the graph-defining parameters for snapshot compatibility checks.
+    /// Captures the graph parameters checked when loading a snapshot.
     fn fingerprint(params: EntityHnswParams) -> ParamsFingerprint {
         ParamsFingerprint {
             m: u32::try_from(params.m).expect("invariant: m fits in u32"),

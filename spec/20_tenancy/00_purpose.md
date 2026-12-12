@@ -56,7 +56,7 @@ Three nested tiers, plus the records:
 ### 2.1 `space_id` representation
 
 - **MUST:** The wire/SDK carries `space_id` as a **structured opaque string** (e.g.
-  `support-bot:user123`). The server MUST NOT parse sub-scopes in v1 — it is opaque.
+  `support-bot:user123`). The server MUST NOT parse sub-scopes — it is opaque.
 - **MUST:** The server derives the 16-byte storage key at request ingress, deterministically, by
   folding the namespace into the seed:
 
@@ -187,7 +187,7 @@ connection to Brain, they cannot spend anything upstream, and the database store
 
   Selecting another space is therefore `act_as.space_id` and nothing else, and it is subject to
   §7's checks. There is no way to ask for a space by name on this verb.
-- The v1 cascade is **synchronous**, tombstoning every matching memory in one pass. A very large
+- The cascade is **synchronous**, tombstoning every matching memory in one pass. A very large
   space delete should chunk behind a resumable cursor; until it does, the call's duration scales
   with the space's size.
 

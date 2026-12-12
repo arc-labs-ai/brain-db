@@ -43,6 +43,7 @@ use brain_metadata::{
     memory_frames::GenerationFrameReader,
     read_space_claim_receipt, read_space_encode_receipt, read_space_txn_receipt,
     registry::{self, RegistryError},
+    require_lexical_key,
     tables::edge::{
         list_memory_edges_from, list_memory_edges_to, visit_memory_incident_edges, EdgeKey,
         EdgeOpError, MemoryEdgePage, EDGES_TABLE,
@@ -51,14 +52,13 @@ use brain_metadata::{
     tables::next_lsn::NEXT_LSN_TABLE,
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
-    verify_lexical_stamp, ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader,
-    ContentHitRequest, EntityKeys, ExtractionQueueError, GenerationKeyError, LexicalAnalyzer,
-    LexicalIndexing, LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError,
-    PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt,
-    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
-    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
-    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
-    SubjectDataKeys, SubjectId, TextReader,
+    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest, EntityKeys,
+    ExtractionQueueError, GenerationKeyError, LexicalIndexing, LexicalPostingsError,
+    MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords, RowScope, SpaceClaim,
+    SpaceClaimError, SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied,
+    SpaceDerivationBatchCheck, SpaceDerivationCorruption, SpaceDerivationError, SpaceEncodeReceipt,
+    SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError, SpaceRegistrationError,
+    SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_storage::frames::SegmentHandles;
@@ -611,11 +611,9 @@ impl RecordsPhaseSnapshot<'_> {
         let frontier = self.frontier()?;
         let edges = table_len(self.txn.open_table(EDGES_TABLE))?;
         let claims = table_len(brain_metadata::space_stats::statement_snapshot(self.txn))?;
-        let lexical = match verify_lexical_stamp(self.txn, &ProcessLexicalAnalyzer.stamp()) {
+        let lexical = match require_lexical_key(self.txn) {
             Ok(()) => LexicalState::Ready,
-            Err(LexicalPostingsError::StampAbsent | LexicalPostingsError::StampMismatch { .. }) => {
-                LexicalState::Absent
-            }
+            Err(LexicalPostingsError::KeyAbsent) => LexicalState::Absent,
             Err(error) => return Err(error.into()),
         };
         let rows = frontier.memory_rows();

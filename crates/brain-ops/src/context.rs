@@ -1,6 +1,6 @@
 //! `OpsContext` — the per-shard handle bag handlers consume.
 //!
-//! Thin wrapper over `brain_planner::ExecutorContext` for v1. Each
+//! Wrapper over `brain_planner::ExecutorContext`. Each
 //! later addition that needs new shared state (txn store, subscribe
 //! broadcast) adds a field non-breakingly.
 //!
@@ -163,8 +163,7 @@ pub struct OpsContext {
     /// The read permit on the exact generation the native space owner
     /// admitted for this authorized transaction request; held for the request.
     transaction_space_reader: Option<ResidentSpaceRead>,
-    /// Planner-side config + budgets. Defaults are fine for v1; the
-    /// builder is here so the server can override budgets at startup.
+    /// Planner configuration and budgets resolved at startup.
     pub planner_ctx: PlannerContext,
     /// How many shards this deployment runs.
     ///
@@ -398,13 +397,13 @@ impl OpsContext {
     }
 
     /// Return the exact-generation reader for a currently active scoped
-    /// transaction. Legacy in-process transaction contexts have no reader.
+    /// transaction.
     pub fn transaction_space_reader(
         &self,
         txn_id: [u8; 16],
     ) -> Result<Option<&ResidentSpaceRead>, crate::OpError> {
         let Some(authority) = self.transaction_authority() else {
-            return Ok(None);
+            return Err(crate::OpError::TxnNotFound);
         };
         self.with_transaction_buffer(txn_id, |_| Ok(()))?;
         let reader = self
@@ -417,25 +416,19 @@ impl OpsContext {
         Ok(Some(reader))
     }
 
-    /// Validate and access the active transaction through its frozen exact
-    /// authority when the native space owner has authenticated this request.
-    /// The connection-scoped API remains for in-process and non-space callers.
+    /// Access the active transaction through its frozen authority.
     pub fn with_transaction_buffer<R>(
         &self,
         txn_id: [u8; 16],
         f: impl FnOnce(&mut crate::handlers::txn::TxnBuffer) -> Result<R, crate::OpError>,
     ) -> Result<R, crate::OpError> {
-        match self.transaction_authority() {
-            Some(authority) => self.txn_store.with_scoped_buffer(txn_id, authority, f),
-            None => self
-                .txn_store
-                .with_buffer(txn_id, self.caller_connection_id, f),
-        }
+        let authority = self
+            .transaction_authority()
+            .ok_or(crate::OpError::TxnNotFound)?;
+        self.txn_store.with_scoped_buffer(txn_id, authority, f)
     }
 
-    /// Validate the active transaction with the same authority rules used by
-    /// buffer access. Scoped entries are intentionally invisible to legacy
-    /// connection-only APIs.
+    /// Validate that this caller owns an active transaction.
     pub fn validate_transaction_active(&self, txn_id: [u8; 16]) -> Result<(), crate::OpError> {
         self.with_transaction_buffer(txn_id, |_| Ok(()))
     }

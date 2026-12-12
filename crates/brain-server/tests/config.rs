@@ -836,12 +836,7 @@ fn unknown_embedder_kind_is_rejected() {
     assert!(err.contains("re-embed"), "{err}");
 }
 
-/// The entry is a variable name and a path, never key material. `GET
-/// /v1/config` serialises this, so a key written here would be readable by
-/// every admin-token holder. A `provider` selector, an
-/// `[embedder.providers]` table and an entry's `vector_space` assertion are
-/// refused the same way: each is a parse error, not a key this loader
-/// quietly ignores.
+/// The embedder section refuses inline credentials and unrecognized fields.
 #[test]
 fn an_embedder_section_refuses_every_field_it_does_not_have() {
     let dir = tempfile::tempdir().unwrap();
@@ -851,17 +846,12 @@ fn an_embedder_section_refuses_every_field_it_does_not_have() {
             "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\napi_key = \"sk-leaky-value\"\n",
         ),
         (
-            "provider",
-            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nprovider = \"betterrate\"\n",
+            "unexpected_field",
+            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nunexpected_field = true\n",
         ),
         (
-            "providers",
-            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\n\n[embedder.providers.openai]\n\
-                 base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n",
-        ),
-        (
-            "vector_space",
-            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nvector_space = \"openai:m:384\"\n",
+            "unexpected_table",
+            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\n\n[embedder.unexpected_table]\nenabled = true\n",
         ),
     ] {
         let cfg_toml =

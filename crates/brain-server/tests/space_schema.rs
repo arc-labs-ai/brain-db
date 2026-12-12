@@ -91,13 +91,8 @@ impl Client {
             .expect("connect service principal");
         let hello = HelloPayload {
             client_id: "space-schema-tester".into(),
-            supported_versions: vec![brain_protocol::VERSION],
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
-            client_connection_token: None,
+            protocol_version: brain_protocol::PROTOCOL_VERSION,
+            capabilities: HelloCapabilities { streaming: true },
         };
         send(&mut stream, Opcode::Hello, 0, RequestBody::Hello(hello)).await;
         let welcome = read_one_frame(&mut stream).await;
@@ -197,7 +192,7 @@ impl Client {
         });
         match self.call(request).await {
             ResponseBody::SchemaGet(response) => Ok(response),
-            ResponseBody::Error(error) => Err(error.code),
+            ResponseBody::Error(error) => Err(error.code as u16),
             other => panic!("SCHEMA_GET in {space:?} answered {other:?}"),
         }
     }
@@ -244,7 +239,6 @@ fn upload_request(
         RequestBody::SchemaUpload(SchemaUploadRequest {
             schema_document: document.into(),
             dry_run,
-            allow_breaking: false,
             act_as: act_as(space),
             scope: SchemaScope::Space,
         }),
@@ -253,7 +247,7 @@ fn upload_request(
 
 fn error_code(body: &ResponseBody) -> u16 {
     match body {
-        ResponseBody::Error(error) => error.code,
+        ResponseBody::Error(error) => error.code as u16,
         other => panic!("expected an error frame, got {other:?}"),
     }
 }
@@ -517,7 +511,7 @@ define predicate hobby {
     let ResponseBody::Error(conflict) = svc.call_keyed((key, upload)).await else {
         panic!("a conflicting additive redeclaration was accepted");
     };
-    assert_eq!(conflict.code, ErrorCodeWire::InvalidArgument as u16);
+    assert_eq!(conflict.code, ErrorCodeWire::InvalidArgument);
     assert!(conflict.message.contains("schema conflict"), "{conflict:?}");
 
     let replace = RequestBody::SchemaReplace(SchemaReplaceRequest {
@@ -529,7 +523,7 @@ define predicate hobby {
     let ResponseBody::Error(conflict) = svc.call(replace).await else {
         panic!("a replacement removed vocabulary with referencing rows");
     };
-    assert_eq!(conflict.code, ErrorCodeWire::IdempotencyConflict as u16);
+    assert_eq!(conflict.code, ErrorCodeWire::IdempotencyConflict);
     assert!(
         conflict.message.contains("referencing rows"),
         "{conflict:?}"
@@ -551,7 +545,6 @@ async fn a_space_caller_declares_and_validates_at_space_scope_only() {
     let at_namespace = RequestBody::SchemaUpload(SchemaUploadRequest {
         schema_document: ROLES.into(),
         dry_run: false,
-        allow_breaking: false,
         act_as: act_as(TARGET),
         scope: SchemaScope::Namespace,
     });

@@ -344,7 +344,7 @@ impl Wal {
         let dir_path = dir.as_ref().to_path_buf();
 
         // Enumerate segments via WalReader (it validates every segment's
-        // 4 KB header against shard_uuid + format version + CRC). Pull out
+        // 4 KB header magic, shard UUID, sequence number, and CRC). Pull out
         // only what we need, then drop the reader before opening the
         // segment for async append.
         let segments = {

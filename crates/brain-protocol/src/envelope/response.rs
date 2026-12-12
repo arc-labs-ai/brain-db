@@ -18,9 +18,7 @@
 //!
 //! The ERROR body ties to `ErrorCode` / `ErrorCategory`. Those enums
 //! live in [`crate::error`] and are intentionally `#[non_exhaustive]`
-//! for forward-compat. ERROR classification fields are open integers so an
-//! unfamiliar value does not destroy the rest of the frame; the `*Wire`
-//! enums provide the known construction vocabulary and boundary conversions.
+//! with typed wire classifications.
 
 use crate::cbor::{from_cbor_bytes, write_cbor};
 use crate::codec::opcode::Opcode;
@@ -82,13 +80,11 @@ pub enum ResponseBody {
     Forget(ForgetResponse),
     Link(LinkResponse),
     Unlink(UnlinkResponse),
-    /// Paginated enumeration page. Single-frame in v1; a later cut may
-    /// split into per-batch streaming.
+    /// Single-frame enumeration page.
     MemoryList(MemoryListResponseFrame),
     MemoryInspect(MemoryInspectResponse),
     MemoryFeedback(MemoryFeedbackResponse),
-    /// Paginated typed-graph export page (nodes + edges). Single-frame in
-    /// v1; nodes/edges may repeat across pages (dedup by id).
+    /// Single-frame typed-graph export page. Nodes and edges may repeat across pages.
     GraphFetch(GraphFetchResponseFrame),
     SubscribeEvent(SubscriptionEvent),
     Unsubscribe(UnsubscribeResponse),
@@ -124,9 +120,9 @@ pub enum ResponseBody {
     StatementSupersede(StatementSupersedeResponse),
     StatementTombstone(StatementTombstoneResponse),
     StatementRetract(StatementRetractResponse),
-    /// Single-frame snapshot in v1; a later cut splits into streaming.
+    /// Single-frame snapshot.
     StatementHistory(StatementHistoryResponseFrame),
-    /// Single-frame snapshot in v1; a later cut splits into streaming.
+    /// Single-frame snapshot.
     StatementList(StatementListResponseFrame),
     StatementResolveConflict(StatementResolveConflictResponse),
     StatementVoid(StatementVoidResponse),
@@ -137,24 +133,24 @@ pub enum ResponseBody {
     RelationGet(RelationGetResponse),
     RelationSupersede(RelationSupersedeResponse),
     RelationTombstone(RelationTombstoneResponse),
-    /// Single-frame snapshot in v1; a later cut splits into streaming.
+    /// Single-frame snapshot.
     RelationListFrom(RelationListFromResponseFrame),
-    /// Single-frame snapshot in v1; a later cut splits into streaming.
+    /// Single-frame snapshot.
     RelationListTo(RelationListToResponseFrame),
-    /// Single-frame snapshot in v1; a later cut splits into streaming.
+    /// Single-frame snapshot.
     RelationTraverse(RelationTraverseResponseFrame),
 
     // Schema ops.
     SchemaUpload(SchemaUploadResponse),
     SchemaGet(SchemaGetResponse),
-    /// Single-frame snapshot in v1; a later cut may split into streaming.
+    /// Single-frame snapshot.
     SchemaList(SchemaListResponseFrame),
     SchemaValidate(SchemaValidateResponse),
     SchemaReplace(SchemaReplaceResponse),
     SchemaDrop(SchemaDropResponse),
 
     // Extractor introspection (read-only).
-    /// Single-frame snapshot in v1.
+    /// Single-frame snapshot.
     ExtractorList(ExtractorListResponseFrame),
 
     // Retrieval query ops.
@@ -970,8 +966,8 @@ mod tests {
     #[test]
     fn error_response_round_trips() {
         round_trip(ResponseBody::Error(ErrorResponse {
-            code: ErrorCodeWire::InvalidArgument as u16,
-            category: ErrorCategoryWire::Validation as u8,
+            code: ErrorCodeWire::InvalidArgument,
+            category: ErrorCategoryWire::Validation,
             message: "field 'top_k' out of range".into(),
             details: Some(ErrorDetails {
                 field: Some("top_k".into()),
@@ -1126,13 +1122,8 @@ mod tests {
 
         let welcome = ResponseBody::Welcome(WelcomePayload {
             server_id: "brain-server/0.5.0".into(),
-            chosen_version: 1,
             connection_id: sample_uuid(20),
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
+            capabilities: HelloCapabilities { streaming: true },
             server_features: ServerFeatures {
                 max_payload_size: 16 * 1024 * 1024 - 1,
                 max_concurrent_streams: 1024,

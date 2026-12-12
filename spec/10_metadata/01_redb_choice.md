@@ -55,7 +55,6 @@ The world's most-used embedded database. C with bindings.
 
 - C dependency.
 - SQL surface area is more than Brain requires (Brain does not need SQL parsing or query optimization on top of redb's primitives).
-- Schema migrations are heavy for Brain's model.
 - Performance for Brain's access patterns is comparable or worse than redb.
 
 For deployments wanting SQL-style introspection, an external mirror (export to SQLite or PostgreSQL) is feasible at the SUBSCRIBE layer.
@@ -172,7 +171,7 @@ The redb library guarantees that, within a redb major version, files written by 
 
 Brain pins redb to an **exact** version rather than a range (§13) and bumps deliberately.
 
-Brain also has its own format gate underneath redb's, and it is stricter: `__schema_meta` holds a `schema_version` and Brain **refuses a database written by any other version**, rather than migrating it ([`02_table_layout.md`](02_table_layout.md) §6). redb's own minor-version compatibility therefore does not decide whether a Brain data directory opens.
+Brain validates typed store admission and table types at open (see [Table layout](02_table_layout.md#6-store-admission)).
 
 A second, narrower gate sits on the LLM cache: redb types a table by its key and value signatures, so a cache file whose key predates the credential-scope component fails to open and the shard refuses to start ([`02_table_layout.md`](02_table_layout.md) §16.3).
 

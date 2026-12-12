@@ -145,7 +145,7 @@ Consolidation is billed to the tenant whose memories it consolidates: the namesp
 
 ## 12. The "all workers paused" scenario
 
-**Failure mode.** Operator pauses all workers (e.g., for migration, debugging).
+**Failure mode.** Operator pauses all workers (e.g., for debugging).
 
 **Detection.** Operator action; all workers idle.
 
@@ -226,6 +226,6 @@ After a restart:
 - **Every scan cursor is in-process and resets**: decay, counter reconciliation, edge scrub and the confidence sweep all restart from the beginning of their table. None is persisted. That is safe because each one's work is idempotent — decay recomputes a closed form over immutable fields, the reconcilers recompute from the authoritative tables — so a re-scan produces the same result rather than compounding.
 - **In-flight channel contents are gone.** A derivation enqueue that had not been drained is lost with the channel. The one queue that survives is the statement-embed queue, because it is a redb table.
 - The extractor's apply-failure ladder is also in-process and clears, which is the behaviour worth having: a restart is exactly the kind of event that clears the conditions that ladder exists for.
-- The state-carrying workers (backfill, FORGET cascade, schema migration) are the exception: they resume from `worker_checkpoints` and skip items already `Completed`.
+- The state-carrying workers (backfill, FORGET cascade) are the exception: they resume from `worker_checkpoints` and skip items already `Completed`.
 
 Durability of completed work is unaffected either way — every worker's output commits transactionally or not at all.

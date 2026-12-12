@@ -541,7 +541,7 @@ fn build_retriever_for_query(
     stores: NamespaceStores,
     query: [f32; VECTOR_DIM],
 ) -> BrainSemanticRetriever {
-    let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
+    let (reader, _writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw::new");
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: query,
         fingerprint: [0u8; 16],
@@ -556,7 +556,7 @@ fn build_retriever_with_models(
     embedder_fp: [u8; 16],
     index_fp: [u8; 16],
 ) -> BrainSemanticRetriever {
-    let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
+    let (reader, _writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw::new");
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: embedder_fp,
@@ -785,7 +785,7 @@ fn empty_memory_corpus_returns_no_hits() {
 #[test]
 fn memory_scope_returns_ranked_hits() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
     let id2 = MemoryId::pack(0, 2, 0);
@@ -823,7 +823,7 @@ fn memory_scope_returns_ranked_hits() {
 #[test]
 fn space_id_filter_narrows() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space_a = SpaceId::new();
     let space_b = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
@@ -880,7 +880,7 @@ fn namespace_filter_excludes_foreign_namespace() {
     //                which is what the row-level wall exists for: resolving
     //                the right store is not on its own enough
     let (_dir, stores, _system) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
     let own_ns = brain_core::NamespaceId::from(7u32);
     let foreign_ns = brain_core::NamespaceId::from(9u32);
@@ -957,7 +957,7 @@ fn namespace_filter_excludes_foreign_namespace() {
 #[test]
 fn created_at_range_filter_narrows() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
     let id2 = MemoryId::pack(0, 2, 0);
@@ -1002,7 +1002,7 @@ fn created_at_range_filter_narrows() {
 #[test]
 fn text_query_path_routes_through_embedder() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id = MemoryId::pack(0, 1, 0);
 
@@ -1033,7 +1033,7 @@ fn text_query_path_routes_through_embedder() {
 #[test]
 fn similarity_threshold_drops_low_scores() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
     let id2 = MemoryId::pack(0, 2, 0);
@@ -2091,7 +2091,7 @@ fn empty_scope_touches_no_index() {
     let id = plant_memory(&metadata, 10, 1, space, 7, 100, one_hot(0), false);
     register_session_memory(&metadata, space, 7);
     let retriever = build_retriever(stores);
-    let mut graph = HnswIndex::with_capacity_hint(IndexParams::default_v1(), 1).unwrap();
+    let mut graph = HnswIndex::with_capacity_hint(IndexParams::default(), 1).unwrap();
     graph.insert(id, &one_hot(0)).unwrap();
     retriever.memory_index.swap(graph);
 
@@ -2219,7 +2219,7 @@ fn bruteforce_skips_unplaced_rows_even_when_the_shared_graph_holds_them() {
     // An unplaced row stays outside the exact results even if a stale
     // shared graph still holds its vector.
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
 
     // Timeline row + metadata row, but DELIBERATELY no artifact vector.
@@ -2307,7 +2307,7 @@ fn include_tombstoned_never_widens_a_single_space_read() {
 #[test]
 fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
 
     // 3 live + 3 tombstoned, all at the exact query vector so cosine alone
@@ -3220,11 +3220,11 @@ fn statement_wall_fixture() -> (
         ids.push(st.id);
     }
 
-    let mut index = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+    let mut index = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
     for id in &ids {
         index.insert(*id, &one_hot(0)).unwrap();
     }
-    let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
+    let (reader, _writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw::new");
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
@@ -3372,11 +3372,11 @@ fn statement_session_fixture() -> (
     }
     wtxn.commit().unwrap();
 
-    let mut index = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+    let mut index = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
     for id in &ids {
         index.insert(*id, &one_hot(0)).unwrap();
     }
-    let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
+    let (reader, _writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw::new");
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
@@ -3587,7 +3587,7 @@ fn register_space_in(metadata: &MetadataDb, namespace: u32, space: SpaceId, memo
 #[test]
 fn the_namespace_wide_lane_reads_the_namespaces_own_store_not_the_shard_store() {
     let (_dir, stores, tenant) = fresh_metadata();
-    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
     let space = SpaceId::new();
     let mine = MemoryId::pack(0, 1, 0);
     let decoy = MemoryId::pack(0, 2, 0);

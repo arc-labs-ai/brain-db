@@ -16,12 +16,6 @@
 //!   it does not work — so a `PASSAGES` answer must say it is the omission
 //!   rule's result and not a judgement about the cue.
 //!
-//! The legacy-frame cases carry byte strings captured from the committed
-//! conformance corpus before the shape fields existed. They are frozen here
-//! deliberately: re-blessing the corpus replaces those files, so without a
-//! copy nothing would still assert that a peer built before this change can
-//! be decoded.
-
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
@@ -30,34 +24,6 @@ use brain_protocol::{
     RecallRequest, RecallResponseFrame, ResolvedCell, ShapeDispositionWire, StatementKindWire,
     StatementObjectWire, StatementValueWire, StatementView, WantWire,
 };
-
-/// A RECALL response frame encoded by a build that had `answer_kind` and no
-/// shape at all: `{answer_kind: "None", memories: [], is_final: true,
-/// cumulative_count: 0, estimated_remaining: 0}`. Copied from the corpus
-/// fixture `resp_recall.bin` as it stood before the shape fields existed.
-const LEGACY_RECALL_FRAME_HEX: &str = "a56b616e737765725f6b696e64644e6f6e65686d656d6f7269\
-6573806869735f66696e616cf57063756d756c61746976655f636f756e740073657374696d617465645f7265\
-6d61696e696e6700";
-
-/// A RECALL request encoded by a build with no `want`, no `resolved_cell` and
-/// no `claims_cursor`. Copied from the corpus fixture `req_recall.bin` as it
-/// stood before those fields existed.
-const LEGACY_RECALL_REQUEST_HEX: &str = "b0686375655f74657874757768617420636f6c6f7220697320\
-74686520736b796c7375626a6563745f6e616d6563736b796b6d61785f726573756c74730a74636f6e666964\
-656e63655f7468726573686f6c64fa3e99999a6e73657373696f6e5f66696c7465728101746167655f626f75\
-6e645f756e69785f6e616e6f73f6781c61735f6f665f7265636f72645f74696d655f756e69785f6e616e6f73\
-1b17bb23f0a5eb00006b6b696e645f66696c74657281006e73616c69656e63655f666c6f6f72fa3dcccccd6d\
-696e636c7564655f6564676573f56d696e636c7564655f6772617068f46c696e636c7564655f74657874f56a\
-726571756573745f69645011111111111111111111111111111111667478
-6e5f6964f6657472616365f56573636f7065655370616365";
-
-fn hex(s: &str) -> Vec<u8> {
-    let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    assert!(clean.len().is_multiple_of(2), "hex literal has a half byte");
-    (0..clean.len() / 2)
-        .map(|i| u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).expect("hex digit"))
-        .collect()
-}
 
 fn decode_frame(bytes: &[u8]) -> RecallResponseFrame {
     match ResponseBody::decode(Opcode::RecallResp, bytes).expect("recall frame decodes") {
@@ -433,61 +399,27 @@ fn round_trip_request(request: &RecallRequest) -> RecallRequest {
 // Peers on either side of this change.
 // ---------------------------------------------------------------------------
 
-/// A frame a peer wrote before any shape existed still decodes, and reads as
-/// the only thing it can have been: `PASSAGES`, declared by nobody. Its
-/// `answer_kind` key is ignored rather than rejected.
 #[test]
-fn a_recall_frame_written_before_the_shape_existed_still_decodes() {
-    let frame = decode_frame(&hex(LEGACY_RECALL_FRAME_HEX));
-    assert_eq!(
-        frame.shape,
-        AnswerShapeWire::Passages,
-        "every recall predating the shape was passages"
-    );
-    assert_eq!(frame.shape_disposition, ShapeDispositionWire::NotDeclared);
-    assert_eq!(frame.empty_reason, None);
-    assert_eq!(frame.emptied_by_state, None);
-    assert_eq!(frame.cell, None);
-    assert!(frame.claims.is_empty());
-    assert!(frame.claims_next_cursor.is_empty());
-    assert!(
-        !frame.evidence_complete,
-        "a frame that asserts nothing about its evidence must not read as complete"
-    );
-    // The old frame's own fields survive unchanged.
-    assert!(frame.memories.is_empty());
-    assert!(frame.is_final);
-    assert_eq!(frame.cumulative_count, 0);
-    assert_eq!(frame.estimated_remaining, Some(0));
-    assert_eq!(frame.trace, None);
-    // An old `answer_kind: None` frame is an empty PASSAGES, never the
-    // explicit EMPTY: the wire it was written on could not express EMPTY.
-    assert!(!frame.is_explicitly_empty());
+fn recall_frame_requires_shape_and_evidence_fields() {
+    #[derive(serde::Serialize)]
+    struct IncompleteRecall {
+        memories: Vec<MemoryResult>,
+        is_final: bool,
+        cumulative_count: u32,
+        estimated_remaining: Option<u32>,
+    }
+
+    let reply = IncompleteRecall {
+        memories: vec![],
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: None,
+    };
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&reply, &mut bytes).expect("encode incomplete reply");
+    assert!(ResponseBody::decode(Opcode::RecallResp, &bytes).is_err());
 }
 
-/// A request a peer wrote before `want` existed still decodes, and declares
-/// no shape and no cell — so it answers as passages, which is what it always
-/// did.
-#[test]
-fn a_recall_request_written_before_the_want_existed_still_decodes() {
-    let request = decode_request(&hex(LEGACY_RECALL_REQUEST_HEX));
-    assert_eq!(request.want, None);
-    assert_eq!(request.resolved_cell, None);
-    assert!(request.claims_cursor.is_empty());
-    // The old request's own fields survive unchanged.
-    assert_eq!(request.cue_text, "what color is the sky");
-    assert_eq!(request.subject_name, "sky");
-    assert_eq!(request.max_results, 10);
-    assert!(request.trace);
-    assert_eq!(
-        request.as_of_record_time_unix_nanos,
-        Some(1_710_000_000_000_000_000)
-    );
-}
-
-/// A caller that declares nothing pays nothing: the three request fields are
-/// omitted from the map entirely, so an undeclared recall is byte-identical
-/// to one from a peer that never had them, bar the one defaulted key.
 #[test]
 fn an_undeclared_want_and_cell_are_absent_from_the_wire() {
     let bytes = RequestBody::Recall(base_request()).encode();
@@ -506,10 +438,8 @@ fn an_undeclared_want_and_cell_are_absent_from_the_wire() {
     assert!(text.contains("claims_cursor"));
 }
 
-/// A shape this build cannot name costs the one field and not the answer: a
-/// peer one version ahead must still be readable.
 #[test]
-fn a_shape_a_newer_peer_names_does_not_destroy_the_frame() {
+fn recall_frame_refuses_an_unknown_shape() {
     let mut bytes = ResponseBody::Recall(RecallResponseFrame {
         memories: vec![memory()],
         ..base_frame()
@@ -526,13 +456,7 @@ fn a_shape_a_newer_peer_names_does_not_destroy_the_frame() {
     assert_eq!(bytes[value_at], AnswerShapeWire::Passages as u8);
     bytes[value_at] = 10;
 
-    let frame = decode_frame(&bytes);
-    assert_eq!(
-        frame.shape,
-        AnswerShapeWire::Unknown,
-        "an unnameable shape reads as unknown"
-    );
-    assert_eq!(frame.memories.len(), 1, "the rest of the frame survives");
+    assert!(ResponseBody::decode(Opcode::RecallResp, &bytes).is_err());
 }
 
 /// A cell is addressable by the pair alone, so a declaration missing either
@@ -562,11 +486,8 @@ fn half_a_declaration_addresses_no_cell() {
     assert_eq!(back.resolved_cell, Some(no_subject));
 }
 
-/// A want this build cannot name costs the one field and not the request, so
-/// a server one version behind refuses a want it does not know instead of
-/// failing to decode the frame at all.
 #[test]
-fn a_want_a_newer_peer_names_does_not_destroy_the_request() {
+fn recall_request_refuses_an_unknown_want() {
     let mut bytes = RequestBody::Recall(RecallRequest {
         want: Some(WantWire::Passages),
         ..base_request()
@@ -581,9 +502,7 @@ fn a_want_a_newer_peer_names_does_not_destroy_the_request() {
     assert_eq!(bytes[value_at], WantWire::Passages as u8);
     bytes[value_at] = 9;
 
-    let request = decode_request(&bytes);
-    assert_eq!(request.want, Some(WantWire::Unknown));
-    assert_eq!(request.cue_text, base_request().cue_text);
+    assert!(RequestBody::decode(Opcode::RecallReq, &bytes).is_err());
 }
 
 // ---------------------------------------------------------------------------

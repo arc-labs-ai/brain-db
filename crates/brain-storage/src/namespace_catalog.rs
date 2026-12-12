@@ -29,12 +29,11 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 
 use brain_core::NamespaceId;
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::{NamespacePaths, ShardPaths};
-
-const CATALOG_VERSION: u32 = 1;
 
 /// Distinguishes the scratch files of two concurrent writers in one process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +97,7 @@ impl fmt::Display for NamespaceUuid {
 /// One namespace's row: its interned id on this shard, the name the registry
 /// currently gives it, and the address of its directory.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NamespaceCatalogEntry {
     pub id: u32,
     /// The registry's current name for this namespace. A label, refreshed on
@@ -109,19 +109,51 @@ pub struct NamespaceCatalogEntry {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct NamespaceCatalogFile {
-    version: u32,
-    namespaces: Vec<NamespaceCatalogEntry>,
+    namespaces: Vec<CatalogObject<NamespaceCatalogEntry>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+struct CatalogObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CatalogObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = CatalogObject<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a namespace catalog object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(CatalogObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum NamespaceCatalogError {
     #[error("catalog I/O: {0}")]
     Io(#[from] io::Error),
-    #[error("catalog JSON: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("unsupported catalog version {0}")]
-    Version(u32),
+    #[error("catalog JSON at {path}: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("invalid namespace catalog at {path}: namespace {id} has a nil address")]
+    NilAddress { path: PathBuf, id: u32 },
+    #[error("invalid namespace catalog at {path}: duplicate namespace id {id}")]
+    DuplicateId { path: PathBuf, id: u32 },
+    #[error("invalid namespace catalog at {path}: duplicate namespace address {uuid}")]
+    DuplicateAddress { path: PathBuf, uuid: NamespaceUuid },
     #[error("namespace {0} has no catalog address")]
     UnknownNamespace(u32),
     /// The catalog is absent or unreadable and `ns/` already holds namespace
@@ -146,12 +178,30 @@ pub enum NamespaceCatalogError {
 pub fn load_catalog(
     shard_root: &Path,
 ) -> Result<Vec<NamespaceCatalogEntry>, NamespaceCatalogError> {
-    let bytes = fs::read(ShardPaths::at(shard_root).namespace_catalog())?;
-    let file: NamespaceCatalogFile = serde_json::from_slice(&bytes)?;
-    if file.version != CATALOG_VERSION {
-        return Err(NamespaceCatalogError::Version(file.version));
+    let path = ShardPaths::at(shard_root).namespace_catalog();
+    let bytes = fs::read(&path)?;
+    let CatalogObject(file): CatalogObject<NamespaceCatalogFile> =
+        serde_json::from_slice(&bytes).map_err(|source| NamespaceCatalogError::Json {
+            path: path.clone(),
+            source,
+        })?;
+    let mut ids = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    let mut entries = Vec::with_capacity(file.namespaces.len());
+    for CatalogObject(entry) in file.namespaces {
+        let NamespaceCatalogEntry { id, uuid, .. } = entry;
+        if uuid.0.is_nil() {
+            return Err(NamespaceCatalogError::NilAddress { path, id });
+        }
+        if !ids.insert(id) {
+            return Err(NamespaceCatalogError::DuplicateId { path, id });
+        }
+        if !addresses.insert(uuid) {
+            return Err(NamespaceCatalogError::DuplicateAddress { path, uuid });
+        }
+        entries.push(entry);
     }
-    Ok(file.namespaces)
+    Ok(entries)
 }
 
 /// A shard's namespace addresses. Readers see a complete durable snapshot.
@@ -306,14 +356,18 @@ fn reconcile_catalog(
 /// Read the catalog for a read-modify-write, refusing to start from nothing
 /// when `ns/` already holds directories this file was the only record of.
 ///
-/// An absent or unreadable catalog over an empty `ns/` is a first boot: there
-/// is no address to lose, so it starts from nothing and writes one.
+/// Only an absent catalog over an empty `ns/` permits initialization.
 fn load_for_update(shard_root: &Path) -> Result<Vec<NamespaceCatalogEntry>, NamespaceCatalogError> {
     match load_catalog(shard_root) {
         Ok(entries) => Ok(entries),
-        Err(_) => {
+        Err(error) => {
             refuse_rebuild_over_populated_ns(shard_root)?;
-            Ok(Vec::new())
+            match error {
+                NamespaceCatalogError::Io(source) if source.kind() == io::ErrorKind::NotFound => {
+                    Ok(Vec::new())
+                }
+                error => Err(error),
+            }
         }
     }
 }
@@ -361,8 +415,11 @@ fn write_catalog(
     let target = paths.namespace_catalog();
     let tmp = catalog_temp_path(&target);
     let bytes = serde_json::to_vec_pretty(&NamespaceCatalogFile {
-        version: CATALOG_VERSION,
-        namespaces: entries.to_vec(),
+        namespaces: entries.iter().cloned().map(CatalogObject).collect(),
+    })
+    .map_err(|source| NamespaceCatalogError::Json {
+        path: target.clone(),
+        source,
     })?;
 
     let result = (|| {
@@ -426,16 +483,15 @@ mod tests {
     fn truncated_catalog_is_reported_as_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         crate::ensure_dirs(dir.path()).unwrap();
-        fs::write(
-            ShardPaths::at(dir.path()).namespace_catalog(),
-            b"{\"version\":1",
-        )
-        .unwrap();
+        let path = ShardPaths::at(dir.path()).namespace_catalog();
+        let bytes = br#"{"namespaces":["#;
+        fs::write(&path, bytes).unwrap();
 
         assert!(matches!(
-            load_catalog(dir.path()),
-            Err(NamespaceCatalogError::Json(_))
+            reconcile_catalog(dir.path(), &[]),
+            Err(NamespaceCatalogError::Json { path: rejected, .. }) if rejected == path
         ));
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     /// An address is allocated once. The second ask is the first answer, or a
@@ -616,7 +672,7 @@ mod tests {
     /// Losing the catalog over a populated `ns/` is a refusal, not a rebuild.
     ///
     /// Each of those directories is named by an address recorded only here, so
-    /// starting from an empty catalog would allocate new ones and leave every
+    /// an empty catalog would leave every
     /// existing directory unreachable. The refusal names the directory count,
     /// and nothing on disk is touched.
     #[test]

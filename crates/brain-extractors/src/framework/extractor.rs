@@ -107,7 +107,6 @@ pub trait Extractor: Send + Sync {
     fn kind(&self) -> ExtractorKind;
     /// Canonical qname, e.g. `"acme:person_mentions"`.
     fn name(&self) -> &str;
-    fn extractor_version(&self) -> u32;
 
     /// The namespace this extractor was declared under (`brain` for the
     /// seeded system extractors, the uploader's namespace for user

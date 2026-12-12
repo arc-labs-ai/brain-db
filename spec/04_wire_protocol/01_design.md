@@ -48,7 +48,7 @@ For a system whose value proposition is latency, Brain keeps a custom binary fra
 
 The trade-off is real but small:
 
-- **Cost:** a client implements Brain's 32-byte framing (header, CRC32C, opcode dispatch). It is fully specified here and is a few dozen lines in any language.
+- **Cost:** a client implements Brain's 31-byte framing (header, CRC32C, opcode dispatch). It is fully specified here and is a few dozen lines in any language.
 - **Cost:** Brain implements its own observability hooks (gRPC's metadata propagation comes for free).
 - **Benefit:** predictable, allocation-light framing on the hot path; portable payloads any language reads with an off-the-shelf CBOR library; the contiguous-array layout retained where it matters — the trailing raw-vector section ([`02_wire_format.md`](02_wire_format.md)) and all internal storage (WAL, arena), which keep their original layout.
 
@@ -87,7 +87,7 @@ WebSockets are a TCP-based bidirectional framing on top of HTTP. For browser cli
 
 Brain's server-to-server target uses raw TCP framing. Browser clients are out of scope (Brain is a server, not a browser-side library); if ever needed, a WebSocket-tunneling proxy can wrap the protocol.
 
-## 5. Why a 32-byte fixed header
+## 5. Why a 31-byte fixed header
 
 Fixed-size headers simplify parsing:
 
@@ -162,7 +162,7 @@ The original `u8` substrate opcode table was already dense (`0x20–0x29` cognit
 
 - (a) **renumber to fit gaps** loses the mnemonic (`0x3x = entity`) and produces non-contiguous family ranges. ~30+ typed-graph opcodes don't fit cleanly in the ~38 free bytes without spreading across `0x03`, `0x0F`, `0x27`, etc.
 - (b) **sub-opcode under one substrate byte** adds one byte per typed-graph frame and a separate dispatch entry. Workable but always-on overhead even when reading a single `ENTITY_GET`.
-- (c) **u16 with namespace prefix** is a one-time cost (the `u8 → u16` migration) for permanent clarity. Substrate ops kept their byte values (`ENCODE_REQ = 0x0020`); typed-graph ops live at `0x01xx`; future namespaces (statements-only, audit, etc.) have `0x02xx`–`0xFFxx` reserved.
+- (c) **u16 with namespace prefix** assigns substrate operations to namespace zero (`ENCODE_REQ = 0x0020`); typed-graph ops live at `0x01xx`; future namespaces (statements-only, audit, etc.) have `0x02xx`–`0xFFxx` reserved.
 
 The opcode width and the `flags` byte are the current wire shape; see [`03_opcodes.md`](03_opcodes.md).
 
@@ -303,7 +303,7 @@ UUIDv7 is timestamp-prefixed → naturally sorts by creation order, which helps 
 
 ### Choice
 
-Schemaless deployments are **first-class**, not a "legacy" or "minimal" mode. Brain works fully without a schema; the typed graph is opt-in via `SCHEMA_UPLOAD`.
+Schemaless deployments support the cognitive primitives. Brain works fully without a schema; the typed graph is opt-in via `SCHEMA_UPLOAD`.
 
 ### Reasoning
 
@@ -315,7 +315,7 @@ The wire protocol's design choices:
 
 - **Custom binary, not gRPC** — for latency.
 - **TCP, not UDP/QUIC** — for ordering and reliability.
-- **32-byte fixed header** — for parser simplicity.
+- **31-byte fixed header** — for parser simplicity.
 - **CBOR + raw-vector split** — portable structured payloads (no SDK required), untagged bulk vectors on the one op that carries them.
 - **CRC32C checksums** — for error detection without crypto cost.
 - **Client-allocated 32-bit stream IDs** — for streaming model.

@@ -215,7 +215,7 @@ fn fresh_db() -> (TempDir, MetadataDb) {
 
 fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
     Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
     ))
 }
 
@@ -473,8 +473,6 @@ fn auto_alias_confirmed_by_disambiguator_still_merges() {
 
 #[test]
 fn auto_alias_with_no_disambiguator_merges_on_threshold_alone() {
-    // Back-compat: when no disambiguator is wired, the cosine threshold
-    // stays the sole arbiter and the high-cosine match auto-aliases.
     let embedder = Arc::new(ScriptedEmbedder::new());
     let (_dir, mut db) = fresh_db();
     let hnsw = fresh_hnsw();

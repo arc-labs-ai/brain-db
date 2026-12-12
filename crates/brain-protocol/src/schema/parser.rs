@@ -253,8 +253,7 @@ pub fn parse_schema(input: &str) -> Result<Schema, ParseError> {
                 schema.namespace = parse_namespace_decl(inner);
             }
             Rule::use_decl => {
-                // The grammar admits the token; v1 has no multi-document
-                // support — accept-and-discard.
+                // The parser accepts and discards the import declaration.
                 let _ = inner;
             }
             Rule::entity_type_def => {
@@ -948,8 +947,7 @@ fn parse_extractor_def(pair: Pair<'_, Rule>) -> Result<ExtractorDef, ParseError>
                 fields.push(ExtractorField::DependsOn(parse_identifier_list(list)));
             }
             Rule::extractor_resolver_field => {
-                // Body content is intentionally discarded — the resolver
-                // schema isn't defined yet; v1 ships an empty placeholder.
+                // Resolver clauses produce an empty configuration.
                 fields.push(ExtractorField::Resolver(ResolverConfig::default()));
             }
             _ => {}

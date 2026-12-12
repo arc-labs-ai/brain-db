@@ -43,7 +43,7 @@ const BINDING_FILE: &str = "embed_provider_binding.toml";
 
 /// Separates this digest's key space from every other use of BLAKE3 here, so a
 /// recorded digest proves nothing anywhere else.
-const DIGEST_DOMAIN: &[u8] = b"brain embed key binding v1:";
+const DIGEST_DOMAIN: &[u8] = b"brain embed key binding:";
 
 /// Hex characters of the digest kept. Enough that two keys in one deployment
 /// never collide; short enough to read in a file an operator may open.

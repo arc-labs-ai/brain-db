@@ -2,7 +2,7 @@
 //!
 //! Wraps the sealed, scoped cache in [`brain_metadata::LlmCacheDb`]. An entry
 //! is keyed by the memory's `(namespace, space, subject, row)` and a keyed
-//! digest of the request, with `(extractor_id, extractor_version, model_id)`
+//! digest of the request, with `(extractor_id, model_id)`
 //! trailing, so two extractor versions can co-exist on the same memory and
 //! the sweeper can drop entries by expiry. The value is sealed under the
 //! memory's subject data key: erasing the subject destroys the key that opens

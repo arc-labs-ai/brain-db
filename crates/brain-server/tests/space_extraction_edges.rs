@@ -50,7 +50,9 @@ const BUILT_IN_ENTITY_TYPES: [u32; 6] = [1, 2, 3, 4, 5, 6];
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -73,13 +75,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "space-extraction-edges-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -208,7 +205,7 @@ impl Client {
         if let ResponseBody::Error(error) = &body {
             assert_ne!(
                 error.code,
-                ErrorCodeWire::Overloaded as u16,
+                ErrorCodeWire::Overloaded,
                 "opcode {opcode} answered Overloaded: {error:?}"
             );
         }

@@ -332,13 +332,12 @@ pub struct RelationTombstonedEvent {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaUpdatedEvent {
-    /// Namespace the new version belongs to.
+    /// Namespace whose active schema changed.
     pub namespace: String,
     pub from_version: u32,
     pub to_version: u32,
-    /// Always `true` in v1 — no diff computed.
-    pub backward_compatible: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +428,19 @@ mod tests {
             namespace: "acme".into(),
             from_version: 1,
             to_version: 2,
-            backward_compatible: true,
         }));
+    }
+
+    #[test]
+    fn schema_event_refuses_foreign_fields() {
+        use ciborium::value::Value;
+
+        let event = Value::Map(vec![
+            (Value::Text("namespace".into()), Value::Text("acme".into())),
+            (Value::Text("from_version".into()), Value::Integer(1.into())),
+            (Value::Text("to_version".into()), Value::Integer(2.into())),
+            (Value::Text("unexpected".into()), Value::Bool(true)),
+        ]);
+        assert!(from_cbor_bytes::<SchemaUpdatedEvent>(&to_cbor_bytes(&event)).is_err());
     }
 }

@@ -78,7 +78,7 @@ fn build_fixture_with(bus: EventBus) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     // One resolver for the writer and the executor both: a second over this
     // shard root could not open the per-namespace file redb already holds.
     let stores = brain_ops::test_support::keyed_stores_for_tests(metadata, tempdir.path());

@@ -1442,7 +1442,7 @@ mod tests {
     use crate::tables::residency::{
         budget_get, budget_provision, residency_get, residency_write, BudgetRead, ResidencyRow,
     };
-    use crate::tables::schema_version::{SchemaVersionRow, VALIDATOR_VERSION};
+    use crate::tables::schema_version::SchemaVersionRow;
     use crate::tables::scope::{DeclScope, RowScope, TypeScope};
     use crate::tables::vector_pointer::{
         arm_watch, memory_vector_pointer_get, memory_vector_pointer_put, read_watch,
@@ -1863,7 +1863,6 @@ mod tests {
             uploaded_at_unix_nanos: T0,
             source: b"{}".to_vec(),
             source_text: None,
-            validator_version: VALIDATOR_VERSION,
         };
         wtxn.open_table(SCHEMA_VERSIONS_TABLE)
             .expect("schema versions")
@@ -3782,7 +3781,6 @@ mod tests {
                         uploaded_at_unix_nanos: T0,
                         source: b"{}".to_vec(),
                         source_text: None,
-                        validator_version: VALIDATOR_VERSION,
                     },
                 )
                 .expect("base schema version");

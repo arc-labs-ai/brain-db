@@ -2925,14 +2925,27 @@ mod tests {
     }
 
     #[test]
-    fn legacy_empty_attributes_decode_as_unchanged() {
-        let payload = MentionPayload::decode(b"\x00\x00\x00\x05Priya").unwrap();
-        assert_eq!(payload, MentionPayload::named("Priya"));
-        let payload = MentionPayload::decode(b"\x00\x00\x00\x05PriyaA").unwrap();
-        assert_eq!(
-            payload,
-            MentionPayload::new("Priya", AttributeIntent::Set(b"A".to_vec()))
-        );
+    fn spelling_requires_explicit_attribute_intent() {
+        let named = MentionPayload::named("Priya");
+        let empty = MentionPayload::new("Priya", AttributeIntent::Set(Vec::new()));
+        assert_eq!(MentionPayload::decode(&named.encode()).unwrap(), named);
+        assert_eq!(MentionPayload::decode(&empty.encode()).unwrap(), empty);
+        assert!(matches!(
+            MentionPayload::decode(b"\x00\x00\x00\x05Priya"),
+            Err(MentionKeyError::Unreadable)
+        ));
+        let mut truncated = MentionPayload::new("Priya", AttributeIntent::Set(vec![1])).encode();
+        truncated.pop();
+        assert!(matches!(
+            MentionPayload::decode(&truncated),
+            Err(MentionKeyError::Unreadable)
+        ));
+        let mut trailing = named.encode();
+        trailing.push(0);
+        assert!(matches!(
+            MentionPayload::decode(&trailing),
+            Err(MentionKeyError::Unreadable)
+        ));
     }
 
     #[test]

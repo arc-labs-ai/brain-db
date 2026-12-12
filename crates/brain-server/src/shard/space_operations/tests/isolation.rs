@@ -162,7 +162,7 @@ fn listed(items: &[MemoryListItem]) -> Vec<u128> {
 /// vector, over the fixture's own namespace stores.
 fn recall_context(fixture: &Fixture) -> brain_ops::OpsContext {
     let (index, writer) =
-        brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
     let writer = Arc::new(brain_ops::RealWriterHandle::new(
         fixture.stores.clone(),
         writer,

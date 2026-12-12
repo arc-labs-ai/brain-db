@@ -19,7 +19,6 @@ use brain_storage::wal::payload::CheckpointEndPayload;
 
 use crate::checkpoint_progress::CheckpointState;
 use crate::db::MetadataDb;
-use crate::storage_version::CURRENT_SCHEMA_VERSION;
 use crate::tables::checkpoint::{CheckpointMeta, CHECKPOINTS_TABLE};
 
 use super::transient;
@@ -60,7 +59,6 @@ impl MetadataDb {
                 p.checkpoint_id,
                 p.durable_lsn,
                 p.arena_capacity,
-                u64::from(CURRENT_SCHEMA_VERSION),
                 started_at,
                 timestamp_ns,
             );

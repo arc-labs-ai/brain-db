@@ -62,7 +62,7 @@ The full justification for this model — the alternatives considered, the trade
 
 Every memory is, internally, a 1536-byte payload (384 × 4 bytes) plus metadata. Similarity between two memories is a dot product (~400 floating-point operations on each pair). "Similar to a cue" means "high dot product with the cue vector". Storage and indexing decisions are dominated by the size and distribution of these vectors.
 
-The system is non-modal in v1: we handle English text only. Multi-modal storage (images, audio) is a possible v2 extension; the storage and index layers don't care about modality, but the embedding layer and operations would need rework.
+Brain stores text.
 
 ---
 

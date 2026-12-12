@@ -1,6 +1,6 @@
 # 19.05 Acceptance Test Suite
 
-The structured test suite that v1 must pass for release.
+The structured release acceptance suite.
 
 ## 1. The structure
 
@@ -149,20 +149,16 @@ Fault injection during recovery:
 - Recovery should be idempotent (multiple attempts converge).
 - Test by interrupting recovery itself.
 
-## 11. On-disk format tests
+## 11. Stored record validation cases
 
-Every persistent artifact carries a format version in its header, and a mismatch is a **refusal, not a best-effort parse**:
-
-- HNSW snapshot: `FORMAT_VERSION = 3`; a differing version returns `HeaderError::UnsupportedVersion` before any payload is parsed, and ahead of the CRC check (`crates/brain-index/src/persistence.rs:53-61,142-163`).
-- WAL segment: `WAL_SEGMENT_FORMAT_VERSION_V1 = 1` (`crates/brain-storage/src/wal/segment.rs:56`).
-- PQ codebook: `CODEBOOK_FORMAT_VERSION = 1`, written on serialize and refused on decode (`crates/brain-index/src/pq/codebook.rs:223,133,161`).
-
-Tests to hold:
-- Load current-format data with the current binary: works.
-- Load data whose header version differs: rejected with the version error, naming the version found — never silently reinterpreted under the current layout.
-- Corrupt a header's version field and recompute its CRC: still rejected, proving the version gate is independent of the integrity check.
-
-The version check exists so that an incompatible layout fails loudly at open. There is no in-place converter and no conversion tool: a format change means a rebuild of the derived artifact from authoritative state, which §10 of [`06_complete_acceptance.md`](06_complete_acceptance.md) already requires of every derived index.
+- Encode and decode a valid record through the production writer and reader.
+- Truncate a WAL segment below its complete header length. Opening it must
+  refuse the segment and identify its path before replay.
+- Present a valid-checksum arena header for a different shard. Opening the
+  arena must reject the shard identity.
+- Truncate the 60-byte HNSW snapshot wrapper, replace its `BHNS` type magic,
+  or corrupt a checksummed byte. The reader must refuse each input. Rebuild
+  from authoritative data after refusal.
 
 ## 12. Performance tests
 
@@ -300,7 +296,7 @@ Must include:
 - Separately, one case per **step** that reports `Alias`, since one tier covers five distinct mechanisms: the alias index (step 2), trigram fuzzy (4), token-containment coref (5), diminutive coref (6) and retroactive nickname absorption (7). A single `Alias` assertion cannot tell them apart.
 - One case for the digit-run guard: `eval-0916` must not resolve onto `eval-0917` through any string-matching step or the embedding auto-alias.
 - Resolver adversarial-input cases: Unicode multi-byte, empty / whitespace-only candidates, very-long candidates, and pathological trigram inputs like `"aaaaa..."` — the input class where a trigram index degenerates to a near-full scan.
-- `MergeRecord` v2 round-trip (rkyv archive + commit/read).
+- `MergeRecord` round-trip (rkyv archive + commit/read).
 - `entity_merge_ops::merge_entity` + `unmerge_entity` pre-conditions and happy paths.
 - `Person` attribute encode / decode round-trip.
 - `ClientErrorEntityExt::entity_error` categorisation.

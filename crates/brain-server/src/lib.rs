@@ -214,7 +214,6 @@ pub fn run() -> ExitCode {
     let cfg = cfg;
 
     tracing::info!(
-        version = VERSION,
         commit = GIT_COMMIT,
         listen = %cfg.server.listen_addr,
         metrics = %cfg.server.metrics_addr,
@@ -1017,10 +1016,7 @@ mod linux_main {
         // so that is what is advertised — a client is never refused a stream
         // the handshake promised it.
         let limits = ConnectionLimits::for_bounds(brain_core::bounds::active());
-        let mut caps = ServerCapabilities::v1_default(
-            format!("brain-server/{}", env!("CARGO_PKG_VERSION")),
-            vec![AuthMethod::Token],
-        );
+        let mut caps = ServerCapabilities::streaming_only(NAME.to_owned(), vec![AuthMethod::Token]);
         caps.server_features.max_concurrent_streams = limits
             .max_concurrent_requests
             .min(limits.max_concurrent_subscriptions);
@@ -1162,7 +1158,6 @@ mod linux_main {
             if !shutdown.is_requested() {
                 progress.enter(BootPhase::Serving);
                 tracing::info!(
-                    version = super::VERSION,
                     commit = super::GIT_COMMIT,
                     shards = cfg.storage.shards(),
                     %data_addr,

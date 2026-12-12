@@ -79,7 +79,7 @@ fn classifier_row() -> ExtractorDefinition {
             entity_type: "brain:Person".into(),
         },
         fields: vec![
-            ExtractorField::Model("brain-basic-ner-v1".into()),
+            ExtractorField::Model("brain-basic-ner".into()),
             ExtractorField::ConfidenceThreshold(0.6),
         ],
     };

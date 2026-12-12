@@ -89,8 +89,8 @@ impl SingleOperationPreview {
     }
 }
 
-const TRANSACTION_ID_CONTEXT: &str = "brain native single operation transaction id v1";
-const NOOP_UNLINK_CONTEXT: &str = "brain native single operation no-op unlink v1";
+const TRANSACTION_ID_CONTEXT: &str = "brain native single operation transaction id";
+const NOOP_UNLINK_CONTEXT: &str = "brain native single operation no-op unlink";
 
 impl NativeSingleOperation {
     /// Authorize `body` for the effective caller and validate its arguments.

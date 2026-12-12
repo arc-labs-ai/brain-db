@@ -36,7 +36,7 @@ Users declare entity types, predicates, relation types, and extractors in a sing
 
 The DSL is designed for:
 - **Readability**: looks like documentation, not code.
-- **Stability**: changes are versioned; existing data migrates.
+- **Schema evolution**: accepted declarations advance the scope’s schema revision. Statement classification is computed at read time.
 - **Tooling**: parseable for editors, formatters, validators.
 
 ## Format
@@ -290,32 +290,11 @@ On schema upload:
 - Brain parses and validates.
 - Classifies every declaration against the registry; one conflict aborts the upload.
 - If anything is new, increments the version (e.g., from version 3 to version 4) and writes the document to the `schema_versions` table, in one transaction with the definition rows.
-- Enqueues a flag sweep, post-commit, so the upload's ack is not coupled to a full statement scan.
 
-Existing rows remain queryable, always. What the sweep does is set
-`OUTSIDE_ACTIVE_SCHEMA` on each statement and relation whose predicate or type
-is missing from the new active version, and clear it on each one the new
-version adopts. Readers keep returning flagged rows; a schema-strict query is
-the only thing that uses the flag, to drop them deliberately.
-
-## What a schema change does not do
-
-A schema change reconciles nothing. There is no migration plan, no automatic
-backfill, and no per-type action to choose: the new version becomes active, the
-flag sweep marks what now falls outside the vocabulary, and every existing row
-stays exactly as it was written. A statement's own `schema_version` records the
-version it was extracted under, which is what makes the old row interpretable
-rather than merely tolerated.
-
-Re-aligning the memories behind those rows is a separate, opt-in act.
-`[workers.extractor] reextract_on_schema_change` is **off** by default — spending a tenant's model
-budget is not a default — so the migration worker reports how many memories
-fall outside the new vocabulary and leaves the decision with the operator, who
-runs the admin `EXTRACT_BACKFILL` op. Turning the knob on has the worker
-enqueue them itself. Flagging alone never re-aligns anything.
-
-The reasoning behind that, and the action vocabulary a future reconciler would
-need, are in [`05_versioning.md`](05_versioning.md) §3.
+Existing statements remain queryable. When requested, classification compares
+a statement's predicate against the active schema. Upload commits the schema
+revision without rewriting statement rows. Operators can explicitly request
+extraction backfill for a corpus.
 
 ## Multiple schemas (namespaces)
 

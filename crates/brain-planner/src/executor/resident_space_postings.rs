@@ -4,14 +4,12 @@
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use brain_index::{
-    tantivy_shard::tokenizer::{active_lexical_language, lexical_terms},
-    RankedItem,
+use brain_index::{tantivy_shard::tokenizer::lexical_terms, RankedItem};
+use brain_metadata::tables::lexical_postings::{
+    require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
 };
-use brain_metadata::tables::lexical_postings::{CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE};
 use brain_metadata::{
-    lexical_key, verify_lexical_stamp, LexicalAnalyzer, LexicalAnalyzerStamp, LexicalPostingsError,
-    LexicalTermKey, PostingsReader, TermDigest,
+    lexical_key, LexicalAnalyzer, LexicalPostingsError, LexicalTermKey, PostingsReader, TermDigest,
 };
 
 use super::exact_recall::{ranked, RecallTxnOverlay};
@@ -25,21 +23,11 @@ use super::{
 
 const LOOKUP_STEPS: u64 = 262_144;
 
-/// Version of the term analysis the postings are built under. A change to
-/// how `lexical_terms` splits or normalises text bumps it, and generations
-/// built under the old value refuse the lexical lane.
-pub const LEXICAL_TOKENIZER_VERSION: u32 = 1;
-
-/// The process's term analyzer, stamped with its language and tokenizer
-/// version.
+/// The term analyzer for indexing and recall.
 #[derive(Clone, Copy, Default)]
 pub struct ProcessLexicalAnalyzer;
 
 impl LexicalAnalyzer for ProcessLexicalAnalyzer {
-    fn stamp(&self) -> LexicalAnalyzerStamp {
-        LexicalAnalyzerStamp::new(active_lexical_language(), LEXICAL_TOKENIZER_VERSION)
-    }
-
     fn terms(&self, text: &str, out: &mut Vec<String>) {
         out.extend(lexical_terms(text));
     }
@@ -189,7 +177,6 @@ impl ResidentSpaceUse {
             keys,
             self.records.namespace.raw(),
             self.identity().space(),
-            &ProcessLexicalAnalyzer,
         )? {
             LexicalLane::Empty if overlay.is_none() => return Ok(Vec::new()),
             LexicalLane::Empty => (
@@ -441,7 +428,7 @@ impl Bm25Scorer {
 
 /// What the lexical lane reads in one snapshot.
 enum LexicalLane {
-    /// The generation has no memories and no postings stamp: there is nothing to match.
+    /// The generation has no memories and no term key: there is nothing to match.
     Empty,
     Ready {
         key: LexicalTermKey,
@@ -449,28 +436,22 @@ enum LexicalLane {
     },
 }
 
-/// The generation's term key and postings in `source`. A generation with no
-/// postings stamp and no memory rows is [`LexicalLane::Empty`]. Refuses, with
-/// the lexical lane alone failing, when rows exist without a stamp, the stamp
-/// differs from `analyzer`, or the sealed term key does not open.
+/// Open the generation's authenticated term key and postings from one snapshot.
+/// A generation with neither a key nor memory rows has no lexical candidates.
 fn open_lexical_lane<K: SubjectDataKeys>(
     source: &redb::ReadTransaction,
     memory_rows: u64,
     keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     namespace_id: u32,
     space: SpaceId,
-    analyzer: &dyn LexicalAnalyzer,
 ) -> Result<LexicalLane, ResidentSpaceRecordsError> {
-    let stamp = analyzer.stamp();
-    match verify_lexical_stamp(source, &stamp) {
+    match require_lexical_key(source) {
         Ok(()) => {}
-        Err(LexicalPostingsError::StampAbsent) if memory_rows == 0 => {
-            return Ok(LexicalLane::Empty)
-        }
+        Err(LexicalPostingsError::KeyAbsent) if memory_rows == 0 => return Ok(LexicalLane::Empty),
         Err(error) => return Err(error.into()),
     }
     let space_keys = keys(None).map_err(ResidentSpaceRecordsError::from)?;
-    let key = lexical_key(source, Some(&space_keys), namespace_id, space, &stamp)?;
+    let key = lexical_key(source, Some(&space_keys), namespace_id, space)?;
     Ok(LexicalLane::Ready {
         key,
         postings: Box::new(PostingsReader::open(source)?),
@@ -499,13 +480,7 @@ pub fn cue_document_frequency<K: SubjectDataKeys>(
     let Ok(space_keys) = keys(None) else {
         return Ok(None);
     };
-    let key = match lexical_key(
-        source,
-        Some(&space_keys),
-        namespace_id,
-        space,
-        &analyzer.stamp(),
-    ) {
+    let key = match lexical_key(source, Some(&space_keys), namespace_id, space) {
         Ok(key) => key,
         Err(LexicalPostingsError::Storage(cause)) => {
             return Err(LexicalPostingsError::Storage(cause).into())
@@ -536,8 +511,7 @@ fn charge(
 mod lexical_lane_tests {
     use brain_core::{MemoryId, ShardId};
     use brain_metadata::{
-        ensure_lexical_key, insert_terms, InMemoryEntityKeys, LexicalAnalyzerStamp,
-        LexicalPostingsError,
+        ensure_lexical_key, insert_terms, InMemoryEntityKeys, LexicalPostingsError,
     };
     use redb::ReadableDatabase;
     use uuid::Uuid;
@@ -563,7 +537,7 @@ mod lexical_lane_tests {
     ) -> Result<LexicalLane, ResidentSpaceRecordsError> {
         let read = db.begin_read().expect("read");
         let mut keys = |_: Option<SubjectId>| Ok(InMemoryEntityKeys::new([seed; 32]));
-        open_lexical_lane(&read, rows, &mut keys, NS, space(), &ProcessLexicalAnalyzer)
+        open_lexical_lane(&read, rows, &mut keys, NS, space())
     }
 
     fn refusal(result: Result<LexicalLane, ResidentSpaceRecordsError>) -> LexicalPostingsError {
@@ -575,21 +549,15 @@ mod lexical_lane_tests {
     }
 
     #[test]
-    fn lexical_lane_refuses_without_stamp() {
+    fn lexical_lane_refuses_without_key() {
         let (_dir, db) = db();
-        assert_eq!(
-            refusal(open(&db, 1, 0x11)),
-            LexicalPostingsError::StampAbsent
-        );
+        assert_eq!(refusal(open(&db, 1, 0x11)), LexicalPostingsError::KeyAbsent);
     }
 
     #[test]
-    fn lexical_lane_refuses_rows_without_stamp() {
+    fn lexical_lane_refuses_rows_without_key() {
         let (_dir, db) = db();
-        assert_eq!(
-            refusal(open(&db, 3, 0x11)),
-            LexicalPostingsError::StampAbsent
-        );
+        assert_eq!(refusal(open(&db, 3, 0x11)), LexicalPostingsError::KeyAbsent);
     }
 
     #[test]
@@ -599,32 +567,11 @@ mod lexical_lane_tests {
     }
 
     #[test]
-    fn lexical_lane_refuses_a_different_analyzer() {
-        let (_dir, db) = db();
-        let keys = InMemoryEntityKeys::new([0x11; 32]);
-        let write = db.begin_write().expect("write");
-        let other = LexicalAnalyzerStamp::new("other", LEXICAL_TOKENIZER_VERSION + 1);
-        ensure_lexical_key(&write, Some(&keys), NS, space(), &other).expect("mint");
-        write.commit().expect("commit");
-        assert!(matches!(
-            refusal(open(&db, 1, 0x11)),
-            LexicalPostingsError::StampMismatch { .. }
-        ));
-    }
-
-    #[test]
     fn lexical_lane_refuses_when_the_term_key_does_not_open() {
         let (_dir, db) = db();
         let writer = InMemoryEntityKeys::new([0x11; 32]);
         let write = db.begin_write().expect("write");
-        ensure_lexical_key(
-            &write,
-            Some(&writer),
-            NS,
-            space(),
-            &ProcessLexicalAnalyzer.stamp(),
-        )
-        .expect("mint");
+        ensure_lexical_key(&write, Some(&writer), NS, space()).expect("mint");
         write.commit().expect("commit");
         assert_eq!(
             refusal(open(&db, 1, 0x22)),
@@ -637,14 +584,7 @@ mod lexical_lane_tests {
         let (_dir, db) = db();
         let keys = InMemoryEntityKeys::new([0x11; 32]);
         let write = db.begin_write().expect("write");
-        let key = ensure_lexical_key(
-            &write,
-            Some(&keys),
-            NS,
-            space(),
-            &ProcessLexicalAnalyzer.stamp(),
-        )
-        .expect("mint");
+        let key = ensure_lexical_key(&write, Some(&keys), NS, space()).expect("mint");
         let id = MemoryId::pack(ShardId::from(1u16).into(), 1, 1);
         insert_terms(&write, id, &[key.digest("cat")]).expect("file");
         write.commit().expect("commit");
@@ -704,14 +644,7 @@ mod document_frequency_tests {
                 .collect::<Vec<_>>()
         };
         let txn = db.write_txn().unwrap();
-        let key = ensure_lexical_key(
-            &txn,
-            Some(&keys),
-            NAMESPACE.raw(),
-            space(),
-            &ProcessLexicalAnalyzer.stamp(),
-        )
-        .unwrap();
+        let key = ensure_lexical_key(&txn, Some(&keys), NAMESPACE.raw(), space()).unwrap();
         {
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
             for slot in 1..=rows {
@@ -778,7 +711,6 @@ mod document_frequency_tests {
             Some(&InMemoryEntityKeys::new([SEED; 32])),
             NAMESPACE.raw(),
             space(),
-            &ProcessLexicalAnalyzer.stamp(),
         )
         .unwrap();
         let cue = [key.digest("alpha"), key.digest("common")];

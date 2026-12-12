@@ -66,7 +66,7 @@ The distinction is informational: an auto-derived edge can be reproduced from th
 
 ## 2. The eight edge kinds
 
-The fixed set of edge types in v1:
+The fixed set of edge types:
 
 | Kind | Numeric | Symmetric | Semantics |
 |---|---|---|---|

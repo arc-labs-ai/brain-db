@@ -14,7 +14,7 @@
 //! ## What lives here
 //!
 //! - [`CHECKPOINTS_TABLE`] — `checkpoint_id: u64` → [`CheckpointMeta`].
-//! - [`CheckpointMeta`] — rkyv-derived row with the six u64 fields.
+//! - [`CheckpointMeta`] — rkyv-derived row with the five u64 fields.
 //! - [`latest`] — read-only "most recent checkpoint" query; the
 //!   recovery target.
 //!
@@ -22,9 +22,8 @@
 //!
 //! - **Composition with `brain_storage::wal::checkpoint::write_checkpoint`**
 //!   — `MetadataSink` owns the conversion from `CheckpointReport` to
-//!   [`CheckpointMeta`], filling `metadata_version_at_checkpoint` from
-//!   [`crate::storage_version::CURRENT_SCHEMA_VERSION`].
-//! - **Retention sweep** (delete old checkpoints); maintenance worker.
+//!   [`CheckpointMeta`].
+//! - **Retention sweep**; maintenance worker.
 //! - **Recovery handshake** (read [`latest`], replay WAL after its
 //!   `durable_lsn`).
 
@@ -62,11 +61,6 @@ pub struct CheckpointMeta {
     /// this to detect arena truncation between checkpoint and crash.
     pub arena_capacity_at_checkpoint: u64,
 
-    /// The metadata store's schema version at the moment of the
-    /// checkpoint. Persisted so a substrate upgrade (newer schema)
-    /// can recognise stale checkpoints from older versions.
-    pub metadata_version_at_checkpoint: u64,
-
     /// Unix nanoseconds at the moment the checkpoint worker began
     /// step 1 (the `CHECKPOINT_BEGIN` write).
     pub started_at_unix_nanos: u64,
@@ -83,7 +77,6 @@ impl CheckpointMeta {
         checkpoint_id: u64,
         durable_lsn: u64,
         arena_capacity_at_checkpoint: u64,
-        metadata_version_at_checkpoint: u64,
         started_at_unix_nanos: u64,
         completed_at_unix_nanos: u64,
     ) -> Self {
@@ -91,7 +84,6 @@ impl CheckpointMeta {
             checkpoint_id,
             durable_lsn,
             arena_capacity_at_checkpoint,
-            metadata_version_at_checkpoint,
             started_at_unix_nanos,
             completed_at_unix_nanos,
         }
@@ -103,14 +95,19 @@ impl redb::Value for CheckpointMeta {
     type AsBytes<'a> = Vec<u8>;
 
     fn fixed_width() -> Option<usize> {
-        None
+        Some(std::mem::size_of::<ArchivedCheckpointMeta>())
     }
 
     fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
     where
         Self: 'a,
     {
-        // rkyv 0.7's validation includes alignment; redb returns bytes
+        assert_eq!(
+            data.len(),
+            std::mem::size_of::<ArchivedCheckpointMeta>(),
+            "invalid checkpoint record length"
+        );
+        // Archive validation requires alignment; redb returns bytes
         // at arbitrary alignment, so copy into an AlignedVec first.
         let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
         buf.extend_from_slice(data);
@@ -180,7 +177,6 @@ mod tests {
             id,
             id * 1000,   // durable_lsn
             1024 * 1024, // arena_capacity
-            1,           // metadata_version
             1_700_000_000_000_000_000 + id * 1_000_000,
             1_700_000_000_000_000_000 + id * 1_000_000 + 12_000,
         )
@@ -194,7 +190,6 @@ mod tests {
             7,
             12_345_678,
             64 * 1024 * 1024,
-            42,
             1_700_000_000_000_000_000,
             1_700_000_000_001_500_000,
         );
@@ -215,9 +210,17 @@ mod tests {
         assert_eq!(got.checkpoint_id, 7);
         assert_eq!(got.durable_lsn, 12_345_678);
         assert_eq!(got.arena_capacity_at_checkpoint, 64 * 1024 * 1024);
-        assert_eq!(got.metadata_version_at_checkpoint, 42);
         assert_eq!(got.started_at_unix_nanos, 1_700_000_000_000_000_000);
         assert_eq!(got.completed_at_unix_nanos, 1_700_000_000_001_500_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid checkpoint record length")]
+    fn truncated_checkpoint_is_refused() {
+        use redb::Value;
+        let mut bytes = CheckpointMeta::as_bytes(&sample(1));
+        bytes.truncate(bytes.len() - 1);
+        CheckpointMeta::from_bytes(&bytes);
     }
 
     #[test]

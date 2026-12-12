@@ -1809,14 +1809,14 @@ mod tests {
         let aad = RowAad::new(
             NS.raw().to_string(),
             "row-7".to_string(),
-            "brain:llm-cache-response:v1",
+            "brain:llm-cache-response",
         );
 
         // No key yet: the digest refuses rather than minting one. A digest is
         // an address, not a seal.
         assert!(
             matches!(
-                here.subject_keyed_digest(subject(), &aad, "brain:llm-cache-request:v1", b"ask"),
+                here.subject_keyed_digest(subject(), &aad, "brain:llm-cache-request", b"ask"),
                 Err(MentionKeyError::NoSubjectKey)
             ),
             "a digest must not mint the key it is asked to derive from",
@@ -1827,20 +1827,20 @@ mod tests {
             .expect("the first seal mints the subject's data key");
 
         let mine = here
-            .subject_keyed_digest(subject(), &aad, "brain:llm-cache-request:v1", b"ask")
+            .subject_keyed_digest(subject(), &aad, "brain:llm-cache-request", b"ask")
             .expect("the forwarder delegates to the keystore rather than refusing");
 
         // Stable under one key, so it is an index key at all.
         assert_eq!(
             mine,
-            here.subject_keyed_digest(subject(), &aad, "brain:llm-cache-request:v1", b"ask")
+            here.subject_keyed_digest(subject(), &aad, "brain:llm-cache-request", b"ask")
                 .expect("stable"),
         );
         // Separated by domain under the same key, so two users of one subject
         // key cannot probe each other's entries.
         assert_ne!(
             mine,
-            here.subject_keyed_digest(subject(), &aad, "brain:dedup:v1", b"ask")
+            here.subject_keyed_digest(subject(), &aad, "brain:dedup", b"ask")
                 .expect("another domain still computes"),
         );
         // Another subject under the same handle is another key.
@@ -1848,14 +1848,14 @@ mod tests {
             .expect("mints the other subject too");
         assert_ne!(
             mine,
-            here.subject_keyed_digest(other_subject(), &aad, "brain:llm-cache-request:v1", b"ask")
+            here.subject_keyed_digest(other_subject(), &aad, "brain:llm-cache-request", b"ask")
                 .expect("computes"),
         );
         // A foreign namespace's source reaches its own key tree and not this
         // one: it holds no key for this subject at all, so it computes
         // nothing rather than computing a comparable digest.
         assert!(matches!(
-            there.subject_keyed_digest(subject(), &aad, "brain:llm-cache-request:v1", b"ask"),
+            there.subject_keyed_digest(subject(), &aad, "brain:llm-cache-request", b"ask"),
             Err(MentionKeyError::NoSubjectKey)
         ));
     }
@@ -1988,7 +1988,7 @@ mod tests {
         let aad = RowAad::new(
             NS.raw().to_string(),
             "space:row-1".to_string(),
-            "brain:memory-text:v1",
+            "brain:memory-text",
         );
         let sealed = keys
             .seal_space_payload(&aad, b"a delegated write's memory text")
@@ -2007,26 +2007,8 @@ mod tests {
         );
     }
 
-    /// §13a's four causes, and which two of them are deliberately one.
-    ///
-    /// **No key material** is a distinct, named refusal: `[keystore] dir`
-    /// unset names that cause at startup, and a store opened without sources
-    /// answers `NoSpaceKey` for the entity graph and `NoKeyMaterial` for
-    /// space provisioning. A caller can branch on it.
-    ///
-    /// **A stale sealed format** is the other distinct one, and it already
-    /// exists: `brain_metadata::storage_version::open_or_init_sealed_format`
-    /// refuses a store whose stamp is not this build's, at open and before
-    /// any row is read. It is not re-asserted here — it is that module's
-    /// property — but it is the reason the two below are allowed to be one.
-    ///
-    /// **A wrong key** and **a tampered row** are both `Unreadable`, and that
-    /// is not a gap. §9a: "the open failure is deliberately coarse *on
-    /// purpose* (§9a, **I5**: a caller must not learn a wrong key from a
-    /// tampered ciphertext from another tenant's secret)". §13a asks for a
-    /// distinct branchable cause and gets one for the *absence* of key
-    /// material; it does not get one for which of two wrong keys was
-    /// presented, and asking for that would hand a prober an oracle.
+    /// An unconfigured keystore reports missing key material. Authenticated
+    /// row opening reports both a wrong key and tampered ciphertext as unreadable.
     #[test]
     fn no_key_material_is_a_distinct_cause_while_a_wrong_key_and_a_tampered_row_are_one() {
         // (a) No key material, named at the one place that knows.

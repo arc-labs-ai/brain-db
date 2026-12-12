@@ -114,8 +114,9 @@ basename:
 - `<basename>.hnsw.graph` — `hnsw_rs` graph dump.
 - `<basename>.hnsw.data` — `hnsw_rs` data dump.
 - `<basename>.brain` — the wrapper, written **last**, so its presence is the
-  marker for "snapshot complete". Header CRC + footer BLAKE3 over
-  wrapper-self; the wrapper body carries BLAKE3 hashes of both sibling files
+  marker for "snapshot complete". The 60-byte header has `BHNS` type magic
+  and CRC32C over bytes `[0..56)`. The reader also checks scope, exact
+  payload length and the wrapper footer hash; the wrapper body carries BLAKE3 hashes of both sibling files
   for cross-file integrity, and the id map and tombstone bitmap that
   interpret the graph. Any verification failure on load returns a clear error
   and the caller (recovery) falls back to the full redb rebuild from §2.

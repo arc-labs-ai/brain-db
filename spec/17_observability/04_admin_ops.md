@@ -115,7 +115,7 @@ Triggers immediate garbage collection — pruning expired idempotency entries, d
 
 ### Vacuum
 
-Compacts the metadata store (redb); may take minutes for large stores. In-place redb compaction is **not exposed as a dedicated admin route today** (planned, post-v1); the practical reclamation path is a snapshot + restore cycle (`/v1/snapshots`). redb reclaims freed pages within its own file over time, so an explicit compaction route is a convenience, not a correctness requirement.
+Compacts the metadata store (redb); may take minutes for large stores. For operator-directed reclamation, take and restore a snapshot (`/v1/snapshots`). redb reclaims freed pages within its own file over time, so an explicit compaction route is a convenience, not a correctness requirement.
 
 ## 5. Snapshot operations
 
@@ -296,7 +296,7 @@ $ curl -s -X POST http://127.0.0.1:9092/v1/workers/extractor/stop
 worker `extractor` is C0 always-on and cannot be paused, resumed, or run on demand
 ```
 
-`extractor`, `forget_cascade` and `schema_migration` are
+`extractor`, `forget_cascade` are
 refused with `403` for every one of the three actions
 (`crates/brain-server/src/admin/handlers/worker/mod.rs:31-36`). They are the
 write/read-coherence set: extraction populates the typed graph that
@@ -417,7 +417,9 @@ caps at 1000; `cursor=` pages.
 admin token owns the deployment, so the route is deployment-wide. With
 `?shard=N` omitted it fans out to every shard and merges into the global order
 the selected index implies, carrying a compound cursor bound to the shard count
-it was minted under — replaying one against a different topology is a `400`.
+the query used. The token carries a type marker and one position per shard.
+A position is exhausted, at the start, or at a timestamp and audit ID. Invalid
+framing, trailing bytes, and a different shard count return HTTP `400`.
 The namespace a row is billed to is a **field on the row**, which is how a
 per-tenant total is produced without a tenant filter
 (`crates/brain-server/src/admin/handlers/audit/mod.rs:1-46`).

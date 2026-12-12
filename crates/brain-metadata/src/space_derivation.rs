@@ -87,9 +87,8 @@ const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
 const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 1;
-const BODY_PURPOSE: &str = "brain:space-derivation:v1";
-const BODY_VERSION: u8 = 3;
-const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest:v1";
+const BODY_PURPOSE: &str = "brain:space-derivation";
+const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest";
 /// The entity type no declared type uses; it separates receipt digests from
 /// entity name tags under the same tag key.
 const DIGEST_TAG_TYPE: EntityTypeId = EntityTypeId(0);
@@ -2165,7 +2164,6 @@ const RESOLVE_PROPOSE: u8 = 2;
 
 fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
-    out.push(BODY_VERSION);
     out.extend_from_slice(&session.raw().to_be_bytes());
     match settlement {
         DerivationSettlement::Abandoned { reason } => {
@@ -2292,9 +2290,6 @@ fn put_node(out: &mut Vec<u8>, node: DerivedNode) {
 fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceDerivationError> {
     let corrupt = || SpaceDerivationError::from(SpaceDerivationCorruption::BodyEncoding);
     let mut r = Reader::new(bytes);
-    if r.u8() != Some(BODY_VERSION) {
-        return Err(corrupt());
-    }
     let session = SessionId(r.u64().ok_or_else(corrupt)?);
     let settlement = match r.u8().ok_or_else(corrupt)? {
         SETTLE_ABANDONED => DerivationSettlement::Abandoned {
@@ -2764,6 +2759,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened, derivation);
+        let body = encode_body(
+            SessionId(1),
+            &DerivationSettlement::Abandoned {
+                reason: "unavailable".into(),
+            },
+        );
+        assert!(matches!(
+            decode_body(&body[..body.len() - 1]),
+            Err(SpaceDerivationError::Corruption(
+                SpaceDerivationCorruption::BodyEncoding
+            ))
+        ));
 
         let mut erased = keys();
         erased.destroy_subject(SUBJECT);

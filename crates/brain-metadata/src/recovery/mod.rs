@@ -636,7 +636,6 @@ mod relation_prereqs {
 mod tests {
     use super::*;
     use crate::memory_kind_byte::memory_kind_to_u8;
-    use crate::storage_version::CURRENT_SCHEMA_VERSION;
     use crate::tables::checkpoint::CHECKPOINTS_TABLE;
     use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::idempotency::{response_kind, IDEMPOTENCY_TABLE};
@@ -3030,10 +3029,6 @@ mod tests {
         assert_eq!(m.durable_lsn, 1);
         assert_eq!(m.started_at_unix_nanos, TS);
         assert_eq!(m.completed_at_unix_nanos, TS + 5000);
-        assert_eq!(
-            m.metadata_version_at_checkpoint,
-            u64::from(CURRENT_SCHEMA_VERSION)
-        );
     }
 
     #[test]

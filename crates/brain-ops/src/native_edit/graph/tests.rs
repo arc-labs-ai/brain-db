@@ -196,7 +196,6 @@ fn rename(id: EntityId, name: &str, request: u8) -> ([u8; 16], RequestBody) {
         RequestBody::EntityRename(EntityRenameRequest {
             entity_id: id.to_bytes(),
             new_canonical_name: name.into(),
-            move_to_alias: true,
             act_as: None,
         }),
     )
@@ -341,14 +340,6 @@ fn native_edit_graph_refuses_malformed_requests_as_invalid() {
         .collect();
     let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
     invalid(update(a, "ada", &nine, 1), "aliases");
-    let (trailless_key, RequestBody::EntityRename(mut trailless)) = rename(a, "ada", 1) else {
-        unreachable!()
-    };
-    trailless.move_to_alias = false;
-    invalid(
-        (trailless_key, RequestBody::EntityRename(trailless)),
-        "move_to_alias",
-    );
     invalid(merge(a, a, 0.9, 1), "itself");
     invalid(merge(a, b, 0.5, 1), "confidence");
     invalid(

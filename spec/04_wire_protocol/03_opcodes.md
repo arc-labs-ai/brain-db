@@ -11,7 +11,7 @@ The opcode is a big-endian `u16` in the frame header (bytes 5–6). The high byt
 | Opcode | Name | Direction | Purpose |
 |---|---|---|---|
 | 0x0001 | `HELLO` | C → S | Initial frame; client identity and supported versions |
-| 0x0081 | `WELCOME` | S → C | Reply to HELLO; server identity, negotiated version, connection_id, server features |
+| 0x0081 | `WELCOME` | S → C | Reply to HELLO; server identity, connection_id, server features |
 | 0x0002 | `AUTH` | C → S | Authentication credentials |
 | 0x0082 | `AUTH_OK` | S → C | Authentication success; binds the connection to a `(namespace, space_id)` and returns its permissions |
 | 0x0010 | `PING` | C → S | Keepalive |
@@ -247,7 +247,7 @@ The low byte's high bit selects direction within this namespace, mirroring the s
 | 0x0130 | `ENTITY_CREATE` | type, canonical_name, attributes | EntityId |
 | 0x0131 | `ENTITY_GET` | EntityId | Entity record |
 | 0x0132 | `ENTITY_UPDATE` | EntityId, attribute_deltas | confirmation |
-| 0x0133 | `ENTITY_RENAME` | EntityId, new_name, move_to_alias | confirmation |
+| 0x0133 | `ENTITY_RENAME` | EntityId, new_canonical_name | confirmation |
 | 0x0134 | `ENTITY_MERGE` | survivor, merged, confidence | merge audit_id |
 | 0x0135 | `ENTITY_UNMERGE` | merged_entity | restored EntityId |
 | 0x0136 | `ENTITY_RESOLVE` | candidate_name, session, hint | ResolutionOutcome |
@@ -351,7 +351,7 @@ The SUBSCRIBE primitive (§1.3) carries event types for the typed graph:
 - `ENTITY_CREATED` (16), `ENTITY_UPDATED` (17), `ENTITY_RENAMED` (18), `ENTITY_MERGED` (19), `ENTITY_UNMERGED` (20), `ENTITY_TOMBSTONED` (21)
 - `STATEMENT_CREATED` (22), `STATEMENT_SUPERSEDED` (23), `STATEMENT_TOMBSTONED` (24)
 - `RELATION_CREATED` (25), `RELATION_SUPERSEDED` (26), `RELATION_TOMBSTONED` (30)
-- `SCHEMA_UPDATED` (29, with from_version / to_version / backward_compatible)
+- `SCHEMA_UPDATED` (29, with from_version / to_version)
 - `STAGE_COMPLETED` (27) — one async write-derivation stage finished; see [`05_frame_layouts.md`](05_frame_layouts.md) §43.2
 - `EDGE_ADDED` (31), `EDGE_REMOVED` (32), `EDGE_SUPERSEDED` (33) — the unified edge change feed; see §43.3 there
 
@@ -515,67 +515,16 @@ Adding new opcodes is a wire-protocol-version bump (see §"Versioning" below). T
 
 - Reserved ranges in both namespaces (substrate 0x007F; typed-graph 0x0100–0x011F / 0x0180–0x018F) leave room. `0x70`–`0x7E` and `0xF0`–`0xFE` are allocated (§1.6a–§1.6d), not reserved.
 - Existing opcodes are stable; their semantics don't change within a version.
-- Negotiation at handshake gives both sides a chance to know what the other supports.
 
-A future major-version bump might add opcodes for replication-related operations, multi-modal operations, etc.
 
-**Per-request identity (`act_as`) adds no opcode.** The `act_as` mechanism (see [`04_handshake.md`](04_handshake.md) §10a) is an **optional field on existing tenant-scoped request bodies** — every data-plane op, the registry ops, and the typed-graph ops carry it; the handshake, liveness, stream-control, mid-transaction and operator-admin frames do not. [`05_frame_layouts.md`](05_frame_layouts.md) §1 lists both sides. It is not a new operation. The `can_act_as` grant is minted over the admin HTTP surface, not a wire op. Because Brain is pre-release with no published wire, the field sits **in place** on those existing requests — no new opcode, and no wire-version bump (the version stays `1`; see [`02_wire_format.md`](02_wire_format.md) §11.3).
+**Per-request identity (`act_as`) adds no opcode.** The `act_as` mechanism (see [`04_handshake.md`](04_handshake.md) §10a) is an **optional field on existing tenant-scoped request bodies** — every data-plane op, the registry ops, and the typed-graph ops carry it; the handshake, liveness, stream-control, mid-transaction and operator-admin frames do not. [`05_frame_layouts.md`](05_frame_layouts.md) §1 lists both sides. It is not a new operation. The `can_act_as` grant is minted over the admin HTTP surface, not a wire op.
 
-## Versioning
+## Connection setup
 
-The wire protocol carries a single version field. Clients at any other version are rejected at handshake.
+The frame codec validates the header and payload checksums. HELLO requires
+`protocol_version = 1`. See [Handshake](04_handshake.md).
 
-### The version byte
-
-Every frame carries a `version: u8` byte at header offset 4 (the header field is named `version`, not `wire_version`; see [`02_wire_format.md`](02_wire_format.md) §3.2). The value is **`1`**. Frames with any other value are protocol errors.
-
-The byte exists so that pre-handshake frames (HELLO, WELCOME) self-identify; a server that reads a HELLO whose header `version` is not 1 closes the connection with no further dialog. The codec's own error for that is `BadVersion`; the frame reader reports it to the peer as `BadFrame` with the received and expected values in the message (see [`07_error_handling.md`](07_error_handling.md) §14.2).
-
-### Handshake
-
-Version negotiation rides the handshake payloads defined in [`04_handshake.md`](04_handshake.md) §2–§3. The negotiation-relevant fields are:
-
-```
-struct HelloPayload {
-    client_id: String,                  // free-form, e.g. "my-app/1.0"
-    supported_versions: Vec<u8>,        // currently [1]
-    capabilities: HelloCapabilities,    // the three feature flags
-    client_connection_token: Option<[u8; 32]>,
-}
-
-struct WelcomePayload {
-    server_id: String,                  // e.g. "brain-server/0.1.0"
-    chosen_version: u8,                 // highest mutual; 1
-    connection_id: [u8; 16],
-    capabilities: HelloCapabilities,    // AND-intersection
-    server_features: ServerFeatures,
-}
-```
-
-There is no `wire_version` field in either payload, and neither carries a feature-flag string list — the flags are the three booleans of `HelloCapabilities`. A HELLO frame whose **header** `version` the server does not support is refused at header validation, before the payload is read, so the HELLO's own contents never matter. A HELLO that passes the header check but whose `supported_versions` shares nothing with the server's is `VersionNotSupported`, carrying both maxima, and the connection closes. The header version itself is fixed, not negotiated.
-
-### Feature flags
-
-The HELLO/WELCOME exchange carries feature flags alongside the version. Feature flags are independent of the version: they govern optional semantic capabilities, not byte layouts. The flag set is fixed and small — `streaming`, `compression_zstd`, `server_push` — and is specified in [`04_handshake.md`](04_handshake.md) §2.3. At wire version 1 only `streaming` is live, and it is always `true`; the other two are reserved and no operation consults them.
-
-The client offers its flags in HELLO; the server replies in WELCOME with the AND-intersection of its own. No operation is gated on a negotiated flag, so there is no error code for a flag that was not agreed: a negotiated flag either describes the connection or is reserved.
-
-An optional capability the **operator** turned off is a separate matter from handshake negotiation, and it has no code of its own either. An operation that needs such a capability fails as `InvalidArgument` (0x0040) — the client can fix it without server-side intervention, by dropping the opt-in or by talking to a deployment where the capability is on. The one live instance is the tenant LLM provider credential surface (§1.6b), which answers `InvalidArgument` on a deployment that carries no credential store.
-
-### Frame-version mismatch after handshake
-
-If, after handshake, the server receives a frame whose `wire_version` differs from the server's, the connection is closed with no error frame; an out-of-band log entry records the issue. A post-handshake mismatch indicates something is so wrong that further communication is meaningless.
-
-### Diagnostic surfaces
-
-- `WELCOME.chosen_version` is the wire version a connection settled on, and `WELCOME.server_id` carries the server build. There is no wire op that reports the version separately: the operator's view of a running server is the HTTP admin listener's `GET /metrics` and `GET /v1/diagnostics/debug-snapshot`.
-- Logs record connections that fail handshake with a version mismatch.
-
-### Client responsibilities
-
-A conforming client MUST:
-
-- Send a HELLO at the server's wire version.
+- Send HELLO with `protocol_version = 1`.
 - Refuse to operate if the server reports a different version.
 - Surface version-mismatch errors clearly to the application.
 

@@ -172,8 +172,7 @@ mod tests {
         let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
         let aids = brain_metadata::AidsCache::open_beside(db.path()).unwrap();
         let db = Arc::new(db.with_aids(Arc::new(aids)));
-        let (_, hnsw) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let (_, hnsw) = brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
         RealWriterHandle::for_tests(db, hnsw)
     }
 

@@ -106,9 +106,9 @@ impl MemoryPayloadClass {
     #[must_use]
     pub const fn purpose(self) -> &'static str {
         match self {
-            Self::Text => "brain:memory-text:v1",
-            Self::Artifacts => "brain:memory-artifacts:v1",
-            Self::Vector => "brain:memory-vector:v1",
+            Self::Text => "brain:memory-text",
+            Self::Artifacts => "brain:memory-artifacts",
+            Self::Vector => "brain:memory-vector",
         }
     }
 }
@@ -362,48 +362,6 @@ pub fn open(
     }
 }
 
-/// Whether this store already holds a sealed per-memory payload.
-///
-/// The companion to [`crate::tables::entity_mention::holds_sealed_mentions`],
-/// and it exists for the same reason: the sealed-payload format stamp is
-/// refused **at open** (§13a), and the question that stamp's initialization
-/// turns on is "did this store seal anything under the previous binding".
-/// Asking it of the mention table alone would miss a store whose only sealed
-/// payloads are memory texts, which would be stamped as current and would then
-/// fail per row instead of refusing once.
-///
-/// The sealed row tables are `entity_mentions`, `texts` and `memory_artifacts`.
-/// Embeddings live in frames and do not participate in this row-payload gate.
-///
-/// Both `MemoryPayload` variants count: a space-sealed payload is bound to
-/// the same authenticated encoding as a subject-sealed one, so a store that
-/// holds only unattributed memories is as format-bound as any other. There is
-/// no unsealed variant left to exclude.
-///
-/// # Errors
-/// [`crate::storage_version::SchemaError`] on a redb failure.
-pub fn holds_sealed_memory_payloads(
-    db: &redb::Database,
-) -> Result<bool, crate::storage_version::SchemaError> {
-    use redb::{ReadableDatabase, ReadableTable};
-
-    let rtxn = db.begin_read()?;
-    for table in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE] {
-        match rtxn.open_table(table) {
-            Ok(t) => {
-                if let Some(entry) = t.iter()?.next() {
-                    match entry?.1.value() {
-                        MemoryPayload::Subject(_) | MemoryPayload::Space(_) => return Ok(true),
-                    }
-                }
-            }
-            Err(redb::TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(false)
-}
-
 /// Open a stored payload against the memory row it belongs to, taking the
 /// keying from that row's **own** scope.
 ///
@@ -542,12 +500,8 @@ macro_rules! payload_table_api {
         impl<'k> $reader<'k> {
             /// Open both tables.
             ///
-            /// An absent payload table is no payload of this class, not a
-            /// refusal: the store materializes only the payload tables the
-            /// sealed-format gate must question, and the write-artifact
-            /// bundle's table is created by its first write. The memory table
-            /// IS materialized at open, so its absence stays a refusal — that
-            /// is what says the file is not the store this reader was handed.
+            /// An absent payload table represents an empty class. The memory
+            /// table is required.
             ///
             /// # Errors
             /// [`MemoryPayloadError::Storage`] on a redb failure, and on an

@@ -16,7 +16,7 @@
 //!   retires one space generation; `0x6F` erases one subject from one space
 //!   generation; `0x70` commits one consolidation step of one space
 //!   generation.
-//! - **128..** — reserved for v2+ (incompatible format).
+//! - Unassigned discriminants are rejected.
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
 //! the framing layer; the typed body schemas (entities, statements,
@@ -54,7 +54,7 @@ pub enum WalRecordKind {
     EntityTombstone = 0x13,
     /// 0x14 — entity canonical-name rename (alias-trail policy).
     EntityRename = 0x14,
-    /// 0x15 — reverse of a prior merge.
+    /// 0x15 — reverse of a merge.
     EntityUnmerge = 0x15,
     /// 0x20 — statement creation.
     StatementCreate = 0x20,
@@ -96,7 +96,7 @@ pub enum WalRecordKind {
     /// 0x61 — space scope-prefix delete (registry + cascade).
     SpaceDelete = 0x61,
 
-    // ---- Memory-lifecycle extension (v1-minor, additive) ----
+    // ---- Memory lifecycle ----
     /// 0x64 — un-tombstone a soft-forgotten memory (FORGET soft-cascade
     /// revert). Carries a first-class typed payload (not an opaque body),
     /// the mirror of [`Self::Forget`]: recovery re-activates the row,
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
         assert_eq!(WalRecordKind::from_u8(0x71), None); // first past the space kinds
         assert_eq!(WalRecordKind::from_u8(0x7F), None);
-        assert_eq!(WalRecordKind::from_u8(128), None); // reserved for v2+
+        assert_eq!(WalRecordKind::from_u8(128), None);
         assert_eq!(WalRecordKind::from_u8(255), None);
     }
 

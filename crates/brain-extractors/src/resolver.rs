@@ -3981,7 +3981,7 @@ mod tests {
 
     fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
         Arc::new(RwLock::new(
-            EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+            EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
         ))
     }
 
@@ -4344,11 +4344,6 @@ mod tests {
 
     #[test]
     fn tier_embedding_skipped_when_deps_absent() {
-        // Resolver compatibility: with `None` deps it never consults
-        // the HNSW. Exercised by the existing `resolve_or_create`
-        // entrypoint already, but pinned here as a regression guard
-        // because the worker can momentarily run without deps wired
-        // (test fixtures, substrate-only deployments).
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         let wtxn = d.write_txn().unwrap();

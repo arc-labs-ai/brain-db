@@ -45,7 +45,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -111,8 +113,7 @@ async fn round_trip(
         match round_trip_once(client, attempt_stream_id, req.clone()).await {
             (opcode, ResponseBody::Error(error))
                 if opcode == Opcode::Error.as_u16()
-                    && error.code
-                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+                    && error.code == brain_protocol::shared::enums::ErrorCodeWire::Overloaded =>
             {
                 let hint =
                     std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
@@ -128,13 +129,8 @@ async fn round_trip(
 async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload {
     let hello = HelloPayload {
         client_id: "space-recall-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -299,7 +295,7 @@ async fn assert_wide_recall_refused(
     let mut req = recall_request(CUE, RecallScopeWire::Namespace);
     req.txn_id = txn_id;
     let error = recall_error(client, stream_id, req).await;
-    assert_eq!(error.code, ErrorCodeWire::InvalidArgument as u16);
+    assert_eq!(error.code, ErrorCodeWire::InvalidArgument);
     assert_eq!(error.message, "recall requires exactly one space");
 }
 
@@ -355,7 +351,7 @@ async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
     assert_eq!(encode_only_auth.space_id, acme_auth.space_id);
     for (stream_id, scope) in [(1, RecallScopeWire::Namespace), (3, RecallScopeWire::Space)] {
         let error = recall_error(&mut encode_only, stream_id, recall_request(CUE, scope)).await;
-        assert_eq!(error.code, ErrorCodeWire::PermissionDenied as u16);
+        assert_eq!(error.code, ErrorCodeWire::PermissionDenied);
     }
 
     let mut invalid_delegation = recall_request(CUE, RecallScopeWire::Namespace);
@@ -366,7 +362,7 @@ async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
         grant: bits::RECALL,
     });
     let error = recall_error(&mut acme, 3, invalid_delegation).await;
-    assert_eq!(error.code, ErrorCodeWire::ActAsDenied as u16);
+    assert_eq!(error.code, ErrorCodeWire::ActAsDenied);
 
     assert_wide_recall_refused(&mut acme, 5, None).await;
 

@@ -741,7 +741,7 @@ pub fn contest_audit_id(
     detected_at_unix_nanos: u64,
 ) -> brain_core::AuditId {
     let mut h = blake3::Hasher::new();
-    h.update(b"brain.statement.contest.audit_id.v1");
+    h.update(b"brain.statement.contest.audit_id");
     h.update(&subject.to_bytes());
     h.update(&predicate.raw().to_be_bytes());
     h.update(&opening_claim.to_bytes());

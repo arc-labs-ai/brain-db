@@ -6,12 +6,12 @@
 //!
 //! Tombstone note: the timeline index drops a memory's row when it is
 //! tombstoned (so a dead memory never surfaces as a temporal
-//! predecessor), so v1 enumerates only active memories. `include_tombstoned`
+//! predecessor), so enumeration returns only active memories. `include_tombstoned`
 //! is honored at the row level, but no tombstoned rows are in the index to
 //! surface — resurfacing them is a follow-up needing a tombstone-retaining
 //! secondary index. The exclude path is exact.
 //!
-//! v1 ships the `created_at` sort axis with real keyset pagination over
+//! The `created_at` sort uses keyset pagination over
 //! [`brain_metadata::tables::memory::MEMORIES_BY_SPACE_TIMELINE_TABLE`].
 //! The other sort axes (salience / occurred / last_accessed) and the
 //! `text_contains` filter have no tenant-scoped index yet and are
@@ -33,25 +33,22 @@ use crate::error::OpError;
 use crate::handlers::cursor::PageBudget;
 use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
 
-/// Cursor wire format version. Any other value is a malformed cursor.
-const CURSOR_VERSION: u8 = 2;
-
 /// Bytes of the cursor the integrity tag covers:
-/// `[version(1)][sort(1)][dir(1)][filter_sig(8)][timeline_key(52)]`.
+/// `[sort(1)][dir(1)][filter_sig(8)][timeline_key(52)]`.
 /// The timeline key begins with the owning `(namespace, space)`.
-const CURSOR_BODY_LEN: usize = 1 + 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
+const CURSOR_BODY_LEN: usize = 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
 
 /// Length of the integrity tag that closes the cursor.
 const CURSOR_TAG_LEN: usize = 16;
 
-/// `[body(63)][tag(16)]`.
+/// `[body(62)][tag(16)]`.
 const CURSOR_LEN: usize = CURSOR_BODY_LEN + CURSOR_TAG_LEN;
 
 /// BLAKE3 derive-key context of the cursor integrity tag.
-const CURSOR_TAG_CONTEXT: &str = "brain-ops MEMORY_LIST cursor tag v2";
+const CURSOR_TAG_CONTEXT: &str = "brain-ops MEMORY_LIST cursor tag";
 
 /// Offset of the timeline key inside the cursor.
-const CURSOR_KEY_OFFSET: usize = 1 + 1 + 1 + 8;
+const CURSOR_KEY_OFFSET: usize = 1 + 1 + 8;
 
 const MAX_LIMIT: u32 = 100;
 
@@ -77,9 +74,7 @@ pub fn memory_list_in(
             "limit must be in 1..={MAX_LIMIT}"
         )));
     }
-    // v1 offers only the created_at axis, because it is the one backed by
-    // a tenant-scoped index. Serving the others would mean an unbounded
-    // re-sort of the whole pile — exactly what enumeration must not do.
+    // Enumeration accepts the tenant-scoped timeline sort.
     if req.sort != MemoryListSortWire::Created {
         return Err(OpError::InvalidRequest(
             "sort not yet supported; use created".into(),
@@ -273,8 +268,7 @@ fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
         last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
         salience: row.salience,
         access_count: row.access_count,
-        // v1: memory rows don't persist the originating request id, so
-        // there is no cheap way to surface it here.
+        // Memory rows omit the originating request id.
         source_request_id: [0u8; 16],
         // The page loop fills these from the evidence indexes once the row's
         // text is in hand.
@@ -319,7 +313,6 @@ fn encode_cursor(
     key: &[u8; SPACE_TIMELINE_KEY_LEN],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(CURSOR_LEN);
-    out.push(CURSOR_VERSION);
     out.push(req.sort as u8);
     out.push(req.dir as u8);
     out.extend_from_slice(sig);
@@ -343,7 +336,7 @@ fn cursor_tag(body: &[u8]) -> [u8; CURSOR_TAG_LEN] {
 ///
 /// # Errors
 /// `InvalidRequest`:
-/// - `malformed cursor` for a wrong length, an unknown version or any byte
+/// - `malformed cursor` for a wrong length or any byte
 ///   that does not match its tag;
 /// - `cursor does not belong to the caller's tenant` for a cursor minted in
 ///   another `(namespace, space)`;
@@ -355,11 +348,15 @@ fn decode_cursor(
     req: &MemoryListRequest,
     sig: &[u8; 8],
 ) -> Result<[u8; SPACE_TIMELINE_KEY_LEN], OpError> {
-    if cursor.len() != CURSOR_LEN || cursor[0] != CURSOR_VERSION {
+    if cursor.len() != CURSOR_LEN {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let (body, tag) = cursor.split_at(CURSOR_BODY_LEN);
-    if cursor_tag(body).as_slice() != tag {
+    let mut expected = [0; blake3::OUT_LEN];
+    expected[..CURSOR_TAG_LEN].copy_from_slice(&cursor_tag(body));
+    let mut supplied = [0; blake3::OUT_LEN];
+    supplied[..CURSOR_TAG_LEN].copy_from_slice(tag);
+    if blake3::Hash::from_bytes(expected) != blake3::Hash::from_bytes(supplied) {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut key = [0u8; SPACE_TIMELINE_KEY_LEN];
@@ -370,7 +367,7 @@ fn decode_cursor(
             "cursor does not belong to the caller's tenant".into(),
         ));
     }
-    if body[1] != req.sort as u8 || body[2] != req.dir as u8 || body[3..CURSOR_KEY_OFFSET] != *sig {
+    if body[0] != req.sort as u8 || body[1] != req.dir as u8 || body[2..CURSOR_KEY_OFFSET] != *sig {
         return Err(OpError::InvalidRequest(
             "stale_cursor: filters changed between pages".into(),
         ));

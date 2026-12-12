@@ -71,17 +71,13 @@ pub struct EntityUpdateRequest {
 
 /// `ENTITY_RENAME` (0x0133).
 ///
-/// When `move_to_alias = true` (default semantics), the
-/// old canonical_name is appended to the entity's aliases atomically
-/// with the swap. The handler currently always moves to alias
-/// (matching `brain-metadata::entity_ops::entity_rename`); the flag is
-/// here for forward compat with a future "no-trail" mode.
+/// The replaced canonical spelling becomes an alias.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityRenameRequest {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub new_canonical_name: String,
-    pub move_to_alias: bool,
     /// Effective identity this rename runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -143,8 +139,7 @@ pub struct EntityResolveRequest {
 /// `ENTITY_LIST` (0x0137).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityListRequest {
-    /// The EntityTypeId to enumerate. Required: listing every type at once
-    /// is not offered in v1.0, and `0` is refused as an invalid request.
+    /// The nonzero EntityTypeId to enumerate.
     pub entity_type_id: u32,
     /// Empty = no filter.
     pub name_prefix: String,
@@ -377,11 +372,6 @@ pub enum ResolutionOutcomeWire {
     Created = 2,
     Ambiguous = 3,
     NotFound = 4,
-    /// A resolver outcome this build cannot name reads as unknown; the
-    /// surrounding response still decodes, so a peer one version ahead can
-    /// describe an outcome this build does not know.
-    #[serde(other)]
-    Unknown = 255,
 }
 
 /// Reply to `ENTITY_RESOLVE`.
@@ -413,7 +403,7 @@ pub struct EntityListItem {
 /// `EntityListItem`s per frame; `is_final = true` on the last frame.
 /// Mirrors `RecallResponseFrame`'s streaming shape.
 ///
-/// v1 emits a single frame with `is_final = true` carrying the entire
+/// The handler emits a single frame with `is_final = true` carrying the entire
 /// snapshot. A later cut splits this into per-batch streaming.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityListResponseFrame {

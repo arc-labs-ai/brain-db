@@ -35,7 +35,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -96,13 +98,8 @@ async fn round_trip_keyed(
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "isolation-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -402,14 +399,14 @@ async fn claim_write_over_native_statement_create() {
 
     let repeat =
         error_of(create_claim(&mut client, 7, claim_request(subject, memory, request_id)).await);
-    assert_eq!(repeat.code, ErrorCodeWire::IdempotencyConflict as u16);
+    assert_eq!(repeat.code, ErrorCodeWire::IdempotencyConflict);
 
     let mut different = claim_request(subject, memory, request_id);
     different.1.confidence = 0.5;
     let conflict = error_of(create_claim(&mut client, 9, different).await);
     assert_eq!(
         conflict.category,
-        brain_protocol::shared::enums::ErrorCategoryWire::Conflict as u8,
+        brain_protocol::shared::enums::ErrorCategoryWire::Conflict,
         "{conflict:?}"
     );
 
@@ -461,13 +458,9 @@ async fn claim_write_refuses_tombstoned_and_merged_subjects() {
 
     let request = |subject| claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
     let gone = error_of(create_claim(&mut client, 15, request(retired)).await);
-    assert_eq!(gone.code, ErrorCodeWire::EntityNotFound as u16, "{gone:?}");
+    assert_eq!(gone.code, ErrorCodeWire::EntityNotFound, "{gone:?}");
     let moved = error_of(create_claim(&mut client, 17, request(merged)).await);
-    assert_eq!(
-        moved.code,
-        ErrorCodeWire::EntityMergeConflict as u16,
-        "{moved:?}"
-    );
+    assert_eq!(moved.code, ErrorCodeWire::EntityMergeConflict, "{moved:?}");
     let stored = created(create_claim(&mut client, 19, request(survivor)).await);
 
     drop(client);
@@ -537,14 +530,10 @@ async fn claim_write_refuses_foreign_evidence() {
         )
         .await,
     );
-    assert_eq!(
-        refused.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{refused:?}"
-    );
+    assert_eq!(refused.code, ErrorCodeWire::InvalidArgument, "{refused:?}");
     assert_eq!(
         refused.category,
-        brain_protocol::shared::enums::ErrorCategoryWire::Validation as u8,
+        brain_protocol::shared::enums::ErrorCategoryWire::Validation,
         "{refused:?}"
     );
     let details = refused
@@ -660,7 +649,7 @@ async fn claim_write_refuses_a_value_over_the_statement_cap() {
         stream += 2;
         assert_eq!(
             refused.category,
-            brain_protocol::shared::enums::ErrorCategoryWire::Validation as u8,
+            brain_protocol::shared::enums::ErrorCategoryWire::Validation,
             "{refused:?}"
         );
         assert!(
@@ -758,7 +747,7 @@ async fn claim_write_stores_the_authenticated_writer() {
         error_of(create_claim(&mut second, 3, claim_request(subject, memory, request_id)).await);
     assert_eq!(
         conflict.category,
-        brain_protocol::shared::enums::ErrorCategoryWire::Conflict as u8,
+        brain_protocol::shared::enums::ErrorCategoryWire::Conflict,
         "a request id reused by another credential is a conflict: {conflict:?}"
     );
     let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
@@ -915,13 +904,13 @@ async fn claim_reads_serve_the_exact_generation() {
     let missing = error_of(round_trip(&mut other, 3, get_claim(id)).await);
     assert_eq!(
         missing.category,
-        brain_protocol::shared::enums::ErrorCategoryWire::NotFound as u8,
+        brain_protocol::shared::enums::ErrorCategoryWire::NotFound,
         "{missing:?}"
     );
     let missing = error_of(round_trip(&mut other, 5, claim_history(id)).await);
     assert_eq!(
         missing.category,
-        brain_protocol::shared::enums::ErrorCategoryWire::NotFound as u8,
+        brain_protocol::shared::enums::ErrorCategoryWire::NotFound,
         "{missing:?}"
     );
     assert!(listed(&mut other, 7, list_claims(subject, ""))

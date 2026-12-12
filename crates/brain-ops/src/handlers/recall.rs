@@ -79,8 +79,7 @@ struct ClaimRequest {
 
 /// Position in a paged `SET` answer, bound to the generation that issued it.
 ///
-/// Wire form: one version byte, the generation uuid, then the last statement id
-/// of the previous page. Statement ids are ordered, so a position survives
+/// Wire form: the generation UUID followed by the last emitted statement ID. Statement ids are ordered, so a position survives
 /// writes between two pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClaimCursor {
@@ -89,8 +88,7 @@ struct ClaimCursor {
 }
 
 impl ClaimCursor {
-    const VERSION: u8 = 1;
-    const LEN: usize = 1 + 16 + 16;
+    const LEN: usize = 16 + 16;
 
     fn new(generation: uuid::Uuid, last: [u8; 16]) -> Self {
         Self { generation, last }
@@ -98,7 +96,6 @@ impl ClaimCursor {
 
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(Self::LEN);
-        bytes.push(Self::VERSION);
         bytes.extend_from_slice(self.generation.as_bytes());
         bytes.extend_from_slice(&self.last);
         bytes
@@ -106,11 +103,11 @@ impl ClaimCursor {
 
     fn decode(bytes: &[u8]) -> Result<Self, OpError> {
         let malformed = || OpError::InvalidRequest("recall: claims_cursor is malformed".into());
-        if bytes.len() != Self::LEN || bytes[0] != Self::VERSION {
+        if bytes.len() != Self::LEN {
             return Err(malformed());
         }
-        let generation = <[u8; 16]>::try_from(&bytes[1..17]).map_err(|_| malformed())?;
-        let last = <[u8; 16]>::try_from(&bytes[17..]).map_err(|_| malformed())?;
+        let generation = <[u8; 16]>::try_from(&bytes[..16]).map_err(|_| malformed())?;
+        let last = <[u8; 16]>::try_from(&bytes[16..]).map_err(|_| malformed())?;
         Ok(Self {
             generation: uuid::Uuid::from_bytes(generation),
             last,
@@ -984,7 +981,7 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
 fn resident_operator_detail(
     operators: impl IntoIterator<Item = (&'static str, Estimate, Option<OperatorMetrics>)>,
 ) -> String {
-    let mut detail = String::from("operators=v1");
+    let mut detail = String::from("operators");
     for (name, estimate, measured) in operators {
         write!(detail, " {name}:").expect("writing to String");
         match estimate {
@@ -1868,7 +1865,6 @@ pub mod tests {
                     Some(&keys),
                     namespace.raw(),
                     scope.space(),
-                    &ProcessLexicalAnalyzer.stamp(),
                 )
                 .unwrap();
                 for slot in 1..=u64::from(rows) {
@@ -2089,7 +2085,7 @@ pub mod tests {
         // Ingested in 2026 but the event occurred in 2020: excluded, because
         // its event time (2020) is before the bound.
         assert!(!passes_age_bound(bound, Some(2020), 2026));
-        // Back-filled 2026 event with an old created_at: included, because
+        // Back-filled 2026 event with an earlier created_at: included, because
         // its event time (2026) is at/after the bound.
         assert!(passes_age_bound(bound, Some(2026), 1990));
         // No occurred_at: falls back to created_at.
@@ -2390,7 +2386,7 @@ pub mod tests {
         assert_eq!(
             lexical.status_detail,
             concat!(
-                "no query signal | operators=v1 lexical-access:estimated(0):skipped",
+                "no query signal | operators lexical-access:estimated(0):skipped",
                 " semantic-access:exact(84):84,4294967296,4000,0,0",
                 " semantic-filter:unknown:82,83,1000,0,0",
                 " single-lane-rrf:unknown:80,80,1000,0,0",
@@ -3196,6 +3192,12 @@ pub mod tests {
             second.gaps[0].item,
             brain_index::RankedItemId::Memory(brain_core::MemoryId::from_raw(2))
         );
+    }
+
+    #[test]
+    fn claims_cursor_rejects_a_truncated_statement_id() {
+        let bytes = ClaimCursor::new(uuid::Uuid::from_u128(1), [7; 16]).encode();
+        assert!(ClaimCursor::decode(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]

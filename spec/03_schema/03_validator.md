@@ -5,9 +5,7 @@ typed AST ([§02](./02_ast.md)) after the parser
 ([§01](./01_grammar.md)). Validation passes are pure functions —
 no I/O, no async.
 
-Migration-time compatibility checks (e.g., "removing a predicate
-with live statements") are **out of scope**. The validator only
-runs static structural checks.
+The validator checks the typed document structurally.
 
 Cross-references:
 - [`./02_ast.md`](./02_ast.md) — AST shapes validation runs over.
@@ -253,7 +251,7 @@ see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed
 
 ## 4. Severity
 
-All validation errors are **errors** — none are warnings in v1. A
+All validation errors are **errors** — none are warnings. A
 schema that produces any `ValidationError` is rejected; no partial
 acceptance. This trades flexibility for clarity (the user sees
 "fix everything before re-upload" rather than "Brain accepted half

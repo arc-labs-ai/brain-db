@@ -806,7 +806,7 @@ where
         connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: shards.clone(),
         routing,
-        server_caps: Arc::new(ServerCapabilities::v1_default(
+        server_caps: Arc::new(ServerCapabilities::streaming_only(
             "brain-server/e2e",
             vec![AuthMethod::Token],
         )),

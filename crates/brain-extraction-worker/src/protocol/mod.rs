@@ -5,13 +5,12 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
-pub const VERSION: u8 = 2;
 const MAX_LABELS: usize = 256;
 const MAX_LABEL_BYTES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
-    pub v: u8,
     pub batch_id: u64,
     pub model: String,
     pub labels: Vec<String>,
@@ -21,9 +20,6 @@ pub struct Request {
 
 impl Request {
     pub fn validate_for(&self, model: &str, batch_max: usize) -> Result<(), Failure> {
-        if self.v != VERSION {
-            return Err(Failure::bad_request("unsupported protocol version"));
-        }
         if self.model != model {
             return Err(Failure::bad_request(
                 "model does not match the configured extraction model",
@@ -182,7 +178,6 @@ impl Failure {
 
 #[derive(Serialize)]
 pub struct Response {
-    v: u8,
     batch_id: u64,
     #[serde(flatten)]
     result: Outcome,
@@ -201,11 +196,7 @@ impl Response {
             Ok(items) => Outcome::Ok { items },
             Err(error) => Outcome::Err(error),
         };
-        Self {
-            v: VERSION,
-            batch_id,
-            result,
-        }
+        Self { batch_id, result }
     }
 }
 
@@ -275,9 +266,41 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn foreign_request_field_is_refused() {
+        #[derive(Serialize)]
+        struct ForeignRequest {
+            #[serde(flatten)]
+            request: Request,
+            foreign: bool,
+        }
+
+        let batch_id = 42;
+        let request = ForeignRequest {
+            request: Request {
+                batch_id,
+                model: crate::model::ModelSelection::default().name().into(),
+                labels: vec!["organization".into()],
+                threshold: 0.5,
+                items: vec![Input {
+                    memory_id: [23; 16],
+                    text: "東京".into(),
+                }],
+            },
+            foreign: true,
+        };
+        let mut body = Vec::new();
+        ciborium::into_writer(&request, &mut body).expect("serialize request");
+        let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(body);
+        assert!(matches!(
+            read_frame(&mut bytes.as_slice()).await.expect("read frame"),
+            Some(Frame::Invalid { batch_id: id }) if id == batch_id
+        ));
+    }
+
+    #[tokio::test]
     async fn frame_encode_decode() {
         let request = Request {
-            v: VERSION,
             batch_id: u64::MAX,
             model: crate::model::ModelSelection::default().name().into(),
             labels: vec!["organization".into()],

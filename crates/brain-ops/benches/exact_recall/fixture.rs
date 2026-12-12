@@ -34,13 +34,11 @@ use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
 use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::{
     ensure_lexical_key, insert_terms, GenerationKeyState, GenerationRootKeys, InMemoryEntityKeys,
-    LexicalAnalyzer, MetadataDb, PublishedSpaceRecords, RowScope, SpacePlacement, SpacePlacements,
+    MetadataDb, PublishedSpaceRecords, RowScope, SpacePlacement, SpacePlacements,
     SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
 };
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
-use brain_planner::executor::{
-    ProcessLexicalAnalyzer, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceWrite,
-};
+use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceWrite};
 use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
 use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity};
@@ -339,7 +337,6 @@ fn seed(
     let frame_paths = with_frames.then(|| pin.generation().frame_paths().unwrap());
     let vector = unit_vector();
     let cue_term = lexical_terms(CUE).remove(0);
-    let stamp = ProcessLexicalAnalyzer.stamp();
     let (mut cue_rows, mut text_bytes) = (0, 0);
 
     let mut next = 1;
@@ -385,8 +382,7 @@ fn seed(
                 let keying = MemoryKeying::of_row(scope, &row).unwrap();
                 put_text_keyed(&txn, Some(&keys), &keying, id, text.as_bytes()).unwrap();
                 let term_key =
-                    ensure_lexical_key(&txn, Some(&keys), NAMESPACE, identity.space(), &stamp)
-                        .unwrap();
+                    ensure_lexical_key(&txn, Some(&keys), NAMESPACE, identity.space()).unwrap();
                 let digests: Vec<_> = terms.iter().map(|term| term_key.digest(term)).collect();
                 insert_terms(&txn, id, &digests).unwrap();
                 if let Some(paths) = &frame_paths {

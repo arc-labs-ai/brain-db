@@ -2542,13 +2542,11 @@ mod tests {
         let (pin, _, keys) = select_fixture_generation(fixture.root.path(), fixture.namespace, 3);
         let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
         let txn = db.read_txn().unwrap();
-        let stamp = ProcessLexicalAnalyzer.stamp();
         let key = brain_metadata::lexical_key(
             &txn,
             Some(&keys),
             fixture.namespace.raw(),
             identity.space(),
-            &stamp,
         )
         .unwrap();
         let reader = brain_metadata::PostingsReader::open(&txn).unwrap();

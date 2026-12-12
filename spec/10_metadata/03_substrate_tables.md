@@ -88,7 +88,7 @@ Cached size of the text (in the `texts` table). Lets Brain quickly answer "how b
 - `created_at` — when the memory was first encoded.
 - `last_accessed_at` — when the memory was last returned in a RECALL response.
 - `forgot_at` — set on FORGET; null otherwise.
-- `tombstoned_at` — set on the same FORGET event; redundant with `forgot_at` in v1, distinguished for future fine-grained handling.
+- `tombstoned_at` — set on the same FORGET event; redundant with `forgot_at`, distinguished for future fine-grained handling.
 - `consolidated_at` — set when an Episodic memory is promoted to Consolidated.
 
 All times are unix nanoseconds; 64-bit handles dates well past year 2200.
@@ -220,7 +220,7 @@ Most queries filter for active memories (flag bit 0 = 1). Brain either:
 - Adds a filter expression to the query (and pays the cost of reading inactive rows).
 - Maintains a separate index of active memory IDs. Not currently done.
 
-For v1, post-filter is the approach. The cost is minor — most rows are active.
+post-filter is the approach. The cost is minor — most rows are active.
 
 ### 8. Sizing analysis
 
@@ -230,11 +230,9 @@ For 10M memories: ~1.5 GB just for the memory table. redb's overhead adds ~20-30
 
 For comparison, the vector arena at 10M memories is 15 GB. The metadata table is ~10% of arena size.
 
-### 9. Cross-version compatibility
+### 9. Typed row encoding
 
-The row's binary layout is rkyv-encoded, so a row written against a different field set does not decode. Adding a field therefore bumps the one storage format version the file carries (see [`02_table_layout.md`](02_table_layout.md) §6).
-
-There is no migration — not lazily per row, not eagerly on startup. A file stamped with any version other than the current one is refused at open, and a bump means a fresh data directory.
+The row uses typed rkyv encoding. A field layout change requires a [store reset](../00_overview/03_versioning.md#reset-procedure).
 
 ### 10. The "fresh memory" lifecycle
 
@@ -557,7 +555,7 @@ Nothing in these tables is renameable. A space's string is the input its id was 
 
 So a scope delete reuses the forget machinery rather than re-implementing graph teardown. `SESSION_DELETE` defaults to a soft tombstone (`hard = true` zeroes immediately); `SPACE_DELETE` is GDPR erasure and is always hard. Deleting a scope with no registry row is a lenient success with `existed = false`.
 
-The v1 cascade is synchronous — it tombstones every matching memory in one pass. A very large delete should eventually chunk behind a resumable cursor.
+The cascade is synchronous — it tombstones every matching memory in one pass. A very large delete should eventually chunk behind a resumable cursor.
 
 ### 10. Denormalized counts
 
@@ -572,7 +570,7 @@ let (lo, hi) = session_scope_range_bounds(namespace_id, space_id);
 let sessions = session_by_scope.range(lo..=hi)?.rev();   // newest-first by last_active
 ```
 
-`SPACE_LIST` for one namespace is the analogous forward scan over `spaces`. In v1 it covers only the caller-shard's spaces, which is why the response carries `cross_shard_complete` — a client treats `false` as "this listing is partial", not as an error.
+`SPACE_LIST` for one namespace is the analogous forward scan over `spaces`. it covers only the caller-shard's spaces, which is why the response carries `cross_shard_complete` — a client treats `false` as "this listing is partial", not as an error.
 
 ### 12. Cross-space separation
 
@@ -829,7 +827,6 @@ Text is read:
 
 - **In RECALL responses** when the client requests text (an option, not the default).
 - **By the consolidation worker** when summarizing source memories.
-- **By the migration worker** when re-embedding with a new model.
 - **Rarely** for debugging or admin tools.
 
 Most queries don't need text. The default `RECALL` returns memory IDs and metadata, not text. Clients explicitly opt in via a flag.
@@ -870,7 +867,7 @@ Cross-shard dedup is not supported. The fingerprint table is per-shard, and rout
 
 #### 6.2. Hash
 
-The fingerprint is `BLAKE3(canonical_utf8(text))[..32]` — the first 32 bytes of BLAKE3 over the UTF-8 byte representation of the text. Canonicalisation in v1 is a no-op (the bytes go in as-is); future spec revisions may add NFC normalisation if cross-platform consistency becomes a real concern.
+The fingerprint is `BLAKE3(canonical_utf8(text))[..32]` — the first 32 bytes of BLAKE3 over the UTF-8 byte representation of the text. Canonicalisation is a no-op (the bytes go in as-is); future spec revisions may add NFC normalisation if cross-platform consistency becomes a real concern.
 
 #### 6.3. Tombstone semantics
 
@@ -879,7 +876,7 @@ Dedup only hits **Active** memories. If the matching memory has been tombstoned 
 (a) check the memory's state on every lookup (simpler), or
 (b) evict the fingerprint entry on every FORGET / reclamation (faster lookup, more write paths to maintain).
 
-v1 chooses **(b)** — eviction on FORGET / reclamation — because the read path is the hot path. `do_forget` removes the matching `(space_id, session_id, content_hash)` entry in the same write transaction as the tombstone.
+Brain uses **(b)** — eviction on FORGET / reclamation — because the read path is the hot path. `do_forget` removes the matching `(space_id, session_id, content_hash)` entry in the same write transaction as the tombstone.
 
 #### 6.4. Default
 
@@ -891,7 +888,7 @@ The fingerprint table adds, per Active memory under dedup, one row of `space_id(
 
 #### 6.6. Refcount?
 
-Earlier drafts considered a refcount table (so a single stored text could back N memories). v1 rejects that: dedup hit means the *same MemoryId is returned*, not "a new MemoryId backed by shared storage." Two callers asking for dedup get the same `MemoryId`; there's no refcount because there's only ever one row.
+A dedup hit returns the matching stored MemoryId.
 
 #### 6.7. Use cases
 

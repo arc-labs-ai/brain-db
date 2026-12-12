@@ -257,7 +257,7 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         drop(read);
 
         let (index, writer) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
         let writer = Arc::new(brain_ops::RealWriterHandle::new(
             fixture.stores.clone(),
             writer,

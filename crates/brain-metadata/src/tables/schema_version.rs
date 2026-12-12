@@ -30,11 +30,6 @@ pub const SCHEMA_VERSIONS_TABLE: TableDefinition<'static, (&str, [u8; 16], u32),
 pub const SCHEMA_ACTIVE_VERSIONS_TABLE: TableDefinition<'static, (&str, [u8; 16]), u32> =
     TableDefinition::new("schema_active_versions");
 
-/// Current shape version of validator output. Bump when the
-/// validator's rules change in a way that requires re-running over
-/// stored sources. v1.
-pub const VALIDATOR_VERSION: u32 = 1;
-
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct SchemaVersionRow {
     pub namespace: String,
@@ -45,7 +40,6 @@ pub struct SchemaVersionRow {
     /// Verbatim DSL source if uploaded as text; `None` for
     /// programmatic `SchemaBuilder` uploads.
     pub source_text: Option<String>,
-    pub validator_version: u32,
 }
 
 impl_redb_rkyv_value!(SchemaVersionRow, "brain_metadata::SchemaVersionRow");
@@ -59,6 +53,11 @@ mod tests {
     use redb::ReadableTable;
 
     #[test]
+    fn truncated_row_is_refused() {
+        assert!(rkyv::from_bytes::<SchemaVersionRow, rkyv::rancor::Error>(&[]).is_err());
+    }
+
+    #[test]
     fn round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
@@ -68,7 +67,6 @@ mod tests {
             uploaded_at_unix_nanos: 1_700_000_000_000_000_000,
             source: b"{\"namespace\":\"acme\",\"items\":[]}".to_vec(),
             source_text: Some("namespace acme\n".into()),
-            validator_version: VALIDATOR_VERSION,
         };
 
         let wtxn = db.begin_write().unwrap();

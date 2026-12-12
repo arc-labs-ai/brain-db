@@ -617,8 +617,8 @@ impl OpError {
             Self::Ops(e) => (ErrorCode::InvalidArgument, format!("subscribe filter: {e}")),
         };
         let body = ResponseBody::Error(ErrorResponse {
-            code: ErrorCodeWire::from(code) as u16,
-            category: ErrorCategoryWire::from(code.category()) as u8,
+            code: ErrorCodeWire::from(code),
+            category: ErrorCategoryWire::from(code.category()),
             message,
             details: None,
             retry_after_ms: None,
@@ -985,8 +985,8 @@ pub fn empty_subscription_event_frame(stream_id: u32) -> Frame {
 
 fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code) as u16,
-        category: ErrorCategoryWire::from(code.category()) as u8,
+        code: ErrorCodeWire::from(code),
+        category: ErrorCategoryWire::from(code.category()),
         message: message.to_owned(),
         details: None,
         retry_after_ms: None,

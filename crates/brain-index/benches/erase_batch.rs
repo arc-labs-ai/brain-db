@@ -46,7 +46,7 @@ fn erase(c: &mut Criterion) {
 
     bench_tier(c, "pending_1024", &ids, || {
         let (_, writer) = SharedHnsw::new_with_pending_capacity(
-            IndexParams::default_v1(),
+            IndexParams::default(),
             PendingCapacity::new(N).unwrap(),
         )
         .unwrap();
@@ -54,7 +54,7 @@ fn erase(c: &mut Criterion) {
         writer
     });
     bench_tier(c, "published_1024", &ids, || {
-        let mut index = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut index = HnswIndex::new(IndexParams::default()).unwrap();
         for &id in &ids {
             index.insert(id, &vector).unwrap();
         }

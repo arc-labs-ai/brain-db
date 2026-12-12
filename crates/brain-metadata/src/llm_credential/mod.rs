@@ -47,13 +47,9 @@ use brain_core::{CacheConsumer, CacheGrant, CacheRefusal, MemoryBudget};
 use brain_crypto::{Binding, CryptoError, KeyRing};
 use brain_storage::{NamespacePaths, NamespaceUuid};
 use parking_lot::{Condvar, Mutex, RwLock};
-use redb::{
-    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    WriteTransaction,
-};
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 use zeroize::Zeroizing;
 
-use crate::storage_version::{open_or_init_sealed_format, SchemaError};
 use crate::tables::llm_credential::{
     CredentialPurpose, LlmCredentialRow, ProviderKind, LLM_CREDENTIALS_TABLE,
 };
@@ -81,6 +77,9 @@ pub enum LlmCredentialError {
     #[error("commit: {0}")]
     Commit(#[from] redb::CommitError),
 
+    #[error("invalid stored credential purpose {0}")]
+    InvalidPurpose(u8),
+
     /// The stored key could not be opened. A tenant cannot act on this; it
     /// means the key-encryption key that sealed the row is no longer loaded,
     /// which is an operator problem.
@@ -92,60 +91,9 @@ pub enum LlmCredentialError {
     /// the key it names. `OpenFailed` stays deliberately coarse — it covers
     /// wrong key material under a loaded id and a tampered ciphertext alike,
     /// and telling those apart would answer questions about data the caller
-    /// is not entitled to. What it no longer covers is a whole-store format
-    /// break: that is [`LlmCredentialError::SealedFormat`], refused at open.
+    /// is not entitled to.
     #[error("stored credential could not be opened: {0}")]
     Sealed(#[from] CryptoError),
-
-    /// Every credential in this store is sealed under an earlier
-    /// authenticated encoding, so none of them can be opened.
-    ///
-    /// Refused by [`LlmCredentialDb::open`], which holds no key material at
-    /// all, so the refusal cannot be a key or a row verdict in disguise and
-    /// does not depend on which row a reader would have reached first.
-    ///
-    /// This variant exists because the alternative is a lie by omission.
-    /// `Binding` authenticates a structural kind tag, so a format change
-    /// alters the associated data of every row while leaving redb's types,
-    /// keys and row encoding identical — the previous encoding break was
-    /// caught by redb's own type check, and this one is invisible to it.
-    /// Without a stamp every row would come back
-    /// [`CryptoError::OpenFailed`], indistinguishable from the wrong key
-    /// being loaded and from a tampered row, and an operator would rotate
-    /// keys to fix a store that needs deleting.
-    #[error(
-        "llm-credential store at {path} holds credentials sealed under sealed-payload \
-         format v{found}; this build seals and opens v{current}. The AEAD associated \
-         data differs between the two, so no stored credential can be opened — this \
-         is neither a wrong key nor a tampered row. There is no migration: a sealed \
-         key cannot be read in order to be re-sealed. Delete the store and have each \
-         tenant register their provider key again."
-    )]
-    SealedFormat {
-        path: PathBuf,
-        found: u32,
-        current: u32,
-    },
-
-    /// Credentials are sealed but no stamp names the binding they are under.
-    #[error(
-        "llm-credential store at {path} holds sealed credentials but carries no \
-         sealed-format stamp. The stamp is written before any credential is sealed, \
-         so a store in this state was interrupted between its first seal and its \
-         stamp. It is refused rather than stamped at the current format, which would \
-         claim a binding its existing credentials were never sealed under. There is \
-         no migration: a sealed key cannot be read in order to be re-sealed. Delete \
-         the store and have each tenant register their provider key again."
-    )]
-    SealedFormatUnstamped { path: PathBuf },
-
-    /// The store's sealed-payload format could not be read at all.
-    #[error("reading the sealed-payload format of {path}: {source}")]
-    SealedFormatUnreadable {
-        path: PathBuf,
-        #[source]
-        source: SchemaError,
-    },
 
     /// The namespace's directory could not be named. A caller that cannot be
     /// placed is refused: no credential is read from, or written to, a
@@ -190,18 +138,8 @@ impl LlmCredentialDb {
     /// cache, materializing its table so every read path can open it without
     /// a missing-table fallback.
     ///
-    /// Refuses a store whose credentials are sealed under an earlier
-    /// authenticated encoding. This file is its own redb database and is not
-    /// reached by [`crate::storage_version::open_or_init_schema`], so it
-    /// carries its own sealed-payload stamp in its own `__schema_meta`
-    /// singleton and checks it here — once, before any caller can present a
-    /// key ring. Nothing in this function holds key material, which is what
-    /// makes the refusal impossible to confuse with a key or row verdict.
-    ///
     /// # Errors
-    /// [`LlmCredentialError::SealedFormat`] when the store's credentials are
-    /// bound to another sealed-payload format; [`LlmCredentialError`] when
-    /// the file cannot be opened or initialized.
+    /// [`LlmCredentialError`] when the file or typed credential table cannot be opened.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCredentialError> {
         Self::open_with_cache(path, Self::CACHE_BYTES)
     }
@@ -231,37 +169,6 @@ impl LlmCredentialDb {
             let _ = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
         }
         wtxn.commit()?;
-
-        // A store with no credential is bound to no format: stamping it
-        // current claims nothing, because every key it goes on to hold will
-        // be sealed by this build. A store that holds one and carries no
-        // stamp was sealed before the stamp existed.
-        let holds_sealed_rows = {
-            let rtxn = db.begin_read()?;
-            let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-            !t.is_empty()?
-        };
-        match open_or_init_sealed_format(&db, holds_sealed_rows) {
-            Ok(_) => {}
-            Err(SchemaError::SealedFormatTooOld { found, current }) => {
-                return Err(LlmCredentialError::SealedFormat {
-                    path,
-                    found,
-                    current,
-                })
-            }
-            Err(SchemaError::SealedFormatUnstamped) => {
-                return Err(LlmCredentialError::SealedFormatUnstamped { path })
-            }
-            Err(SchemaError::SealedFormatTooNew { found, supported }) => {
-                return Err(LlmCredentialError::SealedFormat {
-                    path,
-                    found,
-                    current: supported,
-                })
-            }
-            Err(source) => return Err(LlmCredentialError::SealedFormatUnreadable { path, source }),
-        }
 
         Ok(Self { db, path })
     }
@@ -484,12 +391,8 @@ pub fn llm_credential_delete(
 /// Every credential `namespace` owns, for every scope and every purpose.
 /// The namespace base is reported as [`SPACE_BASE`].
 ///
-/// A row whose stored purpose this build does not serve is skipped: it cannot
-/// be opened under any binding this build can construct, so reporting it as a
-/// usable credential would be a lie.
-///
 /// # Errors
-/// [`LlmCredentialError`] on a storage failure.
+/// [`LlmCredentialError`] on a storage failure or invalid stored purpose.
 pub fn llm_credential_list(
     rtxn: &ReadTransaction,
     namespace: &str,
@@ -502,9 +405,9 @@ pub fn llm_credential_list(
         if ns != namespace {
             break;
         }
-        if let Some(purpose) = CredentialPurpose::from_u8(raw_purpose) {
-            out.push(CredentialStatus::from_row(&v.value(), sp, purpose));
-        }
+        let purpose = CredentialPurpose::from_u8(raw_purpose)
+            .ok_or(LlmCredentialError::InvalidPurpose(raw_purpose))?;
+        out.push(CredentialStatus::from_row(&v.value(), sp, purpose));
     }
     Ok(out)
 }
@@ -988,6 +891,33 @@ mod tests {
         let mut purposes: Vec<_> = listed.iter().map(|c| c.purpose).collect();
         purposes.sort_unstable();
         assert_eq!(purposes, vec![CHAT, EMBEDDING]);
+    }
+
+    #[test]
+    fn listing_refuses_an_invalid_stored_purpose() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            CHAT,
+            "openai",
+            "gpt-4.1-mini",
+            "fixture",
+        );
+        let txn = f.db.write_txn().unwrap();
+        {
+            let mut table = txn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
+            let row = table
+                .get((NS, SPACE_BASE, CHAT.as_u8()))
+                .unwrap()
+                .unwrap()
+                .value();
+            table.insert((NS, SPACE_BASE, u8::MAX), &row).unwrap();
+        }
+        txn.commit().unwrap();
+        assert!(matches!(
+            llm_credential_list(&f.db.read_txn().unwrap(), NS),
+            Err(LlmCredentialError::InvalidPurpose(u8::MAX))
+        ));
     }
 
     #[test]
@@ -1925,17 +1855,15 @@ pub fn audit_openable_in(
                 let (namespace, _, raw_purpose) = k.value();
                 let row = v.value();
                 total += 1;
-                // A row stored under a purpose this build does not serve
-                // counts towards the total and never towards openable: no
-                // binding this build can construct will open it.
-                let opened = CredentialPurpose::from_u8(raw_purpose).is_some_and(|purpose| {
-                    ring.open(
+                let purpose = CredentialPurpose::from_u8(raw_purpose)
+                    .ok_or(LlmCredentialError::InvalidPurpose(raw_purpose))?;
+                if ring
+                    .open(
                         &row.sealed,
                         Binding::credential(namespace, &row.provider, purpose.as_str()),
                     )
                     .is_ok()
-                });
-                if opened {
+                {
                     openable += 1;
                 }
             }
@@ -2193,31 +2121,28 @@ mod endpoint_tests {
             .is_err());
     }
 
-    /// The row encoding changed incompatibly. A store written by a build
-    /// without `kind` and `base_url` must refuse to open, rather than hand an
-    /// archive two fields short to rkyv on every read.
     #[test]
-    fn a_store_written_under_the_previous_row_encoding_refuses_to_open() {
+    fn foreign_credential_table_refuses_to_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("provider_credentials.redb");
 
-        const STALE: redb::TableDefinition<'static, (&str, [u8; 16], u8), &[u8]> =
+        const FOREIGN: redb::TableDefinition<'static, (&str, [u8; 16], u8), &[u8]> =
             redb::TableDefinition::new("provider_credentials");
         {
             let db = redb::Database::create(&path).unwrap();
             let wtxn = db.begin_write().unwrap();
             {
-                let mut t = wtxn.open_table(STALE).unwrap();
+                let mut t = wtxn.open_table(FOREIGN).unwrap();
                 t.insert(
                     &(NS, SPACE_BASE, CredentialPurpose::Chat.as_u8()),
-                    &b"a row this build cannot decode"[..],
+                    &b"foreign credential bytes"[..],
                 )
                 .unwrap();
             }
             wtxn.commit().unwrap();
         }
 
-        let err = LlmCredentialDb::open(&path).expect_err("a stale encoding must not open");
+        let err = LlmCredentialDb::open(&path).expect_err("foreign table must be refused");
         assert!(
             matches!(err, LlmCredentialError::Table(_)),
             "the refusal must come from redb's type check, got {err:?}"

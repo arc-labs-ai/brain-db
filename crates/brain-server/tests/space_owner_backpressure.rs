@@ -31,7 +31,9 @@ const SEQUENTIAL_WRITES: u32 = 128;
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -57,13 +59,8 @@ async fn connect(server: &support_harness::Server) -> TcpStream {
         .expect("connect");
     let hello = HelloPayload {
         client_id: "space-owner-backpressure".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         &mut client,
@@ -198,7 +195,7 @@ async fn sequential_writes_beside_the_drain_are_refused_only_as_backpressure() {
     for (i, opcode, body) in &refused {
         let backpressure = *opcode == Opcode::Error.as_u16()
             && matches!(body, ResponseBody::Error(error)
-                if error.code == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16
+                if error.code == brain_protocol::shared::enums::ErrorCodeWire::Overloaded
                     && error.retry_after_ms.is_some());
         assert!(backpressure, "write {i} refused with {opcode}: {body:?}");
     }

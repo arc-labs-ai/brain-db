@@ -1,10 +1,9 @@
 use super::*;
-use crate::tables::statement::OpenStatementRows;
+use crate::tables::statement::{OpenStatementRows, STATEMENTS_BY_PREDICATE_ID_TABLE};
 use brain_core::{SpaceId, StatementKind};
 use brain_storage::NamespaceUuid;
 
 use crate::schema::predicate::predicate_intern_or_get;
-use crate::tables::schema_version::VALIDATOR_VERSION;
 use crate::tables::scope::DeclScope;
 
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -649,11 +648,10 @@ fn replay_repeat_exact() {
         )
         .unwrap()
     };
-    let mut newer = record.body().to_vec();
-    newer[33..37].copy_from_slice(&(VALIDATOR_VERSION + 1).to_be_bytes());
+    let truncated = record.body()[..record.body().len() - 1].to_vec();
     assert!(matches!(
-        SpaceSchemaRequest::from_record(&rebuilt(newer)),
-        Err(SpaceSchemaBodyError::Validator(v)) if v == VALIDATOR_VERSION + 1
+        SpaceSchemaRequest::from_record(&rebuilt(truncated)),
+        Err(SpaceSchemaBodyError::Malformed)
     ));
     let mut trailing = record.body().to_vec();
     trailing.push(0);
@@ -662,7 +660,7 @@ fn replay_repeat_exact() {
         Err(SpaceSchemaBodyError::Malformed)
     ));
     let mut zero_version = record.body().to_vec();
-    zero_version[37..41].copy_from_slice(&0u32.to_be_bytes());
+    zero_version[32..36].copy_from_slice(&0u32.to_be_bytes());
     assert!(matches!(
         SpaceSchemaRequest::from_record(&rebuilt(zero_version)),
         Err(SpaceSchemaBodyError::Invalid(
@@ -726,15 +724,13 @@ impl Fixture {
             .unwrap()
             .unwrap()
             .value();
-        row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA)
+        statement_outside_active_schema(&rtxn, &row).unwrap()
     }
 }
 
-/// A schema change marks the space's statements under its namespaces'
-/// undeclared predicates, clears the mark once their predicate is declared,
-/// and leaves other namespaces and other spaces alone.
+/// Classification follows the space vocabulary and leaves sibling spaces independent.
 #[test]
-fn drop_flags_outside_statements() {
+fn classification_follows_active_space_declarations() {
     let fx = fixture();
     let role = fx.intern("org:role");
     let hobby = fx.intern("org:hobby");
@@ -753,7 +749,7 @@ fn drop_flags_outside_statements() {
         .unwrap();
     assert!(!fx.outside(role_row));
     assert!(fx.outside(hobby_row));
-    assert!(!fx.outside(other_row));
+    assert!(fx.outside(other_row));
     assert!(!fx.outside(sibling_row));
 
     let drop = SpaceSchemaMode::Drop {
@@ -771,6 +767,6 @@ fn drop_flags_outside_statements() {
         .unwrap();
     assert!(fx.outside(role_row));
     assert!(!fx.outside(hobby_row));
-    assert!(!fx.outside(other_row));
+    assert!(fx.outside(other_row));
     assert!(!fx.outside(sibling_row));
 }

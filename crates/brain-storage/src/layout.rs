@@ -181,11 +181,7 @@ pub const REGISTRY_SPACES_KEYSTORE_FILE: &str = "registry-spaces.keystore";
 /// `aids.cache` — the retrieval aids, beside the row store they were taken
 /// out of.
 ///
-/// Derived and droppable: it is outside the snapshot set, carries no WAL
-/// record and no durability claim, and is dropped rather than migrated when
-/// its own format stamp is one this build does not write. The name lives here
-/// because this module is the single source of truth for every production
-/// path, and a path defined beside its own reader is a second source.
+/// Derived cache outside the snapshot set. The WAL does not record it.
 pub const AIDS_CACHE_FILE: &str = "aids.cache";
 
 // ---------------------------------------------------------------------------

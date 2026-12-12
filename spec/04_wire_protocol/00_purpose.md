@@ -1,6 +1,6 @@
 # 04. Wire Protocol
 
-> **TL;DR.** Brain's binary protocol over TCP. 32-byte fixed frame header, **CBOR-encoded structured payloads**, little-endian `f32` raw vector bytes appended in a trailing section. One unified opcode space: substrate operations at `0x00xx`, typed-graph operations at `0x01xx`. Handshake (HELLO/WELCOME/AUTH/AUTH_OK), streaming for long-running operations, structured error codes, server-side validation of every field. The protocol is the **complete and self-sufficient** contract a third-party client implementer needs to talk to Brain — Brain ships no client library, so this spec stands alone.
+> **TL;DR.** Brain's binary protocol over TCP. 31-byte fixed frame header, **CBOR-encoded structured payloads**, little-endian `f32` raw vector bytes appended in a trailing section. One unified opcode space: substrate operations at `0x00xx`, typed-graph operations at `0x01xx`. Handshake (HELLO/WELCOME/AUTH/AUTH_OK), streaming for long-running operations, structured error codes, server-side validation of every field. The protocol is the **complete and self-sufficient** contract a third-party client implementer needs to talk to Brain — Brain ships no client library, so this spec stands alone.
 
 ## Status
 
@@ -30,7 +30,7 @@ This document specifies everything a third-party client implementer needs to tal
 
 - **Why a custom protocol.** The choice between gRPC, custom binary, REST, and others. ([`01_design.md`](01_design.md))
 - **Transport layer.** TCP, optional TLS, default port, connection model, keepalive. ([`01_design.md`](01_design.md))
-- **Frame format.** The 32-byte fixed header, payload framing, multi-frame messages. ([`02_wire_format.md`](02_wire_format.md))
+- **Frame format.** The 31-byte fixed header, payload framing, multi-frame messages. ([`02_wire_format.md`](02_wire_format.md))
 - **Payload encoding.** CBOR for structured payloads, a trailing little-endian `f32` section for raw vector bytes, the rationale for splitting them. ([`02_wire_format.md`](02_wire_format.md))
 - **Opcodes.** The complete table of client-to-server and server-to-client opcodes. ([`03_opcodes.md`](03_opcodes.md))
 - **Handshake.** Connection establishment, version check, authentication. ([`04_handshake.md`](04_handshake.md))
@@ -41,7 +41,7 @@ This document specifies everything a third-party client implementer needs to tal
 - **Streaming.** How long-running operations stream incremental results, how stream IDs work, how cancellation works. ([`06_streaming.md`](06_streaming.md))
 - **Errors.** Error codes, categories, retry guidance, error frame layouts. ([`07_error_handling.md`](07_error_handling.md))
 - **Validation.** What the server validates and rejects. ([`07_error_handling.md`](07_error_handling.md))
-- **Versioning.** How protocol versions evolve and how clients negotiate them. ([`03_opcodes.md`](03_opcodes.md))
+- **Versioning.** The fixed frame protocol and typed handshake. ([`03_opcodes.md`](03_opcodes.md))
 
 ## What this document does not cover
 

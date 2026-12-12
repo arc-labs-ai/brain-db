@@ -953,8 +953,7 @@ impl BrainSemanticRetriever {
     /// `SPACE_BRUTEFORCE_MAX`. It range-scans that space's timeline and reads
     /// each candidate's row once for liveness and sealing identity. Live rows
     /// with pointers are scored together, authenticating each frame once.
-    /// Rows without pointers have no reachable vector and are skipped. Stores
-    /// written before frames must be rebuilt; no backward compatibility is offered.
+    /// Rows without pointers have no reachable vector and are skipped.
     /// Tombstoned rows are excluded (see [`SINGLE_SPACE_INCLUDE_TOMBSTONED`]).
     /// It scores exact cosine, keeps hits clearing the threshold, and applies the
     /// **same HyPE union** the shared path applies — the entire reason this
@@ -1373,9 +1372,7 @@ impl BrainSemanticRetriever {
         filters: &SemanticFilters,
     ) -> Result<Vec<RankedItem>, SemanticError> {
         let Some(handle) = self.statement_index.as_ref() else {
-            // Statement HNSW corpus may be empty in
-            // v1 until the embedding worker is wired. Silent
-            // empty result, not an error.
+            // An absent statement index contributes no results.
             return Ok(Vec::new());
         };
         // Tenant wall, as the memory lane applies it: the statement HNSW is

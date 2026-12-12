@@ -87,7 +87,7 @@ fn claim(db: &crate::MetadataDb, id: u8) -> Statement {
 }
 
 #[test]
-fn body_v3_round_trips_retractions_and_resolutions() {
+fn body_round_trips_retractions_and_resolutions() {
     let graph = DerivedGraph::new(
         vec![
             resolved(

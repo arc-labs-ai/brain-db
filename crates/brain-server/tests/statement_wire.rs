@@ -49,7 +49,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -73,13 +75,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "statement-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -268,7 +265,7 @@ fn world_now_nanos() -> u64 {
 }
 
 /// Build an Attribute create request against an `app:home_city` predicate.
-/// Attribute is the single-valued kind: a new value supersedes the prior
+/// Attribute is the single-valued kind: a replacement value supersedes the current
 /// current one, which is what the supersession / history / current-only tests
 /// exercise (Preference accumulates as a set and never supersedes). `app` is a
 /// user namespace with no uploaded schema, so the qname is interned open-vocab.
@@ -386,11 +383,7 @@ async fn create_without_evidence_is_refused() {
     req.evidence = EvidenceRefWire::Inline(vec![]);
 
     let error = error_of(round_trip(&mut client, 5, RequestBody::StatementCreate(req)).await);
-    assert_eq!(
-        error.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{error:?}"
-    );
+    assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
     assert!(error.message.contains("evidence"), "{error:?}");
     assert_eq!(
         error.details.as_ref().and_then(|d| d.field.as_deref()),
@@ -438,7 +431,10 @@ async fn create_attribute_auto_supersedes() {
                 r.auto_superseded, p1,
                 "second attribute value auto-supersedes first"
             );
-            assert_eq!(r.chain_root, p1, "chain_root inherits from old");
+            assert_eq!(
+                r.chain_root, p1,
+                "chain_root follows the superseded statement"
+            );
             assert_ne!(r.statement_id, p1);
         }
         other => panic!("{other:?}"),
@@ -458,11 +454,7 @@ async fn create_event_is_refused_on_a_space() {
         let req = event_request(priya, event_at, evidence);
         let error =
             error_of(round_trip(&mut client, stream_id, RequestBody::StatementCreate(req)).await);
-        assert_eq!(
-            error.code,
-            ErrorCodeWire::InvalidArgument as u16,
-            "{error:?}"
-        );
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
         assert!(error.message.contains("Event"), "{error:?}");
     }
 
@@ -488,11 +480,7 @@ async fn create_unknown_predicate_returns_error() {
         error.message.to_lowercase().contains("predicate"),
         "error mentions predicate: {error:?}"
     );
-    assert_eq!(
-        error.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{error:?}"
-    );
+    assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
     assert_eq!(
         error.details.as_ref().and_then(|d| d.field.as_deref()),
         Some("predicate"),
@@ -569,9 +557,9 @@ async fn supersede_replaces_the_claim_in_the_space() {
         other => panic!("expected StatementSupersedeResp, got {other:?}"),
     };
 
-    let old = get_claim(&mut client, 13, f1).await;
-    assert_eq!(old.state, ClaimStateWire::Superseded);
-    assert_eq!(old.superseded_by, replacement);
+    let superseded = get_claim(&mut client, 13, f1).await;
+    assert_eq!(superseded.state, ClaimStateWire::Superseded);
+    assert_eq!(superseded.superseded_by, replacement);
     let new = get_claim(&mut client, 15, replacement).await;
     assert_eq!(new.state, ClaimStateWire::Current);
     assert_eq!(new.version, 2);
@@ -704,16 +692,16 @@ async fn get_claim(client: &mut TcpStream, stream_id: u32, sid: [u8; 16]) -> Sta
 async fn history_returns_chain_in_version_order() {
     let data = tempfile::tempdir().expect("data dir");
     let (server, mut client) = start_active_space(data.path()).await;
-    let evidence = encode_evidence(&mut client, 1, "Priya lived in v1, v2, then v3").await;
+    let evidence = encode_evidence(&mut client, 1, "Priya lived in Pune, Jaipur, then Kochi").await;
 
     let priya = make_entity(&mut client, 3, "Priya").await;
     let t = world_now_nanos();
 
     let mut ids = Vec::new();
     for (stream_id, value, at) in [
-        (5, "v1", t - 2 * WORLD_STEP_NANOS),
-        (7, "v2", t - WORLD_STEP_NANOS),
-        (9, "v3", t),
+        (5, "Pune", t - 2 * WORLD_STEP_NANOS),
+        (7, "Jaipur", t - WORLD_STEP_NANOS),
+        (9, "Kochi", t),
     ] {
         let (_, body) = round_trip(
             &mut client,
@@ -808,11 +796,31 @@ async fn history_returns_chain_in_version_order() {
         other => panic!("{other:?}"),
     }
 
+    let (op, body) = round_trip(
+        &mut client,
+        17,
+        RequestBody::StatementHistory(StatementHistoryRequest {
+            anchor_id: p1,
+            include_tombstoned: false,
+            limit: 2,
+            cursor: page1_cursor[..page1_cursor.len() - 1].to_vec(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
+    assert!(matches!(
+        body,
+        ResponseBody::Error(error)
+            if error.code == ErrorCodeWire::InvalidArgument
+                && error.message.contains("malformed cursor")
+    ));
+
     // Echoing page 1's cursor with a flipped include_tombstoned is rejected
     // (stale_cursor) rather than silently gapping the filtered tiling.
     let (op, _) = round_trip(
         &mut client,
-        17,
+        19,
         RequestBody::StatementHistory(StatementHistoryRequest {
             anchor_id: p1,
             include_tombstoned: true,
@@ -835,11 +843,11 @@ async fn history_returns_chain_in_version_order() {
 async fn list_subject_predicate_filter() {
     let data = tempfile::tempdir().expect("data dir");
     let (server, mut client) = start_active_space(data.path()).await;
-    let evidence = encode_evidence(&mut client, 1, "Priya lived in v1, then v2").await;
+    let evidence = encode_evidence(&mut client, 1, "Priya lived in Pune, then Jaipur").await;
 
     let priya = make_entity(&mut client, 3, "Priya").await;
     let t = world_now_nanos();
-    for (stream_id, value, at) in [(5, "v1", t - WORLD_STEP_NANOS), (7, "v2", t)] {
+    for (stream_id, value, at) in [(5, "Pune", t - WORLD_STEP_NANOS), (7, "Jaipur", t)] {
         let (op, body) = round_trip(
             &mut client,
             stream_id,

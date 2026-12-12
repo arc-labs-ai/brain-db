@@ -265,15 +265,9 @@ Every step fails the process rather than degrading it. There is no local fallbac
 
 ### 22. Reload and hot-swap
 
-Changing the active model is not supported on a running server. To change it:
-
-1. Re-embed all stored memories with the new model. (Specified in [`06_migration.md`](06_migration.md), and **not built** — there is no migration operation on either plane.)
-2. Update `[embedder]`.
-3. Restart the server.
-
-Changing the *host* while keeping the model is a different operation and does work: the new endpoint is probed and, when its rows compare as the same space, nothing is re-embedded and the fingerprint does not move (§16). A key obtained from the new host is required, because the old key is bound to the old host.
-
-A future major version may support hot-swap: a second space is bound alongside the first, queries route on the memory's fingerprint, migration runs in the background. This is non-trivial and deferred.
+Changing the bound model requires a [store reset and ingest](06_model_cutover.md).
+To change the serving host for the same bound model, configure credentials for
+the target host. The startup probe must identify the same vector space (§16).
 
 ### 23. Nothing is on disk
 

@@ -19,7 +19,7 @@ prepares and verifies its model bundle at image build time.
 | `config` | Worker arguments, defaults, and thread-count resolution. |
 | `model` | Model selection and the extraction model interface. |
 | `model/gliner` | GLiNER window preparation, inference, and span decoding. |
-| `protocol` | Versioned request and response types and CBOR framing. |
+| `protocol` | Typed request and response envelopes and length-prefixed CBOR framing. |
 | `runtime` | Runtime pools, idle tracking, and RSS checks. |
 | `server` | Unix socket binding, connections, and shutdown. |
 | `weights` | Checksum verification, mapped GGUF, and checkpoint loading. |
@@ -47,7 +47,7 @@ cgroup CPU limits, minus the server's shard count, with a minimum of one.
 
 ## IPC and lifecycle
 
-The server sends length-prefixed CBOR v1 batches to
+The server sends length-prefixed CBOR batches to
 `<data_dir>/run/extraction.sock`. Responses echo the batch ID and return labeled
 byte spans keyed by memory ID or a typed error. [IPC contract](../../spec/11_extractors/08_extraction_worker_ipc.md)
 

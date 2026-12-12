@@ -158,7 +158,7 @@ A minimal first clustered release might:
 
 - Add cross-node dispatch (no replication).
 - Add basic membership (manually configured, no auto-discovery).
-- Otherwise keep v1's mechanics.
+- Otherwise keep the single-node mechanics.
 
 That would give horizontal scale without HA. Today HA comes entirely from
 external means — whole-volume replication and a standby pointed at it.
@@ -201,8 +201,7 @@ send of an owned `ShardRequest`, which has no network form.
 Aspects deferred to a future major version:
 
 - Consistency model across nodes (strong? eventual?).
-- Cross-shard transactions (likely "no", same as v1).
-- Schema migration coordination across nodes.
+- Cross-shard transactions (excluded in single-node deployments).
 - Backup/restore semantics across cluster.
 - Multi-DC operation.
 

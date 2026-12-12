@@ -101,7 +101,7 @@ pub struct NotReachedClass {
 /// Holding the two in agreement is review work that no build step can check,
 /// and by the register's own rule a new place a payload or an identifier is
 /// written is an entry in this column before it is code.
-pub const NOT_REACHED: [NotReachedClass; 33] = [
+pub const NOT_REACHED: [NotReachedClass; 32] = [
     NotReachedClass { class: "a memory's text, write-artifact bundle and embedding where the memory names no subject", covered_by: "the space-level payload key: a space purge destroys it, and no subject erasure can name it. Cover, not erasure" },
     NotReachedClass { class: "the aid vector tables", covered_by: "droppability. The rows live outside the row store and outside the snapshot set, and the file is dropped by phase 1, by a space purge, by FORGET, by slot reclaim and by statement retirement" },
     NotReachedClass {
@@ -145,13 +145,12 @@ pub const NOT_REACHED: [NotReachedClass; 33] = [
     NotReachedClass { class: "the content-dedup index", covered_by: "the digests are keyed under a per-space-and-subject MAC key that phase 1 destroys, so even a pre-erasure copy of the index admits no probe" },
     NotReachedClass { class: "the WAL record's plaintext pinned context", covered_by: "nothing. An Inactive space that is never activated never advances past it, and the WAL is shard-wide" },
     NotReachedClass { class: "the plaintext scope columns in a pre-erasure snapshot, and the namespace registry's subject-to-space index in a backup of it", covered_by: "snapshot retention, and nothing else. This is the membership residue the erasure does not close" },
-    NotReachedClass { class: "the shadow vector set during a re-embedding", covered_by: "transience. It is written under the subject's own keys, so the subject's data key still reaches it, and an abandoned migration discards it" },
-    NotReachedClass { class: "CONSOLIDATE's text and vector in the WAL, and MIGRATE_EMBEDDING's new vector for a row naming no subject", covered_by: "the space-level payload key. Both kinds are sealed at the producer and a record that cannot be sealed is never appended, so neither carries plaintext into the log; but a summary names no contributing subject, so no subject erasure can name the key it is under. A purge, not erasure. MIGRATE_EMBEDDING's vector for a row that does name a subject is sealed under that subject's data key, which phase 1 destroys" },
+    NotReachedClass { class: "CONSOLIDATE text and vector in the WAL", covered_by: "the space-level payload key. The producer requires successful sealing before append. Purging the space destroys that key" },
     NotReachedClass { class: "every phase-body record in the WAL: entity spellings, canonical names, statement bodies", covered_by: "nothing but WAL retention, which is a watermark and not a key. A replay re-seals what it writes into the row store, and the record it read from stays plaintext in the log" },
     NotReachedClass { class: "a legal hold record naming a namespace, a space and a subject", covered_by: "the legal hold retention bound, which is a policy and not a key. The record holds no content, and by construction it outlives every erasure it refuses, because the erasure was refused precisely because the hold stands" },
     NotReachedClass { class: "a consolidated memory's text and vector", covered_by: "the space-level payload key, because consolidation writes its representative as a row naming no subject, so no subject erasure can name it and the remedy is a space purge. Also by inoperability wherever no summarizer is configured, which is not cover by design" },
     NotReachedClass { class: "a suppression list, which must retain the content it matches on", covered_by: "being opt-in and off by default. The paradox is stated rather than solved" },
-    NotReachedClass { class: "a retained prior operator partition, whose pseudonym salt dies with the space and not the subject", covered_by: "operator-partition retention, which needs its own bound and has none. A gap rather than a mechanism" },
+    NotReachedClass { class: "a retained operator partition, whose pseudonym salt dies with the space and not the subject", covered_by: "operator-partition retention, which needs its own bound and has none. A gap rather than a mechanism" },
     NotReachedClass { class: "the eval cue set and pinned corpus", covered_by: "first-party custody, a named retention, and no subject identifier in a cue" },
     NotReachedClass { class: "a derivation dead-letter record", covered_by: "the dead-letter deadline, after which it is dropped, and carrying the ciphertext payload rather than a copy of the plaintext" },
     NotReachedClass { class: "an export artifact once handed over", covered_by: "the tenant's own retention. Its lifetime is theirs" },
@@ -160,15 +159,15 @@ pub const NOT_REACHED: [NotReachedClass; 33] = [
     NotReachedClass { class: "per-row writer identity", covered_by: "phase 1's overwrite of the row's plaintext identifier columns, scope and writer alike" },
     NotReachedClass { class: "a writer id on every evidence citation", covered_by: "nothing. The extractor stamps a constant writer channel on an extracted claim rather than the source write's, so those citations relate to no subject, and blanking every entry citing an erased memory would destroy the audit chain for parties who were not erased" },
     NotReachedClass { class: "the idempotency store", covered_by: "its own window" },
-    NotReachedClass { class: "the Offloaded archive's non-payload columns", covered_by: "nothing bounds a retained prior published copy. Phase 1's overwrite reaches the live store only, so scope and timestamps survive in object storage until that dataset's next publish" },
+    NotReachedClass { class: "the Offloaded archive's non-payload columns", covered_by: "nothing bounds a retained published copy. Phase 1's overwrite reaches the live store only, so scope and timestamps survive in object storage until that dataset's next publish" },
     NotReachedClass { class: "knowledge-base reference columns on rows", covered_by: "the same validator as the knowledge base itself, with the same stated limit: it may name a person" },
     NotReachedClass { class: "a session's caller-supplied correlation id", covered_by: "phase 1's identifier overwrite, which must name it explicitly" },
     NotReachedClass { class: "the re-embedding plaintext input", covered_by: "a retention share, and nothing else. A re-embedding job is space-scoped and has no single subject epoch for the fence to compare" },
     NotReachedClass { class: "entity name tags", covered_by: "dying with the entity row that holds them, and in a pre-erasure snapshot, snapshot retention. A holder of the space key can confirm from such a snapshot that an entity of a given name existed, which is a name oracle and not a content copy" },
-    NotReachedClass { class: "a keystore backup older than a destruction", covered_by: "the keystore's open rule. A keystore opens only at the anchored destruction log's head, so a backup behind that head does not open until the missing destructions are replayed into it, and destruction log retention outlives any keystore backup" },
+    NotReachedClass { class: "a keystore backup predating a destruction", covered_by: "the keystore's open rule. A keystore opens only at the anchored destruction log's head, so a backup behind that head does not open until the missing destructions are replayed into it, and destruction log retention outlives any keystore backup" },
 ];
 
-const _: () = assert!(NOT_REACHED.len() == 33);
+const _: () = assert!(NOT_REACHED.len() == 32);
 
 /// The register's canonical rendering: one line per class, `class` then
 /// `covered_by`, tab-separated, newline-terminated, in declaration order.
@@ -451,9 +450,6 @@ pub struct ReceiptDraft {
 /// Why the receipt chain could not be opened, read, verified or extended.
 #[derive(thiserror::Error, Debug)]
 pub enum ReceiptError {
-    /// The chain file was written by a build this one cannot read. Refused at open, never migrated and never dropped.
-    #[error("the erasure receipt chain is at format {found}, and this build writes {expected}")]
-    Format { found: u32, expected: u32 },
     /// A receipt does not name the hash of the receipt before it.
     #[error("erasure receipt {seq} does not link to the receipt before it")]
     PrevMismatch { seq: u64 },
@@ -481,17 +477,10 @@ pub enum ReceiptError {
 
 /// The receipt chain's file, beside the row store.
 pub const ERASURE_RECEIPTS_FILE: &str = "erasure_receipts.redb";
-/// The chain file's own format.
-pub const ERASURE_RECEIPT_FORMAT: u32 = 1;
-
 const RECEIPTS_TABLE: TableDefinition<'static, u64, ErasureReceipt> =
     TableDefinition::new("erasure_receipts");
 const SIGNATURES_TABLE: TableDefinition<'static, u64, [u8; SIGNATURE_LEN]> =
     TableDefinition::new("erasure_receipt_signatures");
-const RECEIPT_META_TABLE: TableDefinition<'static, &'static str, u32> =
-    TableDefinition::new("__receipt_meta");
-const RECEIPT_FORMAT_KEY: &str = "receipt_format";
-
 /// One namespace's erasure receipt chain.
 pub struct ReceiptLog {
     db: Database,
@@ -518,10 +507,11 @@ impl ReceiptLog {
     pub const CACHE_BYTES: usize = 256 * 1024;
 
     /// Create or open the receipt chain with [`Self::CACHE_BYTES`] of page
-    /// cache, refusing an unstamped non-empty file or a stale format.
+    /// cache.
     ///
     /// # Errors
-    /// Returns [`ReceiptError::Format`] for a missing or unsupported stamp on a non-empty chain, [`ReceiptError::Io`] for filesystem faults, and [`ReceiptError::Storage`] for redb faults.
+    /// Returns [`ReceiptError::Io`] for filesystem faults and
+    /// [`ReceiptError::Storage`] for redb faults.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ReceiptError> {
         Self::open_with_cache(path, Self::CACHE_BYTES)
     }
@@ -546,65 +536,25 @@ impl ReceiptLog {
             .set_cache_size(cache_bytes)
             .create(&path)
             .map_err(|e| storage("opening database", e))?;
-        let stamped = {
+        let needs_tables = {
             let txn = db.begin_read().map_err(|e| storage("beginning read", e))?;
-            match txn.open_table(RECEIPT_META_TABLE) {
-                Ok(table) => table
-                    .get(RECEIPT_FORMAT_KEY)
-                    .map_err(|e| storage("reading format", e))?
-                    .map(|v| v.value()),
-                Err(redb::TableError::TableDoesNotExist(_)) => None,
-                Err(e) => return Err(storage("opening metadata table", e)),
+            match (
+                txn.open_table(RECEIPTS_TABLE),
+                txn.open_table(SIGNATURES_TABLE),
+            ) {
+                (Ok(_), Ok(_)) => false,
+                (
+                    Err(redb::TableError::TableDoesNotExist(_)),
+                    Err(redb::TableError::TableDoesNotExist(_)),
+                ) => true,
+                (Err(e), _) => return Err(storage("opening receipts table", e)),
+                (_, Err(e)) => return Err(storage("opening signatures table", e)),
             }
         };
-        if let Some(found) = stamped {
-            if found != ERASURE_RECEIPT_FORMAT {
-                return Err(ReceiptError::Format {
-                    found,
-                    expected: ERASURE_RECEIPT_FORMAT,
-                });
-            }
-        } else {
-            let nonempty = {
-                let txn = db
-                    .begin_read()
-                    .map_err(|e| storage("beginning emptiness check", e))?;
-                let receipts = match txn.open_table(RECEIPTS_TABLE) {
-                    Ok(t) => t
-                        .iter()
-                        .map_err(|e| storage("reading receipts", e))?
-                        .next()
-                        .is_some(),
-                    Err(redb::TableError::TableDoesNotExist(_)) => false,
-                    Err(e) => return Err(storage("opening receipts table", e)),
-                };
-                let signatures = match txn.open_table(SIGNATURES_TABLE) {
-                    Ok(t) => t
-                        .iter()
-                        .map_err(|e| storage("reading signatures", e))?
-                        .next()
-                        .is_some(),
-                    Err(redb::TableError::TableDoesNotExist(_)) => false,
-                    Err(e) => return Err(storage("opening signatures table", e)),
-                };
-                receipts || signatures
-            };
-            if nonempty {
-                return Err(ReceiptError::Format {
-                    found: 0,
-                    expected: ERASURE_RECEIPT_FORMAT,
-                });
-            }
+        if needs_tables {
             let txn = db
                 .begin_write()
                 .map_err(|e| storage("beginning initialization", e))?;
-            {
-                let mut meta = txn
-                    .open_table(RECEIPT_META_TABLE)
-                    .map_err(|e| storage("opening metadata table", e))?;
-                meta.insert(RECEIPT_FORMAT_KEY, &ERASURE_RECEIPT_FORMAT)
-                    .map_err(|e| storage("stamping format", e))?;
-            }
             txn.open_table(RECEIPTS_TABLE)
                 .map_err(|e| storage("materializing receipts", e))?;
             txn.open_table(SIGNATURES_TABLE)
@@ -830,11 +780,11 @@ mod tests {
             .append(draft(ReceiptKind::Phase1), &signer)
             .unwrap()
             .receipt;
-        assert_eq!(r.not_reached_count, 33);
+        assert_eq!(r.not_reached_count as usize, NOT_REACHED.len());
         assert_eq!(r.not_reached_digest, not_reached_digest());
         let text = r.render();
         assert!(text.contains("every phase-body record in the WAL"));
-        assert!(text.contains("a keystore backup older than a destruction"));
+        assert!(text.contains("a keystore backup predating a destruction"));
         assert!(text.contains("the endpoint's retention"));
         assert!(text.contains(
             "the resident search indexes: memory HNSW, entity HNSW, statement-question index, \
@@ -1025,24 +975,25 @@ mod tests {
         ));
     }
     #[test]
-    fn a_chain_file_at_another_format_is_refused_not_migrated() {
+    fn a_chain_file_with_a_foreign_receipt_table_is_refused() {
+        const FOREIGN_RECEIPTS: TableDefinition<u64, u64> =
+            TableDefinition::new("erasure_receipts");
+
         let dir = tempdir().unwrap();
         let path = dir.path().join("x.redb");
         {
-            let _ = ReceiptLog::open(&path).unwrap();
-        }
-        {
-            let db = redb::Database::open(&path).unwrap();
+            let db = redb::Database::create(&path).unwrap();
             let txn = db.begin_write().unwrap();
-            {
-                let mut meta = txn.open_table(RECEIPT_META_TABLE).unwrap();
-                meta.insert(RECEIPT_FORMAT_KEY, &99).unwrap();
-            }
+            txn.open_table(FOREIGN_RECEIPTS)
+                .unwrap()
+                .insert(1, 1)
+                .unwrap();
+            txn.open_table(SIGNATURES_TABLE).unwrap();
             txn.commit().unwrap();
         }
         assert!(matches!(
             ReceiptLog::open(&path),
-            Err(ReceiptError::Format { found: 99, .. })
+            Err(ReceiptError::Storage(message)) if message.starts_with("opening receipts table:")
         ));
     }
     #[test]

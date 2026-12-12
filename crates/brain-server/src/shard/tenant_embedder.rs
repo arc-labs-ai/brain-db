@@ -375,7 +375,7 @@ impl StoreTenantEmbedderResolver {
 /// key material and its fingerprint are not inputs.
 fn credential_identity(namespace: &str, status: &CredentialStatus) -> [u8; 16] {
     let mut hasher =
-        blake3::Hasher::new_derive_key("brain-db tenant embedding credential identity v1");
+        blake3::Hasher::new_derive_key("brain-db tenant embedding credential identity");
     for field in [
         namespace.as_bytes(),
         status.kind.as_str().as_bytes(),

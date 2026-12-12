@@ -238,7 +238,7 @@ A shard's lifecycle has four states, and no operator action adds a fifth:
 - **Closed** at shutdown, after a final checkpoint.
 - **Gone** when the data directory is removed.
 
-There is no split, no merge and no migration. `POST /v1/shards` and
+Shard ownership is fixed for the deployment. `POST /v1/shards` and
 `DELETE /v1/shards/{idx}` are registered and both answer `501` with a deferred
 marker; `GET /v1/shards` is the only implemented shard route. Every shard lives
 for the lifetime of the data directory.

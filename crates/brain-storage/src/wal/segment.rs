@@ -56,30 +56,8 @@ pub const WAL_SEGMENT_HEADER_LEN: usize = 4096;
 /// Magic bytes at offset 0 of every segment header.
 pub const WAL_SEGMENT_MAGIC: [u8; 4] = *b"BWAL";
 
-/// Format version written into new segments.
-///
-/// A segment whose header names another version is refused outright rather
-/// than decoded with fields absent. The kind set is the format: a record this
-/// build cannot replay is state silently reverted at boot, and defaulting a
-/// missing field is worse than refusing. A default subject files every
-/// tenant's mentions under one identity; a default tier performs the raise
-/// through extraction that §12a exists to stop; a default evidence writer
-/// collapses fifty citations onto one.
-///
-/// What a record carries, and why replay cannot re-derive it: an `Encode`
-/// body names the subject whose content the memory is (§3c) and the
-/// provenance tier it was written at (§12a), both pinned context the
-/// post-append rules read (**I3**) — the extractor seals every derived
-/// mention under the subject it reads off the memory and takes the `MIN` over
-/// the tier. Evidence is keyed on `(writer, source)`, so every entry names
-/// the identity that cited it, inline on a statement row and in the overflow
-/// entries the `StatementCreate` and `StatementSupersede` bodies (`0x20` /
-/// `0x21`) carry. Which end user contributed a stored memory, and who cited a
-/// claim, exist nowhere but the record.
-pub const WAL_SEGMENT_FORMAT_VERSION: u32 = 1;
-
 /// End of the CRC-covered region within the segment header.
-pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 48;
+pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 44;
 
 // ---------------------------------------------------------------------------
 // Header.
@@ -89,13 +67,12 @@ pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 48;
 #[derive(Clone, Copy)]
 struct WalSegmentHeaderRaw {
     magic: [u8; 4],
-    format_version: u32,
     shard_uuid: [u8; 16],
-    segment_seq: u64,
-    starting_lsn: u64,
-    created_at_unix_nanos: u64,
-    header_crc32c: u32,
-    reserved: [u8; 4044],
+    segment_seq: [u8; 8],
+    starting_lsn: [u8; 8],
+    created_at_unix_nanos: [u8; 8],
+    header_crc32c: [u8; 4],
+    reserved: [u8; 4048],
 }
 
 // SAFETY: `#[repr(C)]`, all Pod fields, no implicit padding (verified by the
@@ -105,17 +82,15 @@ unsafe impl bytemuck::Pod for WalSegmentHeaderRaw {}
 
 // Layout invariants enforced at compile time.
 const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
+    use core::mem::{offset_of, size_of};
     assert!(size_of::<WalSegmentHeaderRaw>() == WAL_SEGMENT_HEADER_LEN);
-    assert!(align_of::<WalSegmentHeaderRaw>() == 8);
     assert!(offset_of!(WalSegmentHeaderRaw, magic) == 0);
-    assert!(offset_of!(WalSegmentHeaderRaw, format_version) == 4);
-    assert!(offset_of!(WalSegmentHeaderRaw, shard_uuid) == 8);
-    assert!(offset_of!(WalSegmentHeaderRaw, segment_seq) == 24);
-    assert!(offset_of!(WalSegmentHeaderRaw, starting_lsn) == 32);
-    assert!(offset_of!(WalSegmentHeaderRaw, created_at_unix_nanos) == 40);
-    assert!(offset_of!(WalSegmentHeaderRaw, header_crc32c) == 48);
-    assert!(offset_of!(WalSegmentHeaderRaw, reserved) == 52);
+    assert!(offset_of!(WalSegmentHeaderRaw, shard_uuid) == 4);
+    assert!(offset_of!(WalSegmentHeaderRaw, segment_seq) == 20);
+    assert!(offset_of!(WalSegmentHeaderRaw, starting_lsn) == 28);
+    assert!(offset_of!(WalSegmentHeaderRaw, created_at_unix_nanos) == 36);
+    assert!(offset_of!(WalSegmentHeaderRaw, header_crc32c) == 44);
+    assert!(offset_of!(WalSegmentHeaderRaw, reserved) == 48);
 };
 
 fn unix_nanos_now() -> u64 {
@@ -252,15 +227,14 @@ impl WalSegment {
         // Build the header, compute CRC, write the 4 KB block.
         let mut header = WalSegmentHeaderRaw {
             magic: WAL_SEGMENT_MAGIC,
-            format_version: WAL_SEGMENT_FORMAT_VERSION,
             shard_uuid,
-            segment_seq,
-            starting_lsn,
-            created_at_unix_nanos: unix_nanos_now(),
-            header_crc32c: 0,
-            reserved: [0; 4044],
+            segment_seq: segment_seq.to_le_bytes(),
+            starting_lsn: starting_lsn.to_le_bytes(),
+            created_at_unix_nanos: unix_nanos_now().to_le_bytes(),
+            header_crc32c: [0; 4],
+            reserved: [0; 4048],
         };
-        header.header_crc32c = compute_segment_header_crc(&header);
+        header.header_crc32c = compute_segment_header_crc(&header).to_le_bytes();
 
         // BufferedFile::write_at takes the buffer by value (io_uring keeps it
         // for the duration of the operation). Make a fresh Vec for the header.
@@ -535,16 +509,12 @@ mod tests {
 
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[0..4], &WAL_SEGMENT_MAGIC);
-        assert_eq!(
-            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            WAL_SEGMENT_FORMAT_VERSION
-        );
-        assert_eq!(&bytes[8..24], &uuid(7));
-        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 0);
-        assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 1);
-        assert!(bytes[52..4096].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[4..20], &uuid(7));
+        assert_eq!(u64::from_le_bytes(bytes[20..28].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 1);
+        assert!(bytes[48..].iter().all(|&b| b == 0));
 
-        let stored_crc = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
         let computed = crc32c::crc32c(&bytes[0..WAL_SEGMENT_HEADER_CRC_COVERAGE_END]);
         assert_eq!(stored_crc, computed);
     }

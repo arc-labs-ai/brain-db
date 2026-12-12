@@ -227,7 +227,6 @@ mod tests {
             memory,
             extractor_id,
             1,
-            1,
             started_at,
             started_at + 100,
             vec![OutputRef {
@@ -243,7 +242,6 @@ mod tests {
             AuditId::new(),
             memory,
             extractor_id,
-            1,
             1,
             started_at,
             started_at + 100,

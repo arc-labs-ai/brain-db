@@ -14,7 +14,7 @@ family (`MemoryId`, `EntityId`, `StatementId`, `RelationId`, slot index/version,
 the typed-graph edge types, the stable `Error` taxonomy, the storage-agnostic
 entity-resolution building blocks (trigram similarity, confidence aggregation,
 the non-referential-surface backstop), the retrieval and precision tuning
-records, migration descriptors, and background-worker state. Everything here is
+records and background-worker state. Everything here is
 a pure value type — no I/O, no async, no runtime dependency
 (`#![forbid(unsafe_code)]`).
 
@@ -28,7 +28,6 @@ a pure value type — no I/O, no async, no runtime dependency
 | `resolution` | The pieces the live resolver in `brain-extractors` reuses: trigram extraction + Jaccard similarity, noisy-OR confidence aggregation with kind-specific decay, and `is_non_referential_surface`. |
 | `error` | The stable `Error` / `Result` taxonomy used workspace-wide. |
 | `retrieval_config` | `RetrievalTuning` — the tuning record the read path is handed. |
-| `migration` | Migration plan/item/summary descriptors. |
 | `worker_state` | Background-worker bookkeeping: backfill ranges, progress, priority. |
 
 ## Where it fits

@@ -51,7 +51,9 @@ const OWNER_BUSY_MAX_ATTEMPTS: usize = 20;
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -101,13 +103,8 @@ async fn round_trip(
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "space-gateway-writes-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -178,7 +175,7 @@ impl Client {
             match round_trip(&mut self.stream, stream_id, req.clone(), key).await {
                 (opcode, ResponseBody::Error(error))
                     if opcode == Opcode::Error.as_u16()
-                        && error.code == ErrorCodeWire::Overloaded as u16 =>
+                        && error.code == ErrorCodeWire::Overloaded =>
                 {
                     let wait = error
                         .retry_after_ms
@@ -346,10 +343,7 @@ fn created_entity(response: (u16, ResponseBody), what: &str) -> [u8; 16] {
 fn refused(response: (u16, ResponseBody), code: ErrorCodeWire, what: &str) -> ErrorResponse {
     match response {
         (opcode, ResponseBody::Error(error)) if opcode == Opcode::Error.as_u16() => {
-            assert_eq!(
-                error.code, code as u16,
-                "{what}: expected {code:?}, got {error:?}"
-            );
+            assert_eq!(error.code, code, "{what}: expected {code:?}, got {error:?}");
             error
         }
         (opcode, body) => {
@@ -483,7 +477,7 @@ async fn statement_create_acting_as_the_requests_own_space_is_stored_there() {
         (opcode, ResponseBody::Error(error)) if opcode == Opcode::Error.as_u16() => {
             assert_eq!(
                 error.category,
-                brain_protocol::shared::enums::ErrorCategoryWire::NotFound as u8,
+                brain_protocol::shared::enums::ErrorCategoryWire::NotFound,
                 "the claim is not in the sibling space: {error:?}"
             );
         }

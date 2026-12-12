@@ -155,7 +155,6 @@ On a fresh shard's creation:
 The WAL's segment header carries:
 
 - Magic bytes ("BWAL" — Brain WAL).
-- Format version.
 - Shard UUID.
 - Starting LSN of this segment.
 - A CRC32C over the header.
@@ -217,13 +216,12 @@ Each segment file begins with a 4 KB header:
 | Offset | Size | Field | Type |
 |---|---|---|---|
 | 0 | 4 | magic | "BWAL" (0x42 0x57 0x41 0x4C) |
-| 4 | 4 | format_version | u32 LE |
-| 8 | 16 | shard_uuid | UUIDv7 |
-| 24 | 8 | segment_seq | u64 LE (matches the file name) |
-| 32 | 8 | starting_lsn | u64 LE (first LSN in this segment) |
-| 40 | 8 | created_at | u64 LE, unix nanoseconds |
-| 48 | 4 | header_crc32c | u32 LE |
-| 52 | 4044 | reserved | zero |
+| 4 | 16 | shard_uuid | UUIDv7 |
+| 20 | 8 | segment_seq | u64 LE (matches the file name) |
+| 28 | 8 | starting_lsn | u64 LE (first LSN in this segment) |
+| 36 | 8 | created_at | u64 LE, unix nanoseconds |
+| 44 | 4 | header_crc32c | u32 LE, computed over bytes [0..44] |
+| 48 | 4048 | reserved | zero |
 
 After the header (offset 4096), records begin.
 
@@ -273,9 +271,8 @@ The `record_type` byte:
 | 12 | TXN_BEGIN | A transaction started |
 | 13 | TXN_COMMIT | A transaction committed |
 | 14 | TXN_ABORT | A transaction was aborted |
-| 15 | MIGRATE_EMBEDDING | A memory was re-embedded with a new model |
 | 16-127 | Typed-graph, registry and lifecycle records (§21) | |
-| 128-255 | Reserved for future major version | |
+| 128-255 | Unassigned | |
 
 Each type's payload format is specified below.
 
@@ -340,7 +337,7 @@ present vector against `brain_core::VECTOR_DIM` (1024); slot width is always
 
 The source text length, subject, trust tier and optional dedup hash are pinned
 in the record because replay cannot infer them from ciphertext or current
-credentials. Consolidate and MigrateEmbedding use the same sealed-payload
+credentials. Consolidate uses the same sealed-payload
 framing. No record kind may materialize its embedding in the arena.
 
 ### 6. FORGET record payload
@@ -538,22 +535,10 @@ struct CheckpointEndRecord {
 }
 ```
 
-### 16. MIGRATE_EMBEDDING record payload
+### 16. Decoder refusal cases
 
-```
-struct MigrateEmbeddingPayload {
-    memory_id: MemoryId,
-    namespace_id: NamespaceId,
-    space_id: SpaceId,
-    subject: Option<[u8; 16]>,
-    old_fingerprint: [u8; 16],
-    new_fingerprint: [u8; 16],
-    sealed_vector: Vec<u8>,
-    vector_dims: u16,
-}
-```
-
-The record kind, its payload type and its decoder all exist, and **no producer writes one.** There is no migration worker ([`../07_embedding/06_migration.md`](../07_embedding/06_migration.md)); recovery copies its sealed vector to redb, updates model provenance and clears the row's `STALE` flag. The arena helper `update_slot_embedding_fingerprint` changes only fingerprint, timestamp and CRC; it writes no vector. The frame is reserved capacity, not a path.
+A segment shorter than its complete header is refused before replay. A header
+with foreign magic or shard identity is refused even if its CRC matches.
 
 ### 17. Record alignment
 
@@ -616,6 +601,15 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
 | 0x64 | RESTORE_MEMORY | un-tombstone a soft-forgotten memory |
 | 0x66 | SPACE_TRANSACTION | exact-generation transaction, including session create and delete members |
+
+The generation-scoped derivation body uses typed settlement decoding after
+authentication. The link body starts with the source count and requires
+canonical decoding with complete consumption. The vector body uses a record
+kind to select entity or statement embeddings. Entity vector bodies use the
+`E` discriminant and authenticate their scope before opening
+(`crates/brain-metadata/src/space_derivation.rs`,
+`crates/brain-metadata/src/space_link.rs`,
+`crates/brain-metadata/src/space_entity_vectors.rs`).
 
 Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Three do not, and are first-class typed payloads instead — relation create / supersede / tombstone, so recovery can rebuild the unified edge row and its sidecar atomically, and `RESTORE_MEMORY`, which is the exact mirror of `FORGET` and re-activates the row, clears `tombstoned_at`, re-inserts the timeline entry and restores the dedup fingerprint, idempotently.
 

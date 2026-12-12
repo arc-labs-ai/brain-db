@@ -50,7 +50,9 @@ const CONCURRENCY_DEADLINE: Duration = Duration::from_secs(90);
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -73,13 +75,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "space-read-edges-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -192,7 +189,7 @@ impl Conn {
         if let ResponseBody::Error(error) = &body {
             assert_ne!(
                 error.code,
-                ErrorCodeWire::Overloaded as u16,
+                ErrorCodeWire::Overloaded,
                 "opcode {opcode} answered Overloaded: {error:?}"
             );
         }
@@ -411,17 +408,13 @@ fn ids(items: &[MemoryListItem]) -> Vec<u128> {
 }
 
 fn assert_not_found(error: &ErrorResponse) {
-    assert_eq!(
-        error.category,
-        ErrorCategoryWire::NotFound as u8,
-        "{error:?}"
-    );
+    assert_eq!(error.category, ErrorCategoryWire::NotFound, "{error:?}");
 }
 
 fn assert_invalid(error: &ErrorResponse, mentions: &str) {
     assert_ne!(
         error.category,
-        ErrorCategoryWire::NotFound as u8,
+        ErrorCategoryWire::NotFound,
         "a bad request is not an absent row: {error:?}"
     );
     assert!(
@@ -523,11 +516,11 @@ async fn memory_list_refuses_garbage_and_mismatched_cursors() {
         [cursor.as_slice(), &[0]].concat(),
         vec![0xA5; cursor.len()],
     ];
-    let mut wrong_version = cursor.clone();
-    wrong_version[0] ^= 0xFF;
-    garbage.push(wrong_version);
+    let mut wrong_sort = cursor.clone();
+    wrong_sort[0] ^= 0xFF;
+    garbage.push(wrong_sort);
     let mut wrong_signature = cursor.clone();
-    wrong_signature[3] ^= 0x01;
+    wrong_signature[2] ^= 0x01;
     garbage.push(wrong_signature);
     for bad in garbage {
         let refused = svc

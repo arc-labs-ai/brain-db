@@ -2,12 +2,9 @@
 //!
 //! The record's envelope carries the space identity, the shard-local
 //! namespace, the request id and the staging time. The body carries the rest
-//! of the request: `schema u8 | digest (32) | validator version u32 |
-//! expected version u32 | mode u8 | declarations`. A merge or replace carries
-//! the declarations in the stored-schema encoding; a drop carries a `u16`
-//! count of qualified names. A record is replayed from these validated
-//! declarations, never from schema text, and a record accepted by a newer
-//! validator than this build's is refused.
+//! of the request: digest (32 bytes), expected revision (u32), mode (u8),
+//! and declarations. Merge and replace carry typed declarations. Drop carries
+//! a u16 count followed by qualified names.
 
 use brain_storage::wal::payload::{SpaceRequestPayloadError, SpaceSchemaPayload};
 
@@ -16,9 +13,6 @@ use super::store::{put_decls, put_name, read_decls, Reader};
 use super::{
     SpaceSchemaInvalid, SpaceSchemaMode, SpaceSchemaModeKind, SpaceSchemaOrigin, SpaceSchemaRequest,
 };
-use crate::tables::schema_version::VALIDATOR_VERSION;
-
-const BODY_SCHEMA: u8 = 1;
 
 /// A `SpaceSchema` record that cannot become a request, or a request that
 /// cannot become a record.
@@ -26,10 +20,6 @@ const BODY_SCHEMA: u8 = 1;
 pub enum SpaceSchemaBodyError {
     #[error("schema record body is malformed")]
     Malformed,
-    #[error("schema record body schema {0} is unknown")]
-    BodySchema(u8),
-    #[error("schema record was accepted by validator {0}, newer than this build's")]
-    Validator(u32),
     #[error("schema record request: {0}")]
     Invalid(#[from] SpaceSchemaInvalid),
     #[error("schema record envelope: {0}")]
@@ -37,13 +27,10 @@ pub enum SpaceSchemaBodyError {
 }
 
 impl SpaceSchemaRequest {
-    /// The WAL record that applies this request to its space, stamped with
-    /// this build's validator version.
+    /// The WAL record that applies this request to its space.
     pub fn to_record(&self) -> Result<SpaceSchemaPayload, SpaceSchemaBodyError> {
         let mut body = Vec::new();
-        body.push(BODY_SCHEMA);
         body.extend_from_slice(&self.origin.request_digest);
-        body.extend_from_slice(&VALIDATOR_VERSION.to_be_bytes());
         body.extend_from_slice(&self.expected_version.to_be_bytes());
         body.push(self.mode.kind().as_u8());
         match &self.mode {
@@ -72,18 +59,10 @@ impl SpaceSchemaRequest {
     /// request could have been built.
     pub fn from_record(record: &SpaceSchemaPayload) -> Result<Self, SpaceSchemaBodyError> {
         let mut reader = Reader::new(record.body());
-        let schema = reader.u8().ok_or(SpaceSchemaBodyError::Malformed)?;
-        if schema != BODY_SCHEMA {
-            return Err(SpaceSchemaBodyError::BodySchema(schema));
-        }
         let request_digest: [u8; 32] = reader
             .take(32)
             .and_then(|digest| digest.try_into().ok())
             .ok_or(SpaceSchemaBodyError::Malformed)?;
-        let validator = reader.u32().ok_or(SpaceSchemaBodyError::Malformed)?;
-        if validator > VALIDATOR_VERSION {
-            return Err(SpaceSchemaBodyError::Validator(validator));
-        }
         let expected_version = reader.u32().ok_or(SpaceSchemaBodyError::Malformed)?;
         let kind = reader
             .u8()

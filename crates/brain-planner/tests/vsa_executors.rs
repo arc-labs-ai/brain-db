@@ -330,7 +330,7 @@ fn build_fixture_with_unreadable(
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
 
     let (shared, hnsw_writer) = {
-        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let idx = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         brain_index::SharedHnsw::from_index(idx)
     };
     let ctx = ExecutorContext::new(

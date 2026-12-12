@@ -333,9 +333,9 @@ declared by `WorkerKind::name` in `crates/brain-workers/src/config.rs`
 — `decay`, `access_boost`, `hnsw_maintenance`,
 `idempotency_cleanup`, `slot_reclamation`, `wal_retention`, `edge_scrub`,
 `counter_reconcile`, `embedder_cache_evict`, `snapshot`, `backfill`,
-`forget_cascade`, `schema_migration`, `supersession_sweeper`,
+`forget_cascade`, `supersession_sweeper`,
 `statement_reclaim`, `frame_reclaim`, `predicate_gc`, `audit_log_sweeper`,
-`llm_cache_sweeper`, `stale_extraction_detector`, `entity_gc`,
+`llm_cache_sweeper`, `entity_gc`,
 `entity_collect`, `auto_edge`, `extractor`, `temporal_edge`, `causal_edge`,
 `confidence_sweep`, `ambiguity_resolver`,
 `space_graph_warm`, `residency`. The name is the full word: `hnsw_maintenance`, not an
@@ -796,7 +796,6 @@ cost and outputs (`crates/brain-metadata/src/tables/audit.rs:60-96`):
 ```jsonc
 {
   "extractor_id": 3,
-  "extractor_version": 2,
   "schema_version": 7,
   "started_at_unix_nanos": "...",
   "completed_at_unix_nanos": "...",

@@ -31,11 +31,7 @@
 //!   ([`crate::tables::memory_artifacts`]), and a statement's questions are
 //!   templated from its own row. So a rebuild needs the embedder and neither
 //!   an LLM nor a network, which is the condition **I2** puts on a recovery.
-//! - **an absent file is a COLD CACHE, not a compatibility fallback.** A
-//!   missing or stale-format `aids.cache` is created empty and refilled by
-//!   the derivation workers. That is the one "if the file is missing" branch
-//!   a cache legitimately needs; there is no second read path, no migration
-//!   and no dual-write anywhere in this module.
+//! - An absent file opens as a cold cache. Derivation workers refill it.
 //!
 //! ## What this file is NOT
 //!
@@ -46,23 +42,13 @@
 //! filters a HyPE hit through the memory row and a bridge hit through the
 //! statement row), so a stale entry is invisible rather than wrong.
 //!
-//! ## Format, and what happens to a stale one
-//!
-//! The file carries its own format stamp, independent of the row store's
-//! schema version. A stamp this build does not write is not migrated and not
-//! refused: the file is **deleted and recreated empty**. Refusing at open is
-//! what a store of record does (§13a); dropping is what a cache does, and the
-//! difference is that nothing here is the only copy of anything.
-
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
 use brain_core::CacheGrant;
-use redb::{
-    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
-};
+use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
 
 use crate::db::{BudgetedOpen, StoreLifecycle, StoreRead};
 
@@ -80,24 +66,9 @@ pub mod trim;
 /// what opens the file.
 pub use brain_storage::layout::AIDS_CACHE_FILE;
 
-/// The aid cache's own on-disk format.
-///
-/// Separate from [`crate::storage_version::CURRENT_SCHEMA_VERSION`] because
-/// the two files have different failure answers: a row store at an
-/// unrecognised version refuses at open, and this one is dropped.
-pub const AIDS_CACHE_FORMAT: u32 = 1;
-
-const AIDS_META_TABLE: TableDefinition<'static, &'static str, u32> =
-    TableDefinition::new("__aids_meta");
-
-const AIDS_FORMAT_KEY: &str = "aids_format";
-
 /// Why the aid cache could not be opened.
 ///
-/// A stale format is not one of them — that is handled by dropping the file.
-/// [`Self::Database`] carrying `DatabaseAlreadyOpen` IS one of them, and
-/// deliberately: contention is not corruption, and dropping a file another
-/// live handle holds would unlink the inode under it.
+/// A contended cache stays open on the handle that holds it.
 #[derive(thiserror::Error, Debug)]
 pub enum AidsCacheError {
     #[error("aid cache size {requested} bytes exceeds its grant of {granted} bytes")]
@@ -152,12 +123,10 @@ impl AidsCache {
     /// Open or create the aid cache at `path` with [`Self::CACHE_BYTES`] of
     /// page cache.
     ///
-    /// A file whose format stamp is not [`AIDS_CACHE_FORMAT`] — including one
-    /// with no stamp at all — is removed and recreated empty. See the module
-    /// docs: this is the cold-cache branch, and it is the only one.
+    /// A missing or unreadable cache opens cold. A live handle retains its file.
     ///
     /// # Errors
-    /// Filesystem and redb faults. A stale format is not a fault.
+    /// Filesystem and redb faults that prevent opening the cache.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AidsCacheError> {
         Self::open_with_cache(path, Self::CACHE_BYTES)
     }
@@ -210,35 +179,12 @@ impl AidsCache {
     ) -> Result<Self, AidsCacheError> {
         let path = path.to_path_buf();
         if path.exists() {
-            match Self::open_at_current_format(&path, &open) {
-                Ok(Some(cache)) => return Ok(cache),
-                Ok(None) => {
-                    tracing::info!(
-                        target: "brain_metadata::aids",
-                        path = %path.display(),
-                        "aids.cache is not at this build's format; dropping it and starting cold",
-                    );
-                    std::fs::remove_file(&path).map_err(|source| AidsCacheError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                }
-                // CONTENTION IS NOT CORRUPTION, and this is the one branch
-                // where getting that wrong destroys data. redb's lock is
-                // per inode and process-wide, so a second handle on the same
-                // file answers `DatabaseAlreadyOpen` — and deleting the file
-                // then would unlink the inode the LIVE handle is still using,
-                // leaving two divergent caches with the same name. So this
-                // case propagates and the caller runs cold; only a file this
-                // build cannot read AT ALL is dropped.
+            match Self::open_database(&path, false, &open) {
+                Ok(cache) => return Ok(cache),
                 Err(error @ AidsCacheError::Database(redb::DatabaseError::DatabaseAlreadyOpen)) => {
                     return Err(error);
                 }
                 Err(error) => {
-                    // A cache that will not open is a cache, not a store of
-                    // record: drop it rather than refusing the boot that
-                    // needs it. The one thing not done here is to continue
-                    // reading a file redb rejected.
                     tracing::warn!(
                         target: "brain_metadata::aids",
                         path = %path.display(),
@@ -258,21 +204,7 @@ impl AidsCache {
                 source,
             })?;
         }
-        let db = open(&path, true)?;
-        {
-            let wtxn = AidWrite(db.begin_write()?);
-            {
-                let mut meta = wtxn.inner().open_table(AIDS_META_TABLE)?;
-                meta.insert(AIDS_FORMAT_KEY, &AIDS_CACHE_FORMAT)?;
-            }
-            tables::materialize(&wtxn)?;
-            wtxn.commit()?;
-        }
-        Ok(Self {
-            db: Arc::new(db),
-            lifecycle: None,
-            path,
-        })
+        Self::open_database(&path, true, open)
     }
 
     /// The aid cache that belongs beside the row store at `row_store`.
@@ -283,34 +215,20 @@ impl AidsCache {
         Self::open(brain_storage::layout::aids_cache_beside(row_store))
     }
 
-    /// `Ok(Some(_))` when the file opens at this build's format, `Ok(None)`
-    /// when it opens at another one.
-    fn open_at_current_format(
+    fn open_database(
         path: &Path,
+        create: bool,
         open: impl Fn(&Path, bool) -> Result<Database, redb::DatabaseError>,
-    ) -> Result<Option<Self>, AidsCacheError> {
-        let db = open(path, false)?;
-        let stamped = {
-            let rtxn = db.begin_read()?;
-            match rtxn.open_table(AIDS_META_TABLE) {
-                Ok(meta) => meta.get(AIDS_FORMAT_KEY)?.map(|v| v.value()),
-                Err(redb::TableError::TableDoesNotExist(_)) => None,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        if stamped != Some(AIDS_CACHE_FORMAT) {
-            return Ok(None);
-        }
-        {
-            let wtxn = AidWrite(db.begin_write()?);
-            tables::materialize(&wtxn)?;
-            wtxn.commit()?;
-        }
-        Ok(Some(Self {
+    ) -> Result<Self, AidsCacheError> {
+        let db = open(path, create)?;
+        let wtxn = AidWrite(db.begin_write()?);
+        tables::materialize(&wtxn)?;
+        wtxn.commit()?;
+        Ok(Self {
             db: Arc::new(db),
             lifecycle: None,
             path: path.to_path_buf(),
-        }))
+        })
     }
 
     /// Where this cache lives.
@@ -474,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_cache_is_stamped_and_cold() {
+    fn an_absent_cache_opens_cold() {
         let dir = tempfile::tempdir().unwrap();
         let cache = AidsCache::open(dir.path().join(AIDS_CACHE_FILE)).expect("open");
         assert!(cache.is_empty().unwrap(), "a fresh aid cache holds nothing");
@@ -490,35 +408,30 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_format_stamp_drops_the_cache_rather_than_refusing() {
+    fn an_unreadable_cache_is_recreated_cold() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(AIDS_CACHE_FILE);
-        {
-            let cache = AidsCache::open(&path).expect("open");
-            let wtxn = cache.write_txn().unwrap();
-            hype::hype_vector_put(
-                &wtxn,
-                brain_core::MemoryId::pack(1, 7, 0),
-                0,
-                &[0.5; brain_core::VECTOR_DIM],
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            assert_eq!(cache.len().unwrap(), 1);
-            // Stamp a format this build does not write.
-            let wtxn = cache.write_txn().unwrap();
-            {
-                let mut meta = wtxn.inner().open_table(AIDS_META_TABLE).unwrap();
-                meta.insert(AIDS_FORMAT_KEY, &(AIDS_CACHE_FORMAT + 1))
-                    .unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-        let reopened = AidsCache::open(&path).expect("a stale cache opens cold, never refuses");
-        assert!(
-            reopened.is_empty().unwrap(),
-            "a cache at another format is dropped, not migrated and not refused",
-        );
+        std::fs::write(&path, b"foreign file").unwrap();
+
+        let cache = AidsCache::open(&path).expect("recreate the cache");
+        assert!(cache.is_empty().unwrap());
+    }
+
+    #[test]
+    fn a_foreign_generation_table_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AIDS_CACHE_FILE);
+        let db = Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        let foreign = redb::TableDefinition::<[u8; 16], [u8; 31]>::new("hype_generation");
+        drop(write.open_table(foreign).unwrap());
+        write.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        assert!(matches!(
+            read.open_table(tables::HYPE_GENERATION_TABLE),
+            Err(redb::TableError::TableTypeMismatch(_))
+        ));
     }
 
     /// A second handle on a live aid cache is REFUSED, and the file is left

@@ -7,7 +7,7 @@ use brain_metadata::schema::store::{
 use brain_metadata::space_schema::{read_space_schema, SpaceSchemaDecls};
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::tables::scope::SPACE_BASE;
-use brain_metadata::{DeclScope, RowScope, SchemaVersionRow, VALIDATOR_VERSION};
+use brain_metadata::{DeclScope, RowScope, SchemaVersionRow};
 use brain_protocol::schema::render::render_schema_verified;
 use brain_protocol::schema::{
     CardinalityAst, EntityTypeDef, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
@@ -67,7 +67,6 @@ pub fn schema_get_in(
         schema_version: active.version(),
         schema_document,
         uploaded_at_unix_nanos: 0,
-        validator_version: VALIDATOR_VERSION,
     })
 }
 
@@ -125,7 +124,6 @@ fn stored_schema_get(
             schema_version: row.version,
             schema_document,
             uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
-            validator_version: row.validator_version,
         });
     }
 
@@ -157,7 +155,6 @@ fn stored_schema_get(
         schema_version: row.version,
         schema_document,
         uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
-        validator_version: row.validator_version,
     })
 }
 
@@ -288,7 +285,6 @@ pub fn schema_list_in(
         .map(|active| SchemaListItemWire {
             schema_version: active.version(),
             uploaded_at_unix_nanos: 0,
-            validator_version: VALIDATOR_VERSION,
             has_source_text: false,
         })
         .into_iter()
@@ -416,7 +412,6 @@ fn stored_schema_rows(
             .map(|row| SchemaListItemWire {
                 schema_version: row.version,
                 uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
-                validator_version: row.validator_version,
                 has_source_text: row.source_text.is_some(),
             })
             .collect()
@@ -434,8 +429,7 @@ fn stored_schema_rows(
     })
 }
 
-const SCHEMA_CURSOR_TAG: u8 = 2;
-const SCHEMA_CURSOR_HEADER_LEN: usize = 1 + 1 + 16 + 4;
+const SCHEMA_CURSOR_HEADER_LEN: usize = 1 + 16 + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SchemaCursorSegment {
@@ -466,7 +460,6 @@ fn encode_schema_cursor(
 ) -> Vec<u8> {
     let namespace = scope.namespace().as_bytes();
     let mut cursor = Vec::with_capacity(SCHEMA_CURSOR_HEADER_LEN + namespace.len());
-    cursor.push(SCHEMA_CURSOR_TAG);
     cursor.push(segment.to_byte());
     cursor.extend_from_slice(&scope.space_id());
     cursor.extend_from_slice(&version.to_le_bytes());
@@ -482,7 +475,7 @@ fn decode_schema_cursor(
         return Ok(None);
     }
     let resume_after = match cursor.split_first_chunk::<SCHEMA_CURSOR_HEADER_LEN>() {
-        Some(([SCHEMA_CURSOR_TAG, segment, space @ .., a, b, c, d], namespace))
+        Some(([segment, space @ .., a, b, c, d], namespace))
             if *space == scope.space_id() && namespace == scope.namespace().as_bytes() =>
         {
             SchemaCursorSegment::from_byte(*segment)
@@ -500,4 +493,22 @@ fn decode_schema_cursor(
 
 fn caller_may_read_namespace(caller_name: &str, requested: &str) -> bool {
     requested == caller_name || requested == SYSTEM_SCHEMA_NAMESPACE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_cursor_binds_scope_and_refuses_truncation() {
+        let scope = DeclScope::space("acme", [1; 16]);
+        let segment = SchemaCursorSegment::Overlay;
+        let cursor = encode_schema_cursor(scope, segment, 1);
+        assert_eq!(
+            decode_schema_cursor(scope, &cursor).unwrap(),
+            Some((segment, 1))
+        );
+        assert!(decode_schema_cursor(scope, &cursor[..cursor.len() - 1]).is_err());
+        assert!(decode_schema_cursor(DeclScope::space("acme", [2; 16]), &cursor).is_err());
+    }
 }

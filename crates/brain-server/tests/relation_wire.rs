@@ -42,7 +42,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -66,13 +68,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "relation-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -320,7 +317,7 @@ fn assert_error(op: u16, body: ResponseBody, code: ErrorCodeWire, needle: &str) 
     assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, code as u16, "{e:?}");
+            assert_eq!(e.code, code, "{e:?}");
             assert!(e.message.contains(needle), "expected {needle:?} in {e:?}");
         }
         other => panic!("{other:?}"),
@@ -332,7 +329,7 @@ fn assert_field_error(op: u16, body: ResponseBody, needle: &str, field: &str) {
     assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument, "{e:?}");
             assert!(e.message.contains(needle), "expected {needle:?} in {e:?}");
             assert_eq!(
                 e.details.as_ref().and_then(|d| d.field.as_deref()),
@@ -428,7 +425,7 @@ async fn create_with_no_or_unknown_evidence_is_refused() {
     assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument, "{e:?}");
             assert_eq!(
                 e.details.and_then(|details| details.field).as_deref(),
                 Some("evidence")
@@ -502,7 +499,7 @@ fn assert_invalid_interval(op: u16, body: ResponseBody) {
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16);
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument);
             assert_eq!(
                 e.details.and_then(|details| details.field).as_deref(),
                 Some("valid_to_unix_nanos")
@@ -682,8 +679,8 @@ async fn get_missing_returns_error() {
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::MemoryNotFound as u16, "{e:?}");
-            assert_eq!(e.category, ErrorCategoryWire::NotFound as u8, "{e:?}");
+            assert_eq!(e.code, ErrorCodeWire::MemoryNotFound, "{e:?}");
+            assert_eq!(e.category, ErrorCategoryWire::NotFound, "{e:?}");
             assert!(e.message.to_lowercase().contains("relation"), "{e:?}");
         }
         other => panic!("{other:?}"),
@@ -703,18 +700,18 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
     let a = make_entity(&mut client, 1, "a-sup").await;
     let b = make_entity(&mut client, 3, "b-sup").await;
 
-    let old_id = create_relation(
+    let superseded_id = create_relation(
         &mut client,
         5,
         create_request("brain:related_to", a, b, memory),
     )
     .await;
-    let before = get_relation(&mut client, 7, old_id).await;
+    let before = get_relation(&mut client, 7, superseded_id).await;
     assert_eq!(before.version, 1);
 
     let supersede = |new_relation| {
         RequestBody::RelationSupersede(RelationSupersedeRequest {
-            old_relation_id: old_id,
+            old_relation_id: superseded_id,
             new_relation,
             act_as: None,
         })
@@ -724,7 +721,7 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
     inverted.valid_to_unix_nanos = 100;
     let (op, body) = round_trip(&mut client, 9, supersede(inverted)).await;
     assert_error(op, body, ErrorCodeWire::InvalidArgument, "validity");
-    assert_eq!(get_relation(&mut client, 11, old_id).await, before);
+    assert_eq!(get_relation(&mut client, 11, superseded_id).await, before);
 
     let (op, body) = round_trip(
         &mut client,
@@ -732,7 +729,7 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
         supersede(create_request("brain:related_to", a, b, memory)),
     )
     .await;
-    let new_id = match body {
+    let replacement_id = match body {
         ResponseBody::RelationSupersede(r) if op == Opcode::RelationSupersedeResp.as_u16() => {
             assert_eq!(r.version, 2);
             r.new_relation_id
@@ -740,8 +737,10 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
         other => panic!("expected RelationSupersedeResp, got {other:?}"),
     };
     assert_eq!(
-        get_relation(&mut client, 15, old_id).await.superseded_by,
-        new_id
+        get_relation(&mut client, 15, superseded_id)
+            .await
+            .superseded_by,
+        replacement_id
     );
 
     let (_, body) = round_trip(&mut client, 17, list_from(a, true)).await;
@@ -749,7 +748,7 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
         ResponseBody::RelationListFrom(r) => {
             let mut ids: Vec<_> = r.items.iter().map(|item| item.relation_id).collect();
             ids.sort();
-            let mut expected = vec![old_id, new_id];
+            let mut expected = vec![superseded_id, replacement_id];
             expected.sort();
             assert_eq!(ids, expected, "{r:?}");
         }

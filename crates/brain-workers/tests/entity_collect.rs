@@ -973,7 +973,7 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
 
         let shard =
             Arc::new(MetadataDb::open(root.join("metadata.redb")).expect("open shard store"));
-        let (hnsw, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+        let (hnsw, hnsw_writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
         let writer: Arc<dyn WriterHandle> =
             Arc::new(RealWriterHandle::for_tests(shard.clone(), hnsw_writer));
         let executor = ExecutorContext::new(

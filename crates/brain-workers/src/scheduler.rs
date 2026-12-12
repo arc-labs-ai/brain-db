@@ -1317,7 +1317,7 @@ mod tests {
                     .unwrap();
                 let responsive_worker = || {
                     let (index, _) = SharedHnsw::new_with_pending_capacity(
-                        IndexParams::default_v1(),
+                        IndexParams::default(),
                         PendingCapacity::new(3).unwrap(),
                     )
                     .unwrap();
@@ -1403,7 +1403,7 @@ mod tests {
                     return Err(WorkerError::Internal("injected publication failure".into()));
                 }
                 let publication = self.index.try_begin_publication().unwrap();
-                let graph = HnswIndex::new(IndexParams::default_v1()).unwrap();
+                let graph = HnswIndex::new(IndexParams::default()).unwrap();
                 let report = publication.prepare(graph).publish().ok().unwrap();
                 self.completed.try_send(()).unwrap();
                 Ok(NotifiedWork::Complete(report.entries_flushed))
@@ -1424,7 +1424,7 @@ mod tests {
                 ));
                 for enabled in [true, false] {
                     let (index, mut writer) = SharedHnsw::new_with_pending_capacity(
-                        IndexParams::default_v1(),
+                        IndexParams::default(),
                         PendingCapacity::new(3).unwrap(),
                     )
                     .unwrap();

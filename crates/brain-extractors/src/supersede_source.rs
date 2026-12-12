@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn nearest_with_wrong_dim_returns_empty() {
         let hnsw = Arc::new(RwLock::new(
-            StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
+            StatementHnswIndex::new(StatementHnswParams::default()).unwrap(),
         ));
         let source = StatementHnswSource::new(hnsw);
 
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn empty_hnsw_returns_empty() {
         let hnsw = Arc::new(RwLock::new(
-            StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
+            StatementHnswIndex::new(StatementHnswParams::default()).unwrap(),
         ));
         let source = StatementHnswSource::new(hnsw);
 

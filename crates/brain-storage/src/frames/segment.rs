@@ -833,7 +833,7 @@ fn ensure_durable_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    use super::super::format::{VECTOR_SEGMENT_FORMAT_VERSION, VECTOR_SEGMENT_MAGIC};
+    use super::super::format::VECTOR_SEGMENT_MAGIC;
 
     const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([0xA5; 16]));
 
@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn another_format_version_is_refused_before_frames_are_read() {
+    fn foreign_magic_is_refused_before_frames_are_read() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
@@ -1423,14 +1423,14 @@ mod tests {
             .unwrap();
         let mut header = segment.header();
         drop(segment);
-        let version = VECTOR_SEGMENT_FORMAT_VERSION.saturating_add(1);
-        header.format_version = version;
+        let foreign_magic = *b"FOREIGN!";
+        header.magic = foreign_magic;
         overwrite_header(&paths, 0, header);
         let original = fs::read(paths.vector_segment(0)).unwrap();
 
         assert!(matches!(VectorSegment::open(&paths, SPACE, 0),
-            Err(SegmentError::Format(FormatError::Version { found, expected }))
-            if found == version && expected == VECTOR_SEGMENT_FORMAT_VERSION));
+            Err(SegmentError::Format(FormatError::NotASegment { found }))
+            if found == foreign_magic));
         assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), original);
     }
 
@@ -1488,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn headerless_frames_are_refused_without_a_compatibility_path() {
+    fn headerless_frames_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         fs::create_dir_all(paths.vectors()).unwrap();

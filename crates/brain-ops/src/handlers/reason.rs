@@ -21,9 +21,8 @@ use brain_core::MemoryId;
 use brain_metadata::TextReader;
 use brain_planner::executor::{reason_stream, QueryInterrupted, ResidentReasoning};
 use brain_planner::{
-    execute_reason_stream, plan_reason_inner, InferenceKind as InternalInferenceKind,
-    InferenceStep, InferenceStream, InferenceStreamTerminal, ReasonStatus,
-    ReasonTrace as InternalReasonTrace,
+    plan_reason_inner, InferenceKind as InternalInferenceKind, InferenceStep, InferenceStream,
+    InferenceStreamTerminal, ReasonStatus, ReasonTrace as InternalReasonTrace,
     ReasonTraceEdgeCandidate as InternalReasonTraceEdgeCandidate,
     ReasonTraceWalk as InternalReasonTraceWalk,
 };
@@ -38,42 +37,18 @@ use brain_protocol::envelope::response::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::query_cues::{prepare_query_cues, prepare_space_query_cues, CuePreparation};
-use crate::state::txn_lens::{build_executor_with_lens, validate_lens};
+use crate::query_cues::{prepare_space_query_cues, CuePreparation};
 use crate::RequestCaller;
 
 use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
 use super::query::MAX_SESSION_FILTER;
-
-pub async fn handle_reason(
-    req: ReasonRequest,
-    ctx: &OpsContext,
-) -> Result<Vec<ReasonResponseFrame>, OpError> {
-    let (mut plan, trace_requested, claim) = prepare_reason(&req, ctx)?;
-    let texts: Vec<&str> = match &plan.observation {
-        ObservationInput::ByText(text) => vec![text.as_str()],
-        ObservationInput::ByMemoryId(_) => Vec::new(),
-    };
-    validate_lens(ctx, req.txn_id)?;
-    let prepared = prepare_query_cues(ctx, &texts, &mut plan.budget_wall_time_ms).await?;
-    let stream = match prepared {
-        CuePreparation::BudgetExhausted => budget_exhausted(),
-        CuePreparation::Ready(cues) => {
-            let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
-            execute_reason_stream(plan, &exec_ctx, trace_requested).await?
-        }
-    };
-
-    render(stream, &claim, |ids| fetch_trace_texts(ids, ctx))
-}
 
 fn prepare_reason(
     req: &ReasonRequest,
     ctx: &OpsContext,
 ) -> Result<(ReasonPlan, bool, String), OpError> {
     // Capture the claim text before the planner consumes the request.
-    // ByMemoryId observations don't carry text — v1 leaves the claim
-    // field empty.
+    // ByMemoryId observations have an empty claim.
     let claim = match &req.observation {
         ObservationInput::ByText(text) => {
             check_byte_len("observation", text.len(), REASONING_TEXT_MAX_BYTES)?;
@@ -232,7 +207,7 @@ fn step_to_wire(step: InferenceStep, claim: &str) -> ReasonResponseFrame {
 
     // Derived steps (and a `ByText` aggregate step) carry their own
     // claim; a `ByMemoryId` aggregate step has none and keeps the
-    // request-level claim (empty — documented v1 gap).
+    // request-level claim (empty).
     let inference = WireInferenceStep {
         step_index: step.step_index,
         claim: step.claim.unwrap_or_else(|| claim.to_owned()),
@@ -512,28 +487,6 @@ fn scored_id(
         text: text_of(id),
         score,
     }
-}
-
-/// Fetch stored text for a set of memory ids in one batched redb read,
-/// mirroring `handlers/recall.rs`'s `fetch_candidate_texts`. A
-/// missing/tombstoned-since-trace row maps to an empty string rather than a
-/// fatal error: an observability payload losing one candidate's text is not
-/// the same failure class as a missing final answer row.
-fn fetch_trace_texts(
-    ids: &HashSet<MemoryId>,
-    ctx: &OpsContext,
-) -> Result<HashMap<MemoryId, String>, OpError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("reason trace read_txn: {e}")))?;
-    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.executor.caller_scope())
-        .map_err(|e| OpError::Internal(format!("reason trace open texts: {e}")))?;
-
-    read_trace_texts(ids, &texts)
 }
 
 fn read_trace_texts(

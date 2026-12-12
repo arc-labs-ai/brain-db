@@ -59,7 +59,6 @@ use std::collections::HashMap;
 
 const MODEL: &str = "claude-haiku-4-5";
 const EXT_ID_RAW: u32 = 99_001;
-const EXT_VERSION: u32 = 1;
 const INPUT_TEXT: &str = "Priya Patel works at Acme Corp";
 
 // JSON-schema we constrain the model to. EntityOrStatement projection
@@ -179,7 +178,6 @@ fn build_extractor(
         ExtractorId::from(EXT_ID_RAW),
         "brain:live_anthropic_test".into(),
         ExtractorTarget::EntityOrStatement,
-        EXT_VERSION,
         // BYOK made the extractor resolve a credential per namespace instead
         // of holding one client. `FixedResolver` is the single-client adapter
         // for exactly this case: it serves the hand-built live client to every

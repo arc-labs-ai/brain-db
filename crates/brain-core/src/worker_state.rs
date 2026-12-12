@@ -16,7 +16,7 @@ use crate::MemoryId;
 // Identifiers.
 // ---------------------------------------------------------------------------
 
-/// UUIDv7 identifier for a single backfill / migration request.
+/// UUIDv7 identifier for a single backfill request.
 /// Lets operators cancel + look up by id.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BackfillId(pub Uuid);

@@ -37,7 +37,7 @@ use crate::router::ModelRouter;
 ///
 /// This exists for one reason: it is the tenant component of the LLM
 /// response cache key, which is
-/// `(input_hash, extractor_id, extractor_version, model_id_hash,
+/// `(input_hash, extractor_id, model_id_hash,
 /// credential_scope)`. Without it, one tenant's key would pay for a
 /// completion another tenant then reads for free.
 ///

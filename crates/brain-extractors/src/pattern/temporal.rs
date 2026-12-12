@@ -28,10 +28,6 @@ use crate::framework::item::{ExtractedItem, StatementMention};
 /// pattern-tier native extractors occupy the small-id space.
 const TEMPORAL_EXTRACTOR_ID: u32 = 4;
 
-/// Schema-independent: this extractor's logic is hard-coded, so the
-/// version tracks the parsing rules, not any uploaded schema.
-const TEMPORAL_EXTRACTOR_VERSION: u32 = 1;
-
 /// `StatementMention.kind` discriminant for Event. The mention's kind
 /// space is 1-based (1=Fact, 2=Preference, 3=Event) — distinct from the
 /// 0-based `brain_core::StatementKind` repr.
@@ -191,10 +187,6 @@ impl Extractor for TemporalExtractor {
 
     fn name(&self) -> &str {
         "brain:temporal_expressions"
-    }
-
-    fn extractor_version(&self) -> u32 {
-        TEMPORAL_EXTRACTOR_VERSION
     }
 
     fn is_wired(&self) -> bool {
@@ -462,7 +454,6 @@ fn mention(ts: u64) -> ExtractedItem {
         object_text: Some(ts.to_string()),
         confidence: TEMPORAL_CONFIDENCE,
         extractor_id: TEMPORAL_EXTRACTOR_ID,
-        extractor_version: TEMPORAL_EXTRACTOR_VERSION,
         is_stateful: false,
         subject_is_memory: true,
         // The object IS the time; carry it as the resolved event time too so
@@ -761,7 +752,6 @@ mod tests {
         assert_eq!(ext.id(), ExtractorId::from(4));
         assert_eq!(ext.kind(), ExtractorKind::Pattern);
         assert_eq!(ext.name(), "brain:temporal_expressions");
-        assert_eq!(ext.extractor_version(), 1);
         assert!(ext.is_wired());
     }
 
@@ -888,7 +878,6 @@ mod tests {
             assert_eq!(m.predicate_qname, "brain:occurred_at");
             assert_eq!(m.kind, 3);
             assert_eq!(m.extractor_id, 4);
-            assert_eq!(m.extractor_version, 1);
             assert!((m.confidence - 0.6).abs() < 1e-6);
             assert!(m.subject_text.is_none());
             assert!(!m.is_stateful);

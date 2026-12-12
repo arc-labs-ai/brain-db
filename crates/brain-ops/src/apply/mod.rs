@@ -173,7 +173,7 @@ pub enum StorageFault {
     /// table that does or does not exist, an invalid savepoint, a file format
     /// needing a manual upgrade, a transaction poisoned by a leaked table, a
     /// key type whose ordering is not total, or an operation the storage
-    /// backend does not implement. An engine or migration defect.
+    /// backend does not implement. An engine defect.
     Misuse,
     /// Terminal for the open metadata handle. The database must be reopened.
     ReopenRequired(MetadataReopenCause),

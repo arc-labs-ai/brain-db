@@ -70,7 +70,7 @@ impl PublishedSpace {
             brain_metadata::namespace::namespace_intern_or_get(&txn, NAMESPACE_NAME, 1).unwrap();
         txn.commit().unwrap();
 
-        let (index, writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (index, writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let executor =
             test_support::keyed_executor_for_tests(embedder, index, writer, shard, root.path());
         let catalog = executor.stores.catalog();
@@ -376,14 +376,9 @@ fn file_cue(
         .unwrap()
         .insert(row.memory_id().to_be_bytes(), sealed)
         .unwrap();
-    let key = brain_metadata::ensure_lexical_key(
-        txn,
-        Some(keys),
-        scope.namespace_id,
-        scope.space(),
-        &ProcessLexicalAnalyzer.stamp(),
-    )
-    .unwrap();
+    let key =
+        brain_metadata::ensure_lexical_key(txn, Some(keys), scope.namespace_id, scope.space())
+            .unwrap();
     let mut terms = Vec::new();
     ProcessLexicalAnalyzer.terms(text, &mut terms);
     let digests: Vec<_> = terms.iter().map(|term| key.digest(term)).collect();

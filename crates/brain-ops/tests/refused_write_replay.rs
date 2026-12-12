@@ -195,7 +195,7 @@ fn a_relation_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     )
     .with_namespace(NamespaceId::SYSTEM);
 
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
     let writer = RealWriterHandle::new(
         brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
@@ -250,7 +250,7 @@ fn an_entity_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     )
     .with_namespace(NamespaceId::SYSTEM);
 
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
     let writer = RealWriterHandle::new(
         brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
@@ -339,7 +339,7 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
     )
     .with_namespace(NamespaceId::SYSTEM);
 
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
     let writer = RealWriterHandle::new(
         brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
@@ -384,7 +384,7 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
 fn direct_link_after_tombstone_stays_absent_after_replay() {
     let dir = tempfile::tempdir().unwrap();
     let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
     let writer = RealWriterHandle::new(
         brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
@@ -538,7 +538,7 @@ fn fresh_writer(
         }
         wtxn.commit().unwrap();
     }
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
     let writer = RealWriterHandle::new(
         brain_ops::test_support::keyed_stores_for_tests(db, shard_root),

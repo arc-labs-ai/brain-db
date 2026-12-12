@@ -113,7 +113,7 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
 
     let hnsw = Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
     ));
     let embedder = Arc::new(ScriptedEmbedder::new());
 

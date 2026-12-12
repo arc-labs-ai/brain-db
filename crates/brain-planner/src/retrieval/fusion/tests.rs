@@ -409,9 +409,7 @@ mod property {
 
 #[test]
 fn fuse_rrf_uniform_weights_matches_unweighted() {
-    // Backward-compat sanity: passing the default (all-1.0)
-    // weights must reproduce the uniform fused
-    // ordering and scores.
+    // Uniform default weights reproduce the unweighted ordering and scores.
     let outputs = vec![
         (
             Retriever::Semantic,

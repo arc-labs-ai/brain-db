@@ -73,8 +73,7 @@ use crate::worker::Worker;
 /// Stable identifier for the forget cascade worker.
 pub const WORKER_ID: &str = "forget_cascade";
 
-/// Per-cascade-job wall-time cap. Heavily-referenced memories
-/// produce continuation jobs (post-v1).
+/// Maximum number of items in a forget-cascade batch.
 pub const PER_JOB_BATCH_CAP: usize = 256;
 
 /// The `(namespace, space)` scope of a memory, read from its row.

@@ -31,7 +31,7 @@ use super::transaction::{PendingTransaction, SettledTransaction};
 use super::writes::{Effect, LaneCtx, Stage, StageError};
 use super::{now_unix_nanos, unavailable, SpaceOperations};
 
-const SESSION_FORGET_DOMAIN: &[u8] = b"brain:space-session-forget:v1";
+const SESSION_FORGET_DOMAIN: &[u8] = b"brain:space-session-forget";
 
 /// Explicit provisioning for a session in the owner generation.
 pub struct SessionCreateWrite {
@@ -89,7 +89,7 @@ impl SessionCreateWrite {
         let session_id = self.session.raw();
         let now = now_unix_nanos()?;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"brain:space-session-create:v1");
+        hasher.update(b"brain:space-session-create");
         hasher.update(&session_id.to_le_bytes());
         hasher.update(&[u8::from(self.title.is_some())]);
         if let Some(title) = &self.title {

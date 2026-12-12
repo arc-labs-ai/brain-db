@@ -2598,8 +2598,12 @@ mod tests {
         assert!(active.contains(&declared));
         assert!(!active.contains(&implicit));
 
-        let active_v1 = predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap();
-        assert!(active_v1.is_empty(), "the declaration starts at version 2");
+        let active_before_declaration =
+            predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap();
+        assert!(
+            active_before_declaration.is_empty(),
+            "the declaration starts at version 2"
+        );
     }
 
     #[test]

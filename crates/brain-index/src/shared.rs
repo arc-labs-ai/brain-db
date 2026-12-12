@@ -119,7 +119,7 @@ impl SharedHnsw {
     }
 
     /// Reload a snapshot triple+wrapper into `(HnswIndex, taken_at_lsn)`.
-    /// Verifies the wrapper's magic + version + header CRC + footer
+    /// Verifies the wrapper's magic + header CRC + footer
     /// BLAKE3, refuses on a `shard_uuid` mismatch, then verifies each
     /// sibling file's BLAKE3 matches the wrapper body. Any failure
     /// returns a clear error so the caller can fall back to a fresh
@@ -197,7 +197,7 @@ impl SharedHnsw {
             body.tombstone_words,
             body.tombstone_set_count as usize,
         );
-        let params = crate::params::IndexParams::default_v1();
+        let params = crate::params::IndexParams::default();
 
         // 5. Assemble. Caller decides whether to wrap with `from_index`
         //    (standalone usage / tests) or `swap` into an existing
@@ -1090,13 +1090,13 @@ mod tests {
     }
 
     fn build_shared() -> (SharedHnsw, Writer) {
-        let idx = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let idx = HnswIndex::new(IndexParams::default()).unwrap();
         SharedHnsw::from_index(idx)
     }
 
     fn with_test_capacity(slots: usize) -> (SharedHnsw, Writer) {
         SharedHnsw::new_with_pending_capacity(
-            IndexParams::default_v1(),
+            IndexParams::default(),
             PendingCapacity::new(slots).unwrap(),
         )
         .unwrap()
@@ -1177,7 +1177,7 @@ mod tests {
         let query = unit_at_angle(0.0);
         let published = mid(1);
         let pending = mid(2);
-        let mut index = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut index = HnswIndex::new(IndexParams::default()).unwrap();
         index.insert(published, &query).unwrap();
         let (reader, mut writer) = SharedHnsw::from_index(index);
         writer.insert(pending, &query).unwrap();
@@ -1316,7 +1316,7 @@ mod tests {
     #[test]
     fn pending_publication_failure_keeps_capacity_charged() {
         let (reader, mut writer) = SharedHnsw::new_with_pending_capacity(
-            IndexParams::default_v1(),
+            IndexParams::default(),
             PendingCapacity::new(1).unwrap(),
         )
         .unwrap();
@@ -1362,7 +1362,7 @@ mod tests {
         let pending = mid(2);
         let missing = mid(3);
         let vector = unit_at_angle(0.0);
-        let mut index = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut index = HnswIndex::new(IndexParams::default()).unwrap();
         index.insert(published, &vector).unwrap();
         let (reader, mut writer) =
             SharedHnsw::from_index_with_capacity(index, PendingCapacity::new(1).unwrap());
@@ -1410,7 +1410,7 @@ mod tests {
     fn erase_batch_hides_both_tiers_and_fences_captured_publication() {
         let (published, pending, both, absent) = (mid(1), mid(2), mid(3), mid(4));
         let vector = unit_at_angle(0.0);
-        let mut index = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut index = HnswIndex::new(IndexParams::default()).unwrap();
         index.insert(published, &vector).unwrap();
         index.insert(both, &vector).unwrap();
         let (reader, mut writer) = SharedHnsw::from_index(index);
@@ -1475,7 +1475,7 @@ mod tests {
     fn erase_batch_replaces_full_pending_view() {
         const CAPACITY: usize = 1024;
         let (reader, mut writer) = SharedHnsw::new_with_pending_capacity(
-            IndexParams::default_v1(),
+            IndexParams::default(),
             PendingCapacity::new(CAPACITY).unwrap(),
         )
         .unwrap();
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn pending_publication_drains_tombstone_only_entries() {
         let (reader, mut writer) = SharedHnsw::new_with_pending_capacity(
-            IndexParams::default_v1(),
+            IndexParams::default(),
             PendingCapacity::new(1).unwrap(),
         )
         .unwrap();
@@ -1588,7 +1588,7 @@ mod tests {
         // the entire result is one tie group. Three live in main, three in
         // pending, so the tie group straddles the merge as well as `k`.
         let v = unit_at_angle(0.0);
-        let mut idx = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut idx = HnswIndex::new(IndexParams::default()).unwrap();
         for i in 1..=3 {
             idx.insert(mid(i), &v).unwrap();
         }
@@ -1749,7 +1749,7 @@ mod tests {
     }
 
     fn fixture_with_writes(n: usize) -> (SharedHnsw, Writer, Vec<MemoryId>) {
-        let (shared, mut writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (shared, mut writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let mut ids = Vec::with_capacity(n);
         for i in 0..n {
             let id = MemoryId::pack(0, (i + 1) as u64, 1);
@@ -1767,7 +1767,7 @@ mod tests {
     #[test]
     fn save_snapshot_requires_a_published_graph() {
         let dir = tempfile::tempdir().unwrap();
-        let (shared, mut writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (shared, mut writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let id = MemoryId::pack(0, 1, 1);
         let vector = unit_vec(1);
         writer.insert(id, &vector).unwrap();

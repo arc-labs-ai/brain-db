@@ -37,7 +37,6 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `entity_merge_audit_overflow` | `(MergeId, chunk)` (20 B) | `MergeAuditOverflow` | Re-routed id lists for merges too large to carry inline ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5.1) |
 | `merge_review_queue` | `(namespace_id, space_id, proposal_id)` (36 B) | `MergeReviewProposal` | Merge proposals in the `[0.7, 0.95)` band, awaiting re-check ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5a) |
 | `merge_review_by_status` | `(status_byte, namespace_id, space_id, proposal_id)` (37 B) | `()` | Scan-by-status index over the review queue; each status holds one space's proposals contiguously, so an operator listing by status scans only rows it owns |
-| `__schema_meta` | `&str` (`"schema_version"`) | `u32` | On-disk format version; refuses a database written by any other version (§6) |
 
 The typed-graph tables (entities, statements, relations, predicates, entity types, relation types, extractors, schema versions and their secondary indexes and audit tables) are catalogued in §15 and in [`03_substrate_tables.md`](03_substrate_tables.md).
 
@@ -50,20 +49,41 @@ Counting, exactly:
 | `TableDefinition`s in `crates/brain-metadata/src/tables/` | **77** |
 | of those, in their own files: `api_keys`, `api_keys_by_space` (`api_keys.redb`), `llm_credentials` (`llm_credentials.redb`) | 3 |
 | ⇒ in `metadata.redb` from that set | 74 |
-| plus `__schema_meta` from `storage_version.rs` | 1 |
-| **⇒ `metadata.redb` holds** | **75** |
+| **⇒ `metadata.redb` holds** | **74** |
 | plus `llm_responses` + `llm_response_ttl` in the per-shard `llm_cache.redb` | 2 |
 | **⇒ `TableDefinition`s in the crate, all files** | **80** |
 
-So a reader counting `TableDefinition`s across the metadata crate finds **five** more than this one database holds.
+The crate also declares tables for the credential stores and extraction cache.
 
-Of the 74 in `metadata.redb`, `materialize_all_tables` opens 68 inside the version-stamping write transaction. Six are opened lazily by their own modules on first use instead: `memory_vectors`, `memory_artifacts`, `hype_question_vectors`, `hype_neighborhood_hash`, `entity_types_by_scope` and `predicate_review_queue`. They are in the same file; they just are not materialized at open, so a read path touching one must tolerate `TableDoesNotExist` on a database that has never written to it.
+Of the 74 in `metadata.redb`, `materialize_all_tables` opens 68 inside the open-time write transaction. Six are opened lazily by their own modules on first use instead: `memory_vectors`, `memory_artifacts`, `hype_question_vectors`, `hype_neighborhood_hash`, `entity_types_by_scope` and `predicate_review_queue`. They are in the same file; they just are not materialized at open, so a read path touching one must tolerate `TableDoesNotExist` on a database that has never written to it.
 
 The table count is intentional: each table has a single, focused purpose. Brain does not pack multiple types into one table.
 
 There is **no `agents` table.** The thing a credential binds to is a `(namespace, space)` pair, and what persists about it is the `spaces` registry row plus the key record in `api_keys` — there is no third "agent" entity in between.
 
 The `namespaces` / `namespace_by_name` registry is always present (the `brain` system namespace is interned at id `0` at seed); user `SCHEMA_UPLOAD` interns further namespaces starting at `1`. Every owner of data — memory rows and typed-graph rows alike — carries a `(namespace_id, space_id)` owner scope (§4a).
+
+### Record admission
+
+The redb value names are `brain_metadata::MemoryMetadata` and
+`brain_metadata::LlmCredentialRow`. Reads validate the typed archive.
+
+Space placement encodes the state first and requires an exact width of
+73, 105 or 121 bytes according to the state. It checks scope identity and
+the key binding, device and inode evidence where required
+(`crates/brain-metadata/src/space_placement.rs`). The 119-byte stats control
+row begins with state and bank. Its checksum binds the row to its scope
+(`crates/brain-metadata/src/space_stats/header.rs`).
+
+The 64-byte records owner comprises four 16-byte values in order: namespace,
+space, generation and key binding. The registration receipt is 105 bytes:
+a first-create result byte, the three 16-byte identity fields, a 16-byte
+request ID, a 32-byte digest and a little-endian timestamp. Generation
+admission checks the owner and opens the typed checkpoint table. Checkpoint
+rows use a fixed archive width
+(`crates/brain-metadata/src/space_records.rs`,
+`crates/brain-metadata/src/space_registration.rs`,
+`crates/brain-metadata/src/tables/checkpoint.rs`).
 
 ## 2. Memory ID as primary key
 
@@ -74,7 +94,7 @@ Most tables key by `MemoryId`, as its 16 big-endian bytes. **`MemoryId` is not a
 | 0..2 | `shard_id` | u16 |
 | 2..8 | `slot_id` | u48 |
 | 8..12 | `version` | u32 |
-| 12..16 | reserved, zero in v1 | — |
+| 12..16 | reserved, zero | — |
 
 There is no timestamp anywhere in it. What byte order gives you follows from the layout:
 
@@ -148,25 +168,15 @@ That is a deliberate trade, and the consequence worth knowing is the cost model:
 
 Two tables are exceptions to the encoding, by design: `texts` stores raw UTF-8 bytes, and `memory_artifacts` stores a JSON string (§9a). Both are read-mostly, human-facing payloads whose consumers want the plain form — the inspection bundle in particular is denormalized precisely so it can be handed to a UI as-is.
 
-## 6. Schema evolution
+## 6. Store admission
 
-The whole file carries **one** format version, held in the singleton `__schema_meta` table under the key `"schema_version"`. The current version is `1`.
+Store admission validates the typed store identity and scope. A populated store with an absent admission record is refused. The initialization
+transaction materializes the catalog atomically. Key and value types must
+match their declared table types.
 
-In principle each table could carry its own version, and a literal implementation would maintain one version row per table. One global row covers the file instead: the tables ship from the same crate and co-evolve, so bumping one means bumping the file's format, and per-table machinery would multiply the open-time checks with no concrete benefit.
-
-When Brain opens the metadata store:
-
-- **Table absent** — a fresh database. Stamp the current version and materialize every catalog table.
-- **Same version** — open.
-- **Any other version**, older or newer — refuse to open.
-
-Refusing an older file is the point, not a gap. Several readers resolve a stored row without surfacing a decode failure: the `memory_artifacts` bundle is parsed with a fallback to the default, so a row written against another layout comes back **empty** and blanks the inspect view of every memory already stored, with nothing in a log to say so; the rkyv rows in the catalog are resolved with an expectation that the file is intact, so the same mismatch panics the thread that reads it — which the admin audit query and the audit sweeper both do. Neither failure announces itself as a version problem. Refusing the file at open is the honest failure.
-
-There is no migration registry and no migration tool. A version bump means a fresh data directory.
-
-Two things that look like migrations are not. The `entity_by_type` listing index and the id-ordered statement pagination indexes are rebuilt from the primary rows on open when they are empty. Both are derived data, rebuilt the same way the in-RAM indexes are, and both are idempotent no-ops once they hold a row — index construction, not a format change.
-
-An internal table gets an underscore-prefixed name; the domain tables never use that prefix.
+Derived listing and pagination indexes are rebuilt from primary rows when
+empty. Follow the [reset procedure](../00_overview/03_versioning.md#reset-procedure)
+when changing stored encodings.
 
 ## 7. The singleton tables
 
@@ -193,7 +203,6 @@ The `texts` table holds the original memory text:
 Text is read on demand:
 - For RECALL responses (when the client requests the text).
 - For consolidation (the worker reads source texts).
-- For migration (re-embedding from the original text).
 
 Detailed in [`03_substrate_tables.md`](03_substrate_tables.md) § Text Storage.
 
@@ -283,9 +292,7 @@ The table maps `slot_id → current_version`. Looked up:
 
 ## 14. Total table count
 
-**Seventy-five** tables live in one `metadata.redb`: 74 `TableDefinition`s from `crates/brain-metadata/src/tables/` plus `__schema_meta`, split into the substrate set catalogued in §1 and the typed-graph set in §15. The full arithmetic, and the five more a crate-wide count finds, is in §1.
 
-Adding a table is **not** a format change. `materialize_all_tables` runs inside the same open-time write transaction that stamps the version, so every table this binary knows about exists after open — redb materializes a table on demand, and a new one adds no column to any existing row. That is what keeps the `__schema_meta` version (§6) for changes that really do make a stored row unreadable: a key or value encoding change. Tables are still not added lightly, but a new one costs no data directory.
 
 ## 15. Typed-graph tables
 
@@ -361,17 +368,19 @@ Every shard maintains derived indexes outside `metadata.redb`: two tantivy **dir
 
 Only one of the five HNSW corpora has an on-disk form at all, and it is not a file in the shard root: the memory HNSW's snapshot is a triple inside a snapshot bundle directory ([09.03](../09_indexing/03_hnsw_lifecycle.md) §5.1). The other four are **resident only** — `brain_storage::layout` declares `entity.hnsw` and `statement.hnsw` as constants, but nothing writes either path, and there is no name at all for the two question pools.
 
-Two pieces of durable state are **not** per shard, both at the data-directory root. `api_keys.redb` holds the minted credentials (`api_keys`, `api_keys_by_space`), and `llm_credentials.redb` holds every tenant's sealed LLM provider key keyed `(namespace, space)`: there is one answer per scope and every shard has to resolve the same one. Its sealing key is `llm_credential_kek` in the same directory unless `[llm.credentials] kek` supplies one. A backup that captures the store without the key file restores nothing usable, and one that captures both together carries the plaintext-equivalent — so they are worth separating deliberately rather than by accident.
+Two pieces of durable state are **not** per shard, both at the data-directory root. `api_keys.redb` holds the minted credentials (`api_keys`, `api_keys_by_space`), and `llm_credentials.redb` holds every tenant's sealed LLM provider key keyed `(namespace, space, purpose)`: there is one credential per scope and purpose and every shard has to resolve the same one. Its sealing key is `llm_credential_kek` in the same directory unless `[llm.credentials] kek` supplies one. A backup that captures the store without the key file restores nothing usable, and one that captures both together carries the plaintext-equivalent — so they are worth separating deliberately rather than by accident.
 
 ```rust
 pub const LLM_CREDENTIALS_TABLE:
-    TableDefinition<'static, (&str, [u8; 16]), LlmCredentialRow> =
+    TableDefinition<'static, (&str, [u8; 16], u8), LlmCredentialRow> =
     TableDefinition::new("llm_credentials");
 
 pub struct LlmCredentialRow {
-    pub provider: String,                // "openai", "anthropic"
+    pub kind: ProviderKind,
+    pub provider: String,
+    pub base_url: String,
     pub model: String,                   // the model the key was registered for
-    pub sealed: SealedSecret,            // sealed against this row's namespace + provider
+    pub sealed: SealedSecret,            // sealed against namespace, provider and purpose
     pub fingerprint: String,             // display-safe tail; never reconstructable
     pub created_at_unix_nanos: u64,
 }
@@ -449,7 +458,7 @@ Separate redb file per shard: `llm_cache.redb`. Kept apart from `metadata.redb` 
 
 | Table | Key | Value | Purpose |
 |---|---|---|---|
-| `llm_responses` | `([u8; 32] input_hash, u32 extractor_id, u32 extractor_version, u64 model_id, u64 credential_scope)` | `LlmResponse` (rkyv) | Idempotency cache |
+| `llm_responses` | `([u8; 32] input_hash, u32 extractor_id, u64 model_id, u64 credential_scope)` | `LlmResponse` (rkyv) | Idempotency cache |
 | `llm_response_ttl` | `(u64 expiry_unix_secs, [u8; 32] input_hash)` | `()` | TTL index for sweeper |
 
 ```rust
@@ -495,7 +504,6 @@ POST /v1/rebuild?index=tantivy_statement&shard=0
   │     compute text repr (joining entities + predicates for the name fields)
   │     add to the rebuild index
   ├─ Commit
-  └─ Stamp the brain schema version into meta.json
 ```
 
 The server continues to serve from the existing indexes throughout, and a rebuild that fails leaves the existing one serving. What is atomic on completion is the **publish**: the new reader bundle is built in full and then swapped in as one store, so a read sees either the complete old index or the complete new one. The on-disk directory swap underneath it is not atomic, and the reconciliation that covers a crash mid-swap is in [`06_tantivy_layout.md`](06_tantivy_layout.md) §5.
@@ -730,7 +738,7 @@ Primary lookup. `StatementMetadata` is the rkyv-archived row carrying every stat
 
 Object time (`valid_from`/`valid_to`) is "what was true in the world"; record time (`extracted_at`/`record_invalidated_at`) is "what Brain believed". Splitting them lets time-travel queries answer "what did Brain believe on date X" without resurrecting tombstones — the row stays in the table with `record_invalidated_at` set, and the planner's `as_of(record_time)` filter selects rows whose record window contains the target time.
 
-`record_invalidated_at` is server-internal in v1.0 — it lands as a field on `StatementMetadata` and as a filter on the planner's filter chain, but no wire op exposes it yet. Wire exposure is a v1.1 surface decision.
+`record_invalidated_at` is server-internal — it lands as a field on `StatementMetadata` and as a filter on the planner's filter chain, but no wire op exposes it yet.
 
 ### 19.2 `statements_by_subject`
 

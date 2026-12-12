@@ -30,14 +30,12 @@ mod space_layout {
 
     use super::LAYOUT_FILE;
 
-    const SPACE_FORMAT: &str = "space";
     const STAGED_FILE: &str = ".layout.json.staging";
     const MAX_RECORD_BYTES: u64 = 256;
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Record {
-        format: String,
         shard_count: usize,
     }
 
@@ -55,8 +53,6 @@ mod space_layout {
         RecordTooLarge,
         #[error("malformed storage layout record: {0}")]
         Malformed(#[from] serde_json::Error),
-        #[error("unsupported storage layout format (expected {})", SPACE_FORMAT)]
-        UnsupportedFormat,
         #[error("invalid storage shard count {0}; expected 1 through 65535")]
         InvalidShardCount(usize),
         #[error("storage shard count is {recorded}, but configuration requested {configured}")]
@@ -183,7 +179,7 @@ mod space_layout {
         } else {
             let shard_count = checked_shard_count(configured.unwrap_or_else(derive))?;
             let root = create_root(path)?;
-            publish_new_record(&root, shard_count)?;
+            publish_record(&root, shard_count)?;
             return Ok(AdmittedSpaceLayout { root, shard_count });
         };
         let anchor = root.anchor();
@@ -207,7 +203,7 @@ mod space_layout {
         } else {
             require_empty(&anchor)?;
             let count = checked_shard_count(configured.unwrap_or_else(derive))?;
-            publish_new_record(&root, count)?;
+            publish_record(&root, count)?;
             count
         };
         root.check()?;
@@ -248,9 +244,6 @@ mod space_layout {
             ));
         }
         let record: Record = serde_json::from_slice(&bytes)?;
-        if record.format != SPACE_FORMAT {
-            return Err(SpaceLayoutError::UnsupportedFormat);
-        }
         checked_shard_count(record.shard_count)
     }
 
@@ -268,17 +261,11 @@ mod space_layout {
         }
     }
 
-    fn publish_new_record(
-        root: &PinnedDirectory,
-        shard_count: usize,
-    ) -> Result<(), SpaceLayoutError> {
+    fn publish_record(root: &PinnedDirectory, shard_count: usize) -> Result<(), SpaceLayoutError> {
         root.check()?;
         let anchor = root.anchor();
         require_empty(&anchor)?;
-        let bytes = serde_json::to_vec(&Record {
-            format: SPACE_FORMAT.to_owned(),
-            shard_count,
-        })?;
+        let bytes = serde_json::to_vec(&Record { shard_count })?;
         let stage = anchor.join(STAGED_FILE);
         let mut file = OpenOptions::new()
             .write(true)
@@ -357,7 +344,7 @@ mod tests {
         use super::super::space_layout::fault_fixtures::publish_against_existing_marker;
         use super::*;
 
-        const SPACE_MARKER: &[u8] = br#"{"format":"space","shard_count":4}"#;
+        const SPACE_MARKER: &[u8] = br#"{"shard_count":4}"#;
         const STAGED: &str = ".layout.json.staging";
 
         fn names(path: &Path) -> Vec<OsString> {
@@ -402,30 +389,19 @@ mod tests {
         }
 
         #[test]
-        fn space_layout_refuses_numeric_and_unknown_formats_in_place() {
-            for (contents, unknown_format) in [
-                (br#"{"version":1,"shard_count":4}"#.as_slice(), false),
-                (br#"{"version":2,"shard_count":4}"#.as_slice(), false),
-                (
-                    br#"{"format":"unrecognized","shard_count":4}"#.as_slice(),
-                    true,
-                ),
-            ] {
-                let d = dir();
-                let marker = d.path().join(LAYOUT_FILE);
-                fs::write(&marker, contents).unwrap();
-                fs::create_dir(d.path().join("0")).unwrap();
-                let before = names(d.path());
-                let error = admit_space_layout(d.path(), None, || panic!("marker already exists"))
-                    .unwrap_err();
-                if unknown_format {
-                    assert!(matches!(error, SpaceLayoutError::UnsupportedFormat));
-                } else {
-                    assert!(matches!(error, SpaceLayoutError::Malformed(_)));
-                }
-                assert_eq!(names(d.path()), before);
-                assert_eq!(fs::read(marker).unwrap(), contents);
-            }
+        fn space_layout_refuses_foreign_marker_in_place() {
+            let d = dir();
+            let marker = d.path().join(LAYOUT_FILE);
+            let contents = br#"{"partition_count":4}"#;
+            fs::write(&marker, contents).unwrap();
+            fs::create_dir(d.path().join("0")).unwrap();
+            let before = names(d.path());
+            assert!(matches!(
+                admit_space_layout(d.path(), None, || panic!("marker already exists")),
+                Err(SpaceLayoutError::Malformed(_))
+            ));
+            assert_eq!(names(d.path()), before);
+            assert_eq!(fs::read(marker).unwrap(), contents);
         }
 
         #[test]
@@ -489,16 +465,9 @@ mod tests {
         fn space_layout_bounds_marker_reads_and_rejects_unknown_fields() {
             for (bytes, oversized) in [
                 (vec![0; 257], true),
-                (
-                    br#"{"format":"space","shard_count":4,"unknown":true}"#.to_vec(),
-                    false,
-                ),
-                (
-                    br#"{"format":"space","format":"space","shard_count":4}"#.to_vec(),
-                    false,
-                ),
-                (br#"{"format":2,"shard_count":4}"#.to_vec(), false),
-                (br#"["space",4]"#.to_vec(), false),
+                (br#"{"shard_count":4,"unknown":true}"#.to_vec(), false),
+                (br#"{"shard_count":4,"shard_count":4}"#.to_vec(), false),
+                (br#"[4]"#.to_vec(), false),
                 (b"{".to_vec(), false),
             ] {
                 let d = dir();
@@ -529,7 +498,7 @@ mod tests {
             ));
             assert!(names(d.path()).is_empty());
             let marker = d.path().join(LAYOUT_FILE);
-            let bytes = br#"{"format":"space","shard_count":0}"#;
+            let bytes = br#"{"shard_count":0}"#;
             fs::write(&marker, bytes).unwrap();
             assert!(matches!(
                 admit_space_layout(d.path(), None, || 4),

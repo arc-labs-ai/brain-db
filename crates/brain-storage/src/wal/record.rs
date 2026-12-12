@@ -424,8 +424,7 @@ mod tests {
             Err(WalRecordError::UnknownRecordType(0))
         );
 
-        // A reserved-future byte (0x7F — inside the reserved v1-minor band
-        // 0x52..=0x7F, unallocated) likewise rejected.
+        // An unassigned record kind is also rejected.
         buf[8] = 0x7F;
         let crc = crc32c::crc32c(&buf[..HEADER_LEN]);
         buf[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());

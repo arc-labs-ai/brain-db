@@ -1,7 +1,6 @@
 //! redb table definitions and value types, one module per domain.
 //!
-//! Most of the catalog shares the main metadata database, alongside the
-//! internal `__schema_meta` row from [`crate::storage_version`].
+//! Most of the catalog shares the main metadata database.
 //! `api_keys` / `api_keys_by_space`, `llm_credentials`, the LLM response
 //! cache and the RETRIEVAL AIDS ([`crate::aids`]) each live in their own
 //! redb file. The aids are the one of those four that left this file rather
@@ -54,8 +53,7 @@ pub mod worker_checkpoints;
 /// Boilerplate `redb::Value` impl for an rkyv-archived struct.
 ///
 /// Each value type in the phase bodies uses the same encoding
-/// pattern (rkyv with `check_bytes`, deserialize-on-read, type_name
-/// versioned with `::v1`). This macro emits that impl from the type
+/// pattern (rkyv with `check_bytes`, deserialize-on-read, a stable type name). This macro emits that impl from the type
 /// name and a stable `type_name` string.
 ///
 /// Mirrors the per-file impl in substrate tables (`space.rs`,
@@ -105,7 +103,7 @@ macro_rules! impl_redb_rkyv_value {
 /// materializes them. After this returns, a read path may call
 /// `open_table(T)` on any of them without a `TableDoesNotExist`
 /// fallback — the contract enforced by
-/// [`crate::storage_version::open_or_init_schema`].
+/// [`crate::MetadataDb::open`].
 ///
 /// Not every table in the main database is listed. `entity_types_by_scope`,
 /// `memory_artifacts`, `predicate_review_queue`, `space_residency` and
@@ -232,7 +230,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_multimap_table(lexical_postings::LEXICAL_POSTINGS_TABLE)?;
     let _ = wtxn.open_multimap_table(lexical_postings::LEXICAL_FORWARD_TABLE)?;
     let _ = wtxn.open_table(lexical_postings::LEXICAL_KEY_TABLE)?;
-    let _ = wtxn.open_table(lexical_postings::LEXICAL_STAMP_TABLE)?;
+    let _ = wtxn.open_table(lexical_postings::LEXICAL_KEY_ID_TABLE)?;
     let _ = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
     let _ = wtxn.open_table(IDEMPOTENCY_TABLE)?;
     let _ = wtxn.open_table(crate::legal_hold::LEGAL_HOLDS_TABLE)?;

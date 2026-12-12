@@ -106,7 +106,7 @@ The embedding is **excluded from the CBOR map** and rides the trailing raw littl
 
 The server validates:
 
-- The decoded vector's length matches the configured embedding dimensionality (384 for the BGE-small v1 fingerprint Brain ships with).
+- The decoded vector's length matches the configured embedding dimensionality (384 for the bundled BGE-small model).
 - `model_fingerprint` matches the shard's loaded model fingerprint. A mismatch fails the write — the resulting memory would be unsearchable against future text-cued recalls.
 - The vector's L2 norm is approximately 1.0 (within epsilon).
 
@@ -430,7 +430,9 @@ struct MemoryListRequest {
 
 `time_axis` is what makes the time range unambiguous: a range over `Created` filters on the server's write time, a range over `Occurred` filters on the client-supplied event time. The two are genuinely different questions and the request says which one it is asking.
 
-The cursor is opaque and keyset-based (not an offset), so a page is stable under concurrent writes. Clients MUST treat it as bytes and MUST NOT construct one.
+The cursor is opaque and keyset-based (not an offset), so a page is stable under concurrent writes. Clients MUST treat it as bytes and MUST NOT construct one. For MEMORY_LIST, graph
+and claims pagination, resume with a token issued for the same scoped request.
+Start at the first page after a coordinated reset.
 
 ### 28. MEMORY_INSPECT_REQ (0x28)
 
@@ -724,7 +726,7 @@ Fields:
 - `auto_edges_added` — count of edges derived during encode. Doesn't include explicit edges written with `LINK`.
 - `space_id` — the space the row was attributed to, echoed so the client can verify routing (particularly under `act_as`).
 - `edges_out_count` — outgoing edges that actually landed. Edges whose targets are missing are dropped silently, so this counts the survivors.
-- `embedding_model_fp` — the embedding-model fingerprint stamped on the row. Lets the client detect when a model migration would change the vector.
+- `embedding_model_fp` — the embedding-model fingerprint stamped on the row. Identifies the vector space of the stored embedding.
 - `pending_stages` — the background stages this write queued. Each entry will emit a `SUBSCRIBE_EVENT` with `event_type = StageCompleted` once the owning worker commits (§43.2). Empty when the write triggered no background work — a dedup hit, or a deployment with those workers disabled.
 - `has_active_schema` — whether a user schema is declared for the scope the write landed in: the caller's own space when that space declares a document, otherwise its tenant namespace. This is what separates two structurally identical "0 statements, 0 relations" outcomes: *no schema declares matching predicates* (a deployment-configuration story the client can report up front) from *a schema is declared and the extractor found no matching sentence* (a per-memory content story). `true` is the positive claim — a vocabulary is declared and this write is extracted against it. A deployment that declared nothing reports `false`, as does one whose declarations the engine could not read; the reserved `brain` namespace declares built-ins rather than a user schema and reports `false`.
 - `trace` — the full synchronous write-analysis trace, populated only when the request set `wait: Derived`, and omitted from the wire map otherwise so the default path pays nothing. The same per-stage data is available live over `SUBSCRIBE` keyed by `lsn` + `pending_stages`; `trace` is the alternative for a caller that wants the whole timeline back in one response without opening a stream.
@@ -1167,7 +1169,7 @@ enum GraphEventPayload {
     RelationCreated(RelationCreatedEvent),   // { relation_id, relation_type, from, to }
     RelationSuperseded(RelationSupersededEvent),   // { old_relation_id, new_relation_id }
     RelationTombstoned(RelationTombstonedEvent),   // { relation_id, reason }
-    SchemaUpdated(SchemaUpdatedEvent),       // { namespace, from_version, to_version, backward_compatible }
+    SchemaUpdated(SchemaUpdatedEvent),       // { namespace, from_version, to_version }
 }
 ```
 
@@ -1493,7 +1495,7 @@ struct SpaceDeleteResponse {
 
 These responses echo the **space string**, not the derived 16-byte `space_id`: the string is what the caller passed and what it can act on again.
 
-`cross_shard_complete` is `false` whenever the listing covers only the caller-shard's spaces, which is the case in v1. Clients MUST treat `false` as "this listing is partial" rather than as an error or as a complete answer.
+`cross_shard_complete` is `false` whenever the listing covers only the caller-shard's spaces, which is the case. Clients MUST treat `false` as "this listing is partial" rather than as an error or as a complete answer.
 
 ### 68. SESSION_CREATE_RESP (0xF3) / SESSION_LIST_RESP (0xF4) / SESSION_DELETE_RESP (0xF5)
 

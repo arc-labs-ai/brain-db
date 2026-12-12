@@ -222,7 +222,7 @@ lets typed queries range over your vocabulary.
 ## Architecture
 
 Two runtimes on one host. The connection layer is Tokio — accept TCP, optional
-TLS, validate the 32-byte `BRN0` frame header, dispatch. The shard layer is
+TLS, validate the 31-byte `BRNF` frame header, dispatch. The shard layer is
 glommio: thread-per-core, `io_uring`, one writer per shard. They talk over
 channels; per-shard data never crosses the boundary.
 
@@ -407,9 +407,7 @@ tree, not a roadmap summary.
   `[summarizer] backend = "disabled"` makes it a no-op. A real backend needs
   the `summarizer-llm` or `summarizer-ollama` build feature, and the published
   image is built with neither.
-- **One embedding model per data set, bound at first boot.** There is no
-  in-place migration. Changing models means a fresh data directory and a full
-  re-ingest.
+- **One embedding model per data set, bound at first boot.** Changing models requires an empty data directory and a full re-ingest.
   Retrieval quality and language coverage are properties of the endpoint you
   pointed `[embedder]` at, not of Brain.
 - **A delegated write names no subject.** `act_as` selects a namespace and a
@@ -466,10 +464,9 @@ straightforward.
 
 ## Current state
 
-**Pre-release, v0.4.3.** The wire protocol, the redb table layouts and the
-schema model are still in flux. Breaking changes happen **in place**: no
-back-compat shims, no aliases, no migration paths. Pin an exact image tag or a
-digest, and read [`CHANGELOG.md`](CHANGELOG.md) before upgrading.
+Pin an exact image tag or digest and deploy the server and clients together.
+Follow the [reset procedure](spec/00_overview/03_versioning.md#reset-procedure)
+when a stored format changes.
 
 **The spec is the contract.** [`spec/`](spec/) is 148 normative documents
 across 21 sections; where the code and the spec disagree, the code is wrong.
@@ -599,9 +596,7 @@ crates/
 | Contributing | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) |
 | **Specification** (normative) | [`spec/`](spec/) — entry point and glossary at [`spec/00_overview/`](spec/00_overview/00_index.md) |
 
-Design plans do not live in `spec/`. Keep a plan in the PR or issue that closes
-it; a stale plan keeps people working on the wrong side of a migration that
-already happened.
+Keep design plans in the PR or issue that closes them.
 
 ---
 
@@ -612,11 +607,11 @@ usual because Brain is pre-release:
 
 - **The spec leads the code.** Where they disagree, the code gets fixed.
 - **The storage invariants are non-negotiable** — WAL-before-acknowledge,
-  single writer per shard, CRC on every record and slot, slot version in the
+  single writer per shard, CRC on every record and slot, slot generation in the
   `MemoryId`, idempotency by `RequestId`, tombstone grace before reclamation,
   and fail-stop rather than silent corruption.
-- **No back-compat shims before v1.0.** Rename everywhere and delete the old
-  form.
+- **Update format owners and consumers together.** Use a fresh data root at
+  a storage cutover.
 - **New dependencies require justification** in the commit message.
 
 Run `just verify` as you work and `just prod-verify` before you push.

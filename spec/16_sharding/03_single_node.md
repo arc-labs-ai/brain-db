@@ -362,7 +362,7 @@ diagnosed by profiling rather than by scraping.
 
 ## 17. The HA story (or lack thereof)
 
-In v1 single-node, there's no built-in HA:
+single-node, there's no built-in HA:
 
 - One process: process crash = shard outage.
 - One machine: hardware failure = all shards down.

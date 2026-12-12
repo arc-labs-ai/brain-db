@@ -3,17 +3,13 @@
 //!
 //! ## Surface
 //!
-//! - [`MetadataDb::open`] — opens or creates the redb file at the given
-//!   path, then runs [`crate::storage_version::open_or_init_schema`] to either
-//!   initialise a fresh DB at the current schema version or verify an
-//!   existing file's version is compatible.
+//! - [`MetadataDb::open`] — opens or creates the redb file and materializes the metadata tables.
 //! - [`MetadataDb::read_txn`] — `&self`; many can coexist (redb MVCC).
 //! - [`MetadataDb::write_txn`] — `&self`; redb itself serialises writes
 //!   per database. The single-writer-per-shard discipline lives at the
 //!   shard's writer task, not in the borrow checker — Brain wraps
 //!   `MetadataDb` in `Arc` so readers and the writer task share one
 //!   handle without a mutex blocking reads against reads.
-//! - [`MetadataDb::schema_version`] — cached at open; cheap.
 //! - [`MetadataDb::path`], [`MetadataDb::db`] — diagnostics and an
 //!   escape hatch for operations the wrapper doesn't surface.
 //!
@@ -49,7 +45,6 @@ use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
 use crate::space_session_index::SessionIndexRead;
-use crate::storage_version::{open_or_init_schema, SchemaError};
 use crate::system_schema::{seed_system_schema, SystemSchemaError};
 use crate::tables::checkpoint::{max_durable_lsn, CHECKPOINTS_TABLE};
 use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
@@ -107,9 +102,8 @@ pub struct MetadataDb {
     db: Arc<Database>,
     lifecycle: Option<StoreLifecycle>,
     statement_maintainers: Option<Arc<crate::StatementMaintainers>>,
-    schema_version: u32,
     path: PathBuf,
-    legacy_write_fault: std::sync::OnceLock<MetadataReopenCause>,
+    namespace_write_fault: std::sync::OnceLock<MetadataReopenCause>,
 
     /// The recovery target and the checkpoints still awaiting their
     /// `CheckpointEnd`. The recovery target is loaded at
@@ -161,7 +155,6 @@ impl std::fmt::Debug for MetadataDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetadataDb")
             .field("path", &self.path)
-            .field("schema_version", &self.schema_version)
             .field("entity_keys", &self.entity_keys.is_some())
             .field("space_keys", &self.space_keys.is_some())
             .field("aids", &self.aids.is_some())
@@ -475,8 +468,14 @@ pub enum MetadataDbError {
     #[error("redb transaction error: {0}")]
     Transaction(#[from] redb::TransactionError),
 
-    #[error("schema: {0}")]
-    Schema(#[from] SchemaError),
+    #[error("redb metadata table: {0}")]
+    Table(#[from] redb::TableError),
+
+    #[error("redb metadata storage: {0}")]
+    Storage(#[from] redb::StorageError),
+
+    #[error("redb metadata commit: {0}")]
+    Commit(#[from] redb::CommitError),
 
     /// System-schema seed failed at `MetadataDb::open`.
     #[error("system schema seed: {0}")]
@@ -501,19 +500,14 @@ pub enum MetadataDbError {
 
 fn load_durable_lsn(db: &impl ReadableDatabase) -> Result<u64, MetadataDbError> {
     let txn = db.begin_read()?;
-    let table = txn
-        .open_table(CHECKPOINTS_TABLE)
-        .map_err(SchemaError::from)?;
-    Ok(max_durable_lsn(&table).map_err(SchemaError::from)?)
+    let table = txn.open_table(CHECKPOINTS_TABLE)?;
+    Ok(max_durable_lsn(&table)?)
 }
 
 impl MetadataDb {
     /// Open or create the metadata file at `path`.
     ///
-    /// On a fresh file, writes the current schema version. On an
-    /// existing file, verifies the schema version is compatible (≤
-    /// [`crate::storage_version::CURRENT_SCHEMA_VERSION`]) and reads it back.
-    /// Refuses to open files written by a newer binary.
+    /// Materializes the typed metadata tables in a single transaction.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetadataDbError> {
         let path = path.as_ref().to_path_buf();
         let db = Database::builder()
@@ -560,29 +554,22 @@ impl MetadataDb {
     }
 
     fn finish_open(db: Database, path: PathBuf) -> Result<Self, MetadataDbError> {
-        let schema_version = open_or_init_schema(&db)?;
+        let txn = db.begin_write()?;
+        crate::tables::materialize_all_tables(&txn)?;
+        txn.commit()?;
 
-        // Seed the durable point so a reopen never reports below one a
-        // previous run already reported: that point authorizes retiring WAL
-        // segments.
         let durable_lsn = load_durable_lsn(&db)?;
-
-        // Single parse-validate-apply over the embedded
-        // `system_schema/schema.brain` source. Idempotent — re-opens
-        // are no-ops because `schema_active("brain")` returns `Some(1)`
-        // on a previously-seeded DB.
         seed_system_schema(&db)?;
 
-        Ok(Self::from_opened(db, path, schema_version, durable_lsn))
+        Ok(Self::from_opened(db, path, durable_lsn))
     }
 
-    fn from_opened(db: Database, path: PathBuf, schema_version: u32, durable_lsn: u64) -> Self {
+    fn from_opened(db: Database, path: PathBuf, durable_lsn: u64) -> Self {
         Self {
             db: Arc::new(db),
             lifecycle: None,
-            schema_version,
             path,
-            legacy_write_fault: std::sync::OnceLock::new(),
+            namespace_write_fault: std::sync::OnceLock::new(),
             statement_maintainers: None,
             checkpoints: CheckpointProgress::new(durable_lsn),
             entity_keys: None,
@@ -591,18 +578,18 @@ impl MetadataDb {
         }
     }
 
-    pub fn legacy_write_fault(&self) -> Option<MetadataReopenCause> {
-        self.legacy_write_fault.get().copied()
+    pub fn namespace_write_fault(&self) -> Option<MetadataReopenCause> {
+        self.namespace_write_fault.get().copied()
     }
 
-    pub fn latch_legacy_write_fault(&self, cause: MetadataReopenCause) -> MetadataReopenCause {
-        if self.legacy_write_fault.set(cause).is_ok() {
+    pub fn latch_namespace_write_fault(&self, cause: MetadataReopenCause) -> MetadataReopenCause {
+        if self.namespace_write_fault.set(cause).is_ok() {
             tracing::warn!(error = %cause, "namespace metadata store requires reopen");
         }
         *self
-            .legacy_write_fault
+            .namespace_write_fault
             .get()
-            .expect("a legacy write fault is latched")
+            .expect("a namespace write fault is latched")
     }
 
     /// Reclaim the pages this store's committed writes left behind.
@@ -759,13 +746,6 @@ impl MetadataDb {
         crate::StatementWriteTransaction::begin(&self.db, self.statement_maintainers.as_ref())
     }
 
-    /// The schema version this file was opened at. Cached; reading
-    /// is O(1).
-    #[must_use]
-    pub fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-
     /// The path the DB was opened from. Useful for diagnostics
     /// (e.g. `tracing::error!(path = %db.path().display(), ...)`).
     #[must_use]
@@ -797,7 +777,6 @@ impl CheckpointState for MetadataDb {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::storage_version::{CURRENT_SCHEMA_VERSION, SCHEMA_META_TABLE, SCHEMA_VERSION_KEY};
     use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
     use crate::tables::scope::DeclScope;
     use brain_core::EntityType;
@@ -1111,72 +1090,55 @@ mod tests {
     }
 
     #[test]
-    fn legacy_write_fault_is_scoped_to_the_open_handle() {
+    fn namespace_write_fault_is_scoped_to_the_open_handle() {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let db = MetadataDb::open(&path).unwrap();
         let first = MetadataReopenCause::PreviousIo;
 
-        assert_eq!(db.legacy_write_fault(), None);
-        assert_eq!(db.latch_legacy_write_fault(first), first);
+        assert_eq!(db.namespace_write_fault(), None);
+        assert_eq!(db.latch_namespace_write_fault(first), first);
         assert_eq!(
-            db.latch_legacy_write_fault(MetadataReopenCause::DatabaseClosed),
+            db.latch_namespace_write_fault(MetadataReopenCause::DatabaseClosed),
             first
         );
-        assert_eq!(db.legacy_write_fault(), Some(first));
+        assert_eq!(db.namespace_write_fault(), Some(first));
 
         drop(db);
         let reopened = MetadataDb::open(&path).unwrap();
-        assert_eq!(reopened.legacy_write_fault(), None);
+        assert_eq!(reopened.namespace_write_fault(), None);
     }
 
     #[test]
-    fn open_fresh_creates_schema_v1() {
+    fn open_materializes_metadata_tables() {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
-        let db = MetadataDb::open(&path).unwrap();
-        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(db.path(), path.as_path());
+        for _ in 0..2 {
+            let db = MetadataDb::open(&path).unwrap();
+            assert_eq!(db.path(), path.as_path());
+            db.read_txn()
+                .unwrap()
+                .open_table(CHECKPOINTS_TABLE)
+                .unwrap();
+        }
     }
 
     #[test]
-    fn open_existing_reads_schema() {
+    fn open_refuses_a_foreign_checkpoint_table() {
+        const FOREIGN: redb::TableDefinition<u64, &[u8]> =
+            redb::TableDefinition::new("checkpoints");
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         {
-            let _db = MetadataDb::open(&path).unwrap();
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(FOREIGN).unwrap();
+            txn.commit().unwrap();
         }
-        // Reopen: same file, same schema version, no error.
-        let db = MetadataDb::open(&path).unwrap();
-        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn open_too_new_schema_refuses() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = db_path(&dir);
-
-        // Pre-seed a redb file with a schema version newer than this
-        // binary supports.
-        {
-            let raw = Database::create(&path).unwrap();
-            let wtxn = raw.begin_write().unwrap();
-            {
-                let mut t = wtxn.open_table(SCHEMA_META_TABLE).unwrap();
-                t.insert(SCHEMA_VERSION_KEY, &(CURRENT_SCHEMA_VERSION + 99))
-                    .unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let err = MetadataDb::open(&path).expect_err("should refuse newer schema");
-        match err {
-            MetadataDbError::Schema(SchemaError::SchemaVersionTooNew { found, supported }) => {
-                assert_eq!(found, CURRENT_SCHEMA_VERSION + 99);
-                assert_eq!(supported, CURRENT_SCHEMA_VERSION);
-            }
-            other => panic!("expected SchemaVersionTooNew, got {other:?}"),
-        }
+        assert!(matches!(
+            MetadataDb::open(&path),
+            Err(MetadataDbError::Table(_))
+        ));
     }
 
     // -----------------------------------------------------------------

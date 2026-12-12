@@ -36,7 +36,7 @@ impl FrameBinding<'_> {
     /// The two integers have fixed widths; all remaining bytes belong to class.
     #[must_use]
     pub fn associated_data(self) -> Vec<u8> {
-        let mut bytes = b"brain:vector-frame:v1\0".to_vec();
+        let mut bytes = b"brain:vector-frame\0".to_vec();
         bytes.extend_from_slice(&self.segment.to_le_bytes());
         bytes.extend_from_slice(&self.frame_index.to_le_bytes());
         bytes.extend_from_slice(self.class.as_bytes());
@@ -1078,7 +1078,7 @@ mod tests {
             frame_index: 11,
             class: CLASS,
         };
-        let mut expected = b"brain:vector-frame:v1\0".to_vec();
+        let mut expected = b"brain:vector-frame\0".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&11u64.to_le_bytes());
         expected.extend_from_slice(CLASS.as_bytes());

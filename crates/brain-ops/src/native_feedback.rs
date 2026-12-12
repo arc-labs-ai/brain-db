@@ -37,7 +37,7 @@ use crate::error::OpError;
 /// The most evidence index rows read for one `Wrong` memory.
 pub const MAX_WRONG_CLAIM_READS_PER_MEMORY: usize = 32;
 
-const DIGEST_CONTEXT: &str = "brain native memory feedback digest v1";
+const DIGEST_CONTEXT: &str = "brain native memory feedback digest";
 
 /// An authorized, well-formed MEMORY_FEEDBACK bound to the caller's space.
 /// Its items name distinct, non-null memories of a user namespace, in

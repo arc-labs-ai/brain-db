@@ -8,7 +8,7 @@ the bootstrap.
 
 Cross-references:
 - [`./04_namespaces.md`](./04_namespaces.md) §6 — reserved `brain:` namespace.
-- [`./05_versioning.md`](./05_versioning.md) §4 — built-in version stamping.
+- [`./05_versioning.md`](./05_versioning.md) §4 — system schema initialization.
 - [`./03_validator.md`](./03_validator.md) §1 — `validate_system_schema` vs the
   user-facing `validate`.
 
@@ -134,21 +134,15 @@ classifier reads the `brain:` entity types as its label set, so a database
 seeded before a type landed would otherwise produce no labels at all and the
 extraction pipeline would yield no entities.
 
-## 4. Version stability
+## 4. System vocabulary identity
 
-The system schema ships at version 1 for the `brain:` namespace. Adding a type
-is forwards-compatible — write paths ignore ids they do not know. Removing or
-renaming one is not: existing rows in deployed databases hold the interned id.
+The `brain:` namespace is seeded at schema revision 1.
 
 The ids above are stable across reopens because each intern path allocates
 `max(existing) + 1`, and they are pinned by tests that assert the exact
 `(id, name)` pairs for entity types, predicates, relation types and extractors.
 A further test asserts that `brain:works_at` is **not** seeded, which is the
 open-vocabulary contract stated as an assertion.
-
-`SchemaVersionRow.validator_version` records the validator shape a stored
-source was accepted under, so a later binary can tell when its validator's
-understanding has moved. `VALIDATOR_VERSION` is 1.
 
 ## 5. Reading the system schema
 

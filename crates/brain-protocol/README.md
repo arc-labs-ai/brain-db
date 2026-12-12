@@ -9,10 +9,13 @@ ultimately `brain-server`. Apache-2.0.
 ## What it does
 
 Defines Brain's custom binary wire protocol over TCP. Frames carry a fixed
-32-byte header (magic `b"BRN0"`, CRC32C over header and payload, 24-bit/16 MiB
-payload cap) wrapping a CBOR payload. The crate owns frame/header/opcode codec
-plumbing, the `RequestBody`/`ResponseBody` dispatch envelopes, the connection
-handshake and stream-control ops, the per-domain operation request/response
+31-byte header (magic `b"BRNF"`, separate header and payload CRC32C,
+24-bit payload length) wrapping a CBOR payload. HELLO requires the scalar
+`protocol_version: 1`. The server closes the connection on any other value.
+
+The crate owns frame, header and opcode codecs, the
+`RequestBody`/`ResponseBody` dispatch envelopes, connection handshake and
+stream-control operations, per-domain request/response
 types (memory, entity, statement, relation, graph, query, procedural, txn,
 subscribe, session, space, admin, extractor, capabilities, and the tenant LLM
 credential ops), the structured error taxonomy, and the schema DSL surface
@@ -25,7 +28,7 @@ encode/decode — `#![forbid(unsafe_code)]`.
 |---|---|
 | `codec` | Bytes-on-the-wire plumbing: `Header`, `Frame`, `Opcode`, CRC, CBOR. Knows nothing of op semantics. |
 | `envelope` | `RequestBody` / `ResponseBody` dispatch enums, `ErrorResponse`, core ↔ wire conversions. |
-| `connection` | Handshake (`negotiate`, HELLO/WELCOME/AUTH) and stream control (PING/PONG/CANCEL_STREAM/BYE). |
+| `connection` | Handshake (`accept_hello`, HELLO/WELCOME/AUTH) and stream control (PING/PONG/CANCEL_STREAM/BYE). |
 | `ops` | Per-domain wire ops — one file per capability, holding request/response/view types together. |
 | `schema` | Schema DSL AST, parser, validator, plus the schema-management wire ops. |
 | `shared` | Wire primitives and enums shared across op families. |

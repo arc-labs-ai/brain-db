@@ -84,7 +84,7 @@ fn ok_response(json: &str, tokens: u64) -> LlmResponse {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
         cost_micro_usd: tokens * 2,
-        model_version: "mock-model-v1".into(),
+        model_version: "mock-model".into(),
     }
 }
 
@@ -134,7 +134,6 @@ fn build_ext(
         ExtractorId::from(99),
         "acme:llm_test".into(),
         entity_target(),
-        1,
         0.5,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -221,7 +220,6 @@ fn each_memory_resolves_its_own_namespaces_credential() {
         ExtractorId::from(99),
         "brain:system_default".into(),
         entity_target(),
-        1,
         0.5,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -301,7 +299,6 @@ fn memory_in_a_namespace_without_a_credential_is_skipped() {
         ExtractorId::from(99),
         "brain:system_default".into(),
         entity_target(),
-        1,
         0.5,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -342,7 +339,6 @@ fn degraded_dispatch_writes_skipped_disabled() {
         ExtractorId::from(1),
         "acme:degraded".into(),
         entity_target(),
-        1,
         0.5,
         "no client configured for model unknown-x",
     );
@@ -461,7 +457,6 @@ fn em_fixture(text: &str, kind: &str, confidence: f32) -> EntityMention {
         end: text.len(),
         confidence,
         extractor_id: 1,
-        extractor_version: 1,
     }
 }
 
@@ -474,7 +469,6 @@ fn sm_fixture() -> StatementMention {
         object_text: Some("Y".into()),
         confidence: 0.9,
         extractor_id: 1,
-        extractor_version: 1,
         is_stateful: false,
         object_is_entity: false,
         event_at_unix_nanos: None,
@@ -489,7 +483,6 @@ fn ext_with_prompt(prompt: &str) -> LlmExtractor {
         ExtractorId::from(42),
         "acme:prompt_test".into(),
         entity_target(),
-        1,
         0.0,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -743,7 +736,6 @@ fn build_request_splits_into_cached_blocks() {
         ExtractorId::from(7),
         "acme:llm_split".into(),
         entity_target(),
-        1,
         0.0,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -814,7 +806,6 @@ fn build_request_without_examples_emits_role_block_only() {
         ExtractorId::from(8),
         "acme:llm_noschema".into(),
         entity_target(),
-        1,
         0.0,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -912,7 +903,6 @@ fn extractor_with_mock(mock: Arc<MockClient>) -> LlmExtractor {
         ExtractorTarget::Statement {
             kind: StatementKindAst::Fact,
         },
-        1,
         Arc::new(brain_llm::FixedResolver::new(mock)),
         "claude-haiku-4-5".into(),
         None,
@@ -1012,7 +1002,6 @@ fn judge_supersedes_degraded_extractor_errors() {
         ExtractorTarget::Statement {
             kind: StatementKindAst::Fact,
         },
-        1,
         0.0,
         "no API key",
     );
@@ -1368,7 +1357,6 @@ fn build_ext_with_target(
         ExtractorId::from(3),
         "brain:llm_predicate".into(),
         target,
-        1,
         0.0,
         Duration::from_secs(60),
         LlmExtractorInner {
@@ -1706,7 +1694,7 @@ fn retract_with_explicit_high_confidence_survives() {
 fn named_entities_become_entity_mentions() {
     use crate::framework::{EntityMention, ExtractedItem};
     let one = |v: serde_json::Value| -> Option<(String, String)> {
-        super::project_named_entity(&v, 3, 1).map(|i| match i {
+        super::project_named_entity(&v, 3).map(|i| match i {
             ExtractedItem::EntityMention(EntityMention {
                 text,
                 entity_type_qname,
@@ -1745,7 +1733,7 @@ fn named_entities_without_a_usable_name_or_type_are_dropped() {
         serde_json::json!({"name": "yesterday", "type": "brain:Event", "confidence": 0.9}),
     ] {
         assert!(
-            super::project_named_entity(&bad, 3, 1).is_none(),
+            super::project_named_entity(&bad, 3).is_none(),
             "{bad} must yield no entity"
         );
     }
@@ -1764,7 +1752,7 @@ fn stringified_json_literals_are_not_types() {
     for literal in ["null", "true", "false"] {
         let v = serde_json::json!({"name": "Ann", "type": literal, "confidence": 0.9});
         assert!(
-            super::project_named_entity(&v, 3, 1).is_none(),
+            super::project_named_entity(&v, 3).is_none(),
             "{literal:?} as a type must yield no entity"
         );
     }
@@ -1781,7 +1769,7 @@ fn words_resembling_json_literals_are_still_types() {
         ("Helvetica", "Type", "brain:Type"),
     ] {
         let v = serde_json::json!({"name": name, "type": ty, "confidence": 0.9});
-        match super::project_named_entity(&v, 3, 1) {
+        match super::project_named_entity(&v, 3) {
             Some(ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname, ..
             })) => assert_eq!(

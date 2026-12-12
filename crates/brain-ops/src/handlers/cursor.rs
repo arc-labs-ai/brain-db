@@ -4,8 +4,7 @@
 //! after it in the same deterministic id order the single-frame path
 //! already returns. The token is opaque to clients — it carries the
 //! owning `(namespace, space)` scope so a cursor minted for one tenant is
-//! rejected if replayed against another, and a version tag so a future
-//! layout change fails closed rather than mis-decoding.
+//! rejected if replayed against another.
 //!
 //! Callers supply candidates in ascending id order. Stable ids give
 //! gap-free pages when the candidate set is unchanged between requests.
@@ -14,12 +13,8 @@ use brain_metadata::RowScope;
 
 use crate::error::OpError;
 
-/// Cursor wire-layout version. An unrecognized tag is treated as a
-/// malformed cursor rather than mis-decoded.
-const CURSOR_VERSION: u8 = 1;
-
-/// Encoded length: `version(1) + namespace_id(4) + space_id(16) + last_id(16)`.
-const CURSOR_LEN: usize = 1 + 4 + 16 + 16;
+/// Encoded length: `namespace_id(4) + space_id(16) + last_id(16)`.
+const CURSOR_LEN: usize = 4 + 16 + 16;
 
 /// Payload headroom for the fixed fields of `MemoryListResponseFrame` and
 /// `EntityListResponseFrame` and for per-row CBOR framing (map headers, field
@@ -92,7 +87,6 @@ impl PageFill {
 #[must_use]
 pub fn encode(scope: RowScope, last_id: [u8; 16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(CURSOR_LEN);
-    out.push(CURSOR_VERSION);
     out.extend_from_slice(&scope.namespace_id.to_le_bytes());
     out.extend_from_slice(&scope.space_id_bytes);
     out.extend_from_slice(&last_id);
@@ -102,24 +96,24 @@ pub fn encode(scope: RowScope, last_id: [u8; 16]) -> Vec<u8> {
 /// Decode a continuation token minted by [`encode`], verifying it names
 /// the caller's own `scope`. Returns the id to resume strictly after.
 ///
-/// Rejects a truncated, over-long, wrong-version, or out-of-tenant cursor
+/// Rejects a truncated, over-long, or out-of-tenant cursor
 /// with [`OpError::InvalidRequest`] — never panics on client input.
 pub fn decode(scope: RowScope, cursor: &[u8]) -> Result<[u8; 16], OpError> {
-    if cursor.len() != CURSOR_LEN || cursor[0] != CURSOR_VERSION {
+    if cursor.len() != CURSOR_LEN {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut ns = [0u8; 4];
-    ns.copy_from_slice(&cursor[1..5]);
+    ns.copy_from_slice(&cursor[..4]);
     let namespace_id = u32::from_le_bytes(ns);
     let mut space = [0u8; 16];
-    space.copy_from_slice(&cursor[5..21]);
+    space.copy_from_slice(&cursor[4..20]);
     if namespace_id != scope.namespace_id || space != scope.space_id_bytes {
         return Err(OpError::InvalidRequest(
             "cursor does not belong to the caller's tenant".into(),
         ));
     }
     let mut id = [0u8; 16];
-    id.copy_from_slice(&cursor[21..37]);
+    id.copy_from_slice(&cursor[20..36]);
     Ok(id)
 }
 
@@ -269,9 +263,8 @@ mod tests {
         let s = scope();
         assert!(decode(s, &[]).is_err());
         assert!(decode(s, &[1, 2, 3]).is_err());
-        let mut token = encode(s, id(1));
-        token[0] = 0xFF; // bad version
-        assert!(decode(s, &token).is_err());
+        let token = encode(s, id(1));
+        assert!(decode(s, &token[..token.len() - 1]).is_err());
         let mut over = encode(s, id(1));
         over.push(0);
         assert!(decode(s, &over).is_err());

@@ -1497,8 +1497,7 @@ mod tests {
         assert_eq!(pairs[0].0, MemoryId::pack(0, 9, 1));
         assert_eq!(carry_forward, std::collections::HashSet::from([id, second]));
 
-        let (index, _) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let (index, _) = brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
         let mut previous = brain_index::HnswIndex::new(index.params()).unwrap();
         previous.insert(id, &query).unwrap();
         previous
@@ -1661,7 +1660,7 @@ mod tests {
                     .expect("active segment")
                     .segment_seq;
                 let (hnsw, _writer) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default())
                         .expect("SharedHnsw::new");
                 let src = ShardSnapshotSource::new(
                     uuid,
@@ -1780,7 +1779,7 @@ mod tests {
                 .unwrap();
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
             let (hnsw_shared, _) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
             let src = ShardSnapshotSource::new(
                 uuid,
                 snapshots_root.clone(),
@@ -1880,7 +1879,7 @@ mod tests {
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
 
                 let (hnsw_shared, mut writer) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default())
                         .expect("SharedHnsw::new");
                 let mut v = [0.0_f32; VECTOR_DIM];
                 v[0] = 1.0;
@@ -2029,7 +2028,7 @@ mod tests {
                 let arena_cell = Rc::new(RefCell::new(arena));
                 let wal_cell = Rc::new(RefCell::new(None));
                 let (hnsw_shared, _w) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root,
@@ -2143,7 +2142,7 @@ mod tests {
                     .expect("Wal::create_with_config");
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
                 let (hnsw_shared, _hnsw_writer) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default())
                         .expect("SharedHnsw::new");
                 let src = ShardSnapshotSource::new(
                     uuid,
@@ -2232,7 +2231,7 @@ mod tests {
         let arena_cell = Rc::new(RefCell::new(arena));
         let wal_cell = Rc::new(RefCell::new(None));
         let (hnsw_shared, _w) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
         ShardSnapshotSource::new(
             uuid,
             shard_root.join("snapshots"),
@@ -2445,7 +2444,7 @@ mod tests {
                 }
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
                 let (hnsw, _w) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snap_root,
@@ -2503,7 +2502,7 @@ mod tests {
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
             let watermark = RedbCommittedWatermark::sealed_through(2);
             let (hnsw, _writer) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
             let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 snapshot_root_for_executor,
@@ -2571,7 +2570,7 @@ mod tests {
                 .expect("Wal::create_with_config");
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
             let (hnsw, _writer) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
             let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 base.join("snapshots"),

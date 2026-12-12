@@ -277,7 +277,7 @@ fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
     // namespace the registry does not hold owns no directory to keep a
     // credential in.
     intern(&metadata, NS);
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let operator_embeds = Arc::new(AtomicUsize::new(0));
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(TaggedDispatcher {
@@ -459,7 +459,7 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         intern(&metadata, NS);
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(TaggedDispatcher {
                 tag: 0.0,

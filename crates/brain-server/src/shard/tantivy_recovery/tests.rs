@@ -148,7 +148,7 @@ const KNOWLEDGE_INDEXES: usize = 2;
 #[test]
 /// An empty lexical directory means the space's rows have not been indexed,
 /// and recovery is what settles it — for a space holding no rows that costs an
-/// empty, stamped index.
+/// empty, committed index.
 fn recover_makes_a_fresh_space_ready() {
     let (_dir, metadata, dirs) = fresh();
     let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("first open");
@@ -200,7 +200,7 @@ fn recover_makes_a_fresh_space_ready() {
             .with_file_name(format!("{}.rebuild", name.to_string_lossy()))
             .exists());
         assert!(!index_dir
-            .with_file_name(format!("{}.old", name.to_string_lossy()))
+            .with_file_name(format!("{}.backup", name.to_string_lossy()))
             .exists());
     }
 }
@@ -256,32 +256,27 @@ fn recover_with_corrupt_memory_index_rebuilds() {
 }
 
 #[test]
-fn recover_with_indexed_form_mismatch_rebuilds() {
+fn recover_with_foreign_schema_rebuilds() {
     let (_dir, metadata, dirs) = fresh();
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("first open");
-    drop(startup);
-
-    // A foreign indexed form requires recovery to rebuild the space's index.
-    let meta_path =
+    let source = Shard::open();
+    source.recover();
+    let foreign = brain_index::LexicalDirs::dir(
+        &source.dirs,
+        home(),
+        brain_index::LexicalScope::StatementText,
+    )
+    .expect("statement index directory");
+    let memory =
         brain_index::LexicalDirs::dir(&dirs, home(), brain_index::LexicalScope::MemoryText)
-            .expect("a lexical directory")
-            .join("meta.json");
-    let raw = fs::read_to_string(&meta_path).expect("read meta");
-    let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse");
-    json["payload"] = serde_json::Value::String(
-        serde_json::to_string(&brain_index::BrainSchemaPayload {
-            indexed_form: "different-indexed-form".to_string(),
-            lexical_language: brain_index::active_lexical_language().to_string(),
-        })
-        .expect("ser"),
-    );
-    fs::write(&meta_path, serde_json::to_vec_pretty(&json).expect("ser")).expect("write");
+            .expect("memory index directory");
+    fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    fs::rename(foreign, memory).unwrap();
 
     let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("re-open");
     assert!(matches!(
         startup.memory_status,
         IndexStatus::NeedsRebuild {
-            reason: brain_index::TantivyRebuildReason::IndexedFormMismatch { .. }
+            reason: brain_index::TantivyRebuildReason::SchemaMismatch
         }
     ));
 
@@ -305,9 +300,12 @@ fn recover_with_indexed_form_mismatch_rebuilds() {
     assert_eq!(rebuilt.report.scope, brain_index::LexicalScope::MemoryText);
     assert!(matches!(
         rebuilt.reason,
-        brain_index::TantivyRebuildReason::IndexedFormMismatch { .. }
+        brain_index::TantivyRebuildReason::SchemaMismatch
     ));
-    assert_eq!(reason_text(&rebuilt.reason), "indexed form changed");
+    assert_eq!(
+        reason_text(&rebuilt.reason),
+        "index schema differs from its scope"
+    );
 
     let after = brain_index::SpaceLexical::open(&dirs, home()).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));

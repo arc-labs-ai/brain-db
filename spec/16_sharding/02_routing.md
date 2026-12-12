@@ -24,7 +24,7 @@ struct RoutingTable {
 }
 ```
 
-The table is **immutable after construction** and validated there: a `shard_count` of `0` is rejected, and so is any override whose target shard is `>= shard_count` — a pin to a shard that does not exist is a configuration error, not something to discover at the first request that hashes to it. v1 has no dynamic shard reconfiguration; updates require a restart.
+The table is **immutable after construction** and validated there: a `shard_count` of `0` is rejected, and so is any override whose target shard is `>= shard_count` — a pin to a shard that does not exist is a configuration error, not something to discover at the first request that hashes to it. Shard reconfiguration requires a restart.
 
 The memory-based route is a free function rather than a table field, because it is pure bit extraction and depends on nothing the table holds.
 
@@ -39,7 +39,7 @@ A `MemoryId` is a packed `u128`, big-endian on the wire
 bytes 0..2    shard_id   u16
 bytes 2..8    slot_id    u48
 bytes 8..12   version    u32
-bytes 12..16  reserved   u32   (must be zero in v1)
+bytes 12..16  reserved   u32   (must be zero)
 ```
 
 To route by MemoryId:
@@ -86,7 +86,7 @@ The hash is not security-critical here (it is not protecting against adversarial
 
 ## 6. The "shard count change" problem
 
-When the shard count changes (operator adds shards), the modulo formula gives different shard assignments for many spaces. Their data would need to migrate to new shards.
+When the shard count changes (operator adds shards), the modulo formula gives different shard assignments for many spaces. Their data would need to transfer to the assigned shards.
 
 Brain does not support shard-count changes at all. The count is recorded in
 `layout.json` when the data directory is created and checked on every open: a
@@ -223,7 +223,7 @@ Once a deployment is configured, routing is stable:
 - Same space → same shard (assuming overrides don't change).
 - Same memory → same shard (encoded in the ID).
 
-This stability matters for clients (caching) and for application correctness (no surprise migrations).
+This stability matters for clients (caching) and for application correctness.
 
 ---
 
@@ -446,7 +446,7 @@ A space is never spread, so a space that outgrows its shard is answered by
 growing the shard: raise `[shard] arena_capacity_bytes` and give the host the
 RAM. §21 is why the alternative is not a knob.
 
-Auto-spreading, and the migration machinery it would need, belong to the
+Auto-spreading, and the live transfer it would need, belong to the
 range-based-sharding direction tracked in [`ROADMAP.md`](../../ROADMAP.md).
 
 ---

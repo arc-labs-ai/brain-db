@@ -90,7 +90,7 @@ Every memory has exactly one vector. The vector is:
 The text is the human-readable content the agent encoded. It is:
 
 - **Encoding:** UTF-8.
-- **Length:** unbounded in v1 (subject to a server-side cap, default 1 MiB).
+- **Length:** unbounded (subject to a server-side cap, default 1 MiB).
 - **Content:** opaque to Brain. Brain does not parse, validate, or rewrite the text.
 - **Persisted:** always. The text is stored verbatim; it is the input to embedding and the output of `RECALL`.
 
@@ -145,7 +145,7 @@ Total: 128 bits = 16 bytes.
 - `shard_id` (16 bits) — the runtime shard identifier (§7.6 below).
 - `slot_id` (48 bits) — the slot within the shard's arena.
 - `version` (32 bits) — distinguishes successive occupants of one slot id, so a stale handle mismatches rather than resolving to whatever sits there now.
-- `reserved` (32 bits) — must be zero in v1; reserved for future use.
+- `reserved` (32 bits) — must be zero; reserved for future use.
 
 **Properties:**
 
@@ -279,13 +279,13 @@ Runtime shard id is bounded at 65,535 shards per cluster. This is a soft cap; if
 | `ShardId` (storage) | 16, fixed | 16, fixed |
 | `ShardId` (runtime) | 2, fixed | 2, fixed (host endianness) |
 
-The wire formats use big-endian for portability. Storage formats use host endianness for performance; cross-architecture migration requires byte-swapping (out of scope for v1; same-architecture restore is the supported path).
+The wire formats use big-endian byte order. Storage uses host byte order and restore requires the same architecture.
 
 ## 8. Provenance
 
 Two fields track where a memory came from:
 
-- **`embedding_model_fp`** — fingerprint of the model that produced the vector. 16 bytes (BLAKE3-derived). Used to detect cross-model query attempts and to drive model migration.
+- **`embedding_model_fp`** — fingerprint of the model that produced the vector. 16 bytes (BLAKE3-derived). Used to detect cross-model query attempts.
 - **`source_request_id`** — the `request_id` from the `ENCODE` operation that created the memory. Lets clients trace from a write back to the resulting memory id.
 
 **INVARIANT:** A memory's `embedding_model_fp` is set at encode time and is immutable for the lifetime of the memory. If the model changes, the memory must be re-embedded (which produces a new vector but preserves the memory's id and other metadata).
@@ -581,7 +581,7 @@ In particular there is **no eviction**. No worker reads a memory's salience to d
 What state is observable from outside:
 
 - **`Active`** — fully visible. All fields readable, all queries return it.
-- **`Tombstoned`** — invisible to client queries. No surface enumerates them in v1: `MEMORY_LIST`'s `include_tombstoned` flag is honoured at the row level, but the timeline index drops a memory's row when it is tombstoned, so there are no rows there to return.
+- **`Tombstoned`** — invisible to client queries. No surface enumerates them: `MEMORY_LIST`'s `include_tombstoned` flag is honoured at the row level, but the timeline index drops a memory's row when it is tombstoned, so there are no rows there to return.
 - **`Reclaimed`** — the memory is gone and nothing replaces it; querying with its `MemoryId` returns `MemoryNotFound`.
 
 Clients should not rely on observing tombstoned state. The contract is "after `FORGET` returns, the memory is no longer queryable"; how long it stays on disk is an operator-visible retention policy, not a client-visible one.
@@ -664,7 +664,7 @@ A memory's fields are mutable in different degrees:
 | Field | Mutability | When |
 |---|---|---|
 | `id`, `space_id` | Immutable | Set at encode |
-| `text`, `vector` | Immutable | Set at encode (re-embedded only on model migration) |
+| `text`, `vector` | Immutable | Set at encode |
 | `kind` | Immutable | Set at encode; no reachable surface rewrites it (§11.4) |
 | `session_id` | Immutable | Set at encode; the move opcode is unreachable (§10) |
 | `state` | Mutable | By forget, by reclamation |
@@ -673,7 +673,7 @@ A memory's fields are mutable in different degrees:
 | `created_at` | Immutable | Set at encode |
 | `updated_at` | Mutable | On any non-access mutation |
 | `forgot_at` | Set once | On `FORGET` |
-| `embedding_model_fp` | Mutable | Only on model migration |
+| `embedding_model_fp` | Immutable | Bound at encode |
 | `source_request_id` | Immutable | Set at encode |
 | `edges` | Mutable | Edges added/removed over time |
 

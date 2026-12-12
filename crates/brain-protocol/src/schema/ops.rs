@@ -1,7 +1,6 @@
 //! Schema-op request payloads.
 //!
-//! Per-namespace versioning. No migrations in v1; breaking schema
-//! changes are made in place.
+//! Requests and responses for tenant schema revisions.
 
 use crate::ops::memory::ActAs;
 
@@ -50,15 +49,13 @@ pub enum SchemaScope {
 
 /// `SCHEMA_UPLOAD` (`0x0120`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaUploadRequest {
     /// Schema DSL source text.
     pub schema_document: String,
     /// Parse + validate without persisting. Identical to
     /// `SCHEMA_VALIDATE` when `true`.
     pub dry_run: bool,
-    /// Reserved for forward-compat with future migration support.
-    /// Ignored in v1.
-    pub allow_breaking: bool,
     /// Optional effective identity (`act_as`), on behalf of the
     /// authenticated connection principal. When present the op runs as
     /// that `(namespace, space)` — every namespace check below binds to
@@ -69,15 +66,6 @@ pub struct SchemaUploadRequest {
     /// Where this document declares: the namespace base, or an overlay at
     /// the caller's effective space. See [`SchemaScope`] for why this is
     /// an explicit choice rather than one inferred from `act_as.space`.
-    ///
-    /// ALWAYS ON THE WIRE. Marking it
-    /// `#[serde(default, skip_serializing_if = ...)]` would keep a
-    /// base upload byte-identical to an encoding without the field — a
-    /// backward-compatibility accommodation, and this project does not
-    /// carry those: there are no deployed clients to keep working, so the
-    /// only thing an optional field buys is a request whose meaning
-    /// depends on what the decoder assumes rather than on what the sender
-    /// wrote. A caller states its scope.
     pub scope: SchemaScope,
 }
 
@@ -95,8 +83,7 @@ pub struct SchemaGetRequest {
     pub act_as: Option<ActAs>,
 }
 
-/// `SCHEMA_LIST` (`0x0122`). `limit == 0` → unlimited (v1 caps
-/// to schema_list output size).
+/// `SCHEMA_LIST` (`0x0122`). A zero limit requests all remaining entries.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemaListRequest {
     pub namespace: String,
@@ -252,20 +239,16 @@ pub struct SchemaDropRequest {
 /// (validation failure or dry_run). `validation_errors` carries
 /// the structured error list when present.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaUploadResponse {
     pub namespace: String,
     pub schema_version: u32,
     pub validation_errors: Vec<SchemaValidationErrorWire>,
-    /// Always `true` in v1 (no diff computed). Reserved for a
-    /// future migration-aware schema cut.
-    pub backward_compatible: bool,
-    /// Reserved opaque blob for a future `SchemaMigrationSummary`.
-    /// Empty in v1.
-    pub migration_summary_blob: Vec<u8>,
 }
 
 /// `SCHEMA_GET_RESP` (`0x01A1`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaGetResponse {
     pub namespace: String,
     pub schema_version: u32,
@@ -274,11 +257,9 @@ pub struct SchemaGetResponse {
     /// upload text when the AST cannot be rendered.
     pub schema_document: String,
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
 }
 
-/// `SCHEMA_LIST_RESP` (`0x01A2`). Single-frame snapshot in v1;
-/// a later cut may split into streaming.
+/// `SCHEMA_LIST_RESP` (`0x01A2`). Single-frame snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemaListResponseFrame {
     pub namespace: String,
@@ -290,10 +271,10 @@ pub struct SchemaListResponseFrame {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaListItemWire {
     pub schema_version: u32,
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
     pub has_source_text: bool,
 }
 
@@ -350,6 +331,33 @@ pub struct SchemaValidationErrorWire {
     pub line: u32,
     pub column: u32,
     pub length: u32,
-    /// `0` info / `1` warning / `2` error. Always `2` in v1.
+    /// `0` info / `1` warning / `2` error. Validation errors use `2`.
     pub severity: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_responses_refuse_foreign_fields() {
+        let mut get = serde_json::json!({
+            "namespace": "acme",
+            "schema_version": 1,
+            "schema_document": "namespace acme",
+            "uploaded_at_unix_nanos": 1
+        });
+        assert!(serde_json::from_value::<SchemaGetResponse>(get.clone()).is_ok());
+        get["foreign"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<SchemaGetResponse>(get).is_err());
+
+        let mut item = serde_json::json!({
+            "schema_version": 1,
+            "uploaded_at_unix_nanos": 1,
+            "has_source_text": true
+        });
+        assert!(serde_json::from_value::<SchemaListItemWire>(item.clone()).is_ok());
+        item["foreign"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<SchemaListItemWire>(item).is_err());
+    }
 }

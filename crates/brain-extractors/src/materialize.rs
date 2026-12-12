@@ -83,14 +83,7 @@ pub fn materialize_pattern_extractor(
     let ast = decode_definition_blob(&def.definition_blob)?;
     let patterns = extract_patterns(&ast);
     let confidence = extract_confidence(&ast).unwrap_or(0.7);
-    PatternExtractor::try_new(
-        def.id(),
-        def.qname(),
-        ast.target,
-        def.schema_version,
-        &patterns,
-        confidence,
-    )
+    PatternExtractor::try_new(def.id(), def.qname(), ast.target, &patterns, confidence)
 }
 
 /// Materialise a classifier extractor from a persisted row.
@@ -124,7 +117,6 @@ pub fn materialize_classifier_extractor(
             def.id(),
             def.qname(),
             ast.target,
-            def.schema_version,
             threshold,
             "no entity-type labels declared by the active schema",
         ),
@@ -132,7 +124,6 @@ pub fn materialize_classifier_extractor(
             def.id(),
             def.qname(),
             ast.target,
-            def.schema_version,
             threshold,
             m,
             entity_type_qnames,
@@ -142,7 +133,6 @@ pub fn materialize_classifier_extractor(
             def.id(),
             def.qname(),
             ast.target,
-            def.schema_version,
             threshold,
             "no classifier configured",
         ),
@@ -190,7 +180,6 @@ fn materialize_llm_extractor_core(
     let id = def.id();
     let name = def.qname();
     let target = ast.target.clone();
-    let version = def.schema_version;
     let threshold = extract_confidence_threshold(&ast).unwrap_or(DEFAULT_LLM_CONFIDENCE_THRESHOLD);
 
     // Required fields.
@@ -199,7 +188,6 @@ fn materialize_llm_extractor_core(
             id,
             name,
             target,
-            version,
             threshold,
             "llm extractor missing required 'model' field",
         ));
@@ -209,7 +197,6 @@ fn materialize_llm_extractor_core(
             id,
             name,
             target,
-            version,
             threshold,
             "llm extractor missing required 'prompt' field",
         ));
@@ -232,7 +219,6 @@ fn materialize_llm_extractor_core(
             id,
             name,
             target,
-            version,
             threshold,
             "no llm credential resolver configured",
         ));
@@ -256,7 +242,6 @@ fn materialize_llm_extractor_core(
                 id,
                 name,
                 target,
-                version,
                 threshold,
                 format!("response_schema invalid: {e}"),
             ));
@@ -277,7 +262,6 @@ fn materialize_llm_extractor_core(
         id,
         name,
         target,
-        version,
         resolver.clone(),
         model.to_string(),
         cache,
@@ -514,7 +498,7 @@ mod tests {
                 entity_type: "brain:Person".into(),
             },
             fields: vec![
-                ExtractorField::Model("brain-basic-ner-v1".into()),
+                ExtractorField::Model("brain-basic-ner".into()),
                 ExtractorField::ConfidenceThreshold(0.6),
             ],
         };
@@ -893,7 +877,6 @@ mod tests {
         let l = materialize_llm_extractor(&r, &deps).expect("materialize");
         assert!(l.is_wired(), "fully configured row should be wired");
         assert_eq!(l.name(), "brain:test");
-        assert_eq!(l.extractor_version(), 1);
     }
 
     #[test]

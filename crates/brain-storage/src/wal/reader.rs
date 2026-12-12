@@ -44,8 +44,7 @@ use std::path::{Path, PathBuf};
 
 use crate::wal::record::{DecodeOutcome, WalRecord, WalRecordError};
 use crate::wal::segment::{
-    WAL_SEGMENT_FORMAT_VERSION, WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN,
-    WAL_SEGMENT_MAGIC,
+    WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN, WAL_SEGMENT_MAGIC,
 };
 
 // ---------------------------------------------------------------------------
@@ -103,9 +102,6 @@ pub enum WalReadError {
 
     #[error("invalid segment header magic in {path:?}: expected b\"BWAL\", got {found:?}")]
     InvalidSegmentMagic { path: PathBuf, found: [u8; 4] },
-
-    #[error("unsupported segment format_version {version} in {path:?}")]
-    UnsupportedSegmentFormatVersion { path: PathBuf, version: u32 },
 
     #[error(
         "segment header CRC mismatch in {path:?}: stored {stored:#010x}, computed {computed:#010x}"
@@ -199,7 +195,7 @@ pub struct SurvivorScan {
 
 impl WalReader {
     /// Open all `*.wal` segments under `dir`, validating each segment's
-    /// header against `shard_uuid` and the v1 format constants.
+    /// header magic, CRC, shard UUID, and sequence number.
     pub fn open(dir: impl AsRef<Path>, shard_uuid: [u8; 16]) -> Result<Self, WalReadError> {
         let dir = dir.as_ref();
         let mut infos = Vec::new();
@@ -570,7 +566,7 @@ fn parse_segment_seq_from_filename(path: &Path) -> Result<u64, WalReadError> {
 }
 
 /// Read the first `WAL_SEGMENT_HEADER_LEN` bytes of `path`, validate magic /
-/// format / CRC / shard_uuid / filename-vs-header `segment_seq`, and return
+/// CRC / shard_uuid / filename-vs-header `segment_seq`, and return
 /// a `SegmentInfo`.
 fn read_and_validate_segment_header(
     path: &Path,
@@ -600,23 +596,10 @@ fn read_and_validate_segment_header(
         });
     }
 
-    let format_version = u32::from_le_bytes(
-        header_bytes[4..8]
-            .try_into()
-            .expect("invariant: slice [4..8] is exactly 4 bytes, header length-checked above"),
-    );
-    if format_version != WAL_SEGMENT_FORMAT_VERSION {
-        return Err(WalReadError::UnsupportedSegmentFormatVersion {
-            path: path.to_path_buf(),
-            version: format_version,
-        });
-    }
-
-    // Verify CRC over [0..48].
     let stored_crc = u32::from_le_bytes(
-        header_bytes[48..52]
+        header_bytes[44..48]
             .try_into()
-            .expect("invariant: slice [48..52] is exactly 4 bytes, header length-checked above"),
+            .expect("invariant: slice [44..48] is exactly 4 bytes, header length-checked above"),
     );
     let computed = crc32c::crc32c(&header_bytes[0..WAL_SEGMENT_HEADER_CRC_COVERAGE_END]);
     if stored_crc != computed {
@@ -627,9 +610,9 @@ fn read_and_validate_segment_header(
         });
     }
 
-    let header_shard_uuid: [u8; 16] = header_bytes[8..24]
+    let header_shard_uuid: [u8; 16] = header_bytes[4..20]
         .try_into()
-        .expect("invariant: slice [8..24] is exactly 16 bytes, header length-checked above");
+        .expect("invariant: slice [4..20] is exactly 16 bytes, header length-checked above");
     if header_shard_uuid != expected_shard_uuid {
         return Err(WalReadError::SegmentShardUuidMismatch {
             path: path.to_path_buf(),
@@ -639,9 +622,9 @@ fn read_and_validate_segment_header(
     }
 
     let header_segment_seq = u64::from_le_bytes(
-        header_bytes[24..32]
+        header_bytes[20..28]
             .try_into()
-            .expect("invariant: slice [24..32] is exactly 8 bytes, header length-checked above"),
+            .expect("invariant: slice [20..28] is exactly 8 bytes, header length-checked above"),
     );
     if header_segment_seq != filename_seq {
         return Err(WalReadError::FilenameSegmentSeqMismatch {
@@ -652,9 +635,9 @@ fn read_and_validate_segment_header(
     }
 
     let starting_lsn = u64::from_le_bytes(
-        header_bytes[32..40]
+        header_bytes[28..36]
             .try_into()
-            .expect("invariant: slice [32..40] is exactly 8 bytes, header length-checked above"),
+            .expect("invariant: slice [28..36] is exactly 8 bytes, header length-checked above"),
     );
 
     Ok(SegmentInfo {
@@ -767,36 +750,30 @@ mod tests {
         );
     }
 
-    /// A segment written before the currency kinds existed is refused, not
-    /// read with the narrower kind set it was written under.
-    ///
-    /// A V1 segment can carry `resolve_conflict`, retroactive invalidation
-    /// and `re-tier` only as an absence — their records did not exist — so
-    /// reading one would replay a claim back to the currency an operator
-    /// moved. The refusal is the whole point of the bump.
     #[test]
-    fn a_segment_naming_another_format_is_refused_not_read() {
-        /// Any version but the one this build writes. Defined against it so
-        /// the test keeps meaning "another format" if the version moves.
-        const OTHER_FORMAT: u32 = WAL_SEGMENT_FORMAT_VERSION + 1;
-
+    fn open_with_truncated_segment_header_rejected() {
         let dir = tempfile::tempdir().unwrap();
         write_segment(dir.path(), 0, 1, uuid(1), &[]);
         let path = segment_path(dir.path(), 0);
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[4..8].copy_from_slice(&OTHER_FORMAT.to_le_bytes());
-        std::fs::write(&path, &bytes).unwrap();
+        let size = WAL_SEGMENT_HEADER_LEN as u64 - 1;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
         let err = WalReader::open(dir.path(), uuid(1)).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                WalReadError::UnsupportedSegmentFormatVersion {
-                    version: OTHER_FORMAT,
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
+        match err {
+            WalReadError::SegmentTooSmall {
+                path: rejected_path,
+                size: rejected_size,
+            } => {
+                assert_eq!(rejected_path, path);
+                assert_eq!(rejected_size, size);
+            }
+            other => panic!("expected SegmentTooSmall, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1159,7 +1136,7 @@ mod tests {
     fn last_segment_length_corruption_with_valid_after_fails_stop() {
         // Same policy for a torn-tail-*class* failure (Truncated from a
         // corrupt length field) mid-last-segment: because valid data follows,
-        // it fail-stops. This is the case old code silently dropped.
+        // it fail-stops.
         let dir = tempfile::tempdir().unwrap();
         let records: Vec<WalRecord> = (1..=5)
             .map(|i| make_record(i, WalRecordKind::Encode, vec![i as u8; 8]))

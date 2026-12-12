@@ -158,7 +158,6 @@ mod tests {
             let (progress, _changes) = watch::channel(());
             scheduler.submit(
                 Request {
-                    v: protocol::VERSION,
                     batch_id,
                     model: model.clone(),
                     labels: vec!["Person".into()],

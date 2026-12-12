@@ -174,7 +174,7 @@ async fn start_with_shards(n_shards: usize, limits: ConnectionLimits) -> Server 
         connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: Arc::new(handles.clone()),
         routing,
-        server_caps: Arc::new(ServerCapabilities::v1_default(
+        server_caps: Arc::new(ServerCapabilities::streaming_only(
             "brain-server/test",
             vec![AuthMethod::Token],
         )),
@@ -238,9 +238,9 @@ where
         .read_exact(&mut header)
         .await
         .map_err(|e| format!("header read: {e}"))?;
-    let payload_len_be = [header[16], header[17], header[18]];
-    let payload_len =
-        u32::from_be_bytes([0, payload_len_be[0], payload_len_be[1], payload_len_be[2]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .map_err(|e| format!("header decode: {e}"))?
+        .payload_len_u32() as usize;
 
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
@@ -269,13 +269,8 @@ async fn complete_handshake(
 ) -> (WelcomePayload, AuthOkPayload) {
     let hello = HelloPayload {
         client_id: "tester/0.1".to_owned(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -447,7 +442,7 @@ async fn namespace_txn_quota_refusals_release_connection_routes() {
         else {
             panic!("expected quota refusal");
         };
-        assert_eq!(error.code, ErrorCodeWire::Overloaded as u16, "BEGIN {id}");
+        assert_eq!(error.code, ErrorCodeWire::Overloaded, "BEGIN {id}");
         assert_eq!(
             error.message,
             "overloaded: namespace open-transaction quota (512) reached"
@@ -510,7 +505,7 @@ async fn act_as_namespace_rejects_invalid_name_under_wildcard_before_space_creat
         else {
             panic!("expected invalid namespace error");
         };
-        assert_eq!(error.code, ErrorCodeWire::InvalidArgument as u16);
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument);
         assert_eq!(
             error
                 .details
@@ -529,13 +524,8 @@ async fn hello_with_unsupported_version_errors_and_closes() {
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let hello = HelloPayload {
         client_id: "tester".into(),
-        supported_versions: vec![99],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: 99,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         &mut client,
@@ -549,6 +539,13 @@ async fn hello_with_unsupported_version_errors_and_closes() {
     .await;
     let resp = read_one_frame(&mut client).await.expect("read response");
     assert_eq!(resp.header.opcode_u16(), Opcode::Error.as_u16());
+
+    let ResponseBody::Error(error) =
+        ResponseBody::decode(Opcode::Error, &resp.payload).expect("decode HELLO refusal")
+    else {
+        panic!("expected an error response");
+    };
+    assert_eq!(error.code, ErrorCodeWire::MalformedPayload);
 
     // Connection should close.
     let mut buf = [0u8; 1];
@@ -566,13 +563,8 @@ async fn ops_before_auth_are_rejected() {
     // Send HELLO, get WELCOME — but DON'T send AUTH.
     let hello = HelloPayload {
         client_id: "tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         &mut client,
@@ -813,7 +805,7 @@ async fn forget_without_a_served_space_is_refused_not_reported_forgotten() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recall_returns_single_frame_eos_in_v1() {
+async fn recall_returns_single_frame_with_eos() {
     let server = start_with_shards(1, ConnectionLimits::default()).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -863,7 +855,7 @@ async fn recall_returns_single_frame_eos_in_v1() {
     );
     assert!(
         resp.header.flags_u8() & FLAG_EOS != 0,
-        "response must carry EOS in v1"
+        "response must carry EOS"
     );
 
     server.stop().await;

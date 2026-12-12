@@ -82,8 +82,7 @@ pub use metrics::{
     ExtractorMetrics, ExtractorMetricsSnapshot, ForgetCascadeMetrics, ForgetCascadeMetricsSnapshot,
     IdempotencyOutcome, LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot,
     QueryMetrics, QueryMetricsSnapshot, QueryOutcome, ResolverOutcome, RetrieverKind,
-    RetrieverMetrics, RetrieverMetricsSnapshot, SchemaMigrationMetrics,
-    SchemaMigrationMetricsSnapshot, SubmitOutcome, TemporalEdgeMetrics,
+    RetrieverMetrics, RetrieverMetricsSnapshot, SubmitOutcome, TemporalEdgeMetrics,
     TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind, TierStatus, WorkerBucketSnapshot,
     WorkerHistogram, WorkerHistogramSnapshot, WriteStage, WriteStageMetrics,
     WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot, ITEM_KIND_LABELS,
@@ -106,7 +105,7 @@ pub use write::{
 };
 pub use writer::{
     AutoEdgeEnqueue, CausalEdgeEnqueue, ExtractorEnqueue, ForgetCascadeJob, ForgetCascadeMode,
-    RealWriterHandle, RedbCommittedWatermark, SchemaFlagSweepJob, TemporalEdgeEnqueue,
+    RealWriterHandle, RedbCommittedWatermark, TemporalEdgeEnqueue,
 };
 
 #[cfg(test)]

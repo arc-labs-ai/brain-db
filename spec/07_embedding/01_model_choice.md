@@ -66,7 +66,7 @@ Every memory's text and every cue is sent to the configured host. A deployment t
 - A narrower width loses retrieval quality for storage the arena is already sized for.
 - A wider width multiplies the arena, the HNSW graph and the `memory_vectors` rows without a matching gain.
 
-**Neither can be configured in.** 1024 is not a default, it is a constant: `VECTOR_DIM` (`crates/brain-core/src/lib.rs:24`) is the width the dispatcher asserts on every row, the arena header's recorded `vector_dim`, and the 4096 plaintext bytes of a sealed redb vector (`crates/brain-storage/src/arena/slot.rs:50-56`). `[embedder] dimensions` must equal it and is refused at load otherwise, naming both. An endpoint that ignores the width it was asked for is caught by the startup probe; one that answers another width on a later call fails that embed with `EmbedError::OutputDimMismatch`. Changing the width means changing the dimension everywhere, which is the "different-dim migration" of [`06_migration.md`](06_migration.md) §5 — and nothing implements it.
+**Neither can be configured in.** 1024 is not a default, it is a constant: `VECTOR_DIM` (`crates/brain-core/src/lib.rs:24`) is the width the dispatcher asserts on every row, the arena header's recorded `vector_dim`, and the 4096 plaintext bytes of a sealed redb vector (`crates/brain-storage/src/arena/slot.rs:50-56`). `[embedder] dimensions` must equal it and is refused at load otherwise, naming both. An endpoint that ignores the width it was asked for is caught by the startup probe; one that answers another width on a later call fails that embed with `EmbedError::OutputDimMismatch`. A width change requires a coordinated engine and model configuration followed by a [store reset](06_model_cutover.md).
 
 ### 3.2 A model run on the shard's own CPU
 
@@ -179,7 +179,7 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
 
 ## 8. The cost of switching
 
-Once a deployment has written memories, switching the model has no supported path. There is no re-embedding operation on either plane ([`06_migration.md`](06_migration.md)), and nothing marks a stored vector as stale.
+Changing the bound model requires a [store reset and ingest](06_model_cutover.md).
 
 What a swap actually produces, and where:
 

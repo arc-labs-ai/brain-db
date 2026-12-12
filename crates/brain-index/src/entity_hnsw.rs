@@ -40,7 +40,7 @@ const OVER_FACTOR: usize = 2;
 // ---------------------------------------------------------------------------
 
 /// HNSW knobs for the entity index. Defaults from
-/// [`Self::default_v1`]: `M=16, ef_construction=100, ef_search=64`,
+/// [`Self::default`]: `M=16, ef_construction=100, ef_search=64`,
 /// capacity hint 256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityHnswParams {
@@ -69,15 +69,6 @@ impl EntityHnswParams {
     /// The shipped entity-index defaults. Where they differ from the
     /// memory HNSW, the difference is marked inline.
     #[must_use]
-    pub const fn default_v1() -> Self {
-        Self {
-            m: 16,
-            ef_construction: 100, // ← vs memory's 200
-            ef_search: 64,
-            ef_search_max: 500,
-            capacity_hint: 256, // ← vs memory's 1024
-        }
-    }
 
     /// Validate fields lie in the ranges (entity HNSW
     /// inherits the same range envelope as memory HNSW).
@@ -105,7 +96,13 @@ impl EntityHnswParams {
 
 impl Default for EntityHnswParams {
     fn default() -> Self {
-        Self::default_v1()
+        Self {
+            m: 16,
+            ef_construction: 100, // ← vs memory's 200
+            ef_search: 64,
+            ef_search_max: 500,
+            capacity_hint: 256, // ← vs memory's 1024
+        }
     }
 }
 
@@ -594,7 +591,7 @@ mod tests {
 
     #[test]
     fn is_tombstoned_round_trip() {
-        let mut idx = EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
         let id = EntityId::new();
         idx.insert(id, &one_hot(0)).unwrap();
         assert!(!idx.is_tombstoned(id));
@@ -618,7 +615,7 @@ mod tests {
         // reliable statement-question widening test) lets the widened search
         // reach the live ring; a sparse handful of points can leave the far
         // ring unreachable on the approximate graph.
-        let mut idx = EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
         let tombstoned: Vec<EntityId> = (0..24).map(|_| EntityId::new()).collect();
         for (i, id) in tombstoned.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -659,7 +656,7 @@ mod tests {
         // recall property of the index itself (even ef widened to its maximum
         // occasionally drops one node on a near-degenerate graph), not of the
         // exhaustion/termination logic this test exists to pin down.
-        let mut idx = EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
         let live: Vec<EntityId> = (0..3).map(|_| EntityId::new()).collect();
         for (i, id) in live.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();

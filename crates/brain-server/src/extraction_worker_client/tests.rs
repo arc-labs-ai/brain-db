@@ -7,7 +7,6 @@ use super::*;
 
 #[derive(Deserialize)]
 struct Received {
-    v: u8,
     batch_id: u64,
     labels: Vec<String>,
     threshold: f32,
@@ -40,7 +39,7 @@ fn fixture_with_config(
     let client = ExtractionWorkerClient {
         inner: Arc::new(Inner {
             config,
-            version: "fixture".into(),
+            model_identity: "fixture".into(),
             command: Mutex::new(command),
             socket,
             process: Mutex::default(),
@@ -75,7 +74,6 @@ fn receive(listener: &UnixListener) -> (TimedStream, Vec<u8>) {
 
 fn reply(stream: TimedStream, request: Received) {
     let response = Response {
-        v: request.v,
         batch_id: request.batch_id,
         ok: Some(Success {
             items: request
@@ -108,6 +106,21 @@ fn send_response(mut stream: TimedStream, response: &Response) {
 }
 
 #[test]
+fn transact_refuses_a_truncated_response() {
+    let (client, mut worker) = UnixStream::pair().unwrap();
+    worker.write_all(&2_u32.to_be_bytes()).unwrap();
+    worker.write_all(&[0xa1]).unwrap();
+    worker.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
+    let error = transact(client, &[], deadline, deadline, timeout, 1)
+        .err()
+        .expect("truncated response must be refused");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
 fn extraction_worker_client_preserves_siblings_of_oversized_item() {
     let (_dir, listener, client) = fixture(NonZeroUsize::new(3).unwrap());
     let server = thread::spawn(move || {
@@ -116,7 +129,6 @@ fn extraction_worker_client_preserves_siblings_of_oversized_item() {
         send_response(
             stream,
             &Response {
-                v: request.v,
                 batch_id: request.batch_id,
                 ok: Some(Success {
                     items: request
@@ -234,7 +246,6 @@ fn batching_preserves_memory_ids_and_input_order() {
         for expected in [&[1_u128, 2][..], &[3, 4], &[5]] {
             let (stream, bytes) = receive(&listener);
             let request: Received = ciborium::from_reader(bytes.as_slice()).unwrap();
-            assert_eq!(request.v, VERSION);
             assert_eq!(request.labels, labels);
             assert_eq!(request.threshold.to_bits(), 0.9_f32.to_bits());
             let ids: Vec<_> = request
@@ -464,7 +475,6 @@ async fn real_worker_batch_timeout_restarts() {
 
     tokio::task::block_in_place(|| {
         let request = Request {
-            v: VERSION,
             model: &client.inner.config.model,
             batch_id: 1,
             labels: PROBE_LABELS,
@@ -752,7 +762,6 @@ async fn model_unavailable_counts_failures_and_settles_queue() {
             send_response(
                 stream,
                 &Response {
-                    v: VERSION,
                     batch_id: request.batch_id,
                     ok: None,
                     err: Some(Failure {
@@ -794,7 +803,6 @@ fn slow_worker_progress_extends_exchange_past_thirty_seconds() {
         ..ExtractionWorkerConfig::default()
     });
     let batch = Request {
-        v: VERSION,
         batch_id: 1,
         model: &client.inner.config.model,
         labels: &["Person"],

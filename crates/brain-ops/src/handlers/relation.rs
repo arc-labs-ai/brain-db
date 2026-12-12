@@ -208,7 +208,7 @@ fn run_list(
         include_tombstoned,
         from_side,
     );
-    let resume_key = decode_relation_cursor(cursor, scope, &filter_sig)?;
+    let resume_key = decode_relation_cursor(cursor, scope, &filter_sig, entity)?;
     let caller_space = scope.space_id_bytes;
 
     let relation_type = if type_filter.is_empty() {
@@ -257,7 +257,7 @@ fn run_list(
             entity,
             &filter,
             include_tombstoned,
-            resume_key.as_deref(),
+            resume_key,
             limit as usize,
         )
     } else {
@@ -267,7 +267,7 @@ fn run_list(
             entity,
             &filter,
             include_tombstoned,
-            resume_key.as_deref(),
+            resume_key,
             limit as usize,
         )
     }
@@ -296,13 +296,9 @@ fn run_list(
 // row so the next page seeks strictly past it in-store.
 // ---------------------------------------------------------------------------
 
-/// Opaque cursor layout version for relation-list pagination. A matching
-/// value guarantees the cursor contains the scope, filter signature, and
-/// raw edge key used to resume the page walk.
-const RELATION_CURSOR_VERSION: u8 = 1;
-/// `version(1) + namespace_id(4) + space_id(16) + filter_sig(8)` then the
+/// `namespace_id(4) + space_id(16) + filter_sig(8)` then the
 /// variable-length raw edge key.
-const RELATION_CURSOR_HEADER: usize = 1 + 4 + 16 + 8;
+const RELATION_CURSOR_HEADER: usize = 4 + 16 + 8;
 
 fn relation_list_filter_signature(
     type_filter: &str,
@@ -326,7 +322,6 @@ fn relation_list_filter_signature(
 
 fn encode_relation_cursor(scope: brain_metadata::RowScope, sig: &[u8; 8], key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(RELATION_CURSOR_HEADER + key.len());
-    out.push(RELATION_CURSOR_VERSION);
     out.extend_from_slice(&scope.namespace_id.to_le_bytes());
     out.extend_from_slice(&scope.space_id_bytes);
     out.extend_from_slice(sig);
@@ -334,32 +329,67 @@ fn encode_relation_cursor(scope: brain_metadata::RowScope, sig: &[u8; 8], key: &
     out
 }
 
-fn decode_relation_cursor(
-    cursor: &[u8],
+fn decode_relation_cursor<'a>(
+    cursor: &'a [u8],
     scope: brain_metadata::RowScope,
     sig: &[u8; 8],
-) -> Result<Option<Vec<u8>>, OpError> {
+    anchor: EntityId,
+) -> Result<Option<&'a [u8]>, OpError> {
     if cursor.is_empty() {
         return Ok(None);
     }
-    // The raw edge key is always non-empty, so a valid cursor is strictly
-    // longer than the header.
-    if cursor.len() <= RELATION_CURSOR_HEADER || cursor[0] != RELATION_CURSOR_VERSION {
+    if cursor.len() <= RELATION_CURSOR_HEADER {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut ns = [0u8; 4];
-    ns.copy_from_slice(&cursor[1..5]);
-    if u32::from_le_bytes(ns) != scope.namespace_id || cursor[5..21] != scope.space_id_bytes {
+    ns.copy_from_slice(&cursor[..4]);
+    if u32::from_le_bytes(ns) != scope.namespace_id || cursor[4..20] != scope.space_id_bytes {
         return Err(OpError::InvalidRequest(
             "cursor does not belong to the caller's tenant".into(),
         ));
     }
-    if cursor[21..29] != *sig {
+    if cursor[20..28] != *sig {
         return Err(OpError::InvalidRequest(
             "stale_cursor: filters changed between pages".into(),
         ));
     }
-    Ok(Some(cursor[RELATION_CURSOR_HEADER..].to_vec()))
+    let raw = &cursor[RELATION_CURSOR_HEADER..];
+    let key = brain_metadata::tables::edge::EdgeKey::decode(raw)
+        .map_err(|_| OpError::InvalidRequest("malformed cursor".into()))?;
+    if key.from != brain_core::NodeRef::Entity(anchor)
+        || !matches!(key.kind, brain_core::EdgeKindRef::Typed(_))
+        || !matches!(key.to, brain_core::NodeRef::Entity(_))
+    {
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
+    }
+    Ok(Some(raw))
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::{decode_relation_cursor, encode_relation_cursor};
+    use brain_core::{EdgeKindRef, EntityId, NodeRef};
+    use brain_metadata::{tables::edge::EdgeKey, RowScope};
+
+    #[test]
+    fn relation_cursor_rejects_a_truncated_key() {
+        let scope = RowScope::from_bytes(1, [2; 16]);
+        let anchor = EntityId::from_bytes([3; 16]);
+        let sig = [4; 8];
+        let key = EdgeKey {
+            from: NodeRef::Entity(anchor),
+            kind: EdgeKindRef::Typed(1.into()),
+            to: NodeRef::Entity(EntityId::from_bytes([5; 16])),
+            disambiguator: [6; 16],
+        }
+        .encode();
+        let cursor = encode_relation_cursor(scope, &sig, &key);
+        assert_eq!(
+            decode_relation_cursor(&cursor, scope, &sig, anchor).unwrap(),
+            Some(key.as_slice())
+        );
+        assert!(decode_relation_cursor(&cursor[..cursor.len() - 1], scope, &sig, anchor).is_err());
+    }
 }
 
 /// RELATION_TRAVERSE of one store's read transaction: the paths from

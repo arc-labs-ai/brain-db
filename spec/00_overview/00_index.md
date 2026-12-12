@@ -12,7 +12,7 @@ Brain is a server, self-hosted. There is no embedded mode and no cluster mode: a
 
 ## Status
 
-**Pre-release.** No external users. The wire protocol, redb tables, and schema model are in flux. The v1.0 release ships when the combined acceptance suite at [`../19_benchmarks/06_complete_acceptance.md`](../19_benchmarks/06_complete_acceptance.md) passes.
+Release requires the combined acceptance suite at [`../19_benchmarks/06_complete_acceptance.md`](../19_benchmarks/06_complete_acceptance.md).
 
 ## The sections
 
@@ -26,7 +26,7 @@ Brain is a server, self-hosted. There is no embedded mode and no cluster mode: a
 | **05** | [Operations](../05_operations/00_purpose.md) | Write pipeline (`ENCODE`, `FORGET`, `LINK/UNLINK`, `MATERIALIZE_PROCEDURAL`) and read pipeline (`RECALL`, `PLAN`, `REASON`). `SUBSCRIBE`, `TXN_*`, `ADMIN_*` semantics. |
 | **06** | [Client Interface](../06_sdk/00_purpose.md) | This engine ships no SDK of its own; a client speaks the §04 wire protocol directly (CBOR payloads, documented field schemas). The client SDKs and the HTTP edge are their own repositories and their own contracts. |
 | **07** | [Embedding Layer](../07_embedding/00_purpose.md) | BGE-small via candle. Inference pipeline, caching, model fingerprinting. |
-| **08** | [Storage: Arena & WAL](../08_storage/00_purpose.md) | Mmap'd metadata arena (64-byte v1 slots); sealed vectors remain in redb. WAL-first slot reclamation with replayable teardown. Per-shard WAL (io_uring `write_at` + `fdatasync`, group commit). Recovery, retention. |
+| **08** | [Storage: Arena & WAL](../08_storage/00_purpose.md) | Mmap'd metadata arena (64-byte slots); sealed vectors remain in redb. WAL-first slot reclamation with replayable teardown. Per-shard WAL (io_uring `write_at` + `fdatasync`, group commit). Recovery, retention. |
 | **09** | [Indexing (HNSW)](../09_indexing/00_purpose.md) | Five HNSW corpora per shard — memory, entity, statement, HyPE question, statement question. Parameters, operations, lifecycle. |
 | **10** | [Metadata + Graph Store](../10_metadata/00_purpose.md) | All per-shard durable state: redb tables, tantivy indexes, audit tables. |
 | **11** | [Extractors](../11_extractors/00_purpose.md) | Three-tier pipeline (pattern → classifier → LLM). Triggers, resolver gauntlet, audit, materialize. |
@@ -37,7 +37,7 @@ Brain is a server, self-hosted. There is no embedded mode and no cluster mode: a
 | **16** | [Sharding](../16_sharding/00_purpose.md) | Shard model, routing, single-node layout. The clustering and rebalancing material in that section is a design sketch, not shipped behaviour. |
 | **17** | [Observability](../17_observability/00_purpose.md) | Signals (metrics + logs + tracing), dashboards, alerts, admin ops, runbooks, capacity planning. |
 | **18** | [Failure Recovery](../18_failure_recovery/00_purpose.md) | Crash recovery, corruption detection, partial failures, disaster recovery. |
-| **19** | [Benchmarks](../19_benchmarks/00_purpose.md) | Correctness + durability criteria, performance targets, recall quality, methodology, the combined acceptance gate for v1.0. |
+| **19** | [Benchmarks](../19_benchmarks/00_purpose.md) | Correctness + durability criteria, performance targets, recall quality, methodology, the combined acceptance gate. |
 | **20** | [Tenancy & Isolation](../20_tenancy/00_purpose.md) | The `namespace → space → session` scope model. Isolation and credential-isolation guarantees, space and session registries, per-space index partitioning, auth and delegated action. |
 
 ## Reading paths by audience
@@ -73,7 +73,7 @@ Each file is meant to be readable on its own with cross-references to others.
 
 ## Version
 
-Brain is pre-1.0. The shipped version is the workspace `version` in the root `Cargo.toml`, which the release tooling owns — read it there rather than from this page. The spec evolves freely toward the v1.0 release; see [`03_versioning.md`](./03_versioning.md) for how the spec, wire protocol, and on-disk formats are versioned.
+See [Format contracts and reset](03_versioning.md) for wire, storage, and deployment requirements.
 
 ---
 

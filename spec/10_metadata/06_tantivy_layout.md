@@ -71,17 +71,12 @@ Ten fields, in that order.
 Buckets at 0.1 resolution match the §00 binding and keep the
 index small without losing useful filter granularity.
 
-### Schema version and analyzer identity
+### Index schema and analyzer identity
 
-Both schemas are tagged via the `meta.json` writer payload, which
-carries `brain_schema_version: u32` — incremented on any schema change
-and on any analyzer change that cuts text into different terms — and
-`lexical_language: String`, the resolved stemming language the terms
-were produced under (§13/02 §3).
-
-Either mismatching on open → trigger the §5 rebuild. Brain ships at
-`BRAIN_SCHEMA_VERSION = 4`; v2 indexes hold whole-run terms for the
-unsegmented scripts and no query can reach them.
+The reader compares the actual Tantivy schema with the configured schema and
+strictly decodes the `meta.json` commit payload as an object containing only
+`lexical_language` (`crates/brain-index/src/tantivy_shard/mod.rs:344`). A mismatch or malformed
+payload triggers a rebuild from authoritative data (§5).
 
 ## 3. Commit cadence, and what it means for visibility
 
@@ -130,7 +125,7 @@ indexer keeps no durable position to resume from, so a crash leaves
 no record of where its batch stopped.
 
 This is why the gap does not close by itself. A directory that
-reopens cleanly at the current schema version reports `Ready`, and a
+passes schema and analyzer admission reports `Ready`, and a
 `Ready` scope is not rebuilt (§6) — so an unindexed tail stays
 unindexed until a rebuild is triggered, and a lexical read over that
 window silently returns fewer hits than redb could support. Shrinking
@@ -145,13 +140,8 @@ level; there is no single-underscore `BRAIN_TANTIVY_*` variable.
 
 ## 4. Segment merge
 
-Default `LogMergePolicy` from tantivy. v1 does NOT schedule
-merges in low-traffic windows — the policy runs as part of
-tantivy's background merger threads, which participate in the
-shard's I/O budget via OS scheduling.
-
-Segment-merge windowing (running merges only during periodic
-low-traffic intervals) is a post-v1 improvement.
+Tantivy's `LogMergePolicy` runs on its background merger threads. The
+operating system schedules those threads within the shard's I/O budget.
 
 ## 5. Rebuild from authoritative state
 
@@ -159,8 +149,7 @@ A rebuild is the only path that mutates a tantivy directory
 without going through the live `IndexWriter`. It runs:
 
 - On startup, for any scope whose open reports `NeedsRebuild` —
-  the directory would not open, its stamped schema version is not
-  the current one, or its payload would not parse (§6).
+  the directory would not open or its schema, analyzer identity or payload failed validation (§6).
 - On explicit admin trigger: `POST /v1/rebuild?index=tantivy_memory&shard=N` or
   `index=tantivy_statement`. Either value rebuilds **both** directories, because
   the reopen and the retriever swap have to stay atomic together; `index=all`
@@ -188,8 +177,8 @@ Algorithm:
 4. Bulk-add into the rebuild writer; commit on the standard
    cadence (§3).
 5. After all rows are indexed, fsync the directory and swap it in
-   with two renames: `<live>` → `<live>.old`, then
-   `<live>.rebuild` → `<live>`. Then remove `<live>.old`.
+   with two renames: `<live>` → `<live>.backup`, then
+   `<live>.rebuild` → `<live>`. Then remove `<live>.backup`.
 6. Re-open the live index and publish the new reader bundle.
 
 The swap in step 5 is **two renames, not one atomic operation**, so
@@ -198,14 +187,14 @@ with the real data stranded in a sibling. Every open therefore
 reconciles that state first, before deciding whether to create or
 open, resolving to the newest *complete* index: promote
 `<live>.rebuild` if it is complete (the swap had got as far as
-committing the new index), otherwise restore `<live>.old`, then
+committing the new index), otherwise restore `<live>.backup`, then
 remove whatever siblings remain. Reconciling before the
 create-or-open decision is what matters — an open that mistook the
 missing live directory for a fresh shard would create an empty
 index and silently discard the completed rebuild.
 
 "Complete" here means the directory opens as a tantivy index **and**
-carries a stamped brain schema-version payload. Tantivy writes a
+carries a valid analyzer payload. Tantivy writes a
 `meta.json` at creation but the payload is stamped only at the final
 commit, so a half-built rebuild is never mistaken for a finished
 one.
@@ -231,40 +220,10 @@ point — the `<live>.rebuild/` directory is truncated on entry.
 
 On shard spawn:
 
-1. `Index::open(memory_text.tantivy)` and `Index::open(statements.tantivy)`.
-2. If both succeed AND schema version matches: ready.
-3. Each scope's open returns its `Index` paired with a status:
-   `Ready`, or `NeedsRebuild` carrying why. The reason is
-   `SchemaVersionMismatch { found, expected }`,
-   `LexicalLanguageMismatch { found, expected }` or `PayloadCorrupt`
-   when the directory opened but its stamped payload is not the
-   current one or will not parse, and `OpenFailed` when the
-   directory would not open at all. In that last case there is no
-   real index to hand back, so the open yields a RAM-backed
-   placeholder to satisfy the type contract. The two scopes' statuses
-   are independent, so one scope needing a rebuild leaves the other
-   available.
-4. Any scope reporting `NeedsRebuild` is rebuilt **inline, here**,
-   before the shard serves anything, and the directory is then
-   re-opened. Recovery's contract is that it returns a shard whose
-   scopes are both `Ready`; it asserts that on the re-open rather
-   than trusting it. A shard therefore never begins serving with a
-   scope in a non-ready state, and the placeholder from step 3 is
-   replaced before any read could reach it.
-
-Recovery has exactly one repair, and it is the §5 rebuild from the
-redb tables. There is no WAL replay on this path: the lexical indexes
-take no part in the WAL's durability story, so recovery has no log
-position to resume from and no per-write replay to perform. A scope is
-either `Ready` and left alone, or rebuilt whole. (The memory HNSW is
-the opposite case — its snapshot records the LSN it was taken at and
-recovery replays the WAL past that point — so the two derived indexes
-do not recover the same way.)
-
-An empty scope directory is a fresh index, not a broken one: only a
-directory holding a committed `meta.json` is a previously-built
-index, and a newly created index that has never committed reports
-`Ready` because the first writer commit is what stamps the payload.
+1. Open each Tantivy index.
+2. Check its schema, committed payload and stemming language.
+3. Report `NeedsRebuild` for an index that fails admission, and rebuild that
+   scope from authoritative data. The two scopes are admitted independently.
 
 ## 7. Size budgets (informational)
 
@@ -284,7 +243,7 @@ The two `*.tantivy/` directories are **safe to back up** with
 filesystem snapshot tools while the shard is running, but the
 backup will reflect only committed segments. Operators do NOT need a
 quiesce-before-snapshot ritual: a backup that comes back *stale* —
-stamped at an older schema version, or unopenable — reports
+with a schema or analyzer mismatch, or unopenable — reports
 `NeedsRebuild` and is rebuilt from redb on next start (§6), so it
 self-heals.
 

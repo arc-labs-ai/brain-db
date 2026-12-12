@@ -2159,7 +2159,7 @@ mod tests {
     }
 
     #[test]
-    fn create_pending_subject_rejected_v1() {
+    fn create_refuses_pending_subject() {
         let (_dir, mut db) = open_db();
         let pred = intern_fact_entity_pred(&mut db, "role4");
         let obj = make_entity(&mut db, "x");

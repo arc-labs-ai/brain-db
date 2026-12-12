@@ -68,7 +68,6 @@ mod space_txn_receipt;
 pub mod space_usage;
 mod space_work_hint;
 pub mod statement;
-pub mod storage_version;
 pub mod system_schema;
 pub mod tables;
 #[doc(hidden)]
@@ -84,13 +83,13 @@ pub use active_space_selection::{
 pub use aids::hype::{
     hype_generation_get, hype_generation_is_current, hype_generation_put, hype_has_vectors,
     hype_iter_all_vectors, hype_vector_put, hype_vectors_delete_memory, HypeGeneration,
-    HypeOpError, HypeRebuildRow, HYPE_EXTRACTOR_VERSION,
+    HypeOpError, HypeRebuildRow,
 };
 pub use aids::question::{
     statement_question_delete, statement_question_has_vectors, statement_question_iter_all,
     statement_question_put, StatementQuestionOpError, StatementQuestionRebuildRow,
 };
-pub use aids::{AidsCache, AidsCacheError, AIDS_CACHE_FILE, AIDS_CACHE_FORMAT};
+pub use aids::{AidsCache, AidsCacheError, AIDS_CACHE_FILE};
 pub use api_keys::{
     api_key_create, api_key_list_for_space, api_key_lookup_by_hash, api_key_lookup_by_secret,
     api_key_revoke, api_key_touch_last_used, hash_secret, ApiKeyDb, ApiKeyError, ResolvedScope,
@@ -194,8 +193,8 @@ pub use tables::entity_mention::{
 };
 pub use tables::lexical_postings::{
     ensure_lexical_key, insert_terms, lexical_key, remove_memory as remove_lexical_postings,
-    verify_stamp as verify_lexical_stamp, LexicalAnalyzerStamp, LexicalPostingsError,
-    LexicalTermKey, PostingIter, PostingsReader, TermDigest,
+    require_lexical_key, LexicalPostingsError, LexicalTermKey, PostingIter, PostingsReader,
+    TermDigest,
 };
 pub use tables::memory_payload::{
     ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,
@@ -355,7 +354,7 @@ pub use tables::memory::{
     memory_timeline_page, MemoryListError, MemoryTimelineFilter, MemoryTimelinePage,
 };
 pub use tables::schema_version::{
-    SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE, VALIDATOR_VERSION,
+    SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE,
 };
 pub use tables::scope::{knowledge_space, DeclScope, RowScope, ScopeMode, TypeScope};
 pub use tables::space::SpaceActivity;

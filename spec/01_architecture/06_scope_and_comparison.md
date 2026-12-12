@@ -17,7 +17,7 @@ If your need is "I have 100 million pre-computed embeddings of documents and I w
 
 The architectural difference: vector databases treat the collection-of-vectors as the primary abstraction; Brain treats the agent's memory as primary. The implications cascade through the entire stack.
 
-## 2. Multi-modal storage in v1
+## 2. Multi-modal storage
 
 The first version handles English text only. Image, audio, and video memory are deferred to a future version.
 
@@ -27,7 +27,7 @@ The architecture is open to multi-modality:
 - The storage layer doesn't care about modality — vectors are vectors.
 - The operations would need rework to handle modality-specific filtering.
 
-But making it actually work — handling modality-specific salience, modality-aware filters, multi-modal queries ("find images similar to this text"), efficient encoding of large blobs — is enough additional design that we treat it as a v2 milestone, not a v1 feature.
+Multimodal support would require modality-specific salience, filters, queries and efficient binary storage.
 
 ## 3. Multi-language understanding
 
@@ -38,7 +38,7 @@ Brain's architecture supports swapping the embedding model — the embedding lay
 - One Brain deployment per language family.
 - A single multilingual model accepted as the configured choice (with the latency and storage costs).
 
-Brain does not try to be all things to all languages in v1.
+Language coverage depends on the configured embedding model.
 
 ## 4. A query language
 
@@ -50,7 +50,7 @@ A query language might be added later if it earns its complexity:
 - It could expose `PLAN` and `REASON` configuration in a more flexible way.
 - It would help users write queries by hand for debugging.
 
-But a proper query language has costs: parser, optimizer, error reporting, dialect drift. v1 doesn't take on that cost. The typed RPC interface is more discoverable from a typed client and adequate for operations.
+But a proper query language has costs: parser, optimizer, error reporting, dialect drift. Brain exposes typed RPC operations. The typed RPC interface is more discoverable from a typed client and adequate for operations.
 
 ## 5. Built-in LLM inference
 
@@ -66,7 +66,7 @@ Brain has a memory-edge graph for cognitive purposes (causality, derivation, sim
 
 Brain's graph supports:
 
-- A fixed set of typed edges (8 types in v1; see [02. Data Model](../02_data_model/00_purpose.md) §7).
+- A fixed set of typed edges (8 types; see [02. Data Model](../02_data_model/00_purpose.md) §7).
 - Traversal during operations.
 - Auto-generated edges from similarity.
 
@@ -111,7 +111,7 @@ For cooperative multi-tenancy (multiple agents from the same organization, all t
 
 ## 10. Strong cross-shard consistency
 
-Each shard is internally linearizable. Operations across shards (the rare admin operations like agent migration) are eventually consistent.
+Each shard is internally linearizable. Operations across shards (operations involving distinct shard owners) are eventually consistent.
 
 Brain doesn't aim to be a cross-shard transaction system. The agent model — one agent per shard — makes cross-shard transactions rare enough that Brain does not justify the implementation cost.
 
@@ -131,25 +131,23 @@ Brain is **not** a replacement for a SQL database. If your application's structu
 
 Real agent applications use both. SQL holds the structured operational data; Brain holds the agent's cognitive state.
 
-## 13. Replication in v1
+## 13. Replication
 
-Replication is *intentionally deferred* from v1. Single-replica per shard means loss of a node's storage means loss of its spaces until restored from snapshot.
+Each shard has one replica. Single-replica per shard means loss of a node's storage means loss of its spaces until restored from snapshot.
 
-This is not a permanent design choice — it's a v1 simplification. Replication options range from synchronous WAL streaming (best durability, latency cost) to asynchronous follower replication (best performance, eventual durability). Each has design choices that warrant their own spec.
-
-For v1, the operational story for durability is:
+the operational story for durability is:
 
 - WAL provides crash safety on a single node.
 - Snapshots provide point-in-time backup.
 - Restore-from-snapshot recovers from node loss.
 
-This is acceptable for many use cases (research, internal tools, medium-criticality deployments). It is not acceptable for high-availability production. Replication is the v2 work.
+This is acceptable for many use cases (research, internal tools, medium-criticality deployments). It is not acceptable for high-availability production. The deployment model is a single node.
 
-## 14. Cross-version compatibility
+## 14. Deployment and storage admission
 
-Brain ships monolithic: each release pairs one server build with one wire version and one set of on-disk format versions. A client at any other wire version is rejected at handshake; an on-disk file at any other format version refuses to load. There is no compatibility window across versions, no version negotiation, and no upgrade-in-place across major releases.
+Deploy server and clients together. HELLO requires protocol version 1. Storage admission validates typed layout, integrity and ownership.
 
-There is no converter either: an off-version data directory is refused at open and nothing upgrades it, so a storage-format bump is a re-ingest rather than an upgrade step ([`../00_overview/03_versioning.md`](../00_overview/03_versioning.md) §4).
+Follow the [reset procedure](../00_overview/03_versioning.md#reset-procedure) when a stored encoding changes.
 
 ## 15. Fine-grained access control
 
@@ -183,7 +181,7 @@ The following are concrete anti-patterns Brain refuses, with the rationale for e
 | **Concatenate prior context as recall output** (ChatGPT-style "stuff the window") | Brain does not own inference. Concatenation is the agent's responsibility, not the database's. |
 | **Schema-aware only** (require a schema declaration to use the system) | The typed graph is the differentiator, but schemaless mode is the on-ramp. Forcing schema up-front pushes small agents toward simpler stores. |
 | **Write-back deferred WAL** (acknowledge before fsync, defer the durability barrier) | Violates WAL-before-ack. Non-negotiable; see [`07_wedges_and_roadmap.md`](07_wedges_and_roadmap.md) Wedge 3. |
-| **Multi-region active-active writes in v1** | Out of scope. Deferred to a later release if a customer needs it. |
+| **Multi-region active-active writes** | Out of scope. |
 | **Open-source plugin marketplace** (runtime-loadable extractors / retrievers) | Out of scope. Plugins are compile-time registered; the trust boundary stays at the binary. |
 | **Self-rebalancing across heterogeneous hardware** | Out of scope. Today's deployment assumes hash-shard with equal nodes; heterogeneous rebalancing is a major release away if it lands at all. |
 
@@ -247,7 +245,7 @@ Vector databases provide a `search(vector, k, filter) → top_k_with_metadata` A
 - Your application needs operations beyond vector search.
 - Examples: agent memory with decay, planning over remembered structure, causal reasoning, salience-aware ranking, space-scoped isolation.
 - Writes are continuous, single-item, latency-sensitive (an agent encoding observations as it processes turns).
-- You want Brain to own embedding so deduplication, model migration, and caching are first-class.
+- You want Brain to own embedding so deduplication and caching are first-class.
 
 ### The clearest test
 

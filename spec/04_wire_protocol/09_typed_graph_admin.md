@@ -2,7 +2,7 @@
 
 Request/response body schemas for the typed-graph "operation" opcodes — schema management (`0x0120–0x0126`), SUBSCRIBE event payloads carrying typed-graph deltas, the schema-optional / schemaless dispatch gate, query introspection (`0x0161–0x0162`), and admin operations (`0x0170–0x0172` and `0x0178`). These opcodes orchestrate the noun-frame surface defined in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
 
-Brain's wire protocol — 32-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the operation opcodes.
+Brain's wire protocol — 31-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the operation opcodes.
 
 Cross-references:
 - [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md) — entity / statement / relation noun frames.
@@ -44,7 +44,6 @@ original `server_request_id`, with `replayed=true` in the receipt. See
 pub struct SchemaUploadRequest {
     pub schema_document: String,       // DSL source text per §21
     pub dry_run: bool,                 // identical to SCHEMA_VALIDATE when true
-    pub allow_breaking: bool,          // false = reject if migration would be required
     pub act_as: Option<ActAs>,         // effective identity; the namespace checks bind to it
     pub scope: SchemaScope,            // WHERE the declarations land; always encoded
 }
@@ -71,9 +70,8 @@ case, and the reason the opt-in is explicit rather than inferred from
 Semantics:
 
 1. Parse `schema_document` per the §21 grammar. Syntax errors → `SCHEMA_INVALID` with line/column in `ErrorDetails`.
-2. Diff against current schema. If breaking changes are present and `allow_breaking = false`, return `SCHEMA_MIGRATION_REQUIRED`.
-3. If `dry_run`, return validation result without persisting.
-4. Otherwise commit the new schema version inside a redb transaction: writes to the `schemas` table, allocates a fresh `schema_version`, increments the registry, fires `SCHEMA_UPDATED` event (see §"SUBSCRIBE events" below).
+2. If `dry_run`, return validation result without persisting.
+3. Otherwise commit the new schema version inside a redb transaction: writes to the `schemas` table, allocates a fresh `schema_version`, increments the registry, fires `SCHEMA_UPDATED` event (see §"SUBSCRIBE events" below).
 
 <!-- Scope of the overlay, stated precisely so nobody reads more into it. -->
 **What `scope: Space` does and does not isolate.** The overlay covers every
@@ -104,7 +102,7 @@ undeclared and predicts the wrong next version. REPLACE and DROP carry it
 because a narrowing reaches exactly the declarations the named scope made:
 dropping at the base leaves every space's overlay standing, and dropping in a
 space leaves the tenant's base standing.
-5. Existing entities / statements / relations remain valid against the *old* schema version until a migration pass re-validates them. Migration policy is in [`../03_schema/`](../03_schema/00_purpose.md).
+Existing statements remain queryable. Requested classification is computed from the active schema.
 
 #### Response — `SchemaUploadResponse`
 
@@ -113,8 +111,6 @@ pub struct SchemaUploadResponse {
     pub namespace: String,             // the namespace the upload resolved to
     pub schema_version: u32,           // 0 if the upload was rejected
     pub validation_errors: Vec<SchemaValidationError>,
-    pub backward_compatible: bool,
-    pub migration_summary_blob: Vec<u8>,   // JSON-encoded migration summary; empty when there is none
 }
 
 pub struct SchemaValidationError {
@@ -131,12 +127,10 @@ Every schema response carries `namespace`, because under `act_as` the namespace 
 
 `SchemaValidationError` carries a stable `code` alongside the human `message`: the message is for an operator, the code is what a client branches on. The codes are the `ValidationErrorCode` set — `NamespaceMissing`, `NamespaceInvalidIdentifier`, `DuplicateDefinition`, `UnresolvedTypeRef`, `PredicateKindObjectMismatch`, `RelationCardinalitySymmetricInvalid`, `ExtractorMissingRequired`, `ExtractorDuplicateField`, `ExtractorInvalidConfig`, `AttributeUniqueOnRefType`, `DefaultIncompatibleWithType`, `NameInvalidIdentifier`, `NameTooLong`.
 
-The migration summary travels as an opaque JSON **blob** rather than a typed field set. It is diagnostic output for an operator, its shape follows the diff rather than a fixed schema, and freezing it into wire types would mean a protocol change every time the diff gains a category.
 
 #### Errors
 
 - `SCHEMA_INVALID` — parse or validation failure (severity ≥ 2 in any error).
-- `SCHEMA_MIGRATION_REQUIRED` — breaking change with `allow_breaking = false`.
 - `INVALID_ARGUMENT` — `schema_document` empty or > 1 MiB (per [`./07_error_handling.md`](./07_error_handling.md)).
 
 ### SCHEMA_GET (0x0121)
@@ -159,13 +153,10 @@ pub struct SchemaGetResponse {
     pub schema_version: u32,
     pub schema_document: String,       // the merged schema for this version, rendered back to DSL
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
 }
 ```
 
 `schema_document` is the merged schema for this version, rendered back to DSL from the stored AST — not the single document that produced it. `SCHEMA_UPLOAD` is additive, so any one upload is a fragment of what a version declares; rendering from the AST is what makes the returned document re-uploadable as a whole. If the AST holds something the DSL cannot express, the stored upload text is returned instead, and a version with neither is returned as the empty string.
-
-`validator_version` records which validator admitted the document, so a re-validation under a newer validator can be told apart from the original acceptance.
 
 #### Errors
 
@@ -179,7 +170,7 @@ pub struct SchemaGetResponse {
 pub struct SchemaListRequest {
     pub namespace: String,             // empty = the effective caller's own namespace
     pub limit: u32,                    // 1..=100
-    pub cursor: Vec<u8>,               // opaque keyset cursor
+    pub cursor: Vec<u8>,               // opaque keyset cursor, empty on the first page
     pub act_as: Option<ActAs>,
 }
 ```
@@ -198,14 +189,18 @@ pub struct SchemaListResponseFrame {
 pub struct SchemaListItem {
     pub schema_version: u32,
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
     pub has_source_text: bool,         // whether SCHEMA_GET can return verbatim DSL for this version
 }
 ```
 
 Stream contract: same as `ENTITY_LIST` ([`./08_typed_graph_frames.md`](./08_typed_graph_frames.md)) — streaming with EOS on the final frame, `is_final` mirroring the EOS flag.
 
-There is no per-version `change_summary`. A listing is an index, not a changelog: the summary a version carries is the migration blob on the upload that created it, and re-deriving a prose diff at list time would mean re-parsing every stored version on every page.
+
+The schema continuation comprises a one-byte base or overlay segment, the
+16-byte space ID, the little-endian `u32` schema revision and the exact
+namespace bytes. A foreign scope, truncated prefix or unknown segment is
+refused (`crates/brain-ops/src/handlers/schema.rs:432`). Start with an empty
+cursor after a coordinated reset.
 
 ### SCHEMA_VALIDATE (0x0123)
 
@@ -641,15 +636,6 @@ Clients use this to decide:
 The capability is **per-connection**; if a `SCHEMA_UPLOAD` commits mid-connection, existing connections continue with their original `schema_version` view (their `WELCOME`-bound snapshot) until reconnect.
 
 Reconnect after schema change is **client-driven**; the server does not push schema-version-bumped frames to existing connections (other than the `SCHEMA_UPDATED` SUBSCRIBE event, which clients may use as a reconnect signal).
-
-### Migration vs declaration
-
-`SCHEMA_UPLOAD` is used both for:
-
-- **Initial declaration** — transition from "no schema" to "schema declared". The state machine in §"The schema declaration trigger".
-- **Schema evolution** — issuing a new `schema_version` against an already-declared deployment.
-
-The wire shape is identical (`SchemaUploadRequest`). The server's behavior diverges only in (a) the migration summary the response carries and (b) whether `SCHEMA_UPDATED` event is emitted (always emitted for evolution; not emitted for initial declaration since no subscribers can have been waiting).
 
 ## Query introspection frames
 

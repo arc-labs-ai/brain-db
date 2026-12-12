@@ -344,7 +344,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             ExtractorId::from(1),
             "brain:entity_mentions".into(),
             ExtractorTarget::EntityOrStatement,
-            1,
             &[r"\b([A-Z]\.\s*[A-Z][a-z]+)\b".to_string()],
             0.7,
         )
@@ -371,7 +370,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         ExtractorId::from(3),
         "brain:llm_predicate".into(),
         ExtractorTarget::EntityOrStatement,
-        1,
         Arc::new(brain_llm::FixedResolver::new(
             llm_client as Arc<dyn LlmClient>,
         )),
@@ -397,7 +395,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         .with_embed_deps(EmbeddingDeps {
             hnsw: Arc::new(PLRwLock::new(
                 brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
+                    brain_index::entity_hnsw::EntityHnswParams::default(),
                 )
                 .unwrap(),
             )),
@@ -460,9 +458,6 @@ mod classifier {
         }
         fn name(&self) -> &str {
             "brain:classifier"
-        }
-        fn extractor_version(&self) -> u32 {
-            1
         }
         fn run<'a>(
             &'a self,

@@ -135,10 +135,6 @@ async fn rebuild_index_dispatches_each_target() {
         assert_eq!(report.entries, 0, "empty shard, target {target:?}");
     }
 
-    // The rebuild-ann alias resolves to the memory-HNSW target.
-    let report = handle.rebuild_hnsw().await.expect("rebuild-ann");
-    assert_eq!(report.entries, 0);
-
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await

@@ -95,7 +95,7 @@ fn empty_topology() -> Topology {
         routing: Arc::new(arc_swap::ArcSwap::from_pointee(
             RoutingTable::new(1, std::collections::HashMap::new()).expect("routing table"),
         )),
-        server_caps: Arc::new(ServerCapabilities::v1_default(
+        server_caps: Arc::new(ServerCapabilities::streaming_only(
             "brain-server/test",
             vec![AuthMethod::Token],
         )),
@@ -187,24 +187,15 @@ async fn invalid_header_is_rejected_without_payload() {
     bad_magic[0] ^= 1;
     // The u24 field tops out one byte below 16 MiB.
     let mut bad_magic_max_len = bad_magic;
-    bad_magic_max_len[16..19].copy_from_slice(&[0xff; 3]);
-    let mut bad_version = valid_header;
-    bad_version[4] = 0;
+    bad_magic_max_len[15..18].copy_from_slice(&[0xff; 3]);
     let mut bad_reserved = valid_header;
-    bad_reserved[19] = 1;
+    bad_reserved[18] = 1;
     let mut bad_crc = valid_header;
-    bad_crc[8] ^= 1;
+    bad_crc[7] ^= 1;
 
     for (header, error) in [
         (bad_magic, ProtocolError::BadMagic),
         (bad_magic_max_len, ProtocolError::BadMagic),
-        (
-            bad_version,
-            ProtocolError::BadVersion {
-                got: 0,
-                expected: brain_protocol::VERSION,
-            },
-        ),
         (bad_reserved, ProtocolError::ReservedFieldNonZero),
         (bad_crc, ProtocolError::BadHeaderCrc),
     ] {
@@ -213,6 +204,15 @@ async fn invalid_header_is_rejected_without_payload() {
     }
 
     server.stop().await;
+}
+
+#[test]
+fn truncated_header_is_refused() {
+    let encoded = Frame::new(Opcode::Ping.as_u16(), 0, 0, Vec::new()).encode();
+    assert!(matches!(
+        Frame::decode(&encoded[..HEADER_SIZE - 1]),
+        Err(ProtocolError::Truncated { .. })
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,10 +422,7 @@ async fn hello_client_id_over_256_bytes_is_refused_and_closed() {
         else {
             panic!("expected an error response");
         };
-        assert_eq!(
-            error.code,
-            ErrorCodeWire::from(ErrorCode::MalformedPayload) as u16
-        );
+        assert_eq!(error.code, ErrorCodeWire::from(ErrorCode::MalformedPayload));
         assert_eq!(client.read(&mut [0; 1]).await.expect("read EOF"), 0);
     })
     .await
@@ -852,10 +849,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     )
     .await;
     let frame = cancellation_reply(&mut client, 11, Opcode::Error).await;
-    assert_wire_error(
-        &frame,
-        ErrorCodeWire::from(ErrorCode::StreamLimitExceeded) as u16,
-    );
+    assert_wire_error(&frame, ErrorCodeWire::from(ErrorCode::StreamLimitExceeded));
     dispatcher.write.release.add_permits(1);
     let frame = cancellation_reply(&mut client, 1, Opcode::EncodeResp).await;
     let ResponseBody::Encode(write) = ResponseBody::decode(
@@ -875,7 +869,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         cancel_target(&mut client, 9, 7).await;
         let frame = cancellation_reply(&mut client, 7, Opcode::Error).await;
         assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
-        assert_wire_error(&frame, ErrorCodeWire::from(ErrorCode::Cancelled) as u16);
+        assert_wire_error(&frame, ErrorCodeWire::from(ErrorCode::Cancelled));
         assert_cancel_ack(&mut client, 9, 7).await;
     })
     .await
@@ -1043,7 +1037,7 @@ async fn cancellation_reply(client: &mut TcpStream, stream_id: u32, opcode: Opco
     frame
 }
 
-fn assert_wire_error(frame: &Frame, expected: u16) {
+fn assert_wire_error(frame: &Frame, expected: ErrorCodeWire) {
     let ResponseBody::Error(error) = ResponseBody::decode(
         Opcode::Error,
         support_harness::operation_response(&frame.payload),
@@ -1067,13 +1061,8 @@ async fn assert_cancel_ack(client: &mut TcpStream, stream_id: u32, target_stream
 fn hello_frame(client_id: String) -> Frame {
     let hello = RequestBody::Hello(HelloPayload {
         client_id,
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     });
     Frame::new(Opcode::Hello.as_u16(), 0, 0, hello.encode())
 }
@@ -1112,7 +1101,7 @@ async fn assert_header_refused(client: &mut TcpStream, header: &[u8], message: &
         else {
             panic!("expected an error response");
         };
-        assert_eq!(error.code, ErrorCodeWire::from(ErrorCode::BadFrame) as u16);
+        assert_eq!(error.code, ErrorCodeWire::from(ErrorCode::BadFrame));
         assert_eq!(error.message, message);
         assert_eq!(client.read(&mut [0; 1]).await.expect("read EOF"), 0);
     })

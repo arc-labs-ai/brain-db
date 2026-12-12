@@ -208,7 +208,7 @@ fn first_row_and_exact_receipt_persist_with_current_initializing_attestation() {
     let table = txn.open_table(RECEIPTS).unwrap();
     let stored = table.get(&[4; 16]).unwrap().unwrap();
     receipt.require_exact(stored.value()).unwrap();
-    assert_eq!(stored.value().len(), 106);
+    assert_eq!(stored.value().len(), 105);
     drop(stored);
     drop(table);
     drop(txn);
@@ -226,7 +226,7 @@ fn first_row_and_exact_receipt_persist_with_current_initializing_attestation() {
     assert!(!fixture.paths.root().exists());
 
     let bytes = receipt.to_bytes();
-    for length in [0, 48, 105] {
+    for length in [0, 48, bytes.len() - 1] {
         assert!(matches!(
             receipt.require_exact(&bytes[..length]),
             Err(SpaceRegistrationError::ReceiptFormat)
@@ -238,13 +238,7 @@ fn first_row_and_exact_receipt_persist_with_current_initializing_attestation() {
         receipt.require_exact(&longer),
         Err(SpaceRegistrationError::ReceiptFormat)
     ));
-    let mut foreign = bytes;
-    foreign[0] = 2;
-    assert!(matches!(
-        receipt.require_exact(&foreign),
-        Err(SpaceRegistrationError::ReceiptFormat)
-    ));
-    for index in [1, 2, 18, 34, 50, 66, 98] {
+    for index in [0, 1, 17, 33, 49, 65, 97] {
         let mut changed = bytes;
         changed[index] ^= 1;
         assert!(matches!(
@@ -530,7 +524,7 @@ fn canonical_digest_is_exact_domain_separated_and_uses_the_native_aggregate_byte
     expected.update(b"ab");
     expected.update(&[0]);
     assert_eq!(none, *expected.finalize().as_bytes());
-    // No separate legacy 1MiB metadata/4KiB label cap is introduced.
+    // The limit applies to the aggregate registration input.
     assert!(
         fixture
             .request(&"x".repeat(4097), Some(vec![0; 1024 * 1024 + 1]))

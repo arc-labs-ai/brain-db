@@ -112,6 +112,29 @@ fn schema_replay_applies_an_uncommitted_record_once_at_boot() {
 }
 
 #[test]
+fn schema_replay_refuses_a_truncated_body_before_applying() {
+    let fixture = Fixture::new();
+    let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+    drop(seed_fixture_target(&fixture, &encode));
+    let complete = record(&fixture, &encode);
+    let truncated = SpaceSchemaPayload::new(
+        complete.identity(),
+        complete.local_namespace(),
+        complete.request_id(),
+        complete.at_unix_nanos(),
+        complete.body()[..complete.body().len() - 1].to_vec(),
+    )
+    .unwrap();
+    let baseline = declared(&fixture);
+
+    assert!(matches!(
+        replay(&fixture, None, SCHEMA_LSN, &truncated),
+        Err(MetadataSinkError::Corruption(_))
+    ));
+    assert_eq!(declared(&fixture), baseline);
+}
+
+#[test]
 fn schema_replay_conflicting_repeat_is_corruption() {
     let fixture = Fixture::new();
     let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);

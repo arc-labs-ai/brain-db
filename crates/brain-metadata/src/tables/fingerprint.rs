@@ -24,14 +24,7 @@
 //! re-created subject mints fresh material and no digest written before an
 //! erasure can collide with one written after it.
 //!
-//! ## Which of these two tables is a sealed table
-//!
-//! [`DEDUP_MAC_KEYS_TABLE`] is: its values are `MemoryPayload` ciphertext,
-//! so it belongs in the format-stamp gate's set of sealed tables and
-//! [`holds_sealed_dedup_keys`] is what the gate asks.
-//! [`FINGERPRINTS_TABLE`] is not: its keys are keyed digests and its values
-//! are a memory id and a timestamp in the clear. Nothing opens a digest, so
-//! a change to the authenticated encoding cannot make that table unreadable.
+//! The MAC-key table stores sealed keys. The fingerprint table stores keyed digests.
 //!
 //! ## Key
 //!
@@ -106,7 +99,7 @@ pub const DEDUP_MAC_KEY_LEN: usize = brain_crypto::DATA_KEY_LEN;
 /// The row class the MAC key's associated data carries. A dedup key does not
 /// open as a memory's text, bundle or embedding, and none of those opens as
 /// a dedup key.
-const DEDUP_MAC_KEY_PURPOSE: &str = "brain:dedup-mac-key:v1";
+const DEDUP_MAC_KEY_PURPOSE: &str = "brain:dedup-mac-key";
 
 /// What can go wrong reaching a partition's MAC key.
 ///
@@ -474,39 +467,6 @@ pub fn remove_dedup_mac_key(
         .map_err(|e| DedupKeyError::Storage(e.to_string()))?
         .is_some();
     Ok(removed)
-}
-
-/// Whether this store holds a sealed dedup MAC key.
-///
-/// The format-stamp gate ORs this in with the other sealed tables, and it is
-/// a clause of its own rather than a detail of theirs: a store whose only
-/// sealed payload is a dedup key — every memory in it hard-forgotten, which
-/// drops the texts and keeps the keys — would otherwise be stamped at the
-/// current binding and then fail per row.
-///
-/// Both `MemoryPayload` variants count: a space-sealed key is bound to the
-/// same authenticated encoding as a subject-sealed one.
-///
-/// # Errors
-/// [`crate::storage_version::SchemaError`] on a redb failure.
-pub fn holds_sealed_dedup_keys(
-    db: &redb::Database,
-) -> Result<bool, crate::storage_version::SchemaError> {
-    use redb::ReadableDatabase;
-
-    let rtxn = db.begin_read()?;
-    match rtxn.open_table(DEDUP_MAC_KEYS_TABLE) {
-        Ok(t) => {
-            if let Some(entry) = t.iter()?.next() {
-                match entry?.1.value() {
-                    MemoryPayload::Subject(_) | MemoryPayload::Space(_) => return Ok(true),
-                }
-            }
-            Ok(false)
-        }
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 #[cfg(test)]
@@ -892,24 +852,6 @@ mod tests {
             dedup_mac(&rtxn, Some(&keys), NS, space(1), Some(subject(2)))
                 .unwrap()
                 .is_some()
-        );
-    }
-
-    #[test]
-    fn the_gate_sees_a_store_whose_only_seal_is_a_dedup_key() {
-        let (_dir, db) = fresh_db();
-        let keys = keys();
-
-        assert!(!holds_sealed_dedup_keys(&db).unwrap());
-        {
-            let wtxn = db.begin_write().unwrap();
-            ensure_dedup_mac(&wtxn, Some(&keys), NS, space(1), Some(subject(1))).unwrap();
-            wtxn.commit().unwrap();
-        }
-        assert!(
-            holds_sealed_dedup_keys(&db).unwrap(),
-            "the format-stamp gate must refuse a store sealed under an older binding \
-             even when a dedup key is the only seal in it",
         );
     }
 

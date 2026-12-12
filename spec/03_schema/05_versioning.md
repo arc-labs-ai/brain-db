@@ -4,8 +4,7 @@ How `SCHEMA_UPLOAD` merges declarations into a namespace's active
 state, increments the namespace's version when something changes,
 persists the parsed document, and exposes the active version for
 downstream validation. Also covers the destructive `SCHEMA_REPLACE`
-opcode (§9 below). **Migration plan computation is explicitly out of
-scope for v1.**
+opcode (§9 below).
 
 Cross-references:
 - [`./04_namespaces.md`](./04_namespaces.md) §4 — per-namespace
@@ -62,7 +61,7 @@ item:
 
 | Outcome | Predicate | Effect |
 |---|---|---|
-| **Match** | byte-equal constraints with the active row | idempotent no-op; the row keeps its existing version stamp |
+| **Match** | byte-equal constraints with the active row | idempotent no-op; the row retains its schema revision |
 | **Insert** | no prior declaration in the namespace | adds the row at `new_version = current + 1` |
 | **Conflict** | prior declaration exists with **incompatible constraints** | upload aborts with `SchemaConflict { kind, name, namespace, conflict }`; nothing commits |
 
@@ -79,7 +78,7 @@ rejects; never half-merges.
 | Predicate | `kind_constraint`, `object_type_constraint_byte`, `description`, `is_stateful` |
 | Relation type | `cardinality`, `is_symmetric`, `description` (`from` / `to` entity-type ids re-resolve at apply time; divergent type names trip there) |
 | Extractor | `kind` byte (pattern / classifier / llm); the encoded `ExtractorDef` blob is compared at apply time |
-| Entity type | the stored `schema_blob` (empty in v1, so the check is "no prior non-empty blob"). Scoped like every other declaration — see §1c |
+| Entity type | the stored `schema_blob` (empty, so the check is "no prior non-empty blob"). Scoped like every other declaration — see §1c |
 
 ### Idempotent re-upload
 
@@ -103,8 +102,7 @@ already exists in the registry with `SchemaOrigin::ImplicitFromWrite`
 (interned by a prior `STATEMENT_CREATE` / `RELATION_CREATE`), the
 existing id is **preserved** and its origin flips to
 `SchemaDeclared { version: new_version }`. This is the merge path
-for the open-vocabulary writes that landed before the schema. See
-§3.5 below for the post-commit flagging sweep that follows.
+for the open-vocabulary writes that landed before the schema.
 
 ## 1b. `SchemaConflict` error shape
 
@@ -161,7 +159,6 @@ pub struct SchemaVersionRow {
     pub uploaded_at_unix_nanos: u64,
     pub source: Vec<u8>,                  // serde_json::to_vec(&Schema)
     pub source_text: Option<String>,      // original DSL text if uploaded as such
-    pub validator_version: u32,           // bump when validator changes shape
 }
 ```
 
@@ -173,7 +170,6 @@ through the validator (e.g., re-validate under a newer validator version).
 The row carries no `space` field: the scope the document was uploaded at lives
 in the key, which is what keeps two spaces from overwriting each other's
 active pointer while their registries stay correctly separate.
-`VALIDATOR_VERSION` is 1.
 
 ### 2.2 `SCHEMA_ACTIVE_VERSIONS_TABLE`
 
@@ -197,41 +193,12 @@ at 7. `schema_active(rtxn, ns, space)` reads this directly; no scan.
 version (the field reflects "the version that first registered
 this definition", not "the current namespace version").
 
-## 3. Validator-level diff (no migration plan)
+## 3. Declaration validation
 
-The v1 validator runs **structural checks only** — it doesn't
-diff against the prior version of the same namespace.
+Admission parses and validates the typed schema document. The committed
+revision defines the vocabulary for subsequent writes.
 
-Operations that would require migration semantics:
-
-- Removing an entity type that has live entities.
-- Changing an attribute's type.
-- Removing or renaming a predicate.
-- Tightening cardinality on an existing relation type.
-
-These are all **silently allowed** (since Brain has no prior
-deployments to break). Live rows pointing to removed types remain
-queryable via their typed id; the type registry simply no longer
-has an active definition row.
-
-Diff-time enforcement is **explicitly deferred** under Brain's
-no-migration directive, rather than partially implemented.
-
-#### 3.0a Action vocabulary (deferred to v1.1+)
-
-When migration-plan computation lands, each per-type difference between the old and new namespace versions is reconciled via one of three caller-selected actions:
-
-| Action | Effect on existing rows |
-|---|---|
-| **re-extract** | A worker re-runs the matching extractor over the source memory; the new statement supersedes the old (`STATEMENT_SUPERSEDE`). |
-| **keep** | The old row stays as-is. Reads still return it. The new active schema does not apply retroactively. |
-| **tombstone** | The old row is marked tombstoned with reason `SchemaInvalidation`. |
-
-Default is `re-extract`. This vocabulary is documented here as the target shape; the v1 implementation only ships the flagging sweep (§3.5) — picking and executing an action against flagged rows is a v1.1+ admin tool.
-
-Embedding-model evolution (when the operator swaps in new BGE weights) is a separate concern — see [`../07_embedding/06_migration.md`](../07_embedding/06_migration.md) for the migration flow — which is specified and **not built**.
-
-### 3.5 Adoption of implicit definitions + flagging sweep
+### 3.5 Adoption of implicit definitions
 
 When a `SCHEMA_UPLOAD` declares a predicate or relation-type
 qname that already exists in the registry with
@@ -249,36 +216,9 @@ qname that already exists in the registry with
   that id. Previously written rows are not retroactively
   validated.
 
-After the upload commit, a one-pass **flagging sweep** runs over
-the namespace's `statements` and `relations` tables:
-
-- Rows whose `predicate` (statements) or `relation_type`
-  (relations) is **not present** in the new active schema gain the
-  `OUTSIDE_ACTIVE_SCHEMA` flag bit. Reads still return the rows
-  normally; admin tools surface the flag for cleanup decisions.
-- Rows whose definition is present clear the flag if previously
-  set (e.g. a later upload re-introduced a previously-removed
-  type).
-
-The sweep is **single-pass per namespace** and runs inside the
-post-commit worker, not the upload transaction itself — keeping
-the upload commit latency bounded.
-
-### 3.5a Post-commit flag sweep
-
-The schema-flag transition is committed atomically with the
-`SCHEMA_UPLOAD` write transaction — predicate / relation-type origin tags
-flip from `ImplicitFromWrite` to `SchemaDeclared` inside the same wtxn
-that bumps the namespace version. The **flag sweep** that re-evaluates
-pending statements / relations against the new active schema runs as a
-post-commit worker (see [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)).
-
-The split matters for two reasons:
-
-1. The upload commit completes the moment the schema is "real" — concurrent reads see the new active version immediately.
-2. The flag re-evaluation can take time proportional to namespace row count; running it inside the upload txn would block the wire-level ack on a long scan.
-
-The worker is idempotent on re-runs (the flag set is derived purely from the row's `predicate` / `relation_type` and the active schema), so a crash + restart between commit and sweep completion just re-sweeps next tick.
+When requested, statement classification checks the predicate against the
+active schema at read time. Statements retain their query behavior and
+their extraction schema revision.
 
 ## 4. Built-in versions
 
@@ -399,8 +339,7 @@ What is **not** dropped:
   would orphan the live entity rows holding its interned id.
 - **Existing statements / relations rows.** Rows that referenced a
   now-dropped predicate / relation_type remain in storage. Reads
-  still return them; the post-upload flag sweep (§3.5) marks them
-  `OUTSIDE_ACTIVE_SCHEMA`.
+  still return them. Statement classification checks the active predicate set.
 
 ### Confirmation flag
 
@@ -451,8 +390,7 @@ no drop path (§1c) and are never removed.
    leave those rows as orphans.
 4. Remove the declared row from the typed-graph tables, narrow the document
    (the removed item is dropped so the re-apply can't re-create it), re-validate,
-   and upload it as a new version — then a post-commit `OUTSIDE_ACTIVE_SCHEMA`
-   flag sweep re-marks statements on the dropped declaration stale.
+   and commit the next schema revision. Statement classification uses that revision on read.
 5. **Re-validation failure is a refusal, not a fault.** Dropping a predicate
    that a relation type still references leaves the narrowed document invalid.
    That answers `dropped = false` with the validator's findings in

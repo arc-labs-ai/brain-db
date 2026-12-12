@@ -1,6 +1,6 @@
 # 11. Extractors
 
-> **TL;DR.** Three-tier pipeline that derives Entities, Statements, and Relations from Memories. **Extractors are always wired** — every shard runs them on every ENCODE regardless of whether a user schema is declared. All three tiers run **asynchronously** in the per-shard extractor worker — ENCODE enqueues the memory and acknowledges, then the worker runs pattern (regex, tens of microseconds, free) → classifier (pinned model, milliseconds, cheap) → LLM (cached, hundreds of milliseconds to seconds, dollar-significant) over it, with per-call cost accounting, schema-validated output, and a per-call cache keyed on five components — `(input_hash, extractor_id, extractor_version, model_id, credential_scope)`. Spend is **tracked, never rationed** — the key is the tenant's. A failing memory retries under a bounded, widening budget and then gives up with a durable terminal audit row rather than retrying forever. No extractor output exists when ENCODE returns. Persistence is **per-entity gated**: an extracted entity / statement / relation whose type exists in some active schema namespace is persisted; one whose type is undeclared is silently dropped (extraction is best-effort). All three tiers are always-on (no per-tier enable flag — extraction is architectural, like the embedder); a tier that fails to load at shard spawn → `ShardError::ExtractorInitFailed`. All tiers are required to be idempotent. Built-in extractors ship for common entity types, temporal expressions, and basic relations.
+> **TL;DR.** Three-tier pipeline that derives Entities, Statements, and Relations from Memories. **Extractors are always wired** — every shard runs them on every ENCODE regardless of whether a user schema is declared. All three tiers run **asynchronously** in the per-shard extractor worker — ENCODE enqueues the memory and acknowledges, then the worker runs pattern (regex, tens of microseconds, free) → classifier (pinned model, milliseconds, cheap) → LLM (cached, hundreds of milliseconds to seconds, dollar-significant) over it, with per-call cost accounting, schema-validated output, and a per-call cache keyed on four components — `(input_hash, extractor_id, model_id, credential_scope)`. Spend is **tracked, never rationed** — the key is the tenant's. A failing memory retries under a bounded, widening budget and then gives up with a durable terminal audit row rather than retrying forever. No extractor output exists when ENCODE returns. Persistence is **per-entity gated**: an extracted entity / statement / relation whose type exists in some active schema namespace is persisted; one whose type is undeclared is silently dropped (extraction is best-effort). All three tiers are always-on (no per-tier enable flag — extraction is architectural, like the embedder); a tier that fails to load at shard spawn → `ShardError::ExtractorInitFailed`. All tiers are required to be idempotent. Built-in extractors ship for common entity types, temporal expressions, and basic relations.
 
 ## Status
 
@@ -135,13 +135,13 @@ The per-stage report — `StageOutcome::Failed` with a reason on the `StageCompl
 
 ### Cache isolation
 
-The LLM response cache is keyed by `(input_hash, extractor_id, extractor_version, model)`, a tuple with no tenant component. Sharing a row across credentials means one tenant's key pays for a completion another tenant then gets free. A **credential scope** therefore enters the cache key, derived from the namespace that registered the credential — never from the key itself, which is hashed into persisted rows and shown in diagnostics.
+The LLM response cache is keyed by `(input_hash, extractor_id, model)`, a tuple with no tenant component. Sharing a row across credentials means one tenant's key pays for a completion another tenant then gets free. A **credential scope** therefore enters the cache key, derived from the namespace that registered the credential — never from the key itself, which is hashed into persisted rows and shown in diagnostics.
 
 It is **never derived from key material**, and under this invariant it could not be: no key material exists in the process to derive it from. The scope is hashed into persisted rows and surfaces in diagnostics, so even if a key were available it would be the wrong input — the rule and the structure agree, which is what makes it hold.
 
 The scope is placed **last** in the key so the TTL sweeper can still resolve a hint back to a prefix range.
 
-There is no cache migration. A cache file written before per-namespace credentials is **refused, not adopted**: its rows cannot say which credential paid for them, so serving them is exactly the cross-tenant reuse the scope exists to prevent.
+The cache reader requires a credential-scoped key for every entry.
 
 ## Purpose
 
@@ -195,7 +195,7 @@ Limitations: regex is brittle. Can't handle paraphrase, declension, or semantic 
 define extractor reporting_lines {
     kind: classifier
     target: relation reports_to
-    model: "brain-reporting-line-classifier-v3"
+    model: "brain-reporting-line-classifier"
     feature_extraction: builtin     # builtin | custom_function_id
     confidence_threshold: 0.8
     trigger: on encode where memory.text matches ".*report.*to.*|.*manager.*"
@@ -245,7 +245,7 @@ LLM semantics:
 - The LLM is called via a pluggable backend: API (Anthropic, OpenAI) or local (llama.cpp, vLLM).
 - Output must validate against the declared JSON schema. If it doesn't, retry once (with the validation error in the prompt). If still invalid, drop and log.
 - Output is parsed into Entities/Statements/Relations per the target declaration.
-- Result is cached by `(input_hash, extractor_version, model_version)`.
+- Result is cached by `(input_hash, model_version)`.
 
 Cost: dollar-significant, and **tracked rather than capped**. Brain is BYOK — the key that pays belongs to the tenant — so no figure refuses a call. Each call's actual cost is priced from the provider's reported token usage and recorded on the memory's audit row; see [`./01_extractor_tiers.md`](./01_extractor_tiers.md) §22 for the rate table, the two durable spend stores, and the `cost_budget:` field the grammar accepts but nothing enforces.
 
@@ -263,13 +263,12 @@ All three extractor kinds are required to be idempotent under their declared inp
 fn extract(memory: &Memory, extractor: &Extractor) -> ExtractionResult
 ```
 
-Inputs: `(memory.id, memory.text_hash, extractor.id, extractor.version, schema.version)`.
+Inputs: `(memory.id, memory.text_hash, extractor.id, schema.version)`.
 
 Outputs: the same set of Entities, Statements, Relations, with identical IDs (if the resolution paths are deterministic).
 
 Brain uses this to support:
 - Replay: re-run an extractor over a memory; if anything is missing, fill in.
-- Migration: re-run a new extractor version; results compared to old; supersession applied.
 
 For LLM extractors, idempotency is enforced via cache. If the cache is dropped or expired, the LLM may produce a slightly different output, which is treated as supersession.
 
@@ -282,7 +281,6 @@ struct ExtractionAudit {
     id: AuditId,
     memory_id: MemoryId,
     extractor_id: ExtractorId,
-    extractor_version: u32,
     schema_version: u32,
     started_at: u64,
     completed_at: u64,
@@ -315,7 +313,6 @@ What *is* bounded is work, not money: a memory whose extraction keeps failing wa
 trigger: on encode where memory.kind = episodic
 trigger: on encode where memory.text matches ".*meeting.*"
 trigger: on demand                    # not triggered by writes; user invokes
-trigger: on schema_change             # run on schema upgrades for migration
 trigger: periodic at "0 0 * * *"      # cron, for batch jobs
 ```
 
@@ -325,9 +322,9 @@ Multiple triggers per extractor are AND-ed. Brain evaluates them in the worker l
 
 1. **Declared**: schema uploaded; extractor registered.
 2. **Active**: triggers fire; extractor runs.
-3. **Updated**: schema reuploaded with modified extractor (e.g., new prompt). Version bumps. Old outputs flagged stale. Migration plan generated.
+3. **Updated**: a schema revision can change an extractor definition for subsequent runs.
 4. **Disabled**: extractor set inactive in schema. Stops running. Existing outputs retained.
-5. **Removed**: extractor deleted from schema. Outputs retained or tombstoned per migration plan.
+5. **Removed**: extraction stops for a declaration outside the active schema.
 
 ## Built-in extractors
 

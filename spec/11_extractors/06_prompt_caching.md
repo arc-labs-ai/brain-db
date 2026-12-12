@@ -129,6 +129,6 @@ and the audit rows' cache counters are where the change shows up.
 
 ## Plays well with Brain cache
 
-Brain's own `llm_cache.redb` (see [`./05_idempotency.md`](./05_idempotency.md)) is upstream of provider-side prompt caching. The local cache short-circuits the entire LLM call on a hit against its **five**-component key — `(input_hash, extractor_id, extractor_version, model_id, credential_scope)` — with no provider call at all. Provider-side prompt caching kicks in only when the local cache misses but the prompt prefix is still warm at the provider.
+Brain's own `llm_cache.redb` (see [`./05_idempotency.md`](./05_idempotency.md)) is upstream of provider-side prompt caching. The local cache short-circuits the entire LLM call on a hit against its **four**-component key — `(input_hash, extractor_id, model_id, credential_scope)` — with no provider call at all. Provider-side prompt caching kicks in only when the local cache misses but the prompt prefix is still warm at the provider.
 
 The two caches are complementary: the local one handles exact-replay idempotency; the provider one handles repeated-prefix amortisation.

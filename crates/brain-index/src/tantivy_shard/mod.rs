@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use tantivy::schema::{Schema, FAST, INDEXED, STORED, STRING, TEXT};
@@ -29,71 +29,10 @@ pub use tokenizer::{
     BRAIN_TOKENIZER_NAME,
 };
 
-const PROBES: &[&str] = &[
-    // Word inflections are stemmed in the active language.
-    "running runners jumped",
-    // Case folding applies to Unicode letters.
-    "MiXeD ÄÖÜ",
-    // Decomposed accents are normalized to NFC before tokenization.
-    "cafe\u{301}",
-    // URLs remain whole terms, including their path and query.
-    "https://example.com/path?q=running",
-    // Ticket IDs and dotted or underscored identifiers remain whole terms.
-    "ACME-1247 brain_storage module.fn",
-    // Punctuation separates ordinary words.
-    "hello,world! isn't",
-    // Digits survive in numeric and alphanumeric runs.
-    "12345 abc123",
-    // Unsegmented CJK runs emit overlapping character bigrams.
-    "中文搜索",
-    // Stop words remain indexed.
-    "the and or",
-];
-
-/// Fingerprint of the indexed form: both schemas' field shape, the
-/// analyzer's registered name, and the terms the analyzer actually emits.
-/// Stamped on `IndexMeta::payload` and compared on open; a mismatch means
-/// the index holds terms this build cannot query, so it must be rebuilt.
-#[must_use]
-pub fn indexed_form_fingerprint() -> &'static str {
-    static FINGERPRINT: OnceLock<String> = OnceLock::new();
-    FINGERPRINT.get_or_init(|| {
-        let terms: Vec<String> = PROBES
-            .iter()
-            .map(|probe| lexical_terms(probe).join("\0"))
-            .collect();
-        fingerprint_inputs(&memory_text_schema(), &statements_schema(), &terms)
-    })
-}
-
-fn fingerprint_inputs(memory: &Schema, statements: &Schema, terms: &[String]) -> String {
-    let memory = serde_json::to_string(memory).expect("invariant: memory schema always serialises");
-    let statements =
-        serde_json::to_string(statements).expect("invariant: statements schema always serialises");
-    let terms = serde_json::to_string(terms).expect("invariant: analyzer terms always serialise");
-    let mut hasher = blake3::Hasher::new();
-    // Domain tags and NUL separators keep the JSON inputs and tokenizer name distinct.
-    for (tag, value) in [
-        ("memory-schema", memory.as_str()),
-        ("statements-schema", statements.as_str()),
-        ("tokenizer-name", BRAIN_TOKENIZER_NAME),
-        ("analyzer-terms", terms.as_str()),
-    ] {
-        hasher.update(tag.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(value.as_bytes());
-        hasher.update(b"\0");
-    }
-    hasher.finalize().to_hex()[..16].to_string()
-}
-
-/// Suffix for the scratch directory the rebuild worker builds the new
-/// index into before the atomic swap (`<live>.rebuild`). Public so the
-/// rebuild worker and the crash-recovery path agree on one spelling.
+/// Suffix for the directory holding the replacement index during a rebuild.
 pub const REBUILD_SUFFIX: &str = ".rebuild";
-/// Suffix for the previous live index, renamed aside during the swap
-/// (`<live>.old`) so a crash mid-swap can fall back to it.
-pub const OLD_SUFFIX: &str = ".old";
+/// Suffix for the directory holding the live index during a rebuild swap.
+pub const BACKUP_SUFFIX: &str = ".backup";
 
 /// Scope tag carried alongside each [`IndexHandle`] so retrievers
 /// can dispatch without an extra lookup.
@@ -245,7 +184,7 @@ pub struct SpaceLexicalStartup {
 /// Per-index readiness reported by [`SpaceLexical::open`].
 #[derive(Debug)]
 pub enum IndexStatus {
-    /// Index opened cleanly; indexed form and language match.
+    /// The committed index uses the expected schema and stemming language.
     Ready,
     /// Caller must rebuild before reads are valid.
     NeedsRebuild { reason: RebuildReason },
@@ -260,16 +199,13 @@ pub enum RebuildReason {
     /// "rebuild me from this space's rows", never "this space has no
     /// documents". Reporting it `Ready` would leave a space holding rows and
     /// an empty index, with nothing scheduled to notice. For a space that
-    /// genuinely holds no rows the rebuild reads nothing and costs a stamped,
+    /// genuinely holds no rows the rebuild reads nothing and costs a committed,
     /// empty index — which is the state the open path could not otherwise produce.
     FreshDirectory,
     /// The directory existed but tantivy could not open it.
     OpenFailed(String),
-    /// `meta.json` payload mismatched [`indexed_form_fingerprint`].
-    IndexedFormMismatch {
-        found: String,
-        expected: &'static str,
-    },
+    /// The index schema differs from the schema for this lexical scope.
+    SchemaMismatch,
     /// The index holds terms stemmed in a different language than this
     /// process queries with.
     LexicalLanguageMismatch {
@@ -404,8 +340,8 @@ pub fn statements_schema() -> Schema {
 /// JSON payload written into the tantivy `IndexMeta::payload` field
 /// by the indexer worker on first commit. The open path only reads it.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrainSchemaPayload {
-    pub indexed_form: String,
     /// Stemming language whose terms this index holds, from
     /// [`active_lexical_language`].
     /// An index built under one language answers queries stemmed by another
@@ -502,10 +438,7 @@ fn open_present(dir: &Path, schema: Schema) -> Option<(Index, IndexStatus)> {
         return None;
     }
     Some(match Index::open_in_dir(dir) {
-        Ok(index) => {
-            let status = inspect_payload(&index);
-            (index, status)
-        }
+        Ok(index) => inspect_opened_index(index, schema),
         Err(err) => (
             Index::create_in_ram(schema),
             IndexStatus::NeedsRebuild {
@@ -521,15 +454,15 @@ fn open_present(dir: &Path, schema: Schema) -> Option<(Index, IndexStatus)> {
 /// are allowed.
 fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), OpenError> {
     // Crash recovery: the rebuild worker swaps a freshly-built index over
-    // the live directory with two non-atomic renames (live→`.old`, then
+    // the live directory with two non-atomic renames (live→`.backup`, then
     // `.rebuild`→live). A crash between them leaves the live directory
-    // absent while a complete replacement sits in `.rebuild` (or the prior
-    // data in `.old`). Reconcile *before* the create-or-open decision below,
+    // absent while a complete replacement sits in `.rebuild` (or the backed-up
+    // data in `.backup`). Reconcile *before* the create-or-open decision below,
     // otherwise this open would mistake the missing live dir for a fresh
     // shard and create an empty index — silently discarding the completed
     // rebuild (invariant #7). This is a no-op unless a leftover swap dir is
     // present.
-    recover_interrupted_swap(dir).map_err(|source| OpenError::Mkdir {
+    recover_interrupted_swap(dir, &schema).map_err(|source| OpenError::Mkdir {
         path: dir.to_path_buf(),
         source,
     })?;
@@ -539,11 +472,7 @@ fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), Op
         source,
     })?;
 
-    // A bare mkdir leaves the directory
-    // empty, and an empty directory has no index to open. `meta.json` decides
-    // only whether tantivy can open this directory; whether the index inside
-    // it was ever committed against is the payload stamp's answer, in
-    // `inspect_payload` below.
+    // Tantivy creates metadata before any documents are committed.
     let needs_create = !dir.join("meta.json").exists();
 
     if needs_create {
@@ -558,7 +487,7 @@ fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), Op
 
     match Index::open_in_dir(dir) {
         Ok(index) => {
-            let status = inspect_payload(&index);
+            let (index, status) = inspect_opened_index(index, schema);
             Ok((index, status))
         }
         Err(err) => {
@@ -586,38 +515,35 @@ fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), Op
 /// index directory.
 ///
 /// The rebuild worker replaces `live` with two non-atomic renames:
-/// `live`→`<live>.old`, then `<live>.rebuild`→`live`, then it removes
-/// `<live>.old`. A crash anywhere in that sequence can leave the `live`
+/// `live`→`<live>.backup`, then `<live>.rebuild`→`live`, then it removes
+/// `<live>.backup`. A crash anywhere in that sequence can leave the `live`
 /// directory missing (or present-but-empty) with the real data stranded
 /// in a sibling. This resolves that state deterministically to the
 /// newest *complete* index:
 ///
 /// - If `live` is not a completed index and `<live>.rebuild` is complete,
 ///   promote `.rebuild` → `live` (the swap had reached the point where the
-///   new index was fully committed).
-/// - Else if `live` is not complete and `<live>.old` is complete, restore
-///   `.old` → `live` (the swap failed before the new index committed).
-/// - Any leftover `.rebuild` / `.old` directories are removed afterward.
+///   replacement index was fully committed).
+/// - Else if `live` is not complete and `<live>.backup` is complete, restore
+///   `.backup` → `live` (the swap failed before the replacement index committed).
+/// - Any leftover `.rebuild` / `.backup` directories are removed afterward.
 ///
-/// "Complete" means the directory opens as a tantivy index *and* carries a
-/// stamped indexed-form payload — an in-progress rebuild has a
-/// `meta.json` (tantivy writes one at creation) but no payload until its
-/// final commit, so a half-built rebuild is never mistaken for a finished
-/// one. A no-op when neither sibling exists.
-fn recover_interrupted_swap(live: &Path) -> std::io::Result<()> {
+/// Recovery promotes only indexes with the expected schema and a complete
+/// commit payload for the active stemming language.
+fn recover_interrupted_swap(live: &Path, schema: &Schema) -> std::io::Result<()> {
     let rebuild = path_with_suffix(live, REBUILD_SUFFIX);
-    let old = path_with_suffix(live, OLD_SUFFIX);
+    let backup = path_with_suffix(live, BACKUP_SUFFIX);
 
     // Nothing to reconcile unless a swap sibling is lying around.
-    if !rebuild.exists() && !old.exists() {
+    if !rebuild.exists() && !backup.exists() {
         return Ok(());
     }
 
-    if !is_completed_index(live) {
-        if is_completed_index(&rebuild) {
+    if !is_completed_index(live, schema) {
+        if is_completed_index(&rebuild, schema) {
             promote_swap_dir(&rebuild, live)?;
-        } else if is_completed_index(&old) {
-            promote_swap_dir(&old, live)?;
+        } else if is_completed_index(&backup, schema) {
+            promote_swap_dir(&backup, live)?;
         }
     }
 
@@ -625,8 +551,8 @@ fn recover_interrupted_swap(live: &Path) -> std::io::Result<()> {
     if rebuild.exists() {
         fs::remove_dir_all(&rebuild)?;
     }
-    if old.exists() {
-        fs::remove_dir_all(&old)?;
+    if backup.exists() {
+        fs::remove_dir_all(&backup)?;
     }
     Ok(())
 }
@@ -651,36 +577,39 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
 /// A freshly-created-but-never-committed index (no payload) reads as
 /// incomplete, which is exactly what keeps a half-built `.rebuild` from
 /// being promoted over live data.
-fn is_completed_index(dir: &Path) -> bool {
-    if !dir.join("meta.json").exists() {
+fn is_completed_index(dir: &Path, schema: &Schema) -> bool {
+    if !dir.join("meta.json").is_file() {
         return false;
     }
     let Ok(index) = Index::open_in_dir(dir) else {
         return false;
     };
-    let Ok(meta) = index.load_metas() else {
-        return false;
-    };
-    let Some(raw) = meta.payload.as_ref() else {
-        return false;
-    };
-    matches!(
-        serde_json::from_str::<BrainSchemaPayload>(raw),
-        Ok(payload)
-            if payload.indexed_form == indexed_form_fingerprint()
-                && payload.lexical_language == tokenizer::active_lexical_language()
-    )
+    matches!(inspect_index(&index, schema), IndexStatus::Ready)
 }
 
-/// Inspect a freshly opened `Index`'s metadata payload for the indexed form
-/// this build queries: the indexed-form fingerprint and the stemming language. `Ready`
-/// requires a stamped payload whose fingerprint and language both match. An index
-/// carrying no payload has never been committed against, which is
-/// [`RebuildReason::FreshDirectory`] however many times it is re-opened: the
-/// stamp is the only thing that distinguishes a space whose rows are
-/// indexed and empty from one whose rows were never indexed, and only a
-/// rebuild writes it.
-fn inspect_payload(index: &Index) -> IndexStatus {
+/// Keep a schema-mismatched index off the query path.
+fn inspect_opened_index(index: Index, schema: Schema) -> (Index, IndexStatus) {
+    let status = inspect_index(&index, &schema);
+    let index = if matches!(
+        status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::SchemaMismatch
+        }
+    ) {
+        Index::create_in_ram(schema)
+    } else {
+        index
+    };
+    (index, status)
+}
+
+/// A committed index carries the stemming language used for its terms.
+fn inspect_index(index: &Index, schema: &Schema) -> IndexStatus {
+    if &index.schema() != schema {
+        return IndexStatus::NeedsRebuild {
+            reason: RebuildReason::SchemaMismatch,
+        };
+    }
     let meta = match index.load_metas() {
         Ok(m) => m,
         Err(err) => {
@@ -706,14 +635,6 @@ fn inspect_payload(index: &Index) -> IndexStatus {
                 reason: RebuildReason::LexicalLanguageMismatch {
                     found: payload.lexical_language,
                     expected: tokenizer::active_lexical_language(),
-                },
-            }
-        }
-        Ok(payload) if payload.indexed_form != indexed_form_fingerprint() => {
-            IndexStatus::NeedsRebuild {
-                reason: RebuildReason::IndexedFormMismatch {
-                    found: payload.indexed_form,
-                    expected: indexed_form_fingerprint(),
                 },
             }
         }
@@ -1045,9 +966,9 @@ impl LexicalIndexes {
     ///
     /// The incompleteness a running process can produce is already covered
     /// elsewhere, which is why no queue is kept here. A fresh directory is the
-    /// first open of a space and is stamped complete by the indexer's first
+    /// first open of a space and records completion in the indexer's first
     /// commit; it is logged at DEBUG because a new space is not a fault. An
-    /// indexed-form or stemming-language mismatch is fixed for the life of the
+    /// schema or stemming-language mismatch is fixed for the life of the
     /// process, so it can only be found at the first open of a space and is
     /// rebuilt by boot recovery. A failed rebuild swap returns its own error to
     /// the operator who asked for the rebuild.
@@ -1076,13 +997,10 @@ impl LexicalIndexes {
     }
 }
 
-/// Serialise the payload for writers to stamp on first commit: the indexed-form
-/// fingerprint and the stemming language the terms were produced under. Exposed
-/// here so the writer side doesn't re-define the JSON shape.
+/// Serialise the commit payload recording the stemming language.
 #[must_use]
 pub fn schema_payload_json() -> String {
     serde_json::to_string(&BrainSchemaPayload {
-        indexed_form: indexed_form_fingerprint().to_string(),
         lexical_language: tokenizer::active_lexical_language().to_string(),
     })
     .expect("invariant: BrainSchemaPayload always serialises")

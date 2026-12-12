@@ -292,22 +292,6 @@ pub struct RealWriterHandle {
     /// ForgetCascadeWorker. Writer bumps `drops_total` on `Full`;
     /// the worker publishes per-cascade counts.
     forget_cascade_metrics: Option<Arc<crate::metrics::ForgetCascadeMetrics>>,
-    /// Optional non-blocking sender feeding the per-shard
-    /// SchemaMigrationWorker. Each successful `Phase::UpsertSchema`
-    /// enqueues a [`SchemaFlagSweepJob`] post-commit; the worker drains
-    /// the channel and re-aligns the `OUTSIDE_ACTIVE_SCHEMA` flag bit
-    /// across the namespace's statements against the just-committed
-    /// schema vocabulary. Without this signal the in-line sweep would
-    /// run inside the upload's redb wtxn and pay full-table scan cost
-    /// before ack — moving it post-commit keeps SCHEMA_UPLOAD latency
-    /// bounded. `None` when the worker isn't wired (test fixtures /
-    /// no-typed-graph deployments). Best-effort: a full channel logs a
-    /// warn and drops; the upload itself never fails on backpressure.
-    schema_flag_sweep_tx: Option<flume::Sender<SchemaFlagSweepJob>>,
-    /// Companion to [`Self::auto_edge_metrics`] for the
-    /// SchemaMigrationWorker. Writer bumps `drops_total` on `Full`;
-    /// the worker publishes per-sweep counts.
-    schema_flag_sweep_metrics: Option<Arc<crate::metrics::SchemaMigrationMetrics>>,
     /// The shard's lexical indexers. Every committed phase that changes a
     /// space's lexical documents is published to them after its write
     /// commits, so a single-op write and a transaction batch index alike.
@@ -693,22 +677,6 @@ pub struct ForgetCascadeJob {
     pub forgot_at_unix_nanos: u64,
 }
 
-/// What the writer pushes into the SchemaMigrationWorker's channel
-/// after a successful `Phase::UpsertSchema` commit.
-///
-/// The worker uses `namespace + new_version` to compute the active
-/// predicate set for that schema version and re-flag pre-existing
-/// statements that fall outside it. The enqueue timestamp is carried
-/// for tracing — the sweep itself reads the namespace's predicate
-/// table from its own rtxn, so a sweep running seconds after the
-/// upload still observes the committed schema state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaFlagSweepJob {
-    pub namespace: String,
-    pub new_version: u32,
-    pub enqueued_at_unix_nanos: u64,
-}
-
 /// Arena slots reserved for this writer but not yet handed out.
 struct SlotRun {
     next: u64,
@@ -857,8 +825,7 @@ impl RealWriterHandle {
             temporal_edge_metrics: None,
             forget_cascade_tx: None,
             forget_cascade_metrics: None,
-            schema_flag_sweep_tx: None,
-            schema_flag_sweep_metrics: None,
+
             lexical: crate::index::text_indexer::LexicalUpdates::default(),
             statement_question_index: None,
             write_idempotency: Arc::new(submit::WriteIdempotencyCache::new()),
@@ -1282,38 +1249,6 @@ impl RealWriterHandle {
         self.forget_cascade_metrics.as_ref()
     }
 
-    /// Wire the SchemaMigrationWorker's feed channel. After this call
-    /// every successful `Phase::UpsertSchema` enqueues a
-    /// [`SchemaFlagSweepJob`] post-commit; the worker drains the channel
-    /// and re-aligns the `OUTSIDE_ACTIVE_SCHEMA` flag bit across the
-    /// namespace's statements against the just-committed schema
-    /// vocabulary. Without this signal the upload commit stays fast
-    /// but no sweep ever runs — pre-existing rows keep their stale
-    /// flag bit until the next sweep (admin-triggered or worker-
-    /// periodic).
-    pub fn set_schema_flag_sweep_sender(&mut self, sender: flume::Sender<SchemaFlagSweepJob>) {
-        self.schema_flag_sweep_tx = Some(sender);
-    }
-
-    fn schema_flag_sweep_sender(&self) -> Option<&flume::Sender<SchemaFlagSweepJob>> {
-        self.schema_flag_sweep_tx.as_ref()
-    }
-
-    /// Install the shared `SchemaMigrationMetrics` handle. Production
-    /// threads the same `Arc` to the matching `SchemaMigrationWorker`
-    /// so the writer's drop counter and the worker's per-sweep counters
-    /// surface together.
-    pub fn set_schema_flag_sweep_metrics(
-        &mut self,
-        metrics: Arc<crate::metrics::SchemaMigrationMetrics>,
-    ) {
-        self.schema_flag_sweep_metrics = Some(metrics);
-    }
-
-    fn schema_flag_sweep_metrics(&self) -> Option<&Arc<crate::metrics::SchemaMigrationMetrics>> {
-        self.schema_flag_sweep_metrics.as_ref()
-    }
-
     /// Install the shard's lexical indexers. Without them the writer
     /// publishes no lexical change.
     pub fn set_lexical_updates(&mut self, lexical: crate::index::text_indexer::LexicalUpdates) {
@@ -1572,50 +1507,6 @@ fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetCascadeJob) 
     }
 }
 
-/// Submit-path post-commit helper. Enqueues a [`SchemaFlagSweepJob`]
-/// onto the SchemaMigrationWorker channel if one is wired. Non-blocking;
-/// a full channel logs a warn and drops (the upload still succeeds —
-/// pre-existing statements just keep their stale flag bit until a
-/// later sweep catches up). Disconnected channel logs at debug. The
-/// single enqueue point for both single-op and TXN batch
-/// `Phase::UpsertSchema` paths.
-fn try_enqueue_schema_flag_sweep(writer: &RealWriterHandle, job: SchemaFlagSweepJob) -> bool {
-    let Some(sender) = writer.schema_flag_sweep_sender() else {
-        return false;
-    };
-    let namespace = job.namespace.clone();
-    let new_version = job.new_version;
-    match sender.try_send(job) {
-        Ok(()) => {
-            tracing::trace!(
-                namespace = %namespace,
-                new_version,
-                "schema_flag_sweep enqueue"
-            );
-            true
-        }
-        Err(flume::TrySendError::Full(_)) => {
-            if let Some(m) = writer.schema_flag_sweep_metrics() {
-                m.inc_drop();
-            }
-            tracing::warn!(
-                namespace = %namespace,
-                new_version,
-                "schema_flag_sweep channel full; dropping enqueue — pre-existing statements may keep a stale OUTSIDE_ACTIVE_SCHEMA flag until a later sweep"
-            );
-            false
-        }
-        Err(flume::TrySendError::Disconnected(_)) => {
-            tracing::debug!(
-                namespace = %namespace,
-                new_version,
-                "schema_flag_sweep worker disconnected; SCHEMA_UPLOAD continues"
-            );
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 mod cursor_tests {
     use super::*;
@@ -1627,7 +1518,7 @@ mod cursor_tests {
 
     fn writer(metadata: brain_planner::SharedMetadataDb) -> RealWriterHandle {
         let (_shared, hnsw_writer) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
         RealWriterHandle::for_tests(metadata, hnsw_writer)
     }
 

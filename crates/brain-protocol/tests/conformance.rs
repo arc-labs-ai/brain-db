@@ -399,26 +399,16 @@ fn hex(bytes: &[u8]) -> String {
 fn sample_hello() -> HelloPayload {
     HelloPayload {
         client_id: "brain-conformance/1".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::connection::handshake::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     }
 }
 
 fn sample_welcome() -> WelcomePayload {
     WelcomePayload {
         server_id: "brain-server/conformance".into(),
-        chosen_version: 1,
         connection_id: SID,
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
+        capabilities: HelloCapabilities { streaming: true },
         server_features: ServerFeatures {
             max_payload_size: 16 * 1024 * 1024 - 1,
             max_concurrent_streams: 1024,
@@ -1490,7 +1480,6 @@ fn corpus() -> Vec<Case> {
     let schema_upload = SchemaUploadRequest {
         schema_document: "namespace org\ndefine entity_type Person { attributes {} }\n".into(),
         dry_run: false,
-        allow_breaking: false,
         act_as: None,
         scope: SchemaScope::Namespace,
     };
@@ -1944,8 +1933,6 @@ fn corpus() -> Vec<Case> {
         namespace: "org".into(),
         schema_version: 1,
         validation_errors: Vec::new(),
-        backward_compatible: true,
-        migration_summary_blob: Vec::new(),
     };
     cases.push(resp_case(
         "resp_schema_upload",
@@ -2782,8 +2769,8 @@ fn corpus() -> Vec<Case> {
     }) {
         let (name, code) = error_category_sample(category);
         let err = ErrorResponse {
-            code: ErrorCodeWire::from(code) as u16,
-            category: ErrorCategoryWire::from(category) as u8,
+            code: ErrorCodeWire::from(code),
+            category: ErrorCategoryWire::from(category),
             message: "fixed error message".into(),
             details: Some(ErrorDetails {
                 field: Some("top_k".into()),
@@ -2808,8 +2795,8 @@ fn corpus() -> Vec<Case> {
         ),
     ] {
         let err = ErrorResponse {
-            code: ErrorCodeWire::from(code) as u16,
-            category: ErrorCategoryWire::from(code.category()) as u8,
+            code: ErrorCodeWire::from(code),
+            category: ErrorCategoryWire::from(code.category()),
             message: message.into(),
             details: None,
             retry_after_ms: None,
@@ -2820,8 +2807,8 @@ fn corpus() -> Vec<Case> {
     // Dedicated ActAsDenied case: a per-request-identity denial, distinct
     // from the generic PermissionDenied authorization error above.
     let act_as_denied = ErrorResponse {
-        code: ErrorCodeWire::from(ErrorCode::ActAsDenied) as u16,
-        category: ErrorCategoryWire::from(ErrorCategory::Authorization) as u8,
+        code: ErrorCodeWire::from(ErrorCode::ActAsDenied),
+        category: ErrorCategoryWire::from(ErrorCategory::Authorization),
         message: "principal not entitled to act_as".into(),
         details: None,
         retry_after_ms: None,
@@ -2872,8 +2859,8 @@ fn corpus() -> Vec<Case> {
     ));
     // Error frame on a per-op stream.
     let err_frame_body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(ErrorCode::MemoryNotFound) as u16,
-        category: ErrorCategoryWire::from(ErrorCategory::NotFound) as u8,
+        code: ErrorCodeWire::from(ErrorCode::MemoryNotFound),
+        category: ErrorCategoryWire::from(ErrorCategory::NotFound),
         message: "fixed error message".into(),
         details: None,
         retry_after_ms: None,
@@ -2958,16 +2945,9 @@ fn corpus() -> Vec<Case> {
         &entity_update,
     ));
 
-    // ENTITY_RENAME (0x0133). Pins `move_to_alias` — a bool whose only
-    // server-accepted value is `true` (the handler rejects `false` with
-    // "not yet supported"), which is also the non-default bool, so an SDK that
-    // drops the field or defaults it to `false` cannot match these bytes.
-    // The new canonical name is distinct from the update case's so the two
-    // string fields can't be confused.
     let entity_rename = EntityRenameRequest {
         entity_id: EID,
         new_canonical_name: "Augusta Ada King".into(),
-        move_to_alias: true,
         act_as: None,
     };
     cases.push(req_case(
@@ -3041,10 +3021,6 @@ fn corpus() -> Vec<Case> {
     //     the only vector in the corpus that pins an opaque continuation token,
     //     and the only one that pins it as an array rather than a byte string.
     //   - `act_as` present: ENTITY_LIST enumerates a whole tenant keyspace.
-    // NOTE: the v1 handler currently rejects a non-empty cursor. The corpus is
-    // a wire-encoding oracle and never runs the handler, and an empty cursor
-    // would pin nothing about the field's encoding, so it is populated here on
-    // purpose.
     let entity_list = EntityListRequest {
         entity_type_id: 4,
         name_prefix: "Ada".into(),
@@ -3119,12 +3095,7 @@ fn corpus() -> Vec<Case> {
         &entity_update_resp,
     ));
 
-    // ENTITY_RENAME reply (0x01B3). Pins the observable rename contract that no
-    // other case does: the *old* canonical name has been appended to `aliases`
-    // as the last element (move_to_alias), `canonical_name` / `normalized_name`
-    // are the new pair, and `embedding_version` has been bumped by exactly one
-    // relative to the update case (5 -> 6) because the canonical name changed.
-    // A 4-element alias list also distinguishes this view from every other one.
+    // ENTITY_RENAME returns the canonical spelling, alias trail, and embedding revision.
     let entity_after_rename = EntityView {
         entity_id: EID,
         entity_type_id: 4,
@@ -3830,12 +3801,12 @@ fn corpus() -> Vec<Case> {
     //   is_stateful:    true               |  false             |  true
     //   state:          Superseded         |  Contested         |  Current
     //
-    // v1 — chain root. Pending subject: `subject` is the `[0;16]` sentinel and
+    // Chain root. Pending subject: `subject` is the `[0;16]` sentinel and
     // the audit id lives in `subject_pending_audit_id`, with `flags & 1` set.
     // This tri-state (`flags` bit 0 = pending, bit 1 = memory subject, neither
     // = entity) is pinned nowhere else in the corpus. Also the only view with a
     // non-zero `tombstone_reason`.
-    let stmt_view_v1 = StatementView {
+    let root_view = StatementView {
         statement_id: STMT_OLD_ID,
         kind: StatementKindWire::Preference,
         subject: [0u8; 16],
@@ -3870,12 +3841,12 @@ fn corpus() -> Vec<Case> {
         is_stateful: true,
         state: ClaimStateWire::Superseded,
     };
-    // v2 — middle of the chain. Memory subject (`flags & 2`), so the 16 bytes
+    // Middle of the chain. Memory subject (`flags & 2`), so the 16 bytes
     // in `subject` are a packed `MemoryId`, not an `EntityId`. Kind is `Event`
     // with the matching non-zero `event_at_unix_nanos` — the read-side half of
     // the invariant pinned by `req_statement_supersede`. Object is
     // `StatementRef`, the last (index 3) `StatementObjectWire` variant.
-    let stmt_view_v2 = StatementView {
+    let intermediate_view = StatementView {
         statement_id: STMT_NEW_ID,
         kind: StatementKindWire::Event,
         subject: mid().to_be_bytes(),
@@ -3906,13 +3877,13 @@ fn corpus() -> Vec<Case> {
         // contested claim.
         state: ClaimStateWire::Contested,
     };
-    // v3 — current tip. Resolved entity subject (`flags == 0`). Kind is
+    // Current tip. Resolved entity subject (`flags == 0`). Kind is
     // `Custom(9)`: the only NEWTYPE variant of `StatementKindWire`, which
     // serde emits as the map `{"Custom": 9}` while the six built-ins are bare
     // strings. Every SDK hand-models this enum, and one that encodes the kind
     // as an integer discriminant round-trips the built-ins fine and fails only
     // here. Object is `MemoryRef` (variant 2, a raw packed `MemoryId`).
-    let stmt_view_v3 = StatementView {
+    let tip_view = StatementView {
         statement_id: STMT_ID,
         kind: StatementKindWire::Custom(9),
         subject: EID,
@@ -3946,9 +3917,9 @@ fn corpus() -> Vec<Case> {
     // contract, and carry the enum/subject/object coverage described above.
     let statement_history_resp = StatementHistoryResponseFrame {
         items: vec![
-            stmt_view_v1.clone(),
-            stmt_view_v2.clone(),
-            stmt_view_v3.clone(),
+            root_view.clone(),
+            intermediate_view.clone(),
+            tip_view.clone(),
         ],
         chain_root: STMT_OLD_ID,
         total_versions: 3,
@@ -4103,7 +4074,6 @@ fn corpus() -> Vec<Case> {
     let schema_upload_act_as = SchemaUploadRequest {
         schema_document: "namespace org\ndefine entity_type Person\n".into(),
         dry_run: false,
-        allow_breaking: false,
         act_as: tenant(1 << 4),
         scope: SchemaScope::Namespace,
     };
@@ -4149,16 +4119,12 @@ fn corpus() -> Vec<Case> {
     ));
 
     // ---- Schema responses ----
-    //
-    // `schema_version` (3) and `validator_version` (2) are distinct small u32s
-    // so an SDK that reads one into the other fails against this vector
-    // instead of passing by coincidence.
+
     let schema_get_resp = SchemaGetResponse {
         namespace: "org".into(),
         schema_version: 3,
         schema_document: "namespace org\ndefine entity_type Person { attributes {} }\n".into(),
         uploaded_at_unix_nanos: EVENT_AT,
-        validator_version: 2,
     };
     cases.push(resp_case(
         "resp_schema_get",
@@ -4176,13 +4142,11 @@ fn corpus() -> Vec<Case> {
             SchemaListItemWire {
                 schema_version: 3,
                 uploaded_at_unix_nanos: EVENT_AT,
-                validator_version: 2,
                 has_source_text: true,
             },
             SchemaListItemWire {
                 schema_version: 2,
                 uploaded_at_unix_nanos: EVENT_AT - 86_400_000_000_000,
-                validator_version: 1,
                 has_source_text: false,
             },
         ],

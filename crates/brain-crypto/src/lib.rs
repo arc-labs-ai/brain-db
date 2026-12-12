@@ -55,8 +55,7 @@ pub use keystore::{
     Rotated, SpaceStorageReleased, Tombstone, DATA_KEY_LEN,
 };
 pub use sealed::{
-    fingerprint, generate_kek, Binding, CryptoError, KekId, KeyRing, SealedSecret, BINDING_FORMAT,
-    KEK_LEN,
+    fingerprint, generate_kek, Binding, CryptoError, KekId, KeyRing, SealedSecret, KEK_LEN,
 };
 pub use space_key::{
     NameTagMacKey, NoEntityTags, RefuseReindex, ReindexRefused, SpaceKey, TagReindex,

@@ -8,14 +8,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-const VERSION: u8 = 2;
 const MODEL: &str = "gliner2.5-multi-v1";
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
 
 #[derive(Serialize)]
 struct Request<'a> {
-    v: u8,
     batch_id: u64,
     model: &'a str,
     labels: &'a [&'a str],
@@ -31,18 +29,22 @@ struct Input<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Response {
-    v: u8,
     batch_id: u64,
-    #[serde(flatten)]
-    outcome: Outcome,
+    ok: Option<Success>,
+    err: Option<Failure>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Ok { items: Vec<Output> },
-    Err { code: String, message: String },
+struct Success {
+    items: Vec<Output>,
+}
+
+#[derive(Deserialize)]
+struct Failure {
+    code: String,
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +132,6 @@ fn exchange(
     let deadline = Instant::now() + DEADLINE;
     stream.set_write_timeout(Some(DEADLINE))?;
     let request = Request {
-        v: VERSION,
         batch_id: 1,
         model: MODEL,
         labels,
@@ -172,12 +173,14 @@ fn exchange(
         "trailing parity response data"
     );
     ensure!(
-        response.v == VERSION && response.batch_id == request.batch_id,
-        "unexpected parity response version or batch ID"
+        response.batch_id == request.batch_id,
+        "unexpected parity response batch ID"
     );
-    match response.outcome {
-        Outcome::Err { code, message } => bail!("extraction parity worker: {code}: {message}"),
-        Outcome::Ok { items } => {
+    match (response.ok, response.err) {
+        (None, Some(Failure { code, message })) => {
+            bail!("extraction parity worker: {code}: {message}")
+        }
+        (Some(Success { items }), None) => {
             ensure!(
                 items.len() == request.items.len()
                     && items
@@ -188,6 +191,7 @@ fn exchange(
             );
             Ok(items)
         }
+        _ => bail!("invalid parity response envelope"),
     }
 }
 

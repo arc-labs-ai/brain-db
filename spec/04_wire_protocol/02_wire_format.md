@@ -1,51 +1,28 @@
 # 04.02 Wire Format
 
-The wire format covers two layers: the 32-byte frame header that prefixes every frame, and the payload encoding (CBOR for structured data, little-endian f32 for raw vector bytes).
+The wire format covers two layers: the 31-byte frame header that prefixes every frame, and the payload encoding (CBOR for structured data, little-endian f32 for raw vector bytes).
 
-> The opcode is a big-endian `u16` (bytes 5–6) and `flags` is a single byte (byte 7). The namespace byte (high byte of opcode) is `0x00` for substrate ops, `0x01` for typed-graph ops — see [`03_opcodes.md`](03_opcodes.md).
+> The opcode is a big-endian `u16` (bytes 4–5) and `flags` is a single byte (byte 6). The namespace byte (high byte of opcode) is `0x00` for substrate ops, `0x01` for typed-graph ops — see [`03_opcodes.md`](03_opcodes.md).
 
 ## Frame Header
 
-### 1. The 32-byte header
+### 1. The 31-byte header
 
-```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|              magic = "BRN0" (4 bytes)                         |
-+---------------+-------------------------------+---------------+
-|   version (8) |          opcode (16)          |   flags (8)   |
-+---------------+-------------------------------+---------------+
-|                  header_crc32c (32)                           |
-+---------------------------------------------------------------+
-|                     stream_id (32)                            |
-+---------------------------------------------------------------+
-|   payload_len (24, big-endian)                |   reserved(8) |
-+-----------------------------------------------+---------------+
-|                  payload_crc32c (32)                          |
-+---------------------------------------------------------------+
-|                       reserved (32)                           |
-+---------------------------------------------------------------+
-|                       reserved (32)                           |
-+---------------------------------------------------------------+
-```
-
-Total: 32 bytes.
+Total: 31 bytes.
 
 Field-by-field:
 
 | Bytes | Field | Type | Purpose |
 |---|---|---|---|
-| 0–3 | `magic` | 4 ASCII chars | Identifies a Brain frame: `"BRN0"` (0x42 0x52 0x4E 0x30) |
-| 4 | `version` | `u8` | Protocol version. Initially 1; bumps on incompatible changes. |
-| 5–6 | `opcode` | `u16` (big-endian) | The operation type. High byte = namespace (0x00 substrate, 0x01 typed graph); low byte = op index. See [`03_opcodes.md`](03_opcodes.md). |
-| 7 | `flags` | `u8` | Frame-level flags (see §2). |
-| 8–11 | `header_crc32c` | `u32` | CRC32C of bytes 0–7 plus bytes 12–31 (i.e., the rest of the header excluding this field, treated as zero during computation). |
-| 12–15 | `stream_id` | `u32` | The stream this frame belongs to (see [`06_streaming.md`](06_streaming.md)). |
-| 16–18 | `payload_len` | `u24` (24-bit big-endian) | Payload length in bytes; max 16,777,215 (16 MiB - 1). |
-| 19 | reserved | `u8` | Must be zero; reserved for future expansion. |
-| 20–23 | `payload_crc32c` | `u32` | CRC32C of the payload (zero if `payload_len = 0`). |
-| 24–31 | reserved | 8 bytes | Reserved for future expansion. Must be zero. |
+| 0–3 | `magic` | 4 ASCII chars | Identifies a Brain frame: `"BRNF"` (0x42 0x52 0x4E 0x46) |
+| 4–5 | `opcode` | `u16` (big-endian) | Operation code |
+| 6 | `flags` | `u8` | Frame flags |
+| 7–10 | `header_crc32c` | `u32` | CRC32C of bytes 0–6 followed by bytes 11–30 |
+| 11–14 | `stream_id` | `u32` | Stream id |
+| 15–17 | `payload_len` | `u24` | Payload length in bytes |
+| 18 | reserved | `u8` | Must be zero |
+| 19–22 | `payload_crc32c` | `u32` | CRC32C of the payload |
+| 23–30 | reserved | 8 bytes | Must be zero |
 
 All multi-byte integers are **big-endian**.
 
@@ -73,17 +50,13 @@ Header validation accepts any combination of the three defined bits and rejects 
 
 #### 3.1 magic
 
-The 4-byte sequence `0x42 0x52 0x4E 0x30` (ASCII `"BRN0"`).
-
-The `0` in the trailing position is a generation marker. If a fundamentally incompatible new framing is ever needed, a marker like `"BRN1"` would be used. Within `"BRN0"`-framed protocols, the `version` field handles compatible evolution.
+The 4-byte sequence `0x42 0x52 0x4E 0x46` (ASCII `"BRNF"`).
 
 A reader that sees a different magic on the first frame of a connection MUST close the connection — this isn't a Brain frame.
 
-#### 3.2 version
+#### 3.2 HELLO protocol version
 
-The protocol version. Currently **1**.
-
-The version is checked at handshake time (the `HELLO` frame's negotiation). Once negotiated, all subsequent frames on the connection MUST have the same version. A frame with a different version is a protocol error and the connection is closed.
+HELLO carries `protocol_version = 1` in its typed payload.
 
 #### 3.3 opcode
 
@@ -117,7 +90,7 @@ The stream this frame belongs to. See [`06_streaming.md`](06_streaming.md) for t
 
 #### 3.6 header_crc32c
 
-CRC32C of the header. Computed over bytes 0–7 followed by bytes 12–31 — i.e., the entire header minus the `header_crc32c` field itself. During computation, the `header_crc32c` field is treated as if zero (or omitted).
+CRC32C covers bytes 0–6 followed by bytes 11–30. The checksum field is excluded.
 
 The polynomial is the [Castagnoli polynomial 0x1EDC6F41](https://en.wikipedia.org/wiki/Cyclic_redundancy_check). Hardware acceleration is available on x86 (SSE 4.2) and ARM (CRC32 extension); see [01.05 Hardware](../01_architecture/05_hardware_and_targets.md) §2.1.
 
@@ -125,7 +98,7 @@ A frame with mismatched `header_crc32c` is treated as corruption: the receiver M
 
 #### 3.7 payload_crc32c
 
-CRC32C of the payload. Computed over the payload bytes (after the 32-byte header).
+CRC32C of the payload. Computed over the payload bytes (after the 31-byte header).
 
 If `payload_len = 0`, `payload_crc32c` MUST also be zero.
 
@@ -133,15 +106,7 @@ A frame with mismatched `payload_crc32c` is corruption: the connection closes. T
 
 #### 3.8 Reserved fields
 
-The 8 bytes at positions 24–31 and the single byte at position 19 are reserved for future use. They MUST be zero in the current wire version. Receivers MUST verify they are zero; non-zero values are protocol errors.
-
-The reserved space provides room for future additions:
-
-- More flags.
-- Per-frame priority indicators.
-- Tracing IDs (alternatives to OpenTelemetry's W3C trace session).
-
-The exact use is intentionally open; the framing keeps flexibility while remaining stable.
+Byte 18 and bytes 23–30 must be zero.
 
 ### 4. Frame parsing
 
@@ -149,9 +114,8 @@ The exact use is intentionally open; the framing keeps flexibility while remaini
 
 ```
 loop:
-    read 32 bytes (header)
-    verify magic == "BRN0"
-    verify version matches negotiated version
+    read 31 bytes (header)
+    verify magic == "BRNF"
     verify reserved fields are zero
     verify header_crc32c
     if payload_len > 0:
@@ -177,7 +141,7 @@ Already justified in [`01_design.md`](01_design.md) §7. CRC32C is fast, hardwar
 
 ### 5. Frame size
 
-Minimum frame size: 32 bytes (header only, no payload). Maximum frame size: 32 + 16,777,215 = 16,777,247 bytes.
+Minimum frame size: 31 bytes (header only, no payload). Maximum frame size: 31 + 16,777,215 = 16,777,246 bytes.
 
 The 16 MiB limit on payload prevents pathological frames that would block the connection while being read. There is no larger-transfer path: the `MPL` flag is specified but inert (§6), so the frame cap is the hard limit on one logical message.
 
@@ -198,8 +162,7 @@ The `MPL` flag reserves the mechanism for a logical message that exceeds one fra
 
 ```
 Field            Value
-magic            "BRN0"
-version          1
+magic            "BRNF"
 opcode           0x0010 (PING)
 flags            0x00
 header_crc32c    <computed>
@@ -210,14 +173,13 @@ payload_crc32c   0
 reserved         0..0
 ```
 
-32 bytes total. No payload.
+31 bytes total. No payload.
 
 #### 7.2 RECALL request frame
 
 ```
 Field            Value
-magic            "BRN0"
-version          1
+magic            "BRNF"
 opcode           0x0021 (RECALL_REQ)
 flags            0x00
 header_crc32c    <computed>
@@ -234,8 +196,7 @@ The payload contains the CBOR request envelope followed by the CBOR RecallReques
 
 ```
 Field            Value
-magic            "BRN0"
-version          1
+magic            "BRNF"
 opcode           0x00A1 (RECALL_RESP)
 flags            0x00  (not EOS yet)
 header_crc32c    <computed>
@@ -250,8 +211,7 @@ reserved         0..0
 
 ```
 Field            Value
-magic            "BRN0"
-version          1
+magic            "BRNF"
 opcode           0x00A1 (RECALL_RESP)
 flags            0x80  (EOS)
 header_crc32c    <computed>
@@ -267,7 +227,6 @@ reserved         0..0
 | Field | Endianness |
 |---|---|
 | `magic` | byte order (literal ASCII) |
-| `version` | single byte |
 | `opcode` | big-endian `u16` |
 | `flags` | single byte |
 | `header_crc32c` | big-endian `u32` |
@@ -291,8 +250,8 @@ the change events after the first SUBSCRIBE response. An ERROR on stream
 frames without operation envelopes.
 
 **CBOR rules.** Every struct below is a CBOR map with text-string keys equal to the field names, emitted in the
-order listed, definite lengths, preferred (minimal-length) integer encoding. Decoders accept any key order and ignore
-unknown keys (the existing brain-protocol rule). An absent optional field is omitted, never encoded as null; a
+order listed, definite lengths, preferred (minimal-length) integer encoding. Decoders accept any key order and refuse
+unknown keys. An absent optional field is omitted, never encoded as null; a
 measured zero is present. 16-byte ids (`idempotency_key`, `trace_id`, `namespace`, `space`, `server_request_id`) are
 CBOR byte strings of exactly 16 bytes; `server_request_id` is the u128 big-endian. `traceparent` is a text string of
 exactly 55 ASCII characters (W3C version `00`); `tracestate` a text string of at most 512 bytes. HELLO, AUTH,
@@ -387,15 +346,9 @@ CBOR is self-describing: the bytes carry their own type tags, so a reader decode
 
 Senders MUST use a **reproducible deterministic** encoding: definite-length items, shortest-form (canonical) integer encoding, and a fixed field order per payload type (the order the per-opcode field schema lists). A given logical payload therefore encodes to one exact byte sequence — which is what lets the conformance corpus ([§19](../19_benchmarks/00_purpose.md)) ship golden bytes, and what keeps request-hash idempotency stable across clients. This is reproducibility from a fixed schema, not the full key-sorted canonical profile of RFC 8949 §4.2.1: keys appear in schema order, not bytewise-sorted order. The golden corpus pins the exact bytes regardless, so conformance is byte-exact either way.
 
-#### 11.3 Version pinning
+#### 11.3 Typed payload validation
 
-The CBOR data model is stable (RFC 8949 obsoletes RFC 7049 without breaking the core encoding). The wire-protocol version field (§3.2) covers the *schema* of each payload — which fields exist for each opcode — not the CBOR encoding itself. Adding or changing a field in an opcode's schema bumps the wire version.
-
-**Pre-release exception.** Brain is pre-release with no published wire and no external clients, so schema changes are made **in place** without a version bump or back-compat shim. The optional `act_as` field — which every tenant-scoped data-plane request schema carries, not just the three cognitive writes (see [`04_handshake.md`](04_handshake.md) §10a, and the carrier list in [`05_frame_layouts.md`](05_frame_layouts.md) §1) — and the `can_act_as` permission were added this way, and the wire version stays **`1`**. Once v1.0 ships, the bump-on-schema-change rule above applies to every subsequent change.
-
-#### 11.4 Validation
-
-Receivers MUST validate every payload before acting on it: the CBOR MUST be well-formed (RFC 8949 §5.3.1), MUST decode to the map shape the opcode's schema specifies, and MUST NOT carry unknown keys. A payload that fails any of these is a protocol error (`MalformedPayload`), not garbage to be best-effort-parsed. The validation cost is small and is paid on every frame.
+Each opcode has one payload schema. Decode the complete value and refuse fields outside that schema.
 
 ### 12. The raw vector section
 
@@ -507,7 +460,7 @@ Nothing follows the map. There is no raw section on a `RECALL_RESP`, no `include
 
 The frame header reserves a `CMP` flag for compression. Nothing implements it.
 
-If a future major version adds compression (probably zstd over the CBOR section), the flag would be set and the receiver would decompress before decoding. At wire version 1 every payload is uncompressed. Note the asymmetry a client must respect: a set `CMP` bit **passes** header validation, because only the five reserved low bits are refused, so a frame that claims compression is decoded as plaintext CBOR and fails as a malformed payload rather than naming the flag. A client MUST NOT set it.
+The frame codec validates the CMP flag as a defined bit. Payloads use the uncompressed encoding.
 
 ### 19. Payload size estimation
 

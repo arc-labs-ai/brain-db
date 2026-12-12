@@ -54,8 +54,7 @@ const CONSOLIDATION_QUEUE: TableDefinition<[u8; 16], u64> =
     TableDefinition::new("__space_consolidation_queue");
 const RECEIPT_TAG: [u8; 4] = *b"BLNK";
 const RECEIPT_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 2 + 4 + 4;
-const DIGEST_DOMAIN: &[u8] = b"brain:space-link:v1";
-const BODY_VERSION: u8 = 1;
+const DIGEST_DOMAIN: &[u8] = b"brain:space-link";
 /// The LSN a check applies under. A check is rolled back, so its receipt never
 /// persists.
 const CHECK_LSN: Lsn = Lsn(1);
@@ -523,12 +522,11 @@ impl SpaceLinkBatch {
         })
     }
 
-    /// The canonical plaintext body: version, then each source with its
+    /// The canonical plaintext body: source count, then each source with its
     /// outcomes, peers and predecessor, big-endian, in record order.
     pub fn encode_body(&self) -> Vec<u8> {
         let per_source = 16 + 2 + MAX_SIMILAR_PER_SOURCE * 20 + 2 + 20;
-        let mut out = Vec::with_capacity(3 + self.sources.len() * per_source);
-        out.push(BODY_VERSION);
+        let mut out = Vec::with_capacity(2 + self.sources.len() * per_source);
         out.extend_from_slice(&(self.sources.len() as u16).to_be_bytes());
         for source in &self.sources {
             out.extend_from_slice(&source.source.to_be_bytes());
@@ -562,9 +560,6 @@ impl SpaceLinkBatch {
     ) -> Result<Self, SpaceLinkInvalid> {
         let bad = || SpaceLinkInvalid::BodyEncoding;
         let mut r = Reader::new(body);
-        if r.u8().ok_or_else(bad)? != BODY_VERSION {
-            return Err(bad());
-        }
         let count = usize::from(r.u16().ok_or_else(bad)?);
         if count > MAX_LINK_SOURCES {
             return Err(SpaceLinkInvalid::TooManySources { len: count });
@@ -1922,18 +1917,14 @@ mod tests {
             Err(SpaceLinkInvalid::BodyEncoding)
         );
         assert_eq!(decode(&[]), Err(SpaceLinkInvalid::BodyEncoding));
-        let mut version = body.clone();
-        version[0] = 2;
-        assert_eq!(decode(&version), Err(SpaceLinkInvalid::BodyEncoding));
         let mut outcome = body.clone();
-        outcome[3 + 16] = 9;
+        outcome[2 + 16] = 9;
         assert_eq!(decode(&outcome), Err(SpaceLinkInvalid::BodyEncoding));
         let mut nan = body.clone();
-        let weight_at = 3 + 16 + 2 + 16;
+        let weight_at = 2 + 16 + 2 + 16;
         nan[weight_at..weight_at + 4].copy_from_slice(&f32::NAN.to_bits().to_be_bytes());
         assert_eq!(decode(&nan), Err(SpaceLinkInvalid::Weight));
-        let mut zero_sources = vec![BODY_VERSION];
-        zero_sources.extend(0u16.to_be_bytes());
+        let zero_sources = 0u16.to_be_bytes();
         assert_eq!(decode(&zero_sources), Err(SpaceLinkInvalid::EmptyBatch));
         // The digest binds the header fields as well as the body.
         let other_time =

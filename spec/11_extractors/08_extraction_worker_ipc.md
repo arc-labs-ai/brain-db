@@ -6,11 +6,10 @@ socket has mode `0600`. The worker receives memory text and identifiers. The IPC
 derivation hints allow the server to retry a batch after a worker failure.
 
 Each frame starts with a four-byte unsigned big-endian length that counts only
-the following CBOR body. The body is a map with text keys. In version 1, the
-request has this shape.
+the following CBOR body. The body is a typed map with text keys. The reader refuses truncated bodies, unknown keys and trailing bytes. The request has this shape.
 
 ```text
-{v: 1, batch_id: u64, model: str, labels: [str], threshold: f32,
+{batch_id: u64, model: str, labels: [str], threshold: f32,
  items: [{memory_id: bytes16, text: str}]}
 ```
 
@@ -19,17 +18,18 @@ The request model must equal the configured worker model. A mismatch returns
 request's `batch_id` and contains exactly one of `ok` and `err`.
 
 ```text
-{v: 1, batch_id: u64,
+{batch_id: u64,
  ok: {items: [{memory_id: bytes16,
                spans: [{start: u32, end: u32, label: str, score: f32}]}]}}
 
-{v: 1, batch_id: u64, err: {code: str, retryable: bool, message: str}}
+{batch_id: u64, err: {code: str, retryable: bool, message: str}}
 ```
 
 The error codes are `overloaded`, `memory_limit`, `bad_request`, and `internal`.
 A connection may pipeline up to `max_inflight_batches` requests. The server
 uses `batch_id` to match replies to requests and treats a timeout or crash as a
-retryable batch failure.
+retryable batch failure. At cutover, stop the daemon, worker and parity
+binaries together, close their sockets and discard in-flight batches.
 
 ## Image artifacts
 

@@ -89,7 +89,7 @@ fn ok_response(content: &str, tokens: u64) -> LlmResponse {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
         cost_micro_usd: tokens * 2,
-        model_version: "bench-mock-v1".into(),
+        model_version: "bench-mock".into(),
     }
 }
 
@@ -129,7 +129,6 @@ fn build_extractor(
         ExtractorId::from(EXT_ID),
         "bench:llm".into(),
         target(),
-        1,
         Arc::new(brain_llm::FixedResolver::new(client)),
         "claude-haiku-4-5".into(),
         cache,

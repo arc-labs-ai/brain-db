@@ -5,11 +5,10 @@ use std::num::{NonZeroU32, NonZeroU64};
 use super::image::{GraphCensus, MemoryCensus, StatsDelta, StatsFacet};
 
 /// Bytes of an encoded [`SpaceStatsHeader`].
-pub const HEADER_LEN: usize = 120;
+pub const HEADER_LEN: usize = 119;
 
-const HEADER_VERSION: u8 = 6;
 pub const CHECKSUM_LEN: usize = 8;
-const CHECKSUM_DOMAIN: &[u8] = b"brain.space_stats.row.v2";
+const CHECKSUM_DOMAIN: &[u8] = b"brain.space_stats.row";
 pub const JOURNAL_MAX_ENTRIES: u32 = 4_096;
 pub const JOURNAL_MAX_BYTES: u32 = 4 * 1024 * 1024;
 
@@ -56,7 +55,7 @@ pub enum SpaceStatsError {
     Transaction(#[from] redb::TransactionError),
     #[error("redb commit error: {0}")]
     Commit(#[from] redb::CommitError),
-    /// The stored header fails its checksum or names an unknown version.
+    /// The stored header fails its checksum or contains an invalid control state.
     #[error("space stats header is corrupt")]
     CorruptHeader,
     /// A stored member count is not 8 bytes.
@@ -327,22 +326,21 @@ impl SpaceStatsHeader {
             } => (1, attempt, next, bytes),
             ControlState::Ready { attempt } => (2, attempt, 0, 0),
         };
-        out[0] = HEADER_VERSION;
-        out[1] = state;
-        out[2] = bank.flag() >> 7;
-        out[3..11].copy_from_slice(&attempt.to_be_bytes());
-        out[11..15].copy_from_slice(&next.to_be_bytes());
-        out[15..19].copy_from_slice(&bytes.to_be_bytes());
-        out[19] = self.saturated;
-        out[20..24].copy_from_slice(&self.session_keys.to_be_bytes());
-        out[24..32].copy_from_slice(&self.bitmap_bytes.to_be_bytes());
-        out[32..40].copy_from_slice(&self.census.rows.to_be_bytes());
-        out[40..48].copy_from_slice(&self.census.records.to_be_bytes());
-        out[48..56].copy_from_slice(&self.census.lexical.to_be_bytes());
-        out[56..88].copy_from_slice(&self.graph.encode());
-        out[88..96].copy_from_slice(&self.sessions.to_be_bytes());
-        out[96..104].copy_from_slice(&self.memory_vectors.to_be_bytes());
-        out[104..112].copy_from_slice(&self.entity_vectors.to_be_bytes());
+        out[0] = state;
+        out[1] = bank.flag() >> 7;
+        out[2..10].copy_from_slice(&attempt.to_be_bytes());
+        out[10..14].copy_from_slice(&next.to_be_bytes());
+        out[14..18].copy_from_slice(&bytes.to_be_bytes());
+        out[18] = self.saturated;
+        out[19..23].copy_from_slice(&self.session_keys.to_be_bytes());
+        out[23..31].copy_from_slice(&self.bitmap_bytes.to_be_bytes());
+        out[31..39].copy_from_slice(&self.census.rows.to_be_bytes());
+        out[39..47].copy_from_slice(&self.census.records.to_be_bytes());
+        out[47..55].copy_from_slice(&self.census.lexical.to_be_bytes());
+        out[55..87].copy_from_slice(&self.graph.encode());
+        out[87..95].copy_from_slice(&self.sessions.to_be_bytes());
+        out[95..103].copy_from_slice(&self.memory_vectors.to_be_bytes());
+        out[103..111].copy_from_slice(&self.entity_vectors.to_be_bytes());
         let (payload, digest) = out.split_at_mut(HEADER_LEN - CHECKSUM_LEN);
         digest.copy_from_slice(&row_checksum(key, payload));
         out
@@ -350,21 +348,18 @@ impl SpaceStatsHeader {
 
     pub fn decode_for(key: &StatsKey, bytes: &[u8; HEADER_LEN]) -> Result<Self, SpaceStatsError> {
         let body = checked_payload(key, bytes).ok_or(SpaceStatsError::CorruptHeader)?;
-        if body[0] != HEADER_VERSION {
-            return Err(SpaceStatsError::CorruptHeader);
-        }
-        let bank = match body[2] {
+        let bank = match body[1] {
             0 => StatsBank::A,
             1 => StatsBank::B,
             _ => return Err(SpaceStatsError::CorruptHeader),
         };
-        let attempt = u64::from_be_bytes(body[3..11].try_into().unwrap());
-        let next = u32::from_be_bytes(body[11..15].try_into().unwrap());
-        let bytes = u32::from_be_bytes(body[15..19].try_into().unwrap());
-        let saturated = body[19];
-        let session_keys = u32::from_be_bytes(body[20..24].try_into().unwrap());
-        let bitmap_bytes = u64::from_be_bytes(body[24..32].try_into().unwrap());
-        let state = match body[1] {
+        let attempt = u64::from_be_bytes(body[2..10].try_into().unwrap());
+        let next = u32::from_be_bytes(body[10..14].try_into().unwrap());
+        let bytes = u32::from_be_bytes(body[14..18].try_into().unwrap());
+        let saturated = body[18];
+        let session_keys = u32::from_be_bytes(body[19..23].try_into().unwrap());
+        let bitmap_bytes = u64::from_be_bytes(body[23..31].try_into().unwrap());
+        let state = match body[0] {
             0 if attempt == 0 && next == 0 && bytes == 0 => ControlState::Unavailable,
             1 => ControlState::Rebuilding {
                 attempt,
@@ -382,14 +377,14 @@ impl SpaceStatsHeader {
             session_keys,
             bitmap_bytes,
             census: MemoryCensus {
-                rows: u64::from_be_bytes(body[32..40].try_into().unwrap()),
-                records: u64::from_be_bytes(body[40..48].try_into().unwrap()),
-                lexical: u64::from_be_bytes(body[48..56].try_into().unwrap()),
+                rows: u64::from_be_bytes(body[31..39].try_into().unwrap()),
+                records: u64::from_be_bytes(body[39..47].try_into().unwrap()),
+                lexical: u64::from_be_bytes(body[47..55].try_into().unwrap()),
             },
-            graph: GraphCensus::decode(body[56..88].try_into().unwrap()),
-            sessions: u64::from_be_bytes(body[88..96].try_into().unwrap()),
-            memory_vectors: u64::from_be_bytes(body[96..104].try_into().unwrap()),
-            entity_vectors: u64::from_be_bytes(body[104..112].try_into().unwrap()),
+            graph: GraphCensus::decode(body[55..87].try_into().unwrap()),
+            sessions: u64::from_be_bytes(body[87..95].try_into().unwrap()),
+            memory_vectors: u64::from_be_bytes(body[95..103].try_into().unwrap()),
+            entity_vectors: u64::from_be_bytes(body[103..111].try_into().unwrap()),
             ..Self::default()
         }
         .with_control(bank, state)
@@ -490,10 +485,10 @@ mod tests {
             (1, 0, 1, JOURNAL_MAX_ENTRIES, JOURNAL_MAX_BYTES, true),
         ] {
             let mut row = [0; HEADER_LEN];
-            row[..3].copy_from_slice(&[HEADER_VERSION, state, bank]);
-            row[3..11].copy_from_slice(&attempt.to_be_bytes());
-            row[11..15].copy_from_slice(&next.to_be_bytes());
-            row[15..19].copy_from_slice(&bytes.to_be_bytes());
+            row[..2].copy_from_slice(&[state, bank]);
+            row[2..10].copy_from_slice(&attempt.to_be_bytes());
+            row[10..14].copy_from_slice(&next.to_be_bytes());
+            row[14..18].copy_from_slice(&bytes.to_be_bytes());
             let (payload, digest) = row.split_at_mut(HEADER_LEN - CHECKSUM_LEN);
             digest.copy_from_slice(&row_checksum(&key, payload));
             let result = decode_control(&key, Some(&row));
@@ -529,13 +524,15 @@ mod tests {
     }
 
     #[test]
-    fn stats_availability_control_refuses_unknown_version() {
-        let mut bytes = populated().encode();
-        bytes[0] = 3;
-        let (body, digest) = bytes.split_at_mut(HEADER_LEN - CHECKSUM_LEN);
-        digest.copy_from_slice(&row_checksum(&(0, [0; 16], 0xff, 0, 0), body));
+    fn stats_availability_control_refuses_truncated_rows() {
+        use super::super::store::{decode_control, header_key};
+
+        use crate::tables::scope::RowScope;
+
+        let key = header_key(RowScope::from_bytes(1, [2; 16]));
+        let bytes = populated().encode_for(&key);
         assert!(matches!(
-            SpaceStatsHeader::decode(&bytes),
+            decode_control(&key, Some(&bytes[..HEADER_LEN - 1])),
             Err(SpaceStatsError::CorruptHeader)
         ));
     }

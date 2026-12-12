@@ -46,8 +46,8 @@ created when an operator provisions it (mints the first key bound to it);
 there is **no implicit or default namespace**. Each `SCHEMA_UPLOAD`
 declares one namespace and may only target the caller's own namespace;
 subsequent uploads under that namespace bump its version. Different
-namespaces are fully independent — uploading `acme` v2 doesn't affect
-`crm` v3.
+namespaces are fully independent. Uploading a declaration to `acme` leaves
+`crm`’s active schema unchanged.
 
 **Namespace is the ownership boundary.** Every memory, entity,
 statement, and relation is *owned by exactly one namespace*, recorded as

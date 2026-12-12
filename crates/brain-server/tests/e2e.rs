@@ -63,7 +63,9 @@ where
         .read_exact(&mut header)
         .await
         .map_err(|e| format!("header read: {e}"))?;
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("decode header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -87,13 +89,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "e2e-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -207,10 +204,10 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
     )
     .await;
     let resp = read_one_frame(client).await.expect("RECALL response");
-    // Single-frame EOS response in v1.
+    // Single-frame EOS response.
     assert!(
         resp.header.flags_u8() & FLAG_EOS != 0,
-        "RECALL response must carry EOS in v1"
+        "RECALL response must carry EOS"
     );
     resp.header.opcode_u16()
 }

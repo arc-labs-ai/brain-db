@@ -29,7 +29,7 @@ use thiserror::Error;
 /// (see [`ErrorCategory::is_retryable`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ErrorCategory {
-    /// Bad frame, version mismatch, malformed message — client bug.
+    /// Bad frame, malformed message — client bug.
     Protocol,
     /// Authentication failed; refresh credentials may help.
     Authentication,
@@ -85,14 +85,12 @@ pub enum ErrorCode {
     BadHeaderCrc,
     BadPayloadCrc,
     BadOpcode,
-    BadVersion,
     BadFrame,
     OversizePayload,
     ReservedFieldNonZero,
     MalformedPayload,
 
     // Connection / handshake
-    VersionNotSupported,
     NoSuchAuthMethod,
     Unauthenticated,
     NotAuthenticated,
@@ -214,8 +212,6 @@ pub enum ErrorCode {
 
     // Typed-graph error codes (`0x01xx` namespace). Low-byte family
     // mirrors the typed-graph opcode ranges.
-    /// Schema upload requires a migration plan that hasn't been executed.
-    SchemaMigrationRequired,
     /// `ENTITY_GET` / `ENTITY_RESOLVE` / dependent ops referenced a
     /// nonexistent entity.
     EntityNotFound,
@@ -263,15 +259,12 @@ impl ErrorCode {
             | Self::BadHeaderCrc
             | Self::BadPayloadCrc
             | Self::BadOpcode
-            | Self::BadVersion
             | Self::BadFrame
             | Self::OversizePayload
             | Self::ReservedFieldNonZero
             | Self::MalformedPayload => ErrorCategory::Protocol,
 
-            // Connection / handshake — version + auth-method failures are
-            // Protocol; credential failures are Authentication.
-            Self::VersionNotSupported | Self::NoSuchAuthMethod => ErrorCategory::Protocol,
+            Self::NoSuchAuthMethod => ErrorCategory::Protocol,
             Self::Unauthenticated
             | Self::NotAuthenticated
             | Self::AuthBackendUnavailable
@@ -348,8 +341,7 @@ impl ErrorCode {
             Self::EntityNotFound | Self::StatementNotFound => ErrorCategory::NotFound,
 
             // Typed-graph conflict codes.
-            Self::SchemaMigrationRequired
-            | Self::EntityAmbiguous
+            Self::EntityAmbiguous
             | Self::EntityMergeConflict
             | Self::StatementContradictsExisting
             | Self::ExtractorDisabled => ErrorCategory::Conflict,
@@ -372,12 +364,9 @@ impl ErrorCode {
 /// corresponding [`ErrorCategory`] is reachable via [`ProtocolError::category`].
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum ProtocolError {
-    /// Frame's magic bytes aren't `b"BRN0"`.
-    #[error("bad magic: expected b\"BRN0\"")]
+    /// Frame's magic bytes aren't `b"BRNF"`.
+    #[error("bad magic: expected b\"BRNF\"")]
     BadMagic,
-    /// Frame's version doesn't match the negotiated/supported version.
-    #[error("bad version: got {got}, expected {expected}")]
-    BadVersion { got: u8, expected: u8 },
     /// Stored header CRC32C doesn't match the recomputed value.
     #[error("bad header crc32c")]
     BadHeaderCrc,
@@ -412,7 +401,6 @@ impl ProtocolError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::BadMagic => ErrorCode::BadMagic,
-            Self::BadVersion { .. } => ErrorCode::BadVersion,
             Self::BadHeaderCrc => ErrorCode::BadHeaderCrc,
             Self::BadPayloadCrc => ErrorCode::BadPayloadCrc,
             Self::OversizePayload { .. } => ErrorCode::OversizePayload,
@@ -457,10 +445,6 @@ mod tests {
     #[test]
     fn error_code_categories_match_spec() {
         assert_eq!(ErrorCode::BadMagic.category(), ErrorCategory::Protocol);
-        assert_eq!(
-            ErrorCode::VersionNotSupported.category(),
-            ErrorCategory::Protocol
-        );
         assert_eq!(
             ErrorCode::Unauthenticated.category(),
             ErrorCategory::Authentication
@@ -516,10 +500,6 @@ mod tests {
     fn protocol_error_codes_are_in_protocol_category() {
         let samples = [
             ProtocolError::BadMagic,
-            ProtocolError::BadVersion {
-                got: 9,
-                expected: 1,
-            },
             ProtocolError::BadHeaderCrc,
             ProtocolError::BadPayloadCrc,
             ProtocolError::OversizePayload { len: 100, max: 50 },
@@ -541,14 +521,6 @@ mod tests {
     #[test]
     fn protocol_error_code_mapping_is_stable() {
         assert_eq!(ProtocolError::BadMagic.code(), ErrorCode::BadMagic);
-        assert_eq!(
-            ProtocolError::BadVersion {
-                got: 9,
-                expected: 1,
-            }
-            .code(),
-            ErrorCode::BadVersion
-        );
         assert_eq!(ProtocolError::BadHeaderCrc.code(), ErrorCode::BadHeaderCrc);
         assert_eq!(
             ProtocolError::BadPayloadCrc.code(),
@@ -596,10 +568,6 @@ mod tests {
         );
 
         // Typed-graph codes.
-        assert_eq!(
-            ErrorCode::SchemaMigrationRequired.category(),
-            ErrorCategory::Conflict
-        );
         assert_eq!(
             ErrorCode::EntityNotFound.category(),
             ErrorCategory::NotFound

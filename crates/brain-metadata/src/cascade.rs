@@ -996,7 +996,7 @@ fn revert_statement(
             &core_entries,
             now_unix_nanos,
             kind,
-            &ConfidenceConfig::default_v1(),
+            &ConfidenceConfig::standard(),
         )
     } else {
         old_conf
@@ -2433,7 +2433,7 @@ mod tests {
                 &surviving,
                 NOW,
                 StatementKind::Event,
-                &ConfidenceConfig::default_v1(),
+                &ConfidenceConfig::standard(),
             ),
         );
         assert!(overflow_after.confidence < overflow_before.confidence);

@@ -507,7 +507,7 @@ fn commit_by_count_flushes_at_n() {
 }
 
 #[test]
-fn payload_stamped_on_commit_survives_reopen() {
+fn commit_payload_survives_reopen() {
     run_in_glommio(|| async {
         let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
@@ -545,7 +545,7 @@ fn payload_stamped_on_commit_survives_reopen() {
         let reopen = SpaceLexical::open(&dirs, home()).expect("reopen");
         assert!(
             matches!(reopen.memory_status, IndexStatus::Ready),
-            "stamped payload must round-trip as Ready, got {:?}",
+            "commit payload must round-trip as Ready, got {:?}",
             reopen.memory_status,
         );
         // And the doc is still queryable.

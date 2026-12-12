@@ -102,7 +102,7 @@ Requirements follow [RFC 2119 conventions](https://www.rfc-editor.org/rfc/rfc211
 
 ## Release status
 
-Brain is **pre-release**. No external users. The shipped version is the workspace `version` in the root `Cargo.toml`. The wire protocol, redb tables, and schema model are in flux until the v1.0 release; the release gate is the combined acceptance suite at [`../19_benchmarks/06_complete_acceptance.md`](../19_benchmarks/06_complete_acceptance.md).
+Brain is **pre-release**. No external users. The shipped version is the workspace `version` in the root `Cargo.toml`. The wire protocol, redb tables, and schema model are in flux until the release; the release gate is the combined acceptance suite at [`../19_benchmarks/06_complete_acceptance.md`](../19_benchmarks/06_complete_acceptance.md).
 
 ---
 

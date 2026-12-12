@@ -81,7 +81,7 @@ This file presents the layers in summary, with cross-references to the detail sp
 - TCP accept loop on the address `[server] listen_addr` names. It is **required** — there is no default port, so a config that omits it does not start. The shipped configurations bind `127.0.0.1:9090` for development and `0.0.0.0:8080` in the container.
 - Optional TLS termination via [rustls](https://github.com/rustls/rustls).
 - Connection establishment: protocol version check, authentication, namespace selection. Token authentication is the only method the server advertises.
-- Frame parsing (binary-protocol; 32-byte header, CBOR-decoded bodies).
+- Frame parsing (binary-protocol; 31-byte header, CBOR-decoded bodies).
 - Dispatch into the embedding layer or the planner depending on opcode.
 - Backpressure: when downstream queues fill, the read loop awaits, the TCP window narrows, and the client experiences flow control end-to-end with no application-level signaling.
 
@@ -255,8 +255,8 @@ Normative text, including the permit derivation and the yield-point rules the se
 
 A memory-mapped `MAP_SHARED` file with a 4096-byte header and fixed 64-byte
 slots. Each slot holds flags, version, model fingerprint, timestamps and CRC;
-no plaintext or sealed embedding is stored there. Format remains v1, with
-legacy development strides rejected. Replay materializes metadata and the
+no plaintext or sealed embedding is stored there. The layout has
+Slot stride is checked on open. Replay materializes metadata and the
 allocator rebuild scans it. Both boot and runtime HNSW rebuilds read redb.
 A live hard FORGET marks only an occupied slot at the expected version.
 
@@ -373,7 +373,7 @@ Specified in [16. Sharding](../16_sharding/00_purpose.md).
 
 ### What's deferred
 
-**Replication** is intentionally deferred from v1. The first version assumes a single replica per shard; loss of a node means loss of its spaces until restored from snapshot. Replication is slated for a future revision.
+**Replication.** Each shard has one replica. Restore its spaces from snapshot after node loss.
 
 **Cross-region active-active** is out of scope. The architecture supports cross-region disaster recovery via snapshot replication, but not active-active across regions.
 
@@ -401,7 +401,7 @@ Three things conspicuously absent from the layer diagram:
 
 **Observability (metrics, tracing, logs).** Every layer emits its own observability data; there's no central observability layer. Conventions are in [17. Observability](../17_observability/00_purpose.md).
 
-**Configuration.** Every layer reads from the same configuration system (`figment`-based) at startup. Configuration changes typically require a restart; live reconfiguration is out of scope for v1.
+**Configuration.** Every layer reads from the same configuration system (`figment`-based) at startup. Configuration changes typically require a restart; live reconfiguration is out of scope.
 
 ---
 

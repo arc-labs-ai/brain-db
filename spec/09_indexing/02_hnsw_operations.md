@@ -441,7 +441,7 @@ Users sometimes want to update a memory's vector (e.g., re-embedding with a new 
 2. Old memory FORGET (soft).
 3. Optional: copy edges from old to new.
 
-The MIGRATE_EMBEDDING workflow ([07.06 Migration](../07_embedding/06_migration.md)) does this transparently for model upgrades. Users don't see the temporary mid-state.
+Changing the bound model requires a [store reset and ingest](../07_embedding/06_model_cutover.md).
 
 ### 38. Tombstones in the id map
 

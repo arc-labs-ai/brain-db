@@ -48,7 +48,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -72,13 +74,8 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "schema-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -134,7 +131,6 @@ fn space_upload_request(source: &str, dry_run: bool) -> RequestBody {
     RequestBody::SchemaUpload(SchemaUploadRequest {
         schema_document: source.into(),
         dry_run,
-        allow_breaking: false,
         act_as: None,
         scope: SchemaScope::Space,
     })
@@ -163,10 +159,10 @@ async fn acme_space_client(server: &Server) -> TcpStream {
     client
 }
 
-const ACME_V1: &str = "namespace acme\n\
+const ACME_SCHEMA: &str = "namespace acme\n\
                        define entity_type Foo { attributes {} }\n";
 
-const ACME_V2: &str = "namespace acme\n\
+const ACME_WITH_ADDED_PREDICATE: &str = "namespace acme\n\
                        define entity_type Foo { attributes {} }\n\
                        define predicate prefers { kind: Preference object: Value<text> }\n";
 
@@ -180,8 +176,8 @@ async fn upload_get_list_smoke() {
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut client = acme_space_client(&server).await;
 
-    // UPLOAD v1.
-    let (opcode, body) = round_trip(&mut client, 1, space_upload_request(ACME_V1, false)).await;
+    // Upload the initial schema.
+    let (opcode, body) = round_trip(&mut client, 1, space_upload_request(ACME_SCHEMA, false)).await;
     assert_eq!(opcode, Opcode::SchemaUploadResp.as_u16());
     match body {
         ResponseBody::SchemaUpload(r) => {
@@ -209,7 +205,6 @@ async fn upload_get_list_smoke() {
             assert_eq!(r.namespace, "acme");
             assert_eq!(r.schema_version, 1);
             assert!(r.schema_document.contains("define entity_type Foo"));
-            assert_eq!(r.validator_version, 1);
         }
         other => panic!("expected SchemaGetResp, got {other:?}"),
     }
@@ -247,8 +242,13 @@ async fn upload_bumps_version_and_list_holds_the_active_version() {
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut client = acme_space_client(&server).await;
 
-    let (_, _) = round_trip(&mut client, 1, space_upload_request(ACME_V1, false)).await;
-    let (_, body) = round_trip(&mut client, 3, space_upload_request(ACME_V2, false)).await;
+    let (_, _) = round_trip(&mut client, 1, space_upload_request(ACME_SCHEMA, false)).await;
+    let (_, body) = round_trip(
+        &mut client,
+        3,
+        space_upload_request(ACME_WITH_ADDED_PREDICATE, false),
+    )
+    .await;
     match body {
         ResponseBody::SchemaUpload(r) => {
             assert_eq!(r.schema_version, 2);
@@ -284,11 +284,16 @@ async fn get_by_explicit_version_answers_only_the_active_version() {
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut client = acme_space_client(&server).await;
 
-    // Upload v1, then v2 (adds a predicate). Active becomes v2.
-    let (_, _) = round_trip(&mut client, 1, space_upload_request(ACME_V1, false)).await;
-    let (_, _) = round_trip(&mut client, 3, space_upload_request(ACME_V2, false)).await;
+    // Upload two revisions. The second adds a predicate and becomes active.
+    let (_, _) = round_trip(&mut client, 1, space_upload_request(ACME_SCHEMA, false)).await;
+    let (_, _) = round_trip(
+        &mut client,
+        3,
+        space_upload_request(ACME_WITH_ADDED_PREDICATE, false),
+    )
+    .await;
 
-    // GET active → v2 (carries the predicate).
+    // GET active returns the revision carrying the added predicate.
     let (_, body) = round_trip(
         &mut client,
         5,
@@ -335,7 +340,7 @@ async fn validate_dry_run_returns_would_be_version() {
         &mut client,
         1,
         RequestBody::SchemaValidate(SchemaValidateRequest {
-            schema_document: ACME_V1.into(),
+            schema_document: ACME_SCHEMA.into(),
             act_as: None,
             scope: Some(SchemaScope::Space),
         }),
@@ -350,9 +355,9 @@ async fn validate_dry_run_returns_would_be_version() {
         other => panic!("expected SchemaValidateResp, got {other:?}"),
     }
 
-    // Persist v1; a dry-run upload now predicts version 2.
-    let (_, _) = round_trip(&mut client, 3, space_upload_request(ACME_V1, false)).await;
-    let (_, body) = round_trip(&mut client, 5, space_upload_request(ACME_V1, true)).await;
+    // Persist the first revision. A dry-run upload predicts revision 2.
+    let (_, _) = round_trip(&mut client, 3, space_upload_request(ACME_SCHEMA, false)).await;
+    let (_, body) = round_trip(&mut client, 5, space_upload_request(ACME_SCHEMA, true)).await;
     match body {
         ResponseBody::SchemaUpload(r) => {
             assert_eq!(r.schema_version, 2);
@@ -363,7 +368,7 @@ async fn validate_dry_run_returns_would_be_version() {
         &mut client,
         9,
         RequestBody::SchemaValidate(SchemaValidateRequest {
-            schema_document: ACME_V1.into(),
+            schema_document: ACME_SCHEMA.into(),
             act_as: None,
             scope: Some(SchemaScope::Space),
         }),

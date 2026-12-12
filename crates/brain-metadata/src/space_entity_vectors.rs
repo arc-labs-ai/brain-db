@@ -83,9 +83,9 @@ type PlacementKey = (u32, [u8; 16], u64, u64, [u8; 16]);
 const POINTER_ROW_LEN: usize = crate::VECTOR_POINTER_BYTES + 16 + 16 + NAME_TAG_LEN;
 const RECEIPT_TAG: [u8; 4] = *b"BEVC";
 const RECEIPT_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 2 + 2;
-const DIGEST_DOMAIN: &[u8] = b"brain:space-entity-vectors:v1";
-const ENTRY_PURPOSE: &str = "brain:space-entity-vector:v1";
-const BODY_VERSION: u8 = 1;
+const DIGEST_DOMAIN: &[u8] = b"brain:space-entity-vectors";
+const ENTRY_PURPOSE: &str = "brain:space-entity-vector";
+const ENTITY_BODY_TAG: u8 = b'E';
 const ENTRY_VECTOR: u8 = 0;
 const ENTRY_UNNAMED: u8 = 1;
 const SEALED_SUBJECT: u8 = 0;
@@ -107,7 +107,7 @@ pub fn open_derived_vectors(
     keys: &dyn SubjectDataKeys,
 ) -> Result<DerivedVectorRecord, SpaceEntityVectorsError> {
     match body.first().copied() {
-        Some(BODY_VERSION) => SealedSpaceEntityVectors::open(
+        Some(ENTITY_BODY_TAG) => SealedSpaceEntityVectors::open(
             identity,
             namespace,
             batch,
@@ -532,7 +532,7 @@ impl SpaceEntityVectors {
     }
 
     /// Seals every vector under its entry's key and returns the record with
-    /// its canonical body: version, then each entry's entity, kind, sealing
+    /// its canonical body: record kind, entry count, then each entry's entity, kind, sealing
     /// identity, model, spelling tag and sealed vector, big-endian, in record
     /// order.
     ///
@@ -545,7 +545,7 @@ impl SpaceEntityVectors {
     ) -> Result<SealedSpaceEntityVectors, SpaceEntityVectorsError> {
         let per_entry = 16 + 1 + 1 + 16 + 16 + NAME_TAG_LEN + 4 + 12 + 4 + VECTOR_BYTES + 16;
         let mut body = Vec::with_capacity(2 + self.entries.len() * per_entry);
-        body.push(BODY_VERSION);
+        body.push(ENTITY_BODY_TAG);
         body.push(self.entries.len() as u8);
         for entry in &self.entries {
             body.extend_from_slice(&entry.entity.to_bytes());
@@ -633,7 +633,7 @@ impl SealedSpaceEntityVectors {
     ) -> Result<Self, SpaceEntityVectorsError> {
         let bad = || SpaceEntityVectorsError::from(SpaceEntityVectorsInvalid::BodyEncoding);
         let mut r = Reader::new(body);
-        if r.u8().ok_or_else(bad)? != BODY_VERSION {
+        if r.u8().ok_or_else(bad)? != ENTITY_BODY_TAG {
             return Err(bad());
         }
         let count = usize::from(r.u8().ok_or_else(bad)?);
@@ -1098,17 +1098,17 @@ fn apply(
                 }
                 EntityVectorSettlement::Retired => {
                     queue.remove(key)?;
-                    let old = pointers
+                    let previous = pointers
                         .remove(key)?
                         .map(|row| EntityVectorPointer::decode(row.value()))
                         .transpose()?;
-                    if let Some(old) = old {
+                    if let Some(previous) = previous {
                         record_resident_cardinality(
                             txn,
                             scope,
                             ResidentCardinality::EntityVectors(pointers.len()?),
                         )?;
-                        unplace(txn, scope, *entity, old.pointer)?;
+                        unplace(txn, scope, *entity, previous.pointer)?;
                         mark_reclaim_identity_changed(txn, scope)?;
                     }
                 }
@@ -1240,12 +1240,12 @@ fn store_vectors(
             model: *model,
             name: *name,
         };
-        let old = pointers
+        let previous = pointers
             .insert(entry.entity.to_bytes(), row.encode())?
             .map(|row| EntityVectorPointer::decode(row.value()))
             .transpose()?;
-        if let Some(old) = old {
-            unplace(txn, scope, entry.entity, old.pointer)?;
+        if let Some(previous) = previous {
+            unplace(txn, scope, entry.entity, previous.pointer)?;
             mark_reclaim_identity_changed(txn, scope)?;
         }
         place(txn, scope, entry.entity, pointer)?;
@@ -1711,14 +1711,14 @@ pub fn entity_vector_pointer_relocate(
     if new.sealed_under != current.pointer.sealed_under {
         return Err(SpaceEntityVectorsCorruption::PointerEncoding.into());
     }
-    let old = current.pointer;
+    let previous = current.pointer;
     let row = EntityVectorPointer {
         pointer: new,
         ..current
     };
     pointers.insert(entity.to_bytes(), row.encode())?;
     drop(pointers);
-    unplace(txn, scope, entity, old)?;
+    unplace(txn, scope, entity, previous)?;
     place(txn, scope, entity, new)
 }
 
@@ -2106,6 +2106,18 @@ mod tests {
         let open = |identity, batch: [u8; 16], body: &[u8], keys: &InMemoryEntityKeys| {
             SealedSpaceEntityVectors::open(identity, NAMESPACE, batch, AT + 99, body, keys)
         };
+
+        assert!(matches!(
+            open(
+                identity(),
+                [1; 16],
+                &sealed.body()[..sealed.body().len() - 1],
+                &keys()
+            ),
+            Err(SpaceEntityVectorsError::Invalid(
+                SpaceEntityVectorsInvalid::BodyEncoding
+            ))
+        ));
 
         let mut other_key = InMemoryEntityKeys::new([0x5A; 32]);
         other_key.admit_subject(ALICE, [0x34; 32]);

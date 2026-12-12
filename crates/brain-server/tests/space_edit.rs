@@ -41,7 +41,9 @@ const USER_REQUEST: u8 = 2;
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -94,13 +96,8 @@ async fn call_keyed(
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
     let hello = HelloPayload {
         client_id: "space-edit-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     let hello = RequestBody::Hello(hello);
     send_frame(
@@ -514,9 +511,9 @@ async fn apply_edits(
 
 /// Reads every corrected claim back over the wire.
 async fn assert_edited(client: &mut TcpStream, claims: &Claims, replacement: [u8; 16]) {
-    let old = get(client, claims.superseded).await;
-    assert_eq!(old.state, ClaimStateWire::Superseded);
-    assert_eq!(old.superseded_by, replacement);
+    let superseded = get(client, claims.superseded).await;
+    assert_eq!(superseded.state, ClaimStateWire::Superseded);
+    assert_eq!(superseded.superseded_by, replacement);
     let new = get(client, replacement).await;
     assert_eq!(new.state, ClaimStateWire::Current);
     assert_eq!(new.supersedes, claims.superseded);
@@ -675,7 +672,7 @@ async fn refused_corrections_append_nothing() {
         )
         .await,
     );
-    assert_ne!(missing.code, 0);
+    assert_ne!(missing.code as u16, 0);
 
     // A resolve over a cell with no open contest.
     let no_contest = error_of(
@@ -894,7 +891,6 @@ fn graph_requests(graph: &Graph) -> Vec<(&'static str, [u8; 16], RequestBody)> {
             RequestBody::EntityRename(EntityRenameRequest {
                 entity_id: graph.ada,
                 new_canonical_name: "ada lovelace".into(),
-                move_to_alias: true,
 
                 act_as: None,
             }),
@@ -1032,8 +1028,8 @@ async fn assert_graph_edited(client: &mut TcpStream, graph: &Graph, replacement:
         other => panic!("ENTITY_GET of a tombstoned entity answered {other:?}"),
     }
 
-    let old = relation(client, graph.knows).await;
-    assert_eq!(old.superseded_by, replacement);
+    let superseded = relation(client, graph.knows).await;
+    assert_eq!(superseded.superseded_by, replacement);
     let new = relation(client, replacement).await;
     assert_eq!(new.version, 2);
     assert_eq!(new.supersedes, graph.knows);

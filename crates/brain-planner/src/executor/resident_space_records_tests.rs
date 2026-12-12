@@ -160,14 +160,7 @@ fn phase_snapshot_stats_count_the_generation() {
 
     let keys = brain_metadata::InMemoryEntityKeys::new([0x11; 32]);
     let write = db.write_txn().unwrap();
-    brain_metadata::ensure_lexical_key(
-        &write,
-        Some(&keys),
-        NAMESPACE.raw(),
-        space(),
-        &ProcessLexicalAnalyzer.stamp(),
-    )
-    .unwrap();
+    brain_metadata::ensure_lexical_key(&write, Some(&keys), NAMESPACE.raw(), space()).unwrap();
     write.commit().unwrap();
     assert_eq!(stats_of(&db).lexical(), Some(LexicalState::Ready));
 }

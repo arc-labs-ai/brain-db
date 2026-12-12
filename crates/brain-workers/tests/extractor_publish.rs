@@ -203,9 +203,6 @@ impl Extractor for EmptySuccessStub {
     fn name(&self) -> &str {
         "test:empty_success"
     }
-    fn extractor_version(&self) -> u32 {
-        1
-    }
     fn run<'a>(
         &'a self,
         _ctx: &'a ExtractionContext<'a>,
@@ -228,9 +225,6 @@ impl Extractor for PipelineFailureStub {
     }
     fn name(&self) -> &str {
         "test:pipeline_failure"
-    }
-    fn extractor_version(&self) -> u32 {
-        1
     }
     fn run<'a>(
         &'a self,
@@ -698,9 +692,6 @@ async fn already_audited_memory_removes_stale_queue_row_without_reextracting() {
         }
         fn name(&self) -> &str {
             "test:never_run"
-        }
-        fn extractor_version(&self) -> u32 {
-            1
         }
         fn run<'a>(
             &'a self,

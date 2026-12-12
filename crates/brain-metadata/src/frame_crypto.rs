@@ -12,9 +12,9 @@
 //! 0x02 || NUL || decimal(namespace) || NUL || target || NUL || purpose
 //! target  = hex(space) || ':' || subject-or-space || ':' || hex(destination)
 //! subject-or-space = hex(subject) when named, otherwise the literal 'space'
-//! destination = b"brain:vector-frame:v1\0" || LE64(segment)
+//! destination = b"brain:vector-frame\0" || LE64(segment)
 //!               || LE64(frame_index) || UTF8(class)
-//! purpose = "brain:vector-frame-payload:v1"
+//! purpose = "brain:vector-frame-payload"
 //! ```
 //!
 //! Hex is lowercase, two digits per byte. `destination` is exactly
@@ -38,7 +38,7 @@ use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use crate::tables::scope::RowScope;
 
 /// Authenticated purpose of a vector frame, distinct from a single row's vector.
-pub const FRAME_PAYLOAD_PURPOSE: &str = "brain:vector-frame-payload:v1";
+pub const FRAME_PAYLOAD_PURPOSE: &str = "brain:vector-frame-payload";
 
 const PAYLOAD_NONCE_BYTES: usize = 12;
 const KEY_ID_BYTES: usize = core::mem::size_of::<brain_crypto::KekId>();
@@ -492,9 +492,9 @@ mod tests {
             nonce: payload_nonce,
             ciphertext: sealed[KEY_ID_BYTES..].to_vec(),
         };
-        let expected = Binding::row("17", target, "brain:vector-frame-payload:v1");
+        let expected = Binding::row("17", target, "brain:vector-frame-payload");
         assert_eq!(ring.open(&secret, expected).unwrap().as_slice(), body);
-        let row_binding = Binding::row("17", target, "brain:memory-vector:v1");
+        let row_binding = Binding::row("17", target, "brain:memory-vector");
         assert!(ring.open(&secret, row_binding).is_err());
         let row = ring.seal(&body, row_binding).unwrap();
         let mut row_nonce = [0; FRAME_NONCE_BYTES];

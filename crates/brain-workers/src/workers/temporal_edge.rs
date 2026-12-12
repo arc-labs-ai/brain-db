@@ -551,7 +551,7 @@ fn hash_temporal_batch(pairs: &[(MemoryId, MemoryId, f32)]) -> [u8; 32] {
     let mut sorted: Vec<(MemoryId, MemoryId)> = pairs.iter().map(|(s, t, _)| (*s, *t)).collect();
     sorted.sort();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"temporal_edge:followed_by:v1");
+    hasher.update(b"temporal_edge:followed_by");
     for (s, t) in &sorted {
         hasher.update(&s.to_be_bytes());
         hasher.update(&t.to_be_bytes());

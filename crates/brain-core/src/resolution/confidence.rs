@@ -41,7 +41,7 @@ pub struct ConfidenceConfig {
 impl ConfidenceConfig {
     /// Defaults.
     #[must_use]
-    pub const fn default_v1() -> Self {
+    pub const fn standard() -> Self {
         Self {
             fact_half_life_seconds: 31_536_000, // 365 days
             pref_half_life_seconds: 5_184_000,  // 60 days
@@ -52,7 +52,7 @@ impl ConfidenceConfig {
 
 impl Default for ConfidenceConfig {
     fn default() -> Self {
-        Self::default_v1()
+        Self::standard()
     }
 }
 
@@ -134,7 +134,7 @@ mod tests {
     use crate::{MemoryId, SessionId};
 
     fn cfg() -> ConfidenceConfig {
-        ConfidenceConfig::default_v1()
+        ConfidenceConfig::standard()
     }
 
     fn evi(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
@@ -272,7 +272,7 @@ mod proptests {
             kind_byte in 0u8..6u8,
         ) {
             let kind = StatementKind::from_u8(kind_byte);
-            let r = aggregate_confidence(&evidence, now, kind, &ConfidenceConfig::default_v1());
+            let r = aggregate_confidence(&evidence, now, kind, &ConfidenceConfig::standard());
             prop_assert!((0.0..=1.0).contains(&r) && !r.is_nan(), "got {r}");
         }
 
@@ -283,7 +283,7 @@ mod proptests {
             kind_byte in 0u8..6u8,
         ) {
             let kind = StatementKind::from_u8(kind_byte);
-            let cfg = ConfidenceConfig::default_v1();
+            let cfg = ConfidenceConfig::standard();
             let base = aggregate_confidence(&evidence, now, kind, &cfg);
             // Append a duplicate of the first entry; confidence must
             // not decrease.
@@ -303,7 +303,7 @@ mod proptests {
             kind_byte in 0u8..=255u8,
         ) {
             let kind = StatementKind::from_u8(kind_byte);
-            let r = aggregate_confidence(&evidence, now, kind, &ConfidenceConfig::default_v1());
+            let r = aggregate_confidence(&evidence, now, kind, &ConfidenceConfig::standard());
             prop_assert!((0.0..=1.0).contains(&r) && !r.is_nan(), "got {r}");
         }
 
@@ -315,7 +315,7 @@ mod proptests {
                 &[],
                 now,
                 StatementKind::from_u8(kind_byte),
-                &ConfidenceConfig::default_v1(),
+                &ConfidenceConfig::standard(),
             );
             prop_assert_eq!(r, 0.0);
         }
@@ -333,7 +333,7 @@ mod proptests {
                 &e,
                 NOW,
                 StatementKind::from_u8(kind_byte),
-                &ConfidenceConfig::default_v1(),
+                &ConfidenceConfig::standard(),
             );
             let expected = e[0].confidence();
             prop_assert!((r - expected).abs() < 1e-6, "r={r} expected={expected}");
@@ -353,7 +353,7 @@ mod proptests {
                 &e,
                 NOW,
                 StatementKind::Event,
-                &ConfidenceConfig::default_v1(),
+                &ConfidenceConfig::standard(),
             );
             let expected = e[0].confidence();
             prop_assert!((r - expected).abs() < 1e-6, "event decayed: r={r} expected={expected}");
@@ -372,7 +372,7 @@ mod proptests {
         ) {
             let (younger, older) = if age_a <= age_b { (age_a, age_b) } else { (age_b, age_a) };
             let kind = StatementKind::from_u8(kind_byte);
-            let cfg = ConfidenceConfig::default_v1();
+            let cfg = ConfidenceConfig::standard();
             let e_young = [evi_at(c, NOW.saturating_sub(younger * NANOS_PER_SEC))];
             let e_old = [evi_at(c, NOW.saturating_sub(older * NANOS_PER_SEC))];
             let r_young = aggregate_confidence(&e_young, NOW, kind, &cfg);
@@ -395,7 +395,7 @@ mod proptests {
                 &e,
                 NOW,
                 StatementKind::from_u8(kind_byte),
-                &ConfidenceConfig::default_v1(),
+                &ConfidenceConfig::standard(),
             );
             prop_assert!((0.0..=1.0).contains(&r) && !r.is_nan(), "out of bounds: {r}");
             let expected = e[0].confidence();

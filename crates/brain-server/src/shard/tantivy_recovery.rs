@@ -163,7 +163,7 @@ fn reason_text(reason: &TantivyRebuildReason) -> Cow<'static, str> {
         TantivyRebuildReason::OpenFailed(error) => {
             format!("index could not be opened: {error}").into()
         }
-        TantivyRebuildReason::IndexedFormMismatch { .. } => "indexed form changed".into(),
+        TantivyRebuildReason::SchemaMismatch => "index schema differs from its scope".into(),
         TantivyRebuildReason::LexicalLanguageMismatch { .. } => "stemming language changed".into(),
         TantivyRebuildReason::PayloadCorrupt(_) => "index metadata is corrupt".into(),
     }

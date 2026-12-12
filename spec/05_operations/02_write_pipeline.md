@@ -1127,15 +1127,9 @@ Those rows are queryable, carry confidence and bi-temporal validity, and are
 what `include_graph` returns beside a recalled memory. A memory edge stays what
 it is: a weighted, kinded pointer between two memories.
 
-### 16. The "edge versioning" question
+### 16. Edge weight updates
 
-Brain considered making edges versioned (so the history of relationships is preserved). Rejected:
-
-- Storage cost grows.
-- Most agents don't need history.
-- Agents that do can encode "edge versions" as separate edges with different kinds.
-
-Currently, edges are last-write-wins. Updating an edge's weight overwrites the previous value.
+Edges are last-write-wins. Updating an edge's weight overwrites its stored value.
 
 ### 17. The "transaction-bracketed" LINK pattern
 

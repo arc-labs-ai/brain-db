@@ -52,7 +52,7 @@ When something goes wrong, Brain prefers to fail loudly:
 - Corruption detected → return error, log critical.
 - Inconsistency detected → log, alert, may fail-stop.
 
-Silent corruption (where wrong data is returned without indication) is the worst outcome. Brain's checks (CRCs, version checks, invariants) prevent this.
+Silent corruption (where wrong data is returned without indication) is the worst outcome. Brain's checks (checksums, typed decoding, and scope checks) prevent this.
 
 ## 3. The "data is sacred" priority
 

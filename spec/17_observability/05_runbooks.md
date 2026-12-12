@@ -343,7 +343,7 @@ on its own, the narrow form is
    without waiting out the current sleep. An unregistered name is a `400`.
 
    **Three workers cannot be stopped, started or run on demand**: `extractor`,
-   `forget_cascade` and `schema_migration` are the
+   `forget_cascade` are the
    write/read-coherence set and every action on them is a `403`
    (`crates/brain-server/src/admin/handlers/worker/mod.rs:31-36`). If one of
    those is the stalled worker, step 4 does not apply — go to step 5.

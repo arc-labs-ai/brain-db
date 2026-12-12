@@ -164,10 +164,7 @@ impl std::fmt::Debug for LlmCredentialRow {
     }
 }
 
-// The type name carries the row encoding's version. redb compares it when the
-// table is opened, so a store whose rows were written under another encoding
-// refuses to open rather than handing rkyv a mismatched archive on every read.
-impl_redb_rkyv_value!(LlmCredentialRow, "brain_metadata::LlmCredentialRow::v2");
+impl_redb_rkyv_value!(LlmCredentialRow, "brain_metadata::LlmCredentialRow");
 
 #[cfg(test)]
 mod tests {
@@ -236,16 +233,22 @@ mod provider_kind_tests {
         );
     }
 
-    /// A row's encoding version travels in the redb value type name, so a
-    /// store written under another encoding is refused at `open_table` rather
-    /// than panicking in rkyv validation on every read.
     #[test]
-    fn the_row_type_name_is_versioned() {
-        let name = <LlmCredentialRow as redb::Value>::type_name();
-        assert_ne!(
-            name,
-            redb::TypeName::new("brain_metadata::LlmCredentialRow"),
-            "the unversioned name is the one an endpoint-less row was stored under"
-        );
+    fn credential_table_refuses_a_foreign_value_type() {
+        use redb::ReadableDatabase;
+
+        const FOREIGN_CREDENTIALS: TableDefinition<(&str, [u8; 16], u8), u64> =
+            TableDefinition::new("provider_credentials");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("credentials.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(FOREIGN_CREDENTIALS).unwrap();
+        txn.commit().unwrap();
+
+        assert!(matches!(
+            db.begin_read().unwrap().open_table(LLM_CREDENTIALS_TABLE),
+            Err(redb::TableError::TableTypeMismatch(_))
+        ));
     }
 }

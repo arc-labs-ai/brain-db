@@ -51,7 +51,7 @@ const OVER_FACTOR: usize = 2;
 // ---------------------------------------------------------------------------
 
 /// HNSW knobs for the statement index. Defaults from
-/// [`Self::default_v1`]: `M=32, ef_construction=200, ef_search=128`,
+/// [`Self::default`]: `M=32, ef_construction=200, ef_search=128`,
 /// capacity hint 1024.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatementHnswParams {
@@ -74,15 +74,6 @@ pub struct StatementHnswParams {
 impl StatementHnswParams {
     /// Differences vs entity HNSW are commented inline.
     #[must_use]
-    pub const fn default_v1() -> Self {
-        Self {
-            m: 32,                // ← vs entity's 16
-            ef_construction: 200, // ← vs entity's 100
-            ef_search: 128,       // ← vs entity's 64
-            ef_search_max: 500,
-            capacity_hint: 1024,
-        }
-    }
 
     /// Validate fields lie in the ranges.
     pub fn validate(&self) -> Result<(), IndexParamsError> {
@@ -109,7 +100,13 @@ impl StatementHnswParams {
 
 impl Default for StatementHnswParams {
     fn default() -> Self {
-        Self::default_v1()
+        Self {
+            m: 32,                // ← vs entity's 16
+            ef_construction: 200, // ← vs entity's 100
+            ef_search: 128,       // ← vs entity's 64
+            ef_search_max: 500,
+            capacity_hint: 1024,
+        }
     }
 }
 
@@ -175,7 +172,7 @@ pub struct StatementHnswIndex {
 }
 
 impl StatementHnswIndex {
-    /// Captures the graph-defining parameters for snapshot compatibility checks.
+    /// Captures the graph parameters checked when loading a snapshot.
     fn fingerprint(params: StatementHnswParams) -> ParamsFingerprint {
         ParamsFingerprint {
             m: u32::try_from(params.m).expect("invariant: m fits in u32"),
@@ -748,7 +745,7 @@ mod tests {
 
     #[test]
     fn params_default_matches_spec() {
-        let p = StatementHnswParams::default_v1();
+        let p = StatementHnswParams::default();
         assert_eq!(p.m, 32, "— higher than entity");
         assert_eq!(p.ef_construction, 200);
         assert_eq!(p.ef_search, 128, "— higher than entity");
@@ -758,21 +755,21 @@ mod tests {
 
     #[test]
     fn params_validate_rejects_out_of_range() {
-        let mut p = StatementHnswParams::default_v1();
+        let mut p = StatementHnswParams::default();
         p.m = 3;
         assert!(matches!(
             p.validate(),
             Err(IndexParamsError::MOutOfRange(3))
         ));
 
-        p = StatementHnswParams::default_v1();
+        p = StatementHnswParams::default();
         p.ef_construction = 49;
         assert!(matches!(
             p.validate(),
             Err(IndexParamsError::EfConstructionOutOfRange(49))
         ));
 
-        p = StatementHnswParams::default_v1();
+        p = StatementHnswParams::default();
         p.ef_search = 501;
         assert!(matches!(
             p.validate(),
@@ -796,7 +793,7 @@ mod tests {
 
     #[test]
     fn insert_then_contains() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let other = StatementId::new();
         assert!(!idx.contains(id));
@@ -809,7 +806,7 @@ mod tests {
 
     #[test]
     fn insert_rejects_duplicate() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         idx.insert(id, &one_hot(0)).unwrap();
         let err = idx.insert(id, &one_hot(1)).expect_err("dup");
@@ -821,14 +818,14 @@ mod tests {
 
     #[test]
     fn search_empty_returns_empty() {
-        let idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let r = idx.search(&one_hot(0), 5).unwrap();
         assert!(r.is_empty());
     }
 
     #[test]
     fn search_returns_inserted_with_high_similarity() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let v = one_hot(7);
         idx.insert(id, &v).unwrap();
@@ -845,7 +842,7 @@ mod tests {
 
     #[test]
     fn search_topk_bounded_by_k() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         for i in 0..10 {
             idx.insert(StatementId::new(), &one_hot(i)).unwrap();
         }
@@ -855,7 +852,7 @@ mod tests {
 
     #[test]
     fn search_orders_by_similarity_descending() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         for i in 0..8 {
             idx.insert(StatementId::new(), &one_hot(i)).unwrap();
         }
@@ -874,7 +871,7 @@ mod tests {
     fn search_with_ef_above_max_errors() {
         // Must be non-empty for the ef check to fire; empty index
         // short-circuits to `Ok(vec![])` before validating `ef`.
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         idx.insert(StatementId::new(), &one_hot(0)).unwrap();
         let err = idx
             .search_with_ef(&one_hot(0), 5, Some(1000))
@@ -889,7 +886,7 @@ mod tests {
 
     #[test]
     fn mark_tombstoned_excludes_from_search() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let a = StatementId::new();
         let b = StatementId::new();
         let c = StatementId::new();
@@ -923,7 +920,7 @@ mod tests {
         // reliable statement-question widening test) lets the widened search
         // reach the live ring; a sparse handful of points can leave the far
         // ring unreachable on the approximate graph.
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let tombstoned: Vec<StatementId> = (0..24).map(|_| StatementId::new()).collect();
         for (i, id) in tombstoned.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -967,7 +964,7 @@ mod tests {
         // recall property of the index itself (even ef widened to its maximum
         // occasionally drops one node on a near-degenerate graph), not of the
         // exhaustion/termination logic this test exists to pin down.
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let live: Vec<StatementId> = (0..3).map(|_| StatementId::new()).collect();
         for (i, id) in live.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -999,7 +996,7 @@ mod tests {
 
     #[test]
     fn mark_tombstoned_idempotent() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         idx.insert(id, &one_hot(0)).unwrap();
         idx.mark_tombstoned(id).unwrap();
@@ -1010,7 +1007,7 @@ mod tests {
 
     #[test]
     fn mark_tombstoned_unknown_errors() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let err = idx.mark_tombstoned(id).expect_err("unknown");
         assert!(matches!(err, StatementHnswError::UnknownStatement(x) if x == id));
@@ -1020,7 +1017,7 @@ mod tests {
 
     #[test]
     fn rebuild_drops_tombstones_and_resets_state() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let ids: Vec<StatementId> = (0..5).map(|_| StatementId::new()).collect();
         for (i, id) in ids.iter().enumerate() {
             idx.insert(*id, &one_hot(i)).unwrap();
@@ -1049,7 +1046,7 @@ mod tests {
 
     #[test]
     fn rebuild_skips_duplicates() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let other = StatementId::new();
         let report = idx

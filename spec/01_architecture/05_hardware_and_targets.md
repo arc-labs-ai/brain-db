@@ -275,7 +275,7 @@ Recommendations:
 - **Monotonic clocks** for measuring durations within a process; wall-clock for memory timestamps.
 - **No wall-clock time travel** — large clock jumps confuse the decay worker. If the operator must adjust system time significantly (>1 minute), pause the decay worker first and restart it after.
 
-Brain does not currently support cross-shard wall-clock ordering of memories. If you need a global LSN ordering across shards, you need a coordination service (out of scope for v1).
+Brain does not currently support cross-shard wall-clock ordering of memories. If you need a global LSN ordering across shards, you need a coordination service (out of scope).
 
 ---
 
@@ -540,7 +540,7 @@ A deployment is single-region and single-node. Replication of any kind — cross
 
 ### 5.4 Strong cross-shard consistency
 
-Each shard is internally linearizable. Cross-shard operations (the rare admin migrations) are eventually consistent. Brain doesn't aim to be a cross-shard transaction system.
+Each shard is internally linearizable. Cross-shard operations (operations involving distinct shard owners) are eventually consistent. Brain doesn't aim to be a cross-shard transaction system.
 
 ### 5.5 Broad multi-tenancy isolation
 

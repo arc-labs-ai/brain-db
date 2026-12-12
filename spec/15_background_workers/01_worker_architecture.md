@@ -282,8 +282,7 @@ Rules the shape implies:
 - **Unknown keys are refused** (`deny_unknown_fields`), so a typo fails boot
   rather than being silently ignored.
 - **Not every knob is configurable.** The audit-log sweeper's 90-day
-  retention, the entity GC's 30-day grace, and the stale-extraction detector's
-  cadence are code defaults with no section to set them from. The LLM response
+  retention and the entity GC's 30-day grace are code defaults with no section to set them from. The LLM response
   cache's TTL is per extractor, declared as `cache_ttl` in the extractor
   document, not an operator knob at all.
 

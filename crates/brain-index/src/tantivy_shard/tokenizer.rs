@@ -31,8 +31,7 @@ use rust_stemmers::{Algorithm, Stemmer};
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
 use unicode_normalization::UnicodeNormalization;
 
-/// Name the brain analyzer is registered under. Both schemas' `TEXT` fields
-/// use this analyzer, and its term output contributes to the indexed-form stamp.
+/// Registered analyzer for both lexical schemas' `TEXT` fields.
 pub const BRAIN_TOKENIZER_NAME: &str = "default";
 
 /// `\bhttps?://\S+`.
@@ -138,8 +137,7 @@ static ACTIVE_LANGUAGE: LazyLock<(&'static str, Option<Algorithm>)> = LazyLock::
 
 /// Canonical name of the stemming language this process indexes and
 /// queries with — one of the names in `[retrieval] lexical_language`, or
-/// `"none"`. Stamped alongside each lexical index so an index built under
-/// a different language is detected rather than queried.
+/// `"none"`. Rebuild lexical indexes and postings when this setting changes.
 #[must_use]
 pub fn active_lexical_language() -> &'static str {
     ACTIVE_LANGUAGE.0

@@ -1,23 +1,6 @@
 //! The three tables `aids.cache` holds.
 //!
-//! All three were rows in `metadata.redb` until §2's file was built. They are
-//! plaintext, keyed on an id with no subject in it, and derived — which is
-//! exactly the combination that made them §2's worst entry while they sat in
-//! the row store: inside **I2**'s declared snapshot set, reached by no key,
-//! and claimed by §9a phase 2 to have been both shredded and dropped when
-//! neither was true.
-//!
-//! ## The generation record moves with the vectors, and it has to
-//!
-//! [`HYPE_GENERATION_TABLE`] is the generator's own gate: a memory is skipped
-//! only when its stored record names both the extractor version running now
-//! and the recomputed `(text, neighborhood)` hash. A changed memory, a changed
-//! neighborhood and a bumped extractor version each reopen the gate. Left
-//! behind in the row store the record would outlive the vectors it gates, and
-//! a dropped cache would then never refill — the gate would say "already
-//! generated" about vectors that no longer exist. A cache whose drop is not
-//! recoverable is not a cache, so the gate is part of the cache and is dropped
-//! with it.
+//! The generation record and its vectors share the cache lifetime.
 
 use redb::TableDefinition;
 
@@ -33,21 +16,11 @@ pub const HYPE_VECTOR_BYTES: usize = brain_core::VECTOR_DIM * core::mem::size_of
 pub const HYPE_QUESTION_VECTORS_TABLE: TableDefinition<'static, [u8; 17], [u8; HYPE_VECTOR_BYTES]> =
     TableDefinition::new("hype_question_vectors");
 
-/// Bytes per stored generation record: a 4-byte big-endian extractor version
-/// followed by the 32-byte `(text, neighborhood)` hash.
-pub const HYPE_GENERATION_BYTES: usize = 4 + 32;
+/// Bytes in a BLAKE3 input hash.
+pub const HYPE_GENERATION_BYTES: usize = 32;
 
-/// `MemoryId.to_be_bytes()` (16 bytes) → the generation record behind this
-/// memory's current HyPE questions: the extractor version that produced them
-/// and the blake3 hash of the `(text, neighborhood)` pair it read.
-///
-/// One row per memory, overwritten on every regeneration, so the record always
-/// describes the vectors actually stored. The write-time refresh worker
-/// regenerates unless the stored record matches the extractor version running
-/// now AND the recomputed hash: a changed memory, a changed neighborhood and a
-/// bumped extractor version each reopen the gate, and only a match on both
-/// skips the LLM. An absent row means eligible, which is what makes a dropped
-/// cache refill.
+/// Memory ID (16 bytes) to BLAKE3 hash of the text and neighborhood.
+/// Generation is skipped when the stored hash matches the current input.
 pub const HYPE_GENERATION_TABLE: TableDefinition<'static, [u8; 16], [u8; HYPE_GENERATION_BYTES]> =
     TableDefinition::new("hype_generation");
 

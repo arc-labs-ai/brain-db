@@ -8,10 +8,7 @@
 //! and a reader that validates every hit against the owning memory row is
 //! what makes it safe.
 //!
-//! Generation is gated on [`HypeGeneration`]: a memory's stored questions are
-//! current only for the extractor version that produced them and the exact
-//! `(text, neighborhood)` pair it read, so a bumped
-//! [`HYPE_EXTRACTOR_VERSION`] reopens the gate on every memory.
+//! A memory's generation record stores the hash of its text and neighborhood.
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use redb::ReadableTable;
@@ -101,18 +98,7 @@ pub fn hype_has_vectors(rtxn: &AidRead, memory_id: MemoryId) -> Result<bool, Hyp
 /// Retire everything HyPE holds for `memory_id`: every question vector, and the
 /// generation record that describes them (FORGET cascade).
 ///
-/// The record never outlives the vectors it gates. One that did would answer
-/// "already generated" about vectors that no longer exist, and the memory would
-/// hold no aids until its text, its neighborhood or the extractor version
-/// moved — the drop that never refills, at per-memory granularity. This is the
-/// only function that removes a memory's question vectors, so every path that
-/// retires them — erasure phase 1, a space purge, `FORGET`, slot reclaim — gets
-/// that property from here and cannot forget to ask for it.
-///
-/// Returns the number of rows removed, the generation record counted among
-/// them. No-op on a memory that owns neither. A record written for an input the
-/// generator answered with no usable question is a record with no vectors, and
-/// it is removed here like any other.
+/// The generation record is removed in the same transaction as the vectors.
 pub fn hype_vectors_delete_memory(
     wtxn: &AidWrite,
     memory_id: MemoryId,
@@ -135,58 +121,18 @@ pub fn hype_vectors_delete_memory(
     Ok(removed)
 }
 
-/// The HyPE generator's version.
-///
-/// Bumped whenever a change to the generator would produce different questions
-/// from the same input — the prompt, the parse, the question count, the family
-/// of questions asked. It is half of every stored generation record, so a bump
-/// reopens the gate on every memory: aids a prior version derived are
-/// regenerated on the next pass rather than kept. The LLM response cache keys
-/// on the same number, so a bumped version never reads a reply the previous
-/// one paid for.
-pub const HYPE_EXTRACTOR_VERSION: u32 = 1;
-
-/// What produced a memory's current HyPE question vectors.
-///
-/// Both halves decide: the stored questions are current only for the extractor
-/// version that wrote them and for the exact `(text, neighborhood)` pair that
-/// version read.
+/// The input identity of a memory's current HyPE question vectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HypeGeneration {
-    /// The generator version that produced the stored questions.
-    pub extractor_version: u32,
-    /// blake3 of the `(text, neighborhood)` pair the generator read.
-    pub input_hash: [u8; 32],
+    /// BLAKE3 hash of the text and neighborhood.
+    pub input_hash: [u8; HYPE_GENERATION_BYTES],
 }
 
 impl HypeGeneration {
-    /// A record stamped with the generator version running now.
+    /// The input identity for the generated questions.
     #[must_use]
-    pub const fn current(input_hash: [u8; 32]) -> Self {
-        Self {
-            extractor_version: HYPE_EXTRACTOR_VERSION,
-            input_hash,
-        }
-    }
-
-    /// Stored image: a 4-byte big-endian extractor version, then the hash.
-    fn to_bytes(self) -> [u8; HYPE_GENERATION_BYTES] {
-        let mut out = [0u8; HYPE_GENERATION_BYTES];
-        out[..4].copy_from_slice(&self.extractor_version.to_be_bytes());
-        out[4..].copy_from_slice(&self.input_hash);
-        out
-    }
-
-    /// Inverse of [`Self::to_bytes`].
-    fn from_bytes(bytes: &[u8; HYPE_GENERATION_BYTES]) -> Self {
-        let mut version = [0u8; 4];
-        version.copy_from_slice(&bytes[..4]);
-        let mut input_hash = [0u8; 32];
-        input_hash.copy_from_slice(&bytes[4..]);
-        Self {
-            extractor_version: u32::from_be_bytes(version),
-            input_hash,
-        }
+    pub const fn current(input_hash: [u8; HYPE_GENERATION_BYTES]) -> Self {
+        Self { input_hash }
     }
 }
 
@@ -202,7 +148,7 @@ pub fn hype_generation_get(
     let t = rtxn.inner().open_table(HYPE_GENERATION_TABLE)?;
     let generation = t
         .get(&memory_id.to_be_bytes())?
-        .map(|g| HypeGeneration::from_bytes(&g.value()));
+        .map(|g| HypeGeneration::current(g.value()));
     Ok(generation)
 }
 
@@ -217,18 +163,11 @@ pub fn hype_generation_put(
     generation: HypeGeneration,
 ) -> Result<(), HypeOpError> {
     let mut t = wtxn.inner().open_table(HYPE_GENERATION_TABLE)?;
-    t.insert(&memory_id.to_be_bytes(), &generation.to_bytes())?;
+    t.insert(&memory_id.to_be_bytes(), &generation.input_hash)?;
     Ok(())
 }
 
-/// Whether `memory_id`'s stored HyPE questions are the ones this build would
-/// generate from `input_hash`.
-///
-/// The generation gate, and the only thing that skips generation. It answers
-/// `false` — regenerate — when the memory's text or neighborhood has moved,
-/// when the extractor version has moved, and on a cold cache. The extractor
-/// version is folded in here rather than supplied by the caller, so no caller
-/// can gate on the input alone.
+/// Whether the memory has questions generated from this input hash.
 pub fn hype_generation_is_current(
     rtxn: &AidRead,
     memory_id: MemoryId,
@@ -338,18 +277,8 @@ mod tests {
         assert_eq!(rows[0].0, mem(2), "only memory 2 survives");
     }
 
-    /// Extractor versions that are not this build's, in both directions: a
-    /// bump and a rollback both mean the stored aids came from another
-    /// generator.
-    fn other_extractor_versions() -> [u32; 2] {
-        [
-            HYPE_EXTRACTOR_VERSION.wrapping_add(1),
-            HYPE_EXTRACTOR_VERSION.wrapping_sub(1),
-        ]
-    }
-
     #[test]
-    fn the_generation_record_round_trips_both_halves_and_absent_is_none() {
+    fn the_generation_record_round_trips_and_absent_is_none() {
         let (_d, db) = open();
         // Absent table / row ⇒ None (never panics on a fresh db).
         let rtxn = db.read_txn().unwrap();
@@ -362,7 +291,6 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let stored = hype_generation_get(&rtxn, mem(1)).unwrap().expect("record");
-        assert_eq!(stored.extractor_version, HYPE_EXTRACTOR_VERSION);
         assert_eq!(stored.input_hash, [7u8; 32]);
         assert_eq!(
             hype_generation_get(&rtxn, mem(1)).unwrap(),
@@ -385,40 +313,8 @@ mod tests {
         );
     }
 
-    /// An extractor version bump invalidates the aids it should: the memory's
-    /// text and neighborhood have not moved, so only the version can reopen
-    /// the gate — and it does.
     #[test]
-    fn aids_derived_by_another_extractor_version_are_not_current() {
-        let input = [5u8; 32];
-        for version in other_extractor_versions() {
-            let (_d, db) = open();
-            let wtxn = db.write_txn().unwrap();
-            hype_vector_put(&wtxn, mem(1), 0, &vec_seed(0.4)).unwrap();
-            hype_generation_put(
-                &wtxn,
-                mem(1),
-                HypeGeneration {
-                    extractor_version: version,
-                    input_hash: input,
-                },
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-
-            let rtxn = db.read_txn().unwrap();
-            assert!(
-                !hype_generation_is_current(&rtxn, mem(1), input).unwrap(),
-                "aids stamped extractor version {version} must not gate this \
-                 build's generation",
-            );
-        }
-    }
-
-    /// And it invalidates nothing it should not: same version, same input, no
-    /// regeneration and no LLM call.
-    #[test]
-    fn an_unchanged_memory_at_this_extractor_version_stays_current() {
+    fn unchanged_input_stays_current() {
         let (_d, db) = open();
         let input = [6u8; 32];
         let wtxn = db.write_txn().unwrap();
@@ -429,7 +325,7 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         assert!(
             hype_generation_is_current(&rtxn, mem(1), input).unwrap(),
-            "same extractor version and same input: nothing to regenerate",
+            "matching input skips regeneration",
         );
         assert!(
             !hype_generation_is_current(&rtxn, mem(1), [7u8; 32]).unwrap(),

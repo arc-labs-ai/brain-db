@@ -10,7 +10,7 @@ pub mod slot;
 pub use allocator::{AllocError, FreeError, SlotAllocator};
 pub use file::{
     ArenaBindError, ArenaFile, ArenaGrowError, ArenaOpenError, DEFAULT_INITIAL_CAPACITY_SLOTS,
-    FORMAT_VERSION_V1, HEADER_CRC_COVERAGE_END, HEADER_LEN, HEADER_MAGIC, NO_MODEL_BOUND,
+    HEADER_CRC_COVERAGE_END, HEADER_LEN, HEADER_MAGIC, NO_MODEL_BOUND,
 };
 pub use slot::{
     flags, Slot, SlotMeta, META_BYTES, META_CRC_COVERAGE_END, META_OFFSET_IN_SLOT, SLOT_ALIGN,

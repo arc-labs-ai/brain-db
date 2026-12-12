@@ -162,7 +162,7 @@ impl LlmClient for AlwaysYesLlm {
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
                 cost_micro_usd: 1,
-                model_version: "fake-disambiguator-v1".to_string(),
+                model_version: "fake-disambiguator".to_string(),
             })
         })
     }
@@ -193,9 +193,6 @@ impl Extractor for SurfaceMentionStub {
     fn name(&self) -> &str {
         "test:surface_mentions"
     }
-    fn extractor_version(&self) -> u32 {
-        1
-    }
     fn run<'a>(
         &'a self,
         _ctx: &'a ExtractionContext<'a>,
@@ -215,7 +212,6 @@ impl Extractor for SurfaceMentionStub {
                         end: start + surface.len(),
                         confidence: 0.9,
                         extractor_id: id.raw(),
-                        extractor_version: 1,
                     }))
                 })
                 .collect();
@@ -252,9 +248,6 @@ impl Extractor for CrossTypeReuseStub {
     fn name(&self) -> &str {
         "test:cross_type_reuse"
     }
-    fn extractor_version(&self) -> u32 {
-        1
-    }
     fn run<'a>(
         &'a self,
         _ctx: &'a ExtractionContext<'a>,
@@ -275,7 +268,7 @@ impl Extractor for CrossTypeReuseStub {
                         object_text: Some(object.to_string()),
                         confidence: 0.9,
                         extractor_id: id.raw(),
-                        extractor_version: 1,
+
                         is_stateful: false,
                         subject_is_memory: false,
                         object_is_entity: false, // literal value — no object entity audit
@@ -297,7 +290,6 @@ impl Extractor for CrossTypeReuseStub {
                         end: start + surface.len(),
                         confidence: 0.9,
                         extractor_id: id.raw(),
-                        extractor_version: 1,
                     }))
                 })
                 .collect();
@@ -450,7 +442,7 @@ fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extracto
     );
 
     let entity_hnsw = Arc::new(PLRwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        EntityHnswIndex::new(EntityHnswParams::default()).unwrap(),
     ));
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(64);
     let worker = ExtractorWorker::new(rx)

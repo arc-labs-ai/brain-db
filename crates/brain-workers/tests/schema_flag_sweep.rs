@@ -1,20 +1,7 @@
-//! End-to-end test for the SCHEMA_UPLOAD → flag-sweep pipeline.
-//!
-//! Verifies that `Phase::UpsertSchema` submitted through the unified
-//! write path enqueues a `SchemaFlagSweepJob`, and that the
-//! SchemaMigrationWorker's drive_one_batch drains it and re-aligns the
-//! `OUTSIDE_ACTIVE_SCHEMA` flag bit across the namespace's statements.
-//!
-//! Contract: the upload's wtxn no longer carries the sweep — the worker
-//! is the only place flag-bit maintenance happens. A pre-existing
-//! statement against an open-vocabulary predicate stays clean
-//! immediately after upload commit, and gains the bit only after the
-//! worker drains the post-commit enqueue.
+//! Schema activation preserves statements outside the active declaration.
 
 use brain_metadata::DeclScope;
 use redb::ReadableTable;
-use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use brain_core::{
@@ -25,15 +12,12 @@ use brain_core::{EntityId, ExtractorId, MemoryId, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
+use brain_metadata::space_schema::statement_outside_active_schema;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::statement::{statement_flags, OpenStatementRows};
-use brain_ops::{
-    Phase, RealWriterHandle, SchemaFlagSweepJob, SchemaMigrationMetrics, Write, WriteId,
-};
+use brain_metadata::tables::statement::OpenStatementRows;
+use brain_ops::{Phase, RealWriterHandle, Write, WriteId};
 use brain_planner::{SharedMetadataDb, WriterHandle};
-use brain_workers::workers::schema_migration::SchemaMigrationWorker;
-use brain_workers::WorkerContext;
 use tempfile::TempDir;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -63,44 +47,27 @@ impl Dispatcher for MockDispatcher {
 struct Fixture {
     writer: Arc<RealWriterHandle>,
     metadata: SharedMetadataDb,
-    worker: SchemaMigrationWorker,
-    ctx: WorkerContext,
     _tempdir: TempDir,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let parts = brain_workers::test_support::shard_parts(tempdir.path());
-    let mut writer_raw = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
-
-    let (tx, rx) = flume::unbounded::<SchemaFlagSweepJob>();
-    writer_raw.set_schema_flag_sweep_sender(tx);
-    let metrics = Arc::new(SchemaMigrationMetrics::new());
-    writer_raw.set_schema_flag_sweep_metrics(metrics.clone());
-    let writer = Arc::new(writer_raw);
-
-    let worker = SchemaMigrationWorker::new(rx).with_metrics(metrics);
-
-    // The writer and the executor over the one resolver.
+    let writer = Arc::new(RealWriterHandle::new(
+        parts.stores.clone(),
+        parts.hnsw_writer,
+    ));
     let executor = brain_workers::test_support::executor_over(
         &parts.stores,
         parts.index,
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         writer.clone() as Arc<dyn WriterHandle>,
     );
-    // The store the sweep reaches, not the shard store.
     let metadata = brain_workers::test_support::tenant_store(&executor);
 
-    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
-    let ctx = WorkerContext {
-        ops,
-        shutdown: Arc::new(AtomicBool::new(false)),
-    };
     Fixture {
         writer,
         metadata,
-        worker,
-        ctx,
         _tempdir: tempdir,
     }
 }
@@ -199,11 +166,11 @@ fn write_statement(
     sid
 }
 
-fn statement_has_outside_flag(metadata: &SharedMetadataDb, sid: StatementId) -> bool {
+fn statement_is_outside_schema(metadata: &SharedMetadataDb, sid: StatementId) -> bool {
     let rtxn = metadata.read_txn().unwrap();
     let t = rtxn.open_statement_rows().unwrap();
     let row = t.get(&sid.to_bytes()).unwrap().unwrap().value();
-    row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA)
+    statement_outside_active_schema(&rtxn, &row).unwrap()
 }
 
 fn submit_upload(writer: &RealWriterHandle, source: &str) {
@@ -227,24 +194,13 @@ fn submit_upload(writer: &RealWriterHandle, source: &str) {
     rt.block_on(writer.submit(write)).unwrap();
 }
 
-fn drive_worker_once(worker: &SchemaMigrationWorker, ctx: &WorkerContext) -> usize {
-    use brain_workers::Worker as WorkerTrait;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(WorkerTrait::run_cycle(worker, ctx)).unwrap()
-}
-
 #[test]
-fn schema_upload_enqueues_post_commit_and_worker_drains_to_flag_outside_rows() {
+fn schema_activation_preserves_statements_outside_the_active_declaration() {
     let fx = build_fixture();
     let subject = put_subject(&fx.metadata);
-    // Pre-upload schemaless writes against `acme:ghost` (open-vocab).
     let sid_ghost = write_statement(&fx.metadata, subject, "acme", "ghost");
+    assert!(!statement_is_outside_schema(&fx.metadata, sid_ghost));
 
-    // Schema upload via the unified write path. Declares only
-    // `prefers` — `ghost` falls outside.
     let source = r#"
 namespace acme
 
@@ -257,37 +213,7 @@ define predicate prefers {
 "#;
     submit_upload(&fx.writer, source);
 
-    // Immediately after upload commit, the storage layer must NOT have
-    // flagged anything — the sweep is post-commit work the worker
-    // owns.
-    assert!(
-        !statement_has_outside_flag(&fx.metadata, sid_ghost),
-        "upload wtxn must not run an inline flag-sweep",
-    );
-
-    // The writer's post-commit fan-out should have enqueued exactly
-    // one job.
-    assert_eq!(
-        fx.worker.queue_depth(),
-        1,
-        "submit must enqueue exactly one flag-sweep job"
-    );
-
-    let processed = drive_worker_once(&fx.worker, &fx.ctx);
-    assert_eq!(processed, 1);
-    assert_eq!(fx.worker.queue_depth(), 0);
-
-    // After the worker drains, the ghost row carries the flag.
-    assert!(
-        statement_has_outside_flag(&fx.metadata, sid_ghost),
-        "post-sweep: ghost-predicate row must carry OUTSIDE_ACTIVE_SCHEMA",
-    );
-
-    let s = fx.worker.metrics().snapshot();
-    assert_eq!(s.sweeps_completed_total, 1);
-    assert_eq!(s.rows_flagged_total, 1);
-    assert_eq!(s.rows_cleared_total, 0);
-    assert_eq!(s.errors_total, 0);
+    assert!(statement_is_outside_schema(&fx.metadata, sid_ghost));
 }
 
 fn __ts() -> brain_metadata::RowScope {

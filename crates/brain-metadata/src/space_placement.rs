@@ -21,10 +21,8 @@ type PendingTable = TableDefinition<'static, &'static Key, &'static [u8; 16]>;
 
 const PLACEMENTS: PlacementTable = TableDefinition::new("space_placements");
 const PENDING: PendingTable = TableDefinition::new("space_pending");
-const ROW_VERSION: u8 = 2;
-const RECORDS_LAYOUT_EPOCH: u32 = 2;
-const INTENT_LEN: usize = 74;
-const EVIDENCE_LEN: usize = 36;
+const INTENT_LEN: usize = 73;
+const EVIDENCE_LEN: usize = 32;
 const RETIRE_REQUEST_LEN: usize = 16;
 const MAX_PAGE_ROWS: usize = 256;
 
@@ -186,16 +184,12 @@ pub enum PlacementCorruption {
     MissingTables,
     #[error("invalid stored placement row length")]
     Length,
-    #[error("unsupported placement row version {0}")]
-    Version(u8),
     #[error("unknown placement state {0}")]
     State(u8),
     #[error("invalid stored placement identity")]
     Identity,
     #[error("invalid stored records evidence")]
     Evidence,
-    #[error("unsupported records layout epoch {0}")]
-    RecordsEpoch(u32),
     #[error("placement and pending index disagree")]
     PendingIndex,
 }
@@ -403,7 +397,7 @@ impl<'db> SpacePlacements<'db> {
         })
     }
 
-    /// Activate only an exact prior Prepared value after the publication owner
+    /// Activate only an exact Prepared value after the publication owner
     /// has verified the final generation and synced its parent directory.
     pub fn activate(&self, prepared: SpacePlacement) -> Result<SpacePlacement, PlacementError> {
         let PlacementState::Prepared(evidence) = prepared.state else {
@@ -776,14 +770,13 @@ fn encode(placement: SpacePlacement) -> Vec<u8> {
             + evidence.map_or(0, |_| EVIDENCE_LEN)
             + retire_request.map_or(0, |_| RETIRE_REQUEST_LEN),
     );
-    bytes.extend([ROW_VERSION, tag]);
+    bytes.push(tag);
     let intent = placement.intent;
     bytes.extend(intent.identity.generation().as_bytes());
     bytes.extend(intent.request_id);
     bytes.extend(intent.request_digest);
     bytes.extend(intent.created_at_unix_nanos.to_be_bytes());
     if let Some(evidence) = evidence {
-        bytes.extend(RECORDS_LAYOUT_EPOCH.to_be_bytes());
         bytes.extend(evidence.key_binding);
         bytes.extend(evidence.device.to_be_bytes());
         bytes.extend(evidence.inode.get().to_be_bytes());
@@ -802,10 +795,7 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], Placeme
 }
 
 fn decode(key: &Key, bytes: &[u8]) -> Result<SpacePlacement, PlacementCorruption> {
-    let [version, tag] = field(bytes, 0)?;
-    if version != ROW_VERSION {
-        return Err(PlacementCorruption::Version(version));
-    }
+    let [tag] = field(bytes, 0)?;
     let expected_len = match tag {
         0 => INTENT_LEN,
         1..=3 => INTENT_LEN + EVIDENCE_LEN,
@@ -818,26 +808,22 @@ fn decode(key: &Key, bytes: &[u8]) -> Result<SpacePlacement, PlacementCorruption
     let identity = SpaceIdentity::new(
         NamespaceUuid::from_bytes(field(key, 0)?),
         SpaceId::from(field(key, 16)?),
-        SpaceId::from(field(bytes, 2)?).0,
+        SpaceId::from(field(bytes, 1)?).0,
     )
     .map_err(|_| PlacementCorruption::Identity)?;
     let intent = CreatePlacement::new(
         identity,
-        field(bytes, 18)?,
-        field(bytes, 34)?,
-        u64::from_be_bytes(field(bytes, 66)?),
+        field(bytes, 17)?,
+        field(bytes, 33)?,
+        u64::from_be_bytes(field(bytes, 65)?),
     );
     let state = if tag == 0 {
         PlacementState::Reserved
     } else {
-        let epoch = u32::from_be_bytes(field(bytes, INTENT_LEN)?);
-        if epoch != RECORDS_LAYOUT_EPOCH {
-            return Err(PlacementCorruption::RecordsEpoch(epoch));
-        }
         let evidence = RecordsEvidence::new(
-            field(bytes, INTENT_LEN + 4)?,
-            u64::from_be_bytes(field(bytes, INTENT_LEN + 20)?),
-            u64::from_be_bytes(field(bytes, INTENT_LEN + 28)?),
+            field(bytes, INTENT_LEN)?,
+            u64::from_be_bytes(field(bytes, INTENT_LEN + 16)?),
+            u64::from_be_bytes(field(bytes, INTENT_LEN + 24)?),
         )
         .map_err(|_| PlacementCorruption::Evidence)?;
         match tag {
@@ -933,7 +919,7 @@ mod tests {
         let (rows, _) = repo.placement_page(None, all).unwrap().into_parts();
         assert_eq!(rows, vec![retiring]);
         let bytes = encode(retiring);
-        assert_eq!(bytes[1], 4);
+        assert_eq!(bytes[0], 4);
         assert_eq!(bytes.len(), INTENT_LEN + EVIDENCE_LEN + RETIRE_REQUEST_LEN);
         let key = key(target.namespace(), *target.space().0.as_bytes());
         assert_eq!(decode(&key, &bytes), Ok(retiring));

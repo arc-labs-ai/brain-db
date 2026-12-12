@@ -1,6 +1,6 @@
 # 10.05 Failure Modes and Audit
 
-> **TL;DR.** Metadata-store failure modes (redb file corruption, transaction abort, lock contention, schema-version mismatch) and the audit-table layout (extraction audit, resolution audit, merge log) that records every operationally-significant event.
+> **TL;DR.** Metadata-store failure modes (redb file corruption, transaction abort, lock contention, typed store admission failure) and the audit-table layout (extraction audit, resolution audit, merge log) that records every operationally-significant event.
 
 ## Failure Modes
 
@@ -75,19 +75,11 @@ What can go wrong with the metadata store and how Brain responds.
 
 **Operator action.** Investigate disk. May need to restore from backup if the corruption is widespread.
 
-## 6. Schema version mismatch
+## 6. Store admission failure
 
-**Failure mode.** The metadata file's storage format version is not the one this binary writes.
-
-**Detection.** On open, Brain reads the single version row from `__schema_meta` and compares it to its own (see [`02_table_layout.md`](02_table_layout.md) §6).
-
-**Response.** Brain refuses to open, in either direction, with a distinct error for each:
-- A **newer** file: the binary is older than the data it is being pointed at. The message names both versions and says to upgrade the substrate or restore from a compatible backup.
-- An **older** file: the message names both versions and says to delete the data directory and restart for a fresh database.
-
-Refusal is the whole design. There is no migration registry and no migration tool, so an older file has nowhere to go; opening it anyway is worse than refusing, because the failures it produces do not announce themselves as version problems. A `memory_artifacts` bundle that does not parse resolves to the default, so the inspect view of every stored memory comes back blank with nothing logged, and an rkyv row that does not resolve panics the reader — which the admin audit query and the audit sweeper both are.
-
-**Operator action.** For a newer file, upgrade Brain or point it at a file this binary wrote. For an older file, start from an empty data directory; there is nothing to migrate and nothing to recover in place.
+An invalid metadata store identity, scope or typed table definition refuses
+admission. The failure identifies the affected store. See
+[Store admission](02_table_layout.md#6-store-admission).
 
 ## 7. Open-time index construction failure
 
@@ -96,7 +88,7 @@ Refusal is the whole design. There is no migration registry and no migration too
 **Detection.** The error propagates out of the open path before the transaction commits.
 
 **Response.**
-- The open-time write transaction aborts, so the version stamp, the table materialization and the index rows all roll back together. The file is byte-identical to what it was before the open attempt.
+- The open-time write transaction aborts, so the table materialization and the index rows all roll back together. The file is byte-identical to what it was before the open attempt.
 - Brain refuses to start.
 
 These indexes are derived data, rebuilt from the primary rows exactly as the in-RAM indexes are, and the rebuild is idempotent — a no-op once the index holds a row. So a retry is free and a partial build is not a state the file can be left in.
@@ -220,7 +212,7 @@ These indexes are derived data, rebuilt from the primary rows exactly as the in-
 - If the deployment uses replication or snapshots, the operator restores.
 - Otherwise: data is lost.
 
-**Operator action.** Restore from snapshot. Brain doesn't have built-in replication in v1.
+**Operator action.** Restore from snapshot. Brain doesn't have built-in replication.
 
 ## 18. The error-reporting discipline
 
@@ -266,13 +258,12 @@ pub struct ExtractionAudit {
     pub audit_id_bytes: [u8; 16],       // UUIDv7
     pub memory_id_bytes: [u8; 16],
     pub extractor_id: u32,
-    pub extractor_version: u32,
     pub schema_version: u32,
     pub started_at_unix_nanos: u64,
     pub completed_at_unix_nanos: u64,
     pub status: u8,                     // extraction_status::*
     pub status_reason: String,          // empty on SUCCESS
-    pub outputs: Vec<OutputRef>,        // ≤ OUTPUTS_CAP (64); overflow → follow-on row (post-v1)
+    pub outputs: Vec<OutputRef>,        // ≤ OUTPUTS_CAP (64)
     pub cost_micro_usd: u64,            // 0 for pattern + classifier; the LLM tier fills it
     pub model_metadata: Vec<u8>,        // rkyv-archived blob; empty for non-LLM
     pub input_hash: [u8; 32],           // BLAKE3 of memory.text

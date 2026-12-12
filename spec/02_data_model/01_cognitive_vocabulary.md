@@ -103,7 +103,7 @@ A logical scope within a space's memory — a conversation, a run, a task ([`03_
 
 - **Namespace** — too database-flavored.
 - **Topic** — too topical; sessions can be cross-topic.
-- **Tag** — multi-attach; Brain places each memory in exactly one session (in v1).
+- **Tag** — multi-attach; Brain places each memory in exactly one session .
 - **Project** — too application-specific.
 - **Folder** — too filesystem-flavored.
 - **Collection** — generic.

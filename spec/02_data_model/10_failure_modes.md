@@ -121,15 +121,13 @@ Brain does hash text with [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), but f
 
 **Implication.** Clients should not assume read-your-own-write across operations unless they're sequenced through the same connection.
 
-## 12. Schema version mismatch
+## 12. Format validation failure
 
-**Failure mode.** A client (or storage file) is at a different format version than the server. Cannot understand the data.
-
-**Detection.** Format-version checks at load time (storage) and handshake (wire).
-
-**Response.** Refuse to load (storage) or refuse the connection (wire). The storage error names the version found and the version required, and the refusal is symmetric: a file older than the binary and a file newer than it are both refused. The wire handshake likewise rejects any version but its own, with no negotiation.
-
-**Implication.** Operators run clients and servers at the same Brain release. There is no converter for an off-version data directory — a storage-format bump is a re-ingest, not an upgrade step. See [`../00_overview/03_versioning.md`](../00_overview/03_versioning.md) §4.
+The native frame reader validates framing and integrity. HELLO requires protocol version 1.
+Storage readers validate typed layout, length, integrity and owner scope.
+A failed store admission identifies the affected file and refuses startup.
+Use the [reset procedure](../00_overview/03_versioning.md#reset-procedure)
+when changing stored encodings.
 
 ## 13. Out-of-space conditions
 
@@ -149,7 +147,7 @@ This is the operational edge of §10. Every memory carries the fingerprint of th
 
 There is no re-embedding path, so the mix does not resolve itself: whichever model is running, the memories encoded under the other are unreachable. The one recovery that works is to put the original model back, which restores access to everything encoded under it and strands whatever was written under the other.
 
-The honest reading is that the fingerprint is a correctness guard, not a migration mechanism. It guarantees a query is never answered from an incomparable vector space; it does not make a model change survivable. Pin the embedding model for the life of a data directory.
+The fingerprint prevents queries from mixing incomparable vector spaces. Pin the embedding model for the life of a data directory.
 
 ## 15. Validation failures at ingest
 

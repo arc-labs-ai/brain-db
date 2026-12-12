@@ -254,20 +254,14 @@ fn corrupt_rows_and_pending_index_are_not_treated_as_absence() {
         let row = table.get(&key).unwrap().unwrap().value().to_vec();
         row
     };
-    let mut legacy = original.clone();
-    legacy[0] = 1;
-    let mut newer = original.clone();
-    newer[0] = 3;
     let mut unknown_state = original.clone();
-    unknown_state[1] = 4;
+    unknown_state[0] = 0xff;
     let mut nil_generation = original.clone();
-    nil_generation[2..18].fill(0);
+    nil_generation[1..17].fill(0);
     for (malformed, expected) in [
-        (vec![0; 1], PlacementCorruption::Length),
+        (original[..1].to_vec(), PlacementCorruption::Length),
         (vec![2; 4096], PlacementCorruption::Length),
-        (legacy, PlacementCorruption::Version(1)),
-        (newer, PlacementCorruption::Version(3)),
-        (unknown_state, PlacementCorruption::State(4)),
+        (unknown_state, PlacementCorruption::State(0xff)),
         (nil_generation, PlacementCorruption::Identity),
     ] {
         let txn = db.begin_write().unwrap();
@@ -339,7 +333,7 @@ fn page_order_and_cursor_stay_inside_the_namespace_prefix() {
 }
 
 #[test]
-fn prepared_rows_require_exact_epoch_and_complete_evidence() {
+fn prepared_rows_require_complete_evidence() {
     let (_directory, db) = fixture();
     let repo = owner(&db, 1, 2);
     repo.initialize().unwrap();
@@ -354,14 +348,14 @@ fn prepared_rows_require_exact_epoch_and_complete_evidence() {
         let row = table.get(&key).unwrap().unwrap().value().to_vec();
         row
     };
-    let mut wrong_epoch = original.clone();
-    wrong_epoch[74..78].copy_from_slice(&3u32.to_be_bytes());
     let mut nil_binding = original.clone();
-    nil_binding[78..94].fill(0);
+    nil_binding[73..89].fill(0);
     for (corrupt, expected) in [
-        (wrong_epoch, PlacementCorruption::RecordsEpoch(3)),
         (nil_binding, PlacementCorruption::Evidence),
-        (original[..109].to_vec(), PlacementCorruption::Length),
+        (
+            original[..original.len() - 1].to_vec(),
+            PlacementCorruption::Length,
+        ),
     ] {
         let txn = db.begin_write().unwrap();
         txn.open_table(PLACEMENTS)
@@ -462,8 +456,8 @@ fn initializing_attestation_is_durable_exact_and_required_before_preparation() {
     let txn = db.begin_read().unwrap();
     let table = txn.open_table(PLACEMENTS).unwrap();
     let bytes = table.get(&row_key(1, 2)).unwrap().unwrap().value().to_vec();
-    assert_eq!(bytes.len(), 110);
-    assert_eq!(&bytes[..2], &[2, 1]);
+    assert_eq!(bytes.len(), 105);
+    assert_eq!(bytes[0], 1);
     drop(table);
     drop(txn);
     drop(db);
@@ -483,7 +477,7 @@ fn initializing_attestation_is_durable_exact_and_required_before_preparation() {
 }
 
 #[test]
-fn initializing_codec_refuses_legacy_and_malformed_evidence_without_rewriting() {
+fn initializing_codec_refuses_malformed_evidence_without_rewriting() {
     let (directory, db) = fixture();
     let repo = owner(&db, 1, 2);
     repo.initialize().unwrap();
@@ -500,17 +494,14 @@ fn initializing_codec_refuses_legacy_and_malformed_evidence_without_rewriting() 
         .unwrap()
         .value()
         .to_vec();
-    let mut legacy = original.clone();
-    legacy[0] = 1;
     let mut nil = original.clone();
-    nil[78..94].fill(0);
-    let mut epoch = original.clone();
-    epoch[74..78].copy_from_slice(&3u32.to_be_bytes());
+    nil[73..89].fill(0);
     for (bytes, expected) in [
-        (legacy, PlacementCorruption::Version(1)),
         (nil, PlacementCorruption::Evidence),
-        (epoch, PlacementCorruption::RecordsEpoch(3)),
-        (original[..109].to_vec(), PlacementCorruption::Length),
+        (
+            original[..original.len() - 1].to_vec(),
+            PlacementCorruption::Length,
+        ),
     ] {
         let txn = db.begin_write().unwrap();
         txn.open_table(PLACEMENTS)

@@ -327,7 +327,7 @@ fn unsupported_language_name_stems_nothing() {
 
 #[test]
 fn active_language_is_the_canonical_name() {
-    // The process default; stamped on every lexical index.
+    // The process default; recorded in lexical index commit payloads.
     assert_eq!(active_lexical_language(), "english");
 }
 

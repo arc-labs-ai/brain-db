@@ -782,7 +782,7 @@ pub struct ShardSpawnConfig {
     wal_config: WalConfig,
     /// HNSW geometry + search knobs for this shard's vector index,
     /// ferried from `[hnsw]`. The section's defaults equal
-    /// `IndexParams::default_v1()`.
+    /// `IndexParams::default()`.
     index_params: IndexParams,
     /// Maximum number of occupied or reserved slots in the memory index's pending tier.
     pending_capacity: PendingCapacity,
@@ -953,11 +953,6 @@ pub struct ExtractorSpawnConfig {
     /// from `[workers.extractor]`. Carried as the worker's own policy type so
     /// the spawn path hands it over whole and the defaults stay derived.
     pub retry_policy: brain_workers::workers::extractor::ExtractorRetryPolicy,
-    /// Re-extract a namespace's existing memories after a SCHEMA_UPLOAD.
-    /// Read by the SchemaMigrationWorker, not the extractor worker — it
-    /// lives under `[workers.extractor]` because it governs extractor
-    /// spend, which is the only thing about it an operator has to weigh.
-    pub reextract_on_schema_change: bool,
 }
 
 impl ExtractorSpawnConfig {
@@ -976,7 +971,6 @@ impl Default for ExtractorSpawnConfig {
             skip_already_extracted: true,
             batch_size: brain_core::bounds::active().llm_fanout,
             retry_policy: brain_workers::workers::extractor::ExtractorRetryPolicy::default(),
-            reextract_on_schema_change: false,
         }
     }
 }
@@ -1360,7 +1354,7 @@ impl ShardSpawnConfig {
             data_dir: data_dir.into(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
             wal_config: WalConfig::default(),
-            index_params: IndexParams::default_v1(),
+            index_params: IndexParams::default(),
             pending_capacity: PendingCapacity::default(),
             maintenance_worker_configs: crate::config::WorkersConfig::default()
                 .maintenance_worker_configs(),
@@ -1484,7 +1478,6 @@ impl ShardSpawnConfig {
                         max_attempts: cfg.workers.extractor.max_transient_attempts,
                     },
                 },
-                reextract_on_schema_change: cfg.workers.extractor.reextract_on_schema_change,
             },
             temporal_edge: TemporalEdgeSpawnConfig {
                 enabled: cfg.workers.temporal_edge.enabled,
@@ -2182,7 +2175,7 @@ impl ShardHandle {
     }
 
     /// Ask the shard's allocator for a fresh slot. Returns the slot
-    /// index and its version stamp.
+    /// index and its commit metadata.
     pub async fn alloc_slot(&self) -> Result<(u64, SlotVersion), AllocSlotError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
@@ -5605,7 +5598,7 @@ fn spawn_shard_with_bounds(
             // form is re-extracted.
             let entity_hnsw_for_shard: Arc<parking_lot::RwLock<EntityHnswIndex>> =
                 Arc::new(parking_lot::RwLock::new(
-                    EntityHnswIndex::new(EntityHnswParams::default_v1())
+                    EntityHnswIndex::new(EntityHnswParams::default())
                         .expect("EntityHnswIndex::new"),
                 ));
             // The semantic retriever shares the shard memory graph.
@@ -5720,17 +5713,6 @@ fn spawn_shard_with_bounds(
             let forget_cascade_metrics = Arc::new(brain_ops::ForgetCascadeMetrics::new());
             let (forget_cascade_sender, forget_cascade_receiver) =
                 flume::bounded::<brain_ops::ForgetCascadeJob>(1024);
-
-            // Per-shard SchemaMigrationWorker channel. Always wired: a
-            // SCHEMA_UPLOAD that narrows a namespace must flag the
-            // statements/relations now outside it (the OUTSIDE_ACTIVE_SCHEMA
-            // sweep), so the writer enqueues a `SchemaFlagSweepJob`
-            // post-commit and this worker drains it. Both ends share one
-            // metrics Arc so the writer's enqueue-drop counter and the
-            // worker's sweep counts surface together.
-            let schema_migration_metrics = Arc::new(brain_ops::SchemaMigrationMetrics::new());
-            let (schema_flag_sweep_sender, schema_flag_sweep_receiver) =
-                flume::bounded::<brain_ops::SchemaFlagSweepJob>(1024);
 
             // Materialise the persisted `EXTRACTORS_TABLE`
             // rows (seeded by the system-schema bootstrap at
@@ -6068,11 +6050,6 @@ fn spawn_shard_with_bounds(
             // surface together.
             real_writer.set_forget_cascade_sender(forget_cascade_sender);
             real_writer.set_forget_cascade_metrics(forget_cascade_metrics.clone());
-            // Always wired: the schema-flag sweep is correctness (keeps the
-            // OUTSIDE_ACTIVE_SCHEMA flag accurate after a narrowing upload),
-            // not an optional feature.
-            real_writer.set_schema_flag_sweep_sender(schema_flag_sweep_sender);
-            real_writer.set_schema_flag_sweep_metrics(schema_migration_metrics.clone());
             let real_writer = Arc::new(real_writer);
             let writer: Arc<dyn WriterHandle> = real_writer.clone();
             // Wrap the arena in `Rc<RefCell<…>>` now (rather than after WAL
@@ -6569,29 +6546,6 @@ fn spawn_shard_with_bounds(
                     .expect("register ForgetCascadeWorker");
             }
 
-            // SchemaMigrationWorker — drains the writer's post-commit
-            // `SchemaFlagSweepJob` channel and (re)flags statements /
-            // relations that fall outside the active schema after a
-            // narrowing SCHEMA_UPLOAD. Without it the OUTSIDE_ACTIVE_SCHEMA
-            // flag never updates and ADMIN_LIST_STALE_STATEMENTS goes blind.
-            // Shares the metrics Arc handed to the writer above.
-            //
-            // It also decides what happens to the memories behind those
-            // rows: with `reextract_on_schema_change` it enqueues them for
-            // re-extraction, and without it reports how many there are so
-            // the operator can run `POST /v1/extract/backfill` deliberately.
-            // Flagging alone never re-aligned a memory to a new schema.
-            {
-                let worker = brain_workers::workers::schema_migration::SchemaMigrationWorker::new(
-                    schema_flag_sweep_receiver,
-                )
-                .with_metrics(schema_migration_metrics.clone())
-                .with_reextract_on_schema_change(extractor_spawn_cfg.reextract_on_schema_change);
-                scheduler
-                    .register(Rc::new(worker), ops.clone())
-                    .expect("register SchemaMigrationWorker");
-            }
-
             // AuditLogSweeper — enforces the extractor-audit retention
             // window (default 90d). Without it the extractor-audit table
             // grows unbounded on long-running shards.
@@ -6600,22 +6554,6 @@ fn spawn_shard_with_bounds(
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register AuditLogSweeper");
-            }
-
-            // StaleExtractionDetector — counts statements whose
-            // `schema_version` trails the active schema and exposes the
-            // total via metrics so operators can see extraction drift after
-            // a narrowing SCHEMA_UPLOAD. On by default (read-only counting
-            // sweep, hourly cadence); its own `defaults_for` config carries
-            // the enabled flag, so the scheduler honours it. Without
-            // registration the stale-statement count is never emitted.
-            {
-                let worker =
-                    brain_workers::workers::stale_extraction_detector::StaleExtractionDetector::new(
-                    );
-                scheduler
-                    .register(Rc::new(worker), ops.clone())
-                    .expect("register StaleExtractionDetector");
             }
 
             // EntityGcWorker — tombstones orphaned entities past a grace
@@ -8929,10 +8867,6 @@ mod tests {
         assert_eq!(after.skip_already_extracted, before.skip_already_extracted);
         assert_eq!(after.batch_size, before.batch_size);
         assert_eq!(
-            after.reextract_on_schema_change,
-            before.reextract_on_schema_change
-        );
-        assert_eq!(
             format!("{:?}", after.retry_policy),
             format!("{:?}", before.retry_policy)
         );
@@ -9085,7 +9019,7 @@ mod tests {
         let complete = root.path().join(format!("{:020}", 1));
         write_snapshot_manifest(&complete, 1, true);
 
-        let mut index = HnswIndex::new(brain_index::IndexParams::default_v1()).unwrap();
+        let mut index = HnswIndex::new(brain_index::IndexParams::default()).unwrap();
         let mut vector = [0.0; VECTOR_DIM];
         vector[0] = 1.0;
         index.insert(MemoryId::pack(0, 1, 1), &vector).unwrap();
@@ -9807,8 +9741,7 @@ mod tests {
                 let tempdir = TempDir::new().expect("tempdir");
                 let metadata =
                     Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).expect("open"));
-                let (shared, hnsw_writer) =
-                    SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
+                let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).expect("hnsw");
                 let stores = brain_planner::executor::context::NamespaceStores::new(
                     metadata.clone(),
                     tempdir.path().to_path_buf(),
@@ -10718,7 +10651,7 @@ mod tests {
 
         let shard_root = dir.path().join("0");
         let snapshot_dir = shard_root.join("snapshots/00000000000000000001");
-        let params = IndexParams::default_v1();
+        let params = IndexParams::default();
         let damaged = MemoryId::pack(0, 1, 1);
         let readable = MemoryId::pack(0, 2, 1);
         let mut damaged_vector = [0.0; VECTOR_DIM];
@@ -10890,7 +10823,7 @@ mod tests {
             .into_vectors_and_carry_forward();
         assert_eq!(carry_forward, std::collections::HashSet::from([damaged]));
 
-        let params = IndexParams::default_v1();
+        let params = IndexParams::default();
         for (snapshot_name, expected_source) in [
             ("reconcile", RecoverySource::Snapshot),
             ("fallback", RecoverySource::Rebuilt),
@@ -10957,7 +10890,7 @@ mod tests {
         let readable = MemoryId::pack(0, 3, 1);
         let subject = MemorySubject::new(FIXTURE_SUBJECT).unwrap();
 
-        let params = IndexParams::default_v1();
+        let params = IndexParams::default();
         let mut snapshot = HnswIndex::new(params).unwrap();
         let write = metadata.write_txn().unwrap();
         let mut readable_vector = [0.0; VECTOR_DIM];
@@ -11066,7 +10999,7 @@ mod tests {
         };
         assert_eq!(discovery_error.kind(), std::io::ErrorKind::NotADirectory);
         let discovery_cause = discovery_error.to_string();
-        let params = IndexParams::default_v1();
+        let params = IndexParams::default();
         let id = MemoryId::pack(0, 1, 1);
         let mut vector = [0.0; VECTOR_DIM];
         vector[0] = 1.0;
@@ -11238,7 +11171,7 @@ mod tests {
                 vector[0] = 1.0;
                 let scan = brain_workers::hnsw_maint::RebuildScan::new(vec![(id, vector)]);
                 let (index, summary) =
-                    recover_memory_index(IndexParams::default_v1(), snapshot, scan).unwrap();
+                    recover_memory_index(IndexParams::default(), snapshot, scan).unwrap();
                 assert_eq!(summary.source, RecoverySource::Rebuilt);
                 assert!(index.contains(id));
             });
@@ -11278,7 +11211,7 @@ mod tests {
 
     #[test]
     fn memory_index_recovery_tail_exceeds_pending_capacity() {
-        let params = IndexParams::default_v1();
+        let params = IndexParams::default();
         let capacity = PendingCapacity::new(2).unwrap();
         let forgotten = MemoryId::pack(1, 1, 1);
         let restored = MemoryId::pack(1, 2, 1);
@@ -11721,18 +11654,18 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_catalog_is_rebuilt_rather_than_fatal() {
+    fn a_truncated_catalog_refuses_activation_and_is_preserved() {
         let (dir, md) = catalog_fixture();
-        let id = intern_ns(&md, "acme");
-        std::fs::write(
-            ShardPaths::at(dir.path()).namespace_catalog(),
-            b"{ not json",
-        )
-        .expect("write a corrupt catalog");
-        activate_namespace_stores(7, dir.path(), md, fixture_partition(1))
-            .expect("a corrupt catalog over an empty shard can be rebuilt");
-        let entries = brain_storage::load_catalog(dir.path()).expect("catalog rebuilt");
-        assert!(entries.iter().any(|e| e.id == id));
+        intern_ns(&md, "acme");
+        let path = ShardPaths::at(dir.path()).namespace_catalog();
+        let truncated = b"{";
+        std::fs::write(&path, truncated).unwrap();
+
+        assert!(matches!(
+            activate_namespace_stores(7, dir.path(), md, fixture_partition(1)),
+            Err(ShardError::NamespaceCatalogActivation { shard_id: 7, .. })
+        ));
+        assert_eq!(std::fs::read(path).unwrap().as_slice(), truncated);
     }
 
     #[test]

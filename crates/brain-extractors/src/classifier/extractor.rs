@@ -27,7 +27,6 @@ pub struct ClassifierExtractor {
     id: ExtractorId,
     name: String,
     target: ExtractorTarget,
-    extractor_version: u32,
     confidence_threshold: f32,
     model: Option<Arc<dyn ClassifierModel>>,
     /// Label set passed to `ClassifierModel::predict` on every
@@ -63,7 +62,6 @@ impl ClassifierExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         confidence_threshold: f32,
         model: Arc<dyn ClassifierModel>,
         target_labels: Arc<Vec<String>>,
@@ -72,7 +70,6 @@ impl ClassifierExtractor {
             id,
             name,
             target,
-            extractor_version,
             confidence_threshold,
             model: Some(model),
             target_labels,
@@ -87,7 +84,6 @@ impl ClassifierExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         confidence_threshold: f32,
         reason: impl Into<String>,
     ) -> Self {
@@ -95,7 +91,6 @@ impl ClassifierExtractor {
             id,
             name,
             target,
-            extractor_version,
             confidence_threshold,
             model: None,
             target_labels: Arc::new(Vec::new()),
@@ -250,7 +245,6 @@ impl ClassifierExtractor {
                     end: span.char_end,
                     confidence: span.confidence,
                     extractor_id: self.id.raw(),
-                    extractor_version: self.extractor_version,
                 }))
             }
             // Statement / Relation classifier targets are not the
@@ -511,7 +505,6 @@ fn split_person_conjunction(m: EntityMention) -> Vec<EntityMention> {
                 end: start + name.len(),
                 confidence: m.confidence,
                 extractor_id: m.extractor_id,
-                extractor_version: m.extractor_version,
             }
         })
         .collect()
@@ -528,10 +521,6 @@ impl Extractor for ClassifierExtractor {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn extractor_version(&self) -> u32 {
-        self.extractor_version
     }
 
     fn is_wired(&self) -> bool {
@@ -718,7 +707,6 @@ mod projection_tests {
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
-            1,
             0.5,
             Arc::new(UnusedModel),
             Arc::new(vec!["brain:Person".into(), "brain:Organization".into()]),
@@ -754,7 +742,6 @@ mod conjunction_tests {
             end: text.len(),
             confidence: 0.9,
             extractor_id: 2,
-            extractor_version: 1,
         }
     }
 
@@ -958,7 +945,6 @@ mod budget_tests {
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
-            1,
             0.5,
             Arc::new(OffloadedModel),
             Arc::new(vec!["brain:Person".into()]),

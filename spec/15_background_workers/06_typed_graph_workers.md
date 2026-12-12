@@ -1,6 +1,6 @@
 # 15.06 Typed-Graph Workers
 
-Normative spec for the typed-graph worker families introduced by [`./00_purpose.md`](./00_purpose.md): the extractor worker and its three tiers (pattern, classifier, LLM), the memory and statement text indexers, the **six** periodic sweepers (supersession, audit log, LLM cache, stale-extraction detector, entity GC, confidence sweep), the three trigger-driven state-carrying workers (backfill, FORGET cascade, schema migration), and the entity garbage-collection sweep. This file collects each family's contract — dispatch, queue shape, batch discipline, idempotency, observability.
+Normative spec for the typed-graph worker families introduced by [`./00_purpose.md`](./00_purpose.md): the extractor worker and its three tiers (pattern, classifier, LLM), the memory and statement text indexers, the **five** periodic sweepers (supersession, audit log, LLM cache, entity GC, confidence sweep), the two trigger-driven state-carrying workers (backfill, FORGET cascade), and the entity garbage-collection sweep. This file collects each family's contract — dispatch, queue shape, batch discipline, idempotency, observability.
 
 Two things named here are **not** registered `WorkerKind`s, and the distinction decides where they are scheduled:
 
@@ -59,7 +59,7 @@ There is **one** physical queue per shard — a bounded `flume` channel from the
 
 The enqueue is non-blocking, so an overflow never fails the ENCODE: the write is committed and acked, and its derivation silently did not happen. **Any nonzero `brain_extractor_drops_total` is signal loss**, and the recovery path is `POST /v1/extract/backfill`.
 
-The capacity is the one operator knob here, and it is also the ceiling on everything downstream: schema-migration re-extraction and backfill both enqueue through this same channel, so neither can outrun it.
+Backfill enqueues through the same bounded channel.
 
 ### Scheduling priorities
 
@@ -139,7 +139,7 @@ All four are validated non-zero at startup. Zero is a configuration error, not a
 The apply transaction rolled back, or the idempotency gate errored before any tier ran. This ladder lives in a per-shard in-memory map of `{ attempts, last_attempt_unix_nanos, next_due_unix_nanos }`.
 
 - **Backoff** is `min(60 s, 5 s << (attempts − 1))`. The cycle interval is one second, so without a ladder a rolled-back apply re-runs at 1 Hz; the 5 s base sits well above the interval so a busy shard or a contended write transaction gets room to clear before the budget is spent on it.
-- **A deterministic failure spends the whole budget at once.** A redb failure that reproduces byte-for-byte on every retry — the store reporting the file damaged, a value over redb's 3 GiB per-value ceiling, or engine/migration misuse such as a wrong-typed table open, a table opened twice in one write transaction, or an invalid savepoint — would only delay the same verdict while re-running the pipeline each time. Everything else, including every failure nobody has classified, is treated as transient and retryable: a misclassification then costs retries rather than grounding.
+- **A deterministic failure spends the whole budget at once.** A redb failure that reproduces byte-for-byte on every retry — the store reporting the file damaged, a value over redb's 3 GiB per-value ceiling, or engine misuse such as a wrong-typed table open, a table opened twice in one write transaction, or an invalid savepoint — would only delay the same verdict while re-running the pipeline each time. Everything else, including every failure nobody has classified, is treated as transient and retryable: a misclassification then costs retries rather than grounding.
 - **The map is bounded by construction**, not by the assumption that few memories fail: at most 4 096 tracked memories, entries older than one hour expired first, then the least-recently-failed entry evicted, so a memory still actively walking its ladder is the last thing dropped.
 - **It is deliberately in-memory.** A restart clears the ladder, and that is the behaviour worth having — a process restart is exactly the kind of event that clears the conditions this ladder exists for. The worst case it allows is `max_apply_attempts_per_memory` further attempts per restart, never the unbounded 1 Hz replay an absent ladder gives.
 - **A committed apply clears the entry**, so attempts count *consecutive* failures. A memory that fails twice, succeeds, and fails again starts from zero rather than inheriting a nearly spent budget from an unrelated earlier incident.
@@ -181,7 +181,10 @@ So the worker also sweeps already-encoded memories in round-robin, recomputes ea
 
 A window that does not fill wraps to the start of the table to complete the round — so on a small corpus **every memory is examined every cycle**, and the cycle is one second.
 
-#### The refresh gate stores the input, not the outcome
+#### The refresh gate records the input hash
+
+HyPE reuses answers by input hash. The reset discards the cache and rebuilds
+derived state from the ingested corpus.
 
 That cadence is what makes the gate's exact contents load-bearing. The gate is a stored hash of `(text, neighborhood)`: on each pass the worker recomputes the hash and, unless it differs from the stored one, returns without calling the model — one redb point read and no spend. A changed neighborhood misses, which is the intent, and the LLM cache is keyed on the same pair so a genuinely-changed neighborhood misses there too.
 
@@ -413,7 +416,6 @@ What does exist is the log stream:
 Normative spec for the **six periodic sweepers** introduced by [`./00_purpose.md`](./00_purpose.md). Each is a registered `WorkerKind`:
 
 - `SupersessionSweeper` — off by default, and a zero retention sweeps nothing even when on.
-- `StaleExtractionDetector`.
 - `LlmCacheSweeper`.
 - `EntityGcWorker` — off by default.
 - `AuditLogSweeper`.
@@ -449,7 +451,7 @@ The cap is checked between rows, so it bounds the transaction rather than interr
 
 #### Dry-run mode
 
-**Not every sweeper has one.** Four workers carry a dry-run flag — the supersession sweeper, predicate GC, the audit log sweeper and the stale-extraction detector (plus backfill, which is not a sweeper). The LLM cache sweeper, entity GC, the confidence sweep and statement reclaim have none.
+**Not every sweeper has one.** The supersession sweeper, predicate GC and audit log sweeper carry a dry-run flag (plus backfill, which is not a sweeper). The LLM cache sweeper, entity GC, the confidence sweep and statement reclaim have none.
 
 Of those four, only two expose the flag in config: `[workers.supersession_sweeper] dry_run` and `[workers.predicate_gc] dry_run`. Both **default to `false`** — there is no dry-run-by-default gate. An operator arming a reclaimer sets it to `true` first, confirms the counts, then flips it.
 
@@ -574,30 +576,6 @@ Note that no row here carries a 90-day TTL. The extractor response cache default
 
 **No audit row** for cache eviction — the cache is derived state, not a system-of-record.
 
-### Stale extraction detector
-
-**Spec source:** [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md) — surface statements whose `schema_version` is behind the current schema.
-
-**Cadence default:** hourly (built-in, 3 600 s; no config key).
-
-**Batch cap default:** 512 rows scanned per tick.
-
-**Predicate:**
-
-```
-fn is_stale(stmt, current_version) -> bool {
-    stmt.tombstoned == 0 && stmt.schema_version < current_version
-}
-```
-
-`current_version` is read once per tick as the **maximum** active version across every namespace's `SCHEMA_ACTIVE_VERSIONS_TABLE` row. On a multi-tenant shard that over-counts: one tenant uploading their ninth schema makes every other tenant's v1-era rows read as stale. The count is an operator hint and nothing gates on it, so read it as an upper bound rather than a total. A precise per-`(memory, namespace)` lookup is post-v1. A shard with no active schema at all reads version 0 and the tick is a no-op.
-
-**Effect: this worker counts, and does nothing else.** It writes no per-row flag — that would need a `StatementRow.flags` schema bump — writes no audit row, and does not re-extract. The count is logged and exposed through `sweeper_swept_total{worker="stale_extraction_detector"}`.
-
-**Scope:** active rows only. Tombstoned statements are skipped.
-
-**What re-extracts:** the schema-migration worker, and only when `[workers.extractor] reextract_on_schema_change` is on — it is off by default, because re-extraction is one LLM call per memory. With it off, that worker logs how many memories fell outside the new schema and the operator re-aligns them with `POST /v1/extract/backfill`. See "Schema migration re-extraction gate" below.
-
 ### Entity GC sweeper
 
 **Spec source:** [`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md) + [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md#retention).
@@ -715,9 +693,7 @@ What is a code default with no configuration surface:
 | Value | Default | Worker |
 |---|---|---|
 | Cadence | daily | Audit log sweeper, entity GC |
-| Cadence | hourly | Stale extraction detector |
 | Batch cap | 1024 | Audit log sweeper, LLM cache sweeper |
-| Batch cap | 512 | Stale extraction detector |
 | Batch cap | 256 | Supersession sweeper, entity GC |
 | Batch cap | 64 | Ambiguity resolver |
 | Scan window | 4096 rows per tick (`max_per_tick`) | Confidence sweep |
@@ -747,7 +723,6 @@ Normative spec for the three **trigger-driven workers** that carry persistent ch
 
 - `BackfillWorker`.
 - `ForgetCascadeWorker`.
-- `SchemaMigrationWorker`.
 
 These workers differ from the sweepers in three ways:
 
@@ -758,7 +733,6 @@ These workers differ from the sweepers in three ways:
 Cross-references:
 - [`./00_purpose.md`](./00_purpose.md) — worker overview.
 - [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md) §"Cascading effects of FORGET" + §"Re-extraction workflow".
-- [`../03_schema/00_purpose.md`](../03_schema/00_purpose.md) §"Migration semantics".
 
 ### The `worker_checkpoints` table
 
@@ -781,11 +755,10 @@ pub struct WorkerCheckpointRow {
 
 #### Key composition
 
-- First component is the worker id (`"backfill"`, `"forget_cascade"`, `"schema_migration"`) — a stable string constant per worker.
+- First component is the worker id (`"backfill"`, `"forget_cascade"`) — a stable string constant per worker.
 - Second component is the per-item byte key. Composition depends on the worker:
   - Backfill: `memory_id.to_be_bytes() ‖ extractor_id.to_le_bytes()`
   - FORGET cascade: `memory_id.to_be_bytes() ‖ statement_id.to_bytes()` (one row per (memory, dependent statement) pair).
-  - Schema migration: same layout as backfill — `memory_id ‖ extractor_id` — because migration is fundamentally a re-extraction.
 
 The composite key lets a single redb table host all workers' checkpoints without name collisions.
 
@@ -856,7 +829,7 @@ The yield between items lets the scheduler interleave higher-priority work.
 
 **None of a `worker_progress` / `worker_items_total` / `worker_latency_seconds` / `worker_resume_total` / `worker_failure_rate` family exists.** A `worker_failure_rate` gauge could not exist in any case: there is no bad-extractor abort logic for it to drive — see "Per-item failure accounting".
 
-A state-carrying worker is observed through the shared family, labelled with its registry name (`backfill`, `forget_cascade`, `schema_migration`):
+A state-carrying worker is observed through the shared family, labelled with its registry name (`backfill`, `forget_cascade`):
 
 - `brain_worker_processed_total` — items the tick completed, with **no per-status split**.
 - `brain_worker_cycles_total`, `brain_worker_cycle_duration_ms`, `brain_worker_errors_total`, `brain_worker_panics_total`, `brain_worker_last_run_unixtime`, `brain_worker_pending_work`.
@@ -971,63 +944,10 @@ A FORGET against a heavily-referenced memory (e.g. 10K statements) is split acro
 
 **None.** The FORGET cascade writes no audit rows and emits no events (`crates/brain-metadata/src/cascade.rs:31`). A dependent that is tombstoned, and one whose confidence is merely reduced because its evidence set shrank, are both invisible to the audit tables — the only record is the state change on the row itself: the tombstone flag and reason on the first, the lowered confidence and shrunken evidence list on the second. An operator reconstructing what a FORGET did reads the affected rows, not an audit trail.
 
-### Schema migration worker
-
-#### Schema migration trigger
-
-Post-commit hook on `handle_schema_upload`. When the new schema version invalidates existing extraction state (per [`../03_schema/05_versioning.md`](../03_schema/05_versioning.md)), the handler:
-
-1. Computes a `MigrationPlan { items: Vec<MigrationItem> }` where each item is a `(memory_id, extractor_id)` pair that needs re-extraction.
-2. Returns the plan summary in the `SchemaUploadResponse`.
-3. **If not dry-run**, enqueues the plan on the migration worker.
-
-#### Schema migration per-item procedure
-
-```
-for item in plan.items:
-    checkpoint::mark_started("schema_migration",
-                             item.memory_id ‖ item.extractor_id, now)
-    let outcome = reextract_memory(
-        wtxn, item.memory_id, item.extractor_id, ctx, now,
-    )?;
-    audit_row_for(outcome);
-    checkpoint::mark_completed(...)?
-    yield_now().await;
-```
-
-`reextract_memory` returns a `ReextractOutcome` per [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md):
-
-- `Refreshed { statement_id, new_confidence }` — same kind + subject + predicate + object as an existing statement; bump version + confidence.
-- `Superseded { old, new }` — preference / fact with same identity but new value.
-- `Created { new }` — no matching existing statement (new extractor or new content).
-- `PotentiallyRetracted { statement_id }` — old statement no longer produced by the new extractor; flagged for operator review.
-- `NoOp` — checkpoint state says already-done; skip.
-
-#### Schema migration re-extraction gate
-
-Nothing refuses a migration on cost — spend is tracked, never rationed (see [`../11_extractors/01_extractor_tiers.md`](../11_extractors/01_extractor_tiers.md) §22). What stands between a `SCHEMA_UPLOAD` and a large provider bill is a deliberate operator decision, not a ceiling.
-
-`[workers.extractor] reextract_on_schema_change` defaults to **off**, and that default is the control. Re-extraction costs one LLM call per affected memory, so a single upload against a large corpus would otherwise turn into thousands of paid calls with no operator in the loop.
-
-With it off, the worker still completes its flag sweep and then logs — at `info`, because staying flagged is the configured behaviour and not a fault — the namespace, the new version, how many memories carry statements outside it, and the instruction to run `POST /v1/extract/backfill` to re-align them. The operator sees the size of the bill before choosing to pay it.
-
-With it on, a namespace becomes self-healing: each stale memory's text is re-enqueued for extraction. A memory that is tombstoned, hard-forgotten or has lost its text row is skipped — there is nothing left to re-extract from. An enqueue that finds the channel full is also skipped rather than retried in place, which would spin against a full channel; the statement keeps its flag, so the next upload or an admin backfill picks it up. Either way the work is bounded by the extractor's own `channel_capacity`: enabling this cannot outrun that ceiling, only fill it.
-
-#### Schema migration cancellation
-
-There is **no cancellation surface for a schema migration**: no wire opcode and no admin route. `AdminCancelSchemaMigration` does not exist on either plane.
-
-The worker's cancel flag is process-local and reachable only by the worker's own abort logic, so the operator-facing lever is `POST /v1/workers/schema_migration/stop`, which pauses the loop between items — the current item finishes and reaches a terminal checkpoint, and `start` resumes from the first non-`Completed` row. An admin cancel route is a design goal, not shipped.
-
-#### Schema migration audit rows
-
-**None from the worker itself.** The schema migration worker writes no audit rows; there is no per-plan record of a migration having started or finished. What is recorded is whatever the re-extraction it drives records through the normal extraction-audit path, one row per re-extracted memory — so a migration is reconstructible from its re-extractions and not from a plan-level entry.
-
 ### State-carrying limits
 
-- Backfill and schema migration process **one item per transaction**, which keeps each item's checkpoint isolated from its neighbours' failures and keeps each write transaction short.
-- A shard runs **one** backfill or migration plan at a time; plans do not run concurrently within a shard.
-- A single migration plan runs its extractors serially — there is no per-extractor parallelism inside one plan.
+- Backfill processes **one item per transaction**, which keeps each item's checkpoint isolated from its neighbours' failures and keeps each write transaction short.
+- A shard runs **one** backfill plan at a time; plans do not run concurrently within a shard.
 
 ## Entity garbage collection
 
@@ -1077,7 +997,7 @@ A tombstoned entity:
 
 Statements / relations are **not** automatically tombstoned or rewritten. They retain their references to the tombstoned id. Queries that follow the references see a tombstoned row.
 
-Listing them was specified as `ADMIN_LIST_STALE_STATEMENTS` — a way to find statements whose subject or object is now tombstoned and decide whether to tombstone the statements too. **It was never built**, on either plane, and the typed-graph admin range holds no such opcode. What exists is the detection side: the stale-extraction detector flags affected rows, and the forget cascade tombstones a statement whose evidence is gone when its confidence falls below the cascade threshold.
+Listing them was specified as `ADMIN_LIST_STALE_STATEMENTS` — a way to find statements whose subject or object is now tombstoned and decide whether to tombstone the statements too. **It was never built**, on either plane, and the typed-graph admin range holds no such opcode. The forget cascade tombstones a statement whose evidence is gone when its confidence falls below the cascade threshold. Schema classification is computed separately at read time against the active predicate set.
 
 ### GC eligibility
 

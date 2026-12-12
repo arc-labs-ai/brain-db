@@ -13,7 +13,6 @@
 //! extraction queue writes. Entity collection owns scope deadlines in the
 //! namespace store holding the orphaned rows. Checkpoints follow their worker's
 //! store ownership; this table must not be moved wholesale into one space.
-//! Forget cascade and schema migration do not persist checkpoints here.
 //!
 //! Value: [`WorkerCheckpointRow`] — status enum + retry / timing
 //! fields + last error.

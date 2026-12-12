@@ -1207,7 +1207,7 @@ mod scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         let (index, index_writer) =
-            SharedHnsw::from_index(brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap());
+            SharedHnsw::from_index(brain_index::HnswIndex::new(IndexParams::default()).unwrap());
         let stores = NamespaceStores::new(db, dir.path().to_path_buf())
             .with_key_sources(Arc::new(FixtureKeySources));
         let ctx = ExecutorContext::new(Arc::new(Embedder), index, stores, Arc::new(NoWriter));
@@ -1273,7 +1273,7 @@ mod scope_tests {
         wtxn.commit().unwrap();
         let mut vector = [0.0; VECTOR_DIM];
         vector[0] = 1.0;
-        let mut main = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        let mut main = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
         for &id in &ids {
             main.insert(id, &vector).unwrap();
         }
@@ -1515,7 +1515,7 @@ mod scope_tests {
             let mut allowed = [0.0; VECTOR_DIM];
             allowed[0] = 0.6;
             allowed[1] = 0.8;
-            let mut main = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+            let mut main = brain_index::HnswIndex::new(IndexParams::default()).unwrap();
             for &id in &f.ids[..excluded_count] {
                 main.insert(id, &query).unwrap();
             }

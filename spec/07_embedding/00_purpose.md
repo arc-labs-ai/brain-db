@@ -1,6 +1,6 @@
 # 07. Embedding Layer
 
-> **TL;DR.** Brain owns the embedding model by owning the endpoint that serves it. Clients send text; the deployment embeds it through one configured OpenAI-compatible endpoint, asked for `brain_core::VECTOR_DIM` = 1024 lanes, and every row that comes back is checked and L2-normalized before it is stored. Request shaping, the width and finiteness contract, normalization and an LRU cue cache live here, plus the model fingerprint stamped on every stored vector. Server-owned embedding gives deterministic recall, cue caching, and per-deployment model lock-in that BYO-vector designs cannot match. A network round trip dominates request latency. A model migration is specified in this chapter and **not built**: nothing re-embeds a stored corpus, and nothing filters a query's candidates by fingerprint.
+> **TL;DR.** Brain owns the embedding model by owning the endpoint that serves it. Clients send text; the deployment embeds it through one configured OpenAI-compatible endpoint, asked for `brain_core::VECTOR_DIM` = 1024 lanes, and every row that comes back is checked and L2-normalized before it is stored. Request shaping, the width and finiteness contract, normalization and an LRU cue cache live here, plus the model fingerprint stamped on every stored vector. Server-owned embedding gives deterministic recall, cue caching, and per-deployment model lock-in that BYO-vector designs cannot match. A network round trip dominates request latency. A model cutover is specified in this chapter and **not built**: nothing re-embeds a stored corpus, and nothing filters a query's candidates by fingerprint.
 
 ## Status
 
@@ -21,7 +21,6 @@ Layer L2 of the architecture (see [01.04](../01_architecture/04_layers.md)) — 
 - The width and the normalization every stored vector carries.
 - The LRU cache that absorbs repeated cues.
 - The model fingerprint and how it propagates through the data model.
-- The model migration procedure — a design, not a shipped capability.
 
 The embedding layer is Brain's one dependency on a model it does not run. The choices here have outsized impact on the system's quality and operational characteristics.
 
@@ -34,7 +33,7 @@ The embedding layer is Brain's one dependency on a model it does not run. The ch
 - The LRU cache that absorbs repeated cues. ([`03_caching.md`](03_caching.md))
 - The per-shard batch window, and the batching a provider's own array limit permits. ([`04_batching_gpu.md`](04_batching_gpu.md))
 - The model fingerprint as a versioning mechanism. ([`05_fingerprinting.md`](05_fingerprinting.md))
-- The model migration design. ([`06_migration.md`](06_migration.md))
+- The model binding cutover procedure. ([`06_model_cutover.md`](06_model_cutover.md))
 
 ## What this document does not cover
 
@@ -116,7 +115,7 @@ Server-owned embedding means the deployment decides which model every vector com
 
 ### 4.2 Re-embedding on model upgrade is possible in principle
 
-Because the server holds the text and knows the endpoint, re-embedding a corpus is a thing it *could* do, where a BYO-vector design would have to ask every client to re-encode. Brain does not do it: no migration operation exists ([`06_migration.md`](06_migration.md)).
+Changing the bound model requires a [store reset and ingest](06_model_cutover.md).
 
 ### 4.3 Cue caching
 

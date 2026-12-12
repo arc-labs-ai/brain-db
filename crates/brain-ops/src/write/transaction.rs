@@ -67,7 +67,7 @@ pub struct Write {
 
 impl Write {
     /// Build a single-phase write. The most common shape — every
-    /// non-TXN wire request after the migration produces one of these.
+    /// non-TXN wire request produces one of these.
     #[must_use]
     pub fn single(write_id: WriteId, space_id: SpaceId, phase: Phase) -> Self {
         Self {

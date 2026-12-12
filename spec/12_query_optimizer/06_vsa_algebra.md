@@ -109,7 +109,7 @@ The first user-facing surface for the algebra module is `analogy_query`:
 ```rust
 pub fn analogy_query(
     codebook: &mut Codebook,
-    triple_a: &VsaVec,       // reserved: unused today, locks the v1.1 signature
+    triple_a: &VsaVec,       // Reserved input
     triple_c: &VsaVec,
     role_to_extract: &str,
 ) -> Result<Option<(String, f32)>, VsaError>;

@@ -3,12 +3,12 @@
 //! Recovers one space's tantivy indexes from the space's rows in its
 //! namespace's authoritative redb tables when the open path reports
 //! `IndexStatus::NeedsRebuild` — a fresh directory, corrupt segments, missing
-//! files, or a schema-version mismatch. A rebuild reads one space's rows and
+//! files, or a schema or stemming-language mismatch. A rebuild reads one space's rows and
 //! swaps one space's directory, so no other space's documents are at stake.
 //! The namespace's tables are keyed by row id, so a rebuild scans them and
 //! keeps the rows whose space is the one being rebuilt.
 //!
-//! ## v1 simplifications
+//! ## Rebuild inputs
 //!
 //! - **Memory text rebuild is content-complete.** The memory text
 //!   lives in `TEXTS_TABLE` (keyed by memory id); space / kind /
@@ -21,8 +21,7 @@
 //!   are reconstructible via the entity + predicate tables.
 //! - **Startup-only.** Rebuild assumes the live writer is not
 //!   running (i.e. the shard hasn't reached the
-//!   `spawn_*_text_indexer_local` step yet). Hot rebuild is
-//!   post-v1.
+//!   `spawn_*_text_indexer_local` step yet).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,7 +29,7 @@ use std::time::{Duration, Instant};
 use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_index::{
     build_analyzer, memory_text_schema, schema_payload_json, statements_schema, LexicalScope,
-    SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX, TANTIVY_REBUILD_SUFFIX,
+    SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_BACKUP_SUFFIX, TANTIVY_REBUILD_SUFFIX,
 };
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -43,7 +42,7 @@ use tantivy::{Index, IndexWriter, TantivyDocument, TantivyError};
 use thiserror::Error;
 
 const REBUILD_SUFFIX: &str = TANTIVY_REBUILD_SUFFIX;
-const OLD_SUFFIX: &str = TANTIVY_OLD_SUFFIX;
+const BACKUP_SUFFIX: &str = TANTIVY_BACKUP_SUFFIX;
 const COMMIT_CHUNK: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -209,7 +208,7 @@ where
 {
     let started = Instant::now();
     let rebuild_dir = path_with_suffix(live, REBUILD_SUFFIX);
-    let old_dir = path_with_suffix(live, OLD_SUFFIX);
+    let backup_dir = path_with_suffix(live, BACKUP_SUFFIX);
 
     // Step 1: truncate stale rebuild dir.
     if rebuild_dir.exists() {
@@ -223,7 +222,7 @@ where
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
 
-    // Steps 4-6: iterate, write, final commit + stamp payload.
+    // Steps 4-6: iterate, write, final commit with stemming language.
     let mut writer = index.writer_with_num_threads(1, super::writer_heap::bytes())?;
     let rows = iterate_and_index(&mut writer, &index)?;
     let mut prepared = writer.prepare_commit()?;
@@ -234,14 +233,14 @@ where
 
     // Steps 7-8: atomic swap.
     if live.exists() {
-        if old_dir.exists() {
-            std::fs::remove_dir_all(&old_dir)?;
+        if backup_dir.exists() {
+            std::fs::remove_dir_all(&backup_dir)?;
         }
-        std::fs::rename(live, &old_dir)?;
+        std::fs::rename(live, &backup_dir)?;
     }
     std::fs::rename(&rebuild_dir, live)?;
-    if old_dir.exists() {
-        std::fs::remove_dir_all(&old_dir)?;
+    if backup_dir.exists() {
+        std::fs::remove_dir_all(&backup_dir)?;
     }
 
     Ok(RebuildReport {

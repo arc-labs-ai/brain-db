@@ -57,7 +57,7 @@ pub enum HnswError {
     #[error("snapshot I/O: {0}")]
     SnapshotIo(#[from] std::io::Error),
 
-    #[error("snapshot corrupt or incompatible: {0}")]
+    #[error("invalid snapshot: {0}")]
     SnapshotCorrupt(String),
 }
 

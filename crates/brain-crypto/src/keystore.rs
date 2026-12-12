@@ -141,8 +141,7 @@ const GENERATION_ROOT_PURPOSE: &str = "brain/keystore/generation-root";
 /// only as that kind.
 ///
 /// [`Binding`]'s structural tag is part of the AEAD associated data of every
-/// space-key slot and every wrapped key. A file under a different layout is
-/// refused without migration.
+/// space-key slot and every wrapped key. The reader checks the custody tree kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CustodyKind {
     /// A namespace's registry or entity key tree, opened by [`Keystore::open`].

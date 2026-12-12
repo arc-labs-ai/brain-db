@@ -1,6 +1,6 @@
 # 04.04 Handshake
 
-The connection handshake establishes the protocol version, the session, and the authenticated scope. Authentication is **mandatory**: every data-plane connection must present a valid credential, and the connection's identity `(namespace, space, permissions)` is derived entirely from that credential. There is no anonymous mode, no default space, and no default namespace. This file specifies the four frames involved: `HELLO`, `WELCOME`, `AUTH`, `AUTH_OK`.
+The handshake validates HELLO and establishes the authenticated scope. Authentication is **mandatory**: every data-plane connection must present a valid credential, and the connection's identity `(namespace, space, permissions)` is derived entirely from that credential. There is no anonymous mode, no default space, and no default namespace. This file specifies the four frames involved: `HELLO`, `WELCOME`, `AUTH`, `AUTH_OK`.
 
 ## 1. The handshake sequence
 
@@ -10,7 +10,7 @@ Client                                    Server
   │ TCP connect (and TLS, if enabled)       │
   │                                         │
   │ HELLO ────────────────────────────────► │
-  │                                         │ (validate magic, version range,
+  │                                         │ (validate frame, HELLO protocol version 1,
   │                                         │  client_id, etc.)
   │ ◄──────────────────────────── WELCOME   │
   │                                         │
@@ -33,15 +33,12 @@ The first frame the client sends after TCP/TLS establishment. Contains:
 ```rust
 struct HelloPayload {
     client_id: String,              // human-readable; e.g., "my-app/1.0"
-    supported_versions: Vec<u8>,    // protocol versions the client supports, e.g., [1]
+    protocol_version: u8,           // exactly 1
     capabilities: HelloCapabilities,
-    client_connection_token: Option<[u8; 32]>,  // for resumption (not currently used)
 }
 
 struct HelloCapabilities {
     streaming: bool,                 // always true
-    compression_zstd: bool,          // not currently used; reserved
-    server_push: bool,               // not currently used; reserved
 }
 ```
 
@@ -58,21 +55,11 @@ A free-form string identifying the client. Used for logging and observability. F
 
 Maximum length: 256 bytes.
 
-### 2.2 supported_versions
-
-The list of protocol versions the client can speak. The server picks one to use; see §3 below.
-
-Currently this is `[1]`. As newer protocol versions are introduced, clients list both old and new.
-
-### 2.3 capabilities
+### 2.2 capabilities
 
 A struct of feature flags the client supports. The server's `WELCOME` confirms which the server also supports; the connection uses only mutually-supported features.
 
 Currently the only required capability is `streaming = true`.
-
-### 2.4 client_connection_token
-
-Reserved for future connection-resumption (post-failover or after brief disconnects). Nothing reads it; clients send `None`. The field is named `client_connection_token`; there is no `client_session_token`.
 
 ## 3. WELCOME
 
@@ -81,7 +68,6 @@ The server's response to `HELLO`. Contains:
 ```rust
 struct WelcomePayload {
     server_id: String,              // human-readable; the server sends "brain-server/<build version>"
-    chosen_version: u8,             // protocol version for this connection
     connection_id: [u8; 16],        // server-allocated, unique to this connection
     capabilities: HelloCapabilities, // mutually-supported
     server_features: ServerFeatures,
@@ -107,16 +93,7 @@ Frame layout:
 - `flags = EOS`
 - `payload`: CBOR-encoded `WelcomePayload`
 
-### 3.1 chosen_version
-
-The server picks the highest protocol version that:
-
-- Appears in the client's `supported_versions` list.
-- Is supported by the server.
-
-If no mutual version exists, the server sends `ERROR(VersionNotSupported)` and closes.
-
-### 3.2 connection_id
+### 3.1 connection_id
 
 A server-allocated unique identifier for this connection. The field is named `connection_id`; `WELCOME` carries no `session_id`, and this value is unrelated to the `session_id` that groups memories inside a space.
 
@@ -126,13 +103,12 @@ Format: 16 bytes holding a freshly minted **UUIDv7**, allocated per accepted con
 
 - Logs (correlating client and server logs for the same connection).
 - Tracing (as a span attribute).
-- Future connection resumption, which nothing implements.
 
-### 3.3 server_id
+### 3.2 server_id
 
 Free-form string identifying the server. Format: `"<server_name>/<version>"`. Maximum 256 bytes.
 
-### 3.4 server_features
+### 3.3 server_features
 
 Server-declared parameters that affect client behavior:
 
@@ -252,11 +228,11 @@ The server's current time, for the client to check clock skew. If the client's c
 
 ### 6.1 Bad HELLO
 
-If the server rejects the HELLO (invalid magic, no mutually-supported version, oversize payload), it sends an `ERROR` frame and closes:
+An invalid frame produces `BadFrame`. A malformed HELLO payload or a `protocol_version` other than 1 produces `MalformedPayload`. The server closes the connection after reporting the failure. For example:
 
 ```
 S → C: ERROR(stream_id=0, EOS)
-       payload: {code: VersionNotSupported, message: "client supports [3,4]; server supports [1,2]"}
+       payload: {code: MalformedPayload, message: "invalid HELLO payload"}
 S: closes connection
 ```
 
@@ -290,11 +266,9 @@ Once `AUTH_OK` is received, the client may send any operation. The server proces
 
 If the client tries to send operations before AUTH_OK (e.g., right after WELCOME, before sending AUTH), the server responds with `ERROR(NotAuthenticated)` and the operation is rejected.
 
-## 8. Resumption (deferred)
+## 8. Reconnection
 
-The protocol reserves a `client_connection_token` field in HELLO and the `connection_id` in WELCOME. Together they are the placeholder for future connection resumption — re-establishing a connection without re-authenticating, useful for transient network failures.
-
-Resumption is not implemented: nothing reads `client_connection_token`, and every disconnection requires a full re-handshake. Reserved for a future major version.
+Every connection completes HELLO and AUTH.
 
 ## 9. Multi-AUTH
 
@@ -368,10 +342,10 @@ The full handshake exchange:
 ```
 [TCP, then optionally TLS]
 
-C → S: HELLO              (32-byte header + ~100-200 byte payload)
-S → C: WELCOME            (32-byte header + ~150-300 byte payload)
-C → S: AUTH               (32-byte header + ~200-2000 byte payload, depending on method)
-S → C: AUTH_OK            (32-byte header + ~50 byte payload)
+C → S: HELLO              (31-byte header + ~100-200 byte payload)
+S → C: WELCOME            (31-byte header + ~150-300 byte payload)
+C → S: AUTH               (31-byte header + ~200-2000 byte payload, depending on method)
+S → C: AUTH_OK            (31-byte header + ~50 byte payload)
 
 [connection established; operations flow]
 ```

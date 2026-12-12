@@ -62,7 +62,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 08. Storage: Arena & WAL
 
-**Summary.** The metadata arena (mmap'd, MAP_SHARED, 64-byte v1 slots behind a 4 KiB header), materialized by replay. Sealed vectors remain in redb; reclamation is logged before teardown. The per-shard WAL (append-only, 256 MiB segments, io_uring `write_at` + `fdatasync`, group commit). Durability barrier sequence, recovery, retention.
+**Summary.** The metadata arena (mmap'd, MAP_SHARED, 64-byte slots behind a 4 KiB header), materialized by replay. Sealed vectors remain in redb; reclamation is logged before teardown. The per-shard WAL (append-only, 256 MiB segments, io_uring `write_at` + `fdatasync`, group commit). Durability barrier sequence, recovery, retention.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [02](../02_data_model/00_purpose.md). **Depended on by.** [09](../09_indexing/00_purpose.md), [14](../14_concurrency/00_purpose.md), [18](../18_failure_recovery/00_purpose.md).
 
@@ -86,7 +86,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 11. Extractors
 
-**Summary.** Three-tier pipeline (pattern → classifier → LLM). Triggers (on ENCODE; bounded context with top-m similar memories + rolling summary). Resolver gauntlet — nine lookup steps then a create step: exact, alias, cross-type exact, trigram fuzzy, token-containment coref, diminutive coref, retroactive nickname absorption, embedding over the entity HNSW, a second-opinion disambiguator consulted in both directions, then mint. The reported `ResolutionTier` is coarser than the step list, and `Fuzzy` is never produced. Per-extraction audit, idempotency cache (LLM responses keyed on `(input_hash, extractor_id, extractor_version, model_id, credential_scope)` with TTL — `credential_scope` is the component that keeps one tenant's paid completion from being served to another, and `input_hash` covers the fully materialized prompt, not the memory text alone, so a grown neighbourhood or a schema bump misses rather than serving a stale extraction). Anthropic prompt-cache scaffolding. A plugin surface that is **traits only** — `EnricherPlugin` and `ConnectorPlugin` are declared and registrable, but no connector is implemented and the enricher hook has no production call site.
+**Summary.** Three-tier pipeline (pattern → classifier → LLM). Triggers (on ENCODE; bounded context with top-m similar memories + rolling summary). Resolver gauntlet — nine lookup steps then a create step: exact, alias, cross-type exact, trigram fuzzy, token-containment coref, diminutive coref, retroactive nickname absorption, embedding over the entity HNSW, a second-opinion disambiguator consulted in both directions, then mint. The reported `ResolutionTier` is coarser than the step list, and `Fuzzy` is never produced. Per-extraction audit, idempotency cache (LLM responses keyed on `(input_hash, extractor_id, model_id, credential_scope)` with TTL — `credential_scope` is the component that keeps one tenant's paid completion from being served to another, and `input_hash` covers the fully materialized prompt, not the memory text alone, so a grown neighbourhood or a schema bump misses rather than serving a stale extraction). Anthropic prompt-cache scaffolding. A plugin surface that is **traits only** — `EnricherPlugin` and `ConnectorPlugin` are declared and registrable, but no connector is implemented and the enricher hook has no production call site.
 
 **Depends on.** [02](../02_data_model/00_purpose.md), [03](../03_schema/00_purpose.md), [07](../07_embedding/00_purpose.md), [10](../10_metadata/00_purpose.md). **Depended on by.** [13](../13_retrievers/00_purpose.md).
 
@@ -118,7 +118,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 15. Background Workers
 
-**Summary.** Memory maintenance (decay, consolidation, HNSW maintenance), substrate sweepers (idempotency, slot reclamation, WAL retention), typed-graph workers (pattern + classifier + LLM extractor, tantivy text indexer, sweepers — supersession, audit, LLM cache, entity GC, stale-extraction-detector — and state-carrying workers — backfill, FORGET cascade, schema migration). Scheduling, resource budgeting, isolation.
+**Summary.** Memory maintenance (decay, consolidation, HNSW maintenance), substrate sweepers (idempotency, slot reclamation, WAL retention), typed-graph workers (pattern + classifier + LLM extractor, tantivy text indexer, sweepers — supersession, audit, LLM cache, entity GC — and state-carrying workers — backfill, FORGET cascade). Scheduling, resource budgeting, isolation.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [08](../08_storage/00_purpose.md), [09](../09_indexing/00_purpose.md), [10](../10_metadata/00_purpose.md), [14](../14_concurrency/00_purpose.md). **Depended on by.** [16](../16_sharding/00_purpose.md).
 
@@ -150,7 +150,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 19. Benchmarks + Acceptance Criteria
 
-**Summary.** Correctness and durability criteria, performance targets (latency p50 / p99 / p99.9, throughput, resource targets), recall quality, methodology, acceptance test suite, the combined acceptance gate for v1.0.
+**Summary.** Correctness and durability criteria, performance targets (latency p50 / p99 / p99.9, throughput, resource targets), recall quality, methodology, acceptance test suite, the combined acceptance gate.
 
 **Depends on.** Everything else. **Depended on by.** Nothing (it is the validation).
 
@@ -176,4 +176,4 @@ Some topics aren't section-shaped and are scattered across multiple sections.
 
 ---
 
-*Continue to [`03_versioning.md`](03_versioning.md) for how the spec, wire protocol, and on-disk formats are versioned.*
+*Continue to [Format contracts and reset](03_versioning.md).*

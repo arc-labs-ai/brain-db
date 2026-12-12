@@ -89,7 +89,7 @@ allow_loopback = false
 
 [shard]
 # 1 GiB arena per shard ≈ 16.7M slots at 64 B/slot. A slot holds occupancy,
-# a slot version, an embedding-model fingerprint and timestamps — no
+# a slot generation, an embedding-model fingerprint and timestamps — no
 # embedding, which lives sealed in redb.
 # Override via BRAIN__SHARD__ARENA_CAPACITY_BYTES=4GiB at runtime.
 arena_capacity_bytes = "1GiB"
@@ -266,11 +266,6 @@ drain_per_cycle = 32
 # [extraction.worker] batch_max.
 channel_capacity = 1024
 skip_already_extracted = true
-# Re-extract a namespace's already-committed memories on a new schema upload.
-# Policy: off, because one SCHEMA_UPLOAD against a large corpus becomes one paid
-# LLM call per affected memory with no operator in the loop. POST
-# /v1/extract/backfill runs the same work deliberately.
-reextract_on_schema_change = false
 # Apply/gate infra-failure attempts one memory gets before extraction is
 # abandoned with a durable FAILURE audit row. Policy; the same per-item cap the
 # backfill worker gives up at, so both paths abandon together.

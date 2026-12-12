@@ -31,7 +31,6 @@ pub enum WorkerKind {
     // Typed-graph workers.
     Backfill,
     ForgetCascade,
-    SchemaMigration,
     /// Hard-deletes superseded statements past the configured retention.
     /// Scheduled by default but inert: retention defaults to 0, which
     /// means keep superseded statements forever. It sweeps nothing until
@@ -54,7 +53,6 @@ pub enum WorkerKind {
     PredicateGc,
     AuditLogSweeper,
     LlmCacheSweeper,
-    StaleExtractionDetector,
     /// Tombstones entities with no inbound references once a grace
     /// period elapses, and writes an audit row. It never deletes a row:
     /// physical reclamation rides the shared tombstone-grace-then-reclaim
@@ -148,14 +146,12 @@ impl WorkerKind {
             Self::Snapshot => "snapshot",
             Self::Backfill => "backfill",
             Self::ForgetCascade => "forget_cascade",
-            Self::SchemaMigration => "schema_migration",
             Self::SupersessionSweeper => "supersession_sweeper",
             Self::StatementReclaim => "statement_reclaim",
             Self::FrameReclaim => "frame_reclaim",
             Self::PredicateGc => "predicate_gc",
             Self::AuditLogSweeper => "audit_log_sweeper",
             Self::LlmCacheSweeper => "llm_cache_sweeper",
-            Self::StaleExtractionDetector => "stale_extraction_detector",
             Self::EntityGc => "entity_gc",
             Self::EntityCollect => "entity_collect",
             Self::AutoEdge => "auto_edge",
@@ -210,7 +206,6 @@ impl WorkerConfig {
             // Backfill is admin-triggered; the loop ticks fast when work is pending.
             WorkerKind::Backfill => (true, Duration::from_secs(1), 256, 20_000),
             WorkerKind::ForgetCascade => (true, Duration::from_secs(1), 256, 10_000),
-            WorkerKind::SchemaMigration => (true, Duration::from_secs(1), 128, 30_000),
             WorkerKind::SupersessionSweeper => (true, Duration::from_secs(86400), 256, 30_000),
             // Off by default — like EntityGc, the operator opts in. Daily
             // cadence, bounded batch keeps each reclamation wtxn small.
@@ -223,7 +218,6 @@ impl WorkerConfig {
             WorkerKind::PredicateGc => (false, Duration::from_secs(86400), 128, 30_000),
             WorkerKind::AuditLogSweeper => (true, Duration::from_secs(86400), 1024, 30_000),
             WorkerKind::LlmCacheSweeper => (true, Duration::from_secs(3600), 1024, 10_000),
-            WorkerKind::StaleExtractionDetector => (true, Duration::from_secs(3600), 512, 10_000),
             WorkerKind::EntityGc => (false, Duration::from_secs(86400), 256, 30_000),
             // Paired with slot reclamation's 600s cadence, because the
             // two expire the same grace window: the memory row and the

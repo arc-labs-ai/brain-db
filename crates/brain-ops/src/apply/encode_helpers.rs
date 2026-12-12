@@ -332,7 +332,7 @@ mod tests {
                     brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 )),
         );
-        let (shared, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (shared, _writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         // Key sources on the chain from `new`, before anything resolves a
         // store: a payload is sealed, so a keyless namespace store writes
         // none and reads none.
@@ -510,7 +510,7 @@ mod tests {
         assert!(texts.contains(&"neighbor one"));
         assert!(texts.contains(&"neighbor two"));
         assert!(texts.contains(&"neighbor three"));
-        assert!(ec.summary.is_none(), "summary not yet wired for v1");
+        assert!(ec.summary.is_none(), "summary is absent");
     }
 
     #[test]

@@ -48,12 +48,14 @@ async fn every_response_carries_server_request_id_and_receipt() {
     assert_eq!(refusal.server_request_id, refusal.receipt.server_request_id);
     assert_eq!(
         refusal.receipt.outcome,
-        ReceiptOutcome::Refused { code: error.code }
+        ReceiptOutcome::Refused {
+            code: error.code as u16
+        }
     );
 
     let (failure, body) = raw_call(&mut client, 7, Opcode::EncodeReq, vec![0xff]).await;
     assert!(
-        matches!(body, ResponseBody::Error(error) if error.code == ErrorCodeWire::MalformedPayload as u16)
+        matches!(body, ResponseBody::Error(error) if error.code == ErrorCodeWire::MalformedPayload)
     );
     assert_ne!(failure.server_request_id, refusal.server_request_id);
     assert_eq!(failure.server_request_id, failure.receipt.server_request_id);
@@ -79,7 +81,6 @@ async fn receipt_counts_are_exact() {
         RequestBody::SchemaUpload(SchemaUploadRequest {
             schema_document: "namespace test\ndefine entity_type ReceiptEvidence {}\n".into(),
             dry_run: false,
-            allow_breaking: false,
             act_as: None,
             scope: SchemaScope::Space,
         }),
@@ -159,7 +160,7 @@ async fn replay_receipt_points_to_original() {
 
     let (_, conflict) = call(&mut client, 7, encode("changed inputs"), metadata).await;
     assert!(
-        matches!(conflict, ResponseBody::Error(error) if error.code == ErrorCodeWire::IdempotencyConflict as u16)
+        matches!(conflict, ResponseBody::Error(error) if error.code == ErrorCodeWire::IdempotencyConflict)
     );
     server.stop().await;
 }
@@ -242,7 +243,7 @@ async fn distinct_idempotency_keys_survive_concurrent_encode_backpressure() {
                                 break;
                             }
                             ResponseBody::Error(error)
-                                if error.code == ErrorCodeWire::Overloaded as u16
+                                if error.code == ErrorCodeWire::Overloaded
                                     && attempt < ATTEMPTS =>
                             {
                                 overloads += 1;

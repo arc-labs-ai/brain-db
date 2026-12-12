@@ -57,7 +57,7 @@ use crate::event_payload::{edge_payload_to_event, memory_id_from_node_ref};
 use crate::handlers::subscribe::EventEnvelope;
 use crate::metrics::{IdempotencyOutcome, SubmitOutcome, WriteStage, WriterMetrics};
 use crate::state::ack_codec;
-use crate::write::{Phase, PhaseAck, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
+use crate::write::{Phase, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
 use brain_metadata::tables::idempotency::{
     read_entry, response_kind, IdempotencyEntry, ReadEntryError, IDEMPOTENCY_TABLE,
 };
@@ -600,7 +600,7 @@ impl RealWriterHandle {
         //    WriteId is a conflict — the caller re-used a request_id
         //    with different params. Same hash → cached ack.
         let cache = self.write_idempotency_cache();
-        if let Some(cause) = store.legacy_write_fault() {
+        if let Some(cause) = store.namespace_write_fault() {
             record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
             return Err(WriterError::MetadataReopenRequired(cause));
         }
@@ -618,7 +618,7 @@ impl RealWriterHandle {
             None
         };
 
-        if let Some(cause) = store.legacy_write_fault() {
+        if let Some(cause) = store.namespace_write_fault() {
             record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
             return Err(WriterError::MetadataReopenRequired(cause));
         }
@@ -813,7 +813,7 @@ impl RealWriterHandle {
                         .unwrap_or_else(|| WriterError::Internal(format!("write_txn: {e:?}"))));
                 }
             };
-            if let Some(cause) = store.legacy_write_fault() {
+            if let Some(cause) = store.namespace_write_fault() {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
                 return Err(WriterError::MetadataReopenRequired(cause));
             }
@@ -1038,48 +1038,6 @@ impl RealWriterHandle {
                     enqueued,
                     "submit: post-commit forget cascade enqueue attempt",
                 );
-            }
-            // UpsertSchema fans out to the SchemaMigrationWorker. The
-            // OUTSIDE_ACTIVE_SCHEMA flag-sweep runs post-commit rather
-            // than inline inside the upload wtxn, which keeps the
-            // upload ack latency bounded (the sweep is a full-table
-            // STATEMENTS_TABLE scan and grows linearly with corpus
-            // size). A dropped enqueue is recoverable — pre-existing
-            // statements just keep their stale flag bit until a later
-            // sweep catches up.
-            if let Phase::UpsertSchema {
-                namespace,
-                created_at_unix_nanos,
-                ..
-            } = phase
-            {
-                // The version this commit actually wrote — `schema_upload`
-                // increments the namespace counter inside the wtxn we
-                // just committed, so the matching ack from `apply` is
-                // the source of truth for what version the sweep
-                // should align against.
-                let ack_version = durable_ack.phase_acks.iter().find_map(|a| match a {
-                    PhaseAck::UpsertedSchema {
-                        namespace: ns,
-                        version,
-                        ..
-                    } if ns == namespace => Some(*version),
-                    _ => None,
-                });
-                if let Some(new_version) = ack_version {
-                    let job = crate::writer::SchemaFlagSweepJob {
-                        namespace: namespace.clone(),
-                        new_version,
-                        enqueued_at_unix_nanos: *created_at_unix_nanos,
-                    };
-                    let enqueued = super::try_enqueue_schema_flag_sweep(self, job);
-                    tracing::debug!(
-                        namespace = %namespace,
-                        new_version,
-                        enqueued,
-                        "submit: post-commit schema flag-sweep enqueue attempt",
-                    );
-                }
             }
         }
 
@@ -1649,7 +1607,7 @@ fn latch_reopen_required(
         return None;
     };
     Some(WriterError::MetadataReopenRequired(
-        store.latch_legacy_write_fault(cause),
+        store.latch_namespace_write_fault(cause),
     ))
 }
 
@@ -1923,7 +1881,7 @@ mod tests {
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (shared, hnsw_writer) =
-            SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
+            SharedHnsw::new_with_pending_capacity(IndexParams::default(), capacity).unwrap();
         let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         (dir, writer, shared)
     }
@@ -1978,7 +1936,7 @@ mod tests {
                     tick_during_open: tick_during_open.clone(),
                 }),
             );
-            let (_, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let (_, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
             let writer = RealWriterHandle::new(stores, hnsw_writer).with_glommio_frame_io();
 
             let observed = open_thread.clone();
@@ -2046,7 +2004,7 @@ mod tests {
             let blocked = paths.metadata_db();
             std::fs::create_dir(&blocked).unwrap();
 
-            let (_, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let (_, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
             let sink = Arc::new(RecordingWalSink::new());
             let writer = RealWriterHandle::new(stores, hnsw_writer)
                 .with_glommio_frame_io()
@@ -2622,7 +2580,7 @@ mod tests {
             .unwrap()
             .with_aids(Arc::new(aids));
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let mut writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         let bridge = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
@@ -3409,7 +3367,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let _writer = RealWriterHandle::for_tests(metadata.clone(), hnsw_writer);
 
         // After construction, every table that op handlers read from
@@ -3799,7 +3757,7 @@ mod tests {
     fn build_writer_for_path(path: std::path::PathBuf) -> RealWriterHandle {
         let db = MetadataDb::open(path).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         RealWriterHandle::for_tests(metadata, hnsw_writer)
     }
 
@@ -3809,7 +3767,7 @@ mod tests {
     ) -> RealWriterHandle {
         let db = MetadataDb::open(path).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         // Swap the default clock for the test-driven one.
         let c = clock.clone();
@@ -4190,7 +4148,7 @@ mod tests {
                 OpError::from(ExecError::WriterFailed(error)).error_code(),
                 ErrorCode::ShardStorageFaulted
             );
-            assert_eq!(store.legacy_write_fault(), Some(cause));
+            assert_eq!(store.namespace_write_fault(), Some(cause));
             let wal_count = sink.len();
             assert_eq!(wal_count, initial_wal_count + 1);
 

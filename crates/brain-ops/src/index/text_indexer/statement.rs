@@ -664,8 +664,7 @@ pub fn statement_document(
 /// - Value(Text) → the literal string.
 /// - Value(Integer / Float / Bool / UnixNanos) → stringified value.
 /// - Value(Blob) → empty (not text-indexable).
-/// - Memory / Statement → empty (deferred to post-v1; would
-///   require an additional read per indexer event).
+/// - Memory / Statement → empty.
 fn object_text_for_index(
     object: &StatementObject,
     rtxn: &redb::ReadTransaction,

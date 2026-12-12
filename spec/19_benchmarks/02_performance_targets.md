@@ -1,16 +1,16 @@
 # 19.02 Performance Targets
 
-> **v1.0 status — advisory, not a lock gate.** Reference-hardware performance verification is **optional for v1.0** — see [`06_complete_acceptance.md`](06_complete_acceptance.md) §"Performance acceptance". The numbers here are engineering targets to measure post-lock, not v1.0 lock criteria.
+> **Status — advisory, not a lock gate.** Reference-hardware performance verification is **optional** — see [`06_complete_acceptance.md`](06_complete_acceptance.md) §"Performance acceptance". The numbers here are engineering targets to measure post-lock, not lock criteria.
 >
 > **Precedence.** This file states one number per operation. [`../01_architecture/05_hardware_and_targets.md`](../01_architecture/05_hardware_and_targets.md) §7 and [`06_complete_acceptance.md`](06_complete_acceptance.md) state the same operations **split by write path** — CPU-embedded text, GPU-embedded text, and `ENCODE_VECTOR_DIRECT` — and they agree with each other. Where a single number here disagrees with that split, the split is authoritative, because the paths differ by more than measurement noise: a text ENCODE pays a model forward pass that a pre-supplied vector does not. The disagreement is concentrated in FORGET / PLAN / REASON / STATEMENT_CREATE / RELATION_CREATE / entity-resolve latency and in the throughput tables.
 
-> **TL;DR.** Brain v1.0 performance **targets**: latency (per-operation p50/p95/p99), throughput (per-shard sustained ops/s), and resource budgets (CPU, RAM, disk per shard / per node). Each is specified for reference hardware (16-core x86_64, 64 GiB RAM, NVMe SSD) at the 1M-memory primary scale.
+> **TL;DR.** Brain performance **targets**: latency (per-operation p50/p95/p99), throughput (per-shard sustained ops/s), and resource budgets (CPU, RAM, disk per shard / per node). Each is specified for reference hardware (16-core x86_64, 64 GiB RAM, NVMe SSD) at the 1M-memory primary scale.
 >
 > **No number in this file is a measurement. No p99 has been measured on any Brain path.** Every percentile, throughput figure and resource budget below is a criterion a future measured run would be judged against. Quoting one as an observed or customer-facing number misstates it. The two exceptions are called out where they appear and say "measured" in those words: the embedder fan-out p50s in §3 and the per-shard embed rate in [`06_complete_acceptance.md`](06_complete_acceptance.md) §"Throughput".
 
 ## Latency Targets
 
-The latency targets Brain v1 must meet, on the reference hardware, with the reference workload.
+The latency targets Brain must meet, on the reference hardware, with the reference workload.
 
 ## 1. The setup
 
@@ -36,7 +36,7 @@ The latency targets Brain v1 must meet, on the reference hardware, with the refe
 | LINK | 2 ms | 5 ms | 10 ms | 20 ms |
 | UNLINK | 2 ms | 5 ms | 10 ms | 20 ms |
 
-These are the per-shard, mixed-workload single-shard targets, and they are **advisory for v1.0** per the status note at the head of this file — [`06_complete_acceptance.md`](06_complete_acceptance.md) does not lock on them.
+These are the per-shard, mixed-workload single-shard targets, and they are **advisory** per the status note at the head of this file — [`06_complete_acceptance.md`](06_complete_acceptance.md) does not lock on them.
 
 > **Note:** aggregate node-level capacity targets in [`../01_architecture/05_hardware_and_targets.md`](../01_architecture/05_hardware_and_targets.md) §7 state the same operations split by write path (e.g. ENCODE p50 ≤ 12 ms on the CPU-embedded text path). Where a single number here disagrees with that split, the split is authoritative, as the precedence note at the head of this file records.
 
@@ -486,7 +486,7 @@ For non-realistic workloads (single-op, micro-benchmarks), latency may be much l
 
 ## Throughput Targets
 
-The throughput targets Brain v1 must meet.
+The throughput targets Brain must meet.
 
 ## 1. Per-shard targets
 
@@ -718,7 +718,7 @@ Brain is a single-node server; throughput per machine is the limit, and the way 
 
 ## Resource Targets
 
-The resource utilization targets — CPU, memory, disk, network — Brain v1 must meet.
+The resource utilization targets — CPU, memory, disk, network — Brain must meet.
 
 ## 1. The setup
 
@@ -772,7 +772,7 @@ For 1M memories. The arena row is exact arithmetic; the rest are budgets, not me
 | HNSW snapshot (if kept) | ~200 MB |
 | Total per shard | ~3.5-4 GB |
 
-The arena is exactly `4096 + capacity_slots * 64` bytes under format v1.
+The arena is exactly `4096 + capacity_slots * 64` bytes.
 Slots contain metadata only; vector width and text length do not affect its
 stride. The other rows and whole-shard totals remain workload budgets, not a
 complete accounting of sealed payloads and all index artifacts.

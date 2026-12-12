@@ -41,8 +41,7 @@ pub enum TrigramOpError {
 //
 // The pure trigram functions live in brain-core so the resolver (in
 // brain-core) can use them without taking a dep on brain-metadata. The
-// redb integration stays here; the pure functions are re-exported for
-// compatibility with existing callers.
+// redb integration stays here.
 // ---------------------------------------------------------------------------
 
 pub use brain_core::resolution::trigrams::{extract_trigrams, jaccard};

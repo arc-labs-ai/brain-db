@@ -4,7 +4,7 @@
 
 Brain is pre-release. Security fixes land on the latest `0.x`
 release and nowhere else — there is no backport window, because
-pre-1.0 changes are made in place with no compatibility shims.
+Format cutovers require a fresh data root.
 Run the newest tag.
 
 | Version | Supported |

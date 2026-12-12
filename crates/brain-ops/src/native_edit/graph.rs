@@ -116,13 +116,6 @@ impl GraphRequest {
                 (Self::EntityUpdate { id, spellings }, request_id)
             }
             RequestBody::EntityRename(request) => {
-                if !request.move_to_alias {
-                    return Err(OpError::InvalidRequest(
-                        "rename with move_to_alias=false is not supported: the old spelling \
-                         stays an alias"
-                            .into(),
-                    ));
-                }
                 let spelling = spelling("new_canonical_name", &request.new_canonical_name)?;
                 hasher.update(&kind(SpaceEditKind::EntityRename));
                 hasher.update(&request.entity_id);

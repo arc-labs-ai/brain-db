@@ -128,7 +128,7 @@ pub fn statement_history_in(
         }
 
         // First-page-only absence: an anchor that resolves but whose whole chain
-        // has no present rows is NotFound, preserving the prior contract. A
+        // has no present rows is NotFound. A
         // resumed page past exhaustion is a valid empty final page, not an error.
         if first_page && page.total == 0 {
             return Err(OpError::NotFound {
@@ -163,12 +163,11 @@ pub fn statement_history_in(
     })
 }
 
-// History pagination cursor: `[ver | ns(4) | space(16) | include_tombstoned(1) |
+// History pagination cursor: `[ns(4) | space(16) | include_tombstoned(1) |
 // chain_root(16) | last_version(4)]`. Keyset is the immutable chain `version`;
 // the toggle byte is the stale-cursor guard (a toggled request can't resume a
 // filtered tiling without gap/dup). Bound to the caller's tenant scope.
-const HISTORY_CURSOR_VERSION: u8 = 1;
-const HISTORY_CURSOR_LEN: usize = 1 + 4 + 16 + 1 + 16 + 4;
+const HISTORY_CURSOR_LEN: usize = 4 + 16 + 1 + 16 + 4;
 
 fn encode_history_cursor(
     scope: brain_metadata::RowScope,
@@ -177,7 +176,6 @@ fn encode_history_cursor(
     last_version: u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(HISTORY_CURSOR_LEN);
-    out.push(HISTORY_CURSOR_VERSION);
     out.extend_from_slice(&scope.namespace_id.to_le_bytes());
     out.extend_from_slice(&scope.space_id_bytes);
     out.push(u8::from(include_tombstoned));
@@ -196,25 +194,25 @@ fn decode_history_cursor(
     if cursor.is_empty() {
         return Ok(None);
     }
-    if cursor.len() != HISTORY_CURSOR_LEN || cursor[0] != HISTORY_CURSOR_VERSION {
+    if cursor.len() != HISTORY_CURSOR_LEN {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut ns = [0u8; 4];
-    ns.copy_from_slice(&cursor[1..5]);
-    if u32::from_le_bytes(ns) != scope.namespace_id || cursor[5..21] != scope.space_id_bytes {
+    ns.copy_from_slice(&cursor[..4]);
+    if u32::from_le_bytes(ns) != scope.namespace_id || cursor[4..20] != scope.space_id_bytes {
         return Err(OpError::InvalidRequest(
             "cursor does not belong to the caller's tenant".into(),
         ));
     }
-    if cursor[21] != u8::from(include_tombstoned) {
+    if cursor[20] != u8::from(include_tombstoned) {
         return Err(OpError::InvalidRequest(
             "stale_cursor: include_tombstoned changed between pages".into(),
         ));
     }
     let mut root = [0u8; 16];
-    root.copy_from_slice(&cursor[22..38]);
+    root.copy_from_slice(&cursor[21..37]);
     let mut ver = [0u8; 4];
-    ver.copy_from_slice(&cursor[38..42]);
+    ver.copy_from_slice(&cursor[37..41]);
     Ok(Some((root, u32::from_le_bytes(ver))))
 }
 
@@ -525,12 +523,8 @@ fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
 // 1000 reachable).
 // ---------------------------------------------------------------------------
 
-/// Opaque cursor layout version for statement-list pagination. A matching
-/// value guarantees the cursor contains the scope, filter signature, and
-/// immutable statement id used to resume the page walk.
-const STATEMENT_CURSOR_VERSION: u8 = 1;
-/// `version(1) + namespace_id(4) + space_id(16) + filter_sig(8) + id(16)`.
-const STATEMENT_CURSOR_LEN: usize = 1 + 4 + 16 + 8 + 16;
+/// `namespace_id(4) + space_id(16) + filter_sig(8) + id(16)`.
+const STATEMENT_CURSOR_LEN: usize = 4 + 16 + 8 + 16;
 
 fn statement_list_filter_signature(req: &StatementListRequest) -> [u8; 8] {
     let mut h = blake3::Hasher::new();
@@ -557,7 +551,6 @@ fn encode_statement_cursor(
     c: &StatementListCursor,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(STATEMENT_CURSOR_LEN);
-    out.push(STATEMENT_CURSOR_VERSION);
     out.extend_from_slice(&scope.namespace_id.to_le_bytes());
     out.extend_from_slice(&scope.space_id_bytes);
     out.extend_from_slice(sig);
@@ -573,23 +566,23 @@ fn decode_statement_cursor(
     if cursor.is_empty() {
         return Ok(None);
     }
-    if cursor.len() != STATEMENT_CURSOR_LEN || cursor[0] != STATEMENT_CURSOR_VERSION {
+    if cursor.len() != STATEMENT_CURSOR_LEN {
         return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut ns = [0u8; 4];
-    ns.copy_from_slice(&cursor[1..5]);
-    if u32::from_le_bytes(ns) != scope.namespace_id || cursor[5..21] != scope.space_id_bytes {
+    ns.copy_from_slice(&cursor[..4]);
+    if u32::from_le_bytes(ns) != scope.namespace_id || cursor[4..20] != scope.space_id_bytes {
         return Err(OpError::InvalidRequest(
             "cursor does not belong to the caller's tenant".into(),
         ));
     }
-    if cursor[21..29] != *sig {
+    if cursor[20..28] != *sig {
         return Err(OpError::InvalidRequest(
             "stale_cursor: filters changed between pages".into(),
         ));
     }
     let mut id = [0u8; 16];
-    id.copy_from_slice(&cursor[29..45]);
+    id.copy_from_slice(&cursor[28..44]);
     Ok(Some(StatementListCursor { id }))
 }
 
@@ -663,12 +656,22 @@ fn project_view(
 }
 
 #[cfg(test)]
-mod history_cursor_tests {
-    use super::{decode_history_cursor, encode_history_cursor};
+mod cursor_tests {
+    use super::{
+        decode_history_cursor, decode_statement_cursor, encode_history_cursor,
+        encode_statement_cursor, StatementListCursor,
+    };
     use brain_metadata::RowScope;
 
     fn scope() -> RowScope {
         RowScope::from_bytes(1, [7u8; 16])
+    }
+
+    #[test]
+    fn statement_list_cursor_rejects_a_truncated_id() {
+        let sig = [2; 8];
+        let cursor = encode_statement_cursor(scope(), &sig, &StatementListCursor { id: [1; 16] });
+        assert!(decode_statement_cursor(&cursor[..cursor.len() - 1], scope(), &sig).is_err());
     }
 
     #[test]
@@ -702,9 +705,8 @@ mod history_cursor_tests {
     #[test]
     fn malformed_cursor_rejected() {
         assert!(decode_history_cursor(&[1, 2, 3], scope(), false).is_err());
-        let mut c = encode_history_cursor(scope(), false, [1; 16], 3);
-        c[0] = 0xFF; // wrong version byte
-        assert!(decode_history_cursor(&c, scope(), false).is_err());
+        let c = encode_history_cursor(scope(), false, [1; 16], 3);
+        assert!(decode_history_cursor(&c[..c.len() - 1], scope(), false).is_err());
     }
 }
 
@@ -1295,7 +1297,7 @@ mod auto_supersede_question_bridge_tests {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let mut writer = RealWriterHandle::for_tests(Arc::clone(&metadata), hnsw_writer);
         let bridge = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),

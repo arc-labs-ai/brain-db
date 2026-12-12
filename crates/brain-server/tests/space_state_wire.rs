@@ -61,7 +61,7 @@ async fn space_state_wire_drops_deleted_generation() {
     assert!(matches!(deleted, ResponseBody::SpaceDelete(value) if value.existed));
     let missing = client.call(state_request()).await.1;
     assert!(
-        matches!(missing, ResponseBody::Error(error) if error.code == ErrorCodeWire::InvalidArgument as u16 && error.message.starts_with("space not found"))
+        matches!(missing, ResponseBody::Error(error) if error.code == ErrorCodeWire::InvalidArgument && error.message.starts_with("space not found"))
     );
 
     client.create_space(SPACE, SUBJECT).await;

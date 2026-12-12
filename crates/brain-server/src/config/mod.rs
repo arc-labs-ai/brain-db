@@ -534,10 +534,10 @@ impl HnswConfig {
     /// The bug this guards against is a field that exists in `[hnsw]` and
     /// never arrives at the index: that was true of EVERY field here until
     /// the shard started carrying `index_params`, and it was invisible
-    /// because the config defaults match `IndexParams::default_v1()`.
+    /// because the config defaults match `IndexParams::default()`.
     ///
     /// `ef_search_max` is deliberately not configurable — it is the clamp on
-    /// per-query `ef` overrides, so taking it from `default_v1()` keeps the
+    /// per-query `ef` overrides, so taking it from `IndexParams::default()` keeps the
     /// ceiling a property of the build rather than something a config can
     /// raise.
     #[must_use]
@@ -546,7 +546,7 @@ impl HnswConfig {
             m: self.m,
             ef_construction: self.ef_construction,
             ef_search: self.ef_search,
-            ef_search_max: brain_index::IndexParams::default_v1().ef_search_max,
+            ef_search_max: brain_index::IndexParams::default().ef_search_max,
             ef_factor: self.ef_factor,
         }
     }
@@ -693,11 +693,6 @@ impl OpenaiEmbedderConfig {
 /// `[embedder]` TOML section. The one endpoint this deployment embeds
 /// through, selected by `kind`.
 ///
-/// One variant, and still a tagged enum: `kind` is the key an operator
-/// writes, so it is the key a refusal has to name. A deployment that asks
-/// for a kind this engine does not serve is refused at load with what it
-/// must do instead, because the arena binds its embedding model on first
-/// boot and there is no other kind of embedder to fall back to.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum EmbedderConfig {
@@ -716,23 +711,6 @@ pub enum EmbedderConfig {
 
 /// The only `kind` this engine serves.
 pub const EMBEDDER_KIND: &str = "openai";
-
-/// What an operator who named another `kind` is told, and what they must do.
-///
-/// Serde's own wording for an unknown variant names the kinds it expected and
-/// stops there, which leaves an operator migrating a deployment with nothing
-/// to act on: the engine embeds through an endpoint, and a data set already
-/// bound to a vector space cannot simply be pointed at another one.
-fn unknown_embedder_kind(kind: &str) -> String {
-    format!(
-        "`[embedder] kind = \"{kind}\"` is not served; the only embedder is \
-         `kind = \"{EMBEDDER_KIND}\"`, an OpenAI-compatible endpoint declared with \
-         `base_url`, `model` and one of `key_env` or `key_file`. A deployment that \
-         already holds data is bound to the vector space its first boot measured, so \
-         point this one at an endpoint serving that space, or start from a fresh data \
-         directory and re-embed."
-    )
-}
 
 impl<'de> Deserialize<'de> for EmbedderConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -754,7 +732,9 @@ impl<'de> Deserialize<'de> for EmbedderConfig {
             .map(str::to_owned)
             .ok_or_else(|| D::Error::custom("`[embedder] kind` must be a string"))?;
         if kind != EMBEDDER_KIND {
-            return Err(D::Error::custom(unknown_embedder_kind(&kind)));
+            return Err(D::Error::custom(format!(
+                "`[embedder] kind` must be \"{EMBEDDER_KIND}\", got \"{kind}\""
+            )));
         }
         OpenaiEmbedderConfig::deserialize(toml::Value::Table(table))
             .map(Self::Openai)
@@ -1953,26 +1933,6 @@ pub struct ExtractorWorkerConfig {
     /// to surviving divided by the capped retry interval.
     #[serde(default = "default_extractor_max_transient_attempts")]
     pub max_transient_attempts: u8,
-    /// Re-extract a namespace's already-committed memories when a new
-    /// schema version is uploaded for it.
-    ///
-    /// **Default `false`, and that default is deliberate.** Re-extraction
-    /// costs one LLM call per affected memory, so a single `SCHEMA_UPLOAD`
-    /// on a large corpus can turn into thousands of paid calls with no
-    /// operator in the loop. With this off, the schema-migration worker
-    /// still does its flag sweep and now REPORTS how many memories fell
-    /// outside the new schema, so the operator can trigger the same work
-    /// deliberately via `POST /v1/extract/backfill`.
-    ///
-    /// Turning it on makes a namespace self-healing: upload a schema and
-    /// its corpus re-aligns to the new vocabulary without a second step.
-    /// Choose it when schema churn is rare and the corpus is small.
-    ///
-    /// Either way, re-extraction is bounded by the extractor's own
-    /// `channel_capacity` — enabling this cannot outrun that ceiling, it
-    /// only fills it.
-    #[serde(default = "default_reextract_on_schema_change")]
-    pub reextract_on_schema_change: bool,
 }
 
 impl Default for ExtractorWorkerConfig {
@@ -1987,7 +1947,6 @@ impl Default for ExtractorWorkerConfig {
             provider_reachable_window_ms: default_extractor_provider_reachable_window_ms(),
             max_item_attributable_failures: default_extractor_max_item_attributable_failures(),
             max_transient_attempts: default_extractor_max_transient_attempts(),
-            reextract_on_schema_change: default_reextract_on_schema_change(),
         }
     }
 }
@@ -2016,11 +1975,6 @@ fn default_extractor_max_item_attributable_failures() -> u8 {
 fn default_extractor_max_transient_attempts() -> u8 {
     worker_defaults::extractor_max_transient_attempts()
 }
-/// Off. Spending money on the operator's behalf is not a default.
-fn default_reextract_on_schema_change() -> bool {
-    false
-}
-
 /// `[monitoring]` TOML section. Groups logging and distributed-tracing
 /// configuration. All sub-sections default so existing configs that
 /// omit the block entirely still load.
@@ -3736,18 +3690,13 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         assert!(matches!(parsed, EmbedderConfig::Openai(_)));
     }
 
-    /// A deployment asking for the engine's former on-CPU embedder is refused
-    /// with the endpoint it must declare instead, and with what a data set
-    /// already bound to a vector space needs.
     #[test]
-    fn a_kind_this_engine_does_not_serve_names_what_the_operator_must_do() {
-        let err = toml::from_str::<EmbedderConfig>("kind = \"local\"\nmodel = \"whatever\"")
+    fn an_unknown_embedder_kind_is_refused() {
+        let err = toml::from_str::<EmbedderConfig>("kind = \"unsupported\"\nmodel = \"whatever\"")
             .expect_err("only one kind is served")
             .to_string();
-        assert!(err.contains("kind = \"local\""), "{err}");
-        assert!(err.contains("kind = \"openai\""), "{err}");
-        assert!(err.contains("base_url"), "{err}");
-        assert!(err.contains("re-embed"), "{err}");
+        assert!(err.contains("\"unsupported\""), "{err}");
+        assert!(err.contains("\"openai\""), "{err}");
     }
 
     /// An `[embedder]` section with no `kind` is refused naming the key, not

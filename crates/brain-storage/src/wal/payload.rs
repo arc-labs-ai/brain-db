@@ -2352,11 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_encode_payload_without_new_fields_errors_cleanly() {
-        // The hard-cut design means a WAL written by a pre-PR binary
-        // lacks the trailing request_hash + response_payload tail. A
-        // load attempt must fail loudly so operators see "wipe and
-        // restart," not silent zeros.
+    fn truncated_encode_payload_is_rejected() {
         let p = WalPayload::Encode(EncodePayload {
             memory_id: mid(1),
             request_id: rid(0),
@@ -2381,18 +2377,8 @@ mod tests {
             content_hash: None,
         });
         let full = p.encode_to_bytes();
-        // Drop the 32-byte hash + 4-byte response_payload length + 1-byte
-        // deduplicate flag tail (37 bytes total) — what a pre-PR binary
-        // would have written. Any structured failure is acceptable; we
-        // only require that the decoder refuses (the exact variant may
-        // be Underrun, BadEdgeCount, or BadBlobLength depending on how
-        // the missing tail rolls into the next size-prefixed field).
-        let legacy_len = full.len() - 32 - 4 - 1;
-        let legacy = &full[..legacy_len];
-        assert!(
-            WalPayload::decode(WalRecordKind::Encode, legacy).is_err(),
-            "expected legacy-tail decode to fail",
-        );
+        let truncated = &full[..full.len() - 37];
+        assert!(WalPayload::decode(WalRecordKind::Encode, truncated).is_err());
     }
 
     // -----------------------------------------------------------------

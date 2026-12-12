@@ -123,7 +123,6 @@ mod tests {
             end: text.len(),
             confidence: 0.5,
             extractor_id: 1,
-            extractor_version: 1,
         })
     }
 
