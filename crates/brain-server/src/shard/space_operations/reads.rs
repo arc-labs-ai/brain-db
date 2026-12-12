@@ -12,6 +12,7 @@ use brain_crypto::SealedSecret;
 use brain_metadata::{GenerationPayloadKey, MentionKeyError, RowAad, SubjectDataKeys};
 use brain_ops::handlers::capabilities::space_schema_namespaces;
 use brain_ops::{OpError, OpsContext, RequestCaller};
+use brain_planner::executor::StatementVectorAdmission;
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
     MemoryInspectRequest, MemoryInspectResponse, QueryExplainRequest, QueryExplainResponse,
@@ -327,31 +328,68 @@ impl SpaceOperations {
         };
         let subject_limits = ctx.recall_subject_limits();
         let span = tracing::Span::current();
+        let register_subject =
+            move |query: brain_ops::handlers::recall::ResidentRecall,
+                  reader: &brain_planner::executor::ResidentSpaceRead,
+                  keys: Arc<dyn brain_metadata::EntityKeys + Send + Sync>,
+                  deadline: &brain_planner::executor::QueryDeadline| {
+                query.with_subject_recall(reader, keys, subject_limits, deadline)
+            };
+        let (query, reader, deadline, subject_registered) =
+            if let Some(settings) = self.statement_vector_settings() {
+                let keys = Arc::clone(published.keys())
+                    as Arc<dyn brain_metadata::EntityKeys + Send + Sync>;
+                let subject_span = span.clone();
+                let (query, reader, deadline) = glommio::executor()
+                    .spawn_blocking(move || {
+                        subject_span.in_scope(|| {
+                            let query = register_subject(query, &reader, keys, &deadline);
+                            (query, reader, deadline)
+                        })
+                    })
+                    .await;
+                let query = query?;
+                deadline.check().map_err(OpError::RecallInterrupted)?;
+                let (query, admission) =
+                    query.with_statement_vectors(published.vectors(), settings.width())?;
+                if matches!(
+                    admission,
+                    StatementVectorAdmission::NotWarm { warm_wanted: true }
+                ) {
+                    self.request_statement_warm(key);
+                }
+                (query, reader, deadline, true)
+            } else {
+                (query, reader, deadline, false)
+            };
         let (result, stages) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
-                    let result = query
-                        .with_subject_recall(
+                    let query = if subject_registered {
+                        Ok(query)
+                    } else {
+                        register_subject(
+                            query,
                             &reader,
                             Arc::clone(keys) as Arc<dyn brain_metadata::EntityKeys + Send + Sync>,
-                            subject_limits,
                             &deadline,
                         )
-                        .and_then(|query| {
-                            query.execute_recorded(
-                                &reader,
-                                deadline,
-                                txn_context,
-                                |subject| {
-                                    #[cfg(feature = "wal-crash-test-hooks")]
-                                    tracing::debug!("recall worker key lookup");
-                                    keys.payload_key(subject).map(ReadPayloadKey)
-                                },
-                                &mut stages,
-                            )
-                        });
+                    };
+                    let result = query.and_then(|query| {
+                        query.execute_recorded(
+                            &reader,
+                            deadline,
+                            txn_context,
+                            |subject| {
+                                #[cfg(feature = "wal-crash-test-hooks")]
+                                tracing::debug!("recall worker key lookup");
+                                keys.payload_key(subject).map(ReadPayloadKey)
+                            },
+                            &mut stages,
+                        )
+                    });
                     #[cfg(feature = "wal-crash-test-hooks")]
                     tracing::debug!(
                         cancelled = matches!(
