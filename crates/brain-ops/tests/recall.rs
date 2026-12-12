@@ -1216,13 +1216,13 @@ fn live_statement_rule_is_shared() {
 use brain_core::{
     EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
     PredicateId, SourceGroup, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, WriterChannel,
+    StatementValue, SubjectRef, TombstoneReason, WriterChannel,
 };
 use brain_index::{
     LexicalError, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem,
 };
 use brain_metadata::schema::predicate::predicate_intern_or_get;
-use brain_metadata::statement::{statement_create, SubjectPostingsMaintainer};
+use brain_metadata::statement::{statement_create, statement_retract, SubjectPostingsMaintainer};
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::{
     entity_mention_record, entity_put, DeclScope, MentionWrite, RowScope, StatementMaintainers,
@@ -1502,6 +1502,44 @@ async fn assert_lexical_only(corpus: &Corpus, cue: &str, hint: &str) {
     assert_eq!(lexical.status_detail, "limit=6");
     assert_eq!(lexical.candidate_count, 1);
     assert_eq!(lane_sources(&actual), lane_sources(&disabled));
+}
+
+#[test]
+fn subject_lane_record_time_filters_before_source_dedup() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let source = corpus.seed("A quiet day.", 42);
+        let db = redb::Database::open(corpus.fixture.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, Some(&corpus.maintainers)).unwrap();
+        let predicate = Corpus::predicate(&txn, corpus.scope());
+        let entity = corpus.entity(&txn, corpus.scope(), NAME, source);
+        let earlier = corpus.fact(&txn, entity, predicate, source, "enjoy activities kayaking");
+        corpus.fact(&txn, entity, predicate, source, "pottery");
+        txn.commit().unwrap();
+
+        let cutoff = corpus.fixture.created_at;
+        let txn = StatementWriteTransaction::begin(&db, Some(&corpus.maintainers)).unwrap();
+        statement_retract(&txn, earlier, TombstoneReason::Retract, cutoff + 1).unwrap();
+        txn.commit().unwrap();
+        drop(db);
+
+        for (as_of, expected) in [
+            (None, "pottery"),
+            (Some(cutoff), "enjoy activities kayaking"),
+        ] {
+            let mut req = request(QUESTION, NAME);
+            req.as_of_record_time_unix_nanos = as_of;
+            let frame = corpus.recall(req, limits(4, 64), None).await.unwrap();
+            assert_eq!(statement_sources(&frame), [source.raw()], "as of {as_of:?}");
+            let hit = frame
+                .memories
+                .iter()
+                .find(|hit| hit.memory_id == source.raw())
+                .unwrap();
+            assert_eq!(hit.matched_statements.len(), 1);
+            assert!(hit.matched_statements[0].text.ends_with(expected));
+        }
+    });
 }
 
 #[test]

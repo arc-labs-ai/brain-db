@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use brain_core::{
     Entity, EntityId, EntityType, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
     MemoryKind, Polarity, PredicateId, SessionId, SourceGroup, Statement, StatementId,
-    StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason, TrustTier,
+    WriterChannel,
 };
 use brain_index::RankedItemId;
 use brain_metadata::entity::ops::{entity_put_named, fold_name, MERGE_REDIRECT_MAX_HOPS};
@@ -15,7 +16,7 @@ use brain_metadata::entity::subject_names::{
 use brain_metadata::registry::{keys::InMemorySpaceKeys, space_create};
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{
-    statement_create, SubjectPostingsMaintainer, SUBJECT_POSTINGS_TABLE,
+    statement_create, statement_retract, SubjectPostingsMaintainer, SUBJECT_POSTINGS_TABLE,
 };
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
@@ -191,6 +192,69 @@ fn contains_statement(ranking: &SubjectRanking, statement: StatementId) -> bool 
 }
 
 #[test]
+fn subject_recall_finds_statement_before_record_invalidation() {
+    let fixture = Fixture::new();
+    let txn = fixture.db.statement_write_txn().unwrap();
+    let entity = fixture.put_entity(&txn, "Ana", EntityType::PERSON_ID, 1);
+    let first = fixture.put_statement(&txn, entity, 1);
+    let memory = MemoryId::pack(SCOPE.namespace_id, 1, 0);
+    let mut claim = Statement::new_root(
+        StatementId::new(),
+        StatementKind::Event,
+        SubjectRef::Entity(entity),
+        fixture.predicate,
+        StatementObject::Value(StatementValue::Text("activity 1 again".into())),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.9,
+        EvidenceRef::inline_from_slice(&[EvidenceEntry {
+            memory_id: memory,
+            source_group: SourceGroup::from_group_id(1),
+            confidence_milli: 900,
+            timestamp_unix_nanos: NOW,
+            extractor_id: ExtractorId::default(),
+        }]),
+        ExtractorId::default(),
+        NOW + 1,
+        1,
+    );
+    claim.asserted_by = Some(FIXTURE_SUBJECT);
+    let second = statement_create(&txn, SCOPE, SessionId::DEFAULT, &claim, NOW).unwrap();
+    assert_ne!(first, second);
+    let invalidated_at = NOW + 20;
+    txn.commit().unwrap();
+    let (retracted, live) = if first.to_bytes() < second.to_bytes() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let txn = fixture.db.statement_write_txn().unwrap();
+    statement_retract(&txn, retracted, TombstoneReason::Retract, invalidated_at).unwrap();
+    txn.commit().unwrap();
+
+    let snapshot = fixture.db.read_txn().unwrap();
+    let cue = "Ana activity";
+    let limits = SubjectRecallLimits::new(4, 4, 26, 2, 3).unwrap();
+    let ranker = fixture.ranker(fixture.detect(&snapshot, cue, limits), limits);
+    for (record_time, expected) in [
+        (invalidated_at + 1, live),
+        (invalidated_at, live),
+        (invalidated_at - 1, retracted),
+    ] {
+        let ranking = ranker
+            .rank(&snapshot, SCOPE, cue, record_time, 1, &|| Ok(()))
+            .unwrap();
+        let ids: Vec<_> = ranking.ranked().iter().map(|item| item.id).collect();
+        assert_eq!(
+            ids,
+            [RankedItemId::Statement(expected)],
+            "record time {record_time}"
+        );
+    }
+}
+
+#[test]
 fn subject_recall_work_is_bounded() {
     let limits = SubjectRecallLimits::new(4, 4, 26, 2, 3).unwrap();
     let capacity = 4 * limits.max_subjects();
@@ -257,7 +321,7 @@ fn subject_recall_work_is_bounded() {
         let ranker = fixture.ranker(detected, limits);
         let checks = Cell::new(0);
         let ranking = ranker
-            .rank(&snapshot, SCOPE, cue, 3, &|| {
+            .rank(&snapshot, SCOPE, cue, u64::MAX, 3, &|| {
                 checks.set(checks.get() + 1);
                 Ok(())
             })
@@ -303,7 +367,7 @@ fn subject_recall_work_is_bounded() {
                 Err(QueryExecutionError::Interrupted(cause)) if cause == expected
             ));
             assert!(matches!(
-                ranker.rank(&snapshot, SCOPE, cue, 3, &check),
+                ranker.rank(&snapshot, SCOPE, cue, u64::MAX, 3, &check),
                 Err(QueryExecutionError::Interrupted(cause)) if cause == expected
             ));
         }
@@ -325,7 +389,7 @@ fn subject_recall_work_is_bounded() {
         txn.commit().unwrap();
         let snapshot = fixture.db.read_txn().unwrap();
         assert!(matches!(
-            ranker.rank(&snapshot, SCOPE, cue, 3, &|| Ok(())),
+            ranker.rank(&snapshot, SCOPE, cue, u64::MAX, 3, &|| Ok(())),
             Err(QueryExecutionError::Records(ResidentSpaceRecordsError::SearchIndex(message)))
                 if message == "subject posting statement coordinates disagree"
         ));
@@ -405,7 +469,7 @@ fn subject_name_last_in_a_32_token_cue_is_detected() {
     assert!(found.entities().any(|id| id == last));
     let ranking = fixture
         .ranker(found, limits)
-        .rank(&snapshot, SCOPE, &cue, capacity, &|| Ok(()))
+        .rank(&snapshot, SCOPE, &cue, u64::MAX, capacity, &|| Ok(()))
         .unwrap();
     assert!(contains_statement(&ranking, statement));
 }
@@ -424,7 +488,7 @@ fn subject_name_with_leading_determiner_window_is_detected() {
     let found = fixture.detect(&snapshot, cue, limits);
     let ranking = fixture
         .ranker(found, limits)
-        .rank(&snapshot, SCOPE, cue, 1, &|| Ok(()))
+        .rank(&snapshot, SCOPE, cue, u64::MAX, 1, &|| Ok(()))
         .unwrap();
     assert!(contains_statement(&ranking, statement));
 }
@@ -454,7 +518,7 @@ fn ambiguous_singleton_cannot_starve_the_last_window() {
     assert_eq!(found.work().name_entries(), 17);
     let ranking = fixture
         .ranker(found, limits)
-        .rank(&snapshot, SCOPE, cue, 1, &|| Ok(()))
+        .rank(&snapshot, SCOPE, cue, u64::MAX, 1, &|| Ok(()))
         .unwrap();
     assert!(contains_statement(&ranking, statement));
 }

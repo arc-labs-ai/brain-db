@@ -119,6 +119,7 @@ impl SubjectRecall {
         snapshot: &ReadTransaction,
         scope: RowScope,
         cue: &str,
+        record_time: u64,
         candidates: usize,
         check: &dyn Fn() -> Result<(), QueryExecutionError>,
     ) -> Result<SubjectRanking, QueryExecutionError> {
@@ -192,11 +193,13 @@ impl SubjectRecall {
                     }
                 };
                 walked += 1;
-                if let Some(statement) = read_posting(&rows, scope, *entity, &posting)? {
-                    let score = relevance.score(&statement, &mut work)?;
-                    work.charge(WorkUnit::Scored);
-                    scored.push((score, posting));
+                let statement = read_posting(&rows, scope, *entity, &posting)?;
+                if StatementEligibility::at(&statement, scope, record_time).is_none() {
+                    continue;
                 }
+                let score = relevance.score(&statement, &mut work)?;
+                work.charge(WorkUnit::Scored);
+                scored.push((score, posting));
             }
             if walked == before || walked == request_window {
                 break;
@@ -257,7 +260,7 @@ fn read_posting(
     scope: RowScope,
     entity: EntityId,
     posting: &SubjectPosting,
-) -> Result<Option<StatementMetadata>, QueryExecutionError> {
+) -> Result<StatementMetadata, QueryExecutionError> {
     let id = posting.statement().to_bytes();
     let row = rows
         .get(id)
@@ -276,7 +279,7 @@ fn read_posting(
             "subject posting statement coordinates disagree",
         ));
     }
-    Ok(StatementEligibility::of(&row, scope).map(|_| row))
+    Ok(row)
 }
 
 struct Relevance<'a> {
@@ -357,6 +360,7 @@ impl StatementScorer for SubjectRecall {
             query.snapshot(),
             query.scope(),
             query.cue(),
+            query.record_time(),
             query.budget().candidates() as usize,
             &|| query.check(),
         )

@@ -11,6 +11,12 @@ pub fn withdrawn_by_operation(currency: u8) -> bool {
     )
 }
 
+pub fn has_no_withdrawal(statement: &StatementMetadata) -> bool {
+    statement.tombstoned == 0
+        && statement.superseded_by_bytes.is_none()
+        && !withdrawn_by_operation(statement.currency)
+}
+
 pub struct StatementEligibility(());
 
 impl StatementEligibility {
@@ -30,11 +36,7 @@ impl StatementEligibility {
         }
         let eligible = match statement.record_invalidated_at_unix_nanos {
             Some(invalidated_at) => invalidated_at > effective_record_time,
-            None => {
-                statement.tombstoned == 0
-                    && statement.superseded_by_bytes.is_none()
-                    && !withdrawn_by_operation(statement.currency)
-            }
+            None => has_no_withdrawal(statement),
         };
         eligible.then_some(Self(()))
     }

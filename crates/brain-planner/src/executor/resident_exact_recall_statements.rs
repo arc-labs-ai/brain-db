@@ -134,6 +134,7 @@ struct LexicalStatementScorer<'a> {
 /// The snapshot and key access shared by all statement scorers in this recall.
 pub struct StatementScoreQuery<'a, 'snapshot> {
     cue: &'a str,
+    record_time: u64,
     scope: RowScope,
     space: brain_core::SpaceId,
     budget: OperatorBudget,
@@ -144,6 +145,9 @@ pub struct StatementScoreQuery<'a, 'snapshot> {
 impl StatementScoreQuery<'_, '_> {
     pub fn cue(&self) -> &str {
         self.cue
+    }
+    pub fn record_time(&self) -> u64 {
+        self.record_time
     }
     pub fn scope(&self) -> RowScope {
         self.scope
@@ -490,6 +494,7 @@ where
     let top_k = admitted.budget.candidates() as usize;
     let mut query = StatementScoreQuery {
         cue: inputs.cue,
+        record_time: effective_record_time,
         scope,
         space: space.identity().space(),
         budget: admitted.budget,
