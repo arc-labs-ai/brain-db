@@ -55,12 +55,12 @@ pub const SPACE_KEY_LEN: usize = 32;
 pub const NAME_TAG_MAC_KEY_LEN: usize = 32;
 
 /// Separates the wrapping subkey from every other use of a space key.
-const WRAPPING_DOMAIN: &[u8] = b"brain/space-key/data-key-wrapping/v1";
+const WRAPPING_DOMAIN: &[u8] = b"brain/space-key/data-key-wrapping";
 
 /// Separates the name-tag MAC key from the wrapping subkey. Without it a
 /// holder of one would hold the other, and a tag key handed to the entity
 /// index would unwrap every data key in the space.
-const NAME_TAG_DOMAIN: &[u8] = b"brain/space-key/name-tag-mac/v1";
+const NAME_TAG_DOMAIN: &[u8] = b"brain/space-key/name-tag-mac";
 
 /// A space key, held only in the keystore and only while a call needs it.
 ///

@@ -60,7 +60,7 @@ pub const SIGNING_SEED_LEN: usize = 32;
 /// Prefixes every hashed and signed preimage, so a signature over a
 /// destruction record can never be read as a signature over anything else
 /// Brain signs.
-const DOMAIN: &[u8] = b"brain/destruction-log/v1\0";
+const DOMAIN: &[u8] = b"brain/destruction-log\0";
 
 /// What can go wrong signing a record or verifying a chain.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

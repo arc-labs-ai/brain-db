@@ -145,7 +145,7 @@ pub const DATA_KEY_LEN: usize = 32;
 /// order to be re-sealed.
 const STATE_FORMAT: u32 = 1;
 const GENERATION_STATE_FORMAT: u32 = 2;
-const GENERATION_ROOT_PURPOSE: &str = "brain/keystore/generation-root/v1";
+const GENERATION_ROOT_PURPOSE: &str = "brain/keystore/generation-root";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CustodyFormat {
@@ -170,11 +170,11 @@ impl CustodyFormat {
 
 /// The payload class of a space key's own slot, sealed under the deployment
 /// key ring.
-const SPACE_KEY_PURPOSE: &str = "brain/keystore/space-key/v1";
+const SPACE_KEY_PURPOSE: &str = "brain/keystore/space-key";
 
 /// The payload class of a key wrapped beneath a space key or beneath a
 /// subject data key.
-const DATA_KEY_PURPOSE: &str = "brain/keystore/wrapped-key/v1";
+const DATA_KEY_PURPOSE: &str = "brain/keystore/wrapped-key";
 
 /// How many wrapping levels a resolution will walk. The tree is three deep
 /// below the KEK, so anything longer is a corrupt or cyclic state file rather
@@ -213,17 +213,14 @@ impl KeyId {
     /// rotated.
     #[must_use]
     pub fn space_key(namespace: &str, space: &str) -> Self {
-        Self::derive(b"brain/keystore/space-key/v1\0", &[namespace, space])
+        Self::derive(b"brain/keystore/space-key\0", &[namespace, space])
     }
 
     /// The data key for one subject in one space — the key an erasure
     /// destroys.
     #[must_use]
     pub fn subject_data_key(namespace: &str, space: &str, subject: &str) -> Self {
-        Self::derive(
-            b"brain/keystore/subject-dk/v1\0",
-            &[namespace, space, subject],
-        )
+        Self::derive(b"brain/keystore/subject-dk\0", &[namespace, space, subject])
     }
 
     /// The **space-level payload key** for one `(namespace, space)` — the
@@ -245,10 +242,7 @@ impl KeyId {
     /// and the payload dies with the space.
     #[must_use]
     pub fn space_payload_key(namespace: &str, space: &str) -> Self {
-        Self::derive(
-            b"brain/keystore/space-payload-key/v1\0",
-            &[namespace, space],
-        )
+        Self::derive(b"brain/keystore/space-payload-key\0", &[namespace, space])
     }
 
     /// One subject's wrapping of a shared row's key. A shared row keeps its
@@ -257,7 +251,7 @@ impl KeyId {
     #[must_use]
     pub fn row_key_wrapping(namespace: &str, space: &str, subject: &str, row: &str) -> Self {
         Self::derive(
-            b"brain/keystore/row-key-wrapping/v1\0",
+            b"brain/keystore/row-key-wrapping\0",
             &[namespace, space, subject, row],
         )
     }
@@ -267,7 +261,7 @@ impl KeyId {
     #[must_use]
     pub fn reanchor_attestation(head_seq: u64, head_hash: &ChainHash) -> Self {
         Self::derive(
-            b"brain/destruction-log/reanchor-attestation/v1\0",
+            b"brain/destruction-log/reanchor-attestation\0",
             &[
                 &head_seq.to_string(),
                 &crate::destruction_log::hex(head_hash),

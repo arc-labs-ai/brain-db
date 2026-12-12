@@ -60,8 +60,8 @@ use std::path::{Path, PathBuf};
 use brain_crypto::{SIGNATURE_LEN, SIGNING_SEED_LEN};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-const DOMAIN_REGISTER: &[u8] = b"brain/erasure-receipt/not-reached/v1\0";
-const DOMAIN_RECEIPT: &[u8] = b"brain/erasure-receipt/v1\0";
+const DOMAIN_REGISTER: &[u8] = b"brain/erasure-receipt/not-reached\0";
+const DOMAIN_RECEIPT: &[u8] = b"brain/erasure-receipt\0";
 
 /// One class a key destruction does not reach, and what covers it instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
