@@ -629,6 +629,7 @@ fn trace_detail_true_populates_per_item_fields() {
             Retriever::Semantic => 0.9,
             Retriever::Lexical => 0.8,
             Retriever::Graph => 0.7,
+            Retriever::Statement => panic!("exact statement postings are absent from this plan"),
         };
         assert!(
             (candidates[0].1 - expected_score).abs() < 1e-6,

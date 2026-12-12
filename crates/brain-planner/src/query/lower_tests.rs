@@ -918,3 +918,28 @@ fn planned_lexical_leaf_estimates_document_frequency() {
         );
     }
 }
+
+#[test]
+fn statement_postings_are_planned_only_for_populated_spaces() {
+    let bound = bound(3, None);
+    for (claims, expected) in [(0, None), (1, Some(1)), (1000, Some(3))] {
+        let stats = SpaceStats::observed(
+            SpaceCounts::new(5, 0, 0, claims).unwrap(),
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+            Lsn(1),
+            1,
+        )
+        .unwrap();
+        let plan = planned(&bound, &recall(&bound, false), None, stats).unwrap();
+        let mut statement_budget = None;
+        visit(plan.pipeline().unwrap(), &mut |node| {
+            if let PhysicalPlan::Access(access) = node {
+                if access.strategy() == AccessStrategy::StatementPostings {
+                    statement_budget = Some(node.budget().candidates());
+                }
+            }
+        });
+        assert_eq!(statement_budget, expected);
+    }
+}

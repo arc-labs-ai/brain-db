@@ -224,6 +224,7 @@ fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
             write!(output, "Access strategy=ExactVectorScan row_cap={row_cap}")
         }
         AccessStrategy::GenerationPostings => write!(output, "Access strategy=GenerationPostings"),
+        AccessStrategy::StatementPostings => write!(output, "Access strategy=StatementPostings"),
         AccessStrategy::Ann => write!(output, "Access strategy=Ann"),
         AccessStrategy::Graph => write!(output, "Access strategy=Graph"),
         AccessStrategy::Claim => write!(output, "Access strategy=Claim"),

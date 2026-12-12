@@ -161,6 +161,7 @@ fn weight_for(r: Retriever, w: &PerRetrieverWeights) -> f32 {
         Retriever::Semantic => w.semantic,
         Retriever::Lexical => w.lexical,
         Retriever::Graph => w.graph,
+        Retriever::Statement => 1.0,
     }
 }
 

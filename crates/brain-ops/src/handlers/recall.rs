@@ -42,11 +42,7 @@ use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::limits;
 
-/// Upper bound on the safety cap for returned items (`max_results`).
-/// Bounds the fan-out + result-buffer allocation so a crafted request
-/// can't drive an unbounded allocation. Matches the statement/relation
-/// list cap (`LIST_LIMIT_MAX`).
-pub const MAX_RECALL_RESULTS: u32 = 1000;
+pub use brain_planner::query::MAX_RECALL_RESULTS;
 
 /// Server default applied when `max_results == 0`. A safety bound, never a
 /// response size: the engine's own `passage_limit` bounds the `PASSAGES`
@@ -288,6 +284,7 @@ pub struct ResidentRecall {
     claim: Option<ClaimRequest>,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
     embed_ms: f64,
+    statement_retriever: Arc<dyn brain_index::LexicalRetriever>,
 }
 
 #[derive(Clone, Copy)]
@@ -480,6 +477,7 @@ impl ResidentRecall {
             claim,
             query_vector,
             embed_ms,
+            statement_retriever: Arc::clone(&ctx.lexical_retriever),
         })
     }
 
@@ -569,7 +567,12 @@ impl ResidentRecall {
             req.confidence_threshold,
         )
         .read_at(now)
-        .with_salience_floor(req.salience_floor);
+        .with_salience_floor(req.salience_floor)
+        .with_statement_search(
+            &*self.statement_retriever,
+            req.session_filter.as_deref().unwrap_or_default(),
+            req.as_of_record_time_unix_nanos,
+        );
         if let Some(txn) = txn_context {
             crate::state::txn_lens::attach_recall_overlay(
                 &txn.store,
@@ -611,7 +614,8 @@ impl ResidentRecall {
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
-        for hit in matches {
+        for mut hit in matches {
+            let matched_statements = hit.take_matched_statements();
             let weight = hit.weight();
             let (row, text, ranking, edges) = hit.into_parts();
             let kind = row
@@ -626,6 +630,7 @@ impl ResidentRecall {
             memories.push(MemoryResult {
                 memory_id: row.memory_id().raw(),
                 text,
+                matched_statements,
                 similarity_score: similarity,
                 confidence: similarity,
                 salience: weight.salience_now(),
@@ -840,6 +845,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
+    statements: Option<ResidentTraceLane<'a>>,
     semantic: Option<ResidentTraceLane<'a>>,
     graph: Option<ResidentTraceLane<'a>>,
     graph_only: &'a [RankedItemId],
@@ -859,6 +865,10 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             .map(|(_, lane)| ResidentTraceLane::from(lane));
         Self {
             lexical: metrics.lexical().map(ResidentTraceLane::from),
+            statements: metrics
+                .lanes()
+                .find(|(retriever, _)| *retriever == Retriever::Statement)
+                .map(|(_, lane)| ResidentTraceLane::from(lane)),
             semantic: metrics.semantic().map(ResidentTraceLane::from),
             graph,
             graph_only: metrics.graph_only(),
@@ -924,6 +934,7 @@ fn resident_trace_retriever(
         };
     };
     let status_detail = match retriever {
+        Retriever::Statement => format!("limit={}", lane.candidate_limit),
         Retriever::Graph => format!(
             "limit={} edge_entries_read={}",
             lane.candidate_limit, lane.source_rows,
@@ -992,7 +1003,7 @@ fn resident_recall_trace(
                     lane_scores: item
                         .contributing
                         .iter()
-                        .map(|entry| (retriever_name_wire(entry.retriever), entry.raw_score))
+                        .map(|entry| (retriever_to_wire_name(entry.retriever), entry.raw_score))
                         .collect(),
                 })
             })
@@ -1005,6 +1016,12 @@ fn resident_recall_trace(
         lexical,
         resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
     ];
+    if let Some(statements) = &stages.statements {
+        retrievers.push(resident_trace_retriever(
+            Retriever::Statement,
+            Some(statements),
+        ));
+    }
     if stages.graph.is_some() {
         retrievers.push(resident_trace_retriever(
             Retriever::Graph,
@@ -1406,15 +1423,6 @@ fn dropped_id_wire(id: RankedItemId) -> RecallTraceDroppedId {
     }
 }
 
-/// Map the planner's internal `Retriever` discriminant to the wire lane name.
-fn retriever_name_wire(r: Retriever) -> RetrieverNameWire {
-    match r {
-        Retriever::Semantic => RetrieverNameWire::Semantic,
-        Retriever::Lexical => RetrieverNameWire::Lexical,
-        Retriever::Graph => RetrieverNameWire::Graph,
-    }
-}
-
 /// Translate the planner's `Retriever` directly to the substrate
 /// `RetrieverNameWire`. Avoids round-tripping through the typed-graph
 /// namespace's wire enum (which would require chained `From`s on
@@ -1425,6 +1433,7 @@ fn retriever_to_wire_name(r: brain_planner::retrieval::router::Retriever) -> Ret
         R::Semantic => RetrieverNameWire::Semantic,
         R::Lexical => RetrieverNameWire::Lexical,
         R::Graph => RetrieverNameWire::Graph,
+        R::Statement => RetrieverNameWire::Statement,
     }
 }
 
@@ -1796,6 +1805,7 @@ pub mod tests {
     /// Minimal memory result for testing response encoding.
     fn mr_min(id: u128) -> MemoryResult {
         MemoryResult {
+            matched_statements: Vec::new(),
             memory_id: id,
             text: String::new(),
             similarity_score: 0.0,
@@ -2099,6 +2109,7 @@ pub mod tests {
             snippet: None,
         }];
         let stages = ResidentTraceStages {
+            statements: None,
             lexical: None,
             semantic: None,
             graph: Some(ResidentTraceLane {
@@ -2137,6 +2148,7 @@ pub mod tests {
         );
 
         let untraced_graph = ResidentTraceStages {
+            statements: None,
             lexical: None,
             semantic: None,
             graph: None,
@@ -2194,6 +2206,7 @@ pub mod tests {
             .collect();
         let over_wire_count = u64::from(u32::MAX) + 1;
         let stages = ResidentTraceStages {
+            statements: None,
             lexical: None,
             graph: None,
             graph_only: &[],
@@ -2343,7 +2356,7 @@ pub mod tests {
 
         // Resident ceilings from brain-planner/src/executor/resident_exact_recall.rs:19–23.
         // The frame reserves space for all hydrated text and edges at MAX_RECALL_RESULTS.
-        const FUSED_CEILING: usize = 65_536 + 4096;
+        const FUSED_CEILING: usize = 65_536 + 4096 + MAX_RECALL_RESULTS as usize;
         const TEXT_BUDGET: usize = 8 * 1024 * 1024;
         const EDGE_BUDGET: usize = 4096;
         const ENVELOPE_RESERVE: usize = 64 * 1024;
@@ -2685,6 +2698,7 @@ pub mod tests {
             claim,
             query_vector: Some(([1; 16], [0.5; brain_embed::VECTOR_DIM])),
             embed_ms: 0.0,
+            statement_retriever: Arc::new(NoStatements),
         };
         let deadline = QueryDeadline::new(
             Instant::now() + Duration::from_secs(30),
@@ -2740,6 +2754,21 @@ pub mod tests {
         }
     }
 
+    struct NoStatements;
+
+    impl brain_index::LexicalRetriever for NoStatements {
+        fn retrieve(
+            &self,
+            _: brain_core::NamespaceId,
+            _: &[brain_core::SpaceId],
+            _: &brain_index::LexicalQuery,
+            _: brain_index::LexicalScope,
+            _: &brain_index::LexicalRetrieverConfig,
+        ) -> Result<Vec<brain_index::RankedItem>, brain_index::LexicalError> {
+            panic!("fixture has no statements")
+        }
+    }
+
     fn passage_recall(cue: &str) -> ResidentRecall {
         let mut request = req_with_max(10);
         request.cue_text = cue.into();
@@ -2749,6 +2778,7 @@ pub mod tests {
             claim,
             query_vector: None,
             embed_ms: 0.0,
+            statement_retriever: Arc::new(NoStatements),
         }
     }
 

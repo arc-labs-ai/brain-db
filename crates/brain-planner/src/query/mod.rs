@@ -7,6 +7,7 @@ mod physical;
 mod scope;
 mod stats;
 
+pub use crate::recall_limits::MAX_RECALL_RESULTS;
 pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
 pub use logical::*;
 pub use physical::UnsupportedShape;

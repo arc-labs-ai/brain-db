@@ -439,6 +439,7 @@ fn retriever_label(r: Retriever) -> &'static str {
         Retriever::Semantic => "Semantic",
         Retriever::Lexical => "Lexical",
         Retriever::Graph => "Graph",
+        Retriever::Statement => "Statement",
     }
 }
 

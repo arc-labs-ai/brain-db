@@ -243,6 +243,7 @@ pub fn pushdown_targets(retriever: Retriever) -> &'static [PushdownTarget] {
             PushdownTarget::LexicalStatementText,
         ],
         Retriever::Graph => &[PushdownTarget::GraphWalk],
+        Retriever::Statement => &[],
     }
 }
 
@@ -404,6 +405,7 @@ fn retriever_config_for(
             min_score: None,
             timeout_ms,
         },
+        Retriever::Statement => unreachable!("statement postings belong to exact recall"),
         Retriever::Graph => {
             let _ = req;
             // Default Outgoing for entity mode (typed relations
@@ -516,6 +518,7 @@ fn router_weights_from(retrievers: &[PlannedRetriever]) -> PerRetrieverWeights {
             Retriever::Semantic => w.semantic = w.semantic.max(r.weight),
             Retriever::Lexical => w.lexical = w.lexical.max(r.weight),
             Retriever::Graph => w.graph = w.graph.max(r.weight),
+            Retriever::Statement => {}
         }
     }
     w

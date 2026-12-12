@@ -50,32 +50,34 @@ const SUMMARY: &str = "K. Lane reports that the Acme invoice is overdue.";
 /// The marker of the consolidation prompt's system block.
 const CONSOLIDATION_PROMPT: &str = "memory consolidation system";
 
-/// An OpenAI-dialect chat endpoint on the loopback that answers every
-/// completion with [`SUMMARY`] and keeps each request it served.
+/// An OpenAI-dialect chat endpoint on the loopback that records the requests it serves.
 struct FixtureProvider {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FixtureProvider {
-    async fn start() -> Self {
+    async fn start(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let served = Arc::clone(&requests);
+        let reply = Arc::new(reply);
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
                 let served = Arc::clone(&served);
+                let reply = Arc::clone(&reply);
                 tokio::spawn(async move {
                     let request = read_request(&mut stream).await;
+                    let content = reply(&request);
                     served.lock().unwrap().push(request);
                     let body = serde_json::json!({
                         "model": "fixture-chat",
                         "choices": [{
-                            "message": {"role": "assistant", "content": SUMMARY},
+                            "message": {"role": "assistant", "content": content},
                             "finish_reason": "stop",
                         }],
                         "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -135,13 +137,18 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
 }
 
 /// The hits RECALL answers for `cue` in `space`, with their text.
-async fn recall(client: &mut Client, space: Space, cue: &str) -> Vec<MemoryResult> {
+async fn recall(
+    client: &mut Client,
+    space: Space,
+    cue: &str,
+    max_results: u32,
+) -> Vec<MemoryResult> {
     let request = RecallRequest {
         scope: Default::default(),
         trace: false,
         cue_text: cue.into(),
         subject_name: String::new(),
-        max_results: 20,
+        max_results,
         confidence_threshold: 0.0,
         session_filter: None,
         age_bound_unix_nanos: None,
@@ -184,7 +191,7 @@ fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) 
 async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
-    let provider = FixtureProvider::start().await;
+    let provider = FixtureProvider::start(|_| SUMMARY.into()).await;
     let server = start_with_real_keystore_and_provider(
         data_dir.path(),
         KeywordDispatcher::new(KEYWORDS, MODEL),
@@ -221,7 +228,7 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
                 .expect("the shard answers"),
             "the space consolidation worker is registered"
         );
-        let hits = recall(&mut svc, TARGET, "invoice").await;
+        let hits = recall(&mut svc, TARGET, "invoice", 20).await;
         if hits.iter().any(|hit| hit.text == SUMMARY) {
             break hits;
         }
@@ -251,7 +258,7 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
     assert!(request.contains(INVOICE) && request.contains(INVOICE_AGAIN));
     assert!(!request.contains(LUNCH), "only the cluster is summarised");
 
-    let sibling = recall(&mut svc, SIBLING, "invoice").await;
+    let sibling = recall(&mut svc, SIBLING, "invoice", 20).await;
     assert!(
         sibling.iter().any(|hit| hit.memory_id == e),
         "the sibling answers its own memory: {sibling:?}"
@@ -284,5 +291,82 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
         1,
         "a consolidated cluster is summarised once"
     );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recall_returns_a_memory_through_its_extracted_statement() {
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let provider = FixtureProvider::start(|request| {
+        if !request.contains("He thoroughly enjoyed the outing.") {
+            return r#"{"entities":[],"statements":[]}"#.into();
+        }
+        serde_json::json!({
+            "entities": [{"name": "Frank Brown", "type": "brain:Person", "confidence": 0.99}],
+            "statements": [{
+                "subject": "Frank Brown",
+                "predicate": "brain:traveled_to",
+                "object": "planetarium",
+                "object_is_entity": false,
+                "kind": "Event",
+                "event_at": "2020-01-15",
+                "confidence": 0.99
+            }],
+        })
+        .to_string()
+    })
+    .await;
+    let server = start_with_real_keystore_and_provider(
+        data_dir.path(),
+        KeywordDispatcher::new(
+            &[("enjoyed", 0), ("inventory", 1), ("planetarium", 2)],
+            MODEL,
+        ),
+        ProviderKey {
+            namespace: NAMESPACE,
+            provider: "openai",
+            base_url: &provider.base_url,
+            model: "fixture-chat",
+            api_key: API_KEY,
+        },
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(TARGET, SUBJECT).await;
+    let mut extraction = Subscription::open(&server, TARGET).await;
+    let distractor = client
+        .encode(TARGET, SUBJECT, "The inventory count was complete.")
+        .await
+        .memory_id;
+    extraction.wait_for_extraction(&[distractor]).await;
+    let source = client
+        .encode(TARGET, SUBJECT, "He thoroughly enjoyed the outing.")
+        .await
+        .memory_id;
+    extraction.wait_for_extraction(&[source]).await;
+    let started = Instant::now();
+    loop {
+        let hits = recall(&mut client, TARGET, "planetarium", 1).await;
+        if let Some(hit) = hits
+            .iter()
+            .find(|hit| hit.memory_id == source && !hit.matched_statements.is_empty())
+        {
+            assert_eq!(hits[0].memory_id, source);
+            assert!(!hit.text.contains("planetarium"));
+            assert!(hit
+                .contributing_retrievers
+                .contains(&brain_protocol::RetrieverNameWire::Statement));
+            let matched = &hit.matched_statements[0];
+            assert_eq!(matched.subject, "Frank Brown");
+            assert!(matched.text.contains("planetarium"));
+            assert_eq!(matched.event_at_unix_nanos, Some(1_579_046_400_000_000_000));
+            break;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "statement did not surface its source: {hits:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
     server.stop().await;
 }

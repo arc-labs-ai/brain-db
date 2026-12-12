@@ -1151,6 +1151,7 @@ fn invoke_retriever(
         Retriever::Semantic => invoke_semantic(planned, req, ctx, include_statements),
         Retriever::Lexical => invoke_lexical(planned, req, ctx, include_statements, &[]),
         Retriever::Graph => invoke_graph(planned, req, ctx, pre_anchors),
+        Retriever::Statement => unreachable!("statement postings belong to exact recall"),
     }
 }
 

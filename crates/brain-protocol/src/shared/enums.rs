@@ -52,6 +52,7 @@ pub enum RetrieverNameWire {
     Semantic = 0,
     Lexical = 1,
     Graph = 2,
+    Statement = 3,
     /// A retriever family this build cannot name reads as unknown; the
     /// surrounding response still decodes, so a peer one version ahead can
     /// describe a retriever this build does not know.
