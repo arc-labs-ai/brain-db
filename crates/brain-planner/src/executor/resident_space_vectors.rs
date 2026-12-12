@@ -1,15 +1,16 @@
 //! Warm in-memory vector indexes of one resident space generation.
 //!
 //! A [`ResidentSpaceVectors`] belongs to exactly one space generation and is
-//! shared by `Arc` among that generation's readers. It holds two exact
-//! (flat) cosine indexes: the generation's memory vectors, for similarity
-//! linking, and its entity vectors, for entity resolution by embedding.
-//! Every operation takes a [`SpaceVectorSnapshot`] of the same generation and
-//! refuses any other, so no space or generation reaches another's vectors.
+//! shared by `Arc` among that generation's readers. The memory and entity
+//! indexes use exact cosine scoring for similarity linking and entity
+//! resolution. The statement set holds quantised vectors for statement recall.
+//! Snapshot-based operations require a [`SpaceVectorSnapshot`] of the same
+//! generation.
 //!
-//! An index starts cold and warms in steps of [`WARM_ROWS_PER_STEP`] rows
+//! The memory and entity indexes start cold and warm in steps of
+//! [`WARM_ROWS_PER_STEP`] rows
 //! read and decrypted from one snapshot outside the index lock; the lock is
-//! held only to insert or query in memory. An index holds at most
+//! held only to insert or query in memory. Each of those indexes holds at most
 //! [`SlotStoreBounds::warm_vector_rows`] rows; a generation with more is
 //! `OverCapacity` and its index is dropped. Plaintext vectors live only in
 //! memory and are never persisted.
@@ -36,6 +37,13 @@ use parking_lot::Mutex;
 use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
+
+mod statements;
+
+pub use statements::{
+    ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
+    StatementVectorRow, StatementWarmStep,
+};
 
 /// Rows one warming step reads and decrypts.
 pub const WARM_ROWS_PER_STEP: usize = 512;
@@ -479,18 +487,19 @@ impl Drop for MemoryChange<'_> {
     }
 }
 
-/// The warm memory and entity vector indexes of one space generation.
+/// The warm memory, entity and statement vector indexes of one space generation.
 pub struct ResidentSpaceVectors {
     identity: SpaceIdentity,
     capacity: NonZeroUsize,
     memory_resident: Arc<()>,
     memories: Mutex<ResidentMemoryIndex>,
     entities: Mutex<WarmIndex<EntityId>>,
+    statements: ResidentStatementVectors,
 }
 
 impl ResidentSpaceVectors {
-    /// Cold indexes for generation `identity`, each holding at most the
-    /// slot's [`SlotStoreBounds::warm_vector_rows`].
+    /// Cold indexes for generation `identity`. The memory and entity indexes
+    /// each hold at most the slot's [`SlotStoreBounds::warm_vector_rows`].
     #[must_use]
     pub fn new(identity: SpaceIdentity, store: SlotStoreBounds) -> Arc<Self> {
         Arc::new(Self {
@@ -503,6 +512,7 @@ impl ResidentSpaceVectors {
                 changing: false,
             }),
             entities: Mutex::new(WarmIndex::Cold),
+            statements: ResidentStatementVectors::cold(),
         })
     }
 
@@ -510,14 +520,18 @@ impl ResidentSpaceVectors {
         self.identity
     }
 
-    /// Rows each index holds at most.
+    /// Row limit for the memory and entity indexes.
     pub fn capacity(&self) -> NonZeroUsize {
         self.capacity
     }
 
-    /// Heap bytes both indexes hold now.
+    pub fn statements(&self) -> &ResidentStatementVectors {
+        &self.statements
+    }
+
+    /// Heap bytes all three sets hold now.
     pub fn bytes(&self) -> usize {
-        self.memories.lock().index.bytes() + self.entities.lock().bytes()
+        self.memories.lock().index.bytes() + self.entities.lock().bytes() + self.statements.bytes()
     }
 
     pub fn memory_state(&self) -> WarmState {

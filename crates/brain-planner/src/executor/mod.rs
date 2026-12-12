@@ -20,6 +20,7 @@ pub mod result;
 mod space_access;
 mod space_store_budget;
 pub mod stance;
+mod statement_vector_codec;
 pub mod writer;
 
 pub use context::{
@@ -42,7 +43,9 @@ pub use resident_space_records::{
 };
 pub use resident_space_vectors::{
     with_vector_snapshot, EntityHits, MemoryChange, MemoryRevision, ResidentSpaceVectors,
-    SpaceVectorSnapshot, SpaceVectorsError, WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
+    ResidentStatementVectors, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
+    StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementWarmStep,
+    WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
@@ -60,6 +63,10 @@ pub use space_store_budget::{
     SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
     SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreCloseAttempt, SpaceStoreOpenAttempt,
     SpaceStoreResource,
+};
+pub use statement_vector_codec::{
+    quantize, reduce, score as statement_vector_score, QuantizedVector, ReducedVector,
+    StatementVectorWidth, StatementVectorWidthError,
 };
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,

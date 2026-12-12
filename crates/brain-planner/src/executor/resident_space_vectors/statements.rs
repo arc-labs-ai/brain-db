@@ -1,0 +1,401 @@
+//! Resident statement vectors for one generation.
+//!
+//! Mutations run on the shard's blocking pool or the recovery thread. Scoring
+//! runs on the blocking pool. The executor only calls admission.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::mem::size_of;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use brain_core::StatementId;
+use parking_lot::RwLock;
+
+use super::super::statement_vector_codec::{score, QuantizedVector, StatementVectorWidth};
+
+pub struct StatementVectorRow {
+    id: StatementId,
+    model: [u8; 16],
+    vector: QuantizedVector,
+}
+
+impl StatementVectorRow {
+    pub fn new(id: StatementId, model: [u8; 16], vector: QuantizedVector) -> Self {
+        Self { id, model, vector }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementSetState {
+    Cold,
+    Warming,
+    Warm,
+    OverCapacity,
+    Invalidated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementVectorAdmission {
+    Admitted,
+    NotWarm { warm_wanted: bool },
+    NoCue,
+    ModelMismatch,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementWarmStep {
+    Continue,
+    Published { rows: usize },
+    OverCapacity,
+    Lost,
+}
+
+pub struct StatementVectorHits {
+    hits: Vec<(StatementId, f32)>,
+    scanned: u64,
+}
+
+impl StatementVectorHits {
+    pub fn hits(&self) -> &[(StatementId, f32)] {
+        &self.hits
+    }
+
+    pub fn scanned(&self) -> u64 {
+        self.scanned
+    }
+}
+
+pub struct ResidentStatementVectors {
+    set: RwLock<StatementSet>,
+    scanned_rows: AtomicU64,
+}
+
+enum StatementSet {
+    Cold,
+    Warming { rows: StatementRows, revision: u64 },
+    Warm { rows: StatementRows, revision: u64 },
+    OverCapacity,
+    Invalidated,
+}
+
+impl StatementSet {
+    fn rows(&self) -> Option<&StatementRows> {
+        match self {
+            Self::Warming { rows, .. } | Self::Warm { rows, .. } => Some(rows),
+            _ => None,
+        }
+    }
+}
+
+struct StatementRows {
+    width: StatementVectorWidth,
+    cap: NonZeroUsize,
+    model: Option<[u8; 16]>,
+    values: Vec<i8>,
+    scales: Vec<f32>,
+    ids: Vec<StatementId>,
+    index: HashMap<StatementId, u32>,
+    skipped_models: u64,
+}
+
+impl StatementRows {
+    fn new(width: StatementVectorWidth, cap: NonZeroUsize, reserved: usize) -> Self {
+        Self {
+            width,
+            cap,
+            model: None,
+            values: Vec::with_capacity(reserved * usize::from(width.get())),
+            scales: Vec::with_capacity(reserved),
+            ids: Vec::with_capacity(reserved),
+            index: HashMap::with_capacity(reserved),
+            skipped_models: 0,
+        }
+    }
+
+    fn upsert(&mut self, rows: Vec<StatementVectorRow>) -> bool {
+        let width = usize::from(self.width.get());
+        for row in rows {
+            if self.model.is_some_and(|model| model != row.model) {
+                self.skipped_models += 1;
+                continue;
+            }
+            assert_eq!(row.vector.values().len(), width);
+            if let Some(&slot) = self.index.get(&row.id) {
+                let slot = slot as usize;
+                let start = slot * width;
+                self.values[start..start + width].copy_from_slice(row.vector.values());
+                self.scales[slot] = row.vector.scale();
+                continue;
+            }
+            if self.ids.len() == self.cap.get() {
+                return false;
+            }
+            let slot = u32::try_from(self.ids.len()).expect("statement row index fits in u32");
+            self.index.insert(row.id, slot);
+            self.ids.push(row.id);
+            self.scales.push(row.vector.scale());
+            self.values.extend_from_slice(row.vector.values());
+            self.model = Some(row.model);
+        }
+        true
+    }
+
+    fn remove(&mut self, id: StatementId) {
+        let Some(slot) = self.index.remove(&id) else {
+            return;
+        };
+        let slot = slot as usize;
+        let width = usize::from(self.width.get());
+        let last = self.ids.len() - 1;
+        self.ids.swap_remove(slot);
+        self.scales.swap_remove(slot);
+        if slot != last {
+            let end = last * width;
+            self.values.copy_within(end..end + width, slot * width);
+            *self
+                .index
+                .get_mut(&self.ids[slot])
+                .expect("moved statement is indexed") = slot as u32;
+        }
+        self.values.truncate(last * width);
+    }
+
+    fn bytes(&self) -> usize {
+        let capacity = self.index.capacity();
+        let buckets = if capacity == 0 {
+            0
+        } else {
+            (capacity * 8 / 7).next_power_of_two()
+        };
+        self.values.capacity()
+            + self.scales.capacity() * size_of::<f32>()
+            + self.ids.capacity() * size_of::<StatementId>()
+            + buckets * (size_of::<(StatementId, u32)>() + 1)
+    }
+}
+
+impl ResidentStatementVectors {
+    pub fn cold() -> Self {
+        Self {
+            set: RwLock::new(StatementSet::Cold),
+            scanned_rows: AtomicU64::new(0),
+        }
+    }
+
+    pub fn state(&self) -> StatementSetState {
+        match &*self.set.read() {
+            StatementSet::Cold => StatementSetState::Cold,
+            StatementSet::Warming { .. } => StatementSetState::Warming,
+            StatementSet::Warm { .. } => StatementSetState::Warm,
+            StatementSet::OverCapacity => StatementSetState::OverCapacity,
+            StatementSet::Invalidated => StatementSetState::Invalidated,
+        }
+    }
+
+    pub fn begin_warm(
+        &self,
+        cap: NonZeroUsize,
+        width: StatementVectorWidth,
+        pointer_count: u64,
+    ) -> StatementWarmStep {
+        let mut set = self.set.write();
+        if !matches!(*set, StatementSet::Cold | StatementSet::Invalidated) {
+            return StatementWarmStep::Lost;
+        }
+        if pointer_count > cap.get() as u64 {
+            *set = StatementSet::OverCapacity;
+            return StatementWarmStep::OverCapacity;
+        }
+        *set = StatementSet::Warming {
+            rows: StatementRows::new(width, cap, pointer_count as usize),
+            revision: 0,
+        };
+        StatementWarmStep::Continue
+    }
+
+    pub fn absorb_page(
+        &self,
+        rows: Vec<StatementVectorRow>,
+        done: bool,
+        revision: u64,
+    ) -> StatementWarmStep {
+        let mut set = self.set.write();
+        let StatementSet::Warming { rows: resident, .. } = &mut *set else {
+            return StatementWarmStep::Lost;
+        };
+        let fits = resident.upsert(rows);
+        let rows = resident.ids.len();
+        tracing::debug!(
+            rows,
+            skipped_models = resident.skipped_models,
+            "statement vector warm page"
+        );
+        if !fits {
+            *set = StatementSet::OverCapacity;
+            return StatementWarmStep::OverCapacity;
+        }
+        if !done {
+            return StatementWarmStep::Continue;
+        }
+        let StatementSet::Warming { rows: resident, .. } =
+            std::mem::replace(&mut *set, StatementSet::Cold)
+        else {
+            unreachable!("statement set is warming under its write lock");
+        };
+        *set = StatementSet::Warm {
+            rows: resident,
+            revision,
+        };
+        StatementWarmStep::Published { rows }
+    }
+
+    pub fn admit(&self, before_revision: u64, rows: Vec<StatementVectorRow>) {
+        let mut set = self.set.write();
+        let (resident, revision, next_revision) = match &mut *set {
+            StatementSet::Warm { rows, revision } if *revision == before_revision => {
+                (rows, revision, before_revision + 1)
+            }
+            StatementSet::Warm { .. } => {
+                *set = StatementSet::Invalidated;
+                return;
+            }
+            StatementSet::Warming { rows, revision } => {
+                let next_revision = (*revision).max(before_revision + 1);
+                (rows, revision, next_revision)
+            }
+            _ => return,
+        };
+        if resident.upsert(rows) {
+            *revision = next_revision;
+        } else {
+            *set = StatementSet::OverCapacity;
+        }
+    }
+
+    pub fn remove(&self, ids: &[StatementId]) {
+        let mut set = self.set.write();
+        if let StatementSet::Warm { rows, .. } | StatementSet::Warming { rows, .. } = &mut *set {
+            for &id in ids {
+                rows.remove(id);
+            }
+        }
+    }
+
+    pub fn invalidate(&self) {
+        *self.set.write() = StatementSet::Invalidated;
+    }
+
+    pub fn admission(&self, cue_model: Option<[u8; 16]>) -> StatementVectorAdmission {
+        let Some(cue_model) = cue_model else {
+            return StatementVectorAdmission::NoCue;
+        };
+        let Some(set) = self.set.try_read() else {
+            return StatementVectorAdmission::Busy;
+        };
+        match &*set {
+            StatementSet::Cold | StatementSet::Invalidated => {
+                StatementVectorAdmission::NotWarm { warm_wanted: true }
+            }
+            StatementSet::Warm { rows, .. } if !rows.ids.is_empty() => {
+                if rows.model == Some(cue_model) {
+                    StatementVectorAdmission::Admitted
+                } else {
+                    StatementVectorAdmission::ModelMismatch
+                }
+            }
+            _ => StatementVectorAdmission::NotWarm { warm_wanted: false },
+        }
+    }
+
+    pub fn top_k(
+        &self,
+        cue: &QuantizedVector,
+        cue_model: [u8; 16],
+        k: usize,
+    ) -> StatementVectorHits {
+        let empty = StatementVectorHits {
+            hits: Vec::new(),
+            scanned: 0,
+        };
+        let set = self.set.read();
+        let StatementSet::Warm { rows, .. } = &*set else {
+            return empty;
+        };
+        let width = usize::from(rows.width.get());
+        if rows.model != Some(cue_model) || cue.values().len() != width {
+            return empty;
+        }
+        let mut best = BinaryHeap::with_capacity(k.min(rows.ids.len()));
+        for ((&id, &scale), values) in rows
+            .ids
+            .iter()
+            .zip(&rows.scales)
+            .zip(rows.values.chunks_exact(width))
+        {
+            let candidate = ScoredStatement {
+                id,
+                score: score(values, scale, cue),
+            };
+            if best.len() < k {
+                best.push(candidate);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if candidate < *worst {
+                    *worst = candidate;
+                }
+            }
+        }
+        let scanned = rows.ids.len() as u64;
+        self.scanned_rows
+            .fetch_add(scanned, AtomicOrdering::Relaxed);
+        drop(set);
+        let hits = best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| (hit.id, hit.score))
+            .collect();
+        StatementVectorHits { hits, scanned }
+    }
+
+    pub fn scanned_rows(&self) -> u64 {
+        self.scanned_rows.load(AtomicOrdering::Relaxed)
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.set.read().rows().map_or(0, |rows| rows.ids.len())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.set.read().rows().map_or(0, StatementRows::bytes)
+    }
+}
+
+struct ScoredStatement {
+    id: StatementId,
+    score: f32,
+}
+
+impl Ord for ScoredStatement {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for ScoredStatement {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ScoredStatement {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ScoredStatement {}
