@@ -58,12 +58,35 @@ pub struct Input {
 pub struct Output {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
-    spans: Vec<Span>,
+    #[serde(flatten)]
+    result: ItemResult,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ItemResult {
+    Spans(Vec<Span>),
+    Err(Failure),
 }
 
 impl Output {
     pub fn new(memory_id: [u8; 16], spans: Vec<Span>) -> Self {
-        Self { memory_id, spans }
+        Self {
+            memory_id,
+            result: ItemResult::Spans(spans),
+        }
+    }
+
+    pub fn refused(memory_id: [u8; 16]) -> Self {
+        Self {
+            memory_id,
+            result: ItemResult::Err(Failure {
+                code: Code::MemoryLimit,
+                retryable: true,
+                message: "one classifier window exceeds its activation budget",
+                cause: None,
+            }),
+        }
     }
 }
 
@@ -274,10 +297,7 @@ mod tests {
         assert_eq!(decoded.items[0].text, request.items[0].text);
         let response = Response::new(
             decoded.batch_id,
-            Ok(vec![Output {
-                memory_id: decoded.items[0].memory_id,
-                spans: vec![],
-            }]),
+            Ok(vec![Output::new(decoded.items[0].memory_id, vec![])]),
         );
         let mut wire = Vec::new();
         write_frame(&mut wire, &response)

@@ -1,6 +1,8 @@
+mod admission_metrics;
 mod idle;
 mod rss;
 
+pub use admission_metrics::AdmissionMetrics;
 pub use idle::Activity;
 pub use rss::MemoryBudget;
 

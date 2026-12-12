@@ -1,4 +1,4 @@
-mod buckets;
+mod admission;
 mod spans;
 mod windows;
 
@@ -14,7 +14,9 @@ use crate::protocol::{Failure, Output, Request};
 use crate::runtime::MemoryBudget;
 use crate::weights;
 
-use buckets::{visit_buckets, BATCH_WIDTH, MAX_PADDED_PAIRS, SORT_WINDOW};
+use admission::{Admission, EncoderShape};
+
+const WINDOW_BUFFER: usize = 32;
 use spans::{Predictions, Window};
 use windows::{classifier_prefix, Planner};
 const COMMON_FILES: [&str; 3] = [
@@ -27,18 +29,24 @@ use super::ExtractionModel;
 
 pub const NAME: &str = "gliner2.5-multi-v1";
 
-pub struct Model(BoundaryModel);
+pub struct Model {
+    encoder: BoundaryModel,
+    shape: EncoderShape,
+}
 
 impl Model {
     pub fn load(dir: &Path) -> Result<Self> {
-        Ok(Self(weights::load(dir, &COMMON_FILES)?))
+        let encoder = weights::load(dir, &COMMON_FILES)?;
+        let shape = serde_json::from_reader(std::fs::File::open(dir.join(COMMON_FILES[1]))?)?;
+        Ok(Self { encoder, shape })
     }
 }
 
 impl ExtractionModel for Model {
     fn extract(&self, request: Request, budget: &MemoryBudget) -> Result<Vec<Output>, Failure> {
         let mut output = Predictions::new(request.items.iter().map(|item| item.memory_id));
-        let planner = Planner::new(&self.0);
+        let planner = Planner::new(&self.encoder);
+        let available = budget.activation_bytes()?;
         let mut unique = BTreeSet::new();
         let labels: Vec<_> = request
             .labels
@@ -57,39 +65,22 @@ impl ExtractionModel for Model {
             let width = planner.prompt_width(remaining)?;
             let schema = Schema::new().entities(remaining[..width].iter().copied());
             remaining = &remaining[width..];
-            let bucketed = request.items.len() > BATCH_WIDTH;
-            let mut windows = Vec::new();
-            let mut padded = 0;
+            let mut windows = Vec::with_capacity(WINDOW_BUFFER);
             let mut extract = |batch: &[Window<'_>]| {
-                self.extract_windows(batch, &schema, &options, budget, &mut output)
+                self.extract_windows(batch, &schema, &options, (budget, available), &mut output)
             };
             for (row, item) in request.items.iter().enumerate() {
                 let text = classifier_prefix(&item.text);
                 planner.visit_windows(text, &schema, |range, tokens| {
-                    if !bucketed {
-                        let next_padded = padded.max(tokens);
-                        if windows.len() == BATCH_WIDTH
-                            || (windows.len() + 1) * next_padded * next_padded > MAX_PADDED_PAIRS
-                        {
-                            extract(&windows)?;
-                            windows.clear();
-                            padded = 0;
-                        }
-                        padded = padded.max(tokens);
-                    }
                     windows.push(Window::new(row, range.start, tokens, &text[range]));
-                    if bucketed && windows.len() == SORT_WINDOW {
-                        visit_buckets(&mut windows, &mut extract)?;
+                    if windows.len() == WINDOW_BUFFER {
+                        extract(&windows)?;
                         windows.clear();
                     }
                     Ok(())
                 })?;
             }
-            if bucketed {
-                visit_buckets(&mut windows, &mut extract)?;
-            } else {
-                extract(&windows)?;
-            }
+            extract(&windows)?;
         }
         budget.check()?;
         Ok(output.finish())
@@ -102,28 +93,45 @@ impl Model {
         windows: &[Window<'_>],
         schema: &Schema,
         options: &ExtractOptions,
-        budget: &MemoryBudget,
+        (budget, available): (&MemoryBudget, u64),
         output: &mut Predictions,
     ) -> Result<(), Failure> {
-        if windows.is_empty() {
-            return Ok(());
-        }
-        budget.check()?;
-        let texts: Vec<_> = windows.iter().map(Window::text).collect();
-        let predictions = if texts.len() > 1 && rayon::current_num_threads() > 1 {
-            let span = Span::current();
-            texts
-                .par_chunks(1)
-                .map(|text| span.in_scope(|| self.0.extract_batch(text, schema, options)))
-                .collect::<Result<Vec<_>, _>>()
-                .map(|batches| batches.into_iter().flatten().collect())
-        } else {
-            self.0.extract_batch(&texts, schema, options)
-        }
-        .map_err(|_| inference_failure("forward pass"))?;
-        budget.check()?;
-        for (window, prediction) in windows.iter().zip(predictions) {
-            window.decode(prediction, output)?;
+        let span = Span::current();
+        let queued_at = std::time::Instant::now();
+        let mut pending = windows;
+        while !pending.is_empty() {
+            let mut admission = Admission::new(available, rayon::current_num_threads());
+            let wave = admission.fill(&mut pending, &self.shape, output, budget.metrics());
+            if wave.is_empty() {
+                continue;
+            }
+            budget.check()?;
+            tracing::debug!(
+                windows = wave.len(),
+                activation_bytes = admission.reserved_bytes(),
+                "extraction worker admitted windows",
+            );
+            let flight = budget
+                .metrics()
+                .map(|metrics| metrics.start(wave.len(), queued_at.elapsed()));
+            let predictions = wave
+                .par_iter()
+                .map(|window| {
+                    span.in_scope(|| {
+                        self.encoder
+                            .extract_batch(&[window.text()], schema, options)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>();
+            drop(flight);
+            let predictions = predictions.map_err(|_| inference_failure("forward pass"))?;
+            for (window, mut batch) in wave.into_iter().zip(predictions) {
+                let prediction = batch
+                    .pop()
+                    .ok_or_else(|| inference_failure("missing prediction"))?;
+                window.decode(prediction, output)?;
+            }
+            budget.check_after_wave()?;
         }
         Ok(())
     }

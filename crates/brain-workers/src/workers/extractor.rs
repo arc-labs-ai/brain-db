@@ -53,7 +53,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
@@ -234,6 +234,8 @@ pub struct ExtractorWorker {
     knobs: ExtractorKnobs,
     retry_policy: ExtractorRetryPolicy,
     queue: flume::Receiver<ExtractorEnqueue>,
+    next_wake: Mutex<Option<Instant>>,
+    space_input: Option<flume::Receiver<()>>,
     /// Shared with the writer's enqueue path; both sides bump the
     /// same atomics. Defaults to a fresh local instance when the
     /// scheduler doesn't wire one.
@@ -338,13 +340,13 @@ struct ClassifierProgressKey {
 }
 
 #[derive(Clone)]
-struct CompletedClassification {
+struct CompletedTierResult {
     extractor: Weak<dyn Extractor>,
     input: blake3::Hash,
     result: Arc<ExtractionResult>,
 }
 
-impl CompletedClassification {
+impl CompletedTierResult {
     fn input_hash(memory: &CoreMemory, labels: Option<&[String]>) -> blake3::Hash {
         let mut hash = blake3::Hasher::new();
         for value in [memory.text.as_deref()]
@@ -371,15 +373,22 @@ impl CompletedClassification {
 }
 
 #[derive(Default)]
+struct ClassifierRetry {
+    attempts: u32,
+    due: u64,
+}
+
+#[derive(Default)]
 struct ClassifierMemoryState {
+    retry: Option<ClassifierRetry>,
     cursors: HashMap<ExtractorId, ClassifyProgress>,
-    completed: HashMap<ExtractorId, CompletedClassification>,
+    completed: HashMap<ExtractorId, CompletedTierResult>,
 }
 
 #[derive(Default)]
 struct ClassifierBatchState {
     cursors: HashMap<ClassifierProgressKey, ClassifyProgress>,
-    completed: HashMap<ClassifierProgressKey, CompletedClassification>,
+    completed: HashMap<ClassifierProgressKey, CompletedTierResult>,
 }
 
 #[derive(Default)]
@@ -399,8 +408,19 @@ impl ClassifierProgressState {
     }
 
     fn admit(&mut self, scope: ClassifierProgressScope) -> bool {
+        self.admit_at(scope, now_unix_nanos())
+    }
+
+    fn is_due(&self, scope: ClassifierProgressScope, now: u64) -> bool {
+        self.entries
+            .get(&scope)
+            .and_then(|entry| entry.retry.as_ref())
+            .is_none_or(|retry| retry.due <= now)
+    }
+
+    fn admit_at(&mut self, scope: ClassifierProgressScope, now: u64) -> bool {
         if self.entries.contains_key(&scope) {
-            return true;
+            return self.is_due(scope, now);
         }
         if self.reserved.contains(&scope)
             || self.entries.len().saturating_add(self.reserved.len()) >= self.capacity
@@ -411,29 +431,41 @@ impl ClassifierProgressState {
         true
     }
 
-    fn reconcile(&mut self, scope: ClassifierProgressScope, outcome: &mut PipelineOutcome) {
+    fn reconcile(
+        &mut self,
+        scope: ClassifierProgressScope,
+        outcome: &mut PipelineOutcome,
+        now: u64,
+    ) {
         self.reserved.remove(&scope);
         let cursors = std::mem::take(&mut outcome.classifier_progress);
-        let completed = std::mem::take(&mut outcome.classifier_results);
-        let keep_completed = outcome.llm == tier_status::FAILED
-            && outcome.llm_failure_class != ExtractionFailureClass::Permanent;
+        let completed = std::mem::take(&mut outcome.completed_tiers);
         if self.entries.contains_key(&scope)
             || !cursors.is_empty()
-            || (keep_completed && !completed.is_empty())
+            || outcome.classification == ClassifierDisposition::Unavailable
+            || !completed.is_empty()
         {
             let entry = self.entries.entry(scope).or_default();
+            if outcome.classification == ClassifierDisposition::Unavailable {
+                let attempts = entry
+                    .retry
+                    .as_ref()
+                    .map_or(1, |retry| retry.attempts.saturating_add(1));
+                entry.retry = Some(ClassifierRetry {
+                    attempts,
+                    due: now.saturating_add(apply_retry_backoff_nanos(attempts)),
+                });
+            } else {
+                entry.retry = None;
+            }
             entry.cursors.retain(|extractor_id, _| {
                 outcome.classifier_seen.contains(extractor_id)
                     && !outcome.classifier_completed.contains(extractor_id)
                     && !completed.contains_key(extractor_id)
             });
             entry.cursors.extend(cursors);
-            entry.completed = if keep_completed {
-                completed
-            } else {
-                HashMap::new()
-            };
-            if entry.cursors.is_empty() && entry.completed.is_empty() {
+            entry.completed = completed;
+            if entry.cursors.is_empty() && entry.completed.is_empty() && entry.retry.is_none() {
                 self.entries.remove(&scope);
             }
         }
@@ -546,6 +578,8 @@ impl ExtractorWorker {
             knobs: ExtractorKnobs::default(),
             retry_policy: ExtractorRetryPolicy::default(),
             queue,
+            next_wake: Mutex::new(Some(Instant::now())),
+            space_input: None,
             metrics: Arc::new(ExtractorMetrics::new()),
             causal_edge: None,
             question_bridge: None,
@@ -561,6 +595,11 @@ impl ExtractorWorker {
             space_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
+    }
+
+    pub fn with_space_input(mut self, input: flume::Receiver<()>) -> Self {
+        self.space_input = Some(input);
+        self
     }
 
     /// Wire the exact-space owner. Each cycle shares its budget and deadline
@@ -689,6 +728,18 @@ impl Worker for ExtractorWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn event_driven(&self) -> bool {
+        true
+    }
+
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        let next_wake = *self.next_wake.lock();
+        Box::pin(crate::derivation_probe::timed(
+            crate::derivation_probe::Stage::CycleWait,
+            wait_for_extraction(&self.queue, next_wake, self.space_input.as_ref()),
+        ))
+    }
+
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -708,6 +759,33 @@ async fn do_extractor_cycle(
     .await
 }
 
+async fn wait_for_extraction(
+    queue: &flume::Receiver<ExtractorEnqueue>,
+    next_wake: Option<Instant>,
+    space_input: Option<&flume::Receiver<()>>,
+) {
+    let hint = async {
+        if queue.recv_async().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let timer = async {
+        match next_wake {
+            Some(due) => sleep(due.saturating_duration_since(Instant::now())).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let space_hint = async {
+        if let Some(input) = space_input {
+            if input.recv_async().await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    hint.or(space_hint).or(timer).await;
+}
+
 async fn do_extractor_cycle_inner(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -717,61 +795,10 @@ async fn do_extractor_cycle_inner(
         return Ok(0);
     }
 
-    // Consume a pending SCHEMA_UPLOAD registry-dirty signal before draining
-    // so this cycle's extraction runs against the just-declared extractors.
-    // Off the request path by design — the rebuild materialises the
-    // classifier model / LLM router, which the handler must not touch.
-    maybe_rebuild_registry(worker, ctx);
-
-    // Log entry only when the queue has something in it. The cycle
-    // fires every interval_ms regardless; logging the empty case
-    // every tick would drown the log. `flume::Receiver::len()` is
-    // an O(1) atomic read.
-    let initial_queue_len = worker.queue.len();
-    if initial_queue_len > 0 {
-        tracing::debug!(
-            target: "brain_debug::extractor",
-            queue_len = initial_queue_len,
-            sender_count = worker.queue.sender_count(),
-            "do_extractor_cycle: entering with non-empty queue",
-        );
-    }
-
-    // Drain up to the full `drain_per_cycle` each cycle, processing it in
-    // `batch_size` micro-batches. The cycle cap is the whole drain, not one
-    // micro-batch: capping it at the batch width would pin derivation
-    // throughput to a single batch per cycle and starve it under a write
-    // burst, however large the queue got.
     let cycle_cap = worker.knobs.drain_per_cycle;
     let micro_batch = worker.knobs.batch_size.max(1);
-
-    // The durable work surface is `EXTRACTION_QUEUE_TABLE`, not the
-    // flume channel. The channel is only a low-latency wakeup hint: a
-    // single encode signals it so the worker doesn't wait a full
-    // interval to pick the new memory up. Block on the channel OR the
-    // interval timer for the cycle's wakeup, then read the actual work
-    // list from the durable table. On restart there is no channel
-    // backlog, but the table still holds every un-extracted memory —
-    // draining the table each cycle makes the worker naturally
-    // resumable with no special recovery path.
-    {
-        let recv = async {
-            let _ = worker.queue.recv_async().await;
-        };
-        let tick = async {
-            sleep(cfg.interval).await;
-        };
-        if ctx
-            .until_shutdown(crate::derivation_probe::timed(
-                crate::derivation_probe::Stage::CycleWait,
-                recv.or(tick),
-            ))
-            .await
-            .is_none()
-        {
-            return Ok(0);
-        }
-    }
+    *worker.next_wake.lock() = None;
+    maybe_rebuild_registry(worker, ctx);
     // Channel entries are wake hints. The durable queue owns pending work.
     for _ in 0..worker.queue.len() {
         if worker.queue.try_recv().is_err() {
@@ -784,6 +811,7 @@ async fn do_extractor_cycle_inner(
     }
 
     let started = Instant::now();
+    let started_unix = now_unix_nanos();
     let deadline = CycleDeadline::new(started, cfg.max_runtime);
 
     // ONE read of the durable queue for the whole cycle, chunked below into
@@ -810,6 +838,7 @@ async fn do_extractor_cycle_inner(
     let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
     let mut work = ChunkReport::default();
     let mut remaining = cycle_cap;
+    let mut queue_read_failed = false;
     let stop_launching = || ctx.is_shutdown() || deadline.expired();
     let targets = ctx.ops.executor.stores.sweep_namespaces();
     prune_classifier_progress(worker, &targets);
@@ -838,8 +867,9 @@ async fn do_extractor_cycle_inner(
                 warn!(
                     target: "brain_workers::extractor",
                     error = %e,
-                    "extraction queue drain failed; ending store sweep",
+                    "extraction queue drain failed",
                 );
+                queue_read_failed = true;
                 Vec::new()
             }
         };
@@ -858,6 +888,7 @@ async fn do_extractor_cycle_inner(
         drop(store);
     }
 
+    let mut space_backing_off = 0;
     if let Some(port) = worker.space_derivation.as_deref() {
         let phase_started = Instant::now();
         let space = run_space_phase(
@@ -873,13 +904,76 @@ async fn do_extractor_cycle_inner(
         space.log(phase_started.elapsed().as_millis() as u64);
         work.drained += space.settled;
         work.deferred += space.deferred;
+        space_backing_off = space.backing_off;
     }
 
+    let mut entity_pending = false;
     if let Some(entity_phase) = worker.space_entity_index.as_ref() {
         let phase_started = Instant::now();
         let entities = entity_phase.run(ctx, &stop_launching).await;
         entities.log(phase_started.elapsed().as_millis() as u64);
+        entity_pending = entities.stored() != 0;
     }
+
+    let now = now_unix_nanos();
+    let classifier_due = [
+        &worker.classifier_progress,
+        &worker.space_classifier_progress,
+    ]
+    .iter()
+    .filter_map(|state| {
+        state
+            .lock()
+            .entries
+            .values()
+            .filter_map(|entry| entry.retry.as_ref().map(|retry| retry.due))
+            .filter(|&due| due > started_unix)
+            .min()
+    })
+    .min();
+    let space_due = worker
+        .space_retries
+        .lock()
+        .targets
+        .values()
+        .flat_map(|members| members.values().map(SpaceRetry::due))
+        .filter(|&due| due > started_unix)
+        .min();
+    let owner_due = worker.space_backoff.lock().next_due(started_unix);
+    let apply_due = worker
+        .apply_failures
+        .lock()
+        .values()
+        .map(|failure| failure.next_due_unix_nanos)
+        .filter(|&due| due > started_unix)
+        .min();
+    let entity_due = worker
+        .space_entity_index
+        .as_ref()
+        .and_then(|phase| phase.next_due(started_unix));
+    let retry = [classifier_due, space_due, owner_due, apply_due, entity_due]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|due| Duration::from_nanos(due.saturating_sub(now)));
+    let continuation = if work.drained != 0 || remaining == 0 || entity_pending {
+        Some(Duration::ZERO)
+    } else if queue_read_failed
+        || deadline.expired()
+        || ((work.deferred != 0 || space_backing_off != 0) && retry.is_none())
+    {
+        Some(cfg.interval)
+    } else {
+        None
+    };
+    let next = continuation
+        .into_iter()
+        .chain(retry)
+        .min()
+        .and_then(|delay| Instant::now().checked_add(delay));
+    let mut scheduled = worker.next_wake.lock();
+    *scheduled = scheduled.take().into_iter().chain(next).min();
+    drop(scheduled);
 
     let elapsed = started.elapsed();
     worker.metrics.observe_cycle_duration(elapsed.as_secs_f64());
@@ -1054,12 +1148,11 @@ async fn run_space_phase(
         Ok(targets) => targets,
         Err(error) => {
             worker.space_retries.lock().hint_cursor = cursor;
-            if let SpaceDerivationPortError::QueueFull { retry_after_ms } = error {
-                worker
-                    .space_backoff
-                    .lock()
-                    .defer_phase(now(), retry_after_ms);
-            }
+            let delay = match error {
+                SpaceDerivationPortError::QueueFull { retry_after_ms } => retry_after_ms,
+                _ => FAULT_BACKOFF_BASE_MS,
+            };
+            worker.space_backoff.lock().defer_phase(now(), delay);
             report.note_pending_error(&error);
             return report;
         }
@@ -1237,8 +1330,15 @@ async fn drain_space(
             }
         }
         let mut seen = HashSet::with_capacity(found.len());
+        let classifier_progress = worker.space_classifier_progress.lock();
         for input in tracked_inputs.iter().chain(&inputs) {
             if !seen.insert(input.memory_id()) {
+                continue;
+            }
+            let scope =
+                ClassifierProgressScope::new(target.namespace(), target.space(), input.memory_id());
+            if !classifier_progress.is_due(scope, scan_time) {
+                report.backing_off += 1;
                 continue;
             }
             match retries.get(target, input.memory_id()) {
@@ -1396,7 +1496,7 @@ async fn derive_space_chunk(
         for (index, input) in chunk.iter().enumerate() {
             let scope =
                 ClassifierProgressScope::new(target.namespace(), target.space(), input.memory_id());
-            if progress.admit(scope) {
+            if progress.admit_at(scope, now()) {
                 if progress.reserved.contains(&scope) {
                     reserved.push(scope);
                 }
@@ -1518,7 +1618,7 @@ async fn derive_space_chunk(
     {
         let mut progress = worker.space_classifier_progress.lock();
         for (memory, outcome) in mems.iter().zip(&mut outcomes) {
-            progress.reconcile(ClassifierProgressScope::for_memory(memory), outcome);
+            progress.reconcile(ClassifierProgressScope::for_memory(memory), outcome, now());
         }
     }
     let now = now();
@@ -1540,7 +1640,7 @@ fn space_verdict(
     outcome: PipelineOutcome,
     now: u64,
 ) -> SpaceVerdict {
-    if outcome.classifier_deferred {
+    if outcome.classification != ClassifierDisposition::Complete {
         return SpaceVerdict::Deferred;
     }
     if outcome.llm == brain_metadata::tier_status::FAILED {
@@ -2184,13 +2284,22 @@ fn load_pending_batch_in_store(
         .map_err(|e| format!("extraction_queue_drain: {e}"))?;
     let mut due = Vec::with_capacity(limit.min(pending.len()));
     let apply_failures = worker.apply_failures.lock();
+    let blocked: HashSet<_> = worker
+        .classifier_progress
+        .lock()
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.retry.as_ref().is_some_and(|retry| retry.due > now))
+        .map(|(scope, _)| scope.memory_id)
+        .collect();
     for (id, _) in pending {
         if due.len() >= limit {
             break;
         }
-        if apply_failures
-            .get(&id)
-            .is_some_and(|failure| failure.next_due_unix_nanos > now)
+        if blocked.contains(&id)
+            || apply_failures
+                .get(&id)
+                .is_some_and(|failure| failure.next_due_unix_nanos > now)
         {
             continue;
         }
@@ -2201,7 +2310,22 @@ fn load_pending_batch_in_store(
             worker.retry_policy.transient,
         ) {
             Ok(true) => due.push(id),
-            Ok(false) => {} // backing off — leave queued, retry when due
+            Ok(false) => match brain_metadata::pipeline_audit_entry(&rtxn, id) {
+                Ok(Some(entry)) => {
+                    let due = entry
+                        .extracted_at_unix_nanos
+                        .saturating_add(brain_metadata::retry_backoff_nanos(entry.attempts));
+                    let deadline =
+                        Instant::now().checked_add(Duration::from_nanos(due.saturating_sub(now)));
+                    let mut scheduled = worker.next_wake.lock();
+                    *scheduled = scheduled.take().into_iter().chain(deadline).min();
+                }
+                Ok(None) => due.push(id),
+                Err(error) => {
+                    warn!(%error, "extractor retry deadline unavailable");
+                    due.push(id);
+                }
+            },
             Err(e) => {
                 // Probe error shouldn't strand the memory: treat as due so it
                 // gets a chance rather than silently stalling forever.
@@ -2412,11 +2536,8 @@ impl Default for ExtractorRetryPolicy {
     }
 }
 
-/// Delay before the first infra-failure retry, doubling per attempt up to
-/// [`APPLY_RETRY_BACKOFF_CAP_NANOS`]. The cycle interval is one second, so
-/// without a ladder a rolled-back apply re-runs at 1 Hz; the base is set well
-/// above the interval so a busy shard or a contended write txn gets room to
-/// clear before the budget is spent on it.
+/// Delay before the first infrastructure retry, doubling per attempt up to
+/// [`APPLY_RETRY_BACKOFF_CAP_NANOS`].
 const APPLY_RETRY_BACKOFF_BASE_NANOS: u64 = 5_000_000_000;
 const APPLY_RETRY_BACKOFF_CAP_NANOS: u64 = 60_000_000_000;
 /// Hard ceiling on tracked retry ladders and pending abandonments.
@@ -3276,7 +3397,7 @@ async fn drain_batch_in_store(
             {
                 let scope = ClassifierProgressScope::for_memory(memory);
                 debug_assert_eq!(scope.memory_id, *memory_id);
-                progress.reconcile(scope, outcome);
+                progress.reconcile(scope, outcome, now_unix_nanos());
             }
         }
 
@@ -3291,7 +3412,7 @@ async fn drain_batch_in_store(
             .zip(&mem_namespaces)
             .zip(&live_mems)
         {
-            if outcome.classifier_deferred {
+            if outcome.classification != ClassifierDisposition::Complete {
                 decisions[idx] = StageDecision::ClassifierDeferred;
                 continue;
             }
@@ -3495,10 +3616,10 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
 /// Called once per processed memory, before `apply_outcome`.
 fn publish_tier_run_metrics(metrics: &ExtractorMetrics, outcome: &PipelineOutcome) {
     let pairs = [
-        (MetricTierKind::Pattern, outcome.pattern),
+        (MetricTierKind::Pattern, outcome.pattern_run),
         (
             MetricTierKind::Classifier,
-            if outcome.classifier_seen.is_empty() && !outcome.classifier_results.is_empty() {
+            if outcome.classifier_seen.is_empty() && !outcome.completed_tiers.is_empty() {
                 tier_status::ABSENT
             } else {
                 outcome.classifier
@@ -3630,15 +3751,24 @@ struct TierAudit {
     reason: String,
 }
 
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ClassifierDisposition {
+    #[default]
+    Complete,
+    Deferred,
+    Unavailable,
+}
+
 /// Aggregate of one pipeline run across all enabled extractors.
 struct PipelineOutcome {
-    classifier_deferred: bool,
+    classification: ClassifierDisposition,
     classifier_progress: HashMap<ExtractorId, ClassifyProgress>,
     classifier_seen: HashSet<ExtractorId>,
     classifier_completed: HashSet<ExtractorId>,
-    classifier_results: HashMap<ExtractorId, CompletedClassification>,
+    completed_tiers: HashMap<ExtractorId, CompletedTierResult>,
     items: Vec<ExtractedItem>,
     pattern: u8,
+    pattern_run: u8,
     classifier: u8,
     llm: u8,
     /// Per-call audit facts for the extractor whose outcome each tier's
@@ -3659,11 +3789,12 @@ struct PipelineOutcome {
 
 fn empty_pipeline_outcome() -> PipelineOutcome {
     PipelineOutcome {
-        classifier_deferred: false,
+        classification: Default::default(),
+        pattern_run: tier_status::ABSENT,
         classifier_progress: HashMap::new(),
         classifier_seen: HashSet::new(),
         classifier_completed: HashSet::new(),
-        classifier_results: HashMap::new(),
+        completed_tiers: HashMap::new(),
         items: Vec::new(),
         pattern: tier_status::ABSENT,
         classifier: tier_status::ABSENT,
@@ -3939,7 +4070,7 @@ async fn run_pipeline_batch(
                 &mut outcomes,
                 ExtractorKind::Pattern,
                 None,
-                None,
+                Some(classifier_progress),
             ),
         )
         .await;
@@ -4059,8 +4190,8 @@ async fn run_tier_into(
     let mut runs = Vec::with_capacity(tier_exts.len());
     for extractor in tier_exts {
         runs.push(async move {
-            if let (Some(budget), Some(state)) = (budget, classifier_progress) {
-                return run_classifier_batch(extractor, ctx, mems, budget, state).await;
+            if let Some(state) = classifier_progress {
+                return run_cached_tier_batch(extractor, ctx, mems, budget, state).await;
             }
             let rows = match budget {
                 Some(budget) => extractor.run_batch_within(ctx, mems, budget).await,
@@ -4071,7 +4202,7 @@ async fn run_tier_into(
                     .map(BatchRowOutcome::Finished)
                     .collect(),
             };
-            rows.into_iter().map(ClassifierTierRow::Fresh).collect()
+            rows.into_iter().map(TierRow::Fresh).collect()
         });
     }
     let batches = futures_util::future::join_all(runs).await;
@@ -4082,36 +4213,49 @@ async fn run_tier_into(
         debug_assert_eq!(results.len(), mems.len());
         for (i, row) in results.into_iter().enumerate() {
             let result = match row {
-                ClassifierTierRow::Reused(cached) => {
+                TierRow::Reused(cached) => {
                     let result = (*cached.result).clone();
-                    outcomes[i]
-                        .classifier_results
-                        .insert(extractor.id(), cached);
+                    outcomes[i].completed_tiers.insert(extractor.id(), cached);
                     result
                 }
-                ClassifierTierRow::Fresh(row) => match row {
+                TierRow::Fresh(row) => match row {
                     BatchRowOutcome::Finished(result) => {
+                        if tier_kind == brain_core::ExtractorKind::Pattern {
+                            outcomes[i].pattern_run = combine_tier_status(
+                                outcomes[i].pattern_run,
+                                tier_outcome_for(&result),
+                            );
+                        }
                         if tier_kind == brain_core::ExtractorKind::Classifier {
                             outcomes[i].classifier_seen.insert(extractor.id());
                             outcomes[i].classifier_completed.insert(extractor.id());
-                            if result.status == ExtractionStatus::Success {
-                                outcomes[i].classifier_results.insert(
-                                    extractor.id(),
-                                    CompletedClassification {
-                                        extractor: Arc::downgrade(extractor),
-                                        input: CompletedClassification::input_hash(
-                                            &mems[i],
-                                            ctx.entity_type_labels,
-                                        ),
-                                        result: Arc::new(result.clone()),
-                                    },
-                                );
-                            }
+                        }
+                        if tier_kind == brain_core::ExtractorKind::Pattern
+                            || result.status == ExtractionStatus::Success
+                        {
+                            outcomes[i].completed_tiers.insert(
+                                extractor.id(),
+                                CompletedTierResult {
+                                    extractor: Arc::downgrade(extractor),
+                                    input: CompletedTierResult::input_hash(
+                                        &mems[i],
+                                        ctx.entity_type_labels,
+                                    ),
+                                    result: Arc::new(result.clone()),
+                                },
+                            );
                         }
                         result
                     }
+                    BatchRowOutcome::WorkerUnavailable => {
+                        outcomes[i].classification = ClassifierDisposition::Unavailable;
+                        outcomes[i].classifier_seen.insert(extractor.id());
+                        continue;
+                    }
                     BatchRowOutcome::Deferred => {
-                        outcomes[i].classifier_deferred = true;
+                        outcomes[i].classification = outcomes[i]
+                            .classification
+                            .max(ClassifierDisposition::Deferred);
                         if tier_kind == brain_core::ExtractorKind::Classifier {
                             outcomes[i].classifier_seen.insert(extractor.id());
                         }
@@ -4123,7 +4267,9 @@ async fn run_tier_into(
                     } => {
                         debug_assert_eq!(extractor_id, extractor.id());
                         let extractor_id = extractor.id();
-                        outcomes[i].classifier_deferred = true;
+                        outcomes[i].classification = outcomes[i]
+                            .classification
+                            .max(ClassifierDisposition::Deferred);
                         outcomes[i].classifier_seen.insert(extractor_id);
                         outcomes[i]
                             .classifier_progress
@@ -4144,18 +4290,18 @@ async fn run_tier_into(
     }
 }
 
-enum ClassifierTierRow {
+enum TierRow {
     Fresh(BatchRowOutcome),
-    Reused(CompletedClassification),
+    Reused(CompletedTierResult),
 }
 
-async fn run_classifier_batch(
+async fn run_cached_tier_batch(
     extractor: &Arc<dyn Extractor>,
     ctx: &ExtractionContext<'_>,
     mems: &[CoreMemory],
-    budget: &ClassifyBudget,
+    budget: Option<&ClassifyBudget>,
     state: &ClassifierBatchState,
-) -> Vec<ClassifierTierRow> {
+) -> Vec<TierRow> {
     let key = |memory| ClassifierProgressKey {
         scope: ClassifierProgressScope::for_memory(memory),
         extractor_id: extractor.id(),
@@ -4181,22 +4327,37 @@ async fn run_classifier_batch(
         .collect();
     let mut fresh = if misses.is_empty() {
         Vec::new()
-    } else if misses.len() == mems.len() {
-        extractor
-            .run_batch_with_progress(ctx, mems, budget, &progress)
-            .await
     } else {
-        let pending: Vec<_> = misses.iter().map(|&index| mems[index].clone()).collect();
-        extractor
-            .run_batch_with_progress(ctx, &pending, budget, &progress)
-            .await
+        let pending;
+        let inputs = if misses.len() == mems.len() {
+            mems
+        } else {
+            pending = misses
+                .iter()
+                .map(|&index| mems[index].clone())
+                .collect::<Vec<_>>();
+            &pending
+        };
+        match budget {
+            Some(budget) => {
+                extractor
+                    .run_batch_with_progress(ctx, inputs, budget, &progress)
+                    .await
+            }
+            None => extractor
+                .run_batch(ctx, inputs)
+                .await
+                .into_iter()
+                .map(BatchRowOutcome::Finished)
+                .collect(),
+        }
     }
     .into_iter();
     cached
         .into_iter()
         .map(|hit| match hit {
-            Some(entry) => ClassifierTierRow::Reused(entry.clone()),
-            None => ClassifierTierRow::Fresh(
+            Some(entry) => TierRow::Reused(entry.clone()),
+            None => TierRow::Fresh(
                 fresh
                     .next()
                     .expect("classifier results align with batch inputs"),
@@ -4360,7 +4521,7 @@ async fn run_llm_tier_into(
         let mut sub_idx: Vec<usize> = Vec::new();
         let mut sub_mems: Vec<CoreMemory> = Vec::new();
         for (i, m) in mems.iter().enumerate() {
-            if outcomes[i].classifier_deferred {
+            if outcomes[i].classification != ClassifierDisposition::Complete {
                 continue;
             }
             let mem_ns = mem_namespaces
@@ -9810,11 +9971,12 @@ mod tests {
 
     fn outcome(pattern: u8, classifier: u8, llm: u8) -> PipelineOutcome {
         PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items: Vec::new(),
             pattern,
             classifier,
@@ -10127,14 +10289,14 @@ mod tests {
         let mut outcome = empty_pipeline_outcome();
         outcome.classifier_seen = seen;
         outcome.classifier_progress = first_cursors;
-        state.reconcile(first_space, &mut outcome);
+        state.reconcile(first_space, &mut outcome, 0);
 
         let mut sibling_cursor = HashMap::new();
         sibling_cursor.insert(classifier_a, cursor(7));
         let mut sibling = empty_pipeline_outcome();
         sibling.classifier_seen.insert(classifier_a);
         sibling.classifier_progress = sibling_cursor;
-        state.reconcile(second_space, &mut sibling);
+        state.reconcile(second_space, &mut sibling, 0);
 
         let snapshot = state
             .snapshot([first_space, second_space].into_iter())
@@ -10166,7 +10328,7 @@ mod tests {
         );
 
         outcome.classifier_completed.insert(classifier_a);
-        state.reconcile(first_space, &mut outcome);
+        state.reconcile(first_space, &mut outcome, 0);
         let snapshot = state
             .snapshot([first_space, second_space].into_iter())
             .cursors;
@@ -10216,7 +10378,7 @@ mod tests {
             outcome
                 .classifier_progress
                 .insert(classifier, cursor.clone());
-            state.reconcile(scope, &mut outcome);
+            state.reconcile(scope, &mut outcome, 0);
         }
 
         // This is the owner read from the queued memory's MEMORIES_TABLE row.
@@ -10734,11 +10896,12 @@ mod tests {
         };
         let mut outcomes: Vec<PipelineOutcome> = (0..mems.len())
             .map(|_| PipelineOutcome {
-                classifier_deferred: false,
+                classification: Default::default(),
+                pattern_run: tier_status::ABSENT,
                 classifier_progress: HashMap::new(),
                 classifier_seen: HashSet::new(),
                 classifier_completed: HashSet::new(),
-                classifier_results: HashMap::new(),
+                completed_tiers: HashMap::new(),
                 items: Vec::new(),
                 pattern: tier_status::ABSENT,
                 classifier: tier_status::ABSENT,
@@ -10824,11 +10987,12 @@ mod tests {
             })
         };
         PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items: vec![
                 mention(who),
                 mention(whom),
@@ -11234,11 +11398,12 @@ mod tests {
             })
         };
         let outcome = PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items: vec![
                 mention("Priya", "brain:Person"),
                 mention("Dana", "brain:Person"),
@@ -11625,11 +11790,12 @@ mod tests {
             })
         };
         let outcome = PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items: vec![
                 mention("李明", "brain:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
@@ -11900,11 +12066,12 @@ mod tests {
         };
         const T: u64 = 1_577_836_800_000_000_000; // 2020-01-01
         let outcome = PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items: vec![
                 mention("Alice"),
                 // Entity object (Tokyo) the LLM flags but that wasn't separately
@@ -12255,11 +12422,12 @@ mod tests {
         ];
         items.extend(temporal_items.iter().cloned());
         let outcome = PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -12472,11 +12640,12 @@ mod tests {
         ];
         items.extend(temporal_items.iter().cloned());
         let outcome = PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -12626,11 +12795,12 @@ mod tests {
         let worker = ExtractorWorker::new(rx);
 
         let outcome = PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items: vec![
                 ExtractedItem::EntityMention(EntityMention {
                     entity_type_qname: "brain:Person".into(),
@@ -13194,11 +13364,12 @@ mod tests {
     #[cfg(test)]
     fn __outcome(items: Vec<ExtractedItem>) -> PipelineOutcome {
         PipelineOutcome {
-            classifier_deferred: false,
+            classification: Default::default(),
+            pattern_run: tier_status::ABSENT,
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
-            classifier_results: HashMap::new(),
+            completed_tiers: HashMap::new(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::ABSENT,
@@ -15764,26 +15935,35 @@ define kind audit_entry {
     }
 
     #[test]
-    fn extractor_shutdown_interrupts_idle_cycle_wait() {
-        use std::time::Duration;
-
-        let (mut worker, ctx, _metadata) = __join_env();
-        worker.config.interval = Duration::from_secs(30);
-        let (sender, receiver) = flume::bounded(1);
-        worker.queue = receiver;
-
-        let shutdown = ctx.shutdown.clone();
-        glommio::LocalExecutor::default().run(async move {
-            let _sender = sender;
-            let started = Instant::now();
-            let (result, ()) =
-                futures_lite::future::zip(do_extractor_cycle_inner(&worker, &ctx), async move {
-                    sleep(Duration::from_millis(50)).await;
-                    shutdown.store(true, Ordering::Relaxed);
-                })
-                .await;
-            assert_eq!(result.unwrap(), 0);
-            assert!(started.elapsed() < Duration::from_secs(1));
+    fn extraction_idle_wait_requires_work_or_deadline() {
+        let (mut worker, _, _) = __join_env();
+        let (_legacy_tx, legacy_rx) = flume::bounded(1);
+        let (space_tx, space_rx) = flume::bounded(1);
+        worker.queue = legacy_rx;
+        *worker.next_wake.lock() = None;
+        worker = worker.with_space_input(space_rx);
+        assert!(worker.event_driven());
+        glommio::LocalExecutor::default().run(async {
+            assert!(glommio::timer::timeout(Duration::from_millis(30), async {
+                worker.wait_for_work().await;
+                Ok(())
+            })
+            .await
+            .is_err());
+            space_tx.try_send(()).unwrap();
+            glommio::timer::timeout(Duration::from_millis(30), async {
+                worker.wait_for_work().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            *worker.next_wake.lock() = Some(Instant::now() + Duration::from_millis(5));
+            glommio::timer::timeout(Duration::from_millis(50), async {
+                worker.wait_for_work().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
         });
     }
 
@@ -16470,7 +16650,7 @@ define kind audit_entry {
                 let attempt = self.rows.fetch_add(1, Ordering::SeqCst);
                 if attempt < self.fail_first {
                     return Err(super::TestExtractorError::ClassifierUnavailable {
-                        code: "test",
+                        code: "memory_limit",
                         reason: "classifier worker temporarily unavailable".into(),
                     });
                 }
@@ -16559,19 +16739,62 @@ define kind audit_entry {
         fn classifier_reuse_retries_classifier_failures() {
             let env = retry_env(0);
             let model = register_retry_classifier(&env, 2);
-            let port = retry_port(&env, vec![input(1)]);
+            let input = input(1);
+            let scope = ClassifierProgressScope::new(
+                target().namespace(),
+                target().space(),
+                input.memory_id(),
+            );
+            let port = retry_port(&env, vec![input]);
             glommio::LocalExecutor::default().run(async {
+                let mut now = 0;
                 for attempt in 1..=2 {
-                    let report = run_phase(&env, &port, 32, 8, || 0).await;
-                    assert_eq!(report.deferred, 1);
+                    assert_eq!(run_phase(&env, &port, 32, 8, || now).await.deferred, 1);
                     assert_eq!(model.rows.load(Ordering::SeqCst), attempt);
                     assert_eq!(env.runs.load(Ordering::SeqCst), 0);
                     assert!(port.commits().is_empty());
+                    let due = env.worker.space_classifier_progress.lock().entries[&scope]
+                        .retry
+                        .as_ref()
+                        .unwrap()
+                        .due;
+                    assert_eq!(
+                        due - now,
+                        super::super::apply_retry_backoff_nanos(attempt as u32)
+                    );
+                    assert_eq!(run_phase(&env, &port, 32, 8, || due - 1).await.settled, 0);
+                    assert_eq!(model.rows.load(Ordering::SeqCst), attempt);
+                    now = due;
                 }
-                assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.settled, 1);
+                assert_eq!(run_phase(&env, &port, 32, 8, || now).await.settled, 1);
             });
             assert_eq!(model.rows.load(Ordering::SeqCst), 3);
             assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn classifier_reuse_pattern_once_across_worker_refusal() {
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let model = register_retry_classifier(&env, 1);
+            let input = input(1);
+            let scope = ClassifierProgressScope::new(
+                target().namespace(),
+                target().space(),
+                input.memory_id(),
+            );
+            let port = retry_port(&env, vec![input]);
+            glommio::LocalExecutor::default().run(async {
+                assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.deferred, 1);
+                assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+                let due = env.worker.space_classifier_progress.lock().entries[&scope]
+                    .retry
+                    .as_ref()
+                    .unwrap()
+                    .due;
+                assert_eq!(run_phase(&env, &port, 32, 8, || due).await.settled, 1);
+            });
+            assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+            assert_eq!(model.rows.load(Ordering::SeqCst), 2);
         }
 
         #[test]

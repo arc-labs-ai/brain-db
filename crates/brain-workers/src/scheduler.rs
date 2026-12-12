@@ -697,8 +697,10 @@ async fn worker_loop(
     let cfg = worker.config();
     let notifications = worker.work_notification();
     let mut retry_at: Option<Instant> = None;
+    let mut input_retry_at: Option<Instant> = None;
     let mut first_tick = !worker.skip_first_tick();
     let safety_interval = worker.safety_interval();
+    let event_driven = worker.event_driven();
     let mut optional_timer = match safety_interval {
         Some(interval) => OptionalTimer::new(interval, None),
         None => OptionalTimer::new(cfg.interval, live_interval),
@@ -714,7 +716,15 @@ async fn worker_loop(
             let notifications = notifications.as_ref();
             let wake_rx = &controls.wake_rx;
             let optional = async {
-                optional_timer.wait().await;
+                if event_driven {
+                    if let Some(at) = input_retry_at {
+                        sleep(at.saturating_duration_since(Instant::now())).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } else {
+                    optional_timer.wait().await;
+                }
                 CycleWake::Optional
             };
             let run_now = async move {
@@ -734,7 +744,7 @@ async fn worker_loop(
                 std::future::pending().await
             };
             let input = async {
-                if safety_interval.is_some()
+                if (event_driven || safety_interval.is_some())
                     && cfg.enabled
                     && !controls.paused.load(Ordering::Relaxed)
                 {
@@ -756,6 +766,9 @@ async fn worker_loop(
             }
         }
         let paused = controls.paused.load(Ordering::Relaxed);
+        if event_driven && !mandatory {
+            input_retry_at = None;
+        }
         if mandatory || (cfg.enabled && !paused) {
             let start = Instant::now();
             // Isolate the cycle behind `catch_unwind`. A panic in
@@ -796,6 +809,10 @@ async fn worker_loop(
             metrics
                 .last_run_unix_secs
                 .store(now_unix_secs(), Ordering::Relaxed);
+            if event_driven && !mandatory {
+                input_retry_at = (!matches!(&outcome, Ok(Ok(NotifiedWork::Complete(_)))))
+                    .then(|| Instant::now() + NOTIFIED_RETRY_DELAY);
+            }
             if mandatory && !matches!(&outcome, Ok(Ok(NotifiedWork::Complete(_)))) {
                 retry_at = Some(Instant::now() + NOTIFIED_RETRY_DELAY);
             }
@@ -861,8 +878,10 @@ async fn worker_loop(
             }
         }
         if !mandatory {
-            optional_timer.reset();
-            if safety_interval.is_some() {
+            if !event_driven {
+                optional_timer.reset();
+            }
+            if event_driven || safety_interval.is_some() {
                 glommio::executor().yield_if_needed().await;
             }
         }

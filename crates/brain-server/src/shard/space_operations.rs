@@ -151,6 +151,10 @@ pub struct ContentHitQueryInput {
 }
 
 impl SpaceOperations {
+    pub fn extraction_input(&self) -> flume::Receiver<()> {
+        self.hints.extraction_input()
+    }
+
     pub fn link_input(&self) -> flume::Receiver<()> {
         self.hints.link_input()
     }
@@ -759,12 +763,13 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let staging = Arc::clone(&slot);
+        let span = tracing::Span::current();
         let staged = glommio::executor()
             .spawn_blocking(move || {
-                operations.stage_write(key, &staging, published, custody, write)
+                span.in_scope(|| operations.stage_write(key, &staging, published, custody, write))
             })
             .await;
-        let Some((held, record, pending, links_marked)) = staged else {
+        let Some((held, record, pending, notifications)) = staged else {
             return;
         };
         let is_encode = matches!(&pending, PendingWrite::Encode(..));
@@ -775,8 +780,11 @@ impl SpaceOperations {
         let appended = outcome.is_ok();
         self.hold_after_sync(&outcome).await;
         let operations = Arc::clone(&self);
+        let span = tracing::Span::current();
         let (held, effect, mut answer) = glommio::executor()
-            .spawn_blocking(move || operations.finish_write(key, held, pending, outcome))
+            .spawn_blocking(move || {
+                span.in_scope(|| operations.finish_write(key, held, pending, outcome))
+            })
             .await;
         let identity = held.published.identity();
         drop(held);
@@ -788,9 +796,7 @@ impl SpaceOperations {
                 self.watermark.commit(lsn.raw(), lsn.raw());
                 slot.advance(|current| current.advanced(lsn));
                 self.stats.changed(identity);
-                if links_marked {
-                    self.hints.signal_links();
-                }
+                notifications.publish(&self.hints);
                 self.lexical.publish_all(lexical, None).await;
                 if let Some(stages) = &mut stages {
                     stages.index_finished();
@@ -821,7 +827,12 @@ impl SpaceOperations {
         published: Arc<PublishedRead>,
         custody: custody::NamespaceCustody,
         write: SlotWrite,
-    ) -> Option<(LaneHold, brain_storage::wal::WalRecord, PendingWrite, bool)> {
+    ) -> Option<(
+        LaneHold,
+        brain_storage::wal::WalRecord,
+        PendingWrite,
+        writes::LaneNotifications,
+    )> {
         let held = match LaneHold::take(published, custody) {
             Ok(held) => held,
             Err(refusal) => {
@@ -829,10 +840,10 @@ impl SpaceOperations {
                 return None;
             }
         };
-        let (staged, links_marked) = {
+        let (staged, notifications) = {
             let mut ctx = held.ctx(key, self.write_env());
             let staged = writes::stage(&mut ctx, write);
-            (staged, ctx.links_marked())
+            (staged, ctx.notifications())
         };
         match staged {
             Staged::Answered(answer) => {
@@ -848,7 +859,7 @@ impl SpaceOperations {
                 answer.send();
                 None
             }
-            Staged::Append { record, pending } => Some((held, record, pending, links_marked)),
+            Staged::Append { record, pending } => Some((held, record, pending, notifications)),
         }
     }
 

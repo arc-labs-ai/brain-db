@@ -65,7 +65,8 @@ struct Success {
 struct Output {
     #[serde(with = "serde_bytes")]
     memory_id: [u8; 16],
-    spans: Vec<Span>,
+    spans: Option<Vec<Span>>,
+    err: Option<Failure>,
 }
 
 #[cfg_attr(test, derive(Serialize))]
@@ -110,9 +111,9 @@ struct Failure {
 }
 
 impl Failure {
-    fn into_error(self) -> ExtractorError {
+    fn into_error(self, subject: &str) -> ExtractorError {
         // Classifier messages cross a process boundary and may contain input text.
-        let reason = format!("worker rejected batch ({})", self.code.as_str());
+        let reason = format!("worker rejected {subject} ({})", self.code.as_str());
         if self.retryable && !matches!(self.code, Code::ModelUnavailable) {
             unavailable(self.code.as_str(), reason)
         } else {
@@ -130,6 +131,10 @@ fn unavailable(code: &'static str, reason: impl Into<String>) -> ExtractorError 
 
 pub struct ExtractionWorkerMetrics {
     up: AtomicBool,
+    unavailable: AtomicBool,
+    admission_path: std::sync::OnceLock<PathBuf>,
+    admission_snapshot: Mutex<[u64; 12]>,
+    active: AtomicUsize,
     starts: Counter,
     restarts: Counter,
     model_load_failures: Counter,
@@ -140,6 +145,10 @@ impl ExtractionWorkerMetrics {
     pub fn new() -> Self {
         Self {
             up: AtomicBool::new(false),
+            unavailable: AtomicBool::new(false),
+            admission_path: std::sync::OnceLock::new(),
+            admission_snapshot: Mutex::default(),
+            active: AtomicUsize::new(0),
             starts: Counter::new(),
             restarts: Counter::new(),
             model_load_failures: Counter::new(),
@@ -147,7 +156,90 @@ impl ExtractionWorkerMetrics {
         }
     }
 
+    fn report_availability(&self, result: &Result<Success, ExtractorError>) {
+        match result {
+            Err(ExtractorError::ClassifierUnavailable { code, .. }) => {
+                if !self.unavailable.swap(true, Relaxed) {
+                    tracing::warn!(code, "extraction worker unavailable");
+                }
+            }
+            Ok(_) => {
+                if self.unavailable.swap(false, Relaxed) {
+                    tracing::info!("extraction worker recovered");
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn refresh_admission(&self) {
+        use std::os::unix::fs::FileExt;
+
+        let Some(path) = self.admission_path.get() else {
+            return;
+        };
+        let mut bytes = [0; 96];
+        match std::fs::File::open(path).and_then(|file| file.read_exact_at(&mut bytes, 0)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::debug!(%error, "extraction admission metrics unavailable");
+                return;
+            }
+        }
+        let mut snapshot = self.admission_snapshot.lock();
+        for (index, (word, bytes)) in snapshot
+            .iter_mut()
+            .zip(bytes.as_chunks::<8>().0)
+            .enumerate()
+        {
+            let value = u64::from_le_bytes(*bytes);
+            *word = if index == 0 {
+                value
+            } else {
+                (*word).max(value)
+            };
+        }
+    }
+
+    fn expose_admission(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        const BOUNDS_MS: [u32; 8] = [1, 5, 25, 100, 500, 1000, 5000, 30_000];
+        let words = *self.admission_snapshot.lock();
+        let in_flight = if self.active.load(Relaxed) == 0 {
+            0
+        } else {
+            words[0]
+        };
+        let gauge = "brain_extraction_worker_windows_in_flight";
+        emit_header(out, gauge, "Encoder windows currently running.", "gauge");
+        emit_scalar(out, gauge, in_flight);
+        let refusals = "brain_extraction_worker_window_refusals_total";
+        emit_header(
+            out,
+            refusals,
+            "Windows too large to admit on their own.",
+            "counter",
+        );
+        emit_scalar(out, refusals, words[1]);
+        let wait = "brain_extraction_worker_admission_wait_ms";
+        emit_header(
+            out,
+            wait,
+            "Time a window waited for activation memory and a compute thread.",
+            "histogram",
+        );
+        for (bound, count) in BOUNDS_MS.into_iter().zip(words[4..].iter()) {
+            writeln!(out, "{wait}_bucket{{le=\"{bound}\"}} {count}").expect("write to string");
+        }
+        writeln!(out, "{wait}_bucket{{le=\"+Inf\"}} {}", words[2]).expect("write to string");
+        emit_scalar(out, &format!("{wait}_count"), words[2]);
+        writeln!(out, "{wait}_sum {}", words[3] as f64 / 1000.0).expect("write to string");
+    }
+
     pub fn expose(&self, out: &mut String) {
+        self.expose_admission(out);
         for (name, help, kind, value) in [
             (
                 "brain_extraction_worker_up",
@@ -304,7 +396,6 @@ struct Inner {
     socket: PathBuf,
     process: Mutex<Process>,
     metrics: Arc<ExtractionWorkerMetrics>,
-    active: AtomicUsize,
     next_batch: AtomicU64,
 }
 
@@ -411,14 +502,17 @@ impl Inner {
 
     fn exchange(&self, request: &Request<'_>) -> Result<Success, ExtractorError> {
         let _admission = self
+            .metrics
             .active
             .try_update(Relaxed, Relaxed, |active| {
                 (active < self.config.max_inflight_batches.get()).then(|| active + 1)
             })
-            .map(|_| Admission(&self.active))
+            .map(|_| Admission(&self.metrics.active))
             .map_err(|_| unavailable("overloaded", "extraction worker client is busy"))?;
         let started = Instant::now();
         let result = self.exchange_admitted(request, started + BATCH_TIMEOUT);
+        self.metrics.refresh_admission();
+        self.metrics.report_availability(&result);
         self.metrics
             .batches
             .observe(started.elapsed().as_secs_f64() * 1000.0);
@@ -495,7 +589,7 @@ impl Inner {
                 if matches!(error.code, Code::ModelUnavailable) {
                     self.metrics.model_load_failures.inc();
                 }
-                Err(error.into_error())
+                Err(error.into_error("batch"))
             }
             _ => Err(unavailable(
                 "internal",
@@ -577,14 +671,23 @@ pub struct ExtractionWorkerClient {
     threshold: f32,
 }
 
+type ClassifyRow = Result<Vec<ClassifiedSpan>, ExtractorError>;
+
 impl ExtractionWorkerClient {
     pub fn new(
         config: ExtractionWorkerConfig,
         data_dir: &Path,
         shards: usize,
+        memory_ceiling: Option<u64>,
         metrics: Arc<ExtractionWorkerMetrics>,
         runtime: &tokio::runtime::Handle,
     ) -> io::Result<Self> {
+        let memory_limit_mb = match config.memory_limit_mb {
+            Some(limit) => limit.get(),
+            None => crate::machine::derivation_share_for(memory_ceiling)
+                .map(|bytes| (bytes / (1024 * 1024)).max(1))
+                .ok_or_else(|| io::Error::other("worker memory ceiling unavailable"))?,
+        };
         let binary = std::env::current_exe()?.with_file_name("brain-extraction-worker");
         let mut command = Command::new(binary);
         command
@@ -605,7 +708,11 @@ impl ExtractionWorkerClient {
             .arg("--max-inflight-batches")
             .arg(config.max_inflight_batches.to_string())
             .arg("--memory-limit-mb")
-            .arg(config.memory_limit_mb.to_string());
+            .arg(memory_limit_mb.to_string());
+        metrics
+            .admission_path
+            .set(data_dir.join("run/extraction-admission.bin"))
+            .map_err(|_| io::Error::other("extraction metrics already bound to a worker"))?;
         let inner = Arc::new(Inner {
             version: format!("{}-worker-q8_0", config.model),
             config,
@@ -613,7 +720,6 @@ impl ExtractionWorkerClient {
             socket: data_dir.join("run/extraction.sock"),
             process: Mutex::default(),
             metrics,
-            active: AtomicUsize::new(0),
             next_batch: AtomicU64::new(1),
         });
         let process = Arc::downgrade(&inner);
@@ -629,6 +735,17 @@ impl ExtractionWorkerClient {
                             tracing::warn!(%error, "extraction worker status unavailable");
                         }
                     };
+                    if inner.metrics.active.load(Relaxed) != 0 {
+                        let metrics = Arc::clone(&inner.metrics);
+                        let span = tracing::Span::current();
+                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                            span.in_scope(|| metrics.refresh_admission());
+                        })
+                        .await
+                        {
+                            tracing::debug!(%error, "reading extraction admission metrics failed");
+                        }
+                    }
                 }
             }
             .in_current_span(),
@@ -644,7 +761,7 @@ impl ExtractionWorkerClient {
         &self,
         inputs: &[(&str, &[&str])],
         budget: Option<&ClassifyBudget>,
-    ) -> Result<Vec<Vec<ClassifiedSpan>>, ExtractorError> {
+    ) -> Result<Vec<ClassifyRow>, ExtractorError> {
         if self.ids.len() != inputs.len() {
             return Err(ExtractorError::InferenceFailed {
                 reason: "classifier memory IDs are not aligned with the batch".into(),
@@ -692,11 +809,20 @@ impl ExtractionWorkerClient {
                 let index = response
                     .binary_search_by_key(&input.memory_id, |item| item.memory_id)
                     .map_err(|_| unavailable("internal", "classifier response omitted a memory"))?;
-                let spans = std::mem::take(&mut response[index].spans)
-                    .into_iter()
-                    .map(|span| decode_span(span, input.text, labels))
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows.push(spans);
+                let item = &mut response[index];
+                let row = match (item.spans.take(), item.err.take()) {
+                    (Some(spans), None) => Ok(spans
+                        .into_iter()
+                        .map(|span| decode_span(span, input.text, labels))
+                        .collect::<Result<Vec<_>, _>>()?),
+                    (None, Some(error))
+                        if matches!(error.code, Code::MemoryLimit) && error.retryable =>
+                    {
+                        Err(error.into_error("item"))
+                    }
+                    _ => return Err(unavailable("internal", "invalid classifier item outcome")),
+                };
+                rows.push(row);
             }
             pending = rest;
         }
@@ -760,7 +886,7 @@ impl ClassifierModel for ExtractionWorkerClient {
         &self,
         inputs: &[(&str, &[&str])],
     ) -> Result<Vec<Vec<ClassifiedSpan>>, ExtractorError> {
-        self.classify(inputs, None)
+        self.classify(inputs, None)?.into_iter().collect()
     }
 
     fn predict_batch_within(
@@ -769,12 +895,8 @@ impl ClassifierModel for ExtractionWorkerClient {
         budget: &ClassifyBudget,
     ) -> Result<ClassifyOutcome, ExtractorError> {
         let mut rows = self.classify(inputs, Some(budget))?.into_iter();
-        Ok(ClassifyOutcome::from_rows(
-            inputs.iter().map(|_| {
-                rows.next()
-                    .map_or_else(|| (Vec::new(), false), |spans| (spans, true))
-            }),
-            0,
+        Ok(ClassifyOutcome::from_result_rows(
+            inputs.iter().map(|_| rows.next()),
         ))
     }
 

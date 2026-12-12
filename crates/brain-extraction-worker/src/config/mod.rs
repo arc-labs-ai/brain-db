@@ -27,7 +27,7 @@ impl Config {
             threads: 0,
             batch_max: 16,
             max_inflight_batches: 2,
-            memory_limit_mb: 512,
+            memory_limit_mb: 0,
         };
         let mut model_dir = None;
         let mut shards = 0;
@@ -63,13 +63,15 @@ impl Config {
         if config.data_dir.as_os_str().is_empty() {
             bail!("--data-dir is required");
         }
+        if config.memory_limit_mb == 0 {
+            bail!("a positive --memory-limit-mb is required");
+        }
         if config.idle_timeout.is_zero()
             || std::time::Instant::now()
                 .checked_add(config.idle_timeout)
                 .is_none()
             || config.batch_max == 0
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_inflight_batches)
-            || config.memory_limit_mb == 0
         {
             bail!("worker limits must be positive and representable");
         }

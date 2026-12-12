@@ -311,6 +311,23 @@ impl<'s> WriteEnv<'s> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct LaneNotifications {
+    links: bool,
+    extraction: bool,
+}
+
+impl LaneNotifications {
+    pub fn publish(self, hints: &SpaceWorkHints) {
+        if self.links {
+            hints.signal_links();
+        }
+        if self.extraction {
+            hints.signal_extraction();
+        }
+    }
+}
+
 /// One space's generation as its lane holds it from a write's staging
 /// through its finish: the single writer's use of its records, a reader of
 /// the committed generation with its read keys, its namespace custody, and
@@ -322,7 +339,7 @@ pub struct LaneCtx<'s> {
     custody: &'s NamespaceCustody,
     published: &'s PublishedRead,
     env: WriteEnv<'s>,
-    links_marked: bool,
+    notifications: LaneNotifications,
 }
 
 impl<'s> LaneCtx<'s> {
@@ -341,7 +358,7 @@ impl<'s> LaneCtx<'s> {
             custody,
             published,
             env,
-            links_marked: false,
+            notifications: LaneNotifications::default(),
         }
     }
 
@@ -414,25 +431,29 @@ impl<'s> LaneCtx<'s> {
     /// Mark this space as holding memories awaiting derivation, durably,
     /// before the write that queues them reaches the WAL.
     pub fn mark_derivation(&mut self) -> Result<(), OpError> {
-        self.mark(SpaceWork::Derivation)
+        self.mark(SpaceWork::Derivation)?;
+        self.notifications.extraction = true;
+        Ok(())
     }
 
     /// Mark this space as holding memories awaiting links, durably, before
     /// the write that queues them reaches the WAL.
     pub fn mark_links(&mut self) -> Result<(), OpError> {
         self.mark(SpaceWork::Links)?;
-        self.links_marked = true;
+        self.notifications.links = true;
         Ok(())
     }
 
-    pub fn links_marked(&self) -> bool {
-        self.links_marked
+    pub fn notifications(&self) -> LaneNotifications {
+        self.notifications
     }
 
     /// Mark this space as holding entities awaiting a vector, durably, before
     /// the derivation that queues them reaches the WAL.
     pub fn mark_entity_vectors(&mut self) -> Result<(), OpError> {
-        self.mark(SpaceWork::EntityVectors)
+        self.mark(SpaceWork::EntityVectors)?;
+        self.notifications.extraction = true;
+        Ok(())
     }
 
     /// Mark this space as holding memories queued for consolidation,

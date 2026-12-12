@@ -58,6 +58,11 @@ pub trait Worker: 'static {
         Box::pin(std::future::pending())
     }
 
+    /// Run on input and explicit wakes without a periodic scheduler timer.
+    fn event_driven(&self) -> bool {
+        false
+    }
+
     /// Override the periodic scheduler interval for input-driven workers.
     fn safety_interval(&self) -> Option<Duration> {
         None

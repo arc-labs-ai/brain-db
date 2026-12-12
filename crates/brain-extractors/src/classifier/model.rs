@@ -117,6 +117,7 @@ pub struct ClassifyOutcome {
     truncated_inputs: usize,
     partial_finished: Option<Vec<bool>>,
     progress: Vec<Option<ClassifyProgress>>,
+    failures: std::collections::BTreeMap<usize, ExtractorError>,
 }
 
 impl ClassifyOutcome {
@@ -137,6 +138,7 @@ impl ClassifyOutcome {
             truncated_inputs,
             partial_finished,
             progress: Vec::new(),
+            failures: Default::default(),
         }
     }
 
@@ -155,7 +157,32 @@ impl ClassifyOutcome {
             truncated_inputs,
             partial_finished,
             progress,
+            failures: Default::default(),
         }
+    }
+
+    /// Build a row-aligned outcome with per-item refusals and unattempted rows.
+    pub fn from_result_rows(
+        rows: impl IntoIterator<Item = Option<Result<Vec<ClassifiedSpan>, ExtractorError>>>,
+    ) -> Self {
+        let mut failures = std::collections::BTreeMap::new();
+        let mut outcome = Self::from_rows(
+            rows.into_iter().enumerate().map(|(index, row)| match row {
+                Some(Ok(spans)) => (spans, true),
+                Some(Err(error)) => {
+                    failures.insert(index, error);
+                    (Vec::new(), false)
+                }
+                None => (Vec::new(), false),
+            }),
+            0,
+        );
+        outcome.failures = failures;
+        outcome
+    }
+
+    pub fn failure(&self, index: usize) -> Option<&ExtractorError> {
+        self.failures.get(&index)
     }
 
     /// Borrow the spans grouped in input order, including spans from unfinished inputs.

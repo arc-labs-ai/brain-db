@@ -35,6 +35,10 @@ impl<'a> Window<'a> {
         }
     }
 
+    pub fn row(&self) -> usize {
+        self.row
+    }
+
     pub fn tokens(&self) -> usize {
         self.tokens
     }
@@ -94,7 +98,7 @@ impl<'a> Window<'a> {
 
 struct Prediction {
     memory_id: [u8; 16],
-    spans: Vec<Span>,
+    spans: Option<Vec<Span>>,
 }
 
 pub struct Predictions {
@@ -108,19 +112,32 @@ impl Predictions {
             items: ids
                 .map(|memory_id| Prediction {
                     memory_id,
-                    spans: Vec::new(),
+                    spans: Some(Vec::new()),
                 })
                 .collect(),
             remaining_bytes: crate::protocol::MAX_FRAME,
         }
     }
 
+    pub fn refuse(&mut self, row: usize) {
+        if let Some(spans) = self.items[row].spans.take() {
+            self.remaining_bytes += spans.iter().map(encoded_span_bytes).sum::<usize>();
+        }
+    }
+
+    pub fn is_refused(&self, row: usize) -> bool {
+        self.items[row].spans.is_none()
+    }
+
     pub fn finish(self) -> Vec<Output> {
         self.items
             .into_iter()
-            .map(|mut item| {
-                merge_spans(&mut item.spans);
-                Output::new(item.memory_id, item.spans)
+            .map(|item| match item.spans {
+                Some(mut spans) => {
+                    merge_spans(&mut spans);
+                    Output::new(item.memory_id, spans)
+                }
+                None => Output::refused(item.memory_id),
             })
             .collect()
     }
@@ -129,11 +146,19 @@ impl Predictions {
         // Bound retained spans by their label bytes and CBOR field overhead.
         self.remaining_bytes = self
             .remaining_bytes
-            .checked_sub(48 + span.label.len())
+            .checked_sub(encoded_span_bytes(&span))
             .ok_or_else(|| Failure::bad_request("predictions exceed the frame limit"))?;
-        self.items[row].spans.push(span);
+        self.items[row]
+            .spans
+            .as_mut()
+            .expect("admitted row")
+            .push(span);
         Ok(())
     }
+}
+
+fn encoded_span_bytes(span: &Span) -> usize {
+    48 + span.label.len()
 }
 
 fn merge_spans(spans: &mut Vec<Span>) {

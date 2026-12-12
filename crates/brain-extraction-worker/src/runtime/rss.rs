@@ -5,6 +5,8 @@ use crate::protocol::Failure;
 pub struct MemoryBudget {
     limit: u64,
     page_size: u64,
+    metrics: Option<super::AdmissionMetrics>,
+    activations: std::sync::OnceLock<u64>,
 }
 
 impl MemoryBudget {
@@ -20,15 +22,50 @@ impl MemoryBudget {
         Ok(Self {
             limit,
             page_size: page_size as u64,
+            metrics: None,
+            activations: std::sync::OnceLock::new(),
         })
     }
 
+    pub fn with_metrics(mut self, metrics: super::AdmissionMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    pub fn metrics(&self) -> Option<&super::AdmissionMetrics> {
+        self.metrics.as_ref()
+    }
+
     pub fn check(&self) -> Result<(), Failure> {
-        let rss = self.resident_bytes().map_err(|error| {
+        self.admit(self.sample()?)
+    }
+
+    pub fn check_after_wave(&self) -> Result<(), Failure> {
+        let rss = self.sample()?;
+        self.admit(rss)?;
+        #[cfg(target_env = "gnu")]
+        if self
+            .activations
+            .get()
+            .is_some_and(|available| rss > self.limit - available)
+        {
+            // SAFETY: glibc trims free allocator pages. Every worker forward has joined.
+            let released = unsafe { libc::malloc_trim(0) };
+            if released != 0 {
+                tracing::debug!(
+                    resident_bytes = rss,
+                    "released free extraction allocator pages"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn sample(&self) -> Result<u64, Failure> {
+        self.resident_bytes().map_err(|error| {
             tracing::warn!(%error, "worker RSS unavailable");
             Failure::internal()
-        })?;
-        self.admit(rss)
+        })
     }
 
     fn admit(&self, rss: u64) -> Result<(), Failure> {
@@ -36,6 +73,21 @@ impl MemoryBudget {
             return Err(Failure::memory_limit());
         }
         Ok(())
+    }
+
+    pub fn activation_bytes(&self) -> Result<u64, Failure> {
+        if let Some(&available) = self.activations.get() {
+            return Ok(available);
+        }
+        const HEADROOM: u64 = 32 * 1024 * 1024;
+        let resident = self.sample()?;
+        let available = self.limit.saturating_sub(resident).saturating_sub(HEADROOM);
+        tracing::debug!(
+            resident_bytes = resident,
+            activation_bytes = available,
+            "extraction worker activation budget"
+        );
+        Ok(*self.activations.get_or_init(|| available))
     }
 
     fn resident_bytes(&self) -> io::Result<u64> {

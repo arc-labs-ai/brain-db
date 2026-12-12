@@ -856,7 +856,7 @@ pub struct ExtractionWorkerConfig {
     pub threads: usize,
     pub batch_max: std::num::NonZeroUsize,
     pub max_inflight_batches: std::num::NonZeroUsize,
-    pub memory_limit_mb: std::num::NonZeroU64,
+    pub memory_limit_mb: Option<std::num::NonZeroU64>,
 }
 
 impl Default for ExtractionWorkerConfig {
@@ -868,7 +868,7 @@ impl Default for ExtractionWorkerConfig {
             threads: 0,
             batch_max: 16.try_into().unwrap(),
             max_inflight_batches: 2.try_into().unwrap(),
-            memory_limit_mb: 512.try_into().unwrap(),
+            memory_limit_mb: None,
         }
     }
 }

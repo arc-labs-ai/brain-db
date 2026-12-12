@@ -128,6 +128,8 @@ mod tests {
                 path,
                 "--threads",
                 "1",
+                "--memory-limit-mb",
+                "512",
             ]
             .map(Into::into),
         )

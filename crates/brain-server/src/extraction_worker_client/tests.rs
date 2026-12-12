@@ -39,7 +39,6 @@ fn fixture(batch_max: NonZeroUsize) -> (tempfile::TempDir, UnixListener, Extract
             socket,
             process: Mutex::default(),
             metrics: Arc::new(ExtractionWorkerMetrics::new()),
-            active: AtomicUsize::new(0),
             next_batch: AtomicU64::new(1),
         }),
         ids: Vec::new(),
@@ -79,12 +78,13 @@ fn reply(stream: TimedStream, request: Received) {
                 .rev()
                 .map(|item| Output {
                     memory_id: item.memory_id,
-                    spans: vec![Span {
+                    spans: Some(vec![Span {
                         start: 0,
                         end: u32::try_from(item.text.len()).unwrap(),
                         label: request.labels[0].clone(),
                         score: request.threshold,
-                    }],
+                    }]),
+                    err: None,
                 })
                 .collect(),
         }),
@@ -99,6 +99,69 @@ fn send_response(mut stream: TimedStream, response: &Response) {
     let length = u32::try_from(body.len()).unwrap();
     stream.write_all(&length.to_be_bytes()).unwrap();
     stream.write_all(&body).unwrap();
+}
+
+#[test]
+fn extraction_worker_client_preserves_siblings_of_oversized_item() {
+    let (_dir, listener, client) = fixture(NonZeroUsize::new(3).unwrap());
+    let server = thread::spawn(move || {
+        let (stream, bytes) = receive(&listener);
+        let request: Received = ciborium::from_reader(&bytes[..]).unwrap();
+        send_response(
+            stream,
+            &Response {
+                v: request.v,
+                batch_id: request.batch_id,
+                ok: Some(Success {
+                    items: request
+                        .items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let err = (index == 1).then_some(Failure {
+                                code: Code::MemoryLimit,
+                                retryable: true,
+                                _message: "window exceeds budget".into(),
+                            });
+                            Output {
+                                memory_id: item.memory_id,
+                                spans: err.is_none().then(Vec::new),
+                                err,
+                            }
+                        })
+                        .collect(),
+                }),
+                err: None,
+            },
+        );
+    });
+    let model = client
+        .for_batch((1..=3).map(MemoryId::from_raw).collect(), 0.75)
+        .unwrap();
+    let rows = model
+        .predict_batch_within(
+            &[
+                ("Ada", &["Person"]),
+                ("Long", &["Person"]),
+                ("Bob", &["Person"]),
+            ],
+            &ClassifyBudget::new(
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+            ),
+        )
+        .unwrap();
+    assert!(rows.is_finished(0) && rows.failure(0).is_none());
+    assert!(!rows.is_finished(1));
+    assert!(matches!(
+        rows.failure(1),
+        Some(ExtractorError::ClassifierUnavailable {
+            code: "memory_limit",
+            ..
+        })
+    ));
+    assert!(rows.is_finished(2) && rows.failure(2).is_none());
+    server.join().unwrap();
 }
 
 fn classify_one(client: &ExtractionWorkerClient) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
@@ -214,10 +277,19 @@ fn real_client(
         batch_max: NonZeroUsize::MIN,
         ..ExtractionWorkerConfig::default()
     };
+    configured_real_client(runtime, data_dir, config)
+}
+
+fn configured_real_client(
+    runtime: &tokio::runtime::Handle,
+    data_dir: &Path,
+    config: ExtractionWorkerConfig,
+) -> ExtractionWorkerClient {
     let client = ExtractionWorkerClient::new(
         config,
         data_dir,
         1,
+        crate::machine::available_memory_bytes(),
         Arc::new(ExtractionWorkerMetrics::new()),
         runtime,
     )
@@ -278,6 +350,64 @@ fn real_worker_concurrent_start_and_idle_reap() {
     }
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "W3");
     assert_eq!(client.inner.metrics.restarts.get(), 0);
+    long_batch_under_memory_limit(&runtime);
+}
+
+fn long_batch_under_memory_limit(runtime: &tokio::runtime::Runtime) {
+    let dir = tempfile::tempdir().unwrap();
+    let client = configured_real_client(
+        runtime.handle(),
+        dir.path(),
+        ExtractionWorkerConfig {
+            threads: 11,
+            batch_max: NonZeroUsize::new(16).unwrap(),
+            memory_limit_mb: std::num::NonZeroU64::new(512),
+            ..ExtractionWorkerConfig::default()
+        },
+    );
+    let turns: Vec<String> = serde_json::from_str(include_str!("conv-26-turns.json")).unwrap();
+    let inputs: Vec<_> = turns
+        .iter()
+        .map(|text| (text.as_str(), PROBE_LABELS))
+        .collect();
+    let batch = client
+        .for_batch(
+            (1..=inputs.len())
+                .map(|id| MemoryId::from_raw(id as u128))
+                .collect(),
+            0.75,
+        )
+        .unwrap();
+    assert!(!probe_row(&client, 0).is_empty());
+    let started = Instant::now();
+    let rows = batch.predict_batch(&inputs).unwrap();
+    let throughput = rows.len() as f64 / started.elapsed().as_secs_f64();
+    assert_eq!(rows.len(), 11);
+    let pid = client
+        .inner
+        .process
+        .lock()
+        .worker
+        .as_ref()
+        .unwrap()
+        .child
+        .id();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let peak_kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    println!(
+        "conv-26 threads=11 rows={} peak_rss_kib={peak_kib} items_per_sec={throughput:.2}",
+        rows.len()
+    );
+    assert!(peak_kib <= 512 * 1024);
+    let mut metrics = String::new();
+    client.inner.metrics.expose(&mut metrics);
+    assert!(metrics.contains("brain_extraction_worker_window_refusals_total 0\n"));
+    assert!(metrics.contains("brain_extraction_worker_windows_in_flight 0\n"));
 }
 
 async fn wait_until(timeout: Duration, condition: impl Fn() -> bool) {
@@ -432,7 +562,7 @@ async fn real_worker_ack_backlog_recovery_and_space_fairness() {
     .await;
     let mut native = Client::connect(&server).await;
     wait_until(Duration::from_secs(10), || {
-        worker.inner.active.load(Relaxed) > 0
+        worker.inner.metrics.active.load(Relaxed) > 0
     })
     .await;
 
@@ -440,11 +570,11 @@ async fn real_worker_ack_backlog_recovery_and_space_fairness() {
     assert_eq!(backlog_depth(server.admin_addr).await, expected_before);
     let (small, small_p99) = writes(&mut native, ids.len(), 4).await;
     ids.extend(small);
-    assert_eq!(worker.inner.active.load(Relaxed), 1);
+    assert_eq!(worker.inner.metrics.active.load(Relaxed), 1);
     let rss_small = server_rss_kib();
     let (large, stalled_p99) = writes(&mut native, ids.len(), 16).await;
     ids.extend(large);
-    assert_eq!(worker.inner.active.load(Relaxed), 1);
+    assert_eq!(worker.inner.metrics.active.load(Relaxed), 1);
     let rss_large = server_rss_kib();
     let depth = backlog_depth(server.admin_addr).await;
     assert_eq!(depth, ids.len() as u64, "W4: excess work is durable");

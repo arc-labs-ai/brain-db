@@ -391,7 +391,6 @@ idle_timeout_sec = 300
 threads = 0              # use the cores left after shards
 batch_max = 16
 max_inflight_batches = 2
-memory_limit_mb = 512
 
 # The LLM tier is always-on; this only sizes its calls.
 [extractors.llm]

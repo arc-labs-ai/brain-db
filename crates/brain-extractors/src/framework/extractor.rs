@@ -214,6 +214,8 @@ pub enum BatchRowOutcome {
     /// The budget was spent before classification finished. The memory stays
     /// queued and produces neither a success, a failure, nor an audit row.
     Deferred,
+    /// The classifier worker could not serve this batch.
+    WorkerUnavailable,
     /// The classifier budget expired after recording a resumable cursor.
     DeferredWithProgress {
         extractor_id: ExtractorId,

@@ -292,6 +292,10 @@ impl SpaceEntityPhase {
 
     /// Run one phase on the shard's embedders, stopping when `stop` answers
     /// true.
+    pub fn next_due(&self, now: u64) -> Option<u64> {
+        self.backoff.borrow().next_due(now)
+    }
+
     pub async fn run(&self, ctx: &WorkerContext, stop: &dyn Fn() -> bool) -> SpaceEntityReport {
         run_space_entity_phase(
             self.port.as_ref(),
@@ -336,10 +340,13 @@ async fn run_space_entity_phase(
             return report;
         }
         Err(error) => {
+            backoff
+                .borrow_mut()
+                .defer_phase(now, super::space_backoff::FAULT_BACKOFF_BASE_MS);
             warn!(
                 target: "brain_workers::space_entity_index",
                 %error,
-                "listing spaces with pending entity vectors failed; retried next cycle",
+                "listing spaces with pending entity vectors failed",
             );
             report.faults += 1;
             return report;

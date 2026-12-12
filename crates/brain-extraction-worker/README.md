@@ -39,7 +39,7 @@ The server reads `[extraction.worker]` and supplies the worker arguments.
 | Server shard count | `--shards` | `0` when omitted from the CLI. |
 | `batch_max` | `--batch-max` | `16` |
 | `max_inflight_batches` | `--max-inflight-batches` | `2` |
-| `memory_limit_mb` | `--memory-limit-mb` | `512` MiB of worker RSS. |
+| `memory_limit_mb` | `--memory-limit-mb` | One tenth of the detected machine or cgroup memory ceiling, in MiB. The standalone worker requires the flag. |
 
 `threads = 0` uses the OS-reported available parallelism, accounting for Linux
 cgroup CPU limits, minus the server's shard count, with a minimum of one.
@@ -124,3 +124,5 @@ and the recorded task-196 working-tree build. The pilot used short runs.
 | --- | ---: | ---: | ---: |
 | 1 / 1 / 4 | 108.01 → 104.84 | 10.96 → 10.75 | 473,800 → 473,964 |
 | 32 / 4 / 4 | 14,206.50 → 13,466.00 | 9.01 → 9.51 | 491,312 → 491,412 |
+
+The worker admits encoder windows by available activation memory and compute threads. It returns an item-scoped memory refusal when that item has a window larger than the activation budget. Other items in the request retain their predictions.

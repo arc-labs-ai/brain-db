@@ -51,6 +51,15 @@ impl SpaceBackoff {
         now >= self.phase_due_unix_nanos
     }
 
+    pub fn next_due(&self, now: u64) -> Option<u64> {
+        self.spaces
+            .values()
+            .map(|due| due.at_unix_nanos)
+            .chain([self.phase_due_unix_nanos])
+            .filter(|&due| due > now)
+            .min()
+    }
+
     /// Holds back the whole pass for the owner's retry hint.
     pub fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
         self.phase_due_unix_nanos = due_after(now, retry_after_ms);

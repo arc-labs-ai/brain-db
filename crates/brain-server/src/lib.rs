@@ -814,6 +814,7 @@ mod linux_main {
 
         BootMemory::record("before_models");
         let tuning = cfg.extraction.worker.clone();
+        let memory_ceiling = boot_memory.memory_ceiling();
         let extraction_worker_metrics =
             Arc::new(crate::extraction_worker_client::ExtractionWorkerMetrics::new());
         let metrics = extraction_worker_metrics.clone();
@@ -830,6 +831,7 @@ mod linux_main {
                     tuning,
                     &classifier_data_dir,
                     shards,
+                    memory_ceiling,
                     metrics,
                     &classifier_runtime,
                 )
@@ -1316,6 +1318,7 @@ mod linux_main {
         tuning: crate::config::ExtractionWorkerConfig,
         data_dir: &std::path::Path,
         shards: usize,
+        memory_ceiling: Option<u64>,
         metrics: Arc<crate::extraction_worker_client::ExtractionWorkerMetrics>,
         runtime: &tokio::runtime::Handle,
     ) -> std::io::Result<crate::shard::ShardClassifier> {
@@ -1323,7 +1326,12 @@ mod linux_main {
             return Ok(crate::shard::ShardClassifier::default());
         }
         let model = crate::extraction_worker_client::ExtractionWorkerClient::new(
-            tuning, data_dir, shards, metrics, runtime,
+            tuning,
+            data_dir,
+            shards,
+            memory_ceiling,
+            metrics,
+            runtime,
         )?;
         Ok(crate::shard::ShardClassifier::new(
             brain_extractors::ClassifierConfig::default(),

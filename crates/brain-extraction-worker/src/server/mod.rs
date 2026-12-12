@@ -3,13 +3,13 @@ mod socket;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use crate::batching::Scheduler;
 use crate::config::Config;
-use crate::runtime::MemoryBudget;
+use crate::runtime::{AdmissionMetrics, MemoryBudget};
 
 use connection::connection;
 use socket::Socket;
@@ -17,14 +17,17 @@ use socket::Socket;
 const MAX_CONNECTIONS: usize = 16;
 
 pub async fn serve(config: Config, boot_started: std::time::Instant) -> Result<()> {
-    let rss = MemoryBudget::new(config.memory_limit_mb())?;
     let socket = Socket::bind(config.data_dir())?;
+    let memory_limit_mb = config.memory_limit_mb();
+    let metrics = AdmissionMetrics::open(&config.data_dir().join("run/extraction-admission.bin"))
+        .context("opening extraction admission metrics")?;
+    let rss = MemoryBudget::new(memory_limit_mb)?.with_metrics(metrics);
     let threads = config.threads();
     let idle_timeout = config.idle_timeout();
     let max_inflight_batches = config.max_inflight_batches();
     let scheduler = Arc::new(Scheduler::new(config, rss));
     let boot_ms = u64::try_from(boot_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    tracing::info!(boot_ms, threads, "extraction worker ready");
+    tracing::info!(boot_ms, threads, memory_limit_mb, "extraction worker ready");
 
     let idle = scheduler.wait_until_idle(idle_timeout);
     tokio::pin!(idle);

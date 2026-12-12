@@ -320,6 +320,10 @@ pub struct BootMemory {
 }
 
 impl BootMemory {
+    pub fn memory_ceiling(&self) -> Option<u64> {
+        self.budget.ceiling().bytes()
+    }
+
     /// Bytes every boot reservation holds together.
     #[must_use]
     pub fn reserved_bytes(&self) -> u64 {

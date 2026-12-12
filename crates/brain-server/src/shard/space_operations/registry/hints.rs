@@ -190,6 +190,8 @@ impl KindHints {
 pub struct SpaceWorkHints {
     capacity: NonZeroUsize,
     derivation: KindHints,
+    extraction_ready: flume::Sender<()>,
+    extraction_input: flume::Receiver<()>,
     links: KindHints,
     link_ready: flume::Sender<()>,
     link_input: flume::Receiver<()>,
@@ -203,15 +205,31 @@ impl SpaceWorkHints {
     }
 
     fn with_capacity(capacity: NonZeroUsize) -> Self {
+        let (extraction_ready, extraction_input) = flume::bounded(1);
         let (link_ready, link_input) = flume::bounded(1);
         Self {
             capacity,
+            extraction_ready,
+            extraction_input,
             link_ready,
             link_input,
             derivation: KindHints::new(),
             links: KindHints::new(),
             entity_vectors: KindHints::new(),
             consolidation: KindHints::new(),
+        }
+    }
+
+    pub fn extraction_input(&self) -> flume::Receiver<()> {
+        self.extraction_input.clone()
+    }
+
+    pub fn signal_extraction(&self) {
+        match self.extraction_ready.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => {}
+            Err(flume::TrySendError::Disconnected(())) => {
+                unreachable!("work hints own an extraction receiver")
+            }
         }
     }
 

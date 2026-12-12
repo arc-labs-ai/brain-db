@@ -381,17 +381,17 @@ impl ClassifierExtractor {
             let outcome = match outcome {
                 Ok(b) => b,
                 Err(e) => {
-                    tracing::warn!(
+                    let retryable = matches!(e, ExtractorError::ClassifierUnavailable { .. });
+                    if retryable && budget.is_some() {
+                        out.resize_with(mems.len(), || BatchRowOutcome::WorkerUnavailable);
+                        break;
+                    }
+                    tracing::debug!(
                         target: "brain_extractors::classifier",
                         error = %e,
                         batch_size = pass.len(),
                         "classifier predict_batch failed"
                     );
-                    let retryable = matches!(e, ExtractorError::ClassifierUnavailable { .. });
-                    if retryable && budget.is_some() {
-                        out.resize_with(mems.len(), || BatchRowOutcome::Deferred);
-                        break;
-                    }
                     let msg = e.to_string();
                     out.extend(pass.iter().map(|_| {
                         let failure = ExtractionResult::failure(msg.clone(), at, at);
@@ -407,6 +407,19 @@ impl ClassifierExtractor {
 
             debug_assert_eq!(outcome.spans().len(), pass.len());
             for index in 0..pass.len() {
+                if let Some(error) = outcome.failure(index) {
+                    let row = if matches!(error, ExtractorError::ClassifierUnavailable { .. }) {
+                        BatchRowOutcome::WorkerUnavailable
+                    } else {
+                        BatchRowOutcome::Finished(ExtractionResult::failure(
+                            error.to_string(),
+                            at,
+                            at,
+                        ))
+                    };
+                    out.push(row);
+                    continue;
+                }
                 let spans = outcome.spans()[index].clone();
                 if !outcome.is_finished(index) {
                     out.push(match outcome.progress(index) {
@@ -603,11 +616,13 @@ impl Extractor for ClassifierExtractor {
                 .map(|row| match row {
                     BatchRowOutcome::Finished(result) => result,
                     // A batch without a budget cannot defer.
-                    BatchRowOutcome::Deferred => ExtractionResult::failure(
-                        "classifier budget spent before this memory was classified",
-                        ctx.now_unix_nanos,
-                        ctx.now_unix_nanos,
-                    ),
+                    BatchRowOutcome::Deferred | BatchRowOutcome::WorkerUnavailable => {
+                        ExtractionResult::failure(
+                            "classifier budget spent before this memory was classified",
+                            ctx.now_unix_nanos,
+                            ctx.now_unix_nanos,
+                        )
+                    }
                     BatchRowOutcome::DeferredWithProgress { .. } => ExtractionResult::failure(
                         "classifier budget spent before this memory was classified",
                         ctx.now_unix_nanos,
