@@ -141,11 +141,6 @@ fn refuse_unsupported_resident_recall(
         .session_filter
         .take()
         .filter(|sessions| !sessions.is_empty());
-    if !req.subject_name.is_empty() {
-        return Err(OpError::InvalidRequest(
-            "recall: subject_name needs claim recall, which space recall does not serve".into(),
-        ));
-    }
     let addressed = req
         .resolved_cell
         .as_ref()
@@ -1465,6 +1460,8 @@ fn retriever_to_wire_name(r: brain_planner::retrieval::router::Retriever) -> Ret
     }
 }
 
+mod subject_lane;
+
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -2646,10 +2643,11 @@ pub mod tests {
         assert!(conditional.contains("ExactVectorScan row_cap="));
 
         req.subject_name = "subject".into();
-        let expected = refuse_unsupported_resident_recall(&mut req).unwrap_err();
-        let actual = explain_resident_recall(req, identity, stats, deadline).unwrap_err();
-        assert!(matches!(&actual, OpError::InvalidRequest(_)));
-        assert_eq!(actual.to_string(), expected.to_string());
+        assert!(matches!(
+            refuse_unsupported_resident_recall(&mut req),
+            Ok(None)
+        ));
+        assert!(explain_resident_recall(req, identity, stats, deadline).is_ok());
     }
 
     #[test]
@@ -2922,9 +2920,11 @@ pub mod tests {
 
         let mut req = req_with_max(10);
         req.subject_name = "subject".into();
+        assert!(refuse_unsupported_resident_recall(&mut req).is_ok());
+        req.want = Some(brain_protocol::WantWire::Set);
         assert_refusal(
             req,
-            "recall: subject_name needs claim recall, which space recall does not serve",
+            "recall: resolved_cell must address a cell (subject and predicate) for want Set",
         );
 
         let declared = || brain_protocol::ResolvedCell {
