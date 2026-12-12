@@ -4,23 +4,28 @@
 //! published generation. A cluster's summary is written through the
 //! namespace's own LLM credential and embedded on the namespace's embedding
 //! credential, both off the space's write lane; the commit is then one record
-//! on the lane. A namespace with no LLM or embedding credential answers
+//! on the lane. The shard makes a cluster's summary once and reuses it
+//! until the cluster is known gone or the summary ages out of the bounded FIFO.
+//! A namespace with no LLM or embedding credential answers
 //! `NoCredential`. That answer, a summary that fails and an embedding that
 //! fails each commit nothing, so the cluster's memories stay queued and the
 //! space's hint stays set.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, RequestId};
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
 use brain_ops::{OpError, OpsContext, RealWriterHandle};
 use brain_workers::workers::space_consolidation::{
     ConsolidationApplied, ConsolidationCluster, ConsolidationCommit as PlannedCommit,
-    ConsolidationGraph, SpaceConsolidationPort,
+    ConsolidationGraph, SpaceConsolidationPort, CONSOLIDATIONS_PER_CYCLE,
+    SPACE_CONSOLIDATION_TARGETS_PER_CYCLE,
 };
 use brain_workers::workers::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 
@@ -99,6 +104,37 @@ impl ClusterSummarizer {
     }
 }
 
+const MADE_SUMMARIES_CAPACITY: usize =
+    CONSOLIDATIONS_PER_CYCLE * SPACE_CONSOLIDATION_TARGETS_PER_CYCLE;
+
+/// Summaries this shard made for clusters not yet known to be gone, so it can
+/// reuse each summary while it is retained.
+#[derive(Default)]
+struct MadeSummaries {
+    entries: VecDeque<(RequestId, ConsolidatedSummary)>,
+}
+
+impl MadeSummaries {
+    fn get(&self, request: RequestId) -> Option<ConsolidatedSummary> {
+        self.entries
+            .iter()
+            .find(|(id, _)| *id == request)
+            .map(|(_, summary)| summary.clone())
+    }
+
+    fn keep(&mut self, request: RequestId, summary: ConsolidatedSummary) {
+        self.forget(request);
+        self.entries.push_back((request, summary));
+        if self.entries.len() > MADE_SUMMARIES_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    fn forget(&mut self, request: RequestId) {
+        self.entries.retain(|(id, _)| *id != request);
+    }
+}
+
 /// The consolidation worker's port onto this shard's spaces. Consolidated
 /// memories take their slots from `writer`.
 pub struct SpaceConsolidationAdapter {
@@ -106,6 +142,7 @@ pub struct SpaceConsolidationAdapter {
     ops: Rc<OpsContext>,
     summarizer: ClusterSummarizer,
     writer: Arc<RealWriterHandle>,
+    made: RefCell<MadeSummaries>,
 }
 
 impl SpaceConsolidationAdapter {
@@ -120,6 +157,7 @@ impl SpaceConsolidationAdapter {
             ops,
             summarizer,
             writer,
+            made: RefCell::default(),
         }
     }
 
@@ -132,11 +170,13 @@ impl SpaceConsolidationAdapter {
         cluster: ConsolidationCluster,
         also_settles: Vec<MemoryId>,
     ) -> Result<ConsolidationApplied, SpaceDerivationPortError> {
+        let request = cluster.request_id();
         let sources = cluster.sources().to_vec();
         let (namespace, texts) = Arc::clone(&self.owner)
             .consolidation_texts(target, sources.clone())
             .await?;
         let Some(texts) = texts else {
+            self.made.borrow_mut().forget(request);
             let mut memories = sources;
             memories.extend(also_settles);
             Arc::clone(&self.owner)
@@ -144,20 +184,32 @@ impl SpaceConsolidationAdapter {
                 .await?;
             return Ok(ConsolidationApplied::Stale);
         };
-        let text = self.summarizer.summarize(&namespace, &texts).await?;
-        let summary = self.embed(&namespace, target, text).await?;
-        Arc::clone(&self.owner)
+        let kept = self.made.borrow().get(request);
+        let summary = match kept {
+            Some(kept) => kept,
+            None => {
+                let text = self.summarizer.summarize(&namespace, &texts).await?;
+                let summary = self.embed(&namespace, target, text).await?;
+                self.made.borrow_mut().keep(request, summary.clone());
+                summary
+            }
+        };
+        let applied = Arc::clone(&self.owner)
             .commit_consolidation(
                 target,
                 ConsolidationCommit::Consolidate {
-                    request_id: cluster.request_id(),
+                    request_id: request,
                     sources,
                     also_settles,
                     summary,
                     writer: Arc::clone(&self.writer),
                 },
             )
-            .await
+            .await;
+        if matches!(applied, Ok(ConsolidationApplied::Stale)) {
+            self.made.borrow_mut().forget(request);
+        }
+        applied
     }
 
     /// The summary with its embedding, made on the namespace's embedding
@@ -243,6 +295,56 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    fn request(number: u128) -> RequestId {
+        RequestId::from(number.to_be_bytes())
+    }
+
+    fn summary(text: &str) -> ConsolidatedSummary {
+        ConsolidatedSummary::new(
+            text.into(),
+            Box::new([0.5; brain_embed::VECTOR_DIM]),
+            [1; 16],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn made_summary_is_reused_only_for_its_request() {
+        let mut made = MadeSummaries::default();
+        made.keep(request(1), summary("retained"));
+        assert!(made.get(request(1)).is_some());
+        assert!(made.get(request(2)).is_none());
+    }
+
+    #[test]
+    fn ninth_made_summary_evicts_the_oldest() {
+        let mut made = MadeSummaries::default();
+        for number in 1..=9 {
+            made.keep(request(number), summary("retained"));
+        }
+        assert!(made.get(request(1)).is_none());
+        for number in 2..=9 {
+            assert!(made.get(request(number)).is_some());
+        }
+    }
+
+    #[test]
+    fn forgetting_a_made_summary_removes_it() {
+        let mut made = MadeSummaries::default();
+        made.keep(request(1), summary("retained"));
+        made.forget(request(1));
+        assert!(made.get(request(1)).is_none());
+    }
+
+    #[test]
+    fn keeping_a_summary_twice_replaces_its_entry() {
+        let mut made = MadeSummaries::default();
+        made.keep(request(1), summary("first"));
+        made.keep(request(1), summary("replacement"));
+        assert_eq!(made.entries.len(), 1);
+        assert!(made.get(request(1)).is_some());
+    }
 
     /// Answers every request with `reply` and keeps the user prompts it saw.
     struct StubClient {

@@ -46,6 +46,7 @@ const DIGEST_DOMAIN: &[u8] = b"space-consolidation-memory";
 const CONSOLIDATED_SALIENCE: f32 = 0.5;
 
 /// The text and embedding of a consolidated memory, made off the lane.
+#[derive(Clone)]
 pub struct ConsolidatedSummary {
     text: String,
     vector: Box<[f32; VECTOR_DIM]>,
