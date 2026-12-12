@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use brain_core::{EntityId, MemoryKind, PredicateId};
+use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{LexicalRetriever, RankedItem, RankedItemId};
 use brain_metadata::space_usage::{
@@ -16,6 +16,7 @@ use brain_metadata::tables::edge::{
 };
 use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE};
 use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
+use brain_protocol::envelope::response::RecallTraceStatementSource;
 use brain_protocol::MatchedStatement;
 
 use crate::config::StatementCandidateLimit;
@@ -46,7 +47,10 @@ pub mod statements;
 mod weighing;
 use consolidated::DerivedFromReads;
 use diversity::Diversity;
-use statements::{statement_matches, AdmittedStatementLane, StatementLane, StatementLanes};
+use statements::{
+    statement_matches, AdmittedStatementLane, StatementEvidencePair, StatementExhaustion,
+    StatementLane, StatementLanes, StatementProjection,
+};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -611,6 +615,7 @@ fn overlay_refusal() -> QueryExecutionError {
 /// score among itself and the sources it replaced in the page.
 pub struct ResidentMemoryHit {
     matched_statements: Vec<MatchedStatement>,
+    statement_supported: bool,
     row: MemoryMetadata,
     text: String,
     ranking: FusedItem,
@@ -631,6 +636,7 @@ impl ResidentMemoryHit {
             text,
             ranking,
             matched_statements: Vec::new(),
+            statement_supported: false,
             edges,
             weight,
         }
@@ -643,6 +649,15 @@ impl ResidentMemoryHit {
 
     pub fn take_matched_statements(&mut self) -> Vec<MatchedStatement> {
         std::mem::take(&mut self.matched_statements)
+    }
+
+    /// Takes the facts and their support flag, which stays true even when no fact renders
+    /// or the shared text allowance runs out.
+    pub fn take_statement_support(&mut self) -> (Vec<MatchedStatement>, bool) {
+        (
+            self.take_matched_statements(),
+            std::mem::take(&mut self.statement_supported),
+        )
     }
 
     pub fn into_parts(self) -> (MemoryMetadata, String, FusedItem, Option<MemoryEdgePage>) {
@@ -701,9 +716,53 @@ impl RecallWeight {
 
 /// The hits a recall hydrates, in order, with the weight each was ranked by.
 struct WeighedRanks {
-    statements: HashMap<MemoryId, Vec<MatchedStatement>>,
+    statements: HashMap<MemoryId, Vec<StatementId>>,
+    statement_trace: StatementTracePairs,
     items: Vec<FusedItem>,
     weights: HashMap<MemoryId, RecallWeight>,
+}
+
+#[derive(Default)]
+struct StatementTracePairs {
+    promotions: Vec<StatementEvidencePair>,
+    support: Vec<StatementEvidencePair>,
+}
+
+impl StatementTracePairs {
+    fn project(self, hits: &[ResidentMemoryHit]) -> Vec<RecallTraceStatementSource> {
+        if self.promotions.is_empty() && self.support.is_empty() {
+            return Vec::new();
+        }
+        let returned: HashMap<_, _> = hits
+            .iter()
+            .enumerate()
+            .map(|(rank, hit)| {
+                (
+                    hit.row.memory_id(),
+                    (
+                        u32::try_from(rank).unwrap_or(u32::MAX),
+                        hit.ranking.fused_score as f32,
+                    ),
+                )
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        self.promotions
+            .into_iter()
+            .chain(self.support)
+            .filter_map(|(statement, memory)| {
+                let &(fused_rank, fused_score) = returned.get(&memory)?;
+                seen.insert((statement, memory))
+                    .then_some(RecallTraceStatementSource {
+                        memory_id: memory.raw(),
+                        statement_id: statement.to_bytes(),
+                        fused_rank,
+                        fused_score,
+                    })
+            })
+            .take(TRACE_SAMPLE)
+            .collect()
+    }
 }
 
 /// `(namespace, space, memory, statement)` evidence index key.
@@ -993,6 +1052,7 @@ pub struct ExactRecallMetrics {
     observations: [Option<(Estimate, Option<OperatorMetrics>)>; ObservedOperator::ALL.len()],
     lexical: Option<RecallLaneMetrics>,
     statements: Vec<(&'static str, RecallLaneMetrics)>,
+    statement_sources: Vec<RecallTraceStatementSource>,
     semantic: Option<RecallLaneMetrics>,
     graph: Option<RecallLaneMetrics>,
     claim: Option<RecallLaneMetrics>,
@@ -1005,6 +1065,14 @@ pub struct ExactRecallMetrics {
 }
 
 impl ExactRecallMetrics {
+    /// Maximum statement source pairs recorded in a recall trace.
+    pub const STATEMENT_TRACE_LIMIT: usize = TRACE_SAMPLE;
+
+    /// Returns bounded, deduplicated promotion and support pairs for returned memories.
+    pub fn statement_sources(&self) -> &[RecallTraceStatementSource] {
+        &self.statement_sources
+    }
+
     fn register(&mut self, plan: &PhysicalPlan) {
         let slot = match plan {
             PhysicalPlan::Access(_) => access_operator(plan),
@@ -1121,9 +1189,15 @@ pub struct RecallLaneMetrics {
     limit: OperatorBudget,
     candidates: Vec<RankedItem>,
     work: LaneWork,
+    statement_exhaustion: Option<StatementExhaustion>,
 }
 
 impl RecallLaneMetrics {
+    /// Returns the allowance that stopped statement work while preserving partial results.
+    pub fn statement_exhaustion(&self) -> Option<StatementExhaustion> {
+        self.statement_exhaustion
+    }
+
     pub fn operator(&self) -> OperatorMetrics {
         self.operator
     }
@@ -1220,6 +1294,7 @@ impl LaneWork {
             limit,
             candidates: candidates.iter().take(TRACE_SAMPLE).cloned().collect(),
             work: self,
+            statement_exhaustion: None,
         }
     }
 }
@@ -1907,14 +1982,16 @@ impl ResidentSpaceUse {
                     }
 
                     let mut statement_ranks = Vec::new();
-                    let mut by_memory: HashMap<MemoryId, Vec<MatchedStatement>> = HashMap::new();
+                    let mut by_memory: HashMap<MemoryId, Vec<StatementId>> = HashMap::new();
+                    let mut seen_support = HashSet::new();
+                    let mut statement_trace = StatementTracePairs::default();
                     let mut statement_rows = 0_u64;
                     let mut statement_candidates = 0_u64;
                     let mut statement_elapsed = Duration::ZERO;
                     for lane in &pipeline.statements {
                         let budget = lane.budget();
                         let start = metrics.is_some().then(Instant::now);
-                        let matches = tracing::trace_span!("statement_lane", lane = lane.tag())
+                        let mut matches = tracing::trace_span!("statement_lane", lane = lane.tag())
                             .in_scope(|| {
                                 statement_matches(
                                     self,
@@ -1923,6 +2000,7 @@ impl ResidentSpaceUse {
                                     lane,
                                     &accepts,
                                     &mut payload_keys,
+                                    capture_trace,
                                 )
                             })?;
                         if let (Some(metrics), Some(start)) = (&mut metrics, start) {
@@ -1934,14 +2012,21 @@ impl ResidentSpaceUse {
                             statement_rows += matches.candidates_read;
                             statement_candidates += matches.ranked.len() as u64;
                             statement_elapsed += elapsed;
-                            metrics
-                                .statements
-                                .push((lane.tag(), work.finish(budget, &matches.ranked, elapsed)));
+                            let mut lane_metrics = work.finish(budget, &matches.ranked, elapsed);
+                            lane_metrics.statement_exhaustion = lane.exhaustion();
+                            metrics.statements.push((lane.tag(), lane_metrics));
+                            let (promotions, support) = matches.take_trace_pairs();
+                            statement_trace.promotions.extend(promotions);
+                            statement_trace.support.extend(support);
+                        }
+                        for (memory, statements) in matches.take_support() {
+                            by_memory.entry(memory).or_default().extend(
+                                statements
+                                    .into_iter()
+                                    .filter(|&statement| seen_support.insert((statement, memory))),
+                            );
                         }
                         statement_ranks.push((Retriever::Statement, matches.ranked));
-                        for (memory, statements) in matches.by_memory {
-                            by_memory.entry(memory).or_default().extend(statements);
-                        }
                     }
                     if let Some(metrics) = &mut metrics {
                         metrics.record(
@@ -2113,6 +2198,7 @@ impl ResidentSpaceUse {
                         inputs.overlay.as_ref(),
                         WeighedRanks {
                             statements: by_memory,
+                            statement_trace,
                             items: ranks,
                             weights,
                         },
@@ -2210,6 +2296,7 @@ impl ResidentSpaceUse {
                 operator: measured,
                 limit: lane.budget,
                 candidates: Vec::new(),
+                statement_exhaustion: None,
                 work: LaneWork {
                     rows_visited: rows,
                     dead_rows: outcome.dropped_forgotten,
@@ -2321,6 +2408,7 @@ impl ResidentSpaceUse {
         let budget = pipeline.hydration;
         let WeighedRanks {
             mut statements,
+            statement_trace,
             items: ranks,
             weights,
         } = ranks;
@@ -2431,19 +2519,41 @@ impl ResidentSpaceUse {
             let weight = *weights
                 .get(&id)
                 .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-            let mut hit = ResidentMemoryHit::new(row, text, ranking, edges, weight);
-            if let Some(matches) = statements.remove(&id) {
-                let bytes = matches
-                    .iter()
-                    .map(|item| item.text.len() + item.subject.len())
-                    .sum::<usize>() as u64;
-                text_allowance = text_allowance.checked_sub(bytes).ok_or_else(text_refusal)?;
-                hydrated_bytes += bytes;
-                hit.matched_statements = matches;
+            hits.push(ResidentMemoryHit::new(row, text, ranking, edges, weight));
+        }
+        let mut fact_text_exhausted = false;
+        if !statements.is_empty() {
+            let scope = RowScope::new(self.records.namespace, self.identity().space());
+            let mut projection = None;
+            let before = text_allowance;
+            for hit in &mut hits {
+                let id = hit.row.memory_id();
+                let Some(ids) = statements.remove(&id) else {
+                    continue;
+                };
+                hit.statement_supported = true;
+                if fact_text_exhausted || text_allowance == 0 {
+                    fact_text_exhausted = true;
+                    continue;
+                }
+                let projector = match &projection {
+                    Some(projector) => projector,
+                    None => projection.insert(StatementProjection::open(snapshot.txn)?),
+                };
+                let row_keys = keys.for_subject(context, hit.row.subject())?;
+                (hit.matched_statements, fact_text_exhausted) =
+                    projector.project(context, scope, id, row_keys, &ids, &mut text_allowance)?;
             }
-            hits.push(hit);
+            hydrated_bytes += before - text_allowance;
         }
         if let Some(metrics) = metrics {
+            metrics.statement_sources = statement_trace.project(&hits);
+            if fact_text_exhausted {
+                for (_, lane) in &mut metrics.statements {
+                    lane.statement_exhaustion
+                        .get_or_insert(StatementExhaustion::TextBytes);
+                }
+            }
             if let Some(start) = started {
                 let measured = observation(
                     hits.len() as u64,
