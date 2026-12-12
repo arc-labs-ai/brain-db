@@ -23,6 +23,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use brain_core::bounds::MAX_STATEMENT_VECTORS_PER_RECORD;
+#[cfg(target_os = "linux")]
+use brain_core::bounds::{MachineBounds, StatementVectorBounds};
+#[cfg(target_os = "linux")]
+use brain_planner::executor::StatementVectorWidth;
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
+
 // The built-in cadence table and the worker kinds it is keyed on. Linux-only
 // for the same reason as `worker_defaults` below: the worker crate runs on
 // Glommio.
@@ -154,6 +162,8 @@ pub struct Config {
     pub index: IndexConfig,
     #[serde(default)]
     pub retrieval: RetrievalConfig,
+    #[serde(default, skip_serializing)]
+    pub statement_vectors: StatementVectorsConfig,
     #[serde(default)]
     pub monitoring: MonitoringConfig,
     /// Operator admin-plane config. Boot preflight requires a nonblank token.
@@ -576,6 +586,14 @@ pub struct OpenaiEmbedderConfig {
     /// honours it is not taken on trust: it is measured by the startup probe.
     #[serde(default = "default_embedder_dimensions")]
     pub dimensions: u32,
+
+    /// Declares that the bound model was trained so a normalized prefix of
+    /// its output is itself an embedding. `false` disables statement vectors.
+    ///
+    /// See [Reducing embedding dimensions](https://developers.openai.com/api/docs/guides/embeddings#reducing-embedding-dimensions)
+    /// and [Kusupati et al. (2022), arXiv:2205.13147](https://arxiv.org/abs/2205.13147).
+    #[serde(default, skip_serializing)]
+    pub prefix_truncation: bool,
 
     /// Environment variable holding this endpoint's key.
     ///
@@ -1402,6 +1420,99 @@ fn default_tantivy_commit_n() -> usize {
 }
 fn default_tantivy_commit_ms() -> u64 {
     worker_defaults::TEXT_INDEX_COMMIT_MS
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StatementVectorsConfig {
+    #[serde(default = "default_statement_vector_width")]
+    pub width: u16,
+    #[serde(default = "default_statement_vector_batch_size")]
+    pub batch_size: usize,
+}
+
+fn default_statement_vector_width() -> u16 {
+    256
+}
+
+fn default_statement_vector_batch_size() -> usize {
+    MAX_STATEMENT_VECTORS_PER_RECORD
+}
+
+impl Default for StatementVectorsConfig {
+    fn default() -> Self {
+        Self {
+            width: default_statement_vector_width(),
+            batch_size: default_statement_vector_batch_size(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct StatementVectorDeployment {
+    enabled: bool,
+    width: StatementVectorWidth,
+    batch_size: NonZeroUsize,
+    permits: NonZeroUsize,
+    reason: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl StatementVectorDeployment {
+    /// Resolve the deployment from config that has passed load validation.
+    #[must_use]
+    pub fn resolve(
+        embedder: &EmbedderConfig,
+        config: &StatementVectorsConfig,
+        machine: &MachineBounds,
+    ) -> Self {
+        let EmbedderConfig::Openai(openai) = embedder;
+        let enabled = openai.prefix_truncation;
+        Self {
+            enabled,
+            width: StatementVectorWidth::new(config.width)
+                .expect("validated statement vector width"),
+            batch_size: NonZeroUsize::new(config.batch_size)
+                .expect("validated statement vector batch size"),
+            permits: StatementVectorBounds::for_machine(machine).permits(),
+            reason: if enabled {
+                "prefix_truncation"
+            } else {
+                "embedder lacks prefix_truncation"
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
+    pub fn width(&self) -> StatementVectorWidth {
+        self.width
+    }
+
+    #[must_use]
+    pub fn batch_size(&self) -> NonZeroUsize {
+        self.batch_size
+    }
+
+    #[must_use]
+    pub fn permits(&self) -> NonZeroUsize {
+        self.permits
+    }
+
+    pub fn log_boot(&self) {
+        tracing::info!(
+            enabled = self.enabled,
+            width = self.width.get(),
+            batch_size = self.batch_size.get(),
+            permits = self.permits.get(),
+            reason = self.reason,
+            "statement vector lane"
+        );
+    }
 }
 
 /// `[retrieval]` TOML section. Deploy-time read-path tuning for the planner /
@@ -2283,6 +2394,15 @@ fn coercion_reference() -> toml::Value {
     let mut reference = toml::Value::try_from(&cfg).expect("invariant: Config serializes to TOML");
     let schema = serde_json::to_value(&cfg).expect("invariant: Config serializes to JSON");
     admit_unset_optionals(&mut reference, &schema);
+    reference["embedder"]
+        .as_table_mut()
+        .expect("embedder table")
+        .insert("prefix_truncation".into(), toml::Value::Boolean(false));
+    reference.as_table_mut().expect("config table").insert(
+        "statement_vectors".into(),
+        toml::Value::try_from(&cfg.statement_vectors)
+            .expect("invariant: StatementVectorsConfig serializes to TOML"),
+    );
     let shard = reference["shard"].as_table_mut().expect("shard table");
     for field in [
         "arena_capacity_bytes",
@@ -2513,6 +2633,7 @@ impl Config {
                 base_url: "https://api.openai.com/v1".into(),
                 model: "text-embedding-3-small".into(),
                 dimensions: default_embedder_dimensions(),
+                prefix_truncation: false,
                 key_env: Some("BRAIN_EMBED_OPENAI_KEY".into()),
                 key_file: None,
             }),
@@ -2522,6 +2643,7 @@ impl Config {
             workers: WorkersConfig::default(),
             index: IndexConfig::default(),
             retrieval: RetrievalConfig::default(),
+            statement_vectors: StatementVectorsConfig::default(),
             monitoring: MonitoringConfig::default(),
             admin: AdminConfig {
                 // Non-empty so the admin listener boots in tests; admin
@@ -2546,6 +2668,23 @@ impl Config {
             ));
         }
         self.retrieval.query_embed_hedge()?;
+        let width = self.statement_vectors.width;
+        #[cfg(target_os = "linux")]
+        let width_valid = StatementVectorWidth::new(width).is_ok();
+        #[cfg(not(target_os = "linux"))]
+        let width_valid =
+            (64..=brain_core::VECTOR_DIM as u16).contains(&width) && width.is_multiple_of(8);
+        if !width_valid {
+            return Err(ConfigError::Invariant(format!(
+                "statement_vectors.width must be in 64..=1024 in steps of 8, got {width}"
+            )));
+        }
+        let batch_size = self.statement_vectors.batch_size;
+        if !(1..=MAX_STATEMENT_VECTORS_PER_RECORD).contains(&batch_size) {
+            return Err(ConfigError::Invariant(format!(
+                "statement_vectors.batch_size must be in 1..=16, got {batch_size}"
+            )));
+        }
         if self.storage.shard_count == Some(0) {
             return Err(ConfigError::Invariant(
                 "storage.shard_count must be >= 1".into(),
@@ -2777,6 +2916,96 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed_statement_vectors(section: &str) -> Config {
+        let base = r#"
+[server]
+listen_addr = "127.0.0.1:7070"
+metrics_addr = "127.0.0.1:9090"
+admin_addr = "127.0.0.1:9091"
+
+[storage]
+data_dir = "fixture"
+
+[shard]
+arena_capacity_bytes = "1MiB"
+wal_segment_size_bytes = "4MiB"
+
+[hnsw]
+m = 16
+ef_construction = 64
+ef_search = 64
+
+[embedder]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+key_env = "BRAIN_TEST_EMBEDDER_KEY"
+"#;
+        toml::from_str(&format!("{base}\n{section}")).unwrap()
+    }
+
+    #[test]
+    fn statement_vectors_width_outside_range_is_refused() {
+        for width in [63, 100, 1032] {
+            let config = parsed_statement_vectors(&format!("[statement_vectors]\nwidth = {width}"));
+            let error = config.validate_post().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "statement_vectors.width must be in 64..=1024 in steps of 8, got {width}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_vectors_batch_outside_range_is_refused() {
+        for batch in [0, 17] {
+            let config =
+                parsed_statement_vectors(&format!("[statement_vectors]\nbatch_size = {batch}"));
+            let error = config.validate_post().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "statement_vectors.batch_size must be in 1..=16, got {batch}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_vectors_defaults_load() {
+        for section in ["", "[statement_vectors]"] {
+            let config = parsed_statement_vectors(section);
+            config.validate_post().unwrap();
+            assert_eq!(config.statement_vectors.width, 256);
+            assert_eq!(config.statement_vectors.batch_size, 16);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statement_vectors_disabled_without_prefix_truncation() {
+        let mut config = parsed_statement_vectors("");
+        let machine = MachineBounds::default();
+        let deployment = StatementVectorDeployment::resolve(
+            &config.embedder,
+            &config.statement_vectors,
+            &machine,
+        );
+        assert!(!deployment.enabled());
+        assert_eq!(deployment.reason, "embedder lacks prefix_truncation");
+
+        let EmbedderConfig::Openai(openai) = &mut config.embedder;
+        openai.prefix_truncation = true;
+        assert!(StatementVectorDeployment::resolve(
+            &config.embedder,
+            &config.statement_vectors,
+            &machine
+        )
+        .enabled());
+    }
 
     fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -3482,6 +3711,7 @@ mod tests {
             base_url: base_url.to_owned(),
             model: "text-embedding-3-small".to_owned(),
             dimensions: brain_embed::VECTOR_DIM as u32,
+            prefix_truncation: false,
             key_env: Some("BRAIN_EMBED_OPENAI_KEY".to_owned()),
             key_file: None,
         }

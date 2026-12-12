@@ -1940,7 +1940,19 @@ impl ResidentSpaceUse {
                         }
                         statement_ranks.push((Retriever::Statement, matches.ranked));
                         for (memory, statements) in matches.by_memory {
-                            by_memory.entry(memory).or_default().extend(statements);
+                            // One memory's evidence holds at most the statement allowance (≤ 1,000), so the
+                            // linear check is bounded.
+                            let evidence = by_memory.entry(memory).or_default();
+                            for statement in statements {
+                                if !evidence.iter().any(|existing| {
+                                    existing.text == statement.text
+                                        && existing.subject == statement.subject
+                                        && existing.event_at_unix_nanos
+                                            == statement.event_at_unix_nanos
+                                }) {
+                                    evidence.push(statement);
+                                }
+                            }
                         }
                     }
                     if let Some(metrics) = &mut metrics {

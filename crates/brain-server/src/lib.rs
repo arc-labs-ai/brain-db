@@ -1363,16 +1363,35 @@ mod linux_main {
             .with_telemetry_switches(telemetry_switches)
             .with_live_worker_intervals(worker_intervals)
             .with_generation_custody(key_sources);
-        let statement_maintainers = Arc::new(brain_metadata::StatementMaintainers::new(
-            vec![
-                Arc::new(brain_metadata::statement::SubjectPostingsMaintainer)
-                    as Arc<dyn brain_metadata::StatementIndexMaintainer>,
-            ],
-            Vec::new(),
-            cfg.hnsw.pending_capacity.get(),
-        ));
-        let configs =
-            vec![spawn_cfg.with_statement_maintainers(statement_maintainers); shard_count];
+        let machine = brain_core::bounds::active();
+        let statement_vectors = crate::config::StatementVectorDeployment::resolve(
+            &cfg.embedder,
+            &cfg.statement_vectors,
+            machine,
+        );
+        statement_vectors.log_boot();
+        let base_transactional = vec![
+            Arc::new(brain_metadata::statement::SubjectPostingsMaintainer)
+                as Arc<dyn brain_metadata::StatementIndexMaintainer>,
+        ];
+        let base_resident: Vec<Arc<dyn brain_metadata::ResidentStatementIndexMaintainer>> =
+            Vec::new();
+        let max_resident = brain_core::bounds::space_registry_bounds(
+            machine,
+            crate::shard::requests_in_flight_for(&spawn_cfg),
+        )
+        .max_resident();
+        let configs: Vec<ShardSpawnConfig> = (0..shard_count)
+            .map(|_| {
+                spawn_cfg.clone().with_statement_vector_deployment(
+                    &statement_vectors,
+                    base_transactional.clone(),
+                    base_resident.clone(),
+                    cfg.hnsw.pending_capacity.get(),
+                    max_resident,
+                )
+            })
+            .collect();
 
         std::thread::scope(|scope| {
             let initializers: Vec<_> = configs
@@ -1662,6 +1681,7 @@ mod linux_main {
                 base_url: base_url.to_owned(),
                 model: "text-embedding-3-small".to_owned(),
                 dimensions: brain_embed::VECTOR_DIM as u32,
+                prefix_truncation: false,
                 key_env: None,
                 key_file: Some(key_file),
             })

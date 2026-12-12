@@ -928,6 +928,15 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
                     (publication_cache_bytes?, 1),
                     (scan_cache_bytes?, 1),
                     (resident_space_bytes, slot.max_resident as u64),
+                    (
+                        statement_vector_bytes(slot.slot_cache_bytes),
+                        slot.max_resident as u64,
+                    ),
+                    (
+                        blocking_pool_width.clamp(1, MAX_STATEMENT_EMBED_PERMITS) as u64
+                            * STATEMENT_EMBED_PERMIT_BYTES,
+                        1,
+                    ),
                     (space_graph_cache_bytes_per_store, 1),
                     (llm_page_cache_bytes, 1),
                     (text_writer_heap_bytes, text_writers_per_shard as u64),
@@ -1205,6 +1214,63 @@ pub const MIN_WARM_VECTOR_ROWS: usize = 512;
 /// entities.
 const WARM_VECTOR_INDEXES_PER_SLOT: u64 = 2;
 
+/// Bytes of metadata and indexing overhead per resident statement vector.
+pub const STATEMENT_VECTOR_ROW_OVERHEAD_BYTES: u64 = 44;
+
+/// Divisor that determines the statement vector budget from the slot cache.
+pub const STATEMENT_VECTOR_SLOT_DIVISOR: u64 = 2;
+
+/// Minimum row limit for a resident statement vector set.
+pub const MIN_STATEMENT_VECTOR_ROWS: usize = 512;
+
+/// Maximum row limit for a resident statement vector set.
+pub const MAX_STATEMENT_VECTOR_ROWS: usize = 65_536;
+
+/// Maximum concurrent statement embedding permits per shard.
+pub const MAX_STATEMENT_EMBED_PERMITS: usize = 4;
+
+/// Maximum statement vectors held per embedding record.
+pub const MAX_STATEMENT_VECTORS_PER_RECORD: usize = 16;
+
+/// Maximum text bytes held per statement in an embedding record.
+pub const STATEMENT_EMBED_TEXT_MAX_BYTES: u64 = 8_192;
+
+/// Maximum bytes charged to one in-flight statement embedding permit.
+pub const STATEMENT_EMBED_PERMIT_BYTES: u64 = MAX_STATEMENT_VECTORS_PER_RECORD as u64
+    * (STATEMENT_EMBED_TEXT_MAX_BYTES + 2 * crate::VECTOR_DIM as u64 * 4 + 64);
+
+/// Per-shard limits for in-flight statement embeddings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatementVectorBounds {
+    permits: NonZeroUsize,
+}
+
+impl StatementVectorBounds {
+    /// Resolves the per-shard permit count from the machine's blocking pool width.
+    #[must_use]
+    pub fn for_machine(machine: &MachineBounds) -> Self {
+        Self {
+            permits: nonzero_usize(
+                machine
+                    .blocking_pool_width
+                    .clamp(1, MAX_STATEMENT_EMBED_PERMITS) as u64,
+            ),
+        }
+    }
+
+    /// Concurrent statement embedding permits per shard.
+    #[must_use]
+    pub fn permits(&self) -> NonZeroUsize {
+        self.permits
+    }
+
+    /// Bytes charged to the shard's in-flight statement embedding window.
+    #[must_use]
+    pub fn window_bytes(&self) -> u64 {
+        self.permits.get() as u64 * STATEMENT_EMBED_PERMIT_BYTES
+    }
+}
+
 /// The fewest segment handles one resident space holds. With none, every
 /// frame read reopens its segment.
 const MIN_SEGMENT_HANDLES_PER_SLOT: usize = 1;
@@ -1360,6 +1426,7 @@ impl SpaceRegistryBounds {
             segment_index_bytes: nonzero_usize(self.segment_index_bytes_per_slot),
             read_keys: NonZeroUsize::new(self.read_keys_per_slot).unwrap_or(NonZeroUsize::MIN),
             warm_vector_rows: warm_vector_rows(self.slot_cache_bytes),
+            statement_vector_bytes: statement_vector_bytes(self.slot_cache_bytes),
         }
     }
 
@@ -1387,6 +1454,7 @@ pub struct SlotStoreBounds {
     segment_index_bytes: NonZeroUsize,
     read_keys: NonZeroUsize,
     warm_vector_rows: NonZeroUsize,
+    statement_vector_bytes: u64,
 }
 
 impl SlotStoreBounds {
@@ -1443,6 +1511,18 @@ impl SlotStoreBounds {
     pub fn warm_vector_bytes(&self) -> u64 {
         warm_vector_bytes(self.warm_vector_rows)
     }
+
+    /// Bytes budgeted for the space's resident statement vectors.
+    #[must_use]
+    pub fn statement_vector_bytes(&self) -> u64 {
+        self.statement_vector_bytes
+    }
+
+    /// Row limit for the space's statement vectors at the given width.
+    #[must_use]
+    pub fn statement_vector_rows(&self, width: u16) -> NonZeroUsize {
+        statement_vector_rows(self.statement_vector_bytes, width)
+    }
 }
 
 fn warm_vector_bytes(rows: NonZeroUsize) -> u64 {
@@ -1459,6 +1539,28 @@ fn warm_vector_rows(slot_cache_bytes: u64) -> NonZeroUsize {
     let rows = usize::try_from(rows)
         .unwrap_or(usize::MAX)
         .clamp(MIN_WARM_VECTOR_ROWS, MAX_WARM_VECTOR_ROWS);
+    NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
+}
+
+/// Heap bytes charged to one quantized statement vector row at the given width.
+#[must_use]
+pub fn statement_vector_row_bytes(width: u16) -> u64 {
+    u64::from(width) + STATEMENT_VECTOR_ROW_OVERHEAD_BYTES
+}
+
+/// Bytes budgeted for resident statement vectors in one slot.
+#[must_use]
+pub fn statement_vector_bytes(slot_cache_bytes: u64) -> u64 {
+    slot_cache_bytes / STATEMENT_VECTOR_SLOT_DIVISOR
+}
+
+/// Statement vector row limit for the budget and quantized width.
+#[must_use]
+pub fn statement_vector_rows(bytes: u64, width: u16) -> NonZeroUsize {
+    let rows = bytes / statement_vector_row_bytes(width);
+    let rows = usize::try_from(rows)
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_STATEMENT_VECTOR_ROWS, MAX_STATEMENT_VECTOR_ROWS);
     NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
 }
 
@@ -1632,6 +1734,75 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn statement_vector_rows_clamp_to_bounds() {
+        for (width, row_bytes) in [(64, 108), (256, 300), (1024, 1068)] {
+            assert_eq!(statement_vector_row_bytes(width), row_bytes);
+            let bytes = statement_vector_bytes(8 * MIB);
+            assert_eq!(bytes, 4 * MIB);
+            assert_eq!(
+                statement_vector_rows(bytes, width).get() as u64,
+                bytes / row_bytes
+            );
+            assert_eq!(
+                statement_vector_rows(0, width).get(),
+                MIN_STATEMENT_VECTOR_ROWS
+            );
+            assert_eq!(
+                statement_vector_rows(u64::MAX, width).get(),
+                MAX_STATEMENT_VECTOR_ROWS
+            );
+        }
+        assert_eq!(statement_vector_bytes(u64::MAX), u64::MAX / 2);
+        assert_eq!(
+            statement_vector_row_bytes(u16::MAX),
+            u64::from(u16::MAX) + 44
+        );
+    }
+
+    #[test]
+    fn statement_vector_headroom_at_four_shares() {
+        for share in [GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+            let mut input = probe(share * 8, 2, 1);
+            input.space_records_cache_share_bytes = Some(share);
+            input.metadata_cache_share_bytes = Some(share * 8);
+            let machine = resolve(&input, &Overrides::default());
+            let slot = space_registry_bounds(&machine, machine.requests_per_shard);
+            let old_fixed = MIN_METADATA_PAGE_CACHE_BYTES
+                + slot.slot_cache_bytes() * machine.blocking_pool_width as u64
+                + machine.stats_rebuild_scan_cache_bytes_per_store
+                    * machine.stats_rebuild_scans_per_shard as u64
+                + (slot.slot_charge_bytes() + slot.slot_store().warm_vector_bytes())
+                    * slot.max_resident() as u64
+                + machine.space_graph_cache_bytes_per_store
+                + machine.llm_page_cache_bytes
+                + machine.text_writer_heap_bytes * machine.text_writers_per_shard as u64;
+            let available = share * 8
+                - machine.derivation_budget_bytes
+                - input.embedding_cache_bytes
+                - API_KEYS_CACHE_BYTES
+                - ERASURE_RECEIPTS_CACHE_BYTES;
+            let old_headroom = available.checked_sub(old_fixed).unwrap();
+            let charge = slot.slot_store().statement_vector_bytes() * slot.max_resident() as u64
+                + StatementVectorBounds::for_machine(&machine).window_bytes();
+            let metadata_headroom = share * 8
+                - API_KEYS_CACHE_BYTES
+                - ERASURE_RECEIPTS_CACHE_BYTES
+                - MIN_METADATA_PAGE_CACHE_BYTES
+                - slot.slot_cache_bytes()
+                    * (slot.max_resident() + machine.blocking_pool_width) as u64
+                - machine.stats_rebuild_scan_cache_bytes_per_store
+                    * machine.stats_rebuild_scans_per_shard as u64;
+            assert!(metadata_headroom >= old_headroom, "share {share}");
+            let new_headroom = machine.shard_metadata_cache_bytes_per_store
+                - MIN_METADATA_PAGE_CACHE_BYTES
+                + machine.open_namespace_stores_per_shard as u64
+                    * (MIN_METADATA_PAGE_CACHE_BYTES + AIDS_CACHE_BYTES + CREDENTIALS_CACHE_BYTES);
+            assert!(new_headroom > 0, "share {share}");
+            assert_eq!(old_headroom - new_headroom, charge, "share {share}");
+        }
+    }
 
     #[test]
     fn a_small_container_and_a_large_host_resolve_to_different_tables() {

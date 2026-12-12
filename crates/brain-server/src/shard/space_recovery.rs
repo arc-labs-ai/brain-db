@@ -48,9 +48,11 @@ use brain_core::bounds::SlotStoreBounds;
 use brain_core::{NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    abort_space_retirement, check_space_entity_vectors, check_space_link, commit_space_claim,
-    commit_space_derivations, commit_space_entity_vectors, commit_space_link,
-    read_space_claim_receipt, read_space_derivation_receipt, read_space_encode_receipt,
+    abort_space_retirement, check_space_entity_vectors, check_space_link,
+    check_space_statement_vectors, commit_space_claim, commit_space_derivations,
+    commit_space_entity_vectors, commit_space_link, commit_space_statement_vectors,
+    open_derived_vectors, read_space_claim_receipt, read_space_derivation_receipt,
+    read_space_encode_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
     space_edit::{commit_space_edit, read_space_edit_receipt, SpaceEditError},
@@ -62,15 +64,15 @@ use brain_metadata::{
         extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
         statement::OpenStatementRows,
     },
-    DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationKeyState, GenerationReadKeys,
-    GenerationRootKeys, LexicalIndexing, MentionKeyError, MetadataDb, PlacementState,
-    PredicateOpError, PublishedSpaceRecords, RelationOpError, RelationTypeOpError,
-    SealedSpaceEntityVectors, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
-    SpaceDerivationError, SpaceEncodeReceipt, SpaceEntityVectorsCorruption,
-    SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption,
-    SpaceLinkError, SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent,
-    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
-    SubjectDataKeys, SubjectKeyState, SubjectSweep,
+    DerivationOrigin, DerivedVectorRecord, EntityOpError, ExtractionQueueError, GenerationKeyState,
+    GenerationReadKeys, GenerationRootKeys, LexicalIndexing, MentionKeyError, MetadataDb,
+    PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError, RelationTypeOpError,
+    SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation, SpaceDerivationError,
+    SpaceEncodeReceipt, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
+    SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption, SpaceLinkError,
+    SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent, SpaceRepairJournal,
+    SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError, SubjectDataKeys,
+    SubjectKeyState, SubjectSweep,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
@@ -1358,14 +1360,9 @@ impl ReplayGeneration {
         Ok(())
     }
 
-    /// Opens the record under this generation's entity keys and applies it at
-    /// its LSN, sealing its vectors into the held generation's frames; a
-    /// record already applied writes nothing. An entry sealed under a
-    /// destroyed key opens with no vector and settles storing none, as the
-    /// live lane settles it once the key is gone; answers how many of those
-    /// belong to a subject custody cites as erased in this generation. Under
-    /// a pending repair the record must already be applied at this LSN with
-    /// the same body, and nothing is written.
+    /// Applies a derived vector record under this generation's keys at its
+    /// synced LSN. A pending repair requires a matching receipt at that LSN.
+    /// Returns the number of entity entries whose subject keys were erased.
     fn apply_entity_vectors(
         &mut self,
         lsn: Lsn,
@@ -1388,7 +1385,7 @@ impl ReplayGeneration {
         let Some(keys) = self.entity_keys.as_ref() else {
             return Err(scope("generation entity keys are not open"));
         };
-        let sealed = SealedSpaceEntityVectors::open(
+        let record = open_derived_vectors(
             identity,
             self.namespace,
             record.batch(),
@@ -1397,35 +1394,65 @@ impl ReplayGeneration {
             keys,
         )
         .map_err(refused)?;
-        if self.verify_through.is_some() {
-            let txn = self.db.write_txn().map_err(unavailable)?;
-            let checked = check_space_entity_vectors(&txn, &sealed, keys).map_err(refused)?;
-            drop(txn);
-            return match checked.outcome() {
-                SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => Ok(0),
-                _ => Err(unproven("entity vector", identity, lsn)),
-            };
+        match record {
+            DerivedVectorRecord::Entities(sealed) => {
+                if self.verify_through.is_some() {
+                    let txn = self.db.write_txn().map_err(unavailable)?;
+                    let checked =
+                        check_space_entity_vectors(&txn, &sealed, keys).map_err(refused)?;
+                    drop(txn);
+                    return match checked.outcome() {
+                        SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => {
+                            Ok(0)
+                        }
+                        _ => Err(unproven("entity vector", identity, lsn)),
+                    };
+                }
+                let erased = sealed
+                    .record()
+                    .entries()
+                    .iter()
+                    .filter(|entry| {
+                        entry.vector().is_none() && subject_erased(keys, entry.sealed_under())
+                    })
+                    .count() as u64;
+                if erased > 0 {
+                    debug!(
+                        wal_lsn = lsn.raw(),
+                        generation = %identity.generation(),
+                        entries = erased,
+                        "space replay settled entity vectors of an erased subject without a vector"
+                    );
+                }
+                let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
+                let txn = self.db.write_txn().map_err(unavailable)?;
+                self.pin
+                    .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+                commit_space_entity_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
+                Ok(erased)
+            }
+            DerivedVectorRecord::Statements(sealed) => {
+                if self.verify_through.is_some() {
+                    let txn = self.db.write_txn().map_err(unavailable)?;
+                    let checked =
+                        check_space_statement_vectors(&txn, &sealed, keys).map_err(refused)?;
+                    drop(txn);
+                    return match checked.outcome() {
+                        SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => {
+                            Ok(0)
+                        }
+                        _ => Err(unproven("statement vector", identity, lsn)),
+                    };
+                }
+                let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
+                let txn = self.db.write_txn().map_err(unavailable)?;
+                self.pin
+                    .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+                commit_space_statement_vectors(txn, &sealed, keys, &frames, lsn)
+                    .map_err(refused)?;
+                Ok(0)
+            }
         }
-        let erased = sealed
-            .record()
-            .entries()
-            .iter()
-            .filter(|entry| entry.vector().is_none() && subject_erased(keys, entry.sealed_under()))
-            .count() as u64;
-        if erased > 0 {
-            debug!(
-                wal_lsn = lsn.raw(),
-                generation = %identity.generation(),
-                entries = erased,
-                "space replay settled entity vectors of an erased subject without a vector"
-            );
-        }
-        let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
-        let txn = self.db.write_txn().map_err(unavailable)?;
-        self.pin
-            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        commit_space_entity_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
-        Ok(erased)
     }
 
     /// Applies one transaction; answers 1 when it is left out because its

@@ -39,6 +39,7 @@ mod space_derivation;
 pub mod space_entity_index;
 pub mod space_graph_warm;
 pub mod space_link;
+pub mod space_statement_vectors;
 pub mod stale_extraction_detector;
 pub mod statement_reclaim;
 pub mod supersession_sweeper;

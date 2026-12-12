@@ -80,6 +80,8 @@ pub fn stub_dispatcher() -> Arc<dyn Dispatcher> {
 /// vector, one axis per text hash.
 const UNKEYED_AXES: std::ops::Range<usize> = (VECTOR_DIM / 2)..VECTOR_DIM;
 
+type TextMatcher = fn(&str) -> bool;
+
 /// A deterministic embedder for wire tests: each text embeds as the unit
 /// vector of one axis, chosen by the first keyword of its table that the text
 /// contains (case-insensitive), or by a hash of the whole text when it
@@ -93,7 +95,8 @@ pub struct KeywordDispatcher {
     keywords: Vec<(&'static str, usize)>,
     fingerprint: Mutex<[u8; 16]>,
     failing: Mutex<Failing>,
-    embedded: Mutex<Vec<String>>,
+    embedded: Mutex<Vec<Vec<String>>>,
+    hold: tokio::sync::watch::Sender<Option<TextMatcher>>,
 }
 
 /// Which embed calls fail.
@@ -117,6 +120,7 @@ impl KeywordDispatcher {
             fingerprint: Mutex::new(fingerprint),
             failing: Mutex::new(Failing::None),
             embedded: Mutex::new(Vec::new()),
+            hold: tokio::sync::watch::Sender::new(None),
         })
     }
 
@@ -139,7 +143,30 @@ impl KeywordDispatcher {
 
     /// Every text embedded so far, in call order, failed calls included.
     pub fn embedded(&self) -> Vec<String> {
-        self.embedded.lock().expect("embedded lock").clone()
+        self.embedded
+            .lock()
+            .expect("embedded lock")
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    pub fn hold_matching(&self, matcher: fn(&str) -> bool) {
+        self.hold.send_replace(Some(matcher));
+    }
+
+    pub fn release(&self) {
+        self.hold.send_replace(None);
+    }
+
+    pub fn calls_matching(&self, matcher: fn(&str) -> bool) -> usize {
+        self.embedded
+            .lock()
+            .expect("embedded lock")
+            .iter()
+            .filter(|call| call.iter().any(|text| matcher(text)))
+            .count()
     }
 
     /// The unit vector `text` embeds as.
@@ -163,11 +190,20 @@ impl KeywordDispatcher {
         vector
     }
 
-    fn answer(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, brain_embed::EmbedError> {
+    async fn answer(
+        &self,
+        texts: &[&str],
+    ) -> Result<Vec<[f32; VECTOR_DIM]>, brain_embed::EmbedError> {
+        let mut hold = self.hold.subscribe();
         self.embedded
             .lock()
             .expect("embedded lock")
-            .extend(texts.iter().map(|text| (*text).to_owned()));
+            .push(texts.iter().map(|text| (*text).to_owned()).collect());
+        hold.wait_for(|matcher| {
+            !matcher.is_some_and(|matcher| texts.iter().any(|text| matcher(text)))
+        })
+        .await
+        .expect("dispatcher owns the hold gate");
         let fails = match &*self.failing.lock().expect("failing lock") {
             Failing::None => false,
             Failing::All => true,
@@ -185,10 +221,14 @@ impl KeywordDispatcher {
 
 impl Dispatcher for KeywordDispatcher {
     fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
-        Box::pin(async move { self.answer(&[text]).map(|mut vectors| vectors.remove(0)) })
+        Box::pin(async move {
+            self.answer(&[text])
+                .await
+                .map(|mut vectors| vectors.remove(0))
+        })
     }
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        Box::pin(async move { self.answer(texts) })
+        Box::pin(async move { self.answer(texts).await })
     }
     fn query_prefix(&self) -> &str {
         ""
@@ -430,6 +470,50 @@ pub async fn start_with_real_keystore_and_classifier(
         ShardSpawnConfig::from_config(&cfg, deps)
             .expect("the configuration resolves a shard")
             .with_generation_custody(Some(sources.clone()))
+    })
+    .await
+}
+
+/// Boot one shard with the statement-vector deployment enabled by default.
+pub async fn start_with_statement_vectors(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: impl Fn(&mut config::Config),
+) -> Server {
+    let sources = real_key_sources(data_dir);
+    let mut cfg = config::Config::for_tests();
+    cfg.storage.data_dir = data_dir.to_path_buf();
+    cfg.rerank.enabled = false;
+    let config::EmbedderConfig::Openai(embedder) = &mut cfg.embedder;
+    embedder.prefix_truncation = true;
+    configure(&mut cfg);
+    let machine = brain_core::bounds::active();
+    let deployment =
+        config::StatementVectorDeployment::resolve(&cfg.embedder, &cfg.statement_vectors, machine);
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |_| {
+        let deps = brain_server::shard::ShardDeps::new(
+            dispatcher.clone(),
+            Arc::new(brain_embed::CueCache::disabled()),
+            None,
+            None,
+            Some(sources.clone() as Arc<dyn brain_planner::executor::context::NamespaceKeySources>),
+            brain_server::shard::ShardClassifier::default(),
+        );
+        let spawn = ShardSpawnConfig::from_config(&cfg, deps)
+            .expect("the configuration resolves a shard")
+            .with_generation_custody(Some(sources.clone()));
+        let max_resident = brain_core::bounds::space_registry_bounds(
+            machine,
+            brain_server::shard::requests_in_flight_for(&spawn),
+        )
+        .max_resident();
+        spawn.with_statement_vector_deployment(
+            &deployment,
+            Vec::new(),
+            Vec::new(),
+            cfg.hnsw.pending_capacity.get(),
+            max_resident,
+        )
     })
     .await
 }

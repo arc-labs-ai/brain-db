@@ -60,6 +60,7 @@ mod space_repair_journal;
 mod space_retirement;
 pub mod space_schema;
 mod space_session_index;
+mod space_statement_vectors;
 pub mod space_stats;
 #[cfg(target_os = "linux")]
 mod space_subject_erasure;
@@ -274,6 +275,14 @@ pub use space_entity_vectors::{
     SpaceEntityVectorsError, SpaceEntityVectorsInvalid, SpaceEntityVectorsOutcome,
     SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS, MAX_ENTITY_VECTORS_PER_RECORD,
 };
+pub use space_entity_vectors::{
+    check_space_statement_vectors, commit_space_statement_vectors, open_derived_vectors,
+    statement_vector_placements, statement_vector_pointer, statement_vector_pointer_relocate,
+    statement_vector_rows, DerivedVectorRecord, SealedSpaceStatementVectors, SpaceStatementVectors,
+    SpaceStatementVectorsApplied, StatementFrameRows, StatementVectorEntry, StatementVectorPage,
+    StatementVectorPlacement, StatementVectorPlacements, StatementVectorSettlement,
+    StatementVectorWarmRow, STATEMENT_BODY_TAG, STATEMENT_VECTOR_FRAME_CLASS,
+};
 pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
@@ -304,6 +313,12 @@ pub use space_retirement::{
     SpaceRetirementError,
 };
 pub use space_session_index::{select_session_forget, session_memories_first_n};
+pub use space_statement_vectors::{
+    materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,
+    statement_embed_token, statement_vector_count, statement_vector_revision,
+    statement_vector_revision_bump, StatementEmbedCandidate, StatementEmbedInput,
+    StatementEmbedRequest, StatementVectorMaintainer, StatementVectorPointer,
+};
 #[cfg(target_os = "linux")]
 pub use space_subject_erasure::{
     space_subject_sweep, GenerationSubjectErased, SpaceSubjectErasureError, SubjectSweep,

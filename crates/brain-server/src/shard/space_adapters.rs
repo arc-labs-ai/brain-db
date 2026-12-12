@@ -9,7 +9,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, StatementId};
 use brain_metadata::{SpaceLinkApplied, SpaceLinkPolicy};
 use brain_ops::{NativeSpaceRead, OpError, OpsContext, RequestCaller};
 use brain_planner::executor::PlannedSpaceLinks;
@@ -18,6 +18,9 @@ use brain_workers::workers::space_entity_index::{
     EntityEmbedLoad, EntityVector, SpaceEntityIndexPort,
 };
 use brain_workers::workers::space_link::LinkCommit;
+use brain_workers::workers::space_statement_vectors::{
+    EmbeddedStatement, SpaceStatementVectorPort, StatementEmbedLoad,
+};
 use brain_workers::workers::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use brain_workers::{LinkSettled, SpaceLinkPort, SpaceLinkProposal};
 
@@ -153,6 +156,61 @@ impl SpaceEntityIndexPort for SpaceEntityIndexAdapter {
         vectors: Vec<EntityVector>,
     ) -> PortFuture<'_, usize> {
         Box::pin(Arc::clone(&self.owner).store_entity_vectors(target, model_fp, vectors))
+    }
+}
+
+/// The statement-vector worker's port onto this shard's spaces.
+pub struct SpaceStatementVectorAdapter {
+    owner: Arc<SpaceOperations>,
+}
+
+impl SpaceStatementVectorAdapter {
+    /// Connects the statement-vector worker to the shard's space operations.
+    pub fn new(owner: Arc<SpaceOperations>) -> Self {
+        Self { owner }
+    }
+}
+
+impl SpaceStatementVectorPort for SpaceStatementVectorAdapter {
+    /// Lists up to `limit` spaces with pending statement vector work.
+    fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
+        Box::pin(Arc::clone(&self.owner).statement_vector_targets(limit))
+    }
+
+    /// Loads up to `limit` queued statement rows for the target.
+    fn load(
+        &self,
+        target: SpaceDerivationTarget,
+        limit: NonZeroUsize,
+    ) -> PortFuture<'_, StatementEmbedLoad> {
+        Box::pin(Arc::clone(&self.owner).statement_embed_load(target, limit))
+    }
+
+    /// Commits a batch and returns the number of vectors stored.
+    fn commit(
+        &self,
+        target: SpaceDerivationTarget,
+        model_fp: [u8; 16],
+        vectors: Vec<EmbeddedStatement>,
+        withdrawn: Vec<(StatementId, u64)>,
+    ) -> PortFuture<'_, usize> {
+        Box::pin(
+            Arc::clone(&self.owner).store_statement_vectors(target, model_fp, vectors, withdrawn),
+        )
+    }
+
+    /// Lists up to `limit` spaces that need their resident statement vectors warmed.
+    fn warm_requests(&self, limit: NonZeroUsize) -> Vec<SpaceDerivationTarget> {
+        self.owner
+            .statement_warm_requests(limit)
+            .into_iter()
+            .map(|key| SpaceDerivationTarget::new(key.namespace(), key.space()))
+            .collect()
+    }
+
+    /// Warms the target's resident statement vectors.
+    fn warm(&self, target: SpaceDerivationTarget) -> PortFuture<'_, ()> {
+        Box::pin(Arc::clone(&self.owner).warm_statement_vectors(target))
     }
 }
 

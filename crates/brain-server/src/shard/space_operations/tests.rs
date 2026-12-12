@@ -3780,6 +3780,7 @@ mod derived_reads;
 mod isolation;
 mod retire;
 mod session_delete;
+mod statement_vectors;
 mod subject_erase;
 
 mod derivation {
@@ -3832,7 +3833,7 @@ mod derivation {
             .unwrap()
     }
 
-    async fn concept_type(owner: &Arc<SpaceOperations>, caller: &RequestCaller) -> u32 {
+    pub async fn concept_type(owner: &Arc<SpaceOperations>, caller: &RequestCaller) -> u32 {
         let ResponseBody::EntityTypeList(types) = read(
             owner,
             caller,

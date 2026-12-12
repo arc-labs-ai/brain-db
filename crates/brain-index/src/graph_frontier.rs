@@ -167,7 +167,7 @@ impl Xorshift {
         Self(seed)
     }
 
-    pub fn next(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -460,7 +460,9 @@ mod tests {
     #[test]
     fn random_discoveries_preserve_the_lowest_distinct_candidates() {
         let mut random = Xorshift::new(0x4d59_5df4_d0f3_3173);
-        let discoveries: Vec<_> = (0..200).map(|_| key((random.next() % 32) as u8)).collect();
+        let discoveries: Vec<_> = (0..200)
+            .map(|_| key((random.next_u64() % 32) as u8))
+            .collect();
         let expected: BTreeSet<_> = discoveries
             .iter()
             .copied()

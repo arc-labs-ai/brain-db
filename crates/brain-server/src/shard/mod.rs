@@ -92,7 +92,8 @@ pub use cpu_profile::{ActiveCpuProfile, CpuProfile, CpuProfileError, PendingCpuP
 pub use rebuild::RebuildTarget;
 pub use space_operations::{
     KeyDestruction, RegistrySample, SpaceRequeueOutcome, SpaceRequeueReport,
-    SpaceSubjectEraseOutcome, SpaceSubjectErasure,
+    SpaceSubjectEraseOutcome, SpaceSubjectErasure, StatementVectorDirectory,
+    StatementVectorSettings, StatementVectorShard,
 };
 
 use std::cell::{Cell, RefCell};
@@ -786,6 +787,7 @@ pub struct ShardSpawnConfig {
     /// Maximum number of occupied or reserved slots in the memory index's pending tier.
     pending_capacity: PendingCapacity,
     statement_maintainers: Option<Arc<brain_metadata::StatementMaintainers>>,
+    statement_vectors: Option<Arc<StatementVectorShard>>,
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
     maintenance_worker_configs: [(WorkerKind, WorkerConfig); 10],
@@ -1278,6 +1280,36 @@ impl ShardSpawnConfig {
     }
 
     #[must_use]
+    pub fn with_statement_vector_deployment(
+        mut self,
+        deployment: &crate::config::StatementVectorDeployment,
+        mut base_transactional: Vec<Arc<dyn brain_metadata::StatementIndexMaintainer>>,
+        mut base_resident: Vec<Arc<dyn brain_metadata::ResidentStatementIndexMaintainer>>,
+        change_limit: usize,
+        max_resident: usize,
+    ) -> Self {
+        self.statement_vectors = if deployment.enabled() {
+            let settings = StatementVectorSettings::new(
+                deployment.width(),
+                deployment.batch_size(),
+                deployment.permits(),
+            )
+            .expect("validated at config load");
+            let directory = Arc::new(StatementVectorDirectory::new(max_resident));
+            base_transactional.push(Arc::new(brain_metadata::StatementVectorMaintainer));
+            base_resident.push(directory.clone());
+            Some(Arc::new(StatementVectorShard::new(directory, settings)))
+        } else {
+            None
+        };
+        self.with_statement_maintainers(Arc::new(brain_metadata::StatementMaintainers::new(
+            base_transactional,
+            base_resident,
+            change_limit,
+        )))
+    }
+
+    #[must_use]
     pub fn with_telemetry_switches(
         mut self,
         switches: Arc<brain_telemetry::TelemetrySwitches>,
@@ -1361,6 +1393,7 @@ impl ShardSpawnConfig {
             key_sources: None,
             generation_custody: None,
             statement_maintainers: None,
+            statement_vectors: None,
             space_link_policy: crate::config::WorkersConfig::default()
                 .space_link_policy()
                 .expect("the default edge sections form a space link policy"),
@@ -1539,6 +1572,7 @@ impl ShardSpawnConfig {
             key_sources: deps.key_sources,
             generation_custody: None,
             statement_maintainers: None,
+            statement_vectors: None,
             space_link_policy: cfg.workers.space_link_policy()?,
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
@@ -3262,6 +3296,7 @@ struct Shard {
     /// memory's text on disk and keyword-searchable.
     memory_text_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
     statement_text_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
+    statement_vector_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
     /// The per-space lexical index registry. The hot rebuild releases each
     /// rebuilt space from it; the retriever reads from it and opens the
     /// rebuilt indexes on that space's next query, so one space's rebuild
@@ -5832,6 +5867,7 @@ fn spawn_shard_with_bounds(
             // lexical indexes before the executor drops pending tasks.
             let mut __memory_text_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
             let mut __statement_text_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
+            let mut __statement_vector_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
             // Control-plane senders for the hot tantivy rebuild.
             let mut __memory_text_control: Option<
                 flume::Sender<brain_ops::index::text_indexer::IndexerControl>,
@@ -5953,7 +5989,8 @@ fn spawn_shard_with_bounds(
                 Some(
                     Arc::clone(&quarantine) as Arc<dyn brain_planner::executor::context::StoreGate>
                 ),
-            );
+            )
+            .map(|operations| operations.with_statement_vectors(cfg.statement_vectors.clone()));
             let space_operations = match space_operations {
                 Ok(space_operations) => space_operations,
                 Err(error) => {
@@ -6743,6 +6780,33 @@ fn spawn_shard_with_bounds(
                     .expect("register ExtractorWorker");
             }
 
+            if let Some(settings) = space_operations.statement_vector_settings() {
+                if let Some(queue) = scheduler.worker_task_queue() {
+                    let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+                    let task =
+                        brain_workers::workers::space_statement_vectors::StatementVectorTask::new(
+                            Rc::new(space_adapters::SpaceStatementVectorAdapter::new(
+                                Arc::clone(&space_operations),
+                            )),
+                            ops.clone(),
+                            settings.batch_size(),
+                            settings.permits(),
+                        );
+                    let handle = glommio::spawn_local_into(
+                        task.run(stop_rx, space_operations.statement_vector_input())
+                            .in_current_span(),
+                        queue,
+                    )
+                    .expect("worker task queue accepts the statement vector task");
+                    __statement_vector_task = Some((stop_tx, handle));
+                } else {
+                    warn!(
+                        reason = "no worker task queue",
+                        "statement vector task not spawned"
+                    );
+                }
+            }
+
             // Register the CausalEdgeWorker when its channel
             // was created above. The worker drains the extractor's
             // post-commit channel, walks the cause/effect mapping, and
@@ -6808,6 +6872,7 @@ fn spawn_shard_with_bounds(
                 wal_drain_task: Some(__wal_drain_task),
                 memory_text_task: __memory_text_task,
                 statement_text_task: __statement_text_task,
+                statement_vector_task: __statement_vector_task,
                 lexical_indexes: lexical_indexes_for_shard,
                 shard_root: shard_root_for_closure.clone(),
                 memory_text_control: __memory_text_control,
@@ -7923,7 +7988,7 @@ async fn shard_main_loop(
         }
     }
 
-    // Flush the lexical indexes before anything else is torn down.
+    // Flush the lexical indexes and stop statement embedding before tearing down the WAL.
     //
     // These are JOINED, not cancelled: their final `commit()` is durable
     // work, and a Glommio executor drops still-pending tasks once this
@@ -7941,6 +8006,7 @@ async fn shard_main_loop(
     for (label, slot) in [
         ("memory_text", shard.memory_text_task.take()),
         ("statement_text", shard.statement_text_task.take()),
+        ("statement_vector", shard.statement_vector_task.take()),
     ] {
         let Some((stop, task)) = slot else {
             continue;
@@ -7954,7 +8020,12 @@ async fn shard_main_loop(
         })
         .await
         .is_ok();
-        if !flushed {
+        if !flushed && label == "statement_vector" {
+            error!(
+                timeout_ms = LEXICAL_FLUSH_TIMEOUT.as_millis() as u64,
+                "statement vector task did not stop"
+            );
+        } else if !flushed {
             error!(
                 indexer = label,
                 timeout_ms = LEXICAL_FLUSH_TIMEOUT.as_millis() as u64,

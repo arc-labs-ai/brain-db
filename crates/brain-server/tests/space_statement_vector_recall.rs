@@ -1,0 +1,568 @@
+#![cfg(target_os = "linux")]
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use brain_core::bounds::{active, space_registry_bounds};
+use brain_core::{StatementId, VECTOR_DIM};
+use brain_metadata::{statement_vector_count, SpaceWork};
+use brain_planner::executor::{
+    quantize, reduce, statement_vector_cue, ResidentStatementVectors, StatementSetState,
+    StatementVectorAdmission, StatementVectorRow, StatementVectorWidth, StatementWarmStep,
+};
+use brain_protocol::codec::opcode::Opcode;
+use brain_protocol::connection::handshake::{
+    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
+};
+use brain_protocol::{
+    EvidenceRefWire, Frame, RecallRequest, RecallResponseFrame, RecallScopeWire, RequestBody,
+    ResponseBody, RetrieverNameWire, StatementCreateRequest, StatementKindWire,
+    StatementObjectWire, StatementRetractRequest, StatementValueWire,
+};
+use brain_server::config;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
+
+mod support_derived;
+mod support_harness;
+
+use support_derived::{
+    active_records, memory_bytes, open_copy, read_one_frame, wait_hint_cleared, Client, Space,
+    Subscription, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL,
+};
+use support_harness::{start_with_statement_vectors, KeywordDispatcher, Server};
+
+const SPACE: Space = Space::new("tenant_statement_vector_recall", "claims");
+const SUBJECT: &str = "reader";
+const ENTITY: &str = "A. Johnson";
+const MODEL: [u8; 16] = [0xE3; 16];
+const VALUE: &str = "relic";
+const CUE: &str = "artifact";
+const MEMORY: &str = "A. Johnson met B. Smith on 2024-03-01.";
+const ALLOWANCE: u64 = 7;
+
+static HARNESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Default)]
+struct WarmCounts {
+    turns: AtomicUsize,
+    warmed: AtomicUsize,
+}
+
+struct WarmTurns(Arc<WarmCounts>);
+
+impl<S: Subscriber> Layer<S> for WarmTurns {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if event.metadata().target() == "brain_workers::workers::space_statement_vectors" {
+            event.record(&mut WarmCount(&self.0));
+        }
+    }
+}
+
+struct WarmCount<'a>(&'a WarmCounts);
+
+impl Visit for WarmCount<'_> {
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+
+    fn record_u64(&mut self, field: &Field, count: u64) {
+        if field.name() == "warmed" {
+            self.0.warmed.fetch_add(count as usize, Ordering::Relaxed);
+            self.0.turns.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+struct Fixture {
+    data: TempDir,
+    copies: TempDir,
+    dispatcher: Arc<KeywordDispatcher>,
+    width: u16,
+}
+
+impl Fixture {
+    fn new(width: u16) -> Self {
+        support_harness::install_multi_namespace_bounds();
+        Self {
+            data: tempfile::tempdir().expect("isolated real-keystore data"),
+            copies: tempfile::tempdir().expect("store copies"),
+            dispatcher: KeywordDispatcher::new(
+                &[
+                    (VALUE, 1),
+                    (CUE, 1),
+                    ("jasper", 2),
+                    ("gemstone", 2),
+                    ("baseline", 3),
+                ],
+                MODEL,
+            ),
+            width,
+        }
+    }
+
+    async fn boot(&self) -> (Server, Client) {
+        let server =
+            start_with_statement_vectors(self.data.path(), self.dispatcher.clone(), |cfg| {
+                cfg.statement_vectors.width = self.width;
+                cfg.retrieval.query_embed_hedge_ms = 0;
+                cfg.workers.extractor.interval_ms = 50;
+            })
+            .await;
+        let client = Client::connect(&server, &[SPACE.namespace]).await;
+        (server, client)
+    }
+
+    async fn create_space(&self) -> (Server, Client, [u8; 16], u128) {
+        let (server, mut client) = self.boot().await;
+        client.create_space(SPACE, SUBJECT).await;
+        let mut events = Subscription::open(&server, SPACE).await;
+        let evidence = client.encode(SPACE, SUBJECT, MEMORY).await.memory_id;
+        events.wait_for_extraction(&[evidence]).await;
+        let (entity, _) = client.extracted_entity(SPACE, ENTITY).await;
+        wait_hint_cleared(
+            self.data.path(),
+            SPACE.namespace,
+            SPACE.id(),
+            SpaceWork::EntityVectors,
+            self.copies.path(),
+        )
+        .await;
+        (server, client, entity, evidence)
+    }
+
+    async fn wait_for_vectors(&self, expected: usize) {
+        wait_hint_cleared(
+            self.data.path(),
+            SPACE.namespace,
+            SPACE.id(),
+            SpaceWork::StatementVectors,
+            self.copies.path(),
+        )
+        .await;
+        let (_, records) = active_records(self.data.path(), SPACE, Some(self.copies.path()));
+        let db = open_copy(&records, self.copies.path()).expect("copy generation records");
+        let txn = db.read_txn().expect("read copied generation records");
+        assert_eq!(
+            statement_vector_count(&txn).expect("count durable statement vectors"),
+            expected as u64
+        );
+    }
+}
+
+fn claim(entity: [u8; 16], memory: u128, value: &str) -> StatementCreateRequest {
+    StatementCreateRequest {
+        kind: StatementKindWire::Fact,
+        subject: entity,
+        predicate: "app:collects".into(),
+        object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
+        confidence: 0.9,
+        evidence: EvidenceRefWire::Inline(vec![memory_bytes(memory)]),
+        extractor_id: 0,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        event_at_unix_nanos: 0,
+        schema_version: 0,
+        session_id: 0,
+        act_as: SPACE.act_as(SUBJECT),
+    }
+}
+
+async fn create(client: &mut Client, claim: StatementCreateRequest) -> [u8; 16] {
+    let (_, body) = client.call(RequestBody::StatementCreate(claim)).await;
+    let ResponseBody::StatementCreate(created) = body else {
+        panic!("STATEMENT_CREATE failed: {body:?}");
+    };
+    created.statement_id
+}
+
+async fn retract(server: &Server, id: [u8; 16]) {
+    use brain_metadata::api_keys::bits;
+
+    let mut stream = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect currency editor");
+    let hello = RequestBody::Hello(HelloPayload {
+        client_id: "statement-vector-currency-editor".into(),
+        supported_versions: vec![brain_protocol::VERSION],
+        capabilities: HelloCapabilities {
+            streaming: false,
+            compression_zstd: false,
+            server_push: false,
+        },
+        client_connection_token: None,
+    });
+    let auth = RequestBody::Auth(AuthPayload {
+        method: AuthMethod::Token,
+        credentials: AuthCredentials::Token(server.mint(
+            SPACE.namespace,
+            SPACE.id(),
+            bits::FULL | bits::RESOLVE,
+        )),
+    });
+    for (request, expected) in [(hello, Opcode::Welcome), (auth, Opcode::AuthOk)] {
+        let frame = Frame::new(request.opcode().as_u16(), FLAG_EOS, 0, request.encode());
+        stream
+            .write_all(&frame.encode())
+            .await
+            .expect("send handshake");
+        assert_eq!(
+            read_one_frame(&mut stream).await.header.opcode_u16(),
+            expected.as_u16()
+        );
+    }
+    let request = RequestBody::StatementRetract(StatementRetractRequest {
+        statement_id: id,
+        reason: brain_core::TombstoneReason::UserRequest as u8,
+        reason_message: "entered in error".into(),
+        act_as: None,
+    });
+    let frame = Frame::new(
+        request.opcode().as_u16(),
+        FLAG_EOS,
+        1,
+        support_harness::operation_payload(&request, None),
+    );
+    stream
+        .write_all(&frame.encode())
+        .await
+        .expect("send retraction");
+    let reply = read_one_frame(&mut stream).await;
+    let opcode = Opcode::from_u16(reply.header.opcode_u16()).expect("known response opcode");
+    let answer = ResponseBody::decode(opcode, support_harness::operation_response(&reply.payload))
+        .expect("decode retraction response");
+    assert!(
+        matches!(answer, ResponseBody::StatementRetract(_)),
+        "{answer:?}"
+    );
+}
+
+async fn recall(client: &mut Client, cue: &str, subject_name: &str) -> RecallResponseFrame {
+    let request = RecallRequest {
+        scope: RecallScopeWire::Space,
+        trace: true,
+        cue_text: cue.into(),
+        subject_name: subject_name.into(),
+        max_results: ALLOWANCE as u32,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kind_filter: None,
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: false,
+        include_text: true,
+        txn_id: None,
+        act_as: SPACE.act_as(SUBJECT),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+    };
+    let (_, body) = client.call(RequestBody::Recall(request)).await;
+    let ResponseBody::Recall(frame) = body else {
+        panic!("RECALL failed for {cue:?}: {body:?}");
+    };
+    frame
+}
+
+fn statement_limits(answer: &RecallResponseFrame) -> Vec<u64> {
+    answer
+        .trace
+        .as_ref()
+        .expect("requested RECALL trace")
+        .retrievers
+        .iter()
+        .filter(|lane| lane.name == RetrieverNameWire::Statement)
+        .map(|lane| {
+            lane.status_detail
+                .strip_prefix("limit=")
+                .expect("statement allowance in trace")
+                .parse()
+                .expect("numeric statement allowance")
+        })
+        .collect()
+}
+
+fn cites(answer: &RecallResponseFrame, memory: u128, value: &str) -> bool {
+    answer.memories.iter().any(|hit| {
+        hit.memory_id == memory
+            && hit
+                .contributing_retrievers
+                .contains(&RetrieverNameWire::Statement)
+            && hit
+                .matched_statements
+                .iter()
+                .any(|claim| claim.text.ends_with(value))
+    })
+}
+
+async fn wait_for_vector_lane(client: &mut Client, cue: &str, lanes: usize) -> RecallResponseFrame {
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let answer = recall(client, cue, "").await;
+            if statement_limits(&answer).len() == lanes {
+                return answer;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("statement-vector lane becomes available")
+}
+
+#[tokio::test]
+async fn semantic_statement_recall_reuses_the_cue_embedding() {
+    let _harness = HARNESS.lock().await;
+    let fixture = Fixture::new(256);
+    let (server, mut client, entity, evidence) = fixture.create_space().await;
+    create(&mut client, claim(entity, evidence, VALUE)).await;
+    create(&mut client, claim(entity, evidence, "jasper")).await;
+    fixture.wait_for_vectors(2).await;
+
+    let embedded = fixture.dispatcher.embedded();
+    let statement_text = embedded
+        .iter()
+        .find(|text| text.ends_with(VALUE))
+        .expect("dispatcher embedded the statement text");
+    assert!(statement_text
+        .split(|c: char| !c.is_alphanumeric())
+        .all(|token| !token.eq_ignore_ascii_case(CUE)));
+    assert_eq!(
+        fixture.dispatcher.vector_of(statement_text),
+        fixture.dispatcher.vector_of(CUE)
+    );
+    assert_ne!(
+        fixture.dispatcher.vector_of(MEMORY),
+        fixture.dispatcher.vector_of(CUE)
+    );
+    let warm = wait_for_vector_lane(&mut client, CUE, 2).await;
+    assert!(cites(&warm, evidence, VALUE));
+
+    let before = fixture.dispatcher.calls_matching(|_| true);
+    let cue_before = fixture.dispatcher.calls_matching(|text| text == CUE);
+    let answer = recall(&mut client, CUE, "").await;
+    assert!(cites(&answer, evidence, VALUE));
+    assert_eq!(fixture.dispatcher.calls_matching(|_| true) - before, 1);
+    assert_eq!(
+        fixture.dispatcher.calls_matching(|text| text == CUE) - cue_before,
+        1
+    );
+
+    drop(client);
+    server.stop().await;
+}
+
+#[test]
+fn statement_vector_probe_has_bounded_scoring_work() {
+    let width = StatementVectorWidth::new(256).expect("valid width");
+    let cap = NonZeroUsize::new(2_000).expect("nonzero row cap");
+    let dispatcher = KeywordDispatcher::new(&[(VALUE, 1), (CUE, 1)], MODEL);
+    let vector = quantize(&reduce(&dispatcher.vector_of(VALUE), width).expect("valid vector"));
+    let cue = statement_vector_cue(&dispatcher.vector_of(CUE), width).expect("valid cue");
+    for size in [200_u64, 2_000] {
+        let set = ResidentStatementVectors::cold();
+        assert!(matches!(
+            set.begin_warm(cap, width, size),
+            StatementWarmStep::Continue
+        ));
+        let rows = (1..=size)
+            .map(|id| {
+                StatementVectorRow::new(
+                    StatementId::from_bytes(u128::from(id).to_be_bytes()),
+                    MODEL,
+                    vector.clone(),
+                )
+            })
+            .collect();
+        assert!(matches!(
+            set.absorb_page(rows, true, 1),
+            StatementWarmStep::Published { .. }
+        ));
+        let hits = set.top_k(&cue, MODEL, 3);
+        assert_eq!(hits.hits().len(), 3);
+        assert_eq!(hits.scanned(), set.scanned_rows());
+        assert!((size..=cap.get() as u64).contains(&hits.scanned()));
+    }
+}
+
+#[tokio::test]
+async fn statement_vector_lane_survives_concurrent_statement_writes() {
+    let _harness = HARNESS.lock().await;
+    let fixture = Fixture::new(256);
+    let (server, mut reader, entity, evidence) = fixture.create_space().await;
+    let mut writer = Client::connect(&server, &[SPACE.namespace]).await;
+    create(&mut writer, claim(entity, evidence, VALUE)).await;
+    create(&mut writer, claim(entity, evidence, "baseline")).await;
+    fixture.wait_for_vectors(2).await;
+    assert!(cites(
+        &wait_for_vector_lane(&mut reader, CUE, 2).await,
+        evidence,
+        VALUE
+    ));
+
+    let withdrawn = create(&mut writer, claim(entity, evidence, "jasper item 0")).await;
+    fixture.wait_for_vectors(3).await;
+    assert!(cites(
+        &wait_for_vector_lane(&mut reader, "gemstone", 2).await,
+        evidence,
+        "jasper item 0"
+    ));
+
+    let (retracted, withdrawals) = tokio::sync::watch::channel(0);
+    let writes = async {
+        retract(&server, withdrawn).await;
+        retracted.send_replace(1);
+        for index in 1..4 {
+            let value = format!("jasper item {index}");
+            let statement = create(&mut writer, claim(entity, evidence, &value)).await;
+            fixture.wait_for_vectors(3).await;
+            retract(&server, statement).await;
+            retracted.send_replace(index + 1);
+            fixture.wait_for_vectors(2).await;
+        }
+    };
+    let reads = async {
+        loop {
+            let acknowledged = *withdrawals.borrow();
+            let answer = recall(&mut reader, "gemstone", "").await;
+            for index in 0..acknowledged {
+                assert!(!cites(&answer, evidence, &format!("jasper item {index}")));
+            }
+            if acknowledged == 4 {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(POLL_DEADLINE, async { tokio::join!(writes, reads) })
+        .await
+        .expect("reads and writes both finish");
+    fixture.wait_for_vectors(2).await;
+    assert!(cites(
+        &wait_for_vector_lane(&mut reader, CUE, 2).await,
+        evidence,
+        VALUE
+    ));
+
+    drop(writer);
+    drop(reader);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
+    let _harness = HARNESS.lock().await;
+    let warm_turns = Arc::new(WarmCounts::default());
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(WarmTurns(Arc::clone(&warm_turns))),
+    )
+    .expect("install the statement-vector turn observer");
+    let width = VECTOR_DIM as u16;
+    let fixture = Fixture::new(width);
+    let (server, mut client, entity, evidence) = fixture.create_space().await;
+    let machine = active();
+    let cap = space_registry_bounds(machine, machine.requests_per_shard)
+        .slot_store()
+        .statement_vector_rows(width);
+    let count = cap.get() + 1;
+    for index in 0..count {
+        create(
+            &mut client,
+            claim(entity, evidence, &format!("relic item {index}")),
+        )
+        .await;
+    }
+    fixture.wait_for_vectors(count).await;
+
+    let set = ResidentStatementVectors::cold();
+    let width = StatementVectorWidth::new(width).expect("valid width");
+    assert!(matches!(
+        set.begin_warm(cap, width, count as u64),
+        StatementWarmStep::OverCapacity
+    ));
+    assert_eq!(set.state(), StatementSetState::OverCapacity);
+    let cue = statement_vector_cue(&fixture.dispatcher.vector_of(CUE), width).expect("valid cue");
+    for _ in 0..3 {
+        assert_eq!(
+            set.admission(Some(MODEL)),
+            StatementVectorAdmission::NotWarm { warm_wanted: false }
+        );
+        assert_eq!(set.top_k(&cue, MODEL, 3).scanned(), 0);
+    }
+
+    let lexical_cue = "smith";
+    assert_ne!(
+        fixture.dispatcher.vector_of(MEMORY),
+        fixture.dispatcher.vector_of(lexical_cue)
+    );
+    let first = recall(&mut client, lexical_cue, "").await;
+    assert_eq!(statement_limits(&first), [ALLOWANCE]);
+    tokio::time::timeout(POLL_DEADLINE, async {
+        while warm_turns.warmed.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the worker processed the cold RECALL's warm request");
+
+    let before = fixture.dispatcher.calls_matching(|_| true);
+    for _ in 0..6 {
+        let answer = recall(&mut client, lexical_cue, "").await;
+        assert_eq!(statement_limits(&answer), [ALLOWANCE]);
+        assert!(
+            answer.memories.iter().any(|hit| {
+                hit.memory_id == evidence
+                    && hit
+                        .contributing_retrievers
+                        .contains(&RetrieverNameWire::Lexical)
+            }),
+            "lexical evidence missing: {answer:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    assert_eq!(fixture.dispatcher.calls_matching(|_| true) - before, 6);
+    let last_turn = warm_turns.turns.load(Ordering::Acquire);
+    tokio::time::timeout(POLL_DEADLINE, async {
+        while warm_turns.turns.load(Ordering::Acquire) <= last_turn {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the worker completes a turn after the repeated recalls");
+    assert_eq!(warm_turns.warmed.load(Ordering::Relaxed), 1);
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
+    let _harness = HARNESS.lock().await;
+    let fixture = Fixture::new(256);
+    let (server, mut client, entity, evidence) = fixture.create_space().await;
+    for index in 0..ALLOWANCE {
+        create(
+            &mut client,
+            claim(entity, evidence, &format!("relic item {index}")),
+        )
+        .await;
+    }
+    fixture.wait_for_vectors(ALLOWANCE as usize).await;
+    drop(client);
+    server.stop().await;
+
+    let (server, mut client) = fixture.boot().await;
+    let cold = recall(&mut client, VALUE, "").await;
+    assert_eq!(statement_limits(&cold), [ALLOWANCE]);
+    let warm = wait_for_vector_lane(&mut client, VALUE, 2).await;
+    assert_eq!(statement_limits(&warm), [4, 3]);
+    let with_subject = recall(&mut client, VALUE, ENTITY).await;
+    assert_eq!(statement_limits(&with_subject), [3, 2, 2]);
+
+    drop(client);
+    server.stop().await;
+}
