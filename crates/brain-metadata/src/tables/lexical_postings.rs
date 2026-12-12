@@ -558,6 +558,25 @@ impl CorpusStats {
         }
     }
 
+    /// Adjust the totals for one document entering or leaving the read view.
+    pub fn replace_document(
+        self,
+        old: Option<u32>,
+        new: Option<u32>,
+    ) -> Result<Self, LexicalPostingsError> {
+        let documents = self
+            .documents
+            .checked_sub(u64::from(old.is_some()))
+            .and_then(|count| count.checked_add(u64::from(new.is_some())))
+            .ok_or(LexicalPostingsError::CorpusStats)?;
+        let tokens = self
+            .tokens
+            .checked_sub(u64::from(old.unwrap_or(0)))
+            .and_then(|count| count.checked_add(u64::from(new.unwrap_or(0))))
+            .ok_or(LexicalPostingsError::CorpusStats)?;
+        Ok(Self { documents, tokens })
+    }
+
     /// Lucene's non-negative BM25 inverse document frequency.
     /// <https://lucene.apache.org/core/10_3_1/core/org/apache/lucene/search/similarities/BM25Similarity.html>
     pub fn inverse_document_frequency(self, frequency: u64) -> Result<f64, LexicalPostingsError> {
@@ -655,13 +674,19 @@ impl CorpusReader {
 
     /// Indexed token count for a memory referenced by a posting.
     pub fn length(&self, id: MemoryId) -> Result<u32, LexicalPostingsError> {
-        self.lengths
-            .as_ref()
-            .ok_or(LexicalPostingsError::CorpusStats)?
-            .get(id.to_be_bytes())
-            .map_err(storage)?
-            .map(|row| row.value())
+        self.indexed_length(id)?
             .ok_or(LexicalPostingsError::CorpusStats)
+    }
+
+    /// Indexed length, including zero, when this snapshot contains the document.
+    pub fn indexed_length(&self, id: MemoryId) -> Result<Option<u32>, LexicalPostingsError> {
+        match &self.lengths {
+            Some(lengths) => Ok(lengths
+                .get(id.to_be_bytes())
+                .map_err(storage)?
+                .map(|row| row.value())),
+            None => Ok(None),
+        }
     }
 }
 

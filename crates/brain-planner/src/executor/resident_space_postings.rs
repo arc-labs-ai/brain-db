@@ -8,14 +8,15 @@ use brain_index::{
     tantivy_shard::tokenizer::{active_lexical_language, lexical_terms},
     RankedItem,
 };
+use brain_metadata::tables::lexical_postings::{CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE};
 use brain_metadata::{
     lexical_key, verify_lexical_stamp, LexicalAnalyzer, LexicalAnalyzerStamp, LexicalPostingsError,
-    LexicalTermKey, PostingsReader,
+    LexicalTermKey, PostingsReader, TermDigest,
 };
 
-use super::exact_recall::ranked;
+use super::exact_recall::{ranked, RecallTxnOverlay};
 use brain_core::{Bm25Config, RetrievalTuning, SpaceId};
-use redb::ReadableTableMetadata;
+use redb::{ReadableMultimapTable, ReadableTableMetadata};
 
 use super::{
     GenerationKeyError, MemoryMetadata, ResidentSpaceRecordsError, ResidentSpaceUse,
@@ -49,6 +50,9 @@ pub struct LexicalCounters {
     source_rows: u64,
     posting_entries: u64,
     predicate: PredicateWork,
+    pending_dead: u64,
+    pending_scored: u64,
+    overlay_elapsed: Duration,
 }
 
 impl LexicalCounters {
@@ -58,6 +62,31 @@ impl LexicalCounters {
 
     pub const fn posting_entries(&self) -> u64 {
         self.posting_entries
+    }
+
+    pub fn visit_pending(&mut self, dead: bool) {
+        self.source_rows = self.source_rows.saturating_add(1);
+        self.pending_dead = self.pending_dead.saturating_add(u64::from(dead));
+    }
+
+    pub fn accepts_pending(&mut self, predicate: impl FnOnce() -> bool) -> bool {
+        self.predicate.evaluate(predicate)
+    }
+
+    pub fn score_pending(&mut self) {
+        self.pending_scored = self.pending_scored.saturating_add(1);
+    }
+
+    pub const fn pending_dead(&self) -> u64 {
+        self.pending_dead
+    }
+
+    pub const fn pending_scored(&self) -> u64 {
+        self.pending_scored
+    }
+
+    pub const fn overlay_elapsed(&self) -> Duration {
+        self.overlay_elapsed
     }
 
     pub fn into_predicate(self) -> PredicateWork {
@@ -105,6 +134,7 @@ pub struct LexicalTraversal<'a, C> {
     candidate_ceiling: usize,
     checkpoint: C,
     counters: Option<&'a mut LexicalCounters>,
+    overlay: Option<&'a RecallTxnOverlay>,
 }
 
 impl<'a, C> LexicalTraversal<'a, C> {
@@ -113,6 +143,14 @@ impl<'a, C> LexicalTraversal<'a, C> {
             candidate_ceiling,
             checkpoint,
             counters: None,
+            overlay: None,
+        }
+    }
+
+    pub fn with_overlay(self, overlay: &'a RecallTxnOverlay) -> Self {
+        Self {
+            overlay: Some(overlay),
+            ..self
         }
     }
 
@@ -138,6 +176,7 @@ impl ResidentSpaceUse {
             candidate_ceiling,
             mut checkpoint,
             mut counters,
+            overlay,
         } = traversal;
         checkpoint()?;
         if terms.is_empty() {
@@ -152,19 +191,37 @@ impl ResidentSpaceUse {
             self.identity().space(),
             &ProcessLexicalAnalyzer,
         )? {
-            LexicalLane::Empty => return Ok(Vec::new()),
-            LexicalLane::Ready { key, postings } => (key, postings),
+            LexicalLane::Empty if overlay.is_none() => return Ok(Vec::new()),
+            LexicalLane::Empty => (
+                None,
+                Box::new(PostingsReader::open(source).map_err(ResidentSpaceRecordsError::from)?),
+            ),
+            LexicalLane::Ready { key, postings } => (Some(key), postings),
         };
         let corpus = postings
             .corpus(source)
             .map_err(ResidentSpaceRecordsError::from)?;
-        let stats = corpus.stats();
-        let scorer = Bm25Scorer::new(RetrievalTuning::active().bm25, stats.average_length());
+        let overlay_start = overlay.and(counters.as_ref()).map(|_| Instant::now());
+        let overlay_corpus = overlay
+            .map(|overlay| {
+                OverlayCorpus::read(
+                    source,
+                    &corpus,
+                    overlay,
+                    key.as_ref(),
+                    terms,
+                    &mut checkpoint,
+                )
+            })
+            .transpose()?;
+        if let (Some(start), Some(work)) = (overlay_start, counters.as_deref_mut()) {
+            work.overlay_elapsed = start.elapsed();
+        }
         let mut matches = HashMap::new();
-        let mut terms: Vec<_> = terms.iter().collect();
+        let mut terms: Vec<_> = terms.iter().map(String::as_str).collect();
         terms.sort_unstable();
         let mut lookup_steps_left = LOOKUP_STEPS;
-        for term in terms {
+        let mut lookup = || -> Result<(), E> {
             checkpoint()?;
             charge(
                 &mut lookup_steps_left,
@@ -172,23 +229,47 @@ impl ResidentSpaceUse {
                 LOOKUP_STEPS,
                 "postings lookup step",
             )?;
-            let term_postings = postings
-                .term_postings(&key.digest(term))
+            Ok(())
+        };
+        let stats = overlay_corpus
+            .as_ref()
+            .map_or_else(|| corpus.stats(), |view| view.stats);
+        let scorer = Bm25Scorer::new(RetrievalTuning::active().bm25, stats.average_length());
+        let mut overlay_terms = HashMap::new();
+        for term in terms {
+            lookup()?;
+            let digest = key.as_ref().map(|key| key.digest(term));
+            let term_postings = digest
+                .as_ref()
+                .map(|digest| postings.term_postings(digest))
+                .transpose()
                 .map_err(ResidentSpaceRecordsError::from)?;
+            let df = term_postings
+                .as_ref()
+                .map_or(0, |postings| postings.document_frequency());
+            let df = match &overlay_corpus {
+                Some(view) => view
+                    .document_frequency(term, digest.as_ref(), df)
+                    .map_err(ResidentSpaceRecordsError::from)?,
+                None => df,
+            };
             let idf = stats
-                .inverse_document_frequency(term_postings.document_frequency())
+                .inverse_document_frequency(df)
                 .map_err(ResidentSpaceRecordsError::from)?;
+            if overlay.is_some() {
+                overlay_terms.insert(term, idf);
+            }
+            let Some(term_postings) = term_postings else {
+                continue;
+            };
             for posting in term_postings {
-                checkpoint()?;
-                charge(
-                    &mut lookup_steps_left,
-                    1,
-                    LOOKUP_STEPS,
-                    "postings lookup step",
-                )?;
+                lookup()?;
                 let (id, frequency) = posting.map_err(ResidentSpaceRecordsError::from)?;
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
+                }
+                if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
+                    continue;
                 }
                 let Some(row) = self.read_memory_from(memories, id)? else {
                     continue;
@@ -219,16 +300,121 @@ impl ResidentSpaceUse {
                 }
             }
         }
-        let ranked_matches = matches
+        let mut ranked_matches: Vec<_> = matches
             .into_iter()
             .map(|(id, (_, score))| ranked(id, score as f32))
             .collect();
+        if let Some(overlay) = overlay {
+            let started = counters.as_ref().map(|_| Instant::now());
+            overlay.lexical_candidates(
+                &mut checkpoint,
+                (&scorer, &overlay_terms),
+                accepts,
+                candidate_ceiling as u64,
+                &mut ranked_matches,
+                counters.as_deref_mut(),
+            )?;
+            if let (Some(started), Some(work)) = (started, counters) {
+                work.overlay_elapsed = work.overlay_elapsed.saturating_add(started.elapsed());
+            }
+        }
         checkpoint()?;
         Ok(ranked_matches)
     }
 }
 
-struct Bm25Scorer {
+struct OverlayCorpus<'a> {
+    stats: CorpusStats,
+    added: HashMap<&'a str, u64>,
+    removed: HashMap<[u8; 32], u64>,
+}
+
+impl<'a> OverlayCorpus<'a> {
+    fn read<E: From<ResidentSpaceRecordsError>>(
+        source: &redb::ReadTransaction,
+        corpus: &CorpusReader,
+        overlay: &RecallTxnOverlay,
+        key: Option<&LexicalTermKey>,
+        terms: &'a HashSet<String>,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut stats = corpus.stats();
+        let mut removed: HashMap<_, u64> = key
+            .filter(|_| !overlay.forgotten_memories().is_empty())
+            .into_iter()
+            .flat_map(|key| terms.iter().map(|term| (*key.digest(term).as_bytes(), 0)))
+            .collect();
+        let mut forward = None;
+        for &id in overlay.forgotten_memories() {
+            checkpoint()?;
+            let old = corpus
+                .indexed_length(id)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            stats = stats
+                .replace_document(old, None)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            if old.is_none_or(|length| length == 0) {
+                continue;
+            }
+            if forward.is_none() {
+                forward = Some(
+                    source
+                        .open_multimap_table(LEXICAL_FORWARD_TABLE)
+                        .map_err(ResidentSpaceRecordsError::from)?,
+                );
+            }
+            let rows = forward
+                .as_ref()
+                .expect("forward index is open")
+                .get(id.to_be_bytes())
+                .map_err(ResidentSpaceRecordsError::from)?;
+            for row in rows {
+                checkpoint()?;
+                let (digest, _) = row.map_err(ResidentSpaceRecordsError::from)?.value();
+                if let Some(count) = removed.get_mut(&digest) {
+                    *count += 1;
+                }
+            }
+        }
+        let mut added = HashMap::new();
+        for pending in overlay.indexed_encodes() {
+            checkpoint()?;
+            stats = stats
+                .replace_document(None, Some(pending.lexical_length()))
+                .map_err(ResidentSpaceRecordsError::from)?;
+            for (term, _) in pending.lexical_terms() {
+                checkpoint()?;
+                if let Some(query_term) = terms.get(term) {
+                    *added.entry(query_term.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(Self {
+            stats,
+            added,
+            removed,
+        })
+    }
+
+    fn document_frequency(
+        &self,
+        term: &str,
+        digest: Option<&TermDigest>,
+        committed: u64,
+    ) -> Result<u64, LexicalPostingsError> {
+        let removed = digest
+            .and_then(|digest| self.removed.get(digest.as_bytes()))
+            .copied()
+            .unwrap_or(0);
+        let added = self.added.get(term).copied().unwrap_or(0);
+        committed
+            .checked_sub(removed)
+            .and_then(|count| count.checked_add(added))
+            .ok_or(LexicalPostingsError::CorpusStats)
+    }
+}
+
+pub struct Bm25Scorer {
     tuning: Bm25Config,
     average_length: f64,
 }
@@ -241,13 +427,13 @@ impl Bm25Scorer {
         }
     }
 
-    fn length_norm(&self, length: u32) -> f64 {
+    pub fn length_norm(&self, length: u32) -> f64 {
         1.0 - self.tuning.b() + self.tuning.b() * f64::from(length) / self.average_length
     }
 
     // Lucene BM25 uses tf / (tf + k1 * length_norm).
     // https://lucene.apache.org/core/10_3_1/core/org/apache/lucene/search/similarities/BM25Similarity.html
-    fn term_score(&self, idf: f64, frequency: u32, length_norm: f64) -> f64 {
+    pub fn term_score(&self, idf: f64, frequency: u32, length_norm: f64) -> f64 {
         let frequency = f64::from(frequency);
         idf * (frequency / (frequency + self.tuning.k1() * length_norm))
     }

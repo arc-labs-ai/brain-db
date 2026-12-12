@@ -996,6 +996,34 @@ fn put_generation_content(
 /// each fused score is scaled by `0.5 + 0.5·0.5`.
 const FIXTURE_RECALL_WEIGHT: f64 = 0.75;
 
+fn fixture_single_occurrence_bm25(
+    documents: u64,
+    document_frequency: u64,
+    length: u32,
+    average_length: f64,
+) -> f32 {
+    let idf = ((documents - document_frequency) as f64 + 0.5) / (document_frequency as f64 + 0.5);
+    let norm = 0.25 + 0.75 * f64::from(length) / average_length;
+    (idf.ln_1p() / (1.0 + 1.2 * norm)) as f32
+}
+
+fn assert_recall_contributions(
+    item: &brain_planner::retrieval::fusion::FusedItem,
+    expected: &[RecallContribution],
+) {
+    let actual = recall_contributions(item);
+    assert_eq!(actual.len(), expected.len());
+    for ((retriever, rank, score), &(expected_retriever, expected_rank, expected_score)) in
+        actual.into_iter().zip(expected)
+    {
+        assert_eq!((retriever, rank), (expected_retriever, expected_rank));
+        assert!(
+            (score - expected_score).abs() <= expected_score.abs() * f32::EPSILON,
+            "{retriever:?} rank {rank}: expected {expected_score}, got {score}"
+        );
+    }
+}
+
 type RecallVector = [f32; brain_core::VECTOR_DIM];
 type RecallContribution = (Retriever, u32, f32);
 
@@ -1741,9 +1769,10 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
             include_edges: true,
             ..semantic
         };
+        let lexical_score = fixture_single_occurrence_bm25(7, 2, 2, 6.0 / 7.0);
         let lexical_hits = vec![
-            (first, "orchard first", vec![(Lexical, 1, 1.0)]),
-            (common, common_text, vec![(Lexical, 2, 1.0)]),
+            (first, "orchard first", vec![(Lexical, 1, lexical_score)]),
+            (common, common_text, vec![(Lexical, 2, lexical_score)]),
         ];
         let (semantic_hits, mixed_hits) = if number == 2 {
             (
@@ -1754,7 +1783,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                 vec![(
                     common,
                     common_text,
-                    vec![(Semantic, 1, 1.0), (Lexical, 2, 1.0)],
+                    vec![(Semantic, 1, 1.0), (Lexical, 2, lexical_score)],
                 )],
             )
         } else {
@@ -1798,7 +1827,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     .map(|&(_, rank, _)| 1.0 / (30.0 + f64::from(rank)))
                     .sum();
                 assert_eq!(rank.fused_score, expected_score * FIXTURE_RECALL_WEIGHT);
-                assert_eq!(recall_contributions(&rank), expected_contributions);
+                assert_recall_contributions(&rank, &expected_contributions);
                 match edges {
                     Some(page) if id == common => {
                         assert!(query.include_edges);
@@ -2892,6 +2921,92 @@ fn overlay_recall_matches_post_commit_ranking() {
 }
 
 #[test]
+fn overlay_bm25_stats_leave_committed_stats_unchanged() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    seed_recall_document_rows(
+        &fixture,
+        &published,
+        [(1, "orchard orchard"), (2, "orchard grove"), (3, "")],
+        |_| None,
+    );
+    let query = RecallFixtureQuery::lexical("orchard grove");
+    let overlay_query = RecallFixtureQuery {
+        overlay: true,
+        ..query
+    };
+    let mut inputs = overlay_query.inputs();
+    let pending = [(4, "orchard orchard orchard grove"), (5, "meadow"), (6, "")];
+    for (slot, text) in pending.into_iter().chain([(7, "orchard grove")]) {
+        let mut row = resident_memory_row(&published, recall_id(slot), 20);
+        row.text_size = text.len().try_into().unwrap();
+        inputs
+            .overlay_encode(row, text.into(), recall_unit_vector(), Vec::new())
+            .unwrap();
+    }
+    for slot in [1, 3, 7] {
+        inputs.overlay_tombstone(recall_id(slot)).unwrap();
+    }
+    let scores = |result: ExactRecallOutput| {
+        result
+            .into_parts()
+            .0
+            .into_iter()
+            .map(|hit| {
+                let (_, _, rank, _) = hit.into_parts();
+                (rank.id, recall_contributions(&rank))
+            })
+            .collect::<Vec<_>>()
+    };
+    let committed = || {
+        let resident = fixture.open(&published);
+        let write = resident.try_write(identity).unwrap();
+        scores(
+            query
+                .execute(
+                    write.resident(),
+                    &query.plan(identity),
+                    |_| true,
+                    recall_keys,
+                )
+                .unwrap(),
+        )
+    };
+    let before = committed();
+    let overlay = {
+        let resident = fixture.open(&published);
+        let write = resident.try_write(identity).unwrap();
+        scores(
+            overlay_query
+                .execute_with_inputs(write.resident(), &overlay_query.plan(identity), inputs)
+                .unwrap(),
+        )
+    };
+    assert_eq!(committed(), before);
+
+    seed_recall_document_rows(&fixture, &published, pending, |_| None);
+    let db = fixture.pin(&published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    for slot in [1, 3] {
+        brain_metadata::remove_lexical_postings(&txn, recall_id(slot)).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    let after = committed();
+    assert_eq!(overlay, after);
+    assert_eq!(after.len(), 2);
+    let score_for_survivor = |hits: &[(RankedItemId, Vec<RecallContribution>)]| {
+        hits.iter()
+            .find(|(id, _)| *id == RankedItemId::Memory(recall_id(2)))
+            .unwrap()
+            .1[0]
+            .2
+    };
+    assert_ne!(score_for_survivor(&before), score_for_survivor(&after));
+}
+
+#[test]
 fn overlay_recall_interrupts_without_partial_results() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
@@ -3535,6 +3650,7 @@ fn assert_exact_recall_trace_detail(unrelated_rows: u64) {
         ..RecallFixtureQuery::lexical("orchard")
     };
     let plan = query.plan(identity);
+    let lexical_score = fixture_single_occurrence_bm25(82 + unrelated_rows, 81, 1, 1.0);
     let expected: Vec<_> = (1..=80)
         .map(|slot| RankedItemId::Memory(recall_id(slot)))
         .collect();
@@ -3572,11 +3688,11 @@ fn assert_exact_recall_trace_detail(unrelated_rows: u64) {
             for (index, (item, id)) in metrics.fusion_details().iter().zip(&expected).enumerate() {
                 assert_eq!(item.id, *id);
                 let rank = index as u32 + 1;
-                let mut contributions = vec![(Retriever::Lexical, rank, 1.0)];
+                let mut contributions = vec![(Retriever::Lexical, rank, lexical_score)];
                 if rank <= 2 {
                     contributions.insert(0, (Retriever::Semantic, rank, 1.0));
                 }
-                assert_eq!(recall_contributions(item), contributions);
+                assert_recall_contributions(item, &contributions);
             }
         }
     }
@@ -4317,7 +4433,12 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
         assert_eq!(row.memory_id(), expected_id);
         assert_eq!(ranking.id, RankedItemId::Memory(expected_id));
         assert_eq!(ranking.fused_score, 1.0 / 31.0 * FIXTURE_RECALL_WEIGHT);
-        assert_eq!(recall_contributions(&ranking), vec![(survivor, 1, 1.0)]);
+        let raw_score = if survivor == Retriever::Lexical {
+            fixture_single_occurrence_bm25(2, 1, 1, 1.0)
+        } else {
+            1.0
+        };
+        assert_recall_contributions(&ranking, &[(survivor, 1, raw_score)]);
         let metrics = metrics.unwrap();
         assert_eq!(metrics.lexical().is_some(), survivor == Retriever::Lexical);
         assert_eq!(

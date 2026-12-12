@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryKind, PredicateId};
@@ -32,7 +32,7 @@ use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
-use super::postings::{LexicalCounters, LexicalTraversal, PredicateWork};
+use super::postings::{Bm25Scorer, LexicalCounters, LexicalTraversal, PredicateWork};
 use super::*;
 
 #[path = "resident_exact_recall_consolidated.rs"]
@@ -87,11 +87,12 @@ impl Default for RecallLimits {
     }
 }
 
-struct PendingEncode {
+pub struct PendingEncode {
     row: MemoryMetadata,
     text: String,
     vector: [f32; VECTOR_DIM],
-    terms: HashSet<String>,
+    terms: BTreeMap<String, u32>,
+    length: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -103,7 +104,7 @@ struct PendingEdge {
 }
 
 #[derive(Default)]
-struct RecallTxnOverlay {
+pub struct RecallTxnOverlay {
     encodes: HashMap<MemoryId, PendingEncode>,
     edges_by_endpoint: HashMap<MemoryId, Vec<PendingEdge>>,
     unlinks: HashSet<(MemoryId, EdgeKind, MemoryId)>,
@@ -219,6 +220,16 @@ impl<'a> ExactRecallInputs<'a> {
         edges: Vec<(EdgeKind, MemoryId, f32)>,
     ) -> RecallResult<()> {
         let id = metadata.memory_id();
+        let analyzed = lexical_terms(&text);
+        let length =
+            u32::try_from(analyzed.len()).map_err(|_| ResidentSpaceRecordsError::SearchBudget {
+                resource: "text byte",
+                limit: TEXT_BYTES,
+            })?;
+        let mut terms = BTreeMap::new();
+        for term in analyzed {
+            *terms.entry(term).or_insert(0) += 1;
+        }
         self.reserve_overlay_entries(1 + edges.len())?;
         let overlay = self.overlay_mut();
         for (kind, to, weight) in edges {
@@ -229,7 +240,6 @@ impl<'a> ExactRecallInputs<'a> {
                 weight,
             });
         }
-        let terms = lexical_terms(&text).into_iter().collect();
         overlay.encodes.insert(
             id,
             PendingEncode {
@@ -237,6 +247,7 @@ impl<'a> ExactRecallInputs<'a> {
                 text,
                 vector,
                 terms,
+                length,
             },
         );
         Ok(())
@@ -298,6 +309,18 @@ impl PendingEdge {
 /// The edge data commit stores for a client LINK.
 fn linked_edge_data(weight: f32) -> EdgeData {
     EdgeData::new(weight, edge_origin::EXPLICIT, edge_derived_by::CLIENT, 0)
+}
+
+impl PendingEncode {
+    pub const fn lexical_length(&self) -> u32 {
+        self.length
+    }
+
+    pub fn lexical_terms(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.terms
+            .iter()
+            .map(|(term, &frequency)| (term.as_str(), frequency))
+    }
 }
 
 impl RecallTxnOverlay {
@@ -411,7 +434,7 @@ impl RecallTxnOverlay {
         Ok(added)
     }
 
-    fn is_tombstoned(&self, id: MemoryId) -> bool {
+    pub fn is_tombstoned(&self, id: MemoryId) -> bool {
         self.tombstones.contains(&id)
     }
 
@@ -428,31 +451,33 @@ impl RecallTxnOverlay {
             .map(|pending| (&pending.row, pending.text.as_str()))
     }
 
-    fn lexical_candidates(
+    pub fn forgotten_memories(&self) -> &HashSet<MemoryId> {
+        &self.tombstones
+    }
+
+    pub fn indexed_encodes(&self) -> impl Iterator<Item = &PendingEncode> {
+        self.encodes.iter().filter_map(|(id, pending)| {
+            (pending.row.is_active() && !self.is_tombstoned(*id)).then_some(pending)
+        })
+    }
+
+    pub fn lexical_candidates<E: From<ResidentSpaceRecordsError>>(
         &self,
-        context: &ExecutionContext<'_>,
-        terms: &HashSet<String>,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+        (scorer, terms): (&Bm25Scorer, &HashMap<&str, f64>),
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         ceiling: u64,
         out: &mut Vec<RankedItem>,
-        mut work: Option<&mut LaneWork>,
-    ) -> RecallResult<()> {
-        if terms.is_empty() {
-            return Ok(());
-        }
-        let mut present: HashSet<RankedItemId> = out.iter().map(|item| item.id).collect();
+        mut work: Option<&mut LexicalCounters>,
+    ) -> Result<(), E> {
         for (id, pending) in &self.encodes {
             let row = &pending.row;
-            context.check()?;
+            checkpoint()?;
+            let dead = !row.is_active() || self.is_tombstoned(*id);
             if let Some(work) = work.as_deref_mut() {
-                work.rows_visited = work.rows_visited.saturating_add(1);
+                work.visit_pending(dead);
             }
-            if self.is_tombstoned(*id) || !row.is_active() || row.text_size == 0 {
-                if let Some(work) = work.as_deref_mut() {
-                    work.dead_rows = work
-                        .dead_rows
-                        .saturating_add(u64::from(!row.is_active() || self.is_tombstoned(*id)));
-                }
+            if dead || row.text_size == 0 {
                 continue;
             }
             if u64::from(row.text_size) > TEXT_BYTES {
@@ -463,28 +488,32 @@ impl RecallTxnOverlay {
                 .into());
             }
             let accepted = match work.as_deref_mut() {
-                Some(work) => work.predicate.evaluate(|| accepts(row)),
+                Some(work) => work.accepts_pending(|| accepts(row)),
                 None => accepts(row),
             };
             if !accepted {
                 continue;
             }
-            let overlap = terms
-                .iter()
-                .filter(|term| pending.terms.contains(*term))
-                .count();
-            if let Some(work) = work.as_deref_mut() {
-                work.rows_scored = work.rows_scored.saturating_add(1);
+            let length_norm = scorer.length_norm(pending.length);
+            let mut score = 0.0;
+            for (term, frequency) in pending.lexical_terms() {
+                checkpoint()?;
+                if let Some(&idf) = terms.get(term) {
+                    score += scorer.term_score(idf, frequency, length_norm);
+                }
             }
-            if overlap > 0 {
-                if present.insert(RankedItemId::Memory(*id)) && out.len() as u64 >= ceiling {
+            if let Some(work) = work.as_deref_mut() {
+                work.score_pending();
+            }
+            if score > 0.0 {
+                if out.len() as u64 >= ceiling {
                     return Err(ResidentSpaceRecordsError::SearchBudget {
                         resource: "lexical candidate",
                         limit: ceiling,
                     }
                     .into());
                 }
-                out.push(ranked(*id, overlap as f32 / terms.len() as f32));
+                out.push(ranked(*id, score as f32));
             }
         }
         Ok(())
@@ -1722,31 +1751,24 @@ impl ResidentSpaceUse {
                             Some(counters) => traversal.with_counters(counters),
                             None => traversal,
                         };
+                        let traversal = match inputs.overlay.as_ref() {
+                            Some(overlay) => traversal.with_overlay(overlay),
+                            None => traversal,
+                        };
                         lexical = self.lexical_candidates_checked(
                             txn, &table, &terms, &accepts, &mut keys, traversal,
                         )?;
-                        let mut work = counters.map(|counters| LaneWork {
-                            rows_visited: counters.source_rows(),
-                            posting_entries: counters.posting_entries(),
-                            predicate: counters.into_predicate(),
-                            ..LaneWork::default()
-                        });
-                        if let Some(overlay) = inputs.overlay.as_ref() {
-                            let overlay_start = metrics.is_some().then(Instant::now);
-                            overlay.drop_tombstoned(&mut lexical);
-                            overlay.lexical_candidates(
-                                &context,
-                                &terms,
-                                &accepts,
-                                budget.candidates(),
-                                &mut lexical,
-                                work.as_mut(),
-                            )?;
-                            overlay.drop_tombstoned(&mut lexical);
-                            if let Some(start) = overlay_start {
-                                overlay_elapsed = overlay_elapsed.saturating_add(start.elapsed());
+                        let work = counters.map(|counters| {
+                            overlay_elapsed = counters.overlay_elapsed();
+                            LaneWork {
+                                rows_visited: counters.source_rows(),
+                                posting_entries: counters.posting_entries(),
+                                dead_rows: counters.pending_dead(),
+                                rows_scored: counters.pending_scored(),
+                                predicate: counters.into_predicate(),
+                                ..LaneWork::default()
                             }
-                        }
+                        });
                         context.check()?;
                         let ordering_start = lexical_start.map(|_| Instant::now());
                         order_lane(&mut lexical);
@@ -2649,7 +2671,7 @@ mod tests {
         assert!(overlay.edges_at(source).is_empty());
         assert!(overlay.edges_at(target).is_empty());
         assert_eq!(overlay.entries, 4);
-        assert!(overlay.encodes[&source].terms.contains("cue"));
+        assert!(overlay.encodes[&source].terms.contains_key("cue"));
         assert!(overlay
             .unlinks
             .contains(&(source, brain_core::EdgeKind::References, target)));
