@@ -1085,6 +1085,81 @@ mod tests {
         );
     }
 
+    fn seed_sweep_tenants<const N: usize>(
+        root: &std::path::Path,
+        names: [&str; N],
+    ) -> (NamespaceStores, [(brain_core::NamespaceId, EntityId); N]) {
+        use brain_planner::executor::context::FixtureKeySources;
+
+        let shard_store =
+            Arc::new(MetadataDb::open(brain_storage::ShardPaths::at(root).metadata_db()).unwrap());
+        let resolver = NamespaceStores::new(shard_store.clone(), root.to_path_buf())
+            .with_key_sources(Arc::new(FixtureKeySources));
+        let txn = shard_store.write_txn().unwrap();
+        let namespaces = names
+            .map(|name| brain_metadata::namespace::namespace_intern_or_get(&txn, name, 1).unwrap());
+        txn.commit().unwrap();
+        let tenants = std::array::from_fn(|i| {
+            let store = resolver.get(namespaces[i]).unwrap();
+            (namespaces[i], seed_one_entity(&store, names[i], i + 1))
+        });
+        (resolver, tenants)
+    }
+
+    #[test]
+    fn a_sweep_visits_more_namespaces_than_the_store_capacity_one_at_a_time() {
+        use brain_metadata::{db::StoreAdmission, MetadataDbError};
+
+        let root = TempDir::new().unwrap();
+        let (resolver, tenants) =
+            seed_sweep_tenants(root.path(), ["tenant-a", "tenant-b", "tenant-c"]);
+        let held = resolver.get(tenants[0].0).unwrap();
+        assert!(matches!(
+            resolver.get(tenants[1].0),
+            Err(MetadataDbError::Admission(StoreAdmission::Saturated { capacity }))
+                if capacity.get() == 1
+        ));
+        drop(held);
+
+        let sweep = NamespaceSweep::complete(&resolver, root.path()).unwrap();
+        let index = entity_index();
+        assert_eq!(
+            rebuild_entity_hnsw(&index, &sweep, &StubDispatcher).unwrap(),
+            3
+        );
+        let keys = index.read().live_keys();
+        assert_eq!(keys.len(), 3);
+        for (_, entity) in tenants {
+            assert!(keys.contains(&entity.to_bytes()));
+        }
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_admit_a_namespace_refuses_naming_it() {
+        let root = TempDir::new().unwrap();
+        let (resolver, [(first, _), (second, _)]) =
+            seed_sweep_tenants(root.path(), ["tenant-a", "tenant-b"]);
+        let sweep = NamespaceSweep::complete(&resolver, root.path()).unwrap();
+        let index = entity_index();
+        assert_eq!(
+            rebuild_entity_hnsw(&index, &sweep, &StubDispatcher).unwrap(),
+            2
+        );
+        let before = index.read().live_keys();
+        let held = resolver.get(second).unwrap();
+
+        let sweep = NamespaceSweep::complete(&resolver, root.path()).unwrap();
+        let error = rebuild_entity_hnsw(&index, &sweep, &StubDispatcher)
+            .expect_err("a sweep cannot publish an incomplete index");
+        assert!(
+            error.contains(&format!("namespace {}'s store", first.raw())),
+            "{error}"
+        );
+        assert!(error.contains("saturated"), "{error}");
+        assert_eq!(index.read().live_keys(), before);
+        drop(held);
+    }
+
     /// A rebuild over two namespaces keeps BOTH, for every index kind.
     ///
     /// Each publish replaces the index rather than adding to it, so a rebuild

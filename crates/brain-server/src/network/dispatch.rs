@@ -3873,6 +3873,14 @@ mod tests {
                 ErrorCodeWire::Internal,
                 Some(private),
             ),
+            (
+                OpError::NamespaceCustodyLost {
+                    namespace: "01a2644f-3df2-7f22-9774-20fc0c8c1a41".into(),
+                    detail: private.into(),
+                },
+                ErrorCodeWire::UnrecoverableInternal,
+                Some(private),
+            ),
         ];
         let frames = tracing::subscriber::with_default(subscriber, || {
             let frames: Vec<Frame> = faults

@@ -2647,7 +2647,10 @@ mod tests {
     /// Replay refuses a missing destruction-log replica and names its path.
     /// Startup quarantines that namespace and preserves its unapplied record.
     #[test]
-    fn startup_recovery_names_a_missing_custody_replica() {
+    fn startup_quarantines_a_namespace_with_a_missing_custody_replica() {
+        use crate::shard::quarantine::HeldRecords;
+        use std::os::unix::fs::PermissionsExt;
+
         let fixture = Fixture::new();
         let payload = fixture.payload(3, "written before the replica was lost");
         fixture.write_wal(vec![payload.wal_record()]);
@@ -2716,6 +2719,37 @@ mod tests {
             assert!(!replica.try_exists().unwrap());
             let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
             assert_eq!(MetadataSink::durable_lsn(&shared), 0);
+        }
+
+        let blocked = Fixture::new();
+        blocked.write_wal(vec![blocked
+            .payload(3, "custody hold must be durable")
+            .wal_record()]);
+        std::fs::remove_dir_all(
+            blocked
+                .root
+                .path()
+                .join("replica")
+                .join(blocked.paths.uuid().to_string()),
+        )
+        .unwrap();
+        let root = blocked.paths.root();
+        let original = std::fs::metadata(root).unwrap().permissions();
+        // A directory at the staging path also denies file creation under root.
+        std::fs::create_dir(root.join("custody-hold.wal.staging")).unwrap();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let startup = spawn_shard(
+            0,
+            blocked.spawn_config(crate::shard::tests::stub_dispatcher()),
+        );
+        std::fs::set_permissions(root, original).unwrap();
+        match startup {
+            Err(error) => assert!(error.to_string().contains("custody-hold.wal"), "{error}"),
+            Ok((handle, joiner)) => {
+                drop(handle);
+                joiner.join().unwrap();
+                panic!("startup succeeded without a durable custody hold");
+            }
         }
     }
 
