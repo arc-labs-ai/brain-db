@@ -1,16 +1,15 @@
 //! Pointer-authoritative erasure of sealed vector frames.
 //!
-//! A space's `vectors/` segments hold memory vector frames and entity vector
-//! frames. A frame row is live while a memory vector pointer or an entity
-//! vector pointer names it; every other row is erased. Each referenced frame
-//! is opened under the class of the pointer set that names it, and a frame
-//! named by both sets is refused.
+//! A space's `vectors/` segments hold memory, entity, and statement vector
+//! frames. A frame row is live while a vector pointer names it. Each referenced
+//! frame is opened under the class of its pointer set. Frames named by more
+//! than one class are refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::{fs, io};
 
-use brain_core::{EntityId, MemoryId, SubjectId};
+use brain_core::{EntityId, MemoryId, StatementId, SubjectId};
 use brain_storage::frames::compact::{plan_rewrite, CompactionIntent, CompactionReport};
 use brain_storage::frames::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
 use brain_storage::frames::pipeline::{FrameBinding, FrameOpener, FrameSealer, PipelineError};
@@ -25,7 +24,9 @@ use brain_storage::layout::SpacePaths;
 
 use crate::space_entity_vectors::{
     entity_vector_placements, entity_vector_pointer, entity_vector_pointer_relocate,
-    EntityVectorPlacements, SpaceEntityVectorsError, ENTITY_VECTOR_FRAME_CLASS,
+    statement_vector_placements, statement_vector_pointer, statement_vector_pointer_relocate,
+    EntityVectorPlacements, SpaceEntityVectorsError, StatementVectorPlacements,
+    ENTITY_VECTOR_FRAME_CLASS, STATEMENT_VECTOR_FRAME_CLASS,
 };
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -45,6 +46,7 @@ const RETIREMENT_BUDGET: u64 = 64;
 enum FrameClass {
     Memory,
     Entity,
+    Statement,
 }
 
 impl FrameClass {
@@ -52,6 +54,7 @@ impl FrameClass {
         match self {
             Self::Memory => MEMORY_CLASS,
             Self::Entity => ENTITY_VECTOR_FRAME_CLASS,
+            Self::Statement => STATEMENT_VECTOR_FRAME_CLASS,
         }
     }
 
@@ -59,6 +62,7 @@ impl FrameClass {
         match self {
             Self::Memory => RowOwner::Memory(row_id),
             Self::Entity => RowOwner::Entity(row_id),
+            Self::Statement => RowOwner::Statement(row_id),
         }
     }
 }
@@ -68,6 +72,7 @@ impl FrameClass {
 enum RowOwner {
     Memory(u128),
     Entity(u128),
+    Statement(u128),
 }
 
 impl RowOwner {
@@ -75,12 +80,13 @@ impl RowOwner {
         match self {
             Self::Memory(_) => FrameClass::Memory,
             Self::Entity(_) => FrameClass::Entity,
+            Self::Statement(_) => FrameClass::Statement,
         }
     }
 
     fn row_id(self) -> u128 {
         match self {
-            Self::Memory(id) | Self::Entity(id) => id,
+            Self::Memory(id) | Self::Entity(id) | Self::Statement(id) => id,
         }
     }
 }
@@ -98,10 +104,11 @@ struct LiveRef {
 }
 
 /// Every pointer that keeps a frame row live in one space and one snapshot:
-/// the memory vector pointers and the entity vector pointers.
+/// the memory, entity, and statement vector pointers.
 struct References<'txn> {
     memories: PlacementReader<'txn>,
     entities: EntityVectorPlacements<'txn>,
+    statements: StatementVectorPlacements<'txn>,
 }
 
 impl<'txn> References<'txn> {
@@ -109,26 +116,32 @@ impl<'txn> References<'txn> {
         Ok(Self {
             memories: PlacementReader::open(rtxn, scope)?,
             entities: entity_vector_placements(rtxn, scope)?,
+            statements: statement_vector_placements(rtxn, scope)?,
         })
     }
 
     fn first_segment(&self, from: u64, through: u64) -> Result<Option<u64>, ReclaimError> {
         let memory = self.memories.first_segment(from, through)?;
         let entity = self.entities.first_segment(from, through)?;
-        Ok(memory.into_iter().chain(entity).min())
+        let statement = self.statements.first_segment(from, through)?;
+        Ok(memory.into_iter().chain(entity).chain(statement).min())
     }
 
     fn last_segment(&self) -> Result<Option<u64>, ReclaimError> {
         let memory = self.memories.last_segment()?;
         let entity = self.entities.last_segment()?;
-        Ok(memory.into_iter().chain(entity).max())
+        let statement = self.statements.last_segment()?;
+        Ok(memory.into_iter().chain(entity).chain(statement).max())
     }
 
     fn representative(&self, segment: u64) -> Result<Option<VectorPointer>, ReclaimError> {
-        match self.memories.representative(segment)? {
-            Some(pointer) => Ok(Some(pointer)),
-            None => Ok(self.entities.first_at_or_after(segment, 0)?),
+        if let Some(pointer) = self.memories.representative(segment)? {
+            return Ok(Some(pointer));
         }
+        if let Some(pointer) = self.entities.first_at_or_after(segment, 0)? {
+            return Ok(Some(pointer));
+        }
+        Ok(self.statements.first_at_or_after(segment, 0)?)
     }
 
     fn first_at_or_after(
@@ -138,9 +151,11 @@ impl<'txn> References<'txn> {
     ) -> Result<Option<VectorPointer>, ReclaimError> {
         let memory = self.memories.first_at_or_after(segment, offset)?;
         let entity = self.entities.first_at_or_after(segment, offset)?;
+        let statement = self.statements.first_at_or_after(segment, offset)?;
         Ok(memory
             .into_iter()
             .chain(entity)
+            .chain(statement)
             .min_by_key(|pointer| pointer.frame_offset))
     }
 
@@ -164,16 +179,27 @@ impl<'txn> References<'txn> {
         if overflow.is_some() {
             return Ok((rows, overflow));
         }
-        let (entity, overflow) = self.entities.frame_rows(segment, start, end)?;
+        let (entity, mut overflow) = self.entities.frame_rows(segment, start, end)?;
         rows.extend(entity.into_iter().map(|placement| LiveRef {
             owner: RowOwner::Entity(u128::from_be_bytes(placement.entity.to_bytes())),
             pointer: placement.pointer,
             subject: placement.sealed_under,
         }));
+        if overflow.is_none() {
+            let (statements, statement_overflow) =
+                self.statements.frame_rows(segment, start, end)?;
+            rows.extend(statements.into_iter().map(|placement| LiveRef {
+                owner: RowOwner::Statement(u128::from_be_bytes(placement.statement.to_bytes())),
+                pointer: placement.pointer,
+                subject: placement.sealed_under,
+            }));
+            overflow = statement_overflow;
+        }
         if rows.len() > FRAME_MAX_ROWS {
-            let beyond = rows[FRAME_MAX_ROWS].pointer;
-            rows.truncate(FRAME_MAX_ROWS);
-            return Ok((rows, Some(beyond)));
+            overflow = overflow
+                .into_iter()
+                .chain(rows.drain(FRAME_MAX_ROWS..).map(|row| row.pointer))
+                .min_by_key(|pointer| pointer.frame_offset);
         }
         Ok((rows, overflow))
     }
@@ -729,6 +755,19 @@ impl PlannedPointer {
                     Some(_) => PointerStatus::Changed,
                 });
             }
+            RowOwner::Statement(id) => {
+                let statement = StatementId::from_bytes(id.to_be_bytes());
+                return Ok(match statement_vector_pointer(current, statement)? {
+                    None => PointerStatus::Gone,
+                    Some(placement)
+                        if placement.pointer() == self.old
+                            && placement.sealed_under() == self.key.subject =>
+                    {
+                        PointerStatus::Current
+                    }
+                    Some(_) => PointerStatus::Changed,
+                });
+            }
         };
         let pointer = memory_vector_pointer_get(current, id)?;
         let row = memories
@@ -927,6 +966,10 @@ impl StagedReclaim {
                     (RowOwner::Entity(id), Some(pointer)) => {
                         let entity = EntityId::from_bytes(id.to_be_bytes());
                         entity_vector_pointer_relocate(&wtxn, scope, entity, pointer)?;
+                    }
+                    (RowOwner::Statement(id), Some(pointer)) => {
+                        let statement = StatementId::from_bytes(id.to_be_bytes());
+                        statement_vector_pointer_relocate(&wtxn, scope, statement, pointer)?;
                     }
                 },
                 PointerStatus::Changed => report.skipped_changed += 1,
