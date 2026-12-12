@@ -2211,10 +2211,23 @@ pub struct RecallTraceFusionItem {
     pub lane_scores: Vec<(RetrieverNameWire, f32)>,
 }
 
+/// An extracted statement that helped retrieve a memory.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MatchedStatement {
+    /// The rendered subject, predicate, and object.
+    pub text: String,
+    /// The subject spelling cited by the recalled memory.
+    pub subject: String,
+    /// Absolute event time when the statement supplies one.
+    pub event_at_unix_nanos: Option<u64>,
+}
+
+/// A single recalled memory.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryResult {
     pub memory_id: WireMemoryId,
     pub text: String,
+    pub matched_statements: Vec<MatchedStatement>,
     pub similarity_score: f32,
     pub confidence: f32,
     pub salience: f32,

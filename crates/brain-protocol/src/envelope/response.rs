@@ -594,6 +594,11 @@ mod tests {
             claims_next_cursor: Vec::new(),
             evidence_complete: true,
             memories: vec![MemoryResult {
+                matched_statements: vec![crate::MatchedStatement {
+                    text: "Alice visited the museum".into(),
+                    subject: "Alice".into(),
+                    event_at_unix_nanos: Some(1_700_000_000_000_000_000),
+                }],
                 memory_id: sample_memory_id(),
                 text: "first result".into(),
                 similarity_score: 0.92,
@@ -607,6 +612,7 @@ mod tests {
                 contributing_retrievers: vec![
                     crate::shared::enums::RetrieverNameWire::Semantic,
                     crate::shared::enums::RetrieverNameWire::Lexical,
+                    crate::shared::enums::RetrieverNameWire::Statement,
                 ],
                 fused_score: 0.0164,
                 rerank_score: Some(2.31),

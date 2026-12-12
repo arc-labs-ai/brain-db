@@ -1,6 +1,9 @@
 pub const SCAN_ROWS: u64 = 4096;
 pub const LEXICAL_CANDIDATES: u64 = 65_536;
-pub const CANDIDATES: u64 = SCAN_ROWS + LEXICAL_CANDIDATES;
+/// Maximum number of memories requested by one recall.
+pub const MAX_RECALL_RESULTS: u32 = 1000;
+pub const STATEMENT_CANDIDATES: u64 = MAX_RECALL_RESULTS as u64;
+pub const CANDIDATES: u64 = SCAN_ROWS + LEXICAL_CANDIDATES + STATEMENT_CANDIDATES;
 pub const TEXT_BYTES: u64 = 8 * 1024 * 1024;
 pub const RETURNED_EDGES: u64 = 4096;
 

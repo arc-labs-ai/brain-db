@@ -299,6 +299,7 @@ pub enum Retriever {
     Semantic,
     Lexical,
     Graph,
+    Statement,
 }
 
 /// What the router decided. Consumed by the planner to build the
@@ -640,6 +641,7 @@ fn discriminant_order(r: Retriever) -> u8 {
         Retriever::Semantic => 0,
         Retriever::Lexical => 1,
         Retriever::Graph => 2,
+        Retriever::Statement => 3,
     }
 }
 

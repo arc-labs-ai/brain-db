@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryKind, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
-use brain_index::{RankedItem, RankedItemId};
+use brain_index::{LexicalRetriever, RankedItem, RankedItemId};
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
 };
@@ -16,6 +16,7 @@ use brain_metadata::tables::statement::{
     StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
 };
 use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
+use brain_protocol::MatchedStatement;
 
 use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
 use crate::query::{
@@ -24,8 +25,8 @@ use crate::query::{
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS,
-    LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, STALE_EVIDENCE_CLAIMS, TEXT_BYTES,
-    TXN_OVERLAY_ENTRIES,
+    LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, STALE_EVIDENCE_CLAIMS, STATEMENT_CANDIDATES,
+    TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
@@ -38,10 +39,13 @@ use super::*;
 mod consolidated;
 #[path = "resident_exact_recall_diversity.rs"]
 mod diversity;
+#[path = "resident_exact_recall_statements.rs"]
+mod statements;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
 use diversity::Diversity;
+use statements::{statement_matches, StatementMatches, StatementSearch};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -56,6 +60,7 @@ type QueryVector<'a> = ([u8; 16], &'a [f32; VECTOR_DIM]);
 
 pub struct ExactRecallInputs<'a> {
     cue: &'a str,
+    statements: Option<StatementSearch<'a>>,
     vector: Option<QueryVector<'a>>,
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
@@ -114,6 +119,7 @@ impl<'a> ExactRecallInputs<'a> {
     ) -> Self {
         Self {
             cue,
+            statements: None,
             vector,
             threshold,
             overlay: None,
@@ -129,6 +135,20 @@ impl<'a> ExactRecallInputs<'a> {
     #[must_use]
     pub fn with_diversity_threshold(mut self, threshold: f32) -> Self {
         self.diversity_threshold = threshold;
+        self
+    }
+
+    pub fn with_statement_search(
+        mut self,
+        retriever: &'a dyn LexicalRetriever,
+        sessions: &'a [u64],
+        record_time: Option<u64>,
+    ) -> Self {
+        self.statements = Some(StatementSearch {
+            retriever,
+            sessions,
+            record_time,
+        });
         self
     }
 
@@ -544,6 +564,7 @@ fn overlay_refusal() -> QueryExecutionError {
 /// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks at the best such
 /// score among itself and the sources it replaced in the page.
 pub struct ResidentMemoryHit {
+    matched_statements: Vec<MatchedStatement>,
     row: MemoryMetadata,
     text: String,
     ranking: FusedItem,
@@ -563,6 +584,7 @@ impl ResidentMemoryHit {
             row,
             text,
             ranking,
+            matched_statements: Vec::new(),
             edges,
             weight,
         }
@@ -571,6 +593,10 @@ impl ResidentMemoryHit {
     /// What the recall read about this hit beyond its fused rank.
     pub fn weight(&self) -> RecallWeight {
         self.weight
+    }
+
+    pub fn take_matched_statements(&mut self) -> Vec<MatchedStatement> {
+        std::mem::take(&mut self.matched_statements)
     }
 
     pub fn into_parts(self) -> (MemoryMetadata, String, FusedItem, Option<MemoryEdgePage>) {
@@ -629,6 +655,7 @@ impl RecallWeight {
 
 /// The hits a recall hydrates, in order, with the weight each was ranked by.
 struct WeighedRanks {
+    statements: HashMap<MemoryId, Vec<MatchedStatement>>,
     items: Vec<FusedItem>,
     weights: HashMap<MemoryId, RecallWeight>,
 }
@@ -842,6 +869,7 @@ impl ClaimOutcome {
 enum ObservedOperator {
     LexicalAccess,
     LexicalFilter,
+    StatementAccess,
     SemanticAccess,
     SemanticFilter,
     GraphExpand,
@@ -854,9 +882,10 @@ enum ObservedOperator {
 }
 
 impl ObservedOperator {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::LexicalAccess,
         Self::LexicalFilter,
+        Self::StatementAccess,
         Self::SemanticAccess,
         Self::SemanticFilter,
         Self::GraphExpand,
@@ -872,6 +901,7 @@ impl ObservedOperator {
         match self {
             Self::LexicalAccess => "lexical-access",
             Self::LexicalFilter => "lexical-filter",
+            Self::StatementAccess => "statement-access",
             Self::SemanticAccess => "semantic-access",
             Self::SemanticFilter => "semantic-filter",
             Self::GraphExpand => "graph-expand",
@@ -901,6 +931,7 @@ fn access_operator(plan: &PhysicalPlan) -> ObservedOperator {
     };
     match node.strategy() {
         AccessStrategy::GenerationPostings => ObservedOperator::LexicalAccess,
+        AccessStrategy::StatementPostings => ObservedOperator::StatementAccess,
         AccessStrategy::ExactVectorScan { .. } | AccessStrategy::Ann => {
             ObservedOperator::SemanticAccess
         }
@@ -925,6 +956,7 @@ pub struct ExactRecallMetrics {
     elapsed: Duration,
     observations: [Option<(Estimate, Option<OperatorMetrics>)>; ObservedOperator::ALL.len()],
     lexical: Option<RecallLaneMetrics>,
+    statements: Option<RecallLaneMetrics>,
     semantic: Option<RecallLaneMetrics>,
     graph: Option<RecallLaneMetrics>,
     claim: Option<RecallLaneMetrics>,
@@ -1028,6 +1060,7 @@ impl ExactRecallMetrics {
         [
             (Retriever::Semantic, self.semantic.as_ref()),
             (Retriever::Lexical, self.lexical.as_ref()),
+            (Retriever::Statement, self.statements.as_ref()),
         ]
         .into_iter()
         .filter_map(|(retriever, metrics)| metrics.map(|metrics| (retriever, metrics)))
@@ -1158,6 +1191,7 @@ struct SemanticLane<'a> {
 }
 
 struct RecallPipeline<'a> {
+    statements: Option<OperatorBudget>,
     lexical: Option<OperatorBudget>,
     semantic: Option<SemanticLane<'a>>,
     fusion: OperatorBudget,
@@ -1271,6 +1305,7 @@ impl<'a> RecallPipeline<'a> {
         let fusion = ranked.budget();
 
         let mut lexical = None;
+        let mut statements = None;
         let mut semantic = None;
         let mut graph_budget = None;
         for lane in lanes {
@@ -1315,6 +1350,20 @@ impl<'a> RecallPipeline<'a> {
                         threshold: inputs.threshold,
                     });
                 }
+                AccessStrategy::StatementPostings if statements.is_none() => {
+                    envelope.admit(&[budget])?;
+                    enforce_ceiling(
+                        budget.candidates(),
+                        (limit.get() as u64).min(STATEMENT_CANDIDATES),
+                    )?;
+                    if budget.candidates() == 0
+                        || inputs.statements.is_none()
+                        || inputs.cue.is_empty()
+                    {
+                        return Err(invalid);
+                    }
+                    statements = Some(budget);
+                }
                 AccessStrategy::Graph if graph_budget.is_none() => {
                     envelope.admit(&[budget])?;
                     enforce_ceiling(budget.rows(), GRAPH_EDGE_ENTRIES as u64)?;
@@ -1331,7 +1380,8 @@ impl<'a> RecallPipeline<'a> {
         if lexical.is_some() && inputs.cue.is_empty() {
             return Err(invalid);
         }
-        if graph_budget.is_some() && lexical.is_none() && semantic.is_none() {
+        if graph_budget.is_some() && lexical.is_none() && semantic.is_none() && statements.is_none()
+        {
             return Err(invalid);
         }
 
@@ -1343,6 +1393,7 @@ impl<'a> RecallPipeline<'a> {
         enforce_ceiling(limit.get() as u64, limit_budget.candidates())?;
         Ok(Self {
             lexical,
+            statements,
             semantic,
             fusion,
             rrf_k,
@@ -1634,7 +1685,11 @@ impl ResidentSpaceUse {
             };
             let tokenize_elapsed = tokenize_start.map(|start| start.elapsed());
 
-            if pipeline.semantic.is_some() || !terms.is_empty() || pipeline.graph_budget.is_some() {
+            if pipeline.semantic.is_some()
+                || !terms.is_empty()
+                || pipeline.statements.is_some()
+                || pipeline.graph_budget.is_some()
+            {
                 hits = context.with_snapshot(|snapshot| {
                     let txn = snapshot.txn;
                     let table = txn
@@ -1812,12 +1867,52 @@ impl ResidentSpaceUse {
                         }
                     }
 
+                    let StatementMatches {
+                        ranked: statement_ranks,
+                        by_memory,
+                        ..
+                    } = if let Some(budget) = pipeline.statements {
+                        let start = metrics.is_some().then(Instant::now);
+                        let matches = statement_matches(
+                            self,
+                            read,
+                            &inputs,
+                            budget,
+                            &accepts,
+                            &mut payload_keys,
+                        )?;
+                        if let (Some(metrics), Some(start)) = (&mut metrics, start) {
+                            let elapsed = start.elapsed();
+                            let work = LaneWork {
+                                rows_visited: matches.candidates_read,
+                                ..LaneWork::default()
+                            };
+                            metrics.record(
+                                ObservedOperator::StatementAccess,
+                                observation(
+                                    matches.candidates_read,
+                                    matches.ranked.len() as u64,
+                                    0,
+                                    0,
+                                    elapsed,
+                                ),
+                            );
+                            metrics.statements =
+                                Some(work.finish(budget, &matches.ranked, elapsed));
+                        }
+                        matches
+                    } else {
+                        StatementMatches::default()
+                    };
                     if let Some(end) = inputs.retrieval_end.as_deref_mut() {
                         *end = Some(Instant::now());
                     }
                     let fusion_start = metrics.is_some().then(Instant::now);
                     context.check()?;
-                    let lanes = fusion_lanes(&pipeline, semantic, lexical);
+                    let mut lanes = fusion_lanes(&pipeline, semantic, lexical);
+                    if pipeline.statements.is_some() {
+                        lanes.push((Retriever::Statement, statement_ranks));
+                    }
                     admit_fusion(&context, &lanes, pipeline.fusion.candidates())?;
                     let ranks = fuse_rrf(&lanes, pipeline.rrf_k, &PerRetrieverWeights::default());
                     context.check()?;
@@ -1968,6 +2063,7 @@ impl ResidentSpaceUse {
                         &pipeline,
                         inputs.overlay.as_ref(),
                         WeighedRanks {
+                            statements: by_memory,
                             items: ranks,
                             weights,
                         },
@@ -2175,6 +2271,7 @@ impl ResidentSpaceUse {
         let started = metrics.is_some().then(Instant::now);
         let budget = pipeline.hydration;
         let WeighedRanks {
+            mut statements,
             items: ranks,
             weights,
         } = ranks;
@@ -2285,7 +2382,17 @@ impl ResidentSpaceUse {
             let weight = *weights
                 .get(&id)
                 .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-            hits.push(ResidentMemoryHit::new(row, text, ranking, edges, weight));
+            let mut hit = ResidentMemoryHit::new(row, text, ranking, edges, weight);
+            if let Some(matches) = statements.remove(&id) {
+                let bytes = matches
+                    .iter()
+                    .map(|item| item.text.len() + item.subject.len())
+                    .sum::<usize>() as u64;
+                text_allowance = text_allowance.checked_sub(bytes).ok_or_else(text_refusal)?;
+                hydrated_bytes += bytes;
+                hit.matched_statements = matches;
+            }
+            hits.push(hit);
         }
         if let (Some(metrics), Some(start)) = (metrics, started) {
             let measured = observation(

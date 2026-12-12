@@ -5,7 +5,7 @@ use crate::cost::check_space_recall_budget;
 use crate::error::PlanError;
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS,
-    TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    STATEMENT_CANDIDATES, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::retrieval::fusion::DEFAULT_K;
 
@@ -341,6 +341,23 @@ fn lower_fusion(
         strategies.push(strategy);
         lowered.push(plan);
     }
+    let mut fusion_candidates = SCAN_ROWS + LEXICAL_CANDIDATES;
+    if let Some(count) = stats
+        .claims()
+        .filter(|&count| count > 0 && strategies.contains(&AccessStrategy::GenerationPostings))
+    {
+        let k = (bound.limit().get() as u64)
+            .min(count)
+            .min(STATEMENT_CANDIDATES);
+        fusion_candidates += k;
+        lowered.push(PhysicalPlan::leaf(
+            bound,
+            bound.scope(),
+            AccessStrategy::StatementPostings,
+            OperatorBudget::new(k, k, 0, 0),
+            Estimate::Estimated(k),
+        )?);
+    }
     if lowered.is_empty() {
         return Ok(None);
     }
@@ -350,7 +367,7 @@ fn lower_fusion(
     Ok(Some(PhysicalPlan::fuse(
         lowered,
         RRF_K,
-        OperatorBudget::new(0, CANDIDATES, 0, 0),
+        OperatorBudget::new(0, fusion_candidates, 0, 0),
         Estimate::Unknown,
     )?))
 }

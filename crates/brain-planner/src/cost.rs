@@ -393,6 +393,7 @@ pub fn cost_space_recall(plan: &ExactRecallPlan, stats: &SpaceStats, embed_cache
         if let Some(postings) = stats.lexical_postings() {
             ms += work.lexical_lanes as f32 * postings as f32 * LEXICAL_PER_POSTING_MS;
         }
+        ms += work.statement_candidates as f32 * metadata_point_lookup_cost();
         if let Some(limit) = work.hydrate_limit {
             ms += limit.min(counts.rows()) as f32 * HYDRATE_PER_ROW_MS;
         }
@@ -405,6 +406,7 @@ pub fn cost_space_recall(plan: &ExactRecallPlan, stats: &SpaceStats, embed_cache
 struct RecallWork {
     vector_lanes: u32,
     lexical_lanes: u32,
+    statement_candidates: u64,
     hydrate_limit: Option<u64>,
     limit: Option<u64>,
 }
@@ -417,6 +419,9 @@ impl RecallWork {
                     self.vector_lanes += 1;
                 }
                 AccessStrategy::GenerationPostings => self.lexical_lanes += 1,
+                AccessStrategy::StatementPostings => {
+                    self.statement_candidates += plan.budget().candidates()
+                }
                 AccessStrategy::Graph | AccessStrategy::Claim => {}
             },
             PhysicalPlan::Unary(node) => {

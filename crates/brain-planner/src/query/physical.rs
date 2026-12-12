@@ -7,6 +7,7 @@ use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
 pub enum AccessStrategy {
     ExactVectorScan { row_cap: u64 },
     GenerationPostings,
+    StatementPostings,
     Ann,
     Graph,
     Claim,
@@ -70,7 +71,10 @@ impl PhysicalPlan {
                     return Err(PhysicalPlanError::InvalidRowCap);
                 }
             }
-            AccessStrategy::GenerationPostings | AccessStrategy::Graph | AccessStrategy::Claim => {}
+            AccessStrategy::GenerationPostings
+            | AccessStrategy::StatementPostings
+            | AccessStrategy::Graph
+            | AccessStrategy::Claim => {}
             AccessStrategy::Ann => {
                 return Err(PhysicalPlanError::ReservedAccessStrategy(strategy));
             }
