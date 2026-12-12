@@ -1858,6 +1858,8 @@ fn corpus() -> Vec<Case> {
                 cue_latency_ms: 0.75,
                 query_latency_ms: 0.5,
                 query_reused_cue: false,
+                query_hedge_fired: false,
+                query_hedge_won: false,
             },
         })),
     };

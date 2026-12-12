@@ -41,6 +41,7 @@ mod native_route;
 mod native_space_read;
 mod native_write;
 pub mod query_cues;
+mod query_hedge;
 pub mod resolution;
 pub mod state;
 #[doc(hidden)]
@@ -93,6 +94,10 @@ pub use native_feedback::{check_feedback, commit_feedback, FeedbackCommit, Nativ
 pub use native_route::{ExactSpaceRefusal, ExactSpaceRefusalReason, NativeRoute, OwnerRequest};
 pub use native_space_read::NativeSpaceRead;
 pub use native_write::{NativeSingleOperation, SingleOperationMember, SingleOperationPreview};
+pub use query_hedge::{
+    embed_query_hedged, HedgeDelayTooLong, HedgeOutcome, HedgedEmbed, QueryEmbedHedge,
+    DEFAULT_QUERY_EMBED_HEDGE_MS, HEDGE_OUTCOME_LABELS, MAX_QUERY_EMBED_HEDGE_MS,
+};
 pub use state::access_buffer::{AccessBuffer, DEFAULT_ACCESS_BUFFER_CAPACITY};
 pub use write::{
     AllocatedId, EvidenceRefPhase, IdKind, Phase, PhaseAck, SupersedeReplacement,

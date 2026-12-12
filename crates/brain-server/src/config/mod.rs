@@ -1432,6 +1432,13 @@ pub struct RetrievalConfig {
     /// Zero disables diversity.
     #[serde(default = "default_diversity_threshold")]
     pub diversity_threshold: f32,
+    /// How long a recall's query-cue embed may stay open before one identical
+    /// request is sent through the same embedder, and whichever answers first
+    /// is used. `0` sends no hedge. Write-path embeds are never hedged.
+    /// Refused above [`brain_ops::MAX_QUERY_EMBED_HEDGE_MS`]. Default
+    /// [`brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS`].
+    #[serde(default = "default_query_embed_hedge_ms")]
+    pub query_embed_hedge_ms: u64,
 }
 
 impl Default for RetrievalConfig {
@@ -1441,6 +1448,7 @@ impl Default for RetrievalConfig {
             lexical_language: default_lexical_language(),
             bm25: brain_core::Bm25Config::default(),
             diversity_threshold: default_diversity_threshold(),
+            query_embed_hedge_ms: default_query_embed_hedge_ms(),
         }
     }
 }
@@ -1449,8 +1457,20 @@ fn default_diversity_threshold() -> f32 {
     0.95
 }
 
+impl RetrievalConfig {
+    /// When a recall's query-cue embed sends its hedge.
+    pub fn query_embed_hedge(&self) -> Result<brain_ops::QueryEmbedHedge, ConfigError> {
+        brain_ops::QueryEmbedHedge::from_millis(self.query_embed_hedge_ms)
+            .map_err(|e| ConfigError::Invariant(format!("retrieval.query_embed_hedge_ms: {e}")))
+    }
+}
+
 fn default_lexical_language() -> String {
     "english".to_string()
+}
+
+fn default_query_embed_hedge_ms() -> u64 {
+    brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS
 }
 
 /// `[workers.auto_edge]` TOML section. Controls the substrate
@@ -2468,6 +2488,7 @@ impl Config {
                 "retrieval.diversity_threshold must be in [0, 1]".into(),
             ));
         }
+        self.retrieval.query_embed_hedge()?;
         if self.storage.shard_count == Some(0) {
             return Err(ConfigError::Invariant(
                 "storage.shard_count must be >= 1".into(),

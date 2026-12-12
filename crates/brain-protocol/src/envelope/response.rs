@@ -757,6 +757,8 @@ mod tests {
                     cue_latency_ms: 0.75,
                     query_latency_ms: 0.5,
                     query_reused_cue: false,
+                    query_hedge_fired: true,
+                    query_hedge_won: false,
                 },
             })),
         }));

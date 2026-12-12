@@ -147,6 +147,13 @@ ef_occupancy_scaling = false
 # invalidates every existing lexical index; the shard reports NeedsRebuild
 # on open and the text indexer rebuilds it.
 lexical_language = "english"
+# How long a recall's query-cue embed may stay open, in milliseconds, before
+# one identical request is sent through the same embedder (same endpoint, same
+# tenant credential); whichever answers first with a vector is used and the
+# other is cancelled. At most two requests per cue; a failure is never
+# retried. 0 sends no hedge. Write-path embeds are never hedged. Refused above
+# 60000.
+query_embed_hedge_ms = 450
 
 # Maintenance-worker cadences, in seconds: the sleep between one worker's
 # cycles. A worker takes its cadence when it is registered and keeps it for the
