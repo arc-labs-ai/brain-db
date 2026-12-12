@@ -169,6 +169,7 @@ pub fn run() -> ExitCode {
     let _ = brain_core::RetrievalTuning {
         ef_occupancy_scaling: cfg.retrieval.ef_occupancy_scaling,
         lexical_language: cfg.retrieval.lexical_language.clone(),
+        bm25: cfg.retrieval.bm25,
     }
     .install();
 

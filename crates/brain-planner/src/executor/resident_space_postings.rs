@@ -14,7 +14,7 @@ use brain_metadata::{
 };
 
 use super::exact_recall::ranked;
-use brain_core::SpaceId;
+use brain_core::{Bm25Config, RetrievalTuning, SpaceId};
 use redb::ReadableTableMetadata;
 
 use super::{
@@ -155,7 +155,14 @@ impl ResidentSpaceUse {
             LexicalLane::Empty => return Ok(Vec::new()),
             LexicalLane::Ready { key, postings } => (key, postings),
         };
+        let corpus = postings
+            .corpus(source)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let stats = corpus.stats();
+        let scorer = Bm25Scorer::new(RetrievalTuning::active().bm25, stats.average_length());
         let mut matches = HashMap::new();
+        let mut terms: Vec<_> = terms.iter().collect();
+        terms.sort_unstable();
         let mut lookup_steps_left = LOOKUP_STEPS;
         for term in terms {
             checkpoint()?;
@@ -165,10 +172,13 @@ impl ResidentSpaceUse {
                 LOOKUP_STEPS,
                 "postings lookup step",
             )?;
-            for id in postings
-                .memories(&key.digest(term))
-                .map_err(ResidentSpaceRecordsError::from)?
-            {
+            let term_postings = postings
+                .term_postings(&key.digest(term))
+                .map_err(ResidentSpaceRecordsError::from)?;
+            let idf = stats
+                .inverse_document_frequency(term_postings.document_frequency())
+                .map_err(ResidentSpaceRecordsError::from)?;
+            for posting in term_postings {
                 checkpoint()?;
                 charge(
                     &mut lookup_steps_left,
@@ -176,7 +186,7 @@ impl ResidentSpaceUse {
                     LOOKUP_STEPS,
                     "postings lookup step",
                 )?;
-                let id = id.map_err(ResidentSpaceRecordsError::from)?;
+                let (id, frequency) = posting.map_err(ResidentSpaceRecordsError::from)?;
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
                 }
@@ -190,23 +200,56 @@ impl ResidentSpaceUse {
                 if accepted {
                     let at_capacity = matches.len() >= candidate_ceiling;
                     let candidate = matches.entry(id);
-                    if at_capacity && matches!(candidate, Entry::Vacant(_)) {
-                        return Err(ResidentSpaceRecordsError::SearchBudget {
-                            resource: "lexical candidate",
-                            limit: candidate_ceiling as u64,
+                    let (length_norm, score) = match candidate {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(_) if at_capacity => {
+                            return Err(ResidentSpaceRecordsError::SearchBudget {
+                                resource: "lexical candidate",
+                                limit: candidate_ceiling as u64,
+                            }
+                            .into());
                         }
-                        .into());
-                    }
-                    *candidate.or_insert(0_u32) += 1;
+                        Entry::Vacant(entry) => {
+                            let length =
+                                corpus.length(id).map_err(ResidentSpaceRecordsError::from)?;
+                            entry.insert((scorer.length_norm(length), 0.0))
+                        }
+                    };
+                    *score += scorer.term_score(idf, frequency, *length_norm);
                 }
             }
         }
         let ranked_matches = matches
             .into_iter()
-            .map(|(id, count)| ranked(id, count as f32 / terms.len() as f32))
+            .map(|(id, (_, score))| ranked(id, score as f32))
             .collect();
         checkpoint()?;
         Ok(ranked_matches)
+    }
+}
+
+struct Bm25Scorer {
+    tuning: Bm25Config,
+    average_length: f64,
+}
+
+impl Bm25Scorer {
+    fn new(tuning: Bm25Config, average_length: f64) -> Self {
+        Self {
+            tuning,
+            average_length,
+        }
+    }
+
+    fn length_norm(&self, length: u32) -> f64 {
+        1.0 - self.tuning.b() + self.tuning.b() * f64::from(length) / self.average_length
+    }
+
+    // Lucene BM25 uses tf / (tf + k1 * length_norm).
+    // https://lucene.apache.org/core/10_3_1/core/org/apache/lucene/search/similarities/BM25Similarity.html
+    fn term_score(&self, idf: f64, frequency: u32, length_norm: f64) -> f64 {
+        let frequency = f64::from(frequency);
+        idf * (frequency / (frequency + self.tuning.k1() * length_norm))
     }
 }
 
@@ -537,6 +580,61 @@ mod document_frequency_tests {
         RecordsPhaseSnapshot::read(db, identity, |snapshot| snapshot.stats())
             .unwrap()
             .lexical_postings()
+    }
+
+    #[test]
+    fn bm25_rare_term_outranks_common_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let write = db.write_txn().unwrap();
+        let key = ensure_lexical_key(
+            &write,
+            Some(&InMemoryEntityKeys::new([SEED; 32])),
+            NAMESPACE.raw(),
+            space(),
+            &ProcessLexicalAnalyzer.stamp(),
+        )
+        .unwrap();
+        let cue = [key.digest("alpha"), key.digest("common")];
+        for slot in 1..=5 {
+            insert_terms(&write, memory(slot), &[cue[usize::from(slot != 1)]]).unwrap();
+        }
+        write.commit().unwrap();
+
+        let snapshot = db.read_txn().unwrap();
+        let postings = PostingsReader::open(&snapshot).unwrap();
+        let corpus = postings.corpus(&snapshot).unwrap();
+        let stats = corpus.stats();
+        let scorer = Bm25Scorer::new(Bm25Config::default(), stats.average_length());
+        let mut scores = HashMap::new();
+        for digest in cue {
+            let list = postings.term_postings(&digest).unwrap();
+            let idf = stats
+                .inverse_document_frequency(list.document_frequency())
+                .unwrap();
+            for (id, frequency) in list.map(Result::unwrap) {
+                let norm = scorer.length_norm(corpus.length(id).unwrap());
+                *scores.entry(id).or_insert(0.0) += scorer.term_score(idf, frequency, norm);
+            }
+        }
+        assert!(scores[&memory(1)] > scores[&memory(2)]);
+    }
+
+    #[test]
+    fn bm25_length_normalization_prefers_shorter_memory() {
+        let short = 2;
+        let long = 12;
+        let avg = 7.0;
+        let tuned = Bm25Scorer::new(Bm25Config::default(), avg);
+        assert!(
+            tuned.term_score(1.0, 1, tuned.length_norm(short))
+                > tuned.term_score(1.0, 1, tuned.length_norm(long))
+        );
+        let disabled = Bm25Scorer::new(Bm25Config::new(1.2, 0.0).unwrap(), avg);
+        assert_eq!(
+            disabled.term_score(1.0, 1, disabled.length_norm(short)),
+            disabled.term_score(1.0, 1, disabled.length_norm(long))
+        );
     }
 
     #[test]

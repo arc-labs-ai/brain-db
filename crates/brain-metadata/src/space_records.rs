@@ -118,9 +118,7 @@ impl<'a> LexicalIndexing<'a> {
         )?;
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
-        let mut digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
-        digests.sort_unstable();
-        digests.dedup();
+        let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
         insert_terms(wtxn, memory_id, &digests)
     }
 }
@@ -2296,7 +2294,9 @@ mod space_encode_commit {
 
     /// Every (term digest, memory) postings pair, then every (memory, term
     /// digest) forward pair.
-    type PostingsSnapshot = (Vec<([u8; 32], [u8; 16])>, Vec<([u8; 16], [u8; 32])>);
+    type PostingsSnapshot = (Vec<PostingRow>, Vec<ForwardRow>);
+    type PostingRow = ([u8; 32], ([u8; 16], u32));
+    type ForwardRow = ([u8; 16], ([u8; 32], u32));
 
     struct WordAnalyzer {
         version: u32,
@@ -2458,8 +2458,10 @@ mod space_encode_commit {
     fn postings_replay_matches_live() {
         let fixture = Fixture::new();
         let analyzer = WordAnalyzer { version: 1 };
-        let a = fixture.body_at(0, 83, "one two three");
-        let group = fixture.encode_group(91, &[a]);
+        let a = fixture.body_at(0, 83, "one one two three");
+        let b = fixture.body_at(1, 84, "three two");
+        let ids = [a.memory_id, b.memory_id];
+        let group = fixture.encode_group(91, &[a, b]);
         fixture
             .commit_indexed_transaction(Lsn(51), &group, &analyzer)
             .unwrap();
@@ -2470,6 +2472,24 @@ mod space_encode_commit {
         assert_eq!(fixture.postings_snapshot(), live);
         let fixture = fixture.reopen();
         assert_eq!(fixture.postings_snapshot(), live);
+        let txn = fixture.db.read_txn().unwrap();
+        let postings = crate::PostingsReader::open(&txn).unwrap();
+        let corpus = postings.corpus(&txn).unwrap();
+        let lengths = ids.map(|id| corpus.length(id).unwrap());
+        let recount = ids.map(|id| {
+            live.1
+                .iter()
+                .filter(|(memory, _)| *memory == id.to_be_bytes())
+                .map(|(_, (_, count))| count)
+                .sum::<u32>()
+        });
+        assert_eq!(lengths, recount);
+        assert_eq!(lengths, [4, 2]);
+        assert_eq!(corpus.stats().documents(), ids.len() as u64);
+        assert_eq!(
+            corpus.stats().average_length(),
+            f64::from(recount.iter().sum::<u32>()) / ids.len() as f64
+        );
     }
 
     #[test]

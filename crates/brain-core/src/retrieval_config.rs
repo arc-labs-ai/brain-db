@@ -25,6 +25,8 @@ pub struct RetrievalTuning {
     /// nothing. Unsegmented scripts are tokenised as character bigrams and are
     /// never stemmed, whatever this is set to. Default `"english"`.
     pub lexical_language: String,
+    /// The memory lexical lane scoring parameters.
+    pub bm25: Bm25Config,
 }
 
 impl Default for RetrievalTuning {
@@ -32,6 +34,7 @@ impl Default for RetrievalTuning {
         Self {
             ef_occupancy_scaling: false,
             lexical_language: "english".to_string(),
+            bm25: Bm25Config::default(),
         }
     }
 }
@@ -52,5 +55,68 @@ impl RetrievalTuning {
     #[must_use]
     pub fn active() -> &'static RetrievalTuning {
         RETRIEVAL_TUNING.get_or_init(RetrievalTuning::default)
+    }
+}
+
+/// Validated BM25 tuning for memory recall.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "Bm25Parameters")]
+pub struct Bm25Config {
+    k1: f64,
+    b: f64,
+}
+
+// Both settings are finite, so equality is reflexive.
+impl Eq for Bm25Config {}
+
+impl Bm25Config {
+    /// Construct tuning with finite nonnegative saturation and a length
+    /// normalization weight between zero and one.
+    pub fn new(k1: f64, b: f64) -> Result<Self, &'static str> {
+        if !k1.is_finite() || k1 < 0.0 {
+            return Err("BM25 k1 must be finite and nonnegative");
+        }
+        if !(0.0..=1.0).contains(&b) {
+            return Err("BM25 b must be between zero and one");
+        }
+        Ok(Self { k1, b })
+    }
+
+    /// Term frequency saturation.
+    pub const fn k1(self) -> f64 {
+        self.k1
+    }
+
+    /// Document length normalization weight.
+    pub const fn b(self) -> f64 {
+        self.b
+    }
+}
+
+impl Default for Bm25Config {
+    fn default() -> Self {
+        Self { k1: 1.2, b: 0.75 }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Bm25Parameters {
+    k1: f64,
+    b: f64,
+}
+
+impl Default for Bm25Parameters {
+    fn default() -> Self {
+        let Bm25Config { k1, b } = Bm25Config::default();
+        Self { k1, b }
+    }
+}
+
+impl TryFrom<Bm25Parameters> for Bm25Config {
+    type Error = &'static str;
+
+    fn try_from(params: Bm25Parameters) -> Result<Self, Self::Error> {
+        Self::new(params.k1, params.b)
     }
 }

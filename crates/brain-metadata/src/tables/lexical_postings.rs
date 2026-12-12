@@ -28,12 +28,12 @@
 //! from the analyzer in use, has no usable postings: the lexical lane
 //! refuses with [`LexicalPostingsError`] and never reads a partial index.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use brain_core::{MemoryId, SpaceId};
 use redb::{
     MultimapTableDefinition, MultimapValue, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    TableDefinition,
+    ReadableTableMetadata, TableDefinition,
 };
 use zeroize::Zeroizing;
 
@@ -41,13 +41,20 @@ use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use super::memory_payload::MemoryPayload;
 use crate::row_aad::{push_hex, SPACE_KEYED};
 
-/// Term digest to the memories containing the term.
-pub const LEXICAL_POSTINGS_TABLE: MultimapTableDefinition<'static, [u8; 32], [u8; 16]> =
+type PostingValue = ([u8; 16], u32);
+type ForwardValue = ([u8; 32], u32);
+
+/// Term digest to each memory and its term frequency.
+pub const LEXICAL_POSTINGS_TABLE: MultimapTableDefinition<'static, [u8; 32], PostingValue> =
     MultimapTableDefinition::new("lexical_postings");
 
-/// Memory to the term digests it was filed under.
-pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], [u8; 32]> =
+/// Memory to its term digests and their frequencies.
+pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], ForwardValue> =
     MultimapTableDefinition::new("lexical_forward");
+
+// One length per indexed memory and one token total per generation.
+const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
+const TOKEN_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_token_total");
 
 /// The sealed term key. One row, [`SINGLETON_ROW`].
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
@@ -236,6 +243,10 @@ pub enum LexicalPostingsError {
     /// stamp.
     #[error("lexical term key does not match its stamp")]
     KeyStampMismatch,
+
+    /// The postings and corpus statistics disagree.
+    #[error("inconsistent lexical corpus statistics")]
+    CorpusStats,
 
     /// redb failed; the message is the cause.
     #[error("storage: {0}")]
@@ -427,68 +438,144 @@ fn read_stamp(rtxn: &redb::ReadTransaction) -> Result<StoredStamp, LexicalPostin
     }
 }
 
-/// File `id` under each digest, in both tables. Repeating a digest or
-/// re-filing a memory changes nothing.
-///
-/// # Errors
-/// [`LexicalPostingsError::Storage`] on a redb failure.
+/// File the term occurrences of `id`. Re-filing keeps the maximum frequency
+/// for each term. The caller aborts the transaction on any error.
 pub fn insert_terms(
     wtxn: &redb::WriteTransaction,
     id: MemoryId,
     digests: &[TermDigest],
 ) -> Result<(), LexicalPostingsError> {
-    let id_bytes = id.to_be_bytes();
+    let id = id.to_be_bytes();
     let mut postings = wtxn
         .open_multimap_table(LEXICAL_POSTINGS_TABLE)
         .map_err(storage)?;
     let mut forward = wtxn
         .open_multimap_table(LEXICAL_FORWARD_TABLE)
         .map_err(storage)?;
-    for d in digests {
-        postings.insert(d.as_bytes(), &id_bytes).map_err(storage)?;
-        forward.insert(&id_bytes, d.as_bytes()).map_err(storage)?;
+    let mut lengths = wtxn.open_table(LENGTHS).map_err(storage)?;
+    let previous = lengths.get(id).map_err(storage)?.map(|row| row.value());
+    let existing = if previous.is_some() {
+        forward
+            .get(id)
+            .map_err(storage)?
+            .map(|row| row.map(|row| row.value()).map_err(storage))
+            .collect::<Result<HashMap<_, _>, _>>()?
+    } else {
+        HashMap::new()
+    };
+
+    let mut sorted = digests.to_vec();
+    sorted.sort_unstable();
+    let mut length = previous.unwrap_or(0);
+    for group in sorted.chunk_by(|a, b| a == b) {
+        let digest = group[0].as_bytes();
+        let count = u32::try_from(group.len()).map_err(|_| LexicalPostingsError::CorpusStats)?;
+        let old = existing.get(digest).copied().unwrap_or(0);
+        if count <= old {
+            continue;
+        }
+        length = length
+            .checked_add(count - old)
+            .ok_or(LexicalPostingsError::CorpusStats)?;
+        if old != 0 {
+            postings.remove(digest, (id, old)).map_err(storage)?;
+            forward.remove(id, (*digest, old)).map_err(storage)?;
+        }
+        postings.insert(digest, (id, count)).map_err(storage)?;
+        forward.insert(id, (*digest, count)).map_err(storage)?;
+    }
+    if previous != Some(length) {
+        update_token_total(wtxn, previous.unwrap_or(0), length)?;
+        lengths.insert(id, length).map_err(storage)?;
     }
     Ok(())
 }
 
-/// Remove every posting of `id`, using the forward table alone. Needs no
-/// key and no tokenizer. Returns how many digests were removed; a memory
-/// with none is a no-op.
-///
-/// # Errors
-/// [`LexicalPostingsError::Storage`] on a redb failure.
+/// Remove every posting of `id` without a term key or tokenizer.
+/// Returns the number of distinct terms removed. The caller aborts on error.
 pub fn remove_memory(
     wtxn: &redb::WriteTransaction,
     id: MemoryId,
 ) -> Result<usize, LexicalPostingsError> {
-    let id_bytes = id.to_be_bytes();
+    let id = id.to_be_bytes();
+    let mut lengths = wtxn.open_table(LENGTHS).map_err(storage)?;
+    let Some(length) = lengths.remove(id).map_err(storage)?.map(|row| row.value()) else {
+        return Ok(0);
+    };
     let mut forward = wtxn
         .open_multimap_table(LEXICAL_FORWARD_TABLE)
         .map_err(storage)?;
-    let mut digests = Vec::new();
-    for v in forward.remove_all(&id_bytes).map_err(storage)? {
-        digests.push(v.map_err(storage)?.value());
-    }
     let mut postings = wtxn
         .open_multimap_table(LEXICAL_POSTINGS_TABLE)
         .map_err(storage)?;
-    for d in &digests {
-        postings.remove(d, &id_bytes).map_err(storage)?;
+    let mut removed = 0;
+    for entry in forward.remove_all(id).map_err(storage)? {
+        let (digest, count) = entry.map_err(storage)?.value();
+        postings.remove(digest, (id, count)).map_err(storage)?;
+        removed += 1;
     }
-    Ok(digests.len())
+    update_token_total(wtxn, length, 0)?;
+    Ok(removed)
+}
+
+fn update_token_total(
+    txn: &redb::WriteTransaction,
+    old: u32,
+    new: u32,
+) -> Result<(), LexicalPostingsError> {
+    let mut table = txn.open_table(TOKEN_TOTAL).map_err(storage)?;
+    let tokens = table
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map_or(0_u64, |row| row.value());
+    let tokens = tokens
+        .checked_sub(u64::from(old))
+        .and_then(|tokens| tokens.checked_add(u64::from(new)))
+        .ok_or(LexicalPostingsError::CorpusStats)?;
+    table.insert(SINGLETON_ROW, tokens).map_err(storage)?;
+    Ok(())
+}
+
+/// The corpus statistics visible to one records snapshot.
+#[derive(Clone, Copy)]
+pub struct CorpusStats {
+    documents: u64,
+    tokens: u64,
+}
+
+impl CorpusStats {
+    /// Number of indexed memories, including those with no tokens.
+    pub const fn documents(self) -> u64 {
+        self.documents
+    }
+
+    /// Average indexed token count per memory.
+    pub fn average_length(self) -> f64 {
+        if self.documents == 0 {
+            0.0
+        } else {
+            self.tokens as f64 / self.documents as f64
+        }
+    }
+
+    /// Lucene's non-negative BM25 inverse document frequency.
+    /// <https://lucene.apache.org/core/10_3_1/core/org/apache/lucene/search/similarities/BM25Similarity.html>
+    pub fn inverse_document_frequency(self, frequency: u64) -> Result<f64, LexicalPostingsError> {
+        let absent = self
+            .documents
+            .checked_sub(frequency)
+            .ok_or(LexicalPostingsError::CorpusStats)?;
+        Ok(((absent as f64 + 0.5) / (frequency as f64 + 0.5)).ln_1p())
+    }
 }
 
 /// The postings of a RECALL snapshot.
 pub struct PostingsReader {
-    table: Option<redb::ReadOnlyMultimapTable<[u8; 32], [u8; 16]>>,
+    table: Option<redb::ReadOnlyMultimapTable<[u8; 32], PostingValue>>,
 }
 
 impl PostingsReader {
-    /// Open the postings table in `rtxn`. A snapshot with no table reads as
-    /// empty; [`verify_stamp`] is what refuses an unbuilt generation.
-    ///
-    /// # Errors
-    /// [`LexicalPostingsError::Storage`] on a redb failure.
+    /// Open the postings table in `rtxn`. A snapshot with no table reads as empty.
     pub fn open(rtxn: &redb::ReadTransaction) -> Result<Self, LexicalPostingsError> {
         match rtxn.open_multimap_table(LEXICAL_POSTINGS_TABLE) {
             Ok(table) => Ok(Self { table: Some(table) }),
@@ -497,46 +584,124 @@ impl PostingsReader {
         }
     }
 
-    /// The memories filed under `digest`, in id order.
-    ///
-    /// # Errors
-    /// [`LexicalPostingsError::Storage`] on a redb failure.
-    pub fn memories(&self, digest: &TermDigest) -> Result<PostingIter<'_>, LexicalPostingsError> {
-        let inner = match &self.table {
-            Some(t) => Some(t.get(digest.as_bytes()).map_err(storage)?),
-            None => None,
+    /// Open document lengths and the corpus total from the query snapshot.
+    pub fn corpus(
+        &self,
+        rtxn: &redb::ReadTransaction,
+    ) -> Result<CorpusReader, LexicalPostingsError> {
+        let lengths = match rtxn.open_table(LENGTHS) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(storage(error)),
         };
-        Ok(PostingIter { inner })
+        let documents = lengths
+            .as_ref()
+            .map_or(Ok(0), ReadableTableMetadata::len)
+            .map_err(storage)?;
+        let tokens = match rtxn.open_table(TOKEN_TOTAL) {
+            Ok(table) => table
+                .get(SINGLETON_ROW)
+                .map_err(storage)?
+                .ok_or(LexicalPostingsError::CorpusStats)?
+                .value(),
+            Err(redb::TableError::TableDoesNotExist(_)) if documents == 0 => 0,
+            Err(error) => return Err(storage(error)),
+        };
+        if documents == 0 && tokens != 0 {
+            return Err(LexicalPostingsError::CorpusStats);
+        }
+        Ok(CorpusReader {
+            lengths,
+            stats: CorpusStats { documents, tokens },
+        })
     }
 
-    /// How many memories are filed under `digest` in this snapshot: one key
-    /// lookup, and the count redb keeps with each posting list, so no posting
-    /// is read. A digest never filed has zero.
-    ///
-    /// # Errors
-    /// [`LexicalPostingsError::Storage`] on a redb failure.
+    /// The memories filed under `digest`, in id order.
+    pub fn memories(&self, digest: &TermDigest) -> Result<PostingIter<'_>, LexicalPostingsError> {
+        Ok(PostingIter(self.term_postings(digest)?))
+    }
+
+    /// Term frequencies and memory ids, in memory id order.
+    pub fn term_postings(
+        &self,
+        digest: &TermDigest,
+    ) -> Result<TermPostings<'_>, LexicalPostingsError> {
+        let inner = self
+            .table
+            .as_ref()
+            .map(|table| table.get(digest.as_bytes()))
+            .transpose()
+            .map_err(storage)?;
+        Ok(TermPostings { inner })
+    }
+
+    /// Document frequency, from the posting-list count redb maintains.
     pub fn document_frequency(&self, digest: &TermDigest) -> Result<u64, LexicalPostingsError> {
-        match &self.table {
-            Some(t) => Ok(t.get(digest.as_bytes()).map_err(storage)?.len()),
-            None => Ok(0),
-        }
+        Ok(self.term_postings(digest)?.document_frequency())
+    }
+}
+
+/// The document lengths and corpus totals of a RECALL snapshot.
+pub struct CorpusReader {
+    lengths: Option<redb::ReadOnlyTable<[u8; 16], u32>>,
+    stats: CorpusStats,
+}
+
+impl CorpusReader {
+    /// Corpus-wide values for scoring each term.
+    pub const fn stats(&self) -> CorpusStats {
+        self.stats
+    }
+
+    /// Indexed token count for a memory referenced by a posting.
+    pub fn length(&self, id: MemoryId) -> Result<u32, LexicalPostingsError> {
+        self.lengths
+            .as_ref()
+            .ok_or(LexicalPostingsError::CorpusStats)?
+            .get(id.to_be_bytes())
+            .map_err(storage)?
+            .map(|row| row.value())
+            .ok_or(LexicalPostingsError::CorpusStats)
+    }
+}
+
+/// The postings under one digest.
+pub struct TermPostings<'a> {
+    inner: Option<MultimapValue<'a, PostingValue>>,
+}
+
+impl TermPostings<'_> {
+    /// Number of memories remaining in this list.
+    pub fn document_frequency(&self) -> u64 {
+        self.inner.as_ref().map_or(0, MultimapValue::len)
+    }
+}
+
+impl Iterator for TermPostings<'_> {
+    type Item = Result<(MemoryId, u32), LexicalPostingsError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(
+            self.inner
+                .as_mut()?
+                .next()?
+                .map(|row| {
+                    let (id, count) = row.value();
+                    (MemoryId::from_be_bytes(id), count)
+                })
+                .map_err(storage),
+        )
     }
 }
 
 /// The memories under one digest.
-pub struct PostingIter<'a> {
-    inner: Option<MultimapValue<'a, [u8; 16]>>,
-}
+pub struct PostingIter<'a>(TermPostings<'a>);
 
 impl Iterator for PostingIter<'_> {
     type Item = Result<MemoryId, LexicalPostingsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.inner.as_mut()?.next()?;
-        Some(
-            next.map(|g| MemoryId::from_be_bytes(g.value()))
-                .map_err(storage),
-        )
+        Some(self.0.next()?.map(|(id, _)| id))
     }
 }
 
@@ -680,6 +845,103 @@ mod tests {
         w.commit().unwrap();
         assert_eq!(df(&db, &cat), 298);
         assert_eq!(df(&db, &dog), 0);
+    }
+
+    #[test]
+    fn bm25_postings_stats_match_recount() {
+        let (dir, mut db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let terms = ["ant", "bat", "cat", "dog"];
+        let key = mint(&db, &keys);
+        let mut digests = terms.map(|term| key.digest(term));
+        let occurrences = |digests: [TermDigest; 4], counts: [u32; 4]| {
+            digests
+                .into_iter()
+                .zip(counts)
+                .flat_map(|(digest, count)| std::iter::repeat_n(digest, count as usize))
+                .collect::<Vec<_>>()
+        };
+        let mut expected = [None; 12];
+        let mut seed = 222_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize
+        };
+        for step in 0..120 {
+            let slot = random() % expected.len();
+            let id = memory(slot as u64 + 1);
+            let write = db.begin_write().unwrap();
+            if random() % 3 == 0 {
+                remove_memory(&write, id).unwrap();
+                expected[slot] = None;
+            } else {
+                let counts = digests.map(|_| (random() % 4) as u32);
+                insert_terms(&write, id, &occurrences(digests, counts)).unwrap();
+                let stored = expected[slot].get_or_insert([0; 4]);
+                for (current, count) in stored.iter_mut().zip(counts) {
+                    *current = (*current).max(count);
+                }
+            }
+            write.commit().unwrap();
+
+            if step == 60 {
+                db = redb::Database::create(dir.path().join("rebuilt.redb")).unwrap();
+                let key = mint(&db, &keys);
+                digests = terms.map(|term| key.digest(term));
+                let rebuilt = db.begin_write().unwrap();
+                for (slot, counts) in expected.iter().enumerate() {
+                    if let Some(counts) = counts {
+                        insert_terms(
+                            &rebuilt,
+                            memory(slot as u64 + 1),
+                            &occurrences(digests, *counts),
+                        )
+                        .unwrap();
+                    }
+                }
+                rebuilt.commit().unwrap();
+            }
+            let read = db.begin_read().unwrap();
+            let postings = PostingsReader::open(&read).unwrap();
+            let corpus = postings.corpus(&read).unwrap();
+            let documents = expected.iter().flatten().count() as u64;
+            let tokens = expected.iter().flatten().flatten().copied().sum::<u32>();
+            assert_eq!(corpus.stats().documents(), documents, "step {step}");
+            let average = if documents == 0 {
+                0.0
+            } else {
+                f64::from(tokens) / documents as f64
+            };
+            assert_eq!(corpus.stats().average_length(), average, "step {step}");
+            for (index, digest) in digests.iter().enumerate() {
+                let expected_postings: Vec<_> = expected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, counts)| {
+                        let count = counts.as_ref()?[index];
+                        (count != 0).then(|| (memory(slot as u64 + 1), count))
+                    })
+                    .collect();
+                let list = postings.term_postings(digest).unwrap();
+                assert_eq!(
+                    list.document_frequency(),
+                    expected_postings.len() as u64,
+                    "step {step}, term {index}"
+                );
+                assert_eq!(
+                    list.collect::<Result<Vec<_>, _>>().unwrap(),
+                    expected_postings
+                );
+            }
+            for (slot, counts) in expected.iter().enumerate() {
+                if let Some(counts) = counts {
+                    assert_eq!(
+                        corpus.length(memory(slot as u64 + 1)).unwrap(),
+                        counts.iter().sum::<u32>()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

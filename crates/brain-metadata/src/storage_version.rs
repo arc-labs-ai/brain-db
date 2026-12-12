@@ -110,7 +110,7 @@ impl SpaceRecordsOwnerStamp {
 /// the stamp for its row layout and indexes. A different stamp is refused
 /// before the database is returned to callers; incompatible files require a
 /// fresh data directory.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";

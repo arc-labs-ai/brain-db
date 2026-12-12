@@ -3893,7 +3893,9 @@ fn assert_postings_read(
     assert_eq!(lexical.rows_visited(), rows);
 }
 
-type PostingsDump = (Vec<([u8; 32], [u8; 16])>, Vec<([u8; 16], [u8; 32])>);
+type PostingsDump = (Vec<PostingRow>, Vec<ForwardRow>);
+type PostingRow = ([u8; 32], ([u8; 16], u32));
+type ForwardRow = ([u8; 16], ([u8; 32], u32));
 
 /// Every (digest, memory) pair of the postings table and every (memory,
 /// digest) pair of the forward table, read from a closed generation.
@@ -4040,7 +4042,7 @@ fn exact_recall_postings_forget_removes_entries() {
 
         let (postings, forward) = postings_dump(&fixture, &published);
         let forgotten_bytes = forgotten.to_be_bytes();
-        assert!(postings.iter().all(|(_, id)| *id != forgotten_bytes));
+        assert!(postings.iter().all(|(_, (id, _))| *id != forgotten_bytes));
         assert!(forward.iter().all(|(id, _)| *id != forgotten_bytes));
         for survivor in [recall_id(1), recall_id(3)] {
             assert_eq!(
