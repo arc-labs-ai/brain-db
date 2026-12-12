@@ -307,8 +307,9 @@ pub use space_retirement::{
 pub use space_session_index::{select_session_forget, session_memories_first_n};
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,
-    statement_vector_count, statement_vector_revision, StatementEmbedCandidate,
-    StatementEmbedInput, StatementEmbedRequest, StatementVectorMaintainer, StatementVectorPointer,
+    statement_embed_token, statement_vector_count, statement_vector_revision,
+    statement_vector_revision_bump, StatementEmbedCandidate, StatementEmbedInput,
+    StatementEmbedRequest, StatementVectorMaintainer, StatementVectorPointer,
 };
 #[cfg(target_os = "linux")]
 pub use space_subject_erasure::{
