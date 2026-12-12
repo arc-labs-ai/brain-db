@@ -955,6 +955,11 @@ fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpEr
                 .map(|queued| queued == 0)
                 .map_err(unavailable)
         }),
+        SpaceWork::StatementVectors => records.with_scoped_snapshot(unavailable, |txn, _| {
+            brain_metadata::statement_embed_queue_len(txn)
+                .map(|queued| queued == 0)
+                .map_err(unavailable)
+        }),
         SpaceWork::Consolidation => records.with_scoped_snapshot(unavailable, |txn, _| {
             brain_metadata::consolidation_queue(txn, 1)
                 .map(|queued| queued.is_empty())

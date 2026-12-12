@@ -198,16 +198,23 @@ pub struct SpaceWorkHints {
     entity_vectors: KindHints,
     consolidation: KindHints,
     statement_vectors: KindHints,
+    statement_vector_ready: flume::Sender<()>,
+    statement_vector_input: flume::Receiver<()>,
 }
 
 impl SpaceWorkHints {
     pub fn new() -> Self {
-        Self::with_capacity(NonZeroUsize::MIN.saturating_add(TRACKED_SPACES_PER_KIND - 1))
+        Self::with_capacity(Self::tracking_capacity())
+    }
+
+    pub fn tracking_capacity() -> NonZeroUsize {
+        NonZeroUsize::MIN.saturating_add(TRACKED_SPACES_PER_KIND - 1)
     }
 
     fn with_capacity(capacity: NonZeroUsize) -> Self {
         let (extraction_ready, extraction_input) = flume::bounded(1);
         let (link_ready, link_input) = flume::bounded(1);
+        let (statement_vector_ready, statement_vector_input) = flume::bounded(1);
         Self {
             capacity,
             extraction_ready,
@@ -219,6 +226,8 @@ impl SpaceWorkHints {
             entity_vectors: KindHints::new(),
             consolidation: KindHints::new(),
             statement_vectors: KindHints::new(),
+            statement_vector_ready,
+            statement_vector_input,
         }
     }
 
@@ -244,6 +253,19 @@ impl SpaceWorkHints {
             Ok(()) | Err(flume::TrySendError::Full(())) => {}
             Err(flume::TrySendError::Disconnected(())) => {
                 unreachable!("work hints own a link receiver")
+            }
+        }
+    }
+
+    pub fn statement_vector_input(&self) -> flume::Receiver<()> {
+        self.statement_vector_input.clone()
+    }
+
+    pub fn signal_statement_vectors(&self) {
+        match self.statement_vector_ready.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => {}
+            Err(flume::TrySendError::Disconnected(())) => {
+                unreachable!("work hints own a statement-vector receiver")
             }
         }
     }

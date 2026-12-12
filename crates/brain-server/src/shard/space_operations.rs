@@ -62,6 +62,7 @@ mod registry;
 mod retire;
 mod schema;
 mod session;
+mod statement_vectors;
 mod stats_rebuild;
 #[cfg(test)]
 mod tests;
@@ -95,6 +96,9 @@ use registry::{
     SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
+pub use statement_vectors::{
+    StatementVectorDirectory, StatementVectorSettings, StatementVectorShard,
+};
 #[cfg(test)]
 use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;
@@ -118,6 +122,7 @@ pub struct SpaceOperations {
     lexical: LexicalUpdates,
     events: Arc<brain_ops::EventBus>,
     hints: SpaceWorkHints,
+    statement_vectors: Option<Arc<StatementVectorShard>>,
     derivation_backlog: SpaceDerivationBacklog,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
@@ -153,6 +158,45 @@ pub struct ContentHitQueryInput {
 impl SpaceOperations {
     pub fn extraction_input(&self) -> flume::Receiver<()> {
         self.hints.extraction_input()
+    }
+
+    pub fn statement_vector_input(&self) -> flume::Receiver<()> {
+        self.hints.statement_vector_input()
+    }
+
+    pub fn with_statement_vectors(mut self, shard: Option<Arc<StatementVectorShard>>) -> Self {
+        self.statement_vectors = shard;
+        self
+    }
+
+    pub fn statement_vectors_enabled(&self) -> bool {
+        self.statement_vectors.is_some()
+    }
+
+    pub fn statement_vector_settings(&self) -> Option<StatementVectorSettings> {
+        self.statement_vectors
+            .as_ref()
+            .map(|shard| shard.settings())
+    }
+
+    pub fn statement_vector_directory(&self) -> Option<&Arc<StatementVectorDirectory>> {
+        self.statement_vectors
+            .as_ref()
+            .map(|shard| shard.directory())
+    }
+
+    pub fn request_statement_warm(&self, key: SlotKey) {
+        if let Some(shard) = &self.statement_vectors {
+            if shard.wake().post(key) {
+                self.hints.signal_statement_vectors();
+            }
+        }
+    }
+
+    pub fn statement_warm_requests(&self, limit: NonZeroUsize) -> Vec<SlotKey> {
+        self.statement_vectors
+            .as_ref()
+            .map_or_else(Vec::new, |shard| shard.wake().take(limit))
     }
 
     pub fn link_input(&self) -> flume::Receiver<()> {
@@ -245,6 +289,7 @@ impl SpaceOperations {
             lexical: LexicalUpdates::default(),
             events: Arc::new(brain_ops::EventBus::default()),
             hints: SpaceWorkHints::new(),
+            statement_vectors: None,
             derivation_backlog: SpaceDerivationBacklog::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
