@@ -8981,6 +8981,116 @@ mod tests {
     }
 
     #[test]
+    fn subject_recall_config_rejects_invalid_limits() {
+        use crate::config::{Config, RetrievalConfig, SubjectRecallSettings};
+
+        let defaults = SubjectRecallSettings::default();
+        let required_probes =
+            SubjectRecallLimits::windows(defaults.max_cue_tokens) + 4 * defaults.max_subjects;
+        let invalid = [
+            (
+                "max_subjects",
+                SubjectRecallSettings {
+                    max_subjects: 9,
+                    ..defaults
+                },
+            ),
+            (
+                "max_cue_tokens",
+                SubjectRecallSettings {
+                    max_cue_tokens: 65,
+                    ..defaults
+                },
+            ),
+            (
+                "max_name_probes",
+                SubjectRecallSettings {
+                    max_name_probes: 2049,
+                    ..defaults
+                },
+            ),
+            (
+                "per_subject_window",
+                SubjectRecallSettings {
+                    per_subject_window: 257,
+                    request_window: 512,
+                    ..defaults
+                },
+            ),
+            (
+                "request_window",
+                SubjectRecallSettings {
+                    request_window: 513,
+                    ..defaults
+                },
+            ),
+            (
+                "per_subject_window",
+                SubjectRecallSettings {
+                    per_subject_window: 0,
+                    ..defaults
+                },
+            ),
+            (
+                "request_window",
+                SubjectRecallSettings {
+                    request_window: 0,
+                    ..defaults
+                },
+            ),
+            (
+                "per_subject_window",
+                SubjectRecallSettings {
+                    per_subject_window: 2,
+                    request_window: 1,
+                    ..defaults
+                },
+            ),
+            (
+                "max_name_probes",
+                SubjectRecallSettings {
+                    max_name_probes: required_probes - 1,
+                    ..defaults
+                },
+            ),
+        ];
+        let mut cfg = Config::for_tests();
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert_eq!(spawn.recall_subject_limits, SubjectRecallLimits::default());
+        for (setting, limits) in invalid {
+            cfg.retrieval.subject_recall = limits;
+            let Err(error @ ShardSpawnConfigError::SubjectRecall(_)) =
+                ShardSpawnConfig::from_config(&cfg, stub_shard_deps())
+            else {
+                panic!("expected subject recall config refusal for {setting}: {limits:?}");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("retrieval.subject_recall.{setting}")),
+                "{error}"
+            );
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RetrievalSection {
+            retrieval: RetrievalConfig,
+        }
+        let section: RetrievalSection =
+            toml::from_str("[retrieval.subject_recall]\nmax_subjects = 0\n").unwrap();
+        assert_eq!(
+            section.retrieval.subject_recall,
+            SubjectRecallSettings {
+                max_subjects: 0,
+                ..defaults
+            }
+        );
+        cfg.retrieval = section.retrieval;
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert!(!spawn.recall_subject_limits.enabled());
+    }
+
+    #[test]
     fn default_pending_capacity_admits_a_maximum_size_transaction() {
         assert!(ShardSpawnConfig::validate_pending_capacity(PendingCapacity::default()).is_ok());
     }

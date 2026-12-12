@@ -4150,11 +4150,10 @@ async fn recall_claims_over_native_request() {
         subject_name: "someone".into(),
         ..recall_request_for_test("tea")
     };
-    let error = preview_error(
-        round_trip(&mut client, 23, RequestBody::Recall(named)).await,
-        ErrorCodeWire::InvalidArgument,
-    );
-    assert!(error.message.contains("subject_name"), "{error:?}");
+    let frame = claim_recall(&mut client, 23, named).await;
+    assert!(frame.is_final);
+    assert_eq!(frame.shape, AnswerShapeWire::Passages);
+    assert!(frame.memories.iter().any(|memory| memory.memory_id == tea));
     assert!(recall_ids(&mut client, 25, "tea").await.contains(&tea));
 
     drop(client);

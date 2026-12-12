@@ -9,3 +9,6 @@ mod scorer;
 
 pub use detect::{detect_subjects, SubjectCandidates};
 pub use scorer::{SubjectRanking, SubjectRecall, SubjectWork, SUBJECT_LANE_TAG};
+
+#[cfg(test)]
+mod tests;
