@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use brain_index::RankedItemId;
 use brain_planner::config::StatementCandidateLimit;
-use brain_planner::executor::statement_lanes::{StatementLane, StatementLanes};
+use brain_planner::executor::statement_lanes::{
+    StatementExhaustion, StatementLane, StatementLanes,
+};
 use brain_planner::executor::{
     statement_vector_cue, ExactRecallInputs, ExactRecallMetrics, QueryDeadline,
     QueryExecutionError, RecallLaneMetrics, ResidentSpaceRead, ResidentSpaceRecordsError,
@@ -690,7 +692,7 @@ impl ResidentRecall {
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
         for mut hit in matches {
-            let matched_statements = hit.take_matched_statements();
+            let (matched_statements, statement_supported) = hit.take_statement_support();
             let weight = hit.weight();
             let (row, text, ranking, edges) = hit.into_parts();
             let kind = row
@@ -701,6 +703,16 @@ impl ResidentRecall {
                 .iter()
                 .find(|entry| entry.retriever == Retriever::Semantic)
                 .map_or(0.0, |entry| entry.raw_score);
+            let mut contributing_retrievers: Vec<_> = ranking
+                .contributing
+                .iter()
+                .map(|entry| retriever_to_wire_name(entry.retriever))
+                .collect();
+            if statement_supported
+                && !contributing_retrievers.contains(&RetrieverNameWire::Statement)
+            {
+                contributing_retrievers.push(RetrieverNameWire::Statement);
+            }
             ids.push(ranking.id);
             memories.push(MemoryResult {
                 memory_id: row.memory_id().raw(),
@@ -727,11 +739,7 @@ impl ResidentRecall {
                         .collect()
                 }),
                 graph: None,
-                contributing_retrievers: ranking
-                    .contributing
-                    .iter()
-                    .map(|entry| retriever_to_wire_name(entry.retriever))
-                    .collect(),
+                contributing_retrievers,
                 fused_score: ranking.fused_score as f32,
                 rerank_score: None,
                 salience_initial: row.salience_initial,
@@ -852,10 +860,13 @@ fn page_claims(
     brain_planner::resolution::narrow_evidence(answer, reading);
 }
 
-/// Fills each returned claim's evidence from the memories the cell cites and
-/// records which returned memory each claim surfaced.
+/// Fills each returned claim's evidence from the memories the cell cites.
+/// Appends claim source pairs after lane pairs up to the trace bound, keeping the first occurrence.
 fn attach_claim_evidence(frame: &mut RecallResponseFrame, reading: &CellReading) {
-    let mut sourced = Vec::new();
+    let mut sourced = frame
+        .trace
+        .as_mut()
+        .map(|trace| &mut trace.assembly.statement_sourced);
     for view in &mut frame.claims {
         let Some(cell_claim) = reading
             .claims
@@ -866,6 +877,12 @@ fn attach_claim_evidence(frame: &mut RecallResponseFrame, reading: &CellReading)
             continue;
         };
         view.evidence = cell_claim.cites.iter().map(|id| id.raw()).collect();
+        let Some(sourced) = sourced.as_deref_mut() else {
+            continue;
+        };
+        if sourced.len() >= ExactRecallMetrics::STATEMENT_TRACE_LIMIT {
+            continue;
+        }
         let surfaced = view.evidence.iter().find_map(|cited| {
             frame
                 .memories
@@ -873,22 +890,25 @@ fn attach_claim_evidence(frame: &mut RecallResponseFrame, reading: &CellReading)
                 .position(|memory| memory.memory_id == *cited)
         });
         if let Some(rank) = surfaced {
-            sourced.push(RecallTraceStatementSource {
-                memory_id: frame.memories[rank].memory_id,
-                statement_id: view.statement_id,
-                fused_rank: u32::try_from(rank).unwrap_or(u32::MAX),
-                fused_score: frame.memories[rank].fused_score,
-            });
+            let memory = &frame.memories[rank];
+            if !sourced.iter().any(|pair| {
+                pair.memory_id == memory.memory_id && pair.statement_id == view.statement_id
+            }) {
+                sourced.push(RecallTraceStatementSource {
+                    memory_id: memory.memory_id,
+                    statement_id: view.statement_id,
+                    fused_rank: u32::try_from(rank).unwrap_or(u32::MAX),
+                    fused_score: memory.fused_score,
+                });
+            }
         }
-    }
-    if let Some(trace) = frame.trace.as_mut() {
-        trace.assembly.statement_sourced = sourced;
     }
 }
 
 struct ResidentTraceLane<'a> {
     operator: OperatorMetrics,
     candidate_limit: u64,
+    statement_exhaustion: Option<StatementExhaustion>,
     candidates: &'a [brain_index::RankedItem],
     predicate_evaluations: u64,
     predicate_rejections: u64,
@@ -905,6 +925,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
         Self {
             operator: lane.operator(),
             candidate_limit: lane.limit().candidates(),
+            statement_exhaustion: lane.statement_exhaustion(),
             candidates: lane.candidates(),
             predicate_evaluations: lane.predicate_evaluations(),
             predicate_rejections: lane.predicate_rejections(),
@@ -921,6 +942,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
     statements: Vec<ResidentTraceLane<'a>>,
+    statement_sources: &'a [RecallTraceStatementSource],
     semantic: Option<ResidentTraceLane<'a>>,
     graph: Option<ResidentTraceLane<'a>>,
     graph_only: &'a [RankedItemId],
@@ -945,6 +967,7 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
                 .filter(|(retriever, _)| *retriever == Retriever::Statement)
                 .map(|(_, lane)| ResidentTraceLane::from(lane))
                 .collect(),
+            statement_sources: metrics.statement_sources(),
             semantic: metrics.semantic().map(ResidentTraceLane::from),
             graph,
             graph_only: metrics.graph_only(),
@@ -1010,7 +1033,10 @@ fn resident_trace_retriever(
         };
     };
     let status_detail = match retriever {
-        Retriever::Statement => format!("limit={}", lane.candidate_limit),
+        Retriever::Statement => match lane.statement_exhaustion {
+            Some(stop) => format!("limit={} exhausted={}", lane.candidate_limit, stop.as_str()),
+            None => format!("limit={}", lane.candidate_limit),
+        },
         Retriever::Graph => format!(
             "limit={} edge_entries_read={}",
             lane.candidate_limit, lane.source_rows,
@@ -1150,7 +1176,7 @@ fn resident_recall_trace(
         fusion,
         assembly: RecallTraceAssembly {
             graph_only_demoted: memory_ids_wire(stages.graph_only),
-            statement_sourced: Vec::new(),
+            statement_sourced: stages.statement_sources.to_vec(),
             projector_dropped: Vec::new(),
             order_into_resolution: memory_ids_wire(ids),
         },
@@ -1381,25 +1407,9 @@ fn disposition_wire(
 /// store read that this projection does not take, and inventing a label from
 /// the id would be worse than an empty one.
 fn claim_view(claim: &brain_core::Statement) -> ClaimView {
-    use brain_core::{StatementObject, StatementValue};
-    let (object_label, object_entity_id) = match &claim.object {
-        StatementObject::Entity(id) => (String::new(), Some(id.to_bytes())),
-        StatementObject::Value(value) => (
-            match value {
-                StatementValue::Text(t) => t.clone(),
-                StatementValue::Integer(i) => i.to_string(),
-                StatementValue::Float(f) => f.to_string(),
-                StatementValue::Bool(b) => b.to_string(),
-                StatementValue::UnixNanos(n) => n.to_string(),
-                // Opaque by definition: its length is the only thing a reader
-                // can be told without claiming to have decoded it.
-                StatementValue::Blob(bytes) => format!("<{} bytes>", bytes.len()),
-            },
-            None,
-        ),
-        StatementObject::Memory(_) => (String::new(), None),
-        StatementObject::Statement(_) => (String::new(), None),
-    };
+    let (object_label, object_entity_id) =
+        brain_planner::executor::claim_text::claim_object_display(&claim.object);
+    let object_entity_id = object_entity_id.map(|id| id.to_bytes());
     ClaimView {
         statement_id: claim.id.to_bytes(),
         object_label,
@@ -2189,11 +2199,13 @@ pub mod tests {
         }];
         let stages = ResidentTraceStages {
             statements: Vec::new(),
+            statement_sources: &[],
             lexical: None,
             semantic: None,
             graph: Some(ResidentTraceLane {
                 operator,
                 candidate_limit: 4096,
+                statement_exhaustion: None,
                 candidates: &candidates,
                 predicate_evaluations: 0,
                 predicate_rejections: 0,
@@ -2235,6 +2247,7 @@ pub mod tests {
 
         let untraced_graph = ResidentTraceStages {
             statements: Vec::new(),
+            statement_sources: &[],
             lexical: None,
             semantic: None,
             graph: None,
@@ -2300,12 +2313,14 @@ pub mod tests {
         let over_wire_count = u64::from(u32::MAX) + 1;
         let stages = ResidentTraceStages {
             statements: Vec::new(),
+            statement_sources: &[],
             lexical: None,
             graph: None,
             graph_only: &[],
             semantic: Some(ResidentTraceLane {
                 operator: measured(84, over_wire_count, 4),
                 candidate_limit: 80,
+                statement_exhaustion: None,
                 candidates: &candidates,
                 predicate_evaluations: 83,
                 predicate_rejections: 1,

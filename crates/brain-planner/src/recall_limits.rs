@@ -3,6 +3,10 @@ pub const LEXICAL_CANDIDATES: u64 = 65_536;
 /// Maximum number of memories requested by one recall.
 pub const MAX_RECALL_RESULTS: u32 = 1000;
 pub const STATEMENT_CANDIDATES: u64 = MAX_RECALL_RESULTS as u64;
+/// Maximum statement evidence lookups per recall. Exhaustion stops only the statement lane.
+pub const STATEMENT_EVIDENCE_LOOKUPS: usize = 64;
+/// Maximum decoded statement citations per recall. Exhaustion stops only the statement lane.
+pub const STATEMENT_DECODED_CITATIONS: usize = 4_096;
 pub const CANDIDATES: u64 = SCAN_ROWS + LEXICAL_CANDIDATES + STATEMENT_CANDIDATES;
 pub const TEXT_BYTES: u64 = 8 * 1024 * 1024;
 pub const RETURNED_EDGES: u64 = 4096;

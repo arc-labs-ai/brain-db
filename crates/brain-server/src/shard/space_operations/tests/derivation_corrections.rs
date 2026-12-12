@@ -1,15 +1,27 @@
 //! Extraction self-correction through the derivation port: the duplicate
-//! search over a space's published generation, and the lexical documents a
-//! retracting member removes.
+//! search over a space's published generation, and recall of retracted
+//! statements at historical cutoffs.
+
+use std::time::Instant;
 
 use brain_core::{ExtractorId, StatementId, StatementKind, SubjectId};
+use brain_index::{
+    LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItemId,
+    TantivyLexicalRetriever,
+};
 use brain_metadata::entity::FuzzyVerdict;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::{
     DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject,
     DerivedRetraction, DerivedStatement, QualifiedName,
 };
-use brain_ops::index::text_indexer::{LexicalUpdates, StatementTextDispatcher, StatementTextOp};
+use brain_ops::index::text_indexer::{
+    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalChange,
+    LexicalUpdates, ShardLexicalDirs, StatementTextDispatcher,
+};
+use brain_protocol::RetrieverNameWire;
 use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPortError};
+use redb::ReadableTable;
 
 use super::derivation::{encode, target};
 use super::*;
@@ -109,13 +121,16 @@ fn candidates_attach_to_the_spaces_own_entity() {
     });
 }
 
-/// A member whose retraction tombstones an earlier member's claim removes
-/// that claim's document from the space's lexical index.
 #[test]
-fn a_retraction_removes_the_retracted_statement_document() {
+fn a_retraction_preserves_the_statement_document_for_historical_recall() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
+        let space = fixture.first.space();
+        let indexes = lexical_indexes(ShardLexicalDirs::from_catalog(
+            fixture.stores.catalog().clone(),
+        ));
         let (dispatcher, documents) = StatementTextDispatcher::channel(16);
+        let lexical = LexicalUpdates::new(None, Some(Arc::new(dispatcher)));
         let (wal, drain) = channel_wal_sink();
         let owner = Arc::new(
             SpaceOperations::new(
@@ -125,7 +140,7 @@ fn a_retraction_removes_the_retracted_statement_document() {
                 RedbCommittedWatermark::new(),
             )
             .unwrap()
-            .with_lexical_updates(LexicalUpdates::new(None, Some(Arc::new(dispatcher)))),
+            .with_lexical_updates(lexical.clone()),
         );
         encode(&fixture, &owner, &drain, 1, 1).await;
         encode(&fixture, &owner, &drain, 2, 2).await;
@@ -161,10 +176,20 @@ fn a_retraction_removes_the_retracted_statement_document() {
             panic!("the stating member commits");
         };
         assert_eq!(stated.counts().statements, 1);
-        assert!(
-            documents.try_recv().is_err(),
-            "a stated claim removes nothing"
-        );
+        let [document] = stated
+            .into_documents()
+            .try_into()
+            .expect("one statement document");
+        assert_eq!(document.id, claim);
+        lexical
+            .publish(
+                LexicalChange::StatementIndexed {
+                    namespace: fixture.namespace,
+                    document,
+                },
+                None,
+            )
+            .await;
 
         let retracting = DerivedGraph::new(vec![person("Priya Nair")], Vec::new(), Vec::new())
             .unwrap()
@@ -187,19 +212,104 @@ fn a_retraction_removes_the_retracted_statement_document() {
             panic!("the retracting member commits");
         };
         assert_eq!(retracted.counts().retracted, 1);
-        let removed: Vec<StatementTextOp> = documents.try_iter().collect();
-        let [StatementTextOp::Delete {
-            namespace,
-            space,
-            id,
-        }] = removed.as_slice()
-        else {
-            panic!("one document removed: {removed:?}");
-        };
-        assert_eq!(
-            (*namespace, *space, *id),
-            (fixture.namespace, fixture.first.space(), claim)
+        let (shutdown, stopping) = flume::bounded(1);
+        let (_control, controls) = flume::bounded(1);
+        let indexer = spawn_statement_text_indexer_local(
+            Arc::clone(&indexes),
+            documents,
+            CommitPolicy::new(16, Duration::from_secs(60)),
+            stopping,
+            controls,
         );
+        shutdown.send(()).unwrap();
+        indexer.await;
+
+        let retriever = Arc::new(TantivyLexicalRetriever::new(indexes));
+        let postings = retriever
+            .retrieve(
+                fixture.namespace,
+                &[space],
+                &LexicalQuery {
+                    terms: vec!["Google".into()],
+                    ..Default::default()
+                },
+                LexicalScope::StatementText,
+                &LexicalRetrieverConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            postings.len(),
+            1,
+            "retraction retains the statement posting"
+        );
+        assert_eq!(postings[0].id, RankedItemId::Statement(claim));
+
+        let key = SlotKey::new(fixture.namespace, space).unwrap();
+        let read = owner.published(key, None).await.unwrap().read().unwrap();
+        let invalidated_at = read
+            .records()
+            .with_scoped_snapshot(unavailable, |txn, _| {
+                let table = txn.open_statement_rows().unwrap();
+                let row = table.get(&claim.to_bytes()).unwrap().unwrap().value();
+                Ok(row.record_invalidated_at_unix_nanos.unwrap())
+            })
+            .unwrap();
+        drop(read);
+
+        let (index, writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let writer = Arc::new(brain_ops::RealWriterHandle::new(
+            fixture.stores.clone(),
+            writer,
+        ));
+        let executor = brain_planner::ExecutorContext::new(
+            Arc::new(NativeFixtureEmbedder::default()),
+            index,
+            fixture.stores.clone(),
+            writer,
+        );
+        let ctx = brain_ops::test_support::ops_context_for_tests(executor, fixture._root.path())
+            .with_lexical_retriever(retriever);
+        let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes(SUBJECT)));
+        let mut request = super::isolation::recall_request(None);
+        request.cue_text = "Google".into();
+        request.as_of_record_time_unix_nanos = Some(invalidated_at - 1);
+        let historical = Box::pin(owner.clone().recall(
+            caller.clone(),
+            request.clone(),
+            &ctx,
+            Instant::now() + Duration::from_secs(3),
+            &brain_telemetry::StageClock::start(),
+        ))
+        .await
+        .unwrap();
+        let hit = historical
+            .memories
+            .iter()
+            .find(|hit| hit.memory_id == fixture.memory(1).raw())
+            .expect("historical statement recall finds the source memory");
+        assert!(hit
+            .contributing_retrievers
+            .contains(&RetrieverNameWire::Statement));
+        assert_eq!(hit.matched_statements.len(), 1);
+        assert!(hit.matched_statements[0].text.contains("Google"));
+
+        request.as_of_record_time_unix_nanos = Some(invalidated_at);
+        let current = Box::pin(owner.clone().recall(
+            caller,
+            request,
+            &ctx,
+            Instant::now() + Duration::from_secs(3),
+            &brain_telemetry::StageClock::start(),
+        ))
+        .await
+        .unwrap();
+        assert!(current.memories.iter().all(|hit| {
+            hit.matched_statements.is_empty()
+                && !hit
+                    .contributing_retrievers
+                    .contains(&RetrieverNameWire::Statement)
+        }));
         owner.close().await;
     });
 }

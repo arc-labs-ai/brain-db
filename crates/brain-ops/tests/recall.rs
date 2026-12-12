@@ -939,6 +939,7 @@ fn statement_lane_recall(second_lane: bool) {
             let plan =
                 PhysicalPlan::lower_exact_recall_planned(&bound, &plan, None, &context).unwrap();
             let mut inputs = ExactRecallInputs::new("planetarium", None, 0.0)
+                .read_at(1)
                 .with_statement_search(&index, &[], None);
             if second_lane {
                 inputs = inputs
@@ -1088,7 +1089,7 @@ fn live_statement_rule_is_shared() {
                     1,
                 );
                 let mut row = metadata_from_statement(&s, scope);
-                use brain_metadata::statement::{LiveStatement, StatementEligibility};
+                use brain_metadata::statement::StatementEligibility;
                 use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
                 let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
                 let mut source_row = memories.get(memory.to_be_bytes()).unwrap().unwrap().value();
@@ -1101,17 +1102,23 @@ fn live_statement_rule_is_shared() {
                         "inactive source" => {
                             source_row.set_flag(flags::ACTIVE, false);
                             memories.insert(memory.to_be_bytes(), &source_row).unwrap();
-                            assert!(StatementEligibility::of(&row, scope).is_some());
+                            assert!(StatementEligibility::at(&row, scope, 1).is_some());
                         }
                         "foreign scope" => row.space_id_bytes = *SpaceId::new().0.as_bytes(),
                         "tombstoned" => row.tombstoned = 1,
                         _ => unreachable!(),
                     }
                 }
+                let mut invalidated = row.clone();
+                invalidated.space_id_bytes = scope.space_id_bytes;
+                invalidated.record_invalidated_at_unix_nanos = Some(2);
+                assert!(StatementEligibility::at(&invalidated, scope, 0).is_none());
+                assert!(StatementEligibility::at(&invalidated, scope, 1).is_some());
+                assert!(StatementEligibility::at(&invalidated, scope, 2).is_none());
                 assert_eq!(
-                    LiveStatement::resolve(&row, scope, |_| Ok::<_, ()>(Some(source_row)))
-                        .unwrap()
-                        .is_some(),
+                    StatementEligibility::at(&row, scope, 1).is_some_and(
+                        |eligible| eligible.accepts_source(&source_row, memory, scope)
+                    ),
                     index == 1,
                     "{case}",
                 );
@@ -1173,11 +1180,9 @@ fn live_statement_rule_is_shared() {
                 .execute_exact_recall(
                     plan.plan(),
                     QueryDeadline::new(deadline, Arc::default()),
-                    ExactRecallInputs::new("planetarium", None, 0.0).with_statement_search(
-                        &index,
-                        &[],
-                        None,
-                    ),
+                    ExactRecallInputs::new("planetarium", None, 0.0)
+                        .read_at(1)
+                        .with_statement_search(&index, &[], None),
                     |_| true,
                     |_| Ok(InMemoryEntityKeys::new([8; 32])),
                     true,
@@ -1211,13 +1216,13 @@ fn live_statement_rule_is_shared() {
 use brain_core::{
     EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
     PredicateId, SourceGroup, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, WriterChannel,
+    StatementValue, SubjectRef, TombstoneReason, WriterChannel,
 };
 use brain_index::{
     LexicalError, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem,
 };
 use brain_metadata::schema::predicate::predicate_intern_or_get;
-use brain_metadata::statement::{statement_create, SubjectPostingsMaintainer};
+use brain_metadata::statement::{statement_create, statement_retract, SubjectPostingsMaintainer};
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::{
     entity_mention_record, entity_put, DeclScope, MentionWrite, RowScope, StatementMaintainers,
@@ -1497,6 +1502,44 @@ async fn assert_lexical_only(corpus: &Corpus, cue: &str, hint: &str) {
     assert_eq!(lexical.status_detail, "limit=6");
     assert_eq!(lexical.candidate_count, 1);
     assert_eq!(lane_sources(&actual), lane_sources(&disabled));
+}
+
+#[test]
+fn subject_lane_record_time_filters_before_source_dedup() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let source = corpus.seed("A quiet day.", 42);
+        let db = redb::Database::open(corpus.fixture.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, Some(&corpus.maintainers)).unwrap();
+        let predicate = Corpus::predicate(&txn, corpus.scope());
+        let entity = corpus.entity(&txn, corpus.scope(), NAME, source);
+        let earlier = corpus.fact(&txn, entity, predicate, source, "enjoy activities kayaking");
+        corpus.fact(&txn, entity, predicate, source, "pottery");
+        txn.commit().unwrap();
+
+        let cutoff = corpus.fixture.created_at;
+        let txn = StatementWriteTransaction::begin(&db, Some(&corpus.maintainers)).unwrap();
+        statement_retract(&txn, earlier, TombstoneReason::Retract, cutoff + 1).unwrap();
+        txn.commit().unwrap();
+        drop(db);
+
+        for (as_of, expected) in [
+            (None, "pottery"),
+            (Some(cutoff), "enjoy activities kayaking"),
+        ] {
+            let mut req = request(QUESTION, NAME);
+            req.as_of_record_time_unix_nanos = as_of;
+            let frame = corpus.recall(req, limits(4, 64), None).await.unwrap();
+            assert_eq!(statement_sources(&frame), [source.raw()], "as of {as_of:?}");
+            let hit = frame
+                .memories
+                .iter()
+                .find(|hit| hit.memory_id == source.raw())
+                .unwrap();
+            assert_eq!(hit.matched_statements.len(), 1);
+            assert!(hit.matched_statements[0].text.ends_with(expected));
+        }
+    });
 }
 
 #[test]

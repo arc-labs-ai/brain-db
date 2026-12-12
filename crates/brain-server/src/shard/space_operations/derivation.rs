@@ -18,7 +18,6 @@ use brain_metadata::{
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
-use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
@@ -979,9 +978,9 @@ fn queues_entities(members: &[SpaceDerivation]) -> bool {
 impl PendingRecord {
     /// Commit the members to their generation in one transaction at the
     /// record's synced LSN, in record order, then re-measure the space's
-    /// derivation queue. The statements a member retracted leave the space's
-    /// lexical index. An unresolved append or a failed apply faults the
-    /// space.
+    /// derivation queue. Retracted statements retain their lexical postings
+    /// for historical recall. An unresolved append or a failed apply faults
+    /// the space.
     fn finish(
         self,
         ctx: &LaneCtx<'_>,
@@ -1003,17 +1002,13 @@ impl PendingRecord {
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();
-                let (namespace, space) = (ctx.namespace(), ctx.identity().space());
-                let lexical = applied
-                    .iter()
-                    .flat_map(SpaceDerivationApplied::retracted)
-                    .map(|&id| LexicalChange::StatementRemoved {
-                        namespace,
-                        space,
-                        id,
-                    })
-                    .collect();
-                (Effect::Applied { lsn, lexical }, Ok(applied))
+                (
+                    Effect::Applied {
+                        lsn,
+                        lexical: Vec::new(),
+                    },
+                    Ok(applied),
+                )
             }
             Err(error) => {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space derivation needs replay reconciliation");

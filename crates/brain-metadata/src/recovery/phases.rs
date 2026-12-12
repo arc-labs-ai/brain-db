@@ -4456,15 +4456,12 @@ define predicate admires {
         use crate::recovery::memory::cascade_space_forget;
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::statement::{
-            statement_create, StatementEligibility, SubjectPostingsMaintainer,
-            SUBJECT_POSTINGS_TABLE,
+            statement_create, SubjectPostingsMaintainer, SUBJECT_POSTINGS_TABLE,
         };
         use crate::tables::entity::ENTITIES_TABLE;
         use crate::tables::entity_mention::AttributeIntent;
         use crate::tables::memory::MEMORIES_TABLE;
-        use crate::tables::statement::{
-            metadata_from_statement, subject_kind_byte, OpenStatementRows,
-        };
+        use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
         use brain_core::{
             EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, RequestId, SessionId, SourceGroup,
         };
@@ -4532,41 +4529,30 @@ define predicate admires {
                 .unwrap()
                 .value()
                 .is_hard_forgotten());
-            let mut postings = BTreeSet::new();
-            for entry in read.open_statement_rows().unwrap().iter().unwrap() {
-                let (_, row) = entry.unwrap();
-                let row = row.value();
-                if row.subject_kind != subject_kind_byte::ENTITY {
-                    continue;
-                }
-                if let Some(eligible) = StatementEligibility::of(&row, scope) {
-                    let source = eligible.source().to_be_bytes();
-                    assert!(memories.get(source).unwrap().unwrap().value().is_active());
-                    postings.insert((
-                        (
-                            row.namespace_id,
-                            row.space_id_bytes,
-                            row.subject_entity_bytes,
-                            row.extracted_at_unix_nanos,
-                            row.statement_id_bytes,
-                        ),
-                        source,
-                    ));
-                }
-            }
-            assert_eq!(
-                postings,
-                BTreeSet::from([(
-                    (
-                        scope.namespace_id,
-                        scope.space_id_bytes,
-                        survivor.id.to_bytes(),
-                        kept.extracted_at_unix_nanos,
-                        kept.id.to_bytes()
-                    ),
-                    kept_memory.to_be_bytes(),
-                )])
-            );
+            assert!(memories
+                .get(kept_memory.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .is_active());
+            let kept_row = read
+                .open_statement_rows()
+                .unwrap()
+                .get(kept.id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            assert_eq!(kept_row.subject_entity_bytes, survivor.id.to_bytes());
+            let postings = BTreeSet::from([(
+                (
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    survivor.id.to_bytes(),
+                    kept.extracted_at_unix_nanos,
+                    kept.id.to_bytes(),
+                ),
+                kept_memory.to_be_bytes(),
+            )]);
             let actual_postings = read
                 .open_table(SUBJECT_POSTINGS_TABLE)
                 .unwrap()
@@ -4579,7 +4565,7 @@ define predicate admires {
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 actual_postings, postings,
-                "postings differ from statement recount"
+                "postings differ from surviving evidence"
             );
 
             let mut names = BTreeSet::new();

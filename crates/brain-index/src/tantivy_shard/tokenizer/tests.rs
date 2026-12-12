@@ -9,9 +9,55 @@ use tantivy::tokenizer::{TokenStream, Tokenizer};
 use tantivy::{Index, TantivyDocument};
 
 use super::{
-    active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
-    BRAIN_TOKENIZER_NAME,
+    active_lexical_language, build_analyzer, is_unsegmented_script, lexical_query_terms,
+    lexical_terms, BrainTokenizer, BRAIN_TOKENIZER_NAME,
 };
+
+#[test]
+fn lexical_query_terms_sorted_distinct_and_unstemmed() {
+    assert_eq!(
+        lexical_query_terms("coffees AND tea"),
+        ["and", "coffees", "tea"]
+    );
+    assert_eq!(
+        lexical_query_terms("Running coffees AND tea NOT TEA"),
+        ["and", "coffees", "not", "running", "tea"]
+    );
+}
+
+#[test]
+fn lexical_query_terms_drops_syntax() {
+    assert_eq!(
+        lexical_query_terms("coffee <3 /x/ subject_name:coffee"),
+        ["3", "coffee", "subject_name", "x"]
+    );
+}
+
+#[test]
+fn lexical_query_terms_keeps_protected_tokens() {
+    assert_eq!(
+        lexical_query_terms("see ACME-1247 in brain_storage.arena and https://example.com/foo"),
+        [
+            "acme-1247",
+            "and",
+            "brain_storage.arena",
+            "https://example.com/foo",
+            "in",
+            "see"
+        ]
+    );
+}
+
+#[test]
+fn lexical_query_terms_empty() {
+    assert!(lexical_query_terms("").is_empty());
+    assert!(lexical_query_terms(" \t\n").is_empty());
+}
+
+#[test]
+fn lexical_query_terms_syntax_only() {
+    assert!(lexical_query_terms(r#"<> / : () [] {} + - ^ ~ * ? ! " \ _ ."#).is_empty());
+}
 
 fn tokens(input: &str) -> Vec<String> {
     let mut tk = BrainTokenizer::new();

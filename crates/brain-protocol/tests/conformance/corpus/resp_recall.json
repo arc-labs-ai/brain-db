@@ -70,9 +70,61 @@
     "claims": [],
     "claims_next_cursor": [],
     "evidence_complete": true,
-    "memories": [],
+    "memories": [
+      {
+        "memory_id": 33059591799037110662230,
+        "text": "Ana likes coffee",
+        "matched_statements": [
+          {
+            "text": "Ana likes coffee",
+            "subject": "Ana",
+            "event_at_unix_nanos": 7
+          }
+        ],
+        "similarity_score": 0.0,
+        "confidence": 0.0,
+        "salience": 0.0,
+        "kind": 0,
+        "space_id": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "session_id": 1,
+        "created_at_unix_nanos": 0,
+        "last_accessed_at_unix_nanos": 0,
+        "edges": null,
+        "contributing_retrievers": [
+          3
+        ],
+        "fused_score": 0.0,
+        "rerank_score": null,
+        "salience_initial": 0.0,
+        "access_count": 0,
+        "lsn": 0,
+        "flags": 1,
+        "consolidated_at_unix_nanos": null,
+        "occurred_at_unix_nanos": null,
+        "edges_out_count": 0,
+        "edges_in_count": 0,
+        "graph": null
+      }
+    ],
     "is_final": true,
-    "cumulative_count": 0,
+    "cumulative_count": 1,
     "estimated_remaining": 0
   }
 }

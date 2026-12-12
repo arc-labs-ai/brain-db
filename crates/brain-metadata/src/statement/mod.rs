@@ -25,7 +25,7 @@ pub mod embed_text;
 pub mod evidence;
 pub mod list;
 mod live;
-pub use live::{withdrawn_by_operation, LiveStatement, StatementEligibility};
+pub use live::{withdrawn_by_operation, StatementEligibility};
 pub mod resolve;
 mod row_write;
 mod subject_postings;

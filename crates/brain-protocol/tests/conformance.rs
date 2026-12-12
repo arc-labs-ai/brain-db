@@ -58,6 +58,7 @@ use brain_protocol::ops::embed_credential::{
     EmbedCredentialGetResponse, EmbedCredentialPutRequest, EmbedCredentialPutResponse,
     EmbedCredentialView,
 };
+use brain_protocol::ops::memory::{MatchedStatement, MemoryResult};
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
@@ -1660,9 +1661,7 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Encode(sample_encode_response_trace()),
         &sample_encode_response_trace(),
     ));
-    // A caller that declared no `want`: the shape is PASSAGES by the
-    // omission rule, reported as not-declared, and the empty memory list is
-    // a question the engine could not locate — NOT the explicit EMPTY below.
+    // Ordinary PASSAGES recall with one statement-sourced memory.
     let recall_resp = RecallResponseFrame {
         trace: None,
         shape: AnswerShapeWire::Passages,
@@ -1673,9 +1672,38 @@ fn corpus() -> Vec<Case> {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
-        memories: Vec::new(),
+        memories: vec![MemoryResult {
+            memory_id: mid(),
+            text: "Ana likes coffee".into(),
+            similarity_score: 0.0,
+            confidence: 0.0,
+            salience: 0.0,
+            kind: MemoryKindWire::Episodic,
+            space_id: SPACE,
+            session_id: 1,
+            created_at_unix_nanos: 0,
+            last_accessed_at_unix_nanos: 0,
+            edges: None,
+            contributing_retrievers: vec![RetrieverNameWire::Statement],
+            matched_statements: vec![MatchedStatement {
+                text: "Ana likes coffee".into(),
+                subject: "Ana".into(),
+                event_at_unix_nanos: Some(7),
+            }],
+            fused_score: 0.0,
+            rerank_score: None,
+            salience_initial: 0.0,
+            access_count: 0,
+            lsn: 0,
+            flags: 1,
+            consolidated_at_unix_nanos: None,
+            occurred_at_unix_nanos: None,
+            edges_out_count: 0,
+            edges_in_count: 0,
+            graph: None,
+        }],
         is_final: true,
-        cumulative_count: 0,
+        cumulative_count: 1,
         estimated_remaining: Some(0),
     };
     cases.push(resp_case(
@@ -1685,7 +1713,7 @@ fn corpus() -> Vec<Case> {
     ));
     // The explicit "nothing": a declared cell whose last current claim was
     // superseded. Read from the cell index, so it is never a retrieval
-    // shortfall, and it does not encode as the empty PASSAGES above.
+    // shortfall and is reported as an EMPTY response.
     let recall_empty = RecallResponseFrame {
         trace: None,
         shape: AnswerShapeWire::Empty,

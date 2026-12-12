@@ -1,23 +1,47 @@
-use brain_core::{StatementObject, StatementValue};
+use std::{cell::Cell, rc::Rc};
+
+use brain_core::{EvidenceOverflowId, EvidenceRef, StatementId};
 use brain_index::{LexicalFilters, LexicalQuery, LexicalRetrieverConfig, LexicalScope};
 use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::embed_text::{bound_embed_text, render_statement_value};
-use brain_metadata::statement::LiveStatement;
+use brain_metadata::statement::embed_text::bound_embed_text;
+use brain_metadata::statement::resolve::polarity_from_byte;
+use brain_metadata::statement::{read_evidence_ids, StatementEligibility};
 use brain_metadata::tables::entity_mention::{
-    citation_key_of_by_memory, mention_key_of_by_memory, MentionPayload,
+    citation_key_of_by_memory, mention_key_of_by_memory, MentionKeyError, MentionPayload,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use brain_metadata::tables::statement::decode_object;
-use brain_metadata::tables::statement::OpenStatementRows;
+use brain_metadata::tables::statement::{decode_object, EvidenceEntryRow, OpenStatementRows};
 use brain_protocol::MatchedStatement;
 
+use crate::executor::claim_text::{claim_object_display, fact_text};
+use crate::recall_limits::{STATEMENT_DECODED_CITATIONS, STATEMENT_EVIDENCE_LOOKUPS};
+
 use super::*;
+
+pub type StatementEvidencePair = (StatementId, MemoryId);
 
 #[derive(Default)]
 pub struct StatementMatches {
     pub candidates_read: u64,
     pub ranked: Vec<RankedItem>,
-    pub by_memory: HashMap<MemoryId, Vec<MatchedStatement>>,
+    by_memory: HashMap<MemoryId, Vec<StatementId>>,
+    promotions: Vec<StatementEvidencePair>,
+    support: Vec<StatementEvidencePair>,
+}
+
+impl StatementMatches {
+    /// Takes promotion and support pairs captured only when tracing is enabled.
+    pub fn take_trace_pairs(&mut self) -> (Vec<StatementEvidencePair>, Vec<StatementEvidencePair>) {
+        (
+            std::mem::take(&mut self.promotions),
+            std::mem::take(&mut self.support),
+        )
+    }
+
+    /// Takes eligible statement IDs per cited memory in lane rank order.
+    pub fn take_support(&mut self) -> HashMap<MemoryId, Vec<StatementId>> {
+        std::mem::take(&mut self.by_memory)
+    }
 }
 
 fn index_error(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
@@ -89,9 +113,12 @@ impl MentionReads {
         if row.key() != key {
             return Err(index_error("statement mention key mismatch").into());
         }
-        let plaintext = keys
-            .open_mention(row.subject(), &row.aad(), row.sealed())
-            .map_err(index_error)?;
+        let plaintext = match keys.open_mention(row.subject(), &row.aad(), row.sealed()) {
+            Ok(plaintext) => plaintext,
+            // A mention the caller cannot open with its subject or space key supplies no authorized label, so omit the fact.
+            Err(MentionKeyError::NoSubjectKey | MentionKeyError::NoSpaceKey) => return Ok(None),
+            Err(error) => return Err(index_error(error).into()),
+        };
         let payload = MentionPayload::decode(&plaintext).map_err(index_error)?;
         let (spelling, _) = payload.into_parts(row.first_seen_at());
         Ok(Some(spelling))
@@ -107,6 +134,7 @@ struct LexicalStatementScorer<'a> {
 /// The snapshot and key access shared by all statement scorers in this recall.
 pub struct StatementScoreQuery<'a, 'snapshot> {
     cue: &'a str,
+    record_time: u64,
     scope: RowScope,
     space: brain_core::SpaceId,
     budget: OperatorBudget,
@@ -117,6 +145,9 @@ pub struct StatementScoreQuery<'a, 'snapshot> {
 impl StatementScoreQuery<'_, '_> {
     pub fn cue(&self) -> &str {
         self.cue
+    }
+    pub fn record_time(&self) -> u64 {
+        self.record_time
     }
     pub fn scope(&self) -> RowScope {
         self.scope
@@ -169,7 +200,7 @@ pub trait StatementScorer: Send + Sync {
 
 impl StatementScorer for LexicalStatementScorer<'_> {
     fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
-        let terms = lexical_terms(query.cue);
+        let terms = brain_index::tantivy_shard::tokenizer::lexical_query_terms(query.cue);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
@@ -309,13 +340,18 @@ impl<'a> StatementLanes<'a> {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
         enforce_ceiling(count, STATEMENT_CANDIDATES)?;
+        let evidence = Rc::new(Cell::new(StatementEvidenceAllowance::new()));
         Ok(self
             .lanes
             .iter()
             .enumerate()
             .filter_map(|(index, lane)| {
                 let budget = statement_lane_budget(total, count, index as u64);
-                (budget.candidates() > 0).then_some(AdmittedStatementLane { lane, budget })
+                (budget.candidates() > 0).then(|| AdmittedStatementLane {
+                    lane,
+                    budget,
+                    evidence: Rc::clone(&evidence),
+                })
             })
             .collect())
     }
@@ -331,6 +367,7 @@ fn statement_lane_budget(total: u64, count: u64, index: u64) -> OperatorBudget {
 pub struct AdmittedStatementLane<'a, 'inputs> {
     lane: &'a StatementLane<'inputs>,
     budget: OperatorBudget,
+    evidence: Rc<Cell<StatementEvidenceAllowance>>,
 }
 
 impl AdmittedStatementLane<'_, '_> {
@@ -341,6 +378,97 @@ impl AdmittedStatementLane<'_, '_> {
     pub fn tag(&self) -> &'static str {
         self.lane.tag()
     }
+
+    /// Returns the exhausted evidence allowance shared across admitted statement lanes.
+    pub fn exhaustion(&self) -> Option<StatementExhaustion> {
+        self.evidence.get().stopped
+    }
+}
+
+/// The allowance that stopped statement retrieval or fact projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementExhaustion {
+    EvidenceLookups,
+    DecodedCitations,
+    TextBytes,
+}
+
+impl StatementExhaustion {
+    /// Returns the reason used in recall trace status detail.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EvidenceLookups => "evidence_lookups",
+            Self::DecodedCitations => "decoded_citations",
+            Self::TextBytes => "text_bytes",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StatementEvidenceAllowance {
+    lookups: usize,
+    citations: usize,
+    stopped: Option<StatementExhaustion>,
+}
+
+impl StatementEvidenceAllowance {
+    fn new() -> Self {
+        Self {
+            lookups: STATEMENT_EVIDENCE_LOOKUPS,
+            citations: STATEMENT_DECODED_CITATIONS,
+            stopped: None,
+        }
+    }
+
+    fn ready(shared: &Cell<Self>) -> bool {
+        let mut allowance = shared.get();
+        if allowance.stopped.is_none() {
+            allowance.stopped = if allowance.lookups == 0 {
+                Some(StatementExhaustion::EvidenceLookups)
+            } else if allowance.citations == 0 {
+                Some(StatementExhaustion::DecodedCitations)
+            } else {
+                None
+            };
+            shared.set(allowance);
+        }
+        allowance.stopped.is_none()
+    }
+
+    fn first_source<T>(
+        shared: &Cell<Self>,
+        inline: &[EvidenceEntryRow],
+        load_overflow: impl FnOnce() -> RecallResult<Vec<MemoryId>>,
+        mut source: impl FnMut(MemoryId) -> RecallResult<Option<T>>,
+    ) -> RecallResult<Option<T>> {
+        if !Self::ready(shared) {
+            return Ok(None);
+        }
+        let mut allowance = shared.get();
+        allowance.lookups -= 1;
+        shared.set(allowance);
+        let overflow = load_overflow()?;
+        let decoded = inline.len() + overflow.len();
+        if decoded > allowance.citations {
+            allowance.stopped = Some(StatementExhaustion::DecodedCitations);
+            shared.set(allowance);
+            return Ok(None);
+        }
+        allowance.citations -= decoded;
+        shared.set(allowance);
+        let mut first = None;
+        for memory in inline
+            .iter()
+            .map(|entry| MemoryId::from_be_bytes(entry.memory_id_bytes))
+            .chain(overflow)
+        {
+            let eligible = source(memory)?;
+            if first.is_none() {
+                first = eligible;
+            }
+        }
+        Ok(first)
+    }
 }
 
 pub fn statement_matches<K, F>(
@@ -350,16 +478,23 @@ pub fn statement_matches<K, F>(
     admitted: &AdmittedStatementLane<'_, '_>,
     accepts: &impl Fn(&MemoryMetadata) -> bool,
     keys: &mut RecallKeys<'_, K, F>,
+    capture_trace: bool,
 ) -> RecallResult<StatementMatches>
 where
     K: SubjectDataKeys,
     F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 {
+    let mut result = StatementMatches::default();
+    if !StatementEvidenceAllowance::ready(&admitted.evidence) {
+        return Ok(result);
+    }
     let scope = RowScope::new(space.records.namespace, space.identity().space());
     let lane = admitted.lane;
+    let effective_record_time = lane.record_time.unwrap_or(inputs.read_at_unix_nanos);
     let top_k = admitted.budget.candidates() as usize;
     let mut query = StatementScoreQuery {
         cue: inputs.cue,
+        record_time: effective_record_time,
         scope,
         space: space.identity().space(),
         budget: admitted.budget,
@@ -367,16 +502,19 @@ where
         keys,
     };
     let candidates = lane.scorer.score(&mut query)?;
-    let mut result = StatementMatches::default();
     if candidates.is_empty() {
         return Ok(result);
     }
     let txn = read.snapshot.txn;
     let statements = txn.open_statement_rows().map_err(index_error)?;
-    let mentions = MentionReads::open(txn)?;
     let mut seen = HashSet::new();
+    let mut promoted = HashSet::new();
+    let mut cited = HashSet::new();
     for candidate in candidates.into_iter().take(top_k) {
         read.context.check()?;
+        if !StatementEvidenceAllowance::ready(&admitted.evidence) {
+            break;
+        }
         result.candidates_read += 1;
         let RankedItemId::Statement(id) = candidate.id else {
             return Err(QueryExecutionError::InvalidRecallPlan);
@@ -388,46 +526,144 @@ where
             continue;
         };
         let statement = statement.value();
-        if lane
-            .record_time
-            .is_some_and(|at| statement.extracted_at_unix_nanos > at)
-        {
-            continue;
-        }
-        let Some(live) = LiveStatement::resolve(&statement, scope, |memory| {
-            if inputs
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.is_tombstoned(memory))
-            {
-                return Ok(None);
-            }
-            space.read_memory_row_from(read.table, memory)
-        })?
+        let Some(eligible) = StatementEligibility::at(&statement, scope, effective_record_time)
         else {
             continue;
         };
-        let row = live.source();
-        let memory = MemoryId::from_be_bytes(row.memory_id_bytes);
-        if !accepts(row) {
-            continue;
-        }
-        let row_keys = keys.for_subject(read.context, row.subject())?;
-        let Some(view) = render(txn, &mentions, scope, memory, live.statement(), row_keys)? else {
+        cited.clear();
+        let Some(memory) = StatementEvidenceAllowance::first_source(
+            &admitted.evidence,
+            &statement.evidence_inline,
+            || {
+                let Some(bytes) = statement.evidence_overflow_id_bytes else {
+                    return Ok(Vec::new());
+                };
+                let reference = EvidenceRef::Overflow(EvidenceOverflowId::from(bytes));
+                Ok(read_evidence_ids(txn, scope, &reference).map_err(index_error)?)
+            },
+            |memory| {
+                read.context.check()?;
+                if !cited.insert(memory)
+                    || inputs
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|overlay| overlay.is_tombstoned(memory))
+                {
+                    return Ok(None);
+                }
+                let row = match space.read_memory_row_from(read.table, memory) {
+                    Ok(row) => row,
+                    // A citation into another space is ineligible.
+                    Err(ResidentSpaceRecordsError::MemoryOwnerMismatch) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                if row.is_some_and(|row| {
+                    eligible.accepts_source(&row, memory, scope) && accepts(&row)
+                }) {
+                    result.by_memory.entry(memory).or_default().push(id);
+                    if capture_trace {
+                        result.support.push((id, memory));
+                    }
+                    Ok(Some(memory))
+                } else {
+                    Ok(None)
+                }
+            },
+        )?
+        else {
             continue;
         };
-        let matches = result.by_memory.entry(memory).or_insert_with(|| {
+        if capture_trace {
+            result.promotions.push((id, memory));
+        }
+        if promoted.insert(memory) {
             result.ranked.push(RankedItem {
                 id: RankedItemId::Memory(memory),
                 rank: result.ranked.len() as u32 + 1,
                 score: candidate.score,
                 snippet: None,
             });
-            Vec::new()
-        });
-        matches.push(view);
+        }
     }
     Ok(result)
+}
+
+const MAX_MATCHED_STATEMENTS_PER_MEMORY: usize = 4;
+
+/// Projects up to four distinct facts per memory in the supplied statement ID order.
+pub struct StatementProjection<'a> {
+    txn: &'a redb::ReadTransaction,
+    rows: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
+    mentions: MentionReads,
+}
+
+impl<'a> StatementProjection<'a> {
+    /// Opens the statement and mention tables in the recall snapshot.
+    pub fn open(txn: &'a redb::ReadTransaction) -> RecallResult<Self> {
+        Ok(Self {
+            txn,
+            rows: brain_metadata::space_stats::statement_snapshot(txn).map_err(index_error)?,
+            mentions: MentionReads::open(txn)?,
+        })
+    }
+
+    /// Checks capacity before rendering and charges accepted facts against the shared text allowance.
+    /// The returned flag is true when that allowance stopped projection.
+    pub fn project(
+        &self,
+        context: &ExecutionContext<'_>,
+        scope: RowScope,
+        memory: MemoryId,
+        keys: &impl SubjectDataKeys,
+        ids: &[StatementId],
+        text_allowance: &mut u64,
+    ) -> RecallResult<(Vec<MatchedStatement>, bool)> {
+        project_facts(ids, text_allowance, |id| {
+            context.check()?;
+            let statement = self
+                .rows
+                .get(id.to_bytes())
+                .map_err(index_error)?
+                .ok_or_else(|| index_error("matched statement missing from snapshot"))?;
+            render(
+                self.txn,
+                &self.mentions,
+                scope,
+                memory,
+                &statement.value(),
+                keys,
+            )
+        })
+    }
+}
+
+fn project_facts(
+    ids: &[StatementId],
+    text_allowance: &mut u64,
+    mut render: impl FnMut(StatementId) -> RecallResult<Option<MatchedStatement>>,
+) -> RecallResult<(Vec<MatchedStatement>, bool)> {
+    let mut seen = HashSet::new();
+    let mut facts = Vec::new();
+    for &id in ids {
+        if facts.len() == MAX_MATCHED_STATEMENTS_PER_MEMORY {
+            break;
+        }
+        if *text_allowance == 0 {
+            return Ok((facts, true));
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(fact) = render(id)? {
+            let bytes = (fact.text.len() + fact.subject.len()) as u64;
+            let Some(remaining) = text_allowance.checked_sub(bytes) else {
+                return Ok((facts, true));
+            };
+            *text_allowance = remaining;
+            facts.push(fact);
+        }
+    }
+    Ok((facts, false))
 }
 
 fn render(
@@ -447,21 +683,23 @@ fn render(
     let predicate = predicate_get(txn, PredicateId::from(statement.predicate_id))
         .map_err(index_error)?
         .ok_or_else(|| index_error("statement predicate missing"))?;
-    let object = match decode_object(&statement.object_blob)
-        .ok_or_else(|| index_error("invalid statement object"))?
-    {
-        StatementObject::Entity(entity) => {
-            let Some(name) = mentions.name(scope, memory, entity.to_bytes(), keys)? else {
-                return Ok(None);
-            };
-            name
-        }
-        StatementObject::Value(StatementValue::Text(text)) => text,
-        StatementObject::Value(value) => render_statement_value(&value),
-        StatementObject::Memory(id) => format!("memory:{}", id.raw()),
-        StatementObject::Statement(id) => format!("statement:{}", id.0),
-    };
-    let mut text = format!("{} {} {}", subject, predicate.name, object);
+    let polarity = polarity_from_byte(statement.polarity)
+        .ok_or_else(|| index_error("invalid statement polarity"))?;
+    let object = decode_object(&statement.object_blob)
+        .ok_or_else(|| index_error("invalid statement object"))?;
+    let (mut object_label, entity) = claim_object_display(&object);
+    if let Some(entity) = entity {
+        let Some(name) = mentions.name(scope, memory, entity.to_bytes(), keys)? else {
+            return Ok(None);
+        };
+        object_label = name;
+    }
+    let name = predicate
+        .name
+        .rsplit_once(':')
+        .map_or(predicate.name.as_str(), |(_, name)| name);
+    let predicate_label = name.replace('_', " ");
+    let mut text = fact_text(&subject, &predicate_label, &object_label, polarity);
     text.truncate(bound_embed_text(&text, text.len()).len());
     Ok(Some(MatchedStatement {
         text,
@@ -479,6 +717,185 @@ mod tests {
     impl StatementScorer for UnusedScorer {
         fn score(&self, _: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
             unreachable!("admission does not score candidates")
+        }
+    }
+
+    #[test]
+    fn statement_evidence_allowance_is_shared_and_bounded() {
+        use brain_core::{EvidenceEntry, ExtractorId, SourceGroup};
+        use brain_metadata::statement::evidence_overflow_put;
+        use redb::ReadableDatabase;
+
+        let mut lanes = StatementLanes::default();
+        for tag in ["first", "second", "third"] {
+            lanes
+                .add(StatementLane::new(&UnusedScorer, tag, None))
+                .unwrap();
+        }
+
+        let memory = MemoryId::pack(1, 1, 1);
+        let hidden = MemoryId::pack(1, 2, 1);
+        let entry = |id| {
+            EvidenceEntry::from_parts(
+                id,
+                SourceGroup::from_group_id(1),
+                1.0,
+                1,
+                ExtractorId::from(1),
+            )
+        };
+        let scope = RowScope::new(memory.namespace(), SpaceId::new());
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let write = db.begin_write().unwrap();
+        let rows = [1, 4_095, 4_096, 4_097, 8_192].map(|size| {
+            let id = EvidenceOverflowId::new();
+            evidence_overflow_put(&write, scope, id, &vec![entry(memory); size], 1).unwrap();
+            (size, EvidenceRef::Overflow(id))
+        });
+        write.commit().unwrap();
+        let read = db.begin_read().unwrap();
+
+        for count in [65, 129] {
+            let admitted = lanes.admit(count).unwrap();
+            let mut lookups = 0;
+            let mut visited = 0;
+            let mut lane_offset = 0;
+            for lane in &admitted {
+                for position in 0..lane.budget().candidates() {
+                    let source = StatementEvidenceAllowance::first_source(
+                        &lane.evidence,
+                        &[],
+                        || {
+                            lookups += 1;
+                            Ok(read_evidence_ids(&read, scope, &rows[0].1).unwrap())
+                        },
+                        |id| {
+                            visited += 1;
+                            Ok(Some(id))
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(source, (lane_offset + position < 64).then_some(memory));
+                }
+                lane_offset += lane.budget().candidates();
+            }
+            assert_eq!((lookups, visited), (64, 64));
+            assert_eq!(
+                admitted[2].evidence.get().stopped,
+                Some(StatementExhaustion::EvidenceLookups)
+            );
+            println!("{count} candidates: {lookups} typed lookups, {visited} admitted entries");
+        }
+
+        for (size, oversized) in &rows[3..] {
+            let admitted = lanes.admit(3).unwrap();
+            let mut visited = 0;
+            for (lane, reference) in admitted.iter().zip([&rows[2].1, oversized]) {
+                StatementEvidenceAllowance::first_source(
+                    &lane.evidence,
+                    &[],
+                    || Ok(read_evidence_ids(&read, scope, reference).unwrap()),
+                    |_| {
+                        visited += 1;
+                        Ok(None::<MemoryId>)
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(visited, 4_096);
+            assert_eq!(
+                admitted[2].evidence.get().stopped,
+                Some(StatementExhaustion::DecodedCitations)
+            );
+            println!("{size} additional entries available: {visited} admitted entries");
+
+            let admitted = lanes.admit(3).unwrap();
+            let mut decoded = 0;
+            let mut lookups = 0;
+            let mut visited = 0;
+            for (lane, reference) in admitted.iter().zip([&rows[1].1, oversized, &rows[0].1]) {
+                let source = StatementEvidenceAllowance::first_source(
+                    &lane.evidence,
+                    &[],
+                    || {
+                        lookups += 1;
+                        let ids = read_evidence_ids(&read, scope, reference).unwrap();
+                        decoded += ids.len();
+                        Ok(ids)
+                    },
+                    |_| {
+                        visited += 1;
+                        Ok(None::<MemoryId>)
+                    },
+                )
+                .unwrap();
+                assert_eq!(source, None);
+            }
+            assert_eq!((lookups, visited, decoded), (2, 4_095, 4_095 + size));
+            assert_eq!(admitted[2].evidence.get().citations, 1);
+            assert_eq!(
+                admitted[2].evidence.get().stopped,
+                Some(StatementExhaustion::DecodedCitations)
+            );
+            println!("oversized row: {size} entries decoded whole, zero visited");
+        }
+
+        let admitted = lanes.admit(3).unwrap();
+        let inline = [EvidenceEntryRow::from_entry(&entry(hidden))];
+        let mut visited = Vec::new();
+        let selected = StatementEvidenceAllowance::first_source(
+            &admitted[0].evidence,
+            &inline,
+            || Ok(read_evidence_ids(&read, scope, &rows[1].1).unwrap()),
+            |id| {
+                visited.push(id);
+                Ok((id != hidden).then_some(id))
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, Some(memory));
+        assert_eq!(visited.len(), 4_096);
+        assert_eq!(visited[0], hidden);
+        assert!(visited[1..].iter().all(|id| *id == memory));
+        assert_eq!(admitted[1].evidence.get().citations, 0);
+        assert!(admitted[1].evidence.get().stopped.is_none());
+        assert!(!StatementEvidenceAllowance::ready(&admitted[1].evidence));
+        assert_eq!(
+            admitted[2].evidence.get().stopped,
+            Some(StatementExhaustion::DecodedCitations)
+        );
+        println!("exact fit: 4096 admitted entries before the next lane stops");
+    }
+
+    #[test]
+    fn matched_statements_render_stops_at_four() {
+        for count in [8, 32] {
+            let ids: Vec<_> = (1..=count)
+                .map(|index| StatementId::from([index; 16]))
+                .collect();
+            let mut candidates = vec![ids[0]];
+            candidates.extend_from_slice(&ids);
+            let mut calls = Vec::new();
+            let (facts, exhausted) = project_facts(&candidates, &mut 1_024, |id| {
+                calls.push(id);
+                Ok(Some(MatchedStatement {
+                    text: id.to_bytes()[0].to_string(),
+                    subject: "Ana".to_owned(),
+                    event_at_unix_nanos: None,
+                }))
+            })
+            .unwrap();
+            assert!(!exhausted);
+            assert_eq!(calls, ids[..4]);
+            assert_eq!(
+                facts
+                    .iter()
+                    .map(|fact| fact.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["1", "2", "3", "4"],
+            );
         }
     }
 

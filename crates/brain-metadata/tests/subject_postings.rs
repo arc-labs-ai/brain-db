@@ -18,7 +18,7 @@ use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::space::purge::space_purge;
 use brain_metadata::space_stats::OpenStatementRows;
 use brain_metadata::statement::{
-    statement_create, statement_get, statement_retract, StatementEligibility, SubjectPostingKey,
+    statement_create, statement_get, statement_retract, withdrawn_by_operation, SubjectPostingKey,
     SubjectPostingsMaintainer, SUBJECT_POSTINGS_TABLE,
 };
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
@@ -141,20 +141,30 @@ fn check(db: &MetadataDb, stage: &str, sibling: Posting, target_count: usize) ->
     for entry in primary.iter().unwrap() {
         let (_, value) = entry.unwrap();
         let row = value.value();
-        let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
-        if row.subject_kind == subject_kind_byte::ENTITY {
-            if let Some(live) = StatementEligibility::of(&row, scope) {
-                expected.push((
-                    (
-                        scope.namespace_id,
-                        scope.space_id_bytes,
-                        row.subject_entity_bytes,
-                        row.extracted_at_unix_nanos,
-                        row.statement_id_bytes,
-                    ),
-                    live.source().to_be_bytes(),
-                ));
-            }
+        let [source] = row.evidence_inline.as_slice() else {
+            continue;
+        };
+        if row.subject_kind == subject_kind_byte::ENTITY
+            && row.evidence_overflow_id_bytes.is_none()
+            && MemoryId::from_be_bytes(source.memory_id_bytes)
+                .namespace()
+                .raw()
+                == row.namespace_id
+            && (row.record_invalidated_at_unix_nanos.is_some()
+                || (row.tombstoned == 0
+                    && row.superseded_by_bytes.is_none()
+                    && !withdrawn_by_operation(row.currency)))
+        {
+            expected.push((
+                (
+                    row.namespace_id,
+                    row.space_id_bytes,
+                    row.subject_entity_bytes,
+                    row.extracted_at_unix_nanos,
+                    row.statement_id_bytes,
+                ),
+                source.memory_id_bytes,
+            ));
         }
     }
     expected.sort_unstable();
@@ -291,7 +301,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
             let txn = db.statement_write_txn().unwrap();
             statement_retract(&txn, withdrawn, TombstoneReason::Retract, NOW + 40).unwrap();
             txn.commit().unwrap();
-            let state = check(&db, stage, sibling_posting, 2);
+            let state = check(&db, stage, sibling_posting, 3);
             if let Some(previous) = after_withdrawal.replace(state.clone()) {
                 assert_eq!(state, previous, "{stage}");
             }
@@ -310,7 +320,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         )
         .unwrap();
         txn.commit().unwrap();
-        assert!(check(&db, "soft forget", sibling_posting, 1)
+        assert!(check(&db, "soft forget", sibling_posting, 2)
             .iter()
             .all(|((_, _, _, _, id), _)| *id != forgotten.to_bytes()));
 
@@ -318,16 +328,16 @@ fn subject_postings_follow_withdrawal_and_merge() {
         cascade_revert_forget(&txn, target, source, NOW + 51, 16).unwrap();
         txn.commit().unwrap();
         assert_eq!(
-            check(&db, "restore in grace", sibling_posting, 2),
+            check(&db, "restore in grace", sibling_posting, 3),
             before_forget
         );
 
         let txn = db.statement_write_txn().unwrap();
         cascade_forget_to_cited_statements(&txn, target, source, 0.5, NOW + 52, None).unwrap();
         txn.commit().unwrap();
-        check(&db, "hard forget", sibling_posting, 1);
+        check(&db, "hard forget", sibling_posting, 2);
         if !merge_first {
-            merge_round_trip(1, NOW + 60);
+            merge_round_trip(2, NOW + 60);
         }
 
         assert_eq!(
@@ -341,7 +351,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         let txn = db.statement_write_txn().unwrap();
         subject_erase_phase1_live_store(&txn, None, &keys, target, FIXTURE_SUBJECT).unwrap();
         txn.commit().unwrap();
-        check(&db, "subject erasure", sibling_posting, 1);
+        check(&db, "subject erasure", sibling_posting, 2);
         assert_eq!(
             statement_get(&db.read_txn().unwrap(), control)
                 .unwrap()
