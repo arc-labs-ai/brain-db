@@ -462,6 +462,7 @@ pub struct SpaceLinkWorker {
     backoff: RefCell<SpaceBackoff>,
     input: flume::Receiver<()>,
     retry_at: std::cell::Cell<Option<Instant>>,
+    boot_probed: std::cell::Cell<bool>,
 }
 
 impl SpaceLinkWorker {
@@ -471,6 +472,7 @@ impl SpaceLinkWorker {
             port,
             input,
             retry_at: std::cell::Cell::new(None),
+            boot_probed: std::cell::Cell::new(false),
             backoff: RefCell::new(SpaceBackoff::default()),
         }
     }
@@ -499,12 +501,25 @@ impl Worker for SpaceLinkWorker {
         Some(std::time::Duration::from_secs(60))
     }
 
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+
+    /// Link work recovered from the WAL wakes the worker immediately at boot.
+    /// An idle boot waits for a write's link signal or the retry timer.
     fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
         use futures_lite::FutureExt;
 
         Box::pin(async move {
             if self.config.batch_size == 0 {
                 return std::future::pending().await;
+            }
+            if !self.boot_probed.get() {
+                let listed = self.port.pending_spaces(NonZeroUsize::MIN).await;
+                self.boot_probed.set(true);
+                if !matches!(&listed, Ok(targets) if targets.is_empty()) {
+                    return;
+                }
             }
             let signal = async {
                 if self.input.recv_async().await.is_err() {
@@ -560,6 +575,8 @@ mod tests {
     use std::future::Future;
     use std::num::NonZeroUsize;
     use std::pin::Pin;
+    use std::rc::Rc;
+    use std::time::Duration;
 
     use brain_core::{MemoryId, NamespaceId, SpaceId};
     use brain_metadata::{
@@ -573,8 +590,9 @@ mod tests {
 
     use super::{
         run_link_pass, LinkCommit, LinkPassReport, LinkSettled, PlannedSpaceLinks, SpaceBackoff,
-        SpaceLinkPort, SpaceLinkProposal, StageEvents,
+        SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, StageEvents,
     };
+    use crate::worker::Worker;
     use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
     use crate::workers::space_derivation::{
         PortFuture, SpaceDerivationPortError, SpaceDerivationTarget,
@@ -1051,6 +1069,54 @@ mod tests {
         assert_eq!((report.settled, report.cleared), (3, 1));
         assert!(!port.is_hinted(space_a()));
         assert_eq!(events.events.borrow().len(), 6);
+    }
+
+    #[test]
+    fn recovered_link_work_wakes_the_first_wait() {
+        let hinted = FakePort::new(vec![(space_a(), mems(1, 1))]);
+        let unavailable = FakePort::new(vec![]);
+        unavailable
+            .pending_errors
+            .borrow_mut()
+            .push_back(SpaceDerivationPortError::QueueFull { retry_after_ms: 50 });
+
+        block_on(async {
+            for port in [hinted, unavailable] {
+                let port = Rc::new(port);
+                let (_tx, rx) = flume::bounded(1);
+                let worker = SpaceLinkWorker::new(port.clone(), rx);
+                assert_eq!(
+                    futures_lite::future::poll_once(worker.wait_for_work()).await,
+                    Some(()),
+                    "a pending space or a probe error must wake the first wait"
+                );
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+            }
+        });
+    }
+
+    #[test]
+    fn idle_boot_waits_for_a_link_signal() {
+        let port = Rc::new(FakePort::new(vec![]));
+        let (tx, rx) = flume::bounded(1);
+        let worker = SpaceLinkWorker::new(port.clone(), rx);
+        glommio::LocalExecutor::default().run(async {
+            for _ in 0..2 {
+                assert!(glommio::timer::timeout(Duration::from_millis(50), async {
+                    worker.wait_for_work().await;
+                    Ok(())
+                })
+                .await
+                .is_err());
+            }
+            assert_eq!(port.take_calls(), vec![Call::Pending]);
+
+            tx.send(()).unwrap();
+            assert_eq!(
+                futures_lite::future::poll_once(worker.wait_for_work()).await,
+                Some(())
+            );
+        });
     }
 
     #[test]
