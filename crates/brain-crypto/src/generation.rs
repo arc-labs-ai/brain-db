@@ -1,4 +1,4 @@
-//! Explicit format2 generation custody. Proofs are authenticated observations,
+//! Explicit generation custody. Proofs are authenticated observations,
 //! not lifecycle leases or exported plaintext keys.
 
 use crate::{
@@ -713,29 +713,39 @@ mod tests {
     }
 
     #[test]
-    fn explicit_format_openers_never_decode_each_others_files() {
+    fn explicit_kind_openers_never_decode_each_others_files() {
         let f = Fixture::new();
-        let mut current =
+        let mut namespace_keystore =
             Keystore::open(&f.path(), Arc::clone(&f.replica), f.signer.verifier()).unwrap();
-        current
+        namespace_keystore
             .mint_space_key(&f.ring, "local", "old-space")
             .unwrap();
-        drop(current);
+        drop(namespace_keystore);
         let bytes = fs::read(f.path()).unwrap();
-        assert!(matches!(
-            f.reopen(),
-            Err(KeystoreError::StateMalformed { .. })
-        ));
+        match f.reopen().map(|_| ()) {
+            Err(KeystoreError::StateMalformed { reason, .. }) => {
+                assert!(
+                    reason.contains("Namespace") && reason.contains("Generation"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected StateMalformed, got {other:?}"),
+        }
         assert_eq!(fs::read(f.path()).unwrap(), bytes);
         let f = Fixture::new();
         let mut owner = f.create();
         owner.mint_root(&f.ring, &names(NS, GEN)).unwrap();
         drop(owner);
         let bytes = fs::read(f.path()).unwrap();
-        assert!(matches!(
-            Keystore::open(&f.path(), Arc::clone(&f.replica), f.signer.verifier()),
-            Err(KeystoreError::StateMalformed { .. })
-        ));
+        match Keystore::open(&f.path(), Arc::clone(&f.replica), f.signer.verifier()).map(|_| ()) {
+            Err(KeystoreError::StateMalformed { reason, .. }) => {
+                assert!(
+                    reason.contains("Namespace") && reason.contains("Generation"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected StateMalformed, got {other:?}"),
+        }
         assert_eq!(fs::read(f.path()).unwrap(), bytes);
         assert!(matches!(
             GenerationKeystore::create(&f.path(), Arc::clone(&f.replica), f.signer.verifier()),

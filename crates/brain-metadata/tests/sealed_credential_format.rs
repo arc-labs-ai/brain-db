@@ -10,8 +10,8 @@
 //! loaded or a tampered row.
 //!
 //! The store therefore carries a sealed-payload format stamp and refuses at
-//! open, the way the keystore refuses a state file from another
-//! `STATE_FORMAT`. These tests hold that refusal to the three things §13a
+//! open, the way the keystore refuses a state file of another kind.
+//! These tests hold that refusal to the three things §13a
 //! asks of a degraded mode: it exists, it names its cause, and a client can
 //! branch on it.
 

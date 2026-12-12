@@ -130,6 +130,14 @@ impl CustodyReplica {
     /// All three destruction-log replicas in a namespace.
     pub const ALL: [Self; 3] = [Self::Spaces, Self::RegistrySpaces, Self::Entity];
 
+    /// The key tree kind of the keystore this replica anchors.
+    pub fn kind(self) -> brain_crypto::CustodyKind {
+        match self {
+            Self::Spaces => brain_crypto::CustodyKind::Generation,
+            Self::RegistrySpaces | Self::Entity => brain_crypto::CustodyKind::Namespace,
+        }
+    }
+
     /// Returns the replica subdirectory name, also used on the wire.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -754,6 +762,7 @@ impl KeystoreKeySources {
             .join(replica.as_str());
         let r = brain_crypto::reanchor_destruction_log(
             &keystore,
+            replica.kind(),
             &replica_path,
             &self.signer()?,
             &self.verifier,

@@ -135,21 +135,20 @@ use persistence::Persistence;
 /// recomputable, and a recomputable key cannot be destroyed.
 pub const DATA_KEY_LEN: usize = 32;
 
-/// Version of the state-file layout. A file carrying any other value is not
-/// read.
-///
-/// [`Binding`]'s structural tag is part of the AEAD associated data of every
-/// space-key slot and every wrapped key, so a file written under a different
-/// layout does not open. Such a file is refused rather than migrated: there is
-/// nothing to migrate to, because the key material in it cannot be read in
-/// order to be re-sealed.
-const STATE_FORMAT: u32 = 1;
-const GENERATION_STATE_FORMAT: u32 = 2;
 const GENERATION_ROOT_PURPOSE: &str = "brain/keystore/generation-root";
 
+/// Which key tree a state file holds. A file names its kind and is opened
+/// only as that kind.
+///
+/// [`Binding`]'s structural tag is part of the AEAD associated data of every
+/// space-key slot and every wrapped key. A file under a different layout is
+/// refused without migration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CustodyFormat {
-    Current,
+pub enum CustodyKind {
+    /// A namespace's registry or entity key tree, opened by [`Keystore::open`].
+    Namespace,
+    /// A namespace's generation custody of space keys, opened through
+    /// [`crate::GenerationKeystore`].
     Generation,
 }
 
@@ -157,15 +156,6 @@ enum CustodyFormat {
 enum GenerationAdmission {
     Fresh,
     Existing,
-}
-
-impl CustodyFormat {
-    fn version(self) -> u32 {
-        match self {
-            Self::Current => STATE_FORMAT,
-            Self::Generation => GENERATION_STATE_FORMAT,
-        }
-    }
 }
 
 /// The payload class of a space key's own slot, sealed under the deployment
@@ -748,13 +738,37 @@ impl WrappedKey {
 /// destructions are byte-identical.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Persisted {
-    format: u32,
+    kind: PersistedKind,
     applied_through: u64,
     applied_head: [u8; 32],
     space_keys: Vec<PersistedSpaceKey>,
     wrapped: Vec<PersistedKey>,
     tombstones: Vec<PersistedTombstone>,
     pending: Vec<[u8; SIGNED_RECORD_LEN]>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum PersistedKind {
+    Namespace,
+    Generation,
+}
+
+impl From<CustodyKind> for PersistedKind {
+    fn from(kind: CustodyKind) -> Self {
+        match kind {
+            CustodyKind::Namespace => Self::Namespace,
+            CustodyKind::Generation => Self::Generation,
+        }
+    }
+}
+
+impl From<PersistedKind> for CustodyKind {
+    fn from(kind: PersistedKind) -> Self {
+        match kind {
+            PersistedKind::Namespace => Self::Namespace,
+            PersistedKind::Generation => Self::Generation,
+        }
+    }
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -804,7 +818,7 @@ enum Behind {
 /// unwrap.
 pub struct Keystore<R: WriteOnceReplica> {
     persistence: Persistence,
-    format: CustodyFormat,
+    kind: CustodyKind,
     state: State,
     replica: R,
     verifier: LogVerifier,
@@ -867,13 +881,13 @@ impl<R: WriteOnceReplica> Keystore<R> {
         key_id: KeyId,
         binding: [u8; 16],
     ) -> Result<(), KeystoreError> {
-        let mut state = load_format(path, CustodyFormat::Generation)?;
+        let mut state = load(path, CustodyKind::Generation)?;
         let entry = state
             .space_keys
             .get_mut(&key_id)
             .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
         entry.sealed.ciphertext[..16].copy_from_slice(&binding);
-        save_format(path, &state, CustodyFormat::Generation)
+        save_kind(path, &state, CustodyKind::Generation)
     }
 
     /// Open the keystore at `path` against its destruction log.
@@ -891,35 +905,28 @@ impl<R: WriteOnceReplica> Keystore<R> {
     /// [`KeystoreError::ReplicaUnavailable`] when the replica cannot be
     /// reached, [`KeystoreError::State`] when the file cannot be read.
     pub fn open(path: &Path, replica: R, verifier: LogVerifier) -> Result<Self, KeystoreError> {
-        Self::open_format(path, replica, verifier, CustodyFormat::Current)
+        Self::open_kind(path, replica, verifier, CustodyKind::Namespace)
     }
 
-    fn open_format(
+    fn open_kind(
         path: &Path,
         replica: R,
         verifier: LogVerifier,
-        format: CustodyFormat,
+        kind: CustodyKind,
     ) -> Result<Self, KeystoreError> {
         let persistence = Persistence::open(path)?;
-        let mut state = load_format(path, format)?;
-        reconcile(
-            path,
-            &mut state,
-            &replica,
-            &verifier,
-            Behind::Refuse,
-            format,
-        )?;
+        let mut state = load(path, kind)?;
+        reconcile(path, &mut state, &replica, &verifier, Behind::Refuse, kind)?;
         Ok(Self {
             persistence,
-            format,
+            kind,
             state,
             replica,
             verifier,
         })
     }
 
-    /// Explicit format2 admission. A new owner cannot adopt an existing file;
+    /// Explicit generation custody admission. A new owner cannot adopt an existing file;
     /// an existing owner cannot turn absence into a fresh keystore.
     pub fn create_generation(
         path: &Path,
@@ -965,7 +972,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 })
             }
         }
-        Self::open_format(path, replica, verifier, CustodyFormat::Generation)
+        Self::open_kind(path, replica, verifier, CustodyKind::Generation)
     }
 
     /// Mint the space key for `(namespace, space)`, wrapped under the
@@ -997,7 +1004,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         binding: Option<GenerationBindingId>,
     ) -> Result<KeyId, KeystoreError> {
         self.persistence.require_ready()?;
-        if (self.format == CustodyFormat::Generation) != binding.is_some() {
+        if (self.kind == CustodyKind::Generation) != binding.is_some() {
             return Err(KeystoreError::InvalidGenerationEnvelope);
         }
         let key_id = KeyId::space_key(namespace, space);
@@ -1020,7 +1027,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         );
         // The exclusive mutable borrow hides this insertion until commit returns.
         // A failed commit removes exactly this new slot, including on uncertainty.
-        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.format) {
+        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.kind) {
             self.state.space_keys.remove(&key_id);
             return Err(error);
         }
@@ -1040,7 +1047,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         }
     }
 
-    /// Prove only this exact format2 root after custody and anchored-log checks.
+    /// Prove only this exact generation custody root after custody and anchored-log checks.
     pub fn probe_generation_root(
         &self,
         ring: &KeyRing,
@@ -1048,7 +1055,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         expected: Option<GenerationBindingId>,
     ) -> Result<GenerationProbe, KeystoreError> {
         self.persistence.require_ready()?;
-        if self.format != CustodyFormat::Generation {
+        if self.kind != CustodyKind::Generation {
             return Err(KeystoreError::InvalidGenerationEnvelope);
         }
         if !self.state.pending.is_empty() {
@@ -1077,7 +1084,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 })
             }
         }
-        let disk = load_format(self.persistence.path(), self.format)?;
+        let disk = load(self.persistence.path(), self.kind)?;
         let key_id = KeyId::space_key(names.namespace(), names.space());
         if !same_root(
             self.state.space_keys.get(&key_id),
@@ -1310,8 +1317,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             .space_keys
             .get(&root)
             .ok_or(KeystoreError::UnknownSpaceKey { key_id: root })?;
-        if self.format != CustodyFormat::Generation || generation_binding(&entry.sealed)? != binding
-        {
+        if self.kind != CustodyKind::Generation || generation_binding(&entry.sealed)? != binding {
             return Err(KeystoreError::GenerationBindingMismatch);
         }
         if self
@@ -1438,7 +1444,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
 
         let children = self.wrappings_beneath(key_id);
 
-        let binding = if self.format == CustodyFormat::Generation {
+        let binding = if self.kind == CustodyKind::Generation {
             Some(generation_binding(
                 &self
                     .state
@@ -1498,7 +1504,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             )
             .map_err(|source| KeystoreError::RotationRefused { key_id, source })?;
 
-        save_owned(&mut self.persistence, &next, self.format).map_err(|source| {
+        save_owned(&mut self.persistence, &next, self.kind).map_err(|source| {
             KeystoreError::RotationNotDurable {
                 key_id,
                 tags_reindexed,
@@ -1608,7 +1614,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         for slot in &dead {
             self.state.wrapped.remove(slot);
         }
-        save_owned(&mut self.persistence, &self.state, self.format)?;
+        save_owned(&mut self.persistence, &self.state, self.kind)?;
 
         Ok(Collected {
             space_key: key_id,
@@ -1668,7 +1674,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 sealed,
             },
         );
-        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.format) {
+        if let Err(error) = save_owned(&mut self.persistence, &self.state, self.kind) {
             self.state.wrapped.remove(&key_id);
             return Err(error);
         }
@@ -1753,7 +1759,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             .space_keys
             .get(&key_id)
             .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
-        let material = if self.format == CustodyFormat::Generation {
+        let material = if self.kind == CustodyKind::Generation {
             let (binding, sealed) = generation_envelope(&entry.sealed)?;
             let slot = root_slot(key_id, entry.generation, Some(binding));
             ring.open(&sealed, root_binding(namespace, &slot, Some(binding)))?
@@ -1814,7 +1820,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             &self.replica,
             &self.verifier,
             Behind::Refuse,
-            self.format,
+            self.kind,
         )?;
 
         if let Some(tombstone) = self.state.tombstones.get(&key_id).copied() {
@@ -1838,7 +1844,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         // on leaves a pending destruction, never a tombstone for a key that
         // still exists.
         self.state.pending.insert(record.seq, signed);
-        save_owned(&mut self.persistence, &self.state, self.format)?;
+        save_owned(&mut self.persistence, &self.state, self.kind)?;
 
         self.replica
             .append(&signed)
@@ -1848,7 +1854,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             })?;
 
         let key_was_live = apply(&mut self.state, &signed);
-        save_owned(&mut self.persistence, &self.state, self.format)?;
+        save_owned(&mut self.persistence, &self.state, self.kind)?;
 
         Ok(Destroyed {
             key_id,
@@ -1928,7 +1934,7 @@ pub fn replay_destructions(
     replica: &impl WriteOnceReplica,
     verifier: &LogVerifier,
 ) -> Result<Replayed, KeystoreError> {
-    let mut state = load(path)?;
+    let mut state = load(path, CustodyKind::Namespace)?;
     let from_seq = state.applied_through;
     let destroyed = reconcile(
         path,
@@ -1936,7 +1942,7 @@ pub fn replay_destructions(
         replica,
         verifier,
         Behind::Replay,
-        CustodyFormat::Current,
+        CustodyKind::Namespace,
     )?;
     Ok(Replayed {
         from_seq,
@@ -1957,12 +1963,14 @@ pub fn replay_destructions(
 /// cannot be inspected or the log cannot be published, including
 /// [`ReplicaError::WouldOverwrite`] if the path appears before publication.
 /// [`KeystoreError::State`] or [`KeystoreError::StateMalformed`] when the
-/// keystore cannot be read or decoded. [`KeystoreError::AttestationMismatch`]
+/// keystore cannot be read or decoded. [`KeystoreError::StateMalformed`]
+/// when the file is not of `kind`. [`KeystoreError::AttestationMismatch`]
 /// when `attest_head` differs from the keystore's applied position.
 /// [`KeystoreError::Chain`] when a pending destruction or the signed
 /// attestation fails verification.
 pub fn reanchor_destruction_log(
     keystore: &Path,
+    kind: CustodyKind,
     replica_dir: &Path,
     signer: &LogSigner,
     verifier: &LogVerifier,
@@ -1983,7 +1991,7 @@ pub fn reanchor_destruction_log(
             .into());
         }
     }
-    let (state, _) = load_detected(keystore)?;
+    let state = load_existing(keystore, kind)?;
     if attest_head != state.applied_through {
         return Err(KeystoreError::AttestationMismatch {
             attested: attest_head,
@@ -2045,7 +2053,7 @@ fn apply_anchor(
     state: &mut State,
     records: &[SignedRecord],
     verifier: &LogVerifier,
-    format: CustodyFormat,
+    kind: CustodyKind,
 ) -> Result<usize, KeystoreError> {
     let anchor = &records[0];
     let first_seq = anchor.record.seq;
@@ -2087,7 +2095,7 @@ fn apply_anchor(
         }
     }
     state.pending.clear();
-    save_format(path, state, format)?;
+    save_kind(path, state, kind)?;
     Ok(destroyed)
 }
 
@@ -2099,7 +2107,7 @@ fn reconcile(
     replica: &impl WriteOnceReplica,
     verifier: &LogVerifier,
     behind: Behind,
-    format: CustodyFormat,
+    kind: CustodyKind,
 ) -> Result<usize, KeystoreError> {
     let mut records = replica.read_from(1)?;
     let anchor = log_anchor(&records);
@@ -2117,7 +2125,7 @@ fn reconcile(
             });
         }
         if state.applied_through == first_seq - 1 {
-            destroyed = apply_anchor(path, state, &records, verifier, format)?;
+            destroyed = apply_anchor(path, state, &records, verifier, kind)?;
         }
     }
 
@@ -2165,7 +2173,7 @@ fn reconcile(
                 destroyed += 1;
             }
         }
-        save_format(path, state, format)?;
+        save_kind(path, state, kind)?;
         records = replica.read_from(1)?;
     }
 
@@ -2190,7 +2198,7 @@ fn reconcile(
                         destroyed += 1;
                     }
                 }
-                save_format(path, state, format)?;
+                save_kind(path, state, kind)?;
             }
         }
     }
@@ -2326,51 +2334,35 @@ fn wrapped_key_binding<'a>(namespace: &'a str, slot: &'a str) -> Binding<'a> {
     Binding::row(namespace, slot, DATA_KEY_PURPOSE)
 }
 
-fn load(path: &Path) -> Result<State, KeystoreError> {
-    load_format(path, CustodyFormat::Current)
-}
-
-fn load_format(path: &Path, format: CustodyFormat) -> Result<State, KeystoreError> {
+fn load(path: &Path, kind: CustodyKind) -> Result<State, KeystoreError> {
     if !path.exists() {
         return Ok(State::default());
     }
+    load_existing(path, kind)
+}
+
+fn load_existing(path: &Path, kind: CustodyKind) -> Result<State, KeystoreError> {
     let bytes = fs::read(path).map_err(|source| KeystoreError::State {
         path: path.to_path_buf(),
         source,
     })?;
-    decode_state(path, &bytes, Some(format)).map(|(state, _)| state)
+    decode_state(path, &bytes, kind)
 }
 
-fn load_detected(path: &Path) -> Result<(State, CustodyFormat), KeystoreError> {
-    let bytes = fs::read(path).map_err(|source| KeystoreError::State {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    decode_state(path, &bytes, None)
-}
-
-fn decode_state(
-    path: &Path,
-    bytes: &[u8],
-    expected: Option<CustodyFormat>,
-) -> Result<(State, CustodyFormat), KeystoreError> {
+fn decode_state(path: &Path, bytes: &[u8], expected: CustodyKind) -> Result<State, KeystoreError> {
     let persisted = rkyv::from_bytes::<Persisted, rkyv::rancor::Error>(bytes).map_err(|e| {
         KeystoreError::StateMalformed {
             path: path.to_path_buf(),
             reason: e.to_string(),
         }
     })?;
-    let format = match persisted.format {
-        STATE_FORMAT => Some(CustodyFormat::Current),
-        GENERATION_STATE_FORMAT => Some(CustodyFormat::Generation),
-        _ => None,
-    };
-    let format = format
-        .filter(|format| expected.is_none_or(|expected| expected == *format))
-        .ok_or_else(|| KeystoreError::StateMalformed {
+    let found = CustodyKind::from(persisted.kind);
+    if found != expected {
+        return Err(KeystoreError::StateMalformed {
             path: path.to_path_buf(),
-            reason: format!("format {} is not readable by this build", persisted.format),
-        })?;
+            reason: format!("state file holds a {found:?} key tree, opened as {expected:?}"),
+        });
+    }
 
     let mut state = State {
         applied_through: persisted.applied_through,
@@ -2378,7 +2370,7 @@ fn decode_state(
         ..State::default()
     };
     for entry in persisted.space_keys {
-        if format == CustodyFormat::Generation {
+        if expected == CustodyKind::Generation {
             generation_binding(&entry.sealed)?;
         }
         state.space_keys.insert(
@@ -2416,27 +2408,27 @@ fn decode_state(
             })?;
         state.pending.insert(signed.record.seq, signed);
     }
-    Ok((state, format))
+    Ok(state)
 }
 
 #[cfg(test)]
 fn save(path: &Path, state: &State) -> Result<(), KeystoreError> {
-    save_format(path, state, CustodyFormat::Current)
+    save_kind(path, state, CustodyKind::Namespace)
 }
 
-fn save_format(path: &Path, state: &State, format: CustodyFormat) -> Result<(), KeystoreError> {
+fn save_kind(path: &Path, state: &State, kind: CustodyKind) -> Result<(), KeystoreError> {
     let mut persistence = Persistence::open(path)?;
-    save_owned(&mut persistence, state, format)
+    save_owned(&mut persistence, state, kind)
 }
 
 fn save_owned(
     persistence: &mut Persistence,
     state: &State,
-    format: CustodyFormat,
+    kind: CustodyKind,
 ) -> Result<(), KeystoreError> {
     let path = persistence.path();
     let persisted = Persisted {
-        format: format.version(),
+        kind: kind.into(),
         applied_through: state.applied_through,
         applied_head: state.applied_head,
         space_keys: state
@@ -2488,6 +2480,7 @@ fn save_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generation::{GenerationKeyNames, GenerationKeystore};
     use crate::sealed::generate_kek;
     use crate::space_key::{NoEntityTags, RefuseReindex};
     use crate::write_once::{Confirmation, MemoryReplica};
@@ -2956,7 +2949,7 @@ mod tests {
         let (ks, key, material) = f.with_one_key();
         let bytes = f.state_bytes();
         let stored = rkyv::from_bytes::<Persisted, rkyv::rancor::Error>(&bytes).unwrap();
-        assert_eq!(stored.format, 1);
+        assert_eq!(CustodyKind::from(stored.kind), CustodyKind::Namespace);
         assert_eq!(stored.space_keys.len(), 1);
         assert_eq!(stored.wrapped.len(), 1);
         assert!(!f.path().with_extension("tmp").exists());
@@ -3313,7 +3306,7 @@ mod tests {
         fs::copy(&before_erasure, f.path()).unwrap();
 
         // The backup carries the wrapped key live: that is the defect.
-        let resurrected = load(&f.path()).unwrap();
+        let resurrected = load(&f.path(), CustodyKind::Namespace).unwrap();
         assert!(resurrected.wrapped.contains_key(&id));
 
         let replayed = replay_destructions(&f.path(), &f.replica, &f.verifier()).unwrap();
@@ -3415,7 +3408,7 @@ mod tests {
         // The record is in the replica; the keystore has no tombstone and the
         // key still exists.
         assert_eq!(f.replica.len(), 1);
-        let crashed = load(&f.path()).unwrap();
+        let crashed = load(&f.path(), CustodyKind::Namespace).unwrap();
         assert_eq!(crashed.pending.len(), 1);
         assert!(crashed.tombstones.is_empty());
         assert!(crashed.wrapped.contains_key(&id));
@@ -3701,7 +3694,27 @@ mod tests {
     }
 
     #[test]
-    fn a_state_file_from_another_format_is_refused_rather_than_guessed_at() {
+    fn a_state_file_of_the_other_kind_is_refused() {
+        let f = Fixture::new();
+        let mut owner =
+            GenerationKeystore::create(&f.path(), Arc::clone(&f.replica), f.verifier()).unwrap();
+        let names = GenerationKeyNames::new(
+            "00000000-0000-0000-0000-000000000001",
+            "space/00000000-0000-0000-0000-000000000002/00000000-0000-0000-0000-000000000003",
+        )
+        .unwrap();
+        owner.mint_root(&f.ring, &names).unwrap();
+        drop(owner);
+        match f.open().map(|_| ()) {
+            Err(KeystoreError::StateMalformed { reason, .. }) => {
+                assert!(
+                    reason.contains("Namespace") && reason.contains("Generation"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected StateMalformed, got {other:?}"),
+        }
+
         let f = Fixture::new();
         fs::write(f.path(), b"not a keystore").unwrap();
         assert!(matches!(

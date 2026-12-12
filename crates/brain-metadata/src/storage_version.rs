@@ -334,7 +334,7 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
 /// Check the store's sealed-payload format, or stamp it on a store that has
 /// nothing sealed yet.
 ///
-/// Mirrors the keystore's `STATE_FORMAT` rule: a store bound to any other
+/// Mirrors the keystore's kind rule: a store bound to any other
 /// format is refused, named, and not migrated. The caller answers one local
 /// question — whether the store already holds a sealed payload — because
 /// only the caller knows which of its tables seal.

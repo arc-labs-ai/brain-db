@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use brain_crypto::{
     reanchor_destruction_log, replay_destructions, verify_chain, ChainHash, Confirmation,
-    DestructionEvidence, DestructionRecord, FileReplica, GenerationKeyNames, GenerationKeystore,
-    KeyId, KeyRing, Keystore, KeystoreError, LogSigner, Reanchored, ReplicaError, SignedRecord,
-    WriteOnceReplica, GENESIS,
+    CustodyKind, DestructionEvidence, DestructionRecord, FileReplica, GenerationKeyNames,
+    GenerationKeystore, KeyId, KeyRing, Keystore, KeystoreError, LogSigner, Reanchored,
+    ReplicaError, SignedRecord, WriteOnceReplica, GENESIS,
 };
 use tempfile::TempDir;
 
@@ -55,9 +55,10 @@ impl Fixture {
         )
     }
 
-    fn reanchor(&self, head: u64) -> Result<Reanchored, KeystoreError> {
+    fn reanchor(&self, kind: CustodyKind, head: u64) -> Result<Reanchored, KeystoreError> {
         reanchor_destruction_log(
             &self.state,
+            kind,
             &self.replica,
             &self.signer,
             &self.signer.verifier(),
@@ -192,7 +193,7 @@ fn genesis_reanchor_writes_a_signed_attestation() {
     drop(fixture.initialize());
     fixture.remove_replica();
 
-    let result = fixture.reanchor(0).unwrap();
+    let result = fixture.reanchor(CustodyKind::Namespace, 0).unwrap();
     assert_eq!(result.attested_head, 0);
     assert_eq!(result.attested_hash, GENESIS);
     assert_eq!(result.pending_carried, 0);
@@ -220,11 +221,24 @@ fn generation_keystore_opens_after_reanchor() {
     fixture.remove_replica();
 
     let before = fixture.bytes();
-    fixture.reanchor(0).unwrap();
+    fixture.reanchor(CustodyKind::Generation, 0).unwrap();
     assert_eq!(fixture.bytes(), before);
     let replica = FileReplica::open_existing(&fixture.replica).unwrap();
     assert!(GenerationKeystore::open_existing(&fixture.state, replica, verifier).is_ok());
     assert_ne!(fixture.bytes(), before);
+}
+
+#[test]
+fn reanchor_refuses_a_keystore_of_the_other_kind() {
+    let fixture = Fixture::new();
+    drop(fixture.initialize());
+    fixture.remove_replica();
+
+    assert!(matches!(
+        fixture.reanchor(CustodyKind::Generation, 0),
+        Err(KeystoreError::StateMalformed { .. })
+    ));
+    assert_absent(&fixture.replica);
 }
 
 #[test]
@@ -243,7 +257,7 @@ fn reanchor_after_destructions_preserves_earlier_receipts() {
     fixture.remove_replica();
 
     let prev = receipts[1].evidence.logged().unwrap().hash();
-    let result = fixture.reanchor(2).unwrap();
+    let result = fixture.reanchor(CustodyKind::Namespace, 2).unwrap();
     assert_eq!(result.record, fixture.attestation(2, prev));
     assert_eq!(fixture.records(), [result.record]);
     let verifier = fixture.signer.verifier();
@@ -273,7 +287,7 @@ fn re_erasing_a_key_destroyed_before_the_reanchor_writes_nothing() {
         .unwrap();
     drop(store);
     fixture.remove_replica();
-    let reanchored = fixture.reanchor(2).unwrap();
+    let reanchored = fixture.reanchor(CustodyKind::Namespace, 2).unwrap();
     let mut store = fixture.open().unwrap();
     let records = fixture.records();
     assert_eq!(records, [reanchored.record]);
@@ -312,7 +326,7 @@ fn re_erasing_after_the_reanchor_point_cites_the_logged_record() {
     }
     drop(store);
     fixture.remove_replica();
-    fixture.reanchor(2).unwrap();
+    fixture.reanchor(CustodyKind::Namespace, 2).unwrap();
     let mut store = fixture.open().unwrap();
 
     let carol = subject("carol");
@@ -375,7 +389,7 @@ fn reanchor_carries_pending_destruction_and_next_open_applies_it() {
     let before = fixture.bytes();
     fixture.remove_replica();
 
-    let result = fixture.reanchor(1).unwrap();
+    let result = fixture.reanchor(CustodyKind::Namespace, 1).unwrap();
     assert_eq!(result.pending_carried, 1);
     assert_eq!(fixture.bytes(), before);
     let records = fixture.records();
@@ -409,7 +423,7 @@ fn attestation_mismatch_changes_nothing() {
     let staging = replica_tree(&fixture.staging);
 
     assert!(matches!(
-        fixture.reanchor(1),
+        fixture.reanchor(CustodyKind::Namespace, 1),
         Err(KeystoreError::AttestationMismatch {
             attested: 1,
             applied_through: 0
@@ -434,7 +448,7 @@ fn reanchor_refuses_a_present_replica() {
     let staging = replica_tree(&fixture.staging);
 
     assert!(matches!(
-        fixture.reanchor(1),
+        fixture.reanchor(CustodyKind::Namespace, 1),
         Err(KeystoreError::ReplicaPresent { path }) if path == fixture.replica
     ));
     assert_eq!(fixture.bytes(), before);
@@ -478,7 +492,7 @@ fn older_keystore_than_attestation_diverges() {
         .unwrap();
     drop(store);
     fixture.remove_replica();
-    let published = fixture.reanchor(1).unwrap();
+    let published = fixture.reanchor(CustodyKind::Namespace, 1).unwrap();
     fs::write(&fixture.state, &genesis).unwrap();
     let tree = replica_tree(&fixture.replica);
 
@@ -530,7 +544,7 @@ fn interrupted_publish_leaves_no_replica_and_retry_completes() {
     let before = fixture.bytes();
     fs::write(&fixture.staging, b"staging path obstructed").unwrap();
     assert!(matches!(
-        fixture.reanchor(0),
+        fixture.reanchor(CustodyKind::Namespace, 0),
         Err(KeystoreError::ReplicaUnavailable(_))
     ));
     assert_absent(&fixture.replica);
@@ -550,7 +564,7 @@ fn interrupted_publish_leaves_no_replica_and_retry_completes() {
     assert_absent(&fixture.replica);
     assert_eq!(fixture.bytes(), before);
 
-    fixture.reanchor(0).unwrap();
+    fixture.reanchor(CustodyKind::Namespace, 0).unwrap();
     assert_absent(&fixture.staging);
     assert_eq!(fixture.records(), [fixture.attestation(0, GENESIS)]);
     assert_eq!(fixture.open().unwrap().applied_through(), 1);
@@ -566,7 +580,7 @@ fn interrupted_reanchor_with_pending_retries_with_the_same_head() {
     assert_absent(&fixture.replica);
     assert_eq!(fixture.bytes(), before);
 
-    let result = fixture.reanchor(1).unwrap();
+    let result = fixture.reanchor(CustodyKind::Namespace, 1).unwrap();
     assert_eq!(result.record, fixture.attestation(1, prior.hash()));
     assert_eq!(result.pending_carried, 1);
     assert_eq!(fixture.bytes(), before);
@@ -575,7 +589,7 @@ fn interrupted_reanchor_with_pending_retries_with_the_same_head() {
     assert_eq!(store.applied_through(), 3);
     assert_eq!(store.tombstone(key).unwrap().seq, 3);
     assert!(matches!(
-        fixture.reanchor(1),
+        fixture.reanchor(CustodyKind::Namespace, 1),
         Err(KeystoreError::ReplicaPresent { .. })
     ));
 }
@@ -594,7 +608,7 @@ fn crash_after_publish_is_completed_by_next_open() {
     let before = fixture.bytes();
     fixture.remove_replica();
 
-    fixture.reanchor(1).unwrap();
+    fixture.reanchor(CustodyKind::Namespace, 1).unwrap();
     assert_eq!(fixture.bytes(), before);
     let tree = replica_tree(&fixture.replica);
     let store = fixture.open().unwrap();
