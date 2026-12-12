@@ -2741,61 +2741,17 @@ mod tests {
         db
     }
 
+    /// Commit a ready, empty stats control row for the stats scope, so the
+    /// first replayed write is maintained incrementally.
     fn seed_empty_stats(db: &MetadataDb) {
-        use crate::space_stats::{
-            reconcile_space_stats, record_transition, StatsBudget, StatsImage,
-        };
-        use crate::tables::memory::{
-            memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
-        };
-
+        use crate::space_stats::{SpaceStatsHeader, SPACE_STATS_TABLE};
         let scope = stats_scope();
-        // Build the index with one row, then remove it so the first test write sees a ready, empty index.
-        let row = MemoryMetadata::new_active(
-            MemoryId::pack(scope.namespace_id, 0, 1),
-            brain_core::NamespaceId::from(scope.namespace_id),
-            SpaceId::from(scope.space_id_bytes),
-            SessionId(0),
-            0,
-            1,
-            None,
-            brain_core::TrustTier::Observed,
-            MemoryKind::Episodic,
-            [0; 16],
-            0.5,
-            0,
-            0,
-        );
+        let key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
+        let ready = SpaceStatsHeader::ready(Default::default());
         let txn = db.write_txn().unwrap();
-        txn.open_table(MEMORIES_TABLE)
+        txn.open_table(SPACE_STATS_TABLE)
             .unwrap()
-            .insert(&row.memory_id_bytes, &row)
-            .unwrap();
-        memory_scope_index_put(
-            &txn,
-            scope.namespace_id,
-            scope.space_id_bytes,
-            row.memory_id_bytes,
-        )
-        .unwrap();
-        reconcile_space_stats(&txn, &StatsBudget::PER_SPACE, scope).unwrap();
-        let _work = record_transition(
-            &txn,
-            &StatsBudget::PER_SPACE,
-            Some(StatsImage::of(&row)),
-            None,
-        )
-        .unwrap();
-        memory_scope_index_remove(
-            &txn,
-            scope.namespace_id,
-            scope.space_id_bytes,
-            row.memory_id_bytes,
-        )
-        .unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .remove(&row.memory_id_bytes)
+            .insert(key, ready.encode_for(&key).as_slice())
             .unwrap();
         txn.commit().unwrap();
     }
@@ -2824,13 +2780,46 @@ mod tests {
         }
     }
 
-    /// The stored index equals a recount of the space's memory rows.
+    /// The stored index is ready and every facet's cardinality equals a
+    /// recount of the space's memory rows; a facet no row holds counts zero.
     fn assert_stats_match_recount(db: &MetadataDb, context: &str) {
-        use crate::space_stats::{reconcile_space_stats, StatsBudget, StatsReconcile};
+        use crate::space_stats::{
+            reconcile_space_stats, StatsBudget, StatsDimension, StatsImage, StatsReconcile,
+        };
+        use std::collections::HashMap;
+        let scope = stats_scope();
         let wtxn = db.write_txn().unwrap();
-        let outcome = reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, stats_scope()).unwrap();
+        let outcome = reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, scope).unwrap();
         wtxn.abort().unwrap();
         assert_eq!(outcome, StatsReconcile::Exact, "{context}");
+
+        let mut recount: HashMap<StatsDimension, u64> = HashMap::new();
+        let rtxn = db.read_txn().unwrap();
+        for entry in rtxn.open_table(MEMORIES_TABLE).unwrap().iter().unwrap() {
+            let (_, row) = entry.unwrap();
+            let image = StatsImage::of(&row.value());
+            if image.scope() == scope {
+                for dimension in image.entries().iter() {
+                    *recount.entry(dimension).or_default() += 1;
+                }
+            }
+        }
+        drop(rtxn);
+        let first_day = TS / (86_400 * 1_000_000_000);
+        let first_day = u32::try_from(first_day).unwrap();
+        let probes = (0..=3)
+            .map(StatsDimension::Kind)
+            .chain([0, 1, 2, 42, 999].map(StatsDimension::Session))
+            .chain([first_day, first_day + 1].map(StatsDimension::Day))
+            .chain([StatsDimension::Tombstoned])
+            .chain(recount.keys().copied());
+        for dimension in probes {
+            assert_eq!(
+                stats_cardinality(db, dimension),
+                recount.get(&dimension).copied().unwrap_or(0),
+                "{context}: {dimension:?}"
+            );
+        }
     }
 
     #[test]
