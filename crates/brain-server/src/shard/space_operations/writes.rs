@@ -16,7 +16,7 @@ use brain_core::{NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
     GenerationReadKeys, SpaceEncodeReceipt, SpaceEntityVectorsApplied, SpaceLinkApplied,
-    SpacePlacement, SpaceWork,
+    SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
 };
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
@@ -57,6 +57,7 @@ use super::session::{
 use super::transaction::{PendingTransaction, SettledTransaction, SingleWrite, TransactionWrite};
 use super::usage::{PendingUsage, UsageWrite};
 use super::SpaceRequeueOutcome;
+use super::{PendingStatementVectors, StatementVectorsWrite};
 use brain_protocol::SessionCreateResponse;
 
 /// The one answer to a write job. A caller that stopped waiting is not an
@@ -122,6 +123,10 @@ pub enum SlotWrite {
     Links(LinkWrite, LaneReply<LinkCommit<SpaceLinkApplied>>),
     /// A batch of entity vectors: one record of sealed vectors.
     EntityVectors(EntityVectorsWrite, LaneReply<SpaceEntityVectorsApplied>),
+    StatementVectors(
+        StatementVectorsWrite,
+        LaneReply<SpaceStatementVectorsApplied>,
+    ),
     /// One consolidation step: one record of at most one consolidated memory
     /// and the memories that leave the consolidation queue.
     Consolidation(ConsolidationWrite, LaneReply<ConsolidationApplied>),
@@ -263,30 +268,46 @@ impl SlotJob for EntityVectorsWrite {
     }
 }
 
+impl SlotJob for StatementVectorsWrite {
+    type Output = SpaceStatementVectorsApplied;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::StatementVectors(self, reply)
+    }
+}
+
 impl LaneWork for SlotWrite {
     /// The write never stages; a transaction stays open and retryable.
     fn refuse(self, refusal: OpError) {
-        match self {
-            Self::Encode(_, reply) => reply.send(Err(refusal)),
-            Self::ContentHit(_, reply) => reply.send(Err(refusal)),
-            Self::Transaction(_, reply) => reply.send(Err(refusal)),
-            Self::Single(_, reply) => reply.send(Err(refusal)),
-            Self::Claim(_, reply) => reply.send(Err(refusal)),
-            Self::Graph(_, reply) => reply.send(Err(refusal)),
-            Self::Edit(_, reply) => reply.send(Err(refusal)),
-            Self::Derivations(_, reply) => reply.send(Err(refusal)),
-            Self::ClearHint(_, reply) => reply.send(Err(refusal)),
-            Self::Usage(_, reply) => reply.send(Err(refusal)),
-            Self::Schema(_, reply) => reply.send(Err(refusal)),
-            Self::Restore(_, reply) => reply.send(Err(refusal)),
-            Self::SubjectErase(_, reply) => reply.send(Err(refusal)),
-            Self::Requeue(_, reply) => reply.send(Err(refusal)),
-            Self::SessionCreate(_, reply) => reply.send(Err(refusal)),
-            Self::SessionForget(_, reply) => reply.send(Err(refusal)),
-            Self::Links(_, reply) => reply.send(Err(refusal)),
-            Self::EntityVectors(_, reply) => reply.send(Err(refusal)),
-            Self::Consolidation(_, reply) => reply.send(Err(refusal)),
-        }
+        self.refused(refusal).send();
+    }
+}
+
+impl SlotWrite {
+    fn refused(self, refusal: OpError) -> Answer {
+        let result = match self {
+            Self::Encode(_, reply) => Reply::Encode(reply, Err(refusal)),
+            Self::ContentHit(_, reply) => Reply::ContentHit(reply, Err(refusal)),
+            Self::Transaction(_, reply) => Reply::Transaction(reply, Err(refusal)),
+            Self::Single(_, reply) => Reply::Single(reply, Err(refusal)),
+            Self::Claim(_, reply) => Reply::Claim(reply, Err(refusal)),
+            Self::Graph(_, reply) => Reply::Graph(reply, Err(refusal)),
+            Self::Edit(_, reply) => Reply::Edit(reply, Err(refusal)),
+            Self::Derivations(_, reply) => Reply::Derivations(reply, Err(refusal)),
+            Self::ClearHint(_, reply) => Reply::ClearHint(reply, Err(refusal)),
+            Self::Usage(_, reply) => Reply::Usage(reply, Err(refusal)),
+            Self::Schema(_, reply) => Reply::Schema(reply, Err(refusal)),
+            Self::Restore(_, reply) => Reply::Restore(reply, Err(refusal)),
+            Self::SubjectErase(_, reply) => Reply::SubjectErase(reply, Err(refusal)),
+            Self::Requeue(_, reply) => Reply::Requeue(reply, Err(refusal)),
+            Self::SessionCreate(_, reply) => Reply::SessionCreate(reply, Err(refusal)),
+            Self::SessionForget(_, reply) => Reply::SessionForget(reply, Err(refusal)),
+            Self::Links(_, reply) => Reply::Links(reply, Err(refusal)),
+            Self::EntityVectors(_, reply) => Reply::EntityVectors(reply, Err(refusal)),
+            Self::StatementVectors(_, reply) => Reply::StatementVectors(reply, Err(refusal)),
+            Self::Consolidation(_, reply) => Reply::Consolidation(reply, Err(refusal)),
+        };
+        Answer(result)
     }
 }
 
@@ -295,6 +316,7 @@ pub struct WriteEnv<'s> {
     stores: &'s NamespaceStores,
     backlog: &'s SpaceDerivationBacklog,
     hints: &'s SpaceWorkHints,
+    statement_vectors: bool,
 }
 
 impl<'s> WriteEnv<'s> {
@@ -302,11 +324,13 @@ impl<'s> WriteEnv<'s> {
         stores: &'s NamespaceStores,
         backlog: &'s SpaceDerivationBacklog,
         hints: &'s SpaceWorkHints,
+        statement_vectors: bool,
     ) -> Self {
         Self {
             stores,
             backlog,
             hints,
+            statement_vectors,
         }
     }
 }
@@ -315,6 +339,7 @@ impl<'s> WriteEnv<'s> {
 pub struct LaneNotifications {
     links: bool,
     extraction: bool,
+    statement_vectors: bool,
 }
 
 impl LaneNotifications {
@@ -324,6 +349,9 @@ impl LaneNotifications {
         }
         if self.extraction {
             hints.signal_extraction();
+        }
+        if self.statement_vectors {
+            hints.signal_statement_vectors();
         }
     }
 }
@@ -453,6 +481,16 @@ impl<'s> LaneCtx<'s> {
     pub fn mark_entity_vectors(&mut self) -> Result<(), OpError> {
         self.mark(SpaceWork::EntityVectors)?;
         self.notifications.extraction = true;
+        Ok(())
+    }
+
+    pub fn statement_vectors_enabled(&self) -> bool {
+        self.env.statement_vectors
+    }
+
+    pub fn mark_statement_vectors(&mut self) -> Result<(), OpError> {
+        self.mark(SpaceWork::StatementVectors)?;
+        self.notifications.statement_vectors = true;
         Ok(())
     }
 
@@ -652,6 +690,10 @@ enum Reply {
         LaneReply<SpaceEntityVectorsApplied>,
         Result<SpaceEntityVectorsApplied, OpError>,
     ),
+    StatementVectors(
+        LaneReply<SpaceStatementVectorsApplied>,
+        Result<SpaceStatementVectorsApplied, OpError>,
+    ),
     Consolidation(
         LaneReply<ConsolidationApplied>,
         Result<ConsolidationApplied, OpError>,
@@ -685,6 +727,7 @@ impl Answer {
             Reply::SessionForget(reply, result) => reply.send(result),
             Reply::Links(reply, result) => reply.send(result),
             Reply::EntityVectors(reply, result) => reply.send(result),
+            Reply::StatementVectors(reply, result) => reply.send(result),
             Reply::Consolidation(reply, result) => reply.send(result),
         }
     }
@@ -725,6 +768,10 @@ pub enum PendingWrite {
         Box<PendingEntityVectors>,
         LaneReply<SpaceEntityVectorsApplied>,
     ),
+    StatementVectors(
+        Box<PendingStatementVectors>,
+        LaneReply<SpaceStatementVectorsApplied>,
+    ),
     Consolidation(Box<PendingConsolidation>, LaneReply<ConsolidationApplied>),
 }
 
@@ -762,8 +809,39 @@ impl Finished {
     }
 }
 
+/// Whether the record can make a statement eligible or change its embed input.
+fn marks_statement_vectors(write: &SlotWrite) -> bool {
+    match write {
+        SlotWrite::Derivations(..)
+        | SlotWrite::Claim(..)
+        | SlotWrite::Edit(..)
+        | SlotWrite::Transaction(..)
+        | SlotWrite::Restore(..)
+        | SlotWrite::SubjectErase(..)
+        | SlotWrite::Requeue(..)
+        | SlotWrite::Graph(..)
+        | SlotWrite::Single(..)
+        | SlotWrite::SessionForget(..) => true,
+        SlotWrite::Encode(..)
+        | SlotWrite::ContentHit(..)
+        | SlotWrite::ClearHint(..)
+        | SlotWrite::Usage(..)
+        | SlotWrite::Schema(..)
+        | SlotWrite::SessionCreate(..)
+        | SlotWrite::Links(..)
+        | SlotWrite::Consolidation(..)
+        | SlotWrite::EntityVectors(..)
+        | SlotWrite::StatementVectors(..) => false,
+    }
+}
+
 /// Decide `write` against the space. Blocking; never awaits.
 pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
+    if ctx.statement_vectors_enabled() && marks_statement_vectors(&write) {
+        if let Err(error) = ctx.mark_statement_vectors() {
+            return Staged::Answered(write.refused(error));
+        }
+    }
     match write {
         SlotWrite::Encode(job, reply) => attach(
             job.stage(ctx),
@@ -869,6 +947,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             reply,
             Reply::EntityVectors,
             |pending, reply| PendingWrite::EntityVectors(Box::new(pending), reply),
+        ),
+        SlotWrite::StatementVectors(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::StatementVectors,
+            |pending, reply| PendingWrite::StatementVectors(Box::new(pending), reply),
         ),
         SlotWrite::Consolidation(job, reply) => attach(
             job.stage(ctx),
@@ -1012,6 +1096,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::EntityVectors(reply, result)),
+            }
+        }
+        PendingWrite::StatementVectors(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::StatementVectors(reply, result)),
             }
         }
         PendingWrite::Consolidation(pending, reply) => {

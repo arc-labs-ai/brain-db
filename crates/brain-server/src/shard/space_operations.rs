@@ -51,6 +51,7 @@ mod custody;
 mod derivation;
 mod derived_index;
 mod derived_reads;
+mod derived_statement_index;
 mod edit;
 mod encode;
 mod erasure;
@@ -77,6 +78,7 @@ pub use admin::{SpaceRequeueOutcome, SpaceRequeueReport};
 pub use backlog::SpaceDerivationBacklog;
 pub use consolidation::{ConsolidatedSummary, ConsolidationCommit};
 pub use custody::{CustodyCache, CustodyError, CustodyOpenError, NamespaceCustody};
+pub use derived_statement_index::{PendingStatementVectors, StatementVectorsWrite};
 #[cfg(test)]
 pub use edit::edit_record;
 pub use edit::{edit_of_record, edit_record_header, EditRecordError, EditRecordHeader};
@@ -925,7 +927,12 @@ impl SpaceOperations {
     }
 
     fn write_env(&self) -> WriteEnv<'_> {
-        WriteEnv::new(&self.stores, &self.derivation_backlog, &self.hints)
+        WriteEnv::new(
+            &self.stores,
+            &self.derivation_backlog,
+            &self.hints,
+            self.statement_vectors.is_some(),
+        )
     }
 
     /// Under the crash-test hooks, a configured marker records a synced
