@@ -17,6 +17,17 @@
 //! state it is applied to, so the rows a record leaves are a function of that
 //! state, the record and the keys alone.
 
+mod statements;
+
+pub use statements::{
+    check_space_statement_vectors, commit_space_statement_vectors, statement_vector_placements,
+    statement_vector_pointer, statement_vector_pointer_relocate, statement_vector_rows,
+    SealedSpaceStatementVectors, SpaceStatementVectors, SpaceStatementVectorsApplied,
+    StatementFrameRows, StatementVectorEntry, StatementVectorPage, StatementVectorPlacement,
+    StatementVectorPlacements, StatementVectorSettlement, StatementVectorWarmRow,
+    STATEMENT_BODY_TAG, STATEMENT_VECTOR_FRAME_CLASS,
+};
+
 use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
 
@@ -81,6 +92,43 @@ const SEALED_SUBJECT: u8 = 0;
 const SEALED_SPACE: u8 = 1;
 const VECTOR_BYTES: usize = VECTOR_DIM * 4;
 
+#[derive(Debug)]
+pub enum DerivedVectorRecord {
+    Entities(SealedSpaceEntityVectors),
+    Statements(SealedSpaceStatementVectors),
+}
+
+pub fn open_derived_vectors(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    batch: [u8; 16],
+    derived_at_unix_nanos: u64,
+    body: &[u8],
+    keys: &dyn SubjectDataKeys,
+) -> Result<DerivedVectorRecord, SpaceEntityVectorsError> {
+    match body.first().copied() {
+        Some(BODY_VERSION) => SealedSpaceEntityVectors::open(
+            identity,
+            namespace,
+            batch,
+            derived_at_unix_nanos,
+            body,
+            keys,
+        )
+        .map(DerivedVectorRecord::Entities),
+        Some(STATEMENT_BODY_TAG) => SealedSpaceStatementVectors::open(
+            identity,
+            namespace,
+            batch,
+            derived_at_unix_nanos,
+            body,
+            keys,
+        )
+        .map(DerivedVectorRecord::Statements),
+        _ => Err(SpaceEntityVectorsInvalid::BodyEncoding.into()),
+    }
+}
+
 /// Count the stored entity vectors in the generation's transaction.
 pub fn stored_entity_vector_count(
     txn: &WriteTransaction,
@@ -112,6 +160,8 @@ pub enum SpaceEntityVectorsInvalid {
     TooManyEntries { len: usize },
     #[error("entity {0:?} appears more than once")]
     DuplicateEntity(EntityId),
+    #[error("statement {0:?} appears more than once")]
+    DuplicateStatement(brain_core::StatementId),
     #[error("entity ids must be non-nil")]
     NilEntity,
     #[error("the model fingerprint must be non-nil")]

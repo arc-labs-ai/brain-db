@@ -275,6 +275,14 @@ pub use space_entity_vectors::{
     SpaceEntityVectorsError, SpaceEntityVectorsInvalid, SpaceEntityVectorsOutcome,
     SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS, MAX_ENTITY_VECTORS_PER_RECORD,
 };
+pub use space_entity_vectors::{
+    check_space_statement_vectors, commit_space_statement_vectors, open_derived_vectors,
+    statement_vector_placements, statement_vector_pointer, statement_vector_pointer_relocate,
+    statement_vector_rows, DerivedVectorRecord, SealedSpaceStatementVectors, SpaceStatementVectors,
+    SpaceStatementVectorsApplied, StatementFrameRows, StatementVectorEntry, StatementVectorPage,
+    StatementVectorPlacement, StatementVectorPlacements, StatementVectorSettlement,
+    StatementVectorWarmRow, STATEMENT_BODY_TAG, STATEMENT_VECTOR_FRAME_CLASS,
+};
 pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
