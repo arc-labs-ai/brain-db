@@ -160,7 +160,7 @@ where
     }
 }
 
-pub trait StatementScorer {
+pub trait StatementScorer: Send + Sync {
     fn score(
         &self,
         query: &mut StatementScoreQuery<'_, '_>,
@@ -199,10 +199,10 @@ impl StatementScorer for LexicalStatementScorer<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Scorer<'a> {
     Lexical(LexicalStatementScorer<'a>),
     Custom(&'a dyn StatementScorer),
+    Owned(std::sync::Arc<dyn StatementScorer>),
 }
 
 impl StatementScorer for Scorer<'_> {
@@ -210,14 +210,13 @@ impl StatementScorer for Scorer<'_> {
         match self {
             Self::Lexical(scorer) => scorer.score(query),
             Self::Custom(scorer) => scorer.score(query),
+            Self::Owned(scorer) => scorer.score(query),
         }
     }
 }
 
-#[derive(Clone, Copy)]
 pub struct StatementLane<'a> {
     scorer: Scorer<'a>,
-    budget: OperatorBudget,
     tag: &'static str,
     record_time: Option<u64>,
 }
@@ -225,13 +224,23 @@ pub struct StatementLane<'a> {
 impl<'a> StatementLane<'a> {
     pub fn new(
         scorer: &'a dyn StatementScorer,
-        budget: OperatorBudget,
         tag: &'static str,
         record_time: Option<u64>,
     ) -> Self {
         Self {
             scorer: Scorer::Custom(scorer),
-            budget,
+            tag,
+            record_time,
+        }
+    }
+
+    pub fn owned(
+        scorer: std::sync::Arc<dyn StatementScorer>,
+        tag: &'static str,
+        record_time: Option<u64>,
+    ) -> StatementLane<'static> {
+        StatementLane {
+            scorer: Scorer::Owned(scorer),
             tag,
             record_time,
         }
@@ -247,33 +256,11 @@ impl<'a> StatementLane<'a> {
                 retriever,
                 sessions,
             }),
-            budget: OperatorBudget::default(),
             tag: "lexical",
             record_time,
         }
     }
 
-    pub fn admit(self, ceiling: OperatorBudget) -> Result<Self, QueryExecutionError> {
-        if matches!(self.scorer, Scorer::Lexical(_)) {
-            return Ok(Self {
-                budget: ceiling,
-                ..self
-            });
-        }
-        if self.budget.candidates() == 0
-            || self.budget.candidates() > ceiling.candidates()
-            || self.budget.rows() > ceiling.rows()
-            || self.budget.bytes() > ceiling.bytes()
-            || self.budget.fanout() > ceiling.fanout()
-        {
-            return Err(QueryBudgetError::CeilingExceeded.into());
-        }
-        Ok(self)
-    }
-
-    pub fn budget(&self) -> OperatorBudget {
-        self.budget
-    }
     pub fn tag(&self) -> &'static str {
         self.tag
     }
@@ -281,8 +268,7 @@ impl<'a> StatementLane<'a> {
 
 #[derive(Default)]
 pub struct StatementLanes<'a> {
-    lexical: Option<StatementLane<'a>>,
-    additional: [Option<StatementLane<'a>>; 2],
+    lanes: Vec<StatementLane<'a>>,
 }
 
 impl<'a> StatementLanes<'a> {
@@ -292,24 +278,68 @@ impl<'a> StatementLanes<'a> {
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) {
-        self.lexical = Some(StatementLane::lexical(retriever, sessions, record_time));
+        let lane = StatementLane::lexical(retriever, sessions, record_time);
+        if let Some(existing) = self
+            .lanes
+            .iter_mut()
+            .find(|existing| existing.tag() == lane.tag())
+        {
+            *existing = lane;
+        } else {
+            self.lanes.insert(0, lane);
+        }
     }
 
     pub fn add(&mut self, lane: StatementLane<'a>) -> RecallResult<()> {
-        if lane.tag() == "lexical" || self.iter().any(|existing| existing.tag() == lane.tag()) {
+        if self
+            .lanes
+            .iter()
+            .any(|existing| existing.tag() == lane.tag())
+        {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
-        let slot = self
-            .additional
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-        *slot = Some(lane);
+        enforce_ceiling(self.lanes.len() as u64 + 1, STATEMENT_CANDIDATES)?;
+        self.lanes.push(lane);
         Ok(())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &StatementLane<'a>> {
-        self.lexical.iter().chain(self.additional.iter().flatten())
+    pub fn admit(&self, total: u64) -> RecallResult<Vec<AdmittedStatementLane<'_, 'a>>> {
+        let count = self.lanes.len() as u64;
+        if count == 0 {
+            return Err(QueryExecutionError::InvalidRecallPlan);
+        }
+        enforce_ceiling(count, STATEMENT_CANDIDATES)?;
+        Ok(self
+            .lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, lane)| {
+                let budget = statement_lane_budget(total, count, index as u64);
+                (budget.candidates() > 0).then_some(AdmittedStatementLane { lane, budget })
+            })
+            .collect())
+    }
+}
+
+/// Split the statement allowance evenly. Earlier lanes receive the remainder;
+/// lanes with a zero share do no work.
+fn statement_lane_budget(total: u64, count: u64, index: u64) -> OperatorBudget {
+    let share = total / count + u64::from(index < total % count);
+    OperatorBudget::new(share, share, 0, 0)
+}
+
+pub struct AdmittedStatementLane<'a, 'inputs> {
+    lane: &'a StatementLane<'inputs>,
+    budget: OperatorBudget,
+}
+
+impl AdmittedStatementLane<'_, '_> {
+    pub fn budget(&self) -> OperatorBudget {
+        self.budget
+    }
+
+    pub fn tag(&self) -> &'static str {
+        self.lane.tag()
     }
 }
 
@@ -317,7 +347,7 @@ pub fn statement_matches<K, F>(
     space: &ResidentSpaceUse,
     read: RecallRead<'_>,
     inputs: &ExactRecallInputs<'_>,
-    lane: &StatementLane<'_>,
+    admitted: &AdmittedStatementLane<'_, '_>,
     accepts: &impl Fn(&MemoryMetadata) -> bool,
     keys: &mut RecallKeys<'_, K, F>,
 ) -> RecallResult<StatementMatches>
@@ -326,12 +356,13 @@ where
     F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 {
     let scope = RowScope::new(space.records.namespace, space.identity().space());
-    let top_k = lane.budget.candidates() as usize;
+    let lane = admitted.lane;
+    let top_k = admitted.budget.candidates() as usize;
     let mut query = StatementScoreQuery {
         cue: inputs.cue,
         scope,
         space: space.identity().space(),
-        budget: lane.budget,
+        budget: admitted.budget,
         read,
         keys,
     };
@@ -437,4 +468,47 @@ fn render(
         subject,
         event_at_unix_nanos: statement.event_at_unix_nanos,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct UnusedScorer;
+
+    impl StatementScorer for UnusedScorer {
+        fn score(&self, _: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
+            unreachable!("admission does not score candidates")
+        }
+    }
+
+    #[test]
+    fn statement_lane_budget_is_shared_and_bounded() {
+        let mut lanes = StatementLanes::default();
+        for (index, tag) in ["first", "second", "third"].into_iter().enumerate() {
+            lanes
+                .add(StatementLane::new(&UnusedScorer, tag, None))
+                .unwrap();
+            let count = index as u64 + 1;
+            for total in [0, 1, 2, 7, STATEMENT_CANDIDATES] {
+                let admitted = lanes.admit(total).unwrap();
+                assert_eq!(admitted.len() as u64, count.min(total));
+                assert_eq!(
+                    admitted
+                        .iter()
+                        .map(|lane| lane.budget().candidates())
+                        .sum::<u64>(),
+                    total
+                );
+                for (position, lane) in admitted.iter().enumerate() {
+                    let expected = match (count, total) {
+                        (3, 7) => [3, 2, 2][position],
+                        _ => total / count + u64::from((position as u64) < total % count),
+                    };
+                    assert_eq!(lane.budget().candidates(), expected);
+                    assert_eq!(lane.budget().rows(), expected);
+                }
+            }
+        }
+    }
 }

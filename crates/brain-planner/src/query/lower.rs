@@ -342,13 +342,10 @@ fn lower_fusion(
         lowered.push(plan);
     }
     let mut fusion_candidates = SCAN_ROWS + LEXICAL_CANDIDATES;
-    if let Some(count) = stats
-        .claims()
-        .filter(|&count| count > 0 && strategies.contains(&AccessStrategy::GenerationPostings))
-    {
-        let k = (bound.limit().get() as u64)
-            .min(count)
-            .min(STATEMENT_CANDIDATES);
+    let k = (bound.limit().get() as u64)
+        .min(stats.claims().unwrap_or_default())
+        .min(STATEMENT_CANDIDATES);
+    if k > 0 && bound.has_cue() && !lowered.is_empty() {
         fusion_candidates += k;
         lowered.push(PhysicalPlan::leaf(
             bound,

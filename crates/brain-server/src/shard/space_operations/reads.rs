@@ -308,7 +308,7 @@ impl SpaceOperations {
             OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
         })?;
         clock.mark(brain_protocol::receipt::Stage::Embed);
-        let query = query?;
+        let query = query?.with_statement_search(Arc::clone(&ctx.lexical_retriever));
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
         let (published, reader) = if let Some(pinned) = pinned_reader {

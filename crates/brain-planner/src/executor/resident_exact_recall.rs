@@ -18,6 +18,7 @@ use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_BY_EVIDENC
 use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 use brain_protocol::MatchedStatement;
 
+use crate::config::StatementCandidateLimit;
 use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
@@ -45,7 +46,7 @@ pub mod statements;
 mod weighing;
 use consolidated::DerivedFromReads;
 use diversity::Diversity;
-use statements::{statement_matches, StatementLane, StatementLanes};
+use statements::{statement_matches, AdmittedStatementLane, StatementLane, StatementLanes};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -61,6 +62,7 @@ type QueryVector<'a> = ([u8; 16], &'a [f32; VECTOR_DIM]);
 pub struct ExactRecallInputs<'a> {
     cue: &'a str,
     statements: StatementLanes<'a>,
+    statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
@@ -121,6 +123,7 @@ impl<'a> ExactRecallInputs<'a> {
         Self {
             cue,
             statements: StatementLanes::default(),
+            statement_candidates: StatementCandidateLimit::default(),
             vector,
             threshold,
             overlay: None,
@@ -147,6 +150,16 @@ impl<'a> ExactRecallInputs<'a> {
     ) -> Self {
         self.statements
             .set_lexical(retriever, sessions, record_time);
+        self
+    }
+
+    pub fn with_statement_lanes(
+        mut self,
+        lanes: StatementLanes<'a>,
+        candidates: StatementCandidateLimit,
+    ) -> Self {
+        self.statements = lanes;
+        self.statement_candidates = candidates;
         self
     }
 
@@ -1217,10 +1230,10 @@ struct SemanticLane<'a> {
     threshold: f32,
 }
 
-struct RecallPipeline<'a> {
-    statements: Vec<StatementLane<'a>>,
+struct RecallPipeline<'a, 'inputs> {
+    statements: Vec<AdmittedStatementLane<'a, 'inputs>>,
     lexical: Option<OperatorBudget>,
-    semantic: Option<SemanticLane<'a>>,
+    semantic: Option<SemanticLane<'inputs>>,
     fusion: OperatorBudget,
     rrf_k: u32,
     limit: NonZeroUsize,
@@ -1278,10 +1291,10 @@ where
     }
 }
 
-impl<'a> RecallPipeline<'a> {
+impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
     fn validate(
         plan: &PhysicalPlan,
-        inputs: &ExactRecallInputs<'a>,
+        inputs: &'a ExactRecallInputs<'inputs>,
         envelope: QueryBudget,
     ) -> RecallResult<Self> {
         let invalid = QueryExecutionError::InvalidRecallPlan;
@@ -1332,7 +1345,7 @@ impl<'a> RecallPipeline<'a> {
         let fusion = ranked.budget();
 
         let mut lexical = None;
-        let mut statements = Vec::new();
+        let mut statements = None;
         let mut semantic = None;
         let mut graph_budget = None;
         for lane in lanes {
@@ -1377,25 +1390,18 @@ impl<'a> RecallPipeline<'a> {
                         threshold: inputs.threshold,
                     });
                 }
-                AccessStrategy::StatementPostings if statements.is_empty() => {
+                AccessStrategy::StatementPostings if statements.is_none() => {
                     envelope.admit(&[budget])?;
                     enforce_ceiling(
                         budget.candidates(),
                         (limit.get() as u64).min(STATEMENT_CANDIDATES),
                     )?;
-                    if budget.candidates() == 0
-                        || inputs.statements.iter().next().is_none()
-                        || inputs.cue.is_empty()
-                    {
-                        return Err(invalid);
-                    }
-                    statements = inputs
-                        .statements
-                        .iter()
-                        .map(|lane| lane.admit(budget))
-                        .collect::<RecallResult<_>>()?;
-                    let budgets: Vec<_> = statements.iter().map(StatementLane::budget).collect();
-                    envelope.admit(&budgets)?;
+                    enforce_ceiling(budget.candidates(), budget.rows())?;
+                    statements = Some(
+                        inputs
+                            .statements
+                            .admit(budget.candidates().min(inputs.statement_candidates.get()))?,
+                    );
                 }
                 AccessStrategy::Graph if graph_budget.is_none() => {
                     envelope.admit(&[budget])?;
@@ -1410,6 +1416,7 @@ impl<'a> RecallPipeline<'a> {
                 _ => return Err(invalid),
             }
         }
+        let statements = statements.unwrap_or_default();
         if lexical.is_some() && inputs.cue.is_empty() {
             return Err(invalid);
         }
@@ -1708,6 +1715,7 @@ impl ResidentSpaceUse {
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
+        let mut retrieval_end = inputs.retrieval_end.take();
         if let Some(plan) = plan.pipeline() {
             let pipeline = RecallPipeline::validate(plan, &inputs, context.budget())?;
             if let Some(metrics) = &mut metrics {
@@ -1945,7 +1953,7 @@ impl ResidentSpaceUse {
                             ),
                         );
                     }
-                    if let Some(end) = inputs.retrieval_end.as_deref_mut() {
+                    if let Some(end) = retrieval_end.as_deref_mut() {
                         *end = Some(Instant::now());
                     }
                     let fusion_start = metrics.is_some().then(Instant::now);
@@ -2128,7 +2136,7 @@ impl ResidentSpaceUse {
             None => None,
         };
 
-        if let Some(end) = inputs.retrieval_end {
+        if let Some(end) = retrieval_end {
             end.get_or_insert_with(Instant::now);
         }
         if let (Some(metrics), Some(start)) = (&mut metrics, started) {
@@ -2292,7 +2300,7 @@ impl ResidentSpaceUse {
     fn hydrate_recall<K, F>(
         &self,
         read: RecallRead<'_>,
-        pipeline: &RecallPipeline<'_>,
+        pipeline: &RecallPipeline<'_, '_>,
         overlay: Option<&RecallTxnOverlay>,
         ranks: WeighedRanks,
         keys: &mut RecallKeys<'_, K, F>,
@@ -3002,9 +3010,9 @@ mod tests {
             )
         };
         let envelope = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
-        let accepted =
-            RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &recall_inputs(), envelope())
-                .expect("fanout at the ceiling validates");
+        let inputs = recall_inputs();
+        let accepted = RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &inputs, envelope())
+            .expect("fanout at the ceiling validates");
         assert_eq!(
             accepted.graph_budget.map(|budget| budget.fanout()),
             Some(GRAPH_FANOUT as u64)
@@ -3066,15 +3074,17 @@ mod tests {
             crate::query::Estimate::Unknown,
         ));
 
-        let committed = RecallPipeline::validate(&committed_plan, &recall_inputs(), query_budget())
-            .expect("committed plan validates");
+        let committed_inputs = recall_inputs();
+        let committed =
+            RecallPipeline::validate(&committed_plan, &committed_inputs, query_budget())
+                .expect("committed plan validates");
         let mut inputs = recall_inputs();
         inputs.attach_txn_overlay();
         assert!(inputs.overlay.as_ref().is_some_and(|o| o.entries == 0));
         let overlaid = RecallPipeline::validate(&overlaid_plan, &inputs, query_budget())
             .expect("empty overlay validates against the overlay plan");
 
-        let lanes = |pipeline: &RecallPipeline<'_>| {
+        let lanes = |pipeline: &RecallPipeline<'_, '_>| {
             fusion_lanes(
                 pipeline,
                 vec![super::ranked(MemoryId::from_raw(2), 0.8)],
@@ -3188,9 +3198,10 @@ mod tests {
         )
         .expect("two lane fuse");
         let plan = production_shape(ranked);
+        let inputs = recall_inputs();
         let pipeline = RecallPipeline::validate(
             &plan,
-            &recall_inputs(),
+            &inputs,
             QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
         )
         .expect("reversed lane plan validates");
@@ -3234,7 +3245,7 @@ mod tests {
 }
 
 fn fusion_lanes(
-    pipeline: &RecallPipeline<'_>,
+    pipeline: &RecallPipeline<'_, '_>,
     semantic: Vec<RankedItem>,
     lexical: Vec<RankedItem>,
 ) -> Vec<(Retriever, Vec<RankedItem>)> {

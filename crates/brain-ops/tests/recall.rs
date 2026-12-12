@@ -751,6 +751,15 @@ fn recall_trace_assembly_is_absent_when_not_requested() {
 
 #[test]
 fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
+    statement_lane_recall(false);
+}
+
+#[test]
+fn a_second_statement_lane_plugs_in_without_planner_changes() {
+    statement_lane_recall(true);
+}
+
+fn statement_lane_recall(second_lane: bool) {
     use brain_core::{
         EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
         SourceGroup, Statement, StatementId, StatementKind, StatementObject, StatementValue,
@@ -769,7 +778,10 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
     use brain_metadata::tables::scope::RowScope;
     use brain_metadata::tables::statement::metadata_from_statement;
     use brain_metadata::DeclScope;
-    use brain_planner::executor::ExactRecallInputs;
+    use brain_planner::executor::statement_lanes::{
+        StatementLane, StatementScoreQuery, StatementScorer,
+    };
+    use brain_planner::executor::{ExactRecallInputs, QueryExecutionError};
     use brain_planner::query::{
         BoundQuery, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, PhysicalPlan, QueryScope,
         RowPredicateSummary, SpacePlanContext, EXACT_RECALL_BUDGET,
@@ -779,6 +791,7 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
     struct Index {
         candidates: Vec<RankedItem>,
         calls: AtomicUsize,
+        expected_top_k: usize,
     }
 
     impl LexicalRetriever for Index {
@@ -792,13 +805,26 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
         ) -> Result<Vec<RankedItem>, LexicalError> {
             assert_eq!(query.terms, ["planetarium"]);
             assert_eq!(scope, LexicalScope::StatementText);
-            assert_eq!(config.top_k, 2);
+            assert_eq!(config.top_k, self.expected_top_k);
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.candidates.clone())
         }
     }
 
-    run_in_glommio(|| async {
+    struct SecondLane(RankedItem, AtomicUsize);
+
+    impl StatementScorer for SecondLane {
+        fn score(
+            &self,
+            query: &mut StatementScoreQuery<'_, '_>,
+        ) -> Result<Vec<RankedItem>, QueryExecutionError> {
+            assert_eq!(query.budget().candidates(), 1);
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![self.0.clone()])
+        }
+    }
+
+    run_in_glommio(move || async move {
         for count in [3, 300] {
             let fixture = build_fixture();
             let source = MemoryId::from_raw(fixture.seed("He enjoyed the outing.").await);
@@ -876,9 +902,11 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
             }
             txn.commit().unwrap();
             drop(db);
+            let scorer = SecondLane(candidates[1].clone(), AtomicUsize::new(0));
             let index = Index {
                 candidates,
                 calls: AtomicUsize::new(0),
+                expected_top_k: if second_lane { 1 } else { 2 },
             };
             let resident = fixture.published.read(fixture.space);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -902,15 +930,18 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
             let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
             let plan =
                 PhysicalPlan::lower_exact_recall_planned(&bound, &plan, None, &context).unwrap();
+            let mut inputs = ExactRecallInputs::new("planetarium", None, 0.0)
+                .with_statement_search(&index, &[], None);
+            if second_lane {
+                inputs = inputs
+                    .with_statement_lane(StatementLane::new(&scorer, "test", None))
+                    .unwrap();
+            }
             let (mut hits, metrics) = resident
                 .execute_exact_recall(
                     plan.plan(),
                     QueryDeadline::new(deadline, Arc::default()),
-                    ExactRecallInputs::new("planetarium", None, 0.0).with_statement_search(
-                        &index,
-                        &[],
-                        None,
-                    ),
+                    inputs,
                     |_| true,
                     |_| Ok(InMemoryEntityKeys::new([8; 32])),
                     true,
@@ -923,7 +954,17 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
                 .lanes()
                 .find(|(kind, _)| *kind == brain_planner::retrieval::router::Retriever::Statement)
                 .unwrap();
-            assert_eq!(lane.rows_visited(), 2);
+            assert_eq!(lane.rows_visited(), if second_lane { 1 } else { 2 });
+            if second_lane {
+                assert_eq!(scorer.1.load(Ordering::Relaxed), 1);
+                let mut lanes = metrics.statement_lanes();
+                for tag in ["lexical", "test"] {
+                    let (actual, lane) = lanes.next().unwrap();
+                    assert_eq!(actual, tag);
+                    assert_eq!(lane.rows_visited(), 1);
+                }
+                assert!(lanes.next().is_none());
+            }
             assert_eq!(hits.len(), 1);
             let mut hit = hits.pop().unwrap();
             assert_eq!(hit.take_matched_statements()[0].subject, "Frank Brown");

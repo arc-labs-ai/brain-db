@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_index::RankedItemId;
+use brain_planner::config::StatementCandidateLimit;
+use brain_planner::executor::statement_lanes::{StatementLane, StatementLanes};
 use brain_planner::executor::{
     ExactRecallInputs, ExactRecallMetrics, QueryDeadline, QueryExecutionError, RecallLaneMetrics,
     ResidentSpaceRead, ResidentSpaceRecordsError,
@@ -285,7 +287,9 @@ pub struct ResidentRecall {
     claim: Option<ClaimRequest>,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
     embed_ms: f64,
-    statement_retriever: Arc<dyn brain_index::LexicalRetriever>,
+    statement_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
+    statement_lanes: StatementLanes<'static>,
+    statement_candidates: StatementCandidateLimit,
 }
 
 #[derive(Clone, Copy)]
@@ -479,8 +483,25 @@ impl ResidentRecall {
             claim,
             query_vector,
             embed_ms,
-            statement_retriever: Arc::clone(&ctx.lexical_retriever),
+            statement_retriever: None,
+            statement_lanes: StatementLanes::default(),
+            statement_candidates: ctx.planner_ctx.config.statement_candidates,
         })
+    }
+
+    pub fn with_statement_search(
+        mut self,
+        retriever: Arc<dyn brain_index::LexicalRetriever>,
+    ) -> Self {
+        self.statement_retriever = Some(retriever);
+        self
+    }
+
+    pub fn with_statement_lane(mut self, lane: StatementLane<'static>) -> Result<Self, OpError> {
+        self.statement_lanes
+            .add(lane)
+            .map_err(OpError::RecallPlan)?;
+        Ok(self)
     }
 
     /// Plans this recall against [`resident_recall_stats`] of its cue, refusing a
@@ -571,11 +592,14 @@ impl ResidentRecall {
         .read_at(now)
         .with_salience_floor(req.salience_floor)
         .with_diversity_threshold(self.diversity_threshold)
-        .with_statement_search(
-            &*self.statement_retriever,
-            req.session_filter.as_deref().unwrap_or_default(),
-            req.as_of_record_time_unix_nanos,
-        );
+        .with_statement_lanes(self.statement_lanes, self.statement_candidates);
+        if let Some(retriever) = self.statement_retriever.as_deref() {
+            inputs = inputs.with_statement_search(
+                retriever,
+                req.session_filter.as_deref().unwrap_or_default(),
+                req.as_of_record_time_unix_nanos,
+            );
+        }
         if let Some(txn) = txn_context {
             crate::state::txn_lens::attach_recall_overlay(
                 &txn.store,
@@ -2703,7 +2727,9 @@ pub mod tests {
             claim,
             query_vector: Some(([1; 16], [0.5; brain_embed::VECTOR_DIM])),
             embed_ms: 0.0,
-            statement_retriever: Arc::new(NoStatements),
+            statement_retriever: Some(Arc::new(NoStatements)),
+            statement_lanes: StatementLanes::default(),
+            statement_candidates: StatementCandidateLimit::default(),
         };
         let deadline = QueryDeadline::new(
             Instant::now() + Duration::from_secs(30),
@@ -2784,7 +2810,9 @@ pub mod tests {
             claim,
             query_vector: None,
             embed_ms: 0.0,
-            statement_retriever: Arc::new(NoStatements),
+            statement_retriever: Some(Arc::new(NoStatements)),
+            statement_lanes: StatementLanes::default(),
+            statement_candidates: StatementCandidateLimit::default(),
         }
     }
 
