@@ -43,7 +43,9 @@
 //! process's in-memory index keeps the space's nodes until its next rebuild,
 //! and a read drops a node whose row is gone.
 
+use crate::entity::subject_names::{SUBJECT_NAMES_BY_ENTITY_TABLE, SUBJECT_NAMES_TABLE};
 use crate::space_stats::GraphRowTable;
+use crate::statement::SUBJECT_POSTINGS_TABLE;
 use crate::StatementWriteTransaction;
 use std::collections::BTreeSet;
 
@@ -455,6 +457,17 @@ fn collect_entities(
         }
     }
     {
+        let table = wtxn.open_table(SUBJECT_NAMES_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0; 32], [0; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
         let table = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
         for entry in table.range((namespace_id, space_id, 0u32, [0u8; 3], [0u8; 16])..)? {
             let (key, _) = entry?;
@@ -495,6 +508,17 @@ fn collect_statements(
                 break;
             }
             ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(SUBJECT_POSTINGS_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0; 16], 0, [0; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.4);
         }
     }
     {
@@ -971,6 +995,18 @@ fn purge_scoped_indexes(
         ENTITY_ALIAS_TAGS_TABLE,
         (ns, sp, 0u32, [0u8; 32], [0u8; 16]),
         (ns, sp, u32::MAX, [0xFFu8; 32], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        SUBJECT_NAMES_TABLE,
+        (ns, sp, [0u8; 32], [0u8; 16]),
+        (ns, sp, [0xFFu8; 32], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        SUBJECT_NAMES_BY_ENTITY_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 32]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 32])
     );
     // Stable spellings, independent citations, and all three mention
     // enumeration indexes carry an exact `(namespace, space)` prefix.
@@ -2830,6 +2866,8 @@ mod tests {
             count!("entity_vectors", ENTITY_VECTORS_TABLE),
             count!("entity_by_name_tag", ENTITY_BY_NAME_TAG_TABLE),
             count!("entity_alias_tags", ENTITY_ALIAS_TAGS_TABLE),
+            count!("subject_names", SUBJECT_NAMES_TABLE),
+            count!("subject_names_by_entity", SUBJECT_NAMES_BY_ENTITY_TABLE),
             count!("entity_mentions", ENTITY_MENTIONS_TABLE),
             count!("entity_mention_citations", ENTITY_MENTION_CITATIONS_TABLE),
             count!(
@@ -2866,6 +2904,7 @@ mod tests {
                 crate::tables::statement::STATEMENTS_BY_CELL_TABLE
             ),
             count!("statements_by_subject_id", STATEMENTS_BY_SUBJECT_ID_TABLE),
+            count!("subject_postings", SUBJECT_POSTINGS_TABLE),
             count!("statements_by_predicate", STATEMENTS_BY_PREDICATE_TABLE),
             count!(
                 "statements_by_predicate_id",

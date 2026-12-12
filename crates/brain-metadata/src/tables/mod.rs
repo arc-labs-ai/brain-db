@@ -210,6 +210,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITIES_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let _ = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+    let _ = wtxn.open_table(crate::entity::subject_names::SUBJECT_NAMES_TABLE)?;
+    let _ = wtxn.open_table(crate::entity::subject_names::SUBJECT_NAMES_BY_ENTITY_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?;
@@ -269,6 +271,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
+    let _ = wtxn.open_table(crate::statement::SUBJECT_POSTINGS_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
