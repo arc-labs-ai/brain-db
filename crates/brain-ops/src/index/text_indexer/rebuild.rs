@@ -181,7 +181,7 @@ fn iterate_memories(
 }
 
 /// Rebuild one space's statement-text index. Iterates `STATEMENTS_TABLE`
-/// (live rows of that space only) and joins against `ENTITIES_TABLE` (subject
+/// (scoped rows with a searchable record-time interval) and joins against `ENTITIES_TABLE` (subject
 /// canonical_name) + `PREDICATES_TABLE` (predicate name), then projects the
 /// row to the lexical-index schema. `metadata` is the store of the space's
 /// namespace; the swap at the end touches no other space's documents.
@@ -322,16 +322,15 @@ fn iterate_statements(
         let (_key, value) = row;
         let stmt = value.value();
 
-        // Skip tombstoned statements — lexical layer carries only
-        // live rows — and every row of another space.
-        if stmt.tombstoned != 0
+        // Rebuild scoped statements that have a searchable record-time interval.
+        if (stmt.tombstoned != 0 && stmt.record_invalidated_at_unix_nanos.is_none())
             || stmt.namespace_id != namespace_id
             || stmt.space_id_bytes != space_id_bytes
         {
             continue;
         }
 
-        // A live statement's indexed entity names require their keys.
+        // A statement's indexed entity names require their keys.
         let keys = metadata
             .entity_keys()
             .map_err(|e| RebuildError::Metadata(format!("entity keys: {e}")))?;

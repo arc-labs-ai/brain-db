@@ -6,6 +6,7 @@
 //! Writes are owned by `brain_ops::RealWriterHandle::submit(Write)`.
 
 pub mod analogical;
+pub mod claim_text;
 pub mod context;
 pub mod error;
 mod evidence;

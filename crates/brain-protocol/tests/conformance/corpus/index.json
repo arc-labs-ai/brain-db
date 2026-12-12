@@ -177,7 +177,7 @@
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 292
+    "payload_len": 758
   },
   {
     "name": "resp_recall_empty",

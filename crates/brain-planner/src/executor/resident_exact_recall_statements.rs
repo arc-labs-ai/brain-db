@@ -1,15 +1,18 @@
-use brain_core::{StatementObject, StatementValue};
+use std::{cell::Cell, rc::Rc};
+
+use brain_core::{EvidenceOverflowId, EvidenceRef, StatementObject, StatementValue};
 use brain_index::{LexicalFilters, LexicalQuery, LexicalRetrieverConfig, LexicalScope};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::embed_text::{bound_embed_text, render_statement_value};
-use brain_metadata::statement::LiveStatement;
+use brain_metadata::statement::{read_evidence_ids, StatementEligibility};
 use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, mention_key_of_by_memory, MentionPayload,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use brain_metadata::tables::statement::decode_object;
-use brain_metadata::tables::statement::OpenStatementRows;
+use brain_metadata::tables::statement::{decode_object, EvidenceEntryRow, OpenStatementRows};
 use brain_protocol::MatchedStatement;
+
+use crate::recall_limits::{STATEMENT_DECODED_CITATIONS, STATEMENT_EVIDENCE_LOOKUPS};
 
 use super::*;
 
@@ -309,13 +312,18 @@ impl<'a> StatementLanes<'a> {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
         enforce_ceiling(count, STATEMENT_CANDIDATES)?;
+        let evidence = Rc::new(Cell::new(StatementEvidenceAllowance::new()));
         Ok(self
             .lanes
             .iter()
             .enumerate()
             .filter_map(|(index, lane)| {
                 let budget = statement_lane_budget(total, count, index as u64);
-                (budget.candidates() > 0).then_some(AdmittedStatementLane { lane, budget })
+                (budget.candidates() > 0).then(|| AdmittedStatementLane {
+                    lane,
+                    budget,
+                    evidence: Rc::clone(&evidence),
+                })
             })
             .collect())
     }
@@ -331,6 +339,7 @@ fn statement_lane_budget(total: u64, count: u64, index: u64) -> OperatorBudget {
 pub struct AdmittedStatementLane<'a, 'inputs> {
     lane: &'a StatementLane<'inputs>,
     budget: OperatorBudget,
+    evidence: Rc<Cell<StatementEvidenceAllowance>>,
 }
 
 impl AdmittedStatementLane<'_, '_> {
@@ -340,6 +349,77 @@ impl AdmittedStatementLane<'_, '_> {
 
     pub fn tag(&self) -> &'static str {
         self.lane.tag()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceStop {
+    EvidenceLookups,
+    DecodedCitations,
+}
+
+#[derive(Clone, Copy)]
+struct StatementEvidenceAllowance {
+    lookups: usize,
+    citations: usize,
+    stopped: Option<EvidenceStop>,
+}
+
+impl StatementEvidenceAllowance {
+    fn new() -> Self {
+        Self {
+            lookups: STATEMENT_EVIDENCE_LOOKUPS,
+            citations: STATEMENT_DECODED_CITATIONS,
+            stopped: None,
+        }
+    }
+
+    fn ready(shared: &Cell<Self>) -> bool {
+        let mut allowance = shared.get();
+        if allowance.stopped.is_none() {
+            allowance.stopped = if allowance.lookups == 0 {
+                Some(EvidenceStop::EvidenceLookups)
+            } else if allowance.citations == 0 {
+                Some(EvidenceStop::DecodedCitations)
+            } else {
+                None
+            };
+            shared.set(allowance);
+        }
+        allowance.stopped.is_none()
+    }
+
+    fn first_source<T>(
+        shared: &Cell<Self>,
+        inline: &[EvidenceEntryRow],
+        load_overflow: impl FnOnce() -> RecallResult<Vec<MemoryId>>,
+        mut source: impl FnMut(MemoryId) -> RecallResult<Option<T>>,
+    ) -> RecallResult<Option<T>> {
+        if !Self::ready(shared) {
+            return Ok(None);
+        }
+        let mut allowance = shared.get();
+        allowance.lookups -= 1;
+        shared.set(allowance);
+        let overflow = load_overflow()?;
+        let decoded = inline.len() + overflow.len();
+        if decoded > allowance.citations {
+            allowance.stopped = Some(EvidenceStop::DecodedCitations);
+            shared.set(allowance);
+            return Ok(None);
+        }
+        allowance.citations -= decoded;
+        shared.set(allowance);
+        for memory in inline
+            .iter()
+            .map(|entry| MemoryId::from_be_bytes(entry.memory_id_bytes))
+            .chain(overflow)
+        {
+            if let Some(eligible) = source(memory)? {
+                return Ok(Some(eligible));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -355,8 +435,13 @@ where
     K: SubjectDataKeys,
     F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 {
+    let mut result = StatementMatches::default();
+    if !StatementEvidenceAllowance::ready(&admitted.evidence) {
+        return Ok(result);
+    }
     let scope = RowScope::new(space.records.namespace, space.identity().space());
     let lane = admitted.lane;
+    let effective_record_time = lane.record_time.unwrap_or(inputs.read_at_unix_nanos);
     let top_k = admitted.budget.candidates() as usize;
     let mut query = StatementScoreQuery {
         cue: inputs.cue,
@@ -367,7 +452,6 @@ where
         keys,
     };
     let candidates = lane.scorer.score(&mut query)?;
-    let mut result = StatementMatches::default();
     if candidates.is_empty() {
         return Ok(result);
     }
@@ -377,6 +461,9 @@ where
     let mut seen = HashSet::new();
     for candidate in candidates.into_iter().take(top_k) {
         read.context.check()?;
+        if !StatementEvidenceAllowance::ready(&admitted.evidence) {
+            break;
+        }
         result.candidates_read += 1;
         let RankedItemId::Statement(id) = candidate.id else {
             return Err(QueryExecutionError::InvalidRecallPlan);
@@ -388,32 +475,44 @@ where
             continue;
         };
         let statement = statement.value();
-        if lane
-            .record_time
-            .is_some_and(|at| statement.extracted_at_unix_nanos > at)
-        {
-            continue;
-        }
-        let Some(live) = LiveStatement::resolve(&statement, scope, |memory| {
-            if inputs
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.is_tombstoned(memory))
-            {
-                return Ok(None);
-            }
-            space.read_memory_row_from(read.table, memory)
-        })?
+        let Some(eligible) = StatementEligibility::at(&statement, scope, effective_record_time)
         else {
             continue;
         };
-        let row = live.source();
-        let memory = MemoryId::from_be_bytes(row.memory_id_bytes);
-        if !accepts(row) {
+        let Some(row) = StatementEvidenceAllowance::first_source(
+            &admitted.evidence,
+            &statement.evidence_inline,
+            || {
+                let Some(bytes) = statement.evidence_overflow_id_bytes else {
+                    return Ok(Vec::new());
+                };
+                let reference = EvidenceRef::Overflow(EvidenceOverflowId::from(bytes));
+                Ok(read_evidence_ids(txn, scope, &reference).map_err(index_error)?)
+            },
+            |memory| {
+                read.context.check()?;
+                if inputs
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.is_tombstoned(memory))
+                {
+                    return Ok(None);
+                }
+                let row = match space.read_memory_row_from(read.table, memory) {
+                    Ok(row) => row,
+                    // A citation into another space is ineligible.
+                    Err(ResidentSpaceRecordsError::MemoryOwnerMismatch) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                Ok(row.filter(|row| eligible.accepts_source(row, memory, scope) && accepts(row)))
+            },
+        )?
+        else {
             continue;
-        }
+        };
+        let memory = row.memory_id();
         let row_keys = keys.for_subject(read.context, row.subject())?;
-        let Some(view) = render(txn, &mentions, scope, memory, live.statement(), row_keys)? else {
+        let Some(view) = render(txn, &mentions, scope, memory, &statement, row_keys)? else {
             continue;
         };
         let matches = result.by_memory.entry(memory).or_insert_with(|| {
@@ -480,6 +579,153 @@ mod tests {
         fn score(&self, _: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
             unreachable!("admission does not score candidates")
         }
+    }
+
+    #[test]
+    fn statement_evidence_allowance_is_shared_and_bounded() {
+        use brain_core::{EvidenceEntry, ExtractorId, SourceGroup};
+        use brain_metadata::statement::evidence_overflow_put;
+        use redb::ReadableDatabase;
+
+        let mut lanes = StatementLanes::default();
+        for tag in ["first", "second", "third"] {
+            lanes
+                .add(StatementLane::new(&UnusedScorer, tag, None))
+                .unwrap();
+        }
+
+        let memory = MemoryId::pack(1, 1, 1);
+        let hidden = MemoryId::pack(1, 2, 1);
+        let entry = |id| {
+            EvidenceEntry::from_parts(
+                id,
+                SourceGroup::from_group_id(1),
+                1.0,
+                1,
+                ExtractorId::from(1),
+            )
+        };
+        let scope = RowScope::new(memory.namespace(), SpaceId::new());
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let write = db.begin_write().unwrap();
+        let rows = [1, 4_095, 4_096, 4_097, 8_192].map(|size| {
+            let id = EvidenceOverflowId::new();
+            evidence_overflow_put(&write, scope, id, &vec![entry(memory); size], 1).unwrap();
+            (size, EvidenceRef::Overflow(id))
+        });
+        write.commit().unwrap();
+        let read = db.begin_read().unwrap();
+
+        for count in [65, 129] {
+            let admitted = lanes.admit(count).unwrap();
+            let mut lookups = 0;
+            let mut visited = 0;
+            let mut lane_offset = 0;
+            for lane in &admitted {
+                for position in 0..lane.budget().candidates() {
+                    let source = StatementEvidenceAllowance::first_source(
+                        &lane.evidence,
+                        &[],
+                        || {
+                            lookups += 1;
+                            Ok(read_evidence_ids(&read, scope, &rows[0].1).unwrap())
+                        },
+                        |id| {
+                            visited += 1;
+                            Ok(Some(id))
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(source, (lane_offset + position < 64).then_some(memory));
+                }
+                lane_offset += lane.budget().candidates();
+            }
+            assert_eq!((lookups, visited), (64, 64));
+            assert_eq!(
+                admitted[2].evidence.get().stopped,
+                Some(EvidenceStop::EvidenceLookups)
+            );
+            println!("{count} candidates: {lookups} typed lookups, {visited} admitted entries");
+        }
+
+        for (size, oversized) in &rows[3..] {
+            let admitted = lanes.admit(3).unwrap();
+            let mut visited = 0;
+            for (lane, reference) in admitted.iter().zip([&rows[2].1, oversized]) {
+                StatementEvidenceAllowance::first_source(
+                    &lane.evidence,
+                    &[],
+                    || Ok(read_evidence_ids(&read, scope, reference).unwrap()),
+                    |_| {
+                        visited += 1;
+                        Ok(None::<MemoryId>)
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(visited, 4_096);
+            assert_eq!(
+                admitted[2].evidence.get().stopped,
+                Some(EvidenceStop::DecodedCitations)
+            );
+            println!("{size} additional entries available: {visited} admitted entries");
+
+            let admitted = lanes.admit(3).unwrap();
+            let mut decoded = 0;
+            let mut lookups = 0;
+            let mut visited = 0;
+            for (lane, reference) in admitted.iter().zip([&rows[1].1, oversized, &rows[0].1]) {
+                let source = StatementEvidenceAllowance::first_source(
+                    &lane.evidence,
+                    &[],
+                    || {
+                        lookups += 1;
+                        let ids = read_evidence_ids(&read, scope, reference).unwrap();
+                        decoded += ids.len();
+                        Ok(ids)
+                    },
+                    |_| {
+                        visited += 1;
+                        Ok(None::<MemoryId>)
+                    },
+                )
+                .unwrap();
+                assert_eq!(source, None);
+            }
+            assert_eq!((lookups, visited, decoded), (2, 4_095, 4_095 + size));
+            assert_eq!(admitted[2].evidence.get().citations, 1);
+            assert_eq!(
+                admitted[2].evidence.get().stopped,
+                Some(EvidenceStop::DecodedCitations)
+            );
+            println!("oversized row: {size} entries decoded whole, zero visited");
+        }
+
+        let admitted = lanes.admit(3).unwrap();
+        let inline = [EvidenceEntryRow::from_entry(&entry(hidden))];
+        let mut visited = Vec::new();
+        let selected = StatementEvidenceAllowance::first_source(
+            &admitted[0].evidence,
+            &inline,
+            || Ok(read_evidence_ids(&read, scope, &rows[1].1).unwrap()),
+            |id| {
+                visited.push(id);
+                Ok((id != hidden).then_some(id))
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, Some(memory));
+        assert_eq!(visited, [hidden, memory]);
+        assert_eq!(admitted[1].evidence.get().citations, 0);
+        assert!(admitted[1].evidence.get().stopped.is_none());
+        assert!(!StatementEvidenceAllowance::ready(&admitted[1].evidence));
+        assert_eq!(
+            admitted[2].evidence.get().stopped,
+            Some(EvidenceStop::DecodedCitations)
+        );
+        println!("exact fit: 4096 admitted entries before the next lane stops");
     }
 
     #[test]

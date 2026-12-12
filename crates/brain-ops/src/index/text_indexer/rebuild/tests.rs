@@ -397,11 +397,22 @@ fn rebuild_statements_skips_tombstoned() {
         0.6,
     );
 
-    // Tombstone the dead one.
+    // Seed a tombstone without a record-time interval.
     {
         let wtxn = metadata.statement_write_txn().expect("wtxn");
         statement_tombstone(&wtxn, dead, brain_core::TombstoneReason::UserRequest, 0)
             .expect("tombstone");
+        {
+            let mut rows = wtxn.open_statement_rows_mut().expect("open statement rows");
+            let mut row = rows
+                .get(dead.to_bytes())
+                .expect("read row")
+                .expect("row")
+                .value();
+            row.record_invalidated_at_unix_nanos = None;
+            rows.put_graph_row(&dead.to_bytes(), &row)
+                .expect("write row");
+        }
         wtxn.commit().expect("commit");
     }
     let _ = live;
@@ -414,6 +425,61 @@ fn rebuild_statements_skips_tombstoned() {
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "object_text", "english"), 1);
     assert_eq!(count_text_hits(index, "object_text", "skateboard"), 0);
+}
+
+#[test]
+fn rebuild_statements_preserves_record_time_history() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = fresh_metadata(dir.path());
+    let type_id = ensure_person_type(&mut metadata);
+    let bob = put_entity(&mut metadata, "Bob", type_id);
+    let predicate = intern_predicate(&mut metadata, "brain", "speaks");
+    let historical = create_statement(
+        &mut metadata,
+        bob,
+        predicate,
+        StatementObject::Value(StatementValue::Text("English".into())),
+        StatementKind::Fact,
+        0.6,
+    );
+    let removed = create_statement(
+        &mut metadata,
+        bob,
+        predicate,
+        StatementObject::Value(StatementValue::Text("Spanish".into())),
+        StatementKind::Fact,
+        0.6,
+    );
+
+    let dirs = lexical_dirs(&dir);
+    rebuild_statements(&dirs, home(), &metadata).expect("initial rebuild");
+    {
+        let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open initial index");
+        assert_eq!(
+            count_text_hits(&startup.lexical.statements.index, "object_text", "spanish"),
+            1
+        );
+    }
+
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
+    statement_tombstone(
+        &wtxn,
+        historical,
+        brain_core::TombstoneReason::UserRequest,
+        10,
+    )
+    .expect("invalidate historical statement");
+    wtxn.open_statement_rows_mut()
+        .expect("open statement rows")
+        .remove_graph_row(&removed.to_bytes())
+        .expect("remove statement row");
+    wtxn.commit().expect("commit");
+
+    rebuild_statements(&dirs, home(), &metadata).expect("rebuild after invalidation and removal");
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open rebuilt index");
+    let index = &startup.lexical.statements.index;
+    assert_eq!(count_text_hits(index, "object_text", "english"), 1);
+    assert_eq!(count_text_hits(index, "object_text", "spanish"), 0);
 }
 
 // ---------------------------------------------------------------------------

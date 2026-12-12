@@ -1348,25 +1348,9 @@ fn disposition_wire(
 /// store read that this projection does not take, and inventing a label from
 /// the id would be worse than an empty one.
 fn claim_view(claim: &brain_core::Statement) -> ClaimView {
-    use brain_core::{StatementObject, StatementValue};
-    let (object_label, object_entity_id) = match &claim.object {
-        StatementObject::Entity(id) => (String::new(), Some(id.to_bytes())),
-        StatementObject::Value(value) => (
-            match value {
-                StatementValue::Text(t) => t.clone(),
-                StatementValue::Integer(i) => i.to_string(),
-                StatementValue::Float(f) => f.to_string(),
-                StatementValue::Bool(b) => b.to_string(),
-                StatementValue::UnixNanos(n) => n.to_string(),
-                // Opaque by definition: its length is the only thing a reader
-                // can be told without claiming to have decoded it.
-                StatementValue::Blob(bytes) => format!("<{} bytes>", bytes.len()),
-            },
-            None,
-        ),
-        StatementObject::Memory(_) => (String::new(), None),
-        StatementObject::Statement(_) => (String::new(), None),
-    };
+    let (object_label, object_entity_id) =
+        brain_planner::executor::claim_text::claim_object_display(&claim.object);
+    let object_entity_id = object_entity_id.map(|id| id.to_bytes());
     ClaimView {
         statement_id: claim.id.to_bytes(),
         object_label,

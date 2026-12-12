@@ -11,64 +11,44 @@ pub fn withdrawn_by_operation(currency: u8) -> bool {
     )
 }
 
-pub struct StatementEligibility {
-    source: MemoryId,
-}
+pub struct StatementEligibility(());
 
 impl StatementEligibility {
-    pub fn of(statement: &StatementMetadata, scope: RowScope) -> Option<Self> {
+    /// Requires a statement in scope, extracted by the effective record time.
+    /// It must be invalidated strictly after that time, or, without an invalidation
+    /// timestamp, be free of tombstones, supersession, and withdrawal.
+    pub fn at(
+        statement: &StatementMetadata,
+        scope: RowScope,
+        effective_record_time: u64,
+    ) -> Option<Self> {
         if statement.namespace_id != scope.namespace_id
             || statement.space_id_bytes != scope.space_id_bytes
-            || statement.tombstoned != 0
-            || statement.superseded_by_bytes.is_some()
-            || withdrawn_by_operation(statement.currency)
-            || statement.evidence_overflow_id_bytes.is_some()
+            || statement.extracted_at_unix_nanos > effective_record_time
         {
             return None;
         }
-        let [source] = statement.evidence_inline.as_slice() else {
-            return None;
+        let eligible = match statement.record_invalidated_at_unix_nanos {
+            Some(invalidated_at) => invalidated_at > effective_record_time,
+            None => {
+                statement.tombstoned == 0
+                    && statement.superseded_by_bytes.is_none()
+                    && !withdrawn_by_operation(statement.currency)
+            }
         };
-        let source = MemoryId::from_be_bytes(source.memory_id_bytes);
-        (source.namespace().raw() == scope.namespace_id).then_some(Self { source })
+        eligible.then_some(Self(()))
     }
 
-    pub fn source(&self) -> MemoryId {
-        self.source
-    }
-}
-
-pub struct LiveStatement<'a> {
-    statement: &'a StatementMetadata,
-    source: MemoryMetadata,
-}
-
-impl<'a> LiveStatement<'a> {
-    /// Resolve a statement using the source loader for the same generation snapshot.
-    /// The loader propagates storage and ownership faults.
-    pub fn resolve<E>(
-        statement: &'a StatementMetadata,
+    /// Accepts an active row in scope for the exact cited memory.
+    pub fn accepts_source(
+        &self,
+        source: &MemoryMetadata,
+        memory: MemoryId,
         scope: RowScope,
-        load_source: impl FnOnce(MemoryId) -> Result<Option<MemoryMetadata>, E>,
-    ) -> Result<Option<Self>, E> {
-        let Some(eligible) = StatementEligibility::of(statement, scope) else {
-            return Ok(None);
-        };
-        let Some(source) = load_source(eligible.source())? else {
-            return Ok(None);
-        };
-        Ok((source.memory_id_bytes == eligible.source().to_be_bytes()
+    ) -> bool {
+        source.memory_id_bytes == memory.to_be_bytes()
             && source.namespace_id == scope.namespace_id
             && source.space_id_bytes == scope.space_id_bytes
-            && source.is_active())
-        .then_some(Self { statement, source }))
-    }
-
-    pub fn statement(&self) -> &'a StatementMetadata {
-        self.statement
-    }
-
-    pub fn source(&self) -> &MemoryMetadata {
-        &self.source
+            && source.is_active()
     }
 }
