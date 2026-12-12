@@ -110,7 +110,8 @@ impl SpaceRecordsOwnerStamp {
 /// the stamp for its row layout and indexes. A different stamp is refused
 /// before the database is returned to callers; incompatible files require a
 /// fresh data directory.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+/// Version 7 adds `subject_postings`, `subject_names` and `subject_names_by_entity`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
