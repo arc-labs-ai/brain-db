@@ -22,9 +22,9 @@ use crate::metrics::counter::Counter;
 use crate::metrics::exposition::{emit_header, emit_histogram, emit_scalar};
 use crate::metrics::histogram::Histogram;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAX_FRAME: usize = 2 * 1024 * 1024;
-const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 
@@ -138,6 +138,8 @@ pub struct ExtractionWorkerMetrics {
     starts: Counter,
     restarts: Counter,
     model_load_failures: Counter,
+    progress_stalls: Counter,
+    batch_splits: Counter,
     batches: Histogram,
 }
 
@@ -152,13 +154,17 @@ impl ExtractionWorkerMetrics {
             starts: Counter::new(),
             restarts: Counter::new(),
             model_load_failures: Counter::new(),
+            progress_stalls: Counter::new(),
+            batch_splits: Counter::new(),
             batches: Histogram::new_default_ms(),
         }
     }
 
-    fn report_availability(&self, result: &Result<Success, ExtractorError>) {
+    fn report_availability(&self, result: &Result<Success, ExchangeError>) {
         match result {
-            Err(ExtractorError::ClassifierUnavailable { code, .. }) => {
+            Err(ExchangeError::Classifier(ExtractorError::ClassifierUnavailable {
+                code, ..
+            })) => {
                 if !self.unavailable.swap(true, Relaxed) {
                     tracing::warn!(code, "extraction worker unavailable");
                 }
@@ -264,6 +270,18 @@ impl ExtractionWorkerMetrics {
                 "Classifier batches rejected because the worker model could not load.",
                 "counter",
                 self.model_load_failures.get(),
+            ),
+            (
+                "brain_extraction_worker_progress_stalls_total",
+                "Classifier exchanges that exceeded the idle deadline.",
+                "counter",
+                self.progress_stalls.get(),
+            ),
+            (
+                "brain_extraction_worker_batch_splits_total",
+                "Timed-out classifier batches split before retry.",
+                "counter",
+                self.batch_splits.get(),
             ),
         ] {
             emit_header(out, name, help, kind);
@@ -420,6 +438,29 @@ impl Drop for Admission<'_> {
     }
 }
 
+#[derive(Debug)]
+enum ExchangeError {
+    ProgressStall,
+    BatchDeadline,
+    Classifier(ExtractorError),
+}
+
+impl ExchangeError {
+    fn into_error(self) -> ExtractorError {
+        match self {
+            Self::ProgressStall => unavailable("progress_stall", "classifier made no progress"),
+            Self::BatchDeadline => unavailable("batch_deadline", "classifier batch budget elapsed"),
+            Self::Classifier(error) => error,
+        }
+    }
+}
+
+impl From<ExtractorError> for ExchangeError {
+    fn from(error: ExtractorError) -> Self {
+        Self::Classifier(error)
+    }
+}
+
 impl Inner {
     fn start(&self, deadline: Instant) -> Result<u64, ExtractorError> {
         let internal = |error: io::Error| unavailable("internal", error.to_string());
@@ -500,7 +541,7 @@ impl Inner {
         }
     }
 
-    fn exchange(&self, request: &Request<'_>) -> Result<Success, ExtractorError> {
+    fn exchange(&self, request: &Request<'_>) -> Result<Success, ExchangeError> {
         let _admission = self
             .metrics
             .active
@@ -510,7 +551,13 @@ impl Inner {
             .map(|_| Admission(&self.metrics.active))
             .map_err(|_| unavailable("overloaded", "extraction worker client is busy"))?;
         let started = Instant::now();
-        let result = self.exchange_admitted(request, started + BATCH_TIMEOUT);
+        let item_budget = u64::from(self.config.batch_item_budget_sec.get());
+        let batch_budget =
+            Duration::from_secs(item_budget.saturating_mul(request.items.len() as u64));
+        let deadline = started.checked_add(batch_budget).ok_or_else(|| {
+            unavailable("internal", "classifier batch budget exceeds clock range")
+        })?;
+        let result = self.exchange_admitted(request, deadline);
         self.metrics.refresh_admission();
         self.metrics.report_availability(&result);
         self.metrics
@@ -523,7 +570,7 @@ impl Inner {
         &self,
         request: &Request<'_>,
         deadline: Instant,
-    ) -> Result<Success, ExtractorError> {
+    ) -> Result<Success, ExchangeError> {
         let mut frame = Vec::new();
         ciborium::into_writer(request, &mut frame).map_err(|e| {
             ExtractorError::InferenceFailed {
@@ -533,12 +580,32 @@ impl Inner {
         if frame.len() > MAX_FRAME {
             return Err(ExtractorError::InferenceFailed {
                 reason: "classifier request exceeds frame limit".into(),
-            });
+            }
+            .into());
         }
-        let generation = self.start(deadline)?;
+        let stall = Duration::from_secs(u64::from(self.config.progress_stall_sec.get()));
+        let idle = idle_deadline(deadline, stall);
+        let generation = self.start(idle)?;
         let response = self
-            .connect(generation, deadline)
-            .and_then(|stream| transact(stream, &frame, deadline, request.batch_id));
+            .connect(generation, idle)
+            .and_then(|stream| transact(stream, &frame, deadline, idle, stall, request.batch_id));
+        let expired = response.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        });
+        let timeout = expired.then(|| {
+            if Instant::now() >= deadline {
+                ExchangeError::BatchDeadline
+            } else {
+                self.metrics.progress_stalls.inc();
+                ExchangeError::ProgressStall
+            }
+        });
+        let unresponsive = response.is_err()
+            && !matches!(timeout, Some(ExchangeError::BatchDeadline))
+            && !self.probe(generation);
         let mut process = self.process.lock();
         if process
             .worker
@@ -569,34 +636,59 @@ impl Inner {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => {
+                Err(_) if unresponsive => {
                     if let Err(refresh_error) = process.refresh(&self.metrics) {
                         tracing::warn!(error = %refresh_error, "extraction worker status unavailable");
                     }
-                    if process.worker.is_some() && error.kind() != io::ErrorKind::BrokenPipe {
+                    if process.worker.is_some() {
                         self.metrics.up.store(false, Relaxed);
-                        if let Err(error) = process.retire(RestartCause::ProcessFault) {
-                            tracing::warn!(%error, "extraction worker retirement failed");
+                        match process.retire(RestartCause::ProcessFault) {
+                            Ok(()) => tracing::warn!(generation, "extraction worker unresponsive"),
+                            Err(error) => {
+                                tracing::warn!(generation, %error, "extraction worker retirement failed")
+                            }
                         }
                     }
                 }
+                Err(_) => {}
             }
         }
-        let response = response.map_err(|e| unavailable("internal", e.to_string()))?;
+        let response = response.map_err(|error| {
+            timeout.unwrap_or_else(|| unavailable("internal", error.to_string()).into())
+        })?;
         match (response.ok, response.err) {
             (Some(ok), None) => Ok(ok),
             (None, Some(error)) => {
                 if matches!(error.code, Code::ModelUnavailable) {
                     self.metrics.model_load_failures.inc();
                 }
-                Err(error.into_error("batch"))
+                Err(error.into_error("batch").into())
             }
-            _ => Err(unavailable(
-                "internal",
-                "invalid classifier response envelope",
-            )),
+            _ => Err(unavailable("internal", "invalid classifier response envelope").into()),
         }
     }
+
+    fn probe(&self, generation: u64) -> bool {
+        let deadline = Instant::now() + LIVENESS_TIMEOUT;
+        let result = self.connect(generation, deadline).and_then(|stream| {
+            let mut stream = TimedStream { stream, deadline };
+            stream.write_all(&[0; 4])?;
+            let mut reply = [0; 4];
+            stream.read_exact(&mut reply)?;
+            Ok(reply == [0; 4])
+        });
+        match result {
+            Ok(alive) => alive,
+            Err(error) => {
+                tracing::debug!(%error, generation, "extraction worker liveness probe failed");
+                false
+            }
+        }
+    }
+}
+
+fn idle_deadline(overall: Instant, stall: Duration) -> Instant {
+    overall.min(Instant::now() + stall)
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -634,16 +726,27 @@ impl Write for TimedStream {
 fn transact(
     stream: UnixStream,
     frame: &[u8],
-    deadline: Instant,
+    overall: Instant,
+    idle: Instant,
+    stall: Duration,
     batch_id: u64,
 ) -> io::Result<Response> {
-    let mut stream = TimedStream { stream, deadline };
+    let mut stream = TimedStream {
+        stream,
+        deadline: idle,
+    };
     let length = u32::try_from(frame.len()).map_err(io::Error::other)?;
     stream.write_all(&length.to_be_bytes())?;
     stream.write_all(frame)?;
     let mut header = [0; 4];
-    stream.read_exact(&mut header)?;
-    let length = u32::from_be_bytes(header) as usize;
+    let length = loop {
+        stream.read_exact(&mut header)?;
+        let length = u32::from_be_bytes(header) as usize;
+        if length != 0 {
+            break length;
+        }
+        stream.deadline = idle_deadline(overall, stall);
+    };
     if length > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -795,7 +898,47 @@ impl ExtractionWorkerClient {
                     })
                     .collect(),
             };
-            let mut response = self.inner.exchange(&request)?.items;
+            self.classify_group(request, &mut rows)?;
+            pending = rest;
+        }
+        Ok(rows)
+    }
+
+    fn classify_group(
+        &self,
+        request: Request<'_>,
+        rows: &mut Vec<ClassifyRow>,
+    ) -> Result<(), ExtractorError> {
+        let mut pending = vec![request];
+        let mut split = false;
+        while let Some(mut request) = pending.pop() {
+            let mut response = match self.inner.exchange(&request) {
+                Ok(response) => response.items,
+                Err(error @ (ExchangeError::ProgressStall | ExchangeError::BatchDeadline)) => {
+                    if request.items.len() == 1 {
+                        rows.push(Err(error.into_error()));
+                    } else {
+                        self.inner.metrics.batch_splits.inc();
+                        let right = request.items.split_off(request.items.len() / 2);
+                        pending.push(Request {
+                            batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
+                            items: right,
+                            ..request
+                        });
+                        request.batch_id = self.inner.next_batch.fetch_add(1, Relaxed);
+                        pending.push(request);
+                        split = true;
+                    }
+                    continue;
+                }
+                Err(error) if split => {
+                    let error = error.into_error();
+                    rows.extend(request.items.iter().map(|_| Err(error.clone())));
+                    continue;
+                }
+                Err(error) => return Err(error.into_error()),
+            };
+
             // Reply rows can arrive in any order. Match each memory ID exactly once.
             response.sort_unstable_by_key(|item| item.memory_id);
             if response.len() != request.items.len()
@@ -813,7 +956,7 @@ impl ExtractionWorkerClient {
                 let row = match (item.spans.take(), item.err.take()) {
                     (Some(spans), None) => Ok(spans
                         .into_iter()
-                        .map(|span| decode_span(span, input.text, labels))
+                        .map(|span| decode_span(span, input.text, request.labels))
                         .collect::<Result<Vec<_>, _>>()?),
                     (None, Some(error))
                         if matches!(error.code, Code::MemoryLimit) && error.retryable =>
@@ -824,9 +967,8 @@ impl ExtractionWorkerClient {
                 };
                 rows.push(row);
             }
-            pending = rest;
         }
-        Ok(rows)
+        Ok(())
     }
 }
 

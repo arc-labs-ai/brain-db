@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 const MAX_LABELS: usize = 256;
 const MAX_LABEL_BYTES: usize = 1024;
 
@@ -210,6 +210,7 @@ impl Response {
 }
 
 pub enum Frame {
+    Ping,
     Request(Request),
     Invalid { batch_id: u64 },
 }
@@ -221,6 +222,9 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Opt
     }
     reader.read_exact(&mut header[1..]).await?;
     let len = u32::from_be_bytes(header) as usize;
+    if len == 0 {
+        return Ok(Some(Frame::Ping));
+    }
     if len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

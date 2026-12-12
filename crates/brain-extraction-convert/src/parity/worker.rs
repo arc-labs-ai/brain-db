@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MODEL: &str = "gliner2.5-multi-v1";
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -127,7 +127,7 @@ fn exchange(
     texts: &[&str],
     threshold: f32,
 ) -> Result<Vec<Output>> {
-    stream.set_read_timeout(Some(DEADLINE))?;
+    let deadline = Instant::now() + DEADLINE;
     stream.set_write_timeout(Some(DEADLINE))?;
     let request = Request {
         v: VERSION,
@@ -153,10 +153,17 @@ fn exchange(
     stream.write_all(&u32::try_from(body.len())?.to_be_bytes())?;
     stream.write_all(&body)?;
     let mut header = [0; 4];
-    stream.read_exact(&mut header)?;
-    let length = u32::from_be_bytes(header) as usize;
+    let length = loop {
+        stream.set_read_timeout(Some(time_left(deadline)?))?;
+        stream.read_exact(&mut header)?;
+        let length = u32::from_be_bytes(header) as usize;
+        if length != 0 {
+            break length;
+        }
+    };
     ensure!(length <= MAX_FRAME, "parity response exceeds frame limit");
     body.resize(length, 0);
+    stream.set_read_timeout(Some(time_left(deadline)?))?;
     stream.read_exact(&mut body)?;
     let mut body = Cursor::new(body);
     let response: Response = ciborium::from_reader(&mut body)?;
@@ -182,4 +189,11 @@ fn exchange(
             Ok(items)
         }
     }
+}
+
+fn time_left(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .context("extraction parity deadline elapsed")
 }

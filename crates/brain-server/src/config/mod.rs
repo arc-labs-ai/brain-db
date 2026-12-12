@@ -853,6 +853,8 @@ pub struct ExtractionWorkerConfig {
     pub mode: ExtractionWorkerMode,
     pub model: String,
     pub idle_timeout_sec: std::num::NonZeroU64,
+    pub progress_stall_sec: std::num::NonZeroU32,
+    pub batch_item_budget_sec: std::num::NonZeroU32,
     pub threads: usize,
     pub batch_max: std::num::NonZeroUsize,
     pub max_inflight_batches: std::num::NonZeroUsize,
@@ -865,6 +867,8 @@ impl Default for ExtractionWorkerConfig {
             mode: ExtractionWorkerMode::Worker,
             model: brain_extractors::NER_MODEL_DIR_NAME.into(),
             idle_timeout_sec: 300.try_into().unwrap(),
+            progress_stall_sec: 30.try_into().unwrap(),
+            batch_item_budget_sec: 60.try_into().unwrap(),
             threads: 0,
             batch_max: 16.try_into().unwrap(),
             max_inflight_batches: 2.try_into().unwrap(),
@@ -2184,20 +2188,11 @@ fn coercion_reference() -> toml::Value {
     cfg.keystore.replica_dir = Some(PathBuf::new());
     cfg.keystore.signing_seed = Some(String::new());
     let EmbedderConfig::Openai(embedder) = &mut cfg.embedder;
+    embedder.key_env = Some(String::new());
     embedder.key_file = Some(PathBuf::new());
-    let w = &mut cfg.workers;
-    w.decay_interval_sec = Some(1);
-    w.hnsw_maintenance_interval_sec = Some(1);
-    w.space_graph_warm_interval_sec = Some(1);
-    w.idempotency_cleanup_interval_sec = Some(1);
-    w.slot_reclamation_interval_sec = Some(1);
-    w.wal_retention_interval_sec = Some(1);
-    w.edge_scrub_interval_sec = Some(1);
-    w.counter_reconciliation_interval_sec = Some(1);
-    w.embedder_cache_eviction_interval_sec = Some(1);
-    w.snapshot_interval_sec = Some(1);
-    w.extractor.batch_size = Some(1);
-    let mut reference = toml::Value::try_from(cfg).expect("invariant: Config serializes to TOML");
+    let mut reference = toml::Value::try_from(&cfg).expect("invariant: Config serializes to TOML");
+    let schema = serde_json::to_value(&cfg).expect("invariant: Config serializes to JSON");
+    admit_unset_optionals(&mut reference, &schema);
     let shard = reference["shard"].as_table_mut().expect("shard table");
     for field in [
         "arena_capacity_bytes",
@@ -2207,6 +2202,25 @@ fn coercion_reference() -> toml::Value {
         shard.insert(field.to_owned(), toml::Value::String(String::new()));
     }
     reference
+}
+
+/// Every optional field is an override target even when its default is unset.
+/// An unset field's override value is coerced from its text alone; a string
+/// field whose value can look numeric must be set in `coercion_reference`.
+fn admit_unset_optionals(reference: &mut toml::Value, schema: &serde_json::Value) {
+    let (Some(table), serde_json::Value::Object(fields)) = (reference.as_table_mut(), schema)
+    else {
+        return;
+    };
+    for (name, field) in fields {
+        match table.get_mut(name) {
+            Some(child) => admit_unset_optionals(child, field),
+            None if field.is_null() => {
+                table.insert(name.clone(), toml::Value::Boolean(false));
+            }
+            None => {}
+        }
+    }
 }
 
 fn reference_leaf<'a>(reference: &'a toml::Value, path: &[String]) -> Option<&'a toml::Value> {
@@ -2667,6 +2681,83 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn env_key(path: &[String]) -> String {
+        format!("BRAIN__{}", path.join("__").to_ascii_uppercase())
+    }
+
+    fn leaf_paths(value: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    path.push(name.clone());
+                    leaf_paths(field, path, out);
+                    path.pop();
+                }
+            }
+            _ => out.push(path.clone()),
+        }
+    }
+
+    #[test]
+    fn extraction_worker_memory_limit_env_override_loads() {
+        let mut value = toml::Value::try_from(Config::for_tests()).unwrap();
+        let env = env_of(&[("BRAIN__EXTRACTION__WORKER__MEMORY_LIMIT_MB", "1024")]);
+        let overrides = apply_env_overrides(&mut value, &env).expect("the key is accepted");
+        assert_eq!(
+            overrides.override_keys,
+            ["BRAIN__EXTRACTION__WORKER__MEMORY_LIMIT_MB"]
+        );
+        let extraction: ExtractionConfig = value["extraction"]
+            .clone()
+            .try_into()
+            .expect("the override deserializes");
+        assert_eq!(
+            extraction.worker.memory_limit_mb,
+            std::num::NonZeroU64::new(1024)
+        );
+    }
+
+    #[test]
+    fn unknown_env_key_is_refused() {
+        let mut value = toml::Value::try_from(Config::for_tests()).unwrap();
+        for key in [
+            "BRAIN__EXTRACTION__WORKER__NO_SUCH_FIELD",
+            "BRAIN__NO_SUCH_SECTION__FIELD",
+            "BRAIN__EXTRACTION__WORKER",
+        ] {
+            let failed = apply_env_overrides(&mut value, &env_of(&[(key, "1")]))
+                .expect_err("an unknown key is refused");
+            assert!(
+                matches!(&failed, ConfigError::UnknownEnvKey(refused) if refused == key),
+                "{key}: {failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_config_field_including_unset_optionals_accepts_env_override() {
+        let schema = serde_json::to_value(Config::for_tests()).unwrap();
+        let mut paths = Vec::new();
+        leaf_paths(&schema, &mut Vec::new(), &mut paths);
+        assert!(paths
+            .iter()
+            .any(|path| path.join(".") == "extraction.worker.memory_limit_mb"));
+        let base = toml::Value::try_from(Config::for_tests()).unwrap();
+        let refused: Vec<_> = paths
+            .iter()
+            .map(|path| env_key(path))
+            .filter(|key| apply_env_overrides(&mut base.clone(), &env_of(&[(key, "1")])).is_err())
+            .collect();
+        assert!(refused.is_empty(), "refused env keys: {refused:?}");
+    }
 
     #[derive(Debug, Deserialize, Serialize)]
     struct FrameReclaimTestConfig {
