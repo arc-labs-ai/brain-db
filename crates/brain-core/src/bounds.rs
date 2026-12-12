@@ -1736,6 +1736,75 @@ mod tests {
     const GIB: u64 = 1024 * MIB;
 
     #[test]
+    fn statement_vector_rows_clamp_to_bounds() {
+        for (width, row_bytes) in [(64, 108), (256, 300), (1024, 1068)] {
+            assert_eq!(statement_vector_row_bytes(width), row_bytes);
+            let bytes = statement_vector_bytes(8 * MIB);
+            assert_eq!(bytes, 4 * MIB);
+            assert_eq!(
+                statement_vector_rows(bytes, width).get() as u64,
+                bytes / row_bytes
+            );
+            assert_eq!(
+                statement_vector_rows(0, width).get(),
+                MIN_STATEMENT_VECTOR_ROWS
+            );
+            assert_eq!(
+                statement_vector_rows(u64::MAX, width).get(),
+                MAX_STATEMENT_VECTOR_ROWS
+            );
+        }
+        assert_eq!(statement_vector_bytes(u64::MAX), u64::MAX / 2);
+        assert_eq!(
+            statement_vector_row_bytes(u16::MAX),
+            u64::from(u16::MAX) + 44
+        );
+    }
+
+    #[test]
+    fn statement_vector_headroom_at_four_shares() {
+        for share in [GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+            let mut input = probe(share * 8, 2, 1);
+            input.space_records_cache_share_bytes = Some(share);
+            input.metadata_cache_share_bytes = Some(share * 8);
+            let machine = resolve(&input, &Overrides::default());
+            let slot = space_registry_bounds(&machine, machine.requests_per_shard);
+            let old_fixed = MIN_METADATA_PAGE_CACHE_BYTES
+                + slot.slot_cache_bytes() * machine.blocking_pool_width as u64
+                + machine.stats_rebuild_scan_cache_bytes_per_store
+                    * machine.stats_rebuild_scans_per_shard as u64
+                + (slot.slot_charge_bytes() + slot.slot_store().warm_vector_bytes())
+                    * slot.max_resident() as u64
+                + machine.space_graph_cache_bytes_per_store
+                + machine.llm_page_cache_bytes
+                + machine.text_writer_heap_bytes * machine.text_writers_per_shard as u64;
+            let available = share * 8
+                - machine.derivation_budget_bytes
+                - input.embedding_cache_bytes
+                - API_KEYS_CACHE_BYTES
+                - ERASURE_RECEIPTS_CACHE_BYTES;
+            let old_headroom = available.checked_sub(old_fixed).unwrap();
+            let charge = slot.slot_store().statement_vector_bytes() * slot.max_resident() as u64
+                + StatementVectorBounds::for_machine(&machine).window_bytes();
+            let metadata_headroom = share * 8
+                - API_KEYS_CACHE_BYTES
+                - ERASURE_RECEIPTS_CACHE_BYTES
+                - MIN_METADATA_PAGE_CACHE_BYTES
+                - slot.slot_cache_bytes()
+                    * (slot.max_resident() + machine.blocking_pool_width) as u64
+                - machine.stats_rebuild_scan_cache_bytes_per_store
+                    * machine.stats_rebuild_scans_per_shard as u64;
+            assert!(metadata_headroom >= old_headroom, "share {share}");
+            let new_headroom = machine.shard_metadata_cache_bytes_per_store
+                - MIN_METADATA_PAGE_CACHE_BYTES
+                + machine.open_namespace_stores_per_shard as u64
+                    * (MIN_METADATA_PAGE_CACHE_BYTES + AIDS_CACHE_BYTES + CREDENTIALS_CACHE_BYTES);
+            assert!(new_headroom > 0, "share {share}");
+            assert_eq!(old_headroom - new_headroom, charge, "share {share}");
+        }
+    }
+
+    #[test]
     fn a_small_container_and_a_large_host_resolve_to_different_tables() {
         let small = resolve(&probe(512 * MIB, 2, 1), &Overrides::default());
         let large = resolve(&probe(24 * GIB, 10, 9), &Overrides::default());

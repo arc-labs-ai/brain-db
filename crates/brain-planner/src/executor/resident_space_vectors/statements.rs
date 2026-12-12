@@ -399,3 +399,172 @@ impl PartialEq for ScoredStatement {
 }
 
 impl Eq for ScoredStatement {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::statement_vector_codec::{quantize, reduce};
+    use brain_core::bounds::{resolve, Overrides, Probe, SlotStoreBounds};
+    use brain_core::VECTOR_DIM;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WIDTH: StatementVectorWidth = StatementVectorWidth::DEFAULT;
+    const MODEL: [u8; 16] = [1; 16];
+
+    fn vector() -> QuantizedVector {
+        quantize(&reduce(&[1.0; VECTOR_DIM], WIDTH).unwrap())
+    }
+
+    fn row(id: usize, vector: &QuantizedVector) -> StatementVectorRow {
+        StatementVectorRow::new(
+            StatementId::from_bytes((id as u128).to_be_bytes()),
+            MODEL,
+            vector.clone(),
+        )
+    }
+
+    fn warm(cap: NonZeroUsize) -> ResidentStatementVectors {
+        let set = ResidentStatementVectors::cold();
+        assert_eq!(set.begin_warm(cap, WIDTH, 1), StatementWarmStep::Continue);
+        assert_eq!(
+            set.absorb_page(vec![row(1, &vector())], true, 7),
+            StatementWarmStep::Published { rows: 1 }
+        );
+        set
+    }
+
+    #[test]
+    fn revision_gap_invalidates_the_set() {
+        let set = warm(NonZeroUsize::new(3).unwrap());
+        set.admit(7, vec![row(2, &vector())]);
+        assert_eq!(set.state(), StatementSetState::Warm);
+        set.admit(9, vec![row(3, &vector())]);
+        assert_eq!(set.state(), StatementSetState::Invalidated);
+    }
+
+    #[test]
+    fn insert_past_cap_marks_over_capacity() {
+        let set = warm(NonZeroUsize::MIN);
+        set.admit(7, vec![row(1, &vector())]);
+        assert_eq!(set.state(), StatementSetState::Warm);
+        set.admit(8, vec![row(2, &vector())]);
+        assert_eq!(set.state(), StatementSetState::OverCapacity);
+        let hits = set.top_k(&vector(), MODEL, 1);
+        assert!(hits.hits().is_empty());
+        assert_eq!(hits.scanned(), 0);
+    }
+
+    #[test]
+    fn warm_step_after_invalidation_is_lost() {
+        let set = ResidentStatementVectors::cold();
+        assert_eq!(
+            set.begin_warm(NonZeroUsize::MIN, WIDTH, 1),
+            StatementWarmStep::Continue
+        );
+        set.invalidate();
+        assert_eq!(
+            set.absorb_page(vec![row(1, &vector())], true, 7),
+            StatementWarmStep::Lost
+        );
+        assert_eq!(set.state(), StatementSetState::Invalidated);
+    }
+
+    #[test]
+    fn admission_under_write_lock_is_busy() {
+        let set = warm(NonZeroUsize::MIN);
+        std::thread::scope(|scope| {
+            let (locked, wait_for_lock) = mpsc::channel();
+            let (release, wait_for_release) = mpsc::channel();
+            let (result, wait_for_result) = mpsc::channel();
+            let set = &set;
+            scope.spawn(move || {
+                let guard = set.set.write();
+                locked.send(()).unwrap();
+                assert_eq!(wait_for_release.recv(), Ok(()));
+                drop(guard);
+            });
+            wait_for_lock.recv().unwrap();
+            scope.spawn(move || result.send(set.admission(Some(MODEL))).unwrap());
+            let admission = wait_for_result.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            assert_eq!(admission, Ok(StatementVectorAdmission::Busy));
+        });
+    }
+
+    #[test]
+    fn zero_prefix_is_not_reduced() {
+        let mut full = [0.0; VECTOR_DIM];
+        full[usize::from(WIDTH.get())] = 1.0;
+        assert!(reduce(&full, WIDTH).is_none());
+        full[0] = 1.0;
+        assert!(reduce(&full, WIDTH).is_some());
+        full[1] = f32::NAN;
+        assert!(reduce(&full, WIDTH).is_none());
+    }
+
+    #[test]
+    fn bytes_at_cap_match_real_capacities() {
+        let vector = vector();
+        let mut over_budget = Vec::new();
+        for share in [1, 2, 4, 8] {
+            let mut probe = Probe::unconfigured();
+            probe.space_records_cache_share_bytes = Some(share << 30);
+            probe.shards = 1;
+            let bounds = SlotStoreBounds::for_machine(&resolve(&probe, &Overrides::default()));
+            let cap = bounds.statement_vector_rows(WIDTH.get());
+            let set = ResidentStatementVectors::cold();
+            assert_eq!(
+                set.begin_warm(cap, WIDTH, cap.get() as u64),
+                StatementWarmStep::Continue
+            );
+            for start in (0..cap.get()).step_by(1024) {
+                let end = (start + 1024).min(cap.get());
+                let page = (start..end).map(|id| row(id, &vector)).collect();
+                let expected = if end == cap.get() {
+                    StatementWarmStep::Published { rows: cap.get() }
+                } else {
+                    StatementWarmStep::Continue
+                };
+                assert_eq!(set.absorb_page(page, end == cap.get(), 7), expected);
+            }
+            let actual = {
+                let guard = set.set.read();
+                let rows = guard.rows().unwrap();
+                let buckets = (rows.index.capacity() + 1).next_power_of_two();
+                rows.values.capacity() * size_of::<i8>()
+                    + rows.scales.capacity() * size_of::<f32>()
+                    + rows.ids.capacity() * size_of::<StatementId>()
+                    + buckets * (size_of::<(StatementId, u32)>() + 1)
+            };
+            assert_eq!(set.bytes(), actual, "{share} GiB share");
+            if actual as u64 > bounds.statement_vector_bytes() {
+                over_budget.push((share, actual, bounds.statement_vector_bytes()));
+            }
+        }
+        assert!(
+            over_budget.is_empty(),
+            "(share GiB, actual bytes, budget bytes): {over_budget:?}"
+        );
+    }
+
+    #[test]
+    fn warm_reserves_min_of_count_and_cap() {
+        let cap = NonZeroUsize::new(8).unwrap();
+        for count in [3, 8, 9] {
+            let set = ResidentStatementVectors::cold();
+            let step = set.begin_warm(cap, WIDTH, count);
+            assert_eq!(step, StatementWarmStep::Continue, "pointer count {count}");
+            let guard = set.set.read();
+            let rows = guard.rows().unwrap();
+            let reserved = (count as usize).min(cap.get());
+            assert_eq!(rows.ids.capacity(), reserved);
+            assert_eq!(rows.scales.capacity(), reserved);
+            assert_eq!(rows.values.capacity(), reserved * usize::from(WIDTH.get()));
+            assert_eq!(
+                rows.index.capacity(),
+                HashMap::<StatementId, u32>::with_capacity(reserved).capacity()
+            );
+        }
+    }
+}

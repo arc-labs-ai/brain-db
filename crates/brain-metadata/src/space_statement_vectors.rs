@@ -447,3 +447,240 @@ fn storage(error: SpaceEntityVectorsError) -> StorageError {
         error => StorageError::Corrupted(error.to_string()),
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::Arc;
+
+    use brain_core::{
+        EvidenceRef, ExtractorId, Polarity, PredicateId, Statement, StatementKind, StatementObject,
+        StatementValue, SubjectRef, TrustTier, WriterChannel,
+    };
+    use redb::{Database, ReadableDatabase};
+
+    use super::*;
+    use crate::tables::statement::{metadata_from_statement, EvidenceEntryRow};
+    use crate::{StatementMaintainers, StatementWriteTransaction};
+
+    fn fixture(owner: bool) -> (tempfile::TempDir, Database, Arc<StatementMaintainers>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("metadata.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        if owner {
+            txn.open_table(SPACE_RECORDS_OWNER_TABLE).unwrap();
+        }
+        materialize_space_statement_vector_tables(&txn).unwrap();
+        txn.commit().unwrap();
+        let maintainers = Arc::new(StatementMaintainers::new(
+            vec![Arc::new(StatementVectorMaintainer)],
+            Vec::new(),
+            1,
+        ));
+        (dir, db, maintainers)
+    }
+
+    fn row(object: StatementObject) -> StatementMetadata {
+        let memory = MemoryId::from_raw(1);
+        let statement = Statement::new_root(
+            StatementId::from_bytes([1; 16]),
+            StatementKind::Fact,
+            SubjectRef::Memory(memory),
+            PredicateId::from(1),
+            object,
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1,
+            1,
+        );
+        let mut row = metadata_from_statement(&statement, RowScope::from_bytes(0, [2; 16]));
+        row.evidence_inline.push(EvidenceEntryRow {
+            memory_id_bytes: memory.to_be_bytes(),
+            source_group_id: 1,
+            confidence_milli: 900,
+            timestamp_unix_nanos: 1,
+            extractor_id: 0,
+        });
+        row
+    }
+
+    fn text(value: &str) -> StatementObject {
+        StatementObject::Value(StatementValue::Text(value.into()))
+    }
+
+    fn put(txn: &StatementWriteTransaction, row: &StatementMetadata) {
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .put_graph_row(&row.statement_id_bytes, row)
+            .unwrap();
+    }
+
+    fn seed_pointer(
+        txn: &WriteTransaction,
+        row: &StatementMetadata,
+        token: u64,
+    ) -> StatementVectorPointer {
+        let pointer = VectorPointer::new(1, 128, 0, SealedUnder::Space).unwrap();
+        let stored = StatementVectorPointer::new(pointer, [3; 16], None, token);
+        txn.open_table(STATEMENT_VECTOR_POINTERS)
+            .unwrap()
+            .insert(row.statement_id_bytes, stored.encode())
+            .unwrap();
+        txn.open_table(STATEMENT_VECTOR_PLACEMENTS)
+            .unwrap()
+            .insert(
+                (
+                    row.namespace_id,
+                    row.space_id_bytes,
+                    1,
+                    128,
+                    row.statement_id_bytes,
+                ),
+                (),
+            )
+            .unwrap();
+        stored
+    }
+
+    #[test]
+    fn maintainer_ignores_a_namespace_store() {
+        let (_dir, db, maintainers) = fixture(false);
+        let row = row(text("claim"));
+        let txn = StatementWriteTransaction::begin(&db, Some(&maintainers)).unwrap();
+        put(&txn, &row);
+        txn.commit().unwrap();
+
+        let snapshot = db.begin_read().unwrap();
+        assert!(snapshot
+            .open_statement_rows()
+            .unwrap()
+            .get(row.statement_id_bytes)
+            .unwrap()
+            .is_some());
+        assert_eq!(statement_embed_queue_len(&snapshot).unwrap(), 0);
+    }
+
+    #[test]
+    fn withdrawal_deletes_queue_and_pointer() {
+        let (_dir, db, maintainers) = fixture(true);
+        let mut row = row(text("claim"));
+        let id = StatementId::from_bytes(row.statement_id_bytes);
+        let txn = StatementWriteTransaction::begin(&db, Some(&maintainers)).unwrap();
+        put(&txn, &row);
+        let token = statement_embed_token(&txn, id).unwrap().unwrap();
+        seed_pointer(&txn, &row, token);
+        txn.commit().unwrap();
+
+        let txn = StatementWriteTransaction::begin(&db, Some(&maintainers)).unwrap();
+        row.tombstoned = 1;
+        put(&txn, &row);
+        txn.commit().unwrap();
+
+        let snapshot = db.begin_read().unwrap();
+        assert_eq!(statement_embed_queue_len(&snapshot).unwrap(), 0);
+        assert_eq!(statement_vector_count(&snapshot).unwrap(), 0);
+        assert!(snapshot
+            .open_table(STATEMENT_VECTOR_PLACEMENTS)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+    }
+
+    #[test]
+    fn input_change_requeues_with_a_fresh_token() {
+        let (_dir, db, maintainers) = fixture(true);
+        let mut row = row(text("claim"));
+        let id = StatementId::from_bytes(row.statement_id_bytes);
+        let txn = StatementWriteTransaction::begin(&db, Some(&maintainers)).unwrap();
+        put(&txn, &row);
+        let token = statement_embed_token(&txn, id).unwrap().unwrap();
+        seed_pointer(&txn, &row, token);
+        txn.commit().unwrap();
+
+        let txn = StatementWriteTransaction::begin(&db, Some(&maintainers)).unwrap();
+        row.predicate_id += 1;
+        put(&txn, &row);
+        assert_eq!(statement_embed_token(&txn, id).unwrap(), Some(token + 1));
+        txn.commit().unwrap();
+
+        let snapshot = db.begin_read().unwrap();
+        assert_eq!(statement_embed_queue_len(&snapshot).unwrap(), 1);
+        assert_eq!(statement_vector_count(&snapshot).unwrap(), 0);
+        assert!(snapshot
+            .open_table(STATEMENT_VECTOR_PLACEMENTS)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+    }
+
+    #[test]
+    fn corrupt_statement_pointer_is_refused() {
+        let (_dir, db, _) = fixture(true);
+        let row = row(text("claim"));
+        let txn = db.begin_write().unwrap();
+        let pointer = seed_pointer(&txn, &row, 1);
+        let mut bytes = pointer.encode();
+        assert_eq!(StatementVectorPointer::decode(&bytes).unwrap(), pointer);
+        bytes[crate::VECTOR_POINTER_BYTES + 16] = u8::MAX;
+        txn.open_table(STATEMENT_VECTOR_POINTERS)
+            .unwrap()
+            .insert(row.statement_id_bytes, bytes)
+            .unwrap();
+        assert!(matches!(
+            statement_vector_pointer_drop(
+                &txn,
+                row.scope(),
+                StatementId::from_bytes(row.statement_id_bytes)
+            ),
+            Err(SpaceEntityVectorsError::Corruption(
+                SpaceEntityVectorsCorruption::PointerEncoding
+            ))
+        ));
+        assert_eq!(
+            txn.open_table(STATEMENT_VECTOR_POINTERS)
+                .unwrap()
+                .get(row.statement_id_bytes)
+                .unwrap()
+                .unwrap()
+                .value(),
+            bytes
+        );
+        assert_eq!(
+            txn.open_table(STATEMENT_VECTOR_PLACEMENTS)
+                .unwrap()
+                .len()
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn embed_input_rule_ignores_metadata_only_changes() {
+        let before = row(text("claim"));
+        let scope = before.scope();
+        let changed = |after| StatementEmbedInput::needs_new_vector(Some(&before), &after, scope);
+        let mut after = before.clone();
+        after.confidence = 0.5;
+        after.extracted_at_unix_nanos += 1;
+        after.session_id += 1;
+        assert!(!changed(after));
+
+        let mut after = before.clone();
+        after.subject_entity_bytes = MemoryId::from_raw(2).to_be_bytes();
+        assert!(changed(after));
+        let mut after = before.clone();
+        after.predicate_id += 1;
+        assert!(changed(after));
+        let mut after = before.clone();
+        let object = row(StatementObject::Value(StatementValue::Bool(true)));
+        after.object_discriminant = object.object_discriminant;
+        after.object_blob = object.object_blob;
+        assert!(changed(after));
+        let mut after = before.clone();
+        after.object_blob = row(text("different claim")).object_blob;
+        assert!(changed(after));
+    }
+}
