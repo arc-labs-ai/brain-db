@@ -609,8 +609,14 @@ pub fn upsert_op_from_statement(
     // The core `Statement` carries no scope; its stored row does. A row that
     // is not there yet is not indexable — never index into a guessed space.
     let (space, session_id) = {
-        use brain_metadata::tables::statement::STATEMENTS_TABLE;
-        let table = rtxn.open_table(STATEMENTS_TABLE).ok()?;
+        use brain_metadata::tables::statement::OpenStatementRows;
+        let table = match rtxn.open_statement_rows() {
+            Ok(table) => table,
+            Err(error) => {
+                tracing::warn!(%error, "statement text source table open failed");
+                return None;
+            }
+        };
         let row = table.get(&statement.id.to_bytes()).ok()??.value();
         (SpaceId::from(row.space_id_bytes), row.session_id)
     };

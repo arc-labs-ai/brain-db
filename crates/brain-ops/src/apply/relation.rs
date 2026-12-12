@@ -815,7 +815,7 @@ mod missing_endpoint_tests {
         let scope = scope();
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             crate::apply::dispatch(&wtxn, &db, &phase, &write),
             Err(ApplyError::InvalidRequest(_))

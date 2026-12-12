@@ -186,7 +186,7 @@ fn seed_subject_statement(
         created,
         1,
     );
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, created).unwrap();
     wtxn.commit().unwrap();
     id

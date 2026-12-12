@@ -184,8 +184,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
         EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE,
         STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
         STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
-        STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
-        STATEMENT_CHAIN_TABLE,
+        STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
     };
     use text::TEXTS_TABLE;
     use vector_pointer::MEMORY_VECTOR_POINTERS_TABLE;
@@ -264,7 +263,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
     let _ = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
     let _ = wtxn.open_table(SLOT_VERSIONS_TABLE)?;
-    let _ = wtxn.open_table(STATEMENTS_TABLE)?;
+    crate::space_stats::materialize_statement_rows(wtxn)?;
     let _ = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let _ = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;

@@ -14,9 +14,7 @@ use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin,
     visit_memory_incident_edges, EdgeData, MemoryEdgePage,
 };
-use brain_metadata::tables::statement::{
-    StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
-};
+use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE};
 use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 use brain_protocol::MatchedStatement;
 
@@ -721,8 +719,7 @@ impl RecallWeigher {
             evidence: txn
                 .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
                 .map_err(ResidentSpaceRecordsError::from)?,
-            statements: txn
-                .open_table(STATEMENTS_TABLE)
+            statements: brain_metadata::space_stats::statement_snapshot(txn)
                 .map_err(ResidentSpaceRecordsError::from)?,
             scope,
             read_at_unix_nanos: inputs.read_at_unix_nanos,
@@ -3399,10 +3396,10 @@ mod weight_tests {
             );
             let mut row = metadata_from_statement(&statement, self.scope);
             row.currency = currency;
-            let wtxn = self.db.write_txn().unwrap();
-            wtxn.open_table(STATEMENTS_TABLE)
+            let wtxn = self.db.statement_write_txn().unwrap();
+            wtxn.open_statement_rows_mut()
                 .unwrap()
-                .insert(&id.to_bytes(), &row)
+                .put_graph_row(&id.to_bytes(), &row)
                 .unwrap();
             wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)
                 .unwrap()

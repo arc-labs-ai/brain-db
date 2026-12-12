@@ -360,7 +360,7 @@ define entity_type Widget {
 
     fn dispatch_phase(
         db: &MetadataDb,
-        wtxn: &WriteTransaction,
+        wtxn: &brain_metadata::StatementWriteTransaction,
         phase: &Phase,
     ) -> Result<PhaseAck, ApplyError> {
         let write = Write::single(
@@ -391,7 +391,7 @@ define extractor widget_mentions {
 
         let changed = source.replace("/widget/", "/gadget/");
         let phase = upload_phase(SPACE_BASE, &changed, false);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             dispatch_phase(&db, &wtxn, &phase),
             Err(ApplyError::Refused(WriteRefusal::StateConflict(detail)))
@@ -421,12 +421,12 @@ define kind investment {
     polarity: false
 }
 "#;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, source, false)).unwrap();
         wtxn.commit().unwrap();
 
         let changed = source.replace("polarity: false", "polarity: true");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, &changed, false)),
             Err(ApplyError::Refused(WriteRefusal::StateConflict(detail)))
@@ -461,7 +461,7 @@ define kind investment {
             };
             phase_blob.clone_from(&blob);
             drops.push((kind, "missing".into()));
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             assert!(matches!(
                 dispatch_phase(&db, &wtxn, &phase),
                 Err(ApplyError::NotFound { what, detail })
@@ -485,7 +485,7 @@ define kind investment {
         let source = "namespace brain";
         let schema = parse_schema(source).unwrap();
         let expected = validate_with(&schema, &Default::default()).err().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, source, false)),
             Err(ApplyError::SchemaAdmission(detail)) if detail == expected[0].message
@@ -498,7 +498,7 @@ define kind investment {
 
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let _active_table = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE).unwrap();
         assert!(matches!(
             dispatch_phase(&db, &wtxn, &upload_phase(SPACE_BASE, SOURCE, false)),

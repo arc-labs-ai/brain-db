@@ -79,7 +79,7 @@ impl SupersessionSweeper {
         let mut deleted = 0usize;
         for metadata in ctx.ops.executor.stores.sweep_targets() {
             let wtxn = metadata
-                .write_txn()
+                .statement_write_txn()
                 .map_err(|e| WorkerError::Internal(format!("supersession sweeper wtxn: {e}")))?;
             let summary: SweepSummary = sweep_superseded_statements(
                 &wtxn,

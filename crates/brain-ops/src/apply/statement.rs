@@ -14,8 +14,9 @@ use brain_metadata::statement::{
     statement_create, statement_supersede, statement_tombstone, StatementOpError,
 };
 use brain_metadata::tables::entity_mention::MentionStorageError;
-use brain_metadata::tables::statement::{statement_flags, StatementMetadata, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{statement_flags, OpenStatementRows, StatementMetadata};
 use brain_metadata::DeclScope;
+use brain_metadata::StatementWriteTransaction;
 use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
@@ -27,7 +28,7 @@ use crate::write::{
 };
 
 pub fn apply_upsert_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -107,13 +108,13 @@ pub fn apply_upsert_statement(
 /// OR the `IMPLICIT_PREDICATE` bit into the just-written statement
 /// row's flags. Runs inside the same wtxn as `statement_create`.
 fn stamp_implicit_predicate_flag(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     id: StatementId,
 ) -> Result<(), ApplyError> {
     let key = id.to_bytes();
     let existing: Option<StatementMetadata> = {
         let t = wtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| ApplyError::storage("open statements", &e))?;
         let g = t
             .get(&key)
@@ -128,9 +129,9 @@ fn stamp_implicit_predicate_flag(
     };
     if row.set_flag(statement_flags::IMPLICIT_PREDICATE) {
         let mut t = wtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows_mut()
             .map_err(|e| ApplyError::storage("open statements (write)", &e))?;
-        t.insert(&key, &row)
+        t.put_graph_row(&key, &row)
             .map_err(|e| ApplyError::storage("statement update", &e))?;
     }
     Ok(())
@@ -150,7 +151,7 @@ fn statement_scope_guard(
 ) -> Result<(), ApplyError> {
     let row: Option<StatementMetadata> = {
         let t = wtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| ApplyError::storage("open statements", &e))?;
         let got = t
             .get(&id.to_bytes())
@@ -168,7 +169,7 @@ fn statement_scope_guard(
 }
 
 pub fn apply_supersede_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -210,7 +211,7 @@ pub fn apply_supersede_statement(
 }
 
 pub fn apply_tombstone_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -577,7 +578,7 @@ mod tenant_wall_tests {
         let subj = make_entity(db, scope_a(), "ada");
         let pred = intern_fact(db, "knows");
         let s = fresh_fact(subj, pred, "lovelace");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, scope_a(), SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         s.id
@@ -596,7 +597,7 @@ mod tenant_wall_tests {
         let (_dir, db) = open_db();
         let id = seed_a(&db);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = apply_tombstone_statement(
             &wtxn,
             &tombstone_phase(id),
@@ -632,7 +633,7 @@ mod tenant_wall_tests {
             at_unix_nanos: NOW + 1_000,
         };
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = apply_tombstone_statement(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
             .expect_err("tenant B must not retract tenant A's statement");
         assert!(matches!(
@@ -659,7 +660,7 @@ mod tenant_wall_tests {
         let pred = intern_fact(&db, "wrote");
         let old = fresh_fact(subj, pred, "cobol");
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             statement_create(&wtxn, scope_a(), SessionId::DEFAULT, &old, NOW).unwrap();
             wtxn.commit().unwrap();
         }
@@ -672,7 +673,7 @@ mod tenant_wall_tests {
             at_unix_nanos: NOW + 1_000,
         };
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = apply_supersede_statement(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
             .expect_err("tenant B must not supersede tenant A's statement");
         assert!(matches!(
@@ -701,7 +702,7 @@ mod tenant_wall_tests {
         let (_dir, db) = open_db();
         let id = seed_a(&db);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         apply_tombstone_statement(
             &wtxn,
             &tombstone_phase(id),
@@ -827,7 +828,7 @@ mod content_dedup_tests {
         *object = StatementObject::Entity(entity.id);
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             crate::apply::dispatch(&wtxn, &db, &phase, &write),
             Err(ApplyError::Refused(
@@ -893,7 +894,7 @@ mod content_dedup_tests {
         let apply = |phase: &Phase| -> StatementId {
             let write = Write::single(WriteId::new(), scope.space(), phase.clone())
                 .with_namespace(scope.namespace());
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let ack = apply_upsert_statement(&wtxn, phase, &write).expect("apply must succeed");
             wtxn.commit().unwrap();
             match ack {
@@ -944,7 +945,7 @@ mod content_dedup_tests {
 pub use brain_metadata::recovery::currency::RETROACTIVELY_VOIDED;
 
 pub fn apply_resolve_conflict(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -1002,7 +1003,7 @@ pub fn apply_resolve_conflict(
 /// the `valid_to` this claim caused (its own `valid_from`), and the cell's
 /// membership, which is the set of rows the void may restore.
 pub fn apply_void_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -1050,7 +1051,7 @@ pub fn apply_void_statement(
 /// [`brain_metadata::recovery::currency::retier_statement`], so the live write
 /// and the replay move a tier the same way.
 pub fn apply_retier_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -1132,7 +1133,7 @@ fn load_statement_row_opt(
     id_bytes: [u8; 16],
 ) -> Result<Option<StatementMetadata>, ApplyError> {
     let t = wtxn
-        .open_table(STATEMENTS_TABLE)
+        .open_statement_rows()
         .map_err(|e| ApplyError::storage("open statements", &e))?;
     let got = t
         .get(&id_bytes)
@@ -1239,7 +1240,7 @@ mod asserted_by_tests {
     }
 
     fn apply_create(db: &MetadataDb, phase: &Phase) -> StatementId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let ack = apply_upsert_statement(&wtxn, phase, &write_for(phase)).unwrap();
         wtxn.commit().unwrap();
         let PhaseAck::UpsertedStatement(id, _) = ack else {
@@ -1295,7 +1296,7 @@ mod asserted_by_tests {
             subject: Some(FIXTURE_SUBJECT),
             at_unix_nanos: NOW + 2,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         apply_supersede_statement(&wtxn, &phase, &write_for(&phase)).unwrap();
         wtxn.commit().unwrap();
 

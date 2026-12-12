@@ -2336,7 +2336,11 @@ mod tests {
         id
     }
 
-    fn merge_people(wtxn: &WriteTransaction, merged: EntityId, survivor: EntityId) {
+    fn merge_people(
+        wtxn: &brain_metadata::StatementWriteTransaction,
+        merged: EntityId,
+        survivor: EntityId,
+    ) {
         use brain_metadata::entity::merge::{merge_entity, MergeActor};
 
         merge_entity(
@@ -2356,7 +2360,7 @@ mod tests {
     fn merged_cross_type_exact_match_records_mention_on_survivor() {
         let dir = TempDir::new().unwrap();
         let db = db(&dir);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let keys = tkeys();
         let ctx = mctx(&keys);
         let merged = named_person(&wtxn, &ctx, "P. Patel");
@@ -2456,7 +2460,7 @@ mod tests {
         let db = db(&dir);
         let keys = tkeys();
         let ctx = mctx(&keys);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let source = named_person(&wtxn, &ctx, "P. Patel");
         let survivor = named_person(&wtxn, &ctx, "Priya Patel");
         for n in 1..MAX_ENTITY_MENTIONS {
@@ -2502,7 +2506,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let db = db(&dir);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let keys = tkeys();
         let ctx = mctx(&keys);
         let merged = named_person(&wtxn, &ctx, "Priya");
@@ -2534,7 +2538,7 @@ mod tests {
         for unrelated_count in [0, 32] {
             let dir = TempDir::new().unwrap();
             let db = db(&dir);
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let keys = tkeys();
             let ctx = mctx(&keys);
             for n in 0..unrelated_count {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tables::statement::OpenStatementRows;
 use brain_core::{SpaceId, StatementKind};
 use brain_storage::NamespaceUuid;
 
@@ -82,7 +83,7 @@ impl Fixture {
         request: &SpaceSchemaRequest,
         lsn: u64,
     ) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
-        commit_space_schema(self.db.write_txn().unwrap(), request, Lsn(lsn))
+        commit_space_schema(self.db.statement_write_txn().unwrap(), request, Lsn(lsn))
     }
 
     fn active(&self) -> Option<ActiveSpaceSchema> {
@@ -219,7 +220,7 @@ fn a_repeat_is_exact_and_changes_nothing() {
     );
     let before = fx.active().unwrap();
 
-    let check_txn = fx.db.write_txn().unwrap();
+    let check_txn = fx.db.statement_write_txn().unwrap();
     assert_eq!(
         check_space_schema(&check_txn, &request).unwrap(),
         SpaceSchemaOutcome::ExactRepeat { version: 1 }
@@ -265,7 +266,7 @@ fn a_conflicting_repeat_is_corruption() {
         SpaceSchemaMode::Replace(decls(&["org:person"], vec![])),
         1,
     );
-    let check_txn = fx.db.write_txn().unwrap();
+    let check_txn = fx.db.statement_write_txn().unwrap();
     assert!(matches!(
         check_space_schema(&check_txn, &other_mode),
         Err(SpaceSchemaError::Corruption(
@@ -695,10 +696,10 @@ impl Fixture {
         );
         let row = crate::tables::statement::metadata_from_statement(&statement, scope);
         let id = row.statement_id_bytes;
-        let wtxn = self.db.write_txn().unwrap();
-        wtxn.open_table(STATEMENTS_TABLE)
+        let wtxn = self.db.statement_write_txn().unwrap();
+        wtxn.open_statement_rows_mut()
             .unwrap()
-            .insert(&id, &row)
+            .put_graph_row(&id, &row)
             .unwrap();
         wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)
             .unwrap()
@@ -719,7 +720,7 @@ impl Fixture {
     fn outside(&self, id: [u8; 16]) -> bool {
         let rtxn = self.db.read_txn().unwrap();
         let row = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .unwrap()
             .get(&id)
             .unwrap()

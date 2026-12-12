@@ -12,9 +12,9 @@ use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
 use crate::tables::statement::{
-    cell_index_bounds, statement_from_metadata, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
+    cell_index_bounds, statement_from_metadata, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
     STATEMENT_CHAIN_TABLE,
 };
 
@@ -82,7 +82,7 @@ pub fn statement_history(
         anchor_bytes
     } else {
         // Load anchor and follow `chain_root`.
-        let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+        let s_table = rtxn.open_statement_rows()?;
         let row: Option<StatementMetadata> = s_table.get(&anchor_bytes)?.map(|g| g.value());
         let Some(m) = row else {
             return Err(StatementOpError::NotFound(anchor));
@@ -102,7 +102,7 @@ pub fn statement_history(
         chain_root_bytes,
         u32::MAX,
     );
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
     let mut out = Vec::new();
     for entry in chain_table.range(lo..=hi)? {
         let (_, v) = entry?;
@@ -163,7 +163,7 @@ pub fn statement_history_page(
     let chain_root_bytes = if is_chain_root {
         anchor_bytes
     } else {
-        let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+        let s_table = rtxn.open_statement_rows()?;
         let row: Option<StatementMetadata> = s_table.get(&anchor_bytes)?.map(|g| g.value());
         let Some(m) = row else {
             return Err(StatementOpError::NotFound(anchor));
@@ -171,7 +171,7 @@ pub fn statement_history_page(
         m.chain_root_bytes
     };
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
 
     // Full chain length: count present entries across every version. Cheap for
     // a typical short chain; independent of the page window.
@@ -273,7 +273,7 @@ pub fn statements_contesting(
         }
         row.contradicting_statement_ids
     };
-    let st = rtxn.open_table(STATEMENTS_TABLE)?;
+    let st = rtxn.open_statement_rows()?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
@@ -426,7 +426,7 @@ pub fn statement_list_accessed(
             // No anchoring index — full scan of the primary table,
             // filtered to the caller's scope on the row itself (the
             // primary key is scope-agnostic).
-            let t = rtxn.open_table(STATEMENTS_TABLE)?;
+            let t = rtxn.open_statement_rows()?;
             let mut ids = Vec::new();
             for entry in t.iter()? {
                 let (k, v) = entry?;
@@ -444,7 +444,7 @@ pub fn statement_list_accessed(
         }
     };
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
     let mut out = Vec::with_capacity(ids.len());
     for sid in ids {
         let row: Option<StatementMetadata> = s_table.get(&sid)?.map(|g| g.value());
@@ -566,7 +566,7 @@ pub fn statement_cell_read(
     }
     let truncated = ids.len() >= cap;
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
     let mut claims = Vec::with_capacity(ids.len());
     for sid in ids {
         let Some(m): Option<StatementMetadata> = s_table.get(&sid)?.map(|g| g.value()) else {
@@ -621,7 +621,7 @@ pub fn statement_list_in_session(
     let ag = scope.space_id_bytes;
     let want = session.raw();
     let by_session = rtxn.open_table(STATEMENTS_BY_SESSION_TABLE)?;
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
     let lo = (ns, ag, want, [0u8; 16]);
     let hi = (ns, ag, want, [0xffu8; 16]);
     let mut out = Vec::new();
@@ -807,7 +807,7 @@ pub fn statement_list_page(
         });
     }
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
 
     // Push one admitted row; evaluates to `Ok(true)` when the page is now
     // full and a further admitted row was seen (so the caller should stop).
@@ -937,7 +937,7 @@ pub fn statements_citing_memory(
     memory_id: MemoryId,
 ) -> Result<Vec<StatementId>, StatementOpError> {
     let memory_bytes = memory_id.to_be_bytes();
-    let table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let table = rtxn.open_statement_rows()?;
     let mut out = Vec::new();
     let mut scanned: usize = 0;
     for entry in table.iter()? {
@@ -983,7 +983,7 @@ mod tests {
     use super::super::supersede::statement_supersede;
     use super::*;
     use crate::schema::predicate::predicate_intern;
-    use crate::tables::statement::STATEMENTS_TABLE;
+    use crate::tables::statement::OpenStatementRows;
     use brain_core::{
         Entity, EntityType, EvidenceRef, ExtractorId, SessionId, StatementObject, SubjectRef,
     };
@@ -1064,14 +1064,14 @@ mod tests {
     }
 
     fn create(db: &crate::MetadataDb, s: &Statement) -> StatementId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, T0).unwrap();
         wtxn.commit().unwrap();
         id
     }
 
     fn create_in_session(db: &crate::MetadataDb, session: SessionId, s: &Statement) -> StatementId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, test_scope(), session, s, T0).unwrap();
         wtxn.commit().unwrap();
         id
@@ -1142,7 +1142,7 @@ mod tests {
         let mut latest = root;
         for i in 1..5u64 {
             let next = fact(subj, pred, make_entity(&db, &format!("obj{i}")), 0.9);
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             latest = statement_supersede(
                 &wtxn,
                 test_scope(),
@@ -1247,7 +1247,7 @@ mod tests {
         let replacement_obj = make_entity(&db, "replacement");
         let replacement = fact(subj, pred, replacement_obj, 0.9);
         let replacement_id = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let id = statement_supersede(
                 &wtxn,
                 test_scope(),
@@ -1321,13 +1321,13 @@ mod tests {
         // as the confidence sweep does (primary row + predicate index).
         let victim = page1.rows[0].id;
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let old_conf = {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut m = t.get(&victim.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
                 let old = m.confidence;
                 m.confidence = 0.99;
-                t.insert(&victim.to_bytes(), &m).unwrap();
+                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
                 old
             };
             rekey_predicate_index(
@@ -1371,12 +1371,12 @@ mod tests {
         // `None` on a present row.
         let victim = created[1];
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut m = t.get(&victim.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
                 m.object_blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
-                t.insert(&victim.to_bytes(), &m).unwrap();
+                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -1417,10 +1417,10 @@ mod tests {
         // Remove one primary row, leaving its id-index entries dangling.
         let absent = created[1];
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                t.remove(&absent.to_bytes()).unwrap();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                t.remove_graph_row(&absent.to_bytes()).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -1462,12 +1462,12 @@ mod tests {
         // `statement_from_metadata` returns `None` on a present row.
         let victim = created[1];
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut m = t.get(&victim.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
                 m.object_blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
-                t.insert(&victim.to_bytes(), &m).unwrap();
+                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -1507,7 +1507,7 @@ mod tests {
             ),
         );
         let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let table = rtxn.open_statement_rows().unwrap();
         assert_eq!(
             table
                 .get(&session_id.to_bytes())

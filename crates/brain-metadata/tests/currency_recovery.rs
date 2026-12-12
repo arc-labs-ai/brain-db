@@ -43,8 +43,8 @@ use brain_metadata::tables::contradiction::{
     contradiction_outcome, ContradictionAudit, STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
 use brain_metadata::tables::statement::{
-    cell_index_bounds, metadata_from_statement, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_TABLE,
+    cell_index_bounds, metadata_from_statement, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_CELL_TABLE,
 };
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
@@ -156,14 +156,14 @@ fn claim(
 }
 
 fn create(db: &redb::Database, s: &Statement) {
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     statement_create(&wtxn, scope(), SessionId::DEFAULT, s, T0).expect("create");
     wtxn.commit().unwrap();
 }
 
 fn row(db: &redb::Database, id: StatementId) -> StatementMetadata {
     let rtxn = db.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let guard = t.get(&id.to_bytes()).unwrap().expect("row present");
     guard.value()
 }
@@ -172,7 +172,7 @@ fn row(db: &redb::Database, id: StatementId) -> StatementMetadata {
 /// for "replay landed the same state".
 fn all_rows(db: &redb::Database) -> Vec<([u8; 16], StatementMetadata)> {
     let rtxn = db.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let mut out: Vec<_> = t
         .iter()
         .unwrap()
@@ -345,7 +345,7 @@ fn seed_displacement(
         Some(caused_end),
     );
     {
-        let wtxn = db.begin_write().unwrap();
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
         statement_supersede(&wtxn, scope(), SessionId::DEFAULT, ids.0, &winner, T0 + DAY)
             .expect("supersede");
         wtxn.commit().unwrap();
@@ -400,7 +400,7 @@ fn a_resolved_contest_replays_to_the_same_closed_state() {
     let (_live_dir, live) = open_db();
     let c = seed_contest(&live, subject, ids);
     {
-        let wtxn = live.db().begin_write().unwrap();
+        let wtxn = live.statement_write_txn().unwrap();
         contest_resolve(&wtxn, scope(), c.subject, c.predicate, c.affirmed, T_OP)
             .expect("live resolve");
         wtxn.commit().unwrap();
@@ -747,7 +747,7 @@ fn a_void_replays_to_the_same_state_and_reproduces_its_valid_to_reverts() {
     let d = seed_displacement(&live, subject, ids);
     let displaced = vec![d.loser.to_bytes()];
     {
-        let wtxn = live.db().begin_write().unwrap();
+        let wtxn = live.statement_write_txn().unwrap();
         let outcome = void_statement(
             &wtxn,
             scope(),
@@ -880,7 +880,7 @@ fn a_second_void_reports_already_voided_rather_than_reverting_again() {
         },
         VoidOutcome::AlreadyVoided,
     ] {
-        let wtxn = db.db().begin_write().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let got = void_statement(
             &wtxn,
             scope(),
@@ -916,7 +916,7 @@ fn a_retier_replays_to_the_new_tier_not_the_original() {
     let (_live_dir, live) = open_db();
     seed_one_claim(&live, subject, id, original);
     {
-        let wtxn = live.db().begin_write().unwrap();
+        let wtxn = live.statement_write_txn().unwrap();
         let got = retier_statement(&wtxn, scope(), id, new_tier, T_OP).expect("live retier");
         assert_eq!(
             got,
@@ -978,7 +978,7 @@ fn replaying_a_retier_twice_is_indistinguishable_from_once() {
     db.apply(9, T_OP, &record).expect("second replay");
     assert_eq!(once, all_rows(db.db()));
 
-    let wtxn = db.db().begin_write().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let got = retier_statement(&wtxn, scope(), id, TrustTier::Reported, T_OP).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(got, RetierOutcome::AlreadyAtTier(TrustTier::Reported));

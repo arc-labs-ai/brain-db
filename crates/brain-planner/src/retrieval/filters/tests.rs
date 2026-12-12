@@ -111,7 +111,7 @@ fn create_statement(
         0,
         1,
     );
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     let id =
         statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, 0).expect("create");
     wtxn.commit().expect("commit");
@@ -140,7 +140,7 @@ fn create_event_statement(
         1,
     );
     stmt.event_at_unix_nanos = Some(event_at_ms.saturating_mul(1_000_000));
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     let id =
         statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, 0).expect("create");
     wtxn.commit().expect("commit");
@@ -148,7 +148,7 @@ fn create_event_statement(
 }
 
 fn tombstone(metadata: &mut MetadataDb, id: StatementId) {
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     statement_tombstone(&wtxn, id, TombstoneReason::UserRequest, 0).expect("tombstone");
     wtxn.commit().expect("commit");
 }
@@ -762,7 +762,7 @@ fn as_of_filter_in_chain_drops_invalidated_statement() {
         1,
     );
     p1.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let p1_id = brain_metadata::statement::statement_create(
         &wtxn,
         __ts(),
@@ -790,7 +790,7 @@ fn as_of_filter_in_chain_drops_invalidated_statement() {
         1,
     );
     p2.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let p2_id = brain_metadata::statement::statement_supersede(
         &wtxn,
         __ts(),
@@ -850,7 +850,7 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         1,
     );
     engineer.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let engineer_id = brain_metadata::statement::statement_create(
         &wtxn,
         __ts(),
@@ -877,7 +877,7 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         1,
     );
     manager.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let manager_id = brain_metadata::statement::statement_supersede(
         &wtxn,
         __ts(),
@@ -955,7 +955,7 @@ fn fact_unset_valid_from_defaults_to_extracted_at_not_epoch() {
     );
     fact.valid_from_unix_nanos = None;
     fact.valid_to_unix_nanos = None;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let fact_id = brain_metadata::statement::statement_create(
         &wtxn,
         __ts(),

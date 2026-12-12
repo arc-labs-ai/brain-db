@@ -55,14 +55,14 @@ use brain_metadata::statement::{
 };
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{
-    metadata_from_statement, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
-    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
+    metadata_from_statement, OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
+    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENT_CHAIN_TABLE,
 };
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{PhaseBodyRecord, WalPayload};
-use redb::{ReadableDatabase, ReadableTable};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
 const T0: u64 = 1_700_000_000_000_000_000;
 const SPACE: [u8; 16] = [0xAB; 16];
@@ -203,7 +203,7 @@ fn live_create(
         EvidenceRef::inline_from_slice(ev)
     };
     let s = claim(s_id, subject, predicate, object, reference);
-    let wtxn = md.db().begin_write().unwrap();
+    let wtxn = md.statement_write_txn().unwrap();
     statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, T0).expect("live create");
     wtxn.commit().unwrap();
     s
@@ -244,7 +244,7 @@ fn replay(
 
 fn row(db: &redb::Database, id: StatementId) -> Option<StatementMetadata> {
     let rtxn = db.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     t.get(&id.to_bytes()).unwrap().map(|g| g.value())
 }
 
@@ -456,7 +456,7 @@ fn a_clean_replay_leaves_no_statement_citing_a_missing_overflow_row() {
     }
 
     let rtxn = rep.db().begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let mut checked = 0;
     for e in t.iter().unwrap() {
         let (_, m) = e.unwrap();
@@ -539,6 +539,56 @@ fn replaying_an_overflow_create_twice_leaves_one_overflow_row() {
         ev,
         "and the evidence is still the evidence"
     );
+}
+
+#[test]
+fn statement_maintenance_is_idempotent_under_replay() {
+    const POSTINGS: redb::TableDefinition<'static, [u8; 16], u32> =
+        redb::TableDefinition::new("statement_replay_test_postings");
+    struct Postings;
+    impl brain_metadata::StatementIndexMaintainer for Postings {
+        fn maintain(
+            &self,
+            txn: &redb::WriteTransaction,
+            change: &brain_metadata::StatementChange,
+        ) -> Result<(), redb::StorageError> {
+            let mut postings = txn
+                .open_table(POSTINGS)
+                .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
+            if let Some(before) = change.before() {
+                postings.remove(before.statement_id_bytes)?;
+            }
+            if let Some(after) = change.after() {
+                postings.insert(after.statement_id_bytes, after.predicate_id)?;
+            }
+            Ok(())
+        }
+    }
+
+    let subject = EntityId::new();
+    let sid = StatementId::new();
+    let ev = entries(9);
+    let (_live_dir, live, pid) = seeded(subject, &ev);
+    let claim = live_create(&live, sid, subject, pid, "acme", &ev);
+    let body = encode_statement_create(&create_body(&claim, &ev));
+    let (_replay_dir, db, _) = seeded(subject, &ev);
+    let mut db = db.with_statement_maintainers(std::sync::Arc::new(
+        brain_metadata::StatementMaintainers::new(
+            vec![std::sync::Arc::new(Postings)],
+            Vec::new(),
+            0,
+        ),
+    ));
+    for _ in 0..2 {
+        replay(&mut db, 1, WalRecordKind::StatementCreate, body.clone()).unwrap();
+        let snapshot = db.read_txn().unwrap();
+        let postings = snapshot.open_table(POSTINGS).unwrap();
+        assert_eq!(postings.len().unwrap(), 1);
+        assert_eq!(
+            postings.get(sid.to_bytes()).unwrap().unwrap().value(),
+            pid.raw()
+        );
+    }
 }
 
 /// A record that pins an overflow id and carries no entries is REFUSED, and
@@ -644,7 +694,7 @@ fn a_replayed_supersession_keeps_the_replacements_overflow_evidence() {
         "acme-holdings",
         EvidenceRef::Overflow(oid),
     );
-    let wtxn = live.db().begin_write().unwrap();
+    let wtxn = live.statement_write_txn().unwrap();
     statement_supersede(&wtxn, scope(), SessionId::DEFAULT, old_id, &new, T0).expect("supersede");
     wtxn.commit().unwrap();
     assert_eq!(

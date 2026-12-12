@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_metadata::StatementWriteTransaction;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -105,7 +106,7 @@ fn seed_entity(
 }
 
 fn seed_statement(
-    txn: &redb::WriteTransaction,
+    txn: &StatementWriteTransaction,
     scope: RowScope,
     subject: EntityId,
     text: &str,
@@ -224,7 +225,7 @@ fn graph_fetch_edge_expansion_excludes_foreign_tenant() {
     let beta = EntityId::from_bytes([3; 16]);
     {
         let db = records(&fixture, space);
-        let txn = db.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let keys = fixture_entity_keys();
         seed_entity(&txn, &keys, own, alpha, "Alpha Public");
         seed_entity(&txn, &keys, own, friend, "Alpha Friend");
@@ -290,7 +291,7 @@ fn graph_fetch_forged_zero_scope_cursor_rejected_and_no_leak() {
     let foreign = RowScope::from_bytes(0, [0; 16]);
     {
         let db = records(&fixture, space);
-        let txn = db.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let keys = fixture_entity_keys();
         let alpha = EntityId::from_bytes([1; 16]);
         let beta = EntityId::from_bytes([2; 16]);

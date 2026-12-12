@@ -6,9 +6,9 @@
 //! member or none, advances the generation's next LSN once, and records the
 //! shared LSN in every member's receipt.
 
+use crate::StatementWriteTransaction;
 use brain_core::NamespaceId;
 use brain_storage::{wal::Lsn, SpaceIdentity};
-use redb::WriteTransaction;
 
 use super::{
     advance_next_lsn, apply_space_derivation_in_txn, SpaceDerivation, SpaceDerivationApplied,
@@ -40,7 +40,7 @@ const CHECK_LSN: Lsn = Lsn(1);
 /// A member that names another space identity or namespace than the first
 /// member, or repeats an earlier member's origin, is refused without applying.
 pub fn check_space_derivations(
-    db_txn: &WriteTransaction,
+    db_txn: &StatementWriteTransaction,
     derivations: &[SpaceDerivation],
     keys: &dyn EntityKeys,
 ) -> Vec<Result<SpaceDerivationApplied, SpaceDerivationError>> {
@@ -58,7 +58,7 @@ pub fn check_space_derivations(
 /// members, mixed owners, a repeated origin, or any member's refusal commits
 /// nothing. Repeating a committed batch gives `ExactRepeat` for each member.
 pub fn commit_space_derivations(
-    txn: WriteTransaction,
+    txn: StatementWriteTransaction,
     derivations: &[SpaceDerivation],
     keys: &dyn EntityKeys,
     lsn: Lsn,
@@ -112,7 +112,7 @@ impl SpaceDerivationBatchCheck {
 /// member it surfaced in. A batch over [`MAX_DERIVATIONS_PER_RECORD`] is
 /// refused whole.
 pub fn check_space_derivations_restarting<E>(
-    mut begin: impl FnMut() -> Result<WriteTransaction, E>,
+    mut begin: impl FnMut() -> Result<StatementWriteTransaction, E>,
     derivations: &[SpaceDerivation],
     keys: &dyn EntityKeys,
 ) -> Result<SpaceDerivationBatchCheck, E>
@@ -146,7 +146,7 @@ where
 }
 
 fn check_members(
-    db_txn: &WriteTransaction,
+    db_txn: &StatementWriteTransaction,
     members: &[&SpaceDerivation],
     keys: &dyn EntityKeys,
 ) -> Vec<Result<SpaceDerivationApplied, SpaceDerivationError>> {

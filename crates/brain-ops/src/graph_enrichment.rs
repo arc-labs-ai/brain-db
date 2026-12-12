@@ -49,7 +49,7 @@ pub fn fetch_enrichment_for(
     use brain_metadata::tables::edge::{walk_incoming, walk_outgoing};
     use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
     use brain_metadata::tables::statement::{
-        statement_from_metadata, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+        statement_from_metadata, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
     };
     use brain_protocol::envelope::response::{
         EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
@@ -75,7 +75,7 @@ pub fn fetch_enrichment_for(
     // also gates the graph rows — "session N" shows its memories AND its
     // graph. Session is a grouping column, never a key.
     let statements_table = rtxn
-        .open_table(STATEMENTS_TABLE)
+        .open_statement_rows()
         .map_err(|e| OpError::Internal(format!("include_graph: open STATEMENTS_TABLE: {e}")))?;
     let relation_meta_table = rtxn.open_table(RELATION_METADATA_TABLE).map_err(|e| {
         OpError::Internal(format!("include_graph: open RELATION_METADATA_TABLE: {e}"))

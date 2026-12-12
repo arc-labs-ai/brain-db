@@ -204,7 +204,7 @@ fn write_fact(
         1,
     );
     s.valid_from_unix_nanos = Some(T0);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let id =
         brain_metadata::statement::statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, T0)
             .unwrap();
@@ -363,7 +363,7 @@ fn dropping_the_volatile_keyword_clears_the_flag() {
         T0,
         1,
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let sid = brain_metadata::statement::statement_create(
         &wtxn,
         scope(),

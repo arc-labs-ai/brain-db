@@ -5,7 +5,7 @@
 //! schema-version row is written. The single code path used both
 //! by the system-schema bootstrap and by every user `SCHEMA_UPLOAD`.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use std::collections::HashSet;
 
 use brain_core::StatementKind;
@@ -29,7 +29,7 @@ use crate::relation::types::{
 use crate::schema_extractor_kind::extractor_kind;
 use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
 use crate::tables::scope::{DeclScope, TypeScope};
-use crate::tables::statement::{statement_flags, StatementMetadata, STATEMENTS_TABLE};
+use crate::tables::statement::{statement_flags, OpenStatementRows, StatementMetadata};
 
 #[derive(thiserror::Error, Debug)]
 pub enum SchemaApplyError {
@@ -316,7 +316,7 @@ fn map_temporal_model(t: brain_protocol::schema::TemporalModelAst) -> TemporalMo
 /// No production call site: `schema_upload` does not run this sweep, so
 /// `OUTSIDE_ACTIVE_SCHEMA` is never set on a live shard.
 pub fn flag_statements_outside_schema(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     namespace: &str,
     active_predicate_ids: &HashSet<PredicateId>,
 ) -> Result<usize, SchemaApplyError> {
@@ -341,7 +341,7 @@ pub fn flag_statements_outside_schema(
 
     let mut changed = 0usize;
     let updates: Vec<([u8; 16], StatementMetadata)> = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let mut out = Vec::new();
         for entry in t.iter()? {
             let (k, v) = entry?;
@@ -368,9 +368,9 @@ pub fn flag_statements_outside_schema(
         out
     };
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
         for (k, row) in updates {
-            t.put_graph_row(wtxn, &k, &row)?;
+            t.put_graph_row(&k, &row)?;
             changed += 1;
         }
     }

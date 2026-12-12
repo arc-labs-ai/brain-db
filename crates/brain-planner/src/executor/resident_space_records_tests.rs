@@ -387,7 +387,7 @@ mod derivation {
         assert_eq!(frontier(&db).next_lsn(), 0, "a check advances no LSN");
 
         let applied = commit_derivations_in(
-            db.write_txn().unwrap(),
+            db.statement_write_txn().unwrap(),
             identity(),
             NAMESPACE,
             &batch,
@@ -428,7 +428,7 @@ mod derivation {
         ];
         assert!(matches!(
             commit_derivations_in(
-                db.write_txn().unwrap(),
+                db.statement_write_txn().unwrap(),
                 identity(),
                 NAMESPACE,
                 &batch,
@@ -471,7 +471,7 @@ mod derivation {
         ));
         assert!(matches!(
             commit_derivations_in(
-                db.write_txn().unwrap(),
+                db.statement_write_txn().unwrap(),
                 identity(),
                 NamespaceId(8),
                 &batch,
@@ -496,7 +496,7 @@ mod derivation {
         assert!(derivation_queue_in(&db, 0).unwrap().is_empty());
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
         brain_metadata::commit_space_derivation(
-            db.write_txn().unwrap(),
+            db.statement_write_txn().unwrap(),
             &derivation(first),
             &keys(),
             Lsn(5),

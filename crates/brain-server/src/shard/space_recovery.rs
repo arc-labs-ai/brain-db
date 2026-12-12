@@ -60,7 +60,7 @@ use brain_metadata::{
     },
     tables::{
         extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
-        statement::STATEMENTS_TABLE,
+        statement::OpenStatementRows,
     },
     DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationKeyState, GenerationReadKeys,
     GenerationRootKeys, LexicalIndexing, MentionKeyError, MetadataDb, PlacementState,
@@ -803,6 +803,7 @@ impl SpaceRecovery {
         let (db, pin) = selected
             .pin()
             .map_err(scope)?
+            .with_statement_maintainers(control.statement_maintainers())
             .open_for_replay(self.cache_bytes)
             .map_err(unavailable)?;
         let verify_through = pending.map(SpaceRepairIntent::resolved_through);
@@ -849,12 +850,12 @@ impl ErasedGeneration for ReplayGeneration {
         &self,
         step: impl FnOnce(
             &MetadataDb,
-            redb::WriteTransaction,
+            brain_metadata::StatementWriteTransaction,
         ) -> Result<SubjectSweep, SubjectEraseError>,
     ) -> Result<SubjectSweep, SubjectEraseError> {
         let txn = self
             .db
-            .write_txn()
+            .statement_write_txn()
             .map_err(|error| SubjectEraseError::Store(error.into()))?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)
@@ -940,7 +941,7 @@ impl ReplayGeneration {
         if self.verify_through.is_some() {
             return self.verify_claim(lsn, record);
         }
-        let txn = self.db.write_txn().map_err(unavailable)?;
+        let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
         commit_space_claim(txn, &claim, lsn).map_err(|error| self.claim_refusal(lsn, error))?;
@@ -963,7 +964,7 @@ impl ReplayGeneration {
                     && receipt.lsn() == lsn
             })
             .map(|receipt| receipt.stored_statement_id());
-        let statements = txn.open_table(STATEMENTS_TABLE).map_err(unavailable)?;
+        let statements = txn.open_statement_rows().map_err(unavailable)?;
         let row_present = match stored {
             Some(stored) => statements
                 .get(&stored.to_bytes())
@@ -1072,7 +1073,7 @@ impl ReplayGeneration {
         if derivations.is_empty() {
             return Ok(erased);
         }
-        let txn = self.db.write_txn().map_err(unavailable)?;
+        let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
         commit_space_derivations(txn, &derivations, keys, lsn).map_err(refused)?;
@@ -1161,7 +1162,7 @@ impl ReplayGeneration {
             }
             Err(error) => return Err(unreadable(error)),
         };
-        let txn = self.db.write_txn().map_err(unavailable)?;
+        let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
         match commit_space_edit(txn, &edit, keys, lsn) {
@@ -1258,7 +1259,7 @@ impl ReplayGeneration {
         if self.verify_through.is_some() {
             return self.verify_schema(lsn, &request);
         }
-        let txn = self.db.write_txn().map_err(unavailable)?;
+        let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
         brain_metadata::space_schema::commit_space_schema(txn, &request, lsn)
@@ -3686,7 +3687,7 @@ mod tests {
 
     fn commit_claim(db: &MetadataDb, fixture: &Fixture, payload: &SpaceClaimPayload, lsn: Lsn) {
         let claim = SpaceClaim::from_wal(payload.identity(), fixture.namespace, payload).unwrap();
-        commit_space_claim(db.write_txn().unwrap(), &claim, lsn).unwrap();
+        commit_space_claim(db.statement_write_txn().unwrap(), &claim, lsn).unwrap();
     }
 
     fn committed_claim_state(
@@ -3698,7 +3699,7 @@ mod tests {
         let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
         let txn = db.read_txn().unwrap();
         let rows = txn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .unwrap()
             .iter()
             .unwrap()
@@ -5574,7 +5575,7 @@ mod tests {
             with_generation(fixture, |identity, db, _| {
                 let txn = db.read_txn().unwrap();
                 let statements = txn
-                    .open_table(STATEMENTS_TABLE)
+                    .open_statement_rows()
                     .map(|table| {
                         table
                             .iter()
@@ -5636,7 +5637,7 @@ mod tests {
             let committed = derived_state(&fixture).receipt.unwrap();
 
             let outcome = with_generation(&fixture, |identity, db, keys| {
-                let txn = db.write_txn().unwrap();
+                let txn = db.statement_write_txn().unwrap();
                 let applied = apply_space_derivation_in_txn(
                     &txn,
                     &derivation(&fixture, identity, "a meeting"),
@@ -5732,7 +5733,7 @@ mod tests {
 
             let outcomes = with_generation(&fixture, |identity, db, keys| {
                 commit_space_derivations(
-                    db.write_txn().unwrap(),
+                    db.statement_write_txn().unwrap(),
                     &three(&fixture, identity, 0x61, 0x62),
                     keys,
                     Lsn(5),
@@ -6515,8 +6516,13 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                commit_space_derivations(db.write_txn().unwrap(), &[derivation], keys, Lsn(2))
-                    .unwrap();
+                commit_space_derivations(
+                    db.statement_write_txn().unwrap(),
+                    &[derivation],
+                    keys,
+                    Lsn(2),
+                )
+                .unwrap();
             });
             (fixture, entity)
         }

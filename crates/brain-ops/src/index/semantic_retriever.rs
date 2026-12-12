@@ -43,7 +43,7 @@ use brain_metadata::tables::memory::{
     SPACE_TIMELINE_KEY_LEN,
 };
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
-use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::tables::vector_pointer::{
     SealedUnder, VectorPointer, MEMORY_VECTOR_POINTERS_TABLE,
 };
@@ -1394,7 +1394,7 @@ impl BrainSemanticRetriever {
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
         let table = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| SemanticError::Internal(format!("open STATEMENTS_TABLE: {e}")))?;
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();

@@ -1380,7 +1380,7 @@ mod session_scope_tests {
         object: &str,
     ) -> StatementId {
         let store = f.ctx.tenant_store().unwrap();
-        let wtxn = store.write_txn().unwrap();
+        let wtxn = store.statement_write_txn().unwrap();
         let predicate = predicate_get_or_create(&wtxn);
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             f.ids[memory],

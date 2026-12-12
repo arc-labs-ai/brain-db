@@ -1068,6 +1068,9 @@ impl NamespaceStores {
             metadata_grant,
             metadata.clone(),
         )?;
+        if let Some(maintainers) = self.shared.statement_maintainers() {
+            db = db.with_statement_maintainers(maintainers.clone());
+        }
         let aids_lifecycle = lifecycle();
         let aids = match brain_metadata::AidsCache::open_budgeted(
             paths.aids_cache(),

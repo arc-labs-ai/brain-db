@@ -2858,7 +2858,7 @@ fn erase_fixture_subject(metadata: &MetadataDb, space: SpaceId) {
 
     let mut keys = fixture_entity_keys();
     assert!(keys.destroy_subject(FIXTURE_SUBJECT));
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     brain_metadata::subject_erase_phase1_live_store(
         &wtxn,
         metadata.aids(),
@@ -3172,7 +3172,7 @@ fn statement_wall_fixture() -> (
     let mut ids = Vec::new();
     for scope in scopes {
         let store = store_for(&stores, scope.namespace().raw());
-        let wtxn = store.write_txn().unwrap();
+        let wtxn = store.statement_write_txn().unwrap();
         let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
             &wtxn,
             DeclScope::base("test"),
@@ -3316,7 +3316,7 @@ fn statement_session_fixture() -> (
     // The rows belong to namespace 7, so they are written to namespace 7's
     // own store — the file the lane resolves for a query in that namespace.
     let metadata = store_for(&stores, my_ns.raw());
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
         &wtxn,
         DeclScope::base("test"),

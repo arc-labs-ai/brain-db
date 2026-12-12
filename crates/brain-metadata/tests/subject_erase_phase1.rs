@@ -806,7 +806,7 @@ fn phase_1_unnames_the_statements_an_erased_subject_asserted() {
     };
     let write = |value: &str, by: Option<SubjectId>| -> StatementId {
         let s = claim(subject, predicate, value, by);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
@@ -846,7 +846,7 @@ fn phase_1_unnames_the_statements_an_erased_subject_asserted() {
 
     // A resumed run finds nothing left to name.
     let again = subject_erase_phase1_live_store(
-        &db.write_txn().unwrap(),
+        &db.statement_write_txn().unwrap(),
         None,
         keys.as_ref(),
         scope(),
@@ -974,14 +974,14 @@ fn the_live_store_half_is_idempotent_so_a_resumed_run_is_safe() {
     // leaves, and the state the scheduled sweep has to finish.
     keys.destroy_subject(&d.signer, alice(), AT_MS).unwrap();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let first =
         subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(first.entity.mentions_removed, 1);
     assert_eq!(first.entity.orphaned.len(), 1);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let again =
         subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
     wtxn.commit().unwrap();
@@ -1010,7 +1010,7 @@ fn phase_1_refuses_a_subject_whose_destruction_no_record_names() {
         "unopenable is not erased",
     );
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let err = subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice())
         .unwrap_err();
     assert!(
@@ -1036,7 +1036,7 @@ fn phase_1_refuses_while_the_subjects_key_is_still_live() {
     let (_dir, db) = store(&keys);
     name_it(&db, &keys, alice(), 1, NOW, "Priya Patel");
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let err = subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice())
         .unwrap_err();
     assert!(

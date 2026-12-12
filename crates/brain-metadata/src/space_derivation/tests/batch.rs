@@ -52,7 +52,7 @@ fn commit_batch(
     batch: &[SpaceDerivation],
     lsn: u64,
 ) -> Result<Vec<SpaceDerivationApplied>, SpaceDerivationError> {
-    commit_space_derivations(db.write_txn().unwrap(), batch, &keys(), Lsn(lsn))
+    commit_space_derivations(db.statement_write_txn().unwrap(), batch, &keys(), Lsn(lsn))
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn a_batch_of_three_commits_atomically_under_one_lsn() {
         );
     }
     assert_eq!(len(&db, ENTITIES_TABLE), 3);
-    assert_eq!(len(&db, STATEMENTS_TABLE), 3);
+    assert_eq!(statement_len(&db), 3);
     assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
     assert_eq!(next_lsn(&db), Some(10), "the next LSN advances once");
 }
@@ -93,7 +93,7 @@ fn a_repeated_batch_is_an_exact_repeat_for_each_member() {
         assert!(again.entities().is_empty());
     }
     assert_eq!(len(&db, ENTITIES_TABLE), 3);
-    assert_eq!(len(&db, STATEMENTS_TABLE), 3);
+    assert_eq!(statement_len(&db), 3);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn one_refused_member_leaves_nothing_written_by_commit() {
         ))
     ));
     assert_eq!(len(&db, ENTITIES_TABLE), 0);
-    assert_eq!(len(&db, STATEMENTS_TABLE), 0);
+    assert_eq!(statement_len(&db), 0);
     assert_eq!(len(&db, RECEIPTS), 0);
     assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 3);
     assert_eq!(next_lsn(&db), None, "the next LSN does not move");
@@ -120,7 +120,7 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
     // The second member collides only with the rows the first member writes.
     batch[1] = named(memory(2), 0x41, "Bob Stone");
 
-    let txn = db.write_txn().unwrap();
+    let txn = db.statement_write_txn().unwrap();
     let results = check_space_derivations(&txn, &batch, &keys());
     drop(txn);
     assert_eq!(results.len(), 3);
@@ -138,7 +138,7 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
     let checked = check_space_derivations_restarting(
         || {
             begins += 1;
-            Ok::<_, SpaceDerivationError>(db.write_txn().unwrap())
+            Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap())
         },
         &batch,
         &keys(),
@@ -187,7 +187,7 @@ fn a_batch_of_seventeen_is_refused() {
         )
     };
     assert!(too_many(&commit_batch(&db, &batch, 9).unwrap_err()));
-    let txn = db.write_txn().unwrap();
+    let txn = db.statement_write_txn().unwrap();
     let results = check_space_derivations(&txn, &batch, &keys());
     drop(txn);
     assert_eq!(results.len(), 17);

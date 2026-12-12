@@ -28,7 +28,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::{NamespaceId, Predicate, PredicateId, RequestId, StatementKind};
@@ -43,9 +43,7 @@ use crate::statement::crud::statement_any_reference_by_predicate;
 use crate::statement::StatementOpError;
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope, SPACE_BASE};
-use crate::tables::statement::{
-    statement_flags, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_TABLE,
-};
+use crate::tables::statement::{statement_flags, STATEMENTS_BY_PREDICATE_ID_TABLE};
 
 pub use body::SpaceSchemaBodyError;
 pub use decl::{
@@ -293,7 +291,7 @@ pub enum SpaceSchemaOutcome {
 /// caller rolls `txn` back. A request id already on record answers the
 /// version it created; under a different digest or mode it is corruption.
 pub fn check_space_schema(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     request: &SpaceSchemaRequest,
 ) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
     if let Some(version) = receipt::repeat_version(txn, request)? {
@@ -306,7 +304,7 @@ pub fn check_space_schema(
 /// `lsn`, and commits `txn` as one atomic step. A refusal commits nothing. A
 /// request id already on record changes nothing but the next LSN.
 pub fn commit_space_schema(
-    txn: WriteTransaction,
+    txn: StatementWriteTransaction,
     request: &SpaceSchemaRequest,
     lsn: Lsn,
 ) -> Result<SpaceSchemaOutcome, SpaceSchemaError> {
@@ -338,7 +336,7 @@ enum Admission {
 /// Writes the schema `request` produces and returns its version. Every check
 /// runs before the first write.
 fn apply(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     request: &SpaceSchemaRequest,
     admission: Admission,
 ) -> Result<u32, SpaceSchemaError> {
@@ -457,7 +455,7 @@ fn check_vocabulary_change(
 /// whose predicate `next` declares. The work is one seek per predicate the
 /// space's statements use plus one row per statement under those namespaces.
 fn flag_statements_outside(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     scope: RowScope,
     prior: Option<&SpaceSchemaDecls>,
     next: &SpaceSchemaDecls,
@@ -475,7 +473,7 @@ fn flag_statements_outside(
     let (namespace, space) = (scope.namespace_id, scope.space_id_bytes);
     let registry = txn.open_table(PREDICATES_TABLE)?;
     let by_predicate = txn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-    let mut statements = txn.open_table(STATEMENTS_TABLE)?;
+    let mut statements = txn.open_statement_rows_mut()?;
     let mut from = 0u32;
     loop {
         let Some(first) = by_predicate
@@ -497,7 +495,7 @@ fn flag_statements_outside(
             for entry in by_predicate.range(cell)? {
                 let id = entry?.0.value().3;
                 let mut statement = statements
-                    .get(&id)?
+                    .get(id)?
                     .map(|row| row.value())
                     .ok_or(SpaceSchemaCorruption::StatementIndex)?;
                 if statement.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA) != outside {
@@ -506,7 +504,7 @@ fn flag_statements_outside(
                     } else {
                         statement.clear_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
                     }
-                    statements.put_graph_row(txn, &id, &statement)?;
+                    statements.put_graph_row(&id, &statement)?;
                 }
             }
         }

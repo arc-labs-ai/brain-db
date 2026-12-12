@@ -19,7 +19,7 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{statement_create, statements_citing_memory};
-use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::MetadataDb;
 use brain_ops::write::phase::TombstoneMode;
 use brain_ops::{
@@ -185,7 +185,7 @@ fn seed_statement(
         1,
     );
     s.confidence = stmt_conf;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
     wtxn.commit().unwrap();
     id
@@ -235,7 +235,7 @@ fn tombstone_memory(writer: &RealWriterHandle, id: MemoryId, mode: TombstoneMode
 
 fn statement_confidence(db: &MetadataDb, id: StatementId) -> Option<f32> {
     let rtxn = db.read_txn().ok()?;
-    let t = rtxn.open_table(STATEMENTS_TABLE).ok()?;
+    let t = rtxn.open_statement_rows().unwrap();
     let row = t.get(&id.to_bytes()).ok().flatten()?.value();
     Some(row.confidence)
 }
@@ -244,9 +244,7 @@ fn statement_is_tombstoned(db: &MetadataDb, id: StatementId) -> bool {
     let Ok(rtxn) = db.read_txn() else {
         return false;
     };
-    let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
-        return false;
-    };
+    let t = rtxn.open_statement_rows().unwrap();
     matches!(
         t.get(&id.to_bytes()).ok().flatten().map(|g| g.value()),
         Some(row) if row.is_tombstoned()

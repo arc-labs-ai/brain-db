@@ -194,7 +194,7 @@ fn seed_statement(
     subject: EntityId,
     created: u64,
 ) -> StatementId {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let id = StatementId::new();
     let entries = vec![EvidenceEntry::from_parts(
         seed_evidence_memory(&wtxn, created),
@@ -226,7 +226,7 @@ fn seed_statement(
 }
 
 fn retract(metadata: &SharedMetadataDb, id: StatementId, at: u64) {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     // The reason byte is ignored by retract (it stamps `Retract`), but
     // pass a real one for call-site honesty.
     statement_retract(&wtxn, id, TombstoneReason::UserRequest, at).unwrap();
@@ -234,7 +234,7 @@ fn retract(metadata: &SharedMetadataDb, id: StatementId, at: u64) {
 }
 
 fn plain_tombstone(metadata: &SharedMetadataDb, id: StatementId, at: u64) {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     statement_tombstone(&wtxn, id, TombstoneReason::UserRequest, at).unwrap();
     wtxn.commit().unwrap();
 }
@@ -320,7 +320,7 @@ fn a_voided_claim_outlives_the_grace_a_retracted_one_dies_on() {
 
         let voided = seed_statement(&fix.metadata, predicate, subject, now - 40 * DAY_NS);
         {
-            let wtxn = fix.metadata.write_txn().unwrap();
+            let wtxn = fix.metadata.statement_write_txn().unwrap();
             let outcome = brain_metadata::recovery::currency::void_statement(
                 &wtxn,
                 __ts(),

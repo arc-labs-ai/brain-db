@@ -1,4 +1,5 @@
 use super::*;
+use crate::tables::statement::OpenStatementRows;
 use brain_core::{Entity, EntityTypeId, SpaceId, StatementValue};
 use brain_storage::NamespaceUuid;
 use redb::ReadableTableMetadata;
@@ -129,7 +130,7 @@ impl Fixture {
             1,
         );
         s.valid_from_unix_nanos = Some(T0);
-        let wtxn = self.db.write_txn().unwrap();
+        let wtxn = self.db.statement_write_txn().unwrap();
         statement_create(&wtxn, self.scope, SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
         id
@@ -168,25 +169,33 @@ impl Fixture {
     }
 
     fn commit(&self, edit: &SpaceEdit, lsn: u64) -> Result<SpaceEditOutcome, SpaceEditError> {
-        commit_space_edit(self.db.write_txn().unwrap(), edit, &self.keys, Lsn(lsn))
+        commit_space_edit(
+            self.db.statement_write_txn().unwrap(),
+            edit,
+            &self.keys,
+            Lsn(lsn),
+        )
     }
 
     /// Checks in a transaction that is dropped, never committed.
     fn check(&self, edit: &SpaceEdit) -> Result<SpaceEditAnswer, SpaceEditError> {
-        let wtxn = self.db.write_txn().unwrap();
+        let wtxn = self.db.statement_write_txn().unwrap();
         check_space_edit(&wtxn, edit, &self.keys)
     }
 
     fn row(&self, id: StatementId) -> StatementMetadata {
         let rtxn = self.db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let table = rtxn.open_statement_rows().unwrap();
         let row = table.get(&id.to_bytes()).unwrap().expect("row present");
         row.value()
     }
 
     fn statement_count(&self) -> u64 {
         let rtxn = self.db.read_txn().unwrap();
-        rtxn.open_table(STATEMENTS_TABLE).unwrap().len().unwrap()
+        crate::space_stats::statement_snapshot(&rtxn)
+            .unwrap()
+            .len()
+            .unwrap()
     }
 
     fn receipt(&self, request_id: RequestId) -> Option<SpaceEditReceipt> {

@@ -307,7 +307,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
     }
 
     let sid = {
-        let wtxn = db.begin_write().unwrap();
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let subject = EntityId::new();
         entity_put_named(
@@ -537,7 +537,7 @@ fn committed_upload_is_fully_observable() {
 /// interned at schema version 0 — the schemaless row an upload adopts, and
 /// must leave readable and correctly named whether it commits or aborts.
 fn seed_open_vocab_statement(db: &Database, name: &str) -> StatementId {
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
     let pid = predicate_intern_or_get(&wtxn, DeclScope::base("acme"), name, 0, T0).unwrap();
     let memory = seed_memory(&wtxn, scope);

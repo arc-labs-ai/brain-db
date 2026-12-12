@@ -243,6 +243,8 @@ fn open_records(
     let namespace = key.namespace();
     let catalog = source.stores.catalog();
     let Selected { placement, pin, .. } = selected;
+    let maintainers = source.stores.shared().statement_maintainers();
+    let pin = pin.with_statement_maintainers(maintainers);
     let Some(proof) = &source.reconciled else {
         return ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, readers)
             .map_err(|error| unavailable(error).into());
@@ -271,7 +273,7 @@ fn open_records(
                     return Err(repair_fault("space placement changed before repair"));
                 }
                 ResidentSpaceRecords::open_after_wal_reconciliation_with_readers(
-                    reselected.pin,
+                    reselected.pin.with_statement_maintainers(maintainers),
                     namespace,
                     catalog,
                     store,

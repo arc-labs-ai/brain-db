@@ -28,6 +28,7 @@ use brain_metadata::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionPayload, MentionStorageError,
 };
 use brain_metadata::tables::merge_review_queue::proposal_status;
+use brain_metadata::StatementWriteTransaction;
 use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
 
@@ -213,7 +214,7 @@ pub fn apply_tombstone_entity(
 }
 
 pub fn apply_merge_entities(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -360,7 +361,7 @@ pub fn apply_rename_entity(
 /// The ambiguity-resolver worker, which does promote proposals, stamps
 /// `AutoApplied` through its own write path.
 pub fn apply_approve_merge(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -389,7 +390,7 @@ pub fn apply_approve_merge(
 /// caller is [`apply_approve_merge`]; no worker reaches it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_approve_merge_with_status(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     proposal_id: brain_core::MergeId,
     actor: brain_metadata::entity::merge::MergeActor,
     grace_seconds: u64,
@@ -491,7 +492,7 @@ pub fn apply_reject_merge(
 }
 
 pub fn apply_unmerge_entities(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -799,7 +800,7 @@ mod tests {
             actor: MergeActor::Space(scope_b().space_id_bytes),
             grace_seconds: 7 * 24 * 60 * 60,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = apply_merge_entities(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
             .expect_err("tenant B must not merge tenant A's entities");
         assert!(matches!(err, ApplyError::NotFound { what: "entity", .. }));
@@ -844,7 +845,7 @@ mod tests {
             reason: 1,
             at_unix_nanos: NOW + 1,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         dispatch(&wtxn, &db, &tombstone, &write_for(scope, tombstone.clone())).unwrap();
         wtxn.commit().unwrap();
 
@@ -859,7 +860,7 @@ mod tests {
             actor: MergeActor::Space(scope.space_id_bytes),
             grace_seconds: 7 * 24 * 60 * 60,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap_err();
         assert!(matches!(
             err,
@@ -888,7 +889,7 @@ mod tests {
         let retired = seed_entity(&db, scope, "Retired");
         let source = seed_entity(&db, scope, "Alice");
         let target = seed_entity(&db, scope, "Alicia");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         for phase in [
             Phase::Tombstone {
                 target: TombstoneTarget::Entity(retired),
@@ -926,7 +927,7 @@ mod tests {
             new_spelling: "Merged Rename".into(),
             at_unix_nanos: NOW + 4,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             dispatch(&wtxn, &db, &update, &write_for(scope, update.clone())),
             Err(ApplyError::NotFound { what: "entity", .. })
@@ -954,7 +955,7 @@ mod tests {
         let existing = seed_entity(&db, scope, "Alice");
         let id = EntityId::new();
         let phase = create_phase(id, "Alice");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap_err();
         assert!(matches!(
             err,
@@ -976,7 +977,7 @@ mod tests {
             actor: MergeActor::Space(scope.space_id_bytes),
             at_unix_nanos: NOW + 1,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = dispatch(&wtxn, &db, &phase, &write_for(scope, phase.clone())).unwrap_err();
         assert!(matches!(
             err,

@@ -9,6 +9,7 @@ use brain_metadata::space_edit::{
     SpaceEditOp, SpaceEditOrigin,
 };
 use brain_metadata::tables::entity_mention::ENTITY_MENTIONS_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::{
     entity_embed_queue, entity_vector_rows, link_queue, read_space_entity_vectors_receipt,
     read_space_link_receipt, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
@@ -322,7 +323,7 @@ impl Converged {
                     })
                     .collect(),
                 statements: txn
-                    .open_table(STATEMENTS_TABLE)
+                    .open_statement_rows()
                     .map(|table| redb::ReadableTableMetadata::len(&table).unwrap() as usize)
                     .unwrap_or_default(),
                 extraction: receipt(DerivationOrigin::Extraction {

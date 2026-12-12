@@ -398,7 +398,7 @@ fn the_resume_path_consults_no_hold_because_a_hold_after_the_record_is_too_late(
     write_memory(&db, MemoryId::from_raw(1), Some(alice()));
     subject_erase_phase1(&db, keys.as_ref(), &d.signer, scope(), alice(), AT_MS).unwrap();
     hold(&db, HoldScope::Subject(alice()), "ops", "late");
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     // The key is already destroyed and the destruction is already replicated, so there is nothing left for the hold to preserve; refusing here would strand the membership residue and the un-orphaned entity rows in a store §9a says to sweep, which serves neither obligation.
     assert!(
         subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).is_ok(),
@@ -540,7 +540,7 @@ fn subject_unname_invalidates_an_in_flight_frame_reclaim_sweep() {
     assert_placement_and_tip();
 
     keys.destroy_subject(&d.signer, alice(), AT_MS).unwrap();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let aborted =
         subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
     assert_eq!(aborted.memories_unnamed, 1);
@@ -549,7 +549,7 @@ fn subject_unname_invalidates_an_in_flight_frame_reclaim_sweep() {
     assert_eq!(watch(), original_watch);
     assert_placement_and_tip();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let committed =
         subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
     assert_eq!(committed.memories_unnamed, 1);
@@ -696,7 +696,7 @@ fn the_unname_is_idempotent_so_a_resumed_run_is_safe() {
         first.live_store.memories_unnamed, 1,
         "the first pass reports the one memory it unnamed"
     );
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let second =
         subject_erase_phase1_live_store(&wtxn, db.aids(), keys.as_ref(), scope(), alice()).unwrap();
     wtxn.commit().unwrap();

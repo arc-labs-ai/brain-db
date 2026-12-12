@@ -71,7 +71,7 @@ fn claim(
     valid: (Option<u64>, Option<u64>),
 ) -> StatementId {
     let id = StatementId::new();
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
@@ -366,7 +366,7 @@ fn an_absent_cell_is_distinguishable_from_an_emptied_one() {
         (None, None),
     );
     {
-        let wtxn = db.begin_write().unwrap();
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
         statement_tombstone(&wtxn, id, TombstoneReason::UserRequest, T0 + 1).unwrap();
         wtxn.commit().unwrap();
     }
@@ -421,7 +421,7 @@ fn resubjecting_a_claim_moves_it_between_cells() {
     );
 
     {
-        let wtxn = db.begin_write().unwrap();
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
         cell_index_resubject(
             &wtxn,
             scope(),
@@ -434,12 +434,10 @@ fn resubjecting_a_claim_moves_it_between_cells() {
         .unwrap();
         // The primary row's own subject must follow, or the cell read drops
         // the claim as a row the index misplaced.
-        let mut t = wtxn
-            .open_table(brain_metadata::tables::statement::STATEMENTS_TABLE)
-            .unwrap();
-        let mut row = t.get(&id.to_bytes()).unwrap().unwrap().value();
+        let mut t = wtxn.open_statement_rows_mut().unwrap();
+        let mut row = t.get(id.to_bytes()).unwrap().unwrap().value();
         row.subject_entity_bytes = survivor.to_bytes();
-        t.insert(&id.to_bytes(), &row).unwrap();
+        t.put_graph_row(&id.to_bytes(), &row).unwrap();
         drop(t);
         wtxn.commit().unwrap();
     }

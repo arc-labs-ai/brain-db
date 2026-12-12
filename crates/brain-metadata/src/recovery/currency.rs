@@ -21,7 +21,7 @@
 //! record twice indistinguishable from replaying it once — the reverts in
 //! particular must never run a second time.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::{StatementId, TrustTier};
 use redb::{ReadableTable, WriteTransaction};
 
@@ -31,7 +31,7 @@ use crate::statement::crud::{
 use crate::statement::resolve::{currency_to_byte, tier_from_byte, tier_to_byte};
 use crate::statement::StatementOpError;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{StatementMetadata, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE};
+use crate::tables::statement::{OpenStatementRows, StatementMetadata, STATEMENTS_BY_SUBJECT_TABLE};
 
 /// A claim whose interval was retroactively voided: it was never true, as
 /// opposed to having stopped being true.
@@ -96,7 +96,7 @@ pub enum RetierOutcome {
 /// [`StatementOpError::NotFound`] when `id` names no row, or names one
 /// outside `scope`.
 pub fn void_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     id: StatementId,
     caused_end_unix_nanos: Option<u64>,
@@ -178,7 +178,7 @@ pub fn void_statement(
 /// outside `scope`. [`StatementOpError::InvalidArgument`] when the stored
 /// tier byte names no tier.
 pub fn retier_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     id: StatementId,
     new_tier: TrustTier,
@@ -211,14 +211,17 @@ fn load_in_scope(
     scope: RowScope,
     id_bytes: [u8; 16],
 ) -> Result<Option<StatementMetadata>, StatementOpError> {
-    let t = wtxn.open_table(STATEMENTS_TABLE)?;
+    let t = wtxn.open_statement_rows()?;
     let row: Option<StatementMetadata> = t.get(&id_bytes)?.map(|g| g.value());
     Ok(row.filter(|r| r.scope() == scope))
 }
 
-fn put_row(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), StatementOpError> {
-    let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-    t.put_graph_row(wtxn, &row.statement_id_bytes, row)?;
+fn put_row(
+    wtxn: &StatementWriteTransaction,
+    row: &StatementMetadata,
+) -> Result<(), StatementOpError> {
+    let mut t = wtxn.open_statement_rows_mut()?;
+    t.put_graph_row(&row.statement_id_bytes, row)?;
     Ok(())
 }
 
@@ -228,7 +231,7 @@ fn put_row(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), State
 /// edits: a retraction outranks the revert, because the claim was already
 /// not current for a reason the void does not undo (**I7**).
 fn restore_to_current(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     mut row: StatementMetadata,
     now_unix_nanos: u64,

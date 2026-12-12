@@ -128,7 +128,7 @@ fn make_test_statement(
         ExtractorId::from(0),
     );
     s.evidence = EvidenceRef::inline_from_slice(&[entry]);
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let id = statement_create(
         &wtxn,
         test_scope(),

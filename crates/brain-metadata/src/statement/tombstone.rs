@@ -2,13 +2,13 @@
 //!
 //! Physical reclamation lives in [`crate::extractor::sweep`].
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::Currency;
 use brain_core::StatementId;
 use brain_core::TombstoneReason;
-use redb::{ReadableTable, WriteTransaction};
+use redb::ReadableTable;
 
-use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+use crate::tables::statement::{OpenStatementRows, StatementMetadata};
 
 use super::StatementOpError;
 
@@ -60,13 +60,13 @@ pub const fn tombstone_currency(reason: TombstoneReason) -> Currency {
 /// longer has grounds (**I7**). A withdrawal by operation is not an evidence
 /// state and always applies: retracting a displaced claim withdraws it.
 pub fn statement_tombstone(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     id: StatementId,
     reason: TombstoneReason,
     now_unix_nanos: u64,
 ) -> Result<(), StatementOpError> {
     let mut row = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let r: Option<StatementMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
         r.ok_or(StatementOpError::NotFound(id))?
     };
@@ -97,8 +97,8 @@ pub fn statement_tombstone(
     row.is_current = 0;
 
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.put_graph_row(wtxn, &row.statement_id_bytes, &row)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.put_graph_row(&row.statement_id_bytes, &row)?;
     }
     if was_current {
         super::row_write::flip_by_subject_to_noncurrent(
@@ -145,7 +145,7 @@ pub fn statement_tombstone(
 /// [`statement_tombstone`]; pass the audit reason for any out-of-band
 /// logging the caller does.
 pub fn statement_retract(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     id: StatementId,
     _reason: TombstoneReason,
     now_unix_nanos: u64,
@@ -288,7 +288,7 @@ mod tests {
         let subj = make_entity(&mut db, "ada");
         let pred = intern_fact(&mut db, "knows");
         let s = fresh_fact(subj, pred, "lovelace");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(
             &wtxn,
             test_scope(),
@@ -300,7 +300,7 @@ mod tests {
         wtxn.commit().unwrap();
 
         let tomb_now: u64 = 1_700_000_000_000_000_750;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(&wtxn, s.id, TombstoneReason::UserRequest, tomb_now).unwrap();
         wtxn.commit().unwrap();
 
@@ -321,7 +321,7 @@ mod tests {
         let bucket = confidence_bucket(0.9);
         let stmt_id = s.id;
         let sid_bytes = stmt_id.to_bytes();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(
             &wtxn,
             test_scope(),
@@ -352,7 +352,7 @@ mod tests {
             assert_eq!(got.map(|g| g.value()), Some(sid_bytes));
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(
             &wtxn,
             stmt_id,
@@ -380,7 +380,7 @@ mod tests {
         let subj = make_entity(&mut db, "ada-double");
         let pred = intern_fact(&mut db, "knows_double");
         let s = fresh_fact(subj, pred, "lovelace");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(
             &wtxn,
             test_scope(),
@@ -392,12 +392,12 @@ mod tests {
         wtxn.commit().unwrap();
 
         let first: u64 = 1_700_000_000_000_000_500;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(&wtxn, s.id, TombstoneReason::UserRequest, first).unwrap();
         wtxn.commit().unwrap();
 
         let later: u64 = 1_700_000_000_000_001_500;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(&wtxn, s.id, TombstoneReason::UserRequest, later).unwrap();
         wtxn.commit().unwrap();
 
@@ -426,7 +426,7 @@ mod tests {
         let predicate = intern_fact(&mut db, "tombstone-aid-cache-p");
         let claim = fresh_fact(subject, predicate, "paris");
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             statement_create(
                 &wtxn,
                 test_scope(),
@@ -452,7 +452,7 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(&wtxn, claim.id, TombstoneReason::UserRequest, 2).unwrap();
         wtxn.commit().unwrap();
 

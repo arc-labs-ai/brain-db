@@ -144,7 +144,7 @@ fn write_statement(
         1,
     );
     mutate(&mut stmt);
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     let row = MemoryMetadata::new_active(
         memory,
         scope().namespace(),
@@ -310,7 +310,7 @@ fn a_tombstoned_statement_contributes_no_roles() {
         |_| {},
     );
     {
-        let wtxn = db.begin_write().unwrap();
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
         brain_metadata::statement::statement_tombstone(
             &wtxn,
             sid,

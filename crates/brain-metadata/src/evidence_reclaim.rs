@@ -1,6 +1,7 @@
 //! Removing one memory's citations from a statement when the memory is
 //! reclaimed or forgotten, and the re-score and tombstone that follow.
 
+use crate::StatementWriteTransaction;
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, EvidenceRef,
     MemoryId, StatementId, StatementKind, TombstoneReason,
@@ -54,7 +55,10 @@ impl EvidenceRemovalEffects {
     }
 
     /// Re-key the confidence bucket before a tombstone removes the current entry.
-    pub fn finish(self, wtxn: &WriteTransaction) -> Result<Option<StatementId>, StatementOpError> {
+    pub fn finish(
+        self,
+        wtxn: &StatementWriteTransaction,
+    ) -> Result<Option<StatementId>, StatementOpError> {
         if self.old_confidence != self.new_confidence {
             rekey_predicate_index(
                 wtxn,

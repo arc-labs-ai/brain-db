@@ -23,7 +23,11 @@ mod reconcile;
 mod state;
 mod store;
 
-pub use graph_rows::GraphRowTable;
+pub use graph_rows::{
+    materialize_statement_rows, statement_snapshot, GraphRowTable, OpenStatementRows,
+    ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,
+    StatementIndexMaintainer, StatementMaintainers, StatementRowWriter, StatementWriteTransaction,
+};
 pub use header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
 pub use image::{
     Entries, GraphCensus, IdentityChanged, StatsDelta, StatsDimension, StatsFacet, StatsImage,

@@ -363,7 +363,7 @@ pub trait ErasedGeneration {
         &self,
         step: impl FnOnce(
             &MetadataDb,
-            redb::WriteTransaction,
+            brain_metadata::StatementWriteTransaction,
         ) -> Result<SubjectSweep, SubjectEraseError>,
     ) -> Result<SubjectSweep, SubjectEraseError>;
 }
@@ -398,7 +398,7 @@ impl ErasedGeneration for LaneCtx<'_> {
         &self,
         step: impl FnOnce(
             &MetadataDb,
-            redb::WriteTransaction,
+            brain_metadata::StatementWriteTransaction,
         ) -> Result<SubjectSweep, SubjectEraseError>,
     ) -> Result<SubjectSweep, SubjectEraseError> {
         self.records()
@@ -545,7 +545,10 @@ fn absorb(counts: &mut ErasureCounts, live: &LiveStoreReport) {
 }
 
 /// The generation has applied every record through `lsn`.
-fn advance_next_lsn(txn: &redb::WriteTransaction, lsn: Lsn) -> Result<(), SubjectEraseError> {
+fn advance_next_lsn(
+    txn: &brain_metadata::StatementWriteTransaction,
+    lsn: Lsn,
+) -> Result<(), SubjectEraseError> {
     let mut table = txn
         .open_table(NEXT_LSN_TABLE)
         .map_err(|error| SubjectEraseError::Store(error.into()))?;

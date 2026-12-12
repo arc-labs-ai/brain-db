@@ -28,6 +28,7 @@
 //! already made, so replay reproducing them is a skip — one warning, and
 //! the boot completes.
 
+use crate::StatementWriteTransaction;
 use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
@@ -1903,7 +1904,7 @@ impl PublishedSpaceRecords {
                 "space transaction belongs to another exact generation or namespace".into(),
             ));
         }
-        let txn = db.write_txn().map_err(transient)?;
+        let txn = db.statement_write_txn().map_err(transient)?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         let commit_receipt = SpaceTxnReceipt::from_transaction(identity, lsn, transaction)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
@@ -2122,7 +2123,7 @@ impl SessionForget<'_> {
     fn apply(
         self,
         db: &MetadataDb,
-        txn: &redb::WriteTransaction,
+        txn: &StatementWriteTransaction,
         lsn: u64,
         member: &SpaceTransactionOperation,
     ) -> Result<Vec<MemoryId>, MetadataSinkError> {
@@ -2172,7 +2173,7 @@ impl SessionForget<'_> {
 /// FORGET cascade its transition calls for, in the FORGET's transaction.
 #[cfg(target_os = "linux")]
 pub fn cascade_space_forget(
-    txn: &redb::WriteTransaction,
+    txn: &StatementWriteTransaction,
     payload: &ForgetPayload,
     prior: SpaceMemoryState,
     timestamp_ns: u64,
@@ -3382,7 +3383,7 @@ mod tests {
         body: &EncodePayload,
         keys: &dyn SubjectDataKeys,
     ) -> ([u8; 64], [u8; 32]) {
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let mac = ensure_dedup_mac(
             &write,
             Some(keys),
@@ -3483,7 +3484,7 @@ mod tests {
 
     fn seed_session_memory(db: &MetadataDb, space: SpaceId, slot: u64, session: u64) -> MemoryId {
         let memory_id = MemoryId::pack(SESSION_NS.raw(), slot, 1);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         crate::test_support::write_memory(&write, RowScope::new(SESSION_NS, space), memory_id)
             .unwrap();
         let (before, after) = {
@@ -3536,7 +3537,7 @@ mod tests {
         else {
             panic!("expected a session FORGET member");
         };
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let forgotten = SessionForget {
             namespace_id: *namespace_id,
             space_id: *space_id,
@@ -3580,7 +3581,7 @@ mod tests {
     }
 
     fn restore_session_memory(db: &MetadataDb, memory_id: MemoryId, lsn: u64) -> bool {
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let restored = MetadataDb::apply_restore_in_txn(
             &write,
             lsn,
@@ -3688,13 +3689,13 @@ mod tests {
                 .unwrap()
         };
         let matches_recount = |db: &MetadataDb| {
-            let write = db.write_txn().unwrap();
+            let write = db.statement_write_txn().unwrap();
             let outcome = reconcile_space_stats(&write, &StatsBudget::PER_SPACE, scope).unwrap();
             write.abort().unwrap();
             outcome == StatsReconcile::Exact
         };
         let (_dir, db) = session_db();
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
         let ready = SpaceStatsHeader::ready(Default::default());
         write
@@ -3998,7 +3999,7 @@ mod tests {
             vec![encode(), session_forget(SessionId(9), 35)],
         );
         {
-            let write = db.write_txn().unwrap();
+            let write = db.statement_write_txn().unwrap();
             refile_session_memory(&write, memory_id).unwrap();
             write.commit().unwrap();
         }
@@ -4049,7 +4050,7 @@ mod tests {
             fingerprint_test_transaction(identity, vec![fingerprint_test_encode(identity, body)]);
 
         wrong_digest[0] ^= 1;
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         {
             let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
             let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
@@ -4078,7 +4079,7 @@ mod tests {
         let (key, _) = seed_fingerprint_test_row(&db, &body, &keys);
         let transaction =
             fingerprint_test_transaction(identity, vec![fingerprint_test_encode(identity, body)]);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         write
             .open_table(FINGERPRINTS_TABLE)
             .unwrap()
@@ -4106,7 +4107,7 @@ mod tests {
         let transaction =
             fingerprint_test_transaction(identity, vec![fingerprint_test_encode(identity, body)]);
         let mac_key = crate::tables::fingerprint::dedup_mac_key_row(space, None);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         write
             .open_table(crate::tables::fingerprint::DEDUP_MAC_KEYS_TABLE)
             .unwrap()
@@ -4168,7 +4169,7 @@ mod tests {
                 fingerprint_test_forget(memory_id, namespace, space, 38, ForgetMode::Hard),
             ],
         );
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         write
             .open_table(FINGERPRINTS_TABLE)
             .unwrap()
@@ -4201,7 +4202,7 @@ mod tests {
             1,
         );
         row.content_hash = Some([48; 32]);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         write
             .open_table(MEMORIES_TABLE)
             .unwrap()
@@ -4243,7 +4244,7 @@ mod tests {
             [41; 32],
         );
         let (key, digest) = seed_fingerprint_test_row(&db, &first, &keys);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let row = write
             .open_table(MEMORIES_TABLE)
             .unwrap()
@@ -4287,7 +4288,7 @@ mod tests {
         );
         drop(read);
 
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         FingerprintChange::insert(&first, first.created_at_unix_nanos, digest)
             .apply(&write)
             .unwrap();
@@ -4465,7 +4466,7 @@ mod tests {
                 fingerprint_test_forget(memory_id, namespace, space, 47, ForgetMode::Hard),
             ],
         );
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
         let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
         row.content_hash = None;
@@ -4494,7 +4495,7 @@ mod tests {
         let body = fingerprint_test_body(forgotten, namespace, space, 23, [24; 32]);
         let (key, _) = seed_fingerprint_test_row(&db, &body, &keys);
         let owner = if owner_of_key == 1 { forgotten } else { other };
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         write
             .open_table(FINGERPRINTS_TABLE)
             .unwrap()
@@ -4552,7 +4553,7 @@ mod tests {
     #[test]
     fn forget_verify_refuses_absent_target() {
         let (_dir, db, memory_id, namespace, identity, transaction) = repair_forget_fixture();
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         write
             .open_table(MEMORIES_TABLE)
             .unwrap()
@@ -4582,7 +4583,7 @@ mod tests {
         let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
         let (namespace, space, identity) = fingerprint_test_identity();
         let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         crate::test_support::write_memory(&write, RowScope::new(namespace, space), memory_id)
             .unwrap();
         write.commit().unwrap();
@@ -4614,7 +4615,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         insert_space_txn_receipt(&write, receipt).unwrap();
         write.commit().unwrap();
 
@@ -4651,7 +4652,7 @@ mod tests {
         )
         .unwrap();
         let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         crate::test_support::write_memory(&write, RowScope::new(namespace, space), memory_id)
             .unwrap();
         write.commit().unwrap();
@@ -4682,7 +4683,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         insert_space_txn_receipt(&write, receipt).unwrap();
         write.commit().unwrap();
 
@@ -4707,7 +4708,7 @@ mod tests {
     #[test]
     fn space_txn_repair_proof_rejects_mismatched_receipt_and_forget_effect() {
         let (_dir, db, _memory_id, namespace, identity, transaction) = repair_forget_fixture();
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let wrong = SpaceTxnReceipt::new(
             identity,
             transaction.transaction_id(),
@@ -4745,7 +4746,7 @@ mod tests {
         ));
 
         let (_dir, db, memory_id, namespace, identity, transaction) = repair_forget_fixture();
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
         let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
         row.flags |= flags::ACTIVE;
@@ -4770,7 +4771,7 @@ mod tests {
     }
 
     fn evict_fixture_receipt(db: &MetadataDb, identity: SpaceIdentity) {
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         for index in 0..crate::space_txn_receipt::MAX_SPACE_TXN_RECEIPTS as u64 {
             let receipt = SpaceTxnReceipt::new(
                 identity,
@@ -4813,7 +4814,7 @@ mod tests {
     fn pending_repair_refuses_evicted_receipt_with_wrong_folded_state() {
         let (_dir, db, memory_id, namespace, identity, transaction) = repair_forget_fixture();
         evict_fixture_receipt(&db, identity);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
         let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
         row.flags |= flags::ACTIVE;
@@ -4873,7 +4874,7 @@ mod tests {
         )
         .unwrap();
 
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
         let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
         row.forgot_at_unix_nanos = Some(1_700_000_000_000_000_001);
@@ -4931,7 +4932,7 @@ mod tests {
             assert_eq!(row.forgot_at_unix_nanos, Some(1_700_000_000_000_000_001));
             assert_eq!(row.tombstoned_at_unix_nanos, Some(timestamp));
         }
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         let receipt = SpaceTxnReceipt::from_transaction(identity, Lsn(3), &transaction).unwrap();
         insert_space_txn_receipt(&write, receipt).unwrap();
         write.commit().unwrap();
@@ -5130,7 +5131,7 @@ mod tests {
         let scope = RowScope::new(namespace, space);
         let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
         let keys = InMemoryEntityKeys::new([42; 32]);
-        let write = db.write_txn().unwrap();
+        let write = db.statement_write_txn().unwrap();
         crate::test_support::write_memory(&write, scope, memory_id).unwrap();
         write.commit().unwrap();
 
@@ -5141,7 +5142,7 @@ mod tests {
 
         let mut previous_pointer = None;
         for (lanes, matches) in [(&expected, true), (&expected, true), (&changed, false)] {
-            let write = db.write_txn().unwrap();
+            let write = db.statement_write_txn().unwrap();
             append_memory_frame_at(&write, &frames, scope, &keys, memory_id, lanes).unwrap();
             write.commit().unwrap();
 

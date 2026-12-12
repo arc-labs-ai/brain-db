@@ -28,7 +28,7 @@ use brain_metadata::schema::predicate::{predicate_intern_or_get, predicates_acti
 use brain_metadata::schema::store::schema_upload;
 use brain_metadata::statement::{statement_create, statement_get};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{statement_flags, OpenStatementRows};
 use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_metadata::PredicateQnames;
@@ -88,7 +88,7 @@ fn write_statement(
     predicate_ns: &str,
     predicate_name: &str,
 ) -> StatementId {
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     let pid = predicate_intern_or_get(&wtxn, DeclScope::base(predicate_ns), predicate_name, 0, T0)
         .unwrap();
     let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
@@ -155,7 +155,7 @@ fn write_statement(
 
 fn statement_flags_word(db: &redb::Database, sid: StatementId) -> u32 {
     let rtxn = db.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let guard = t.get(&sid.to_bytes()).unwrap().expect("row exists");
     guard.value().flags
 }
@@ -185,7 +185,7 @@ fn drive_flag_sweep(db: &redb::Database, namespace: &str, version: u32) {
         let rtxn = db.begin_read().unwrap();
         predicates_active_for_schema(&rtxn, DeclScope::base(namespace), version).unwrap()
     };
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     flag_statements_outside_schema(&wtxn, namespace, &active).unwrap();
     wtxn.commit().unwrap();
 }

@@ -96,7 +96,7 @@ fn declare(db: &MetadataDb, scope: RowScope) {
         at_unix_nanos: 1,
     };
     let request = SpaceSchemaRequest::new(origin, SpaceSchemaMode::Merge(decls), 1).unwrap();
-    commit_space_schema(db.write_txn().unwrap(), &request, Lsn(1)).unwrap();
+    commit_space_schema(db.statement_write_txn().unwrap(), &request, Lsn(1)).unwrap();
 }
 
 fn generation() -> (tempfile::TempDir, MetadataDb) {

@@ -191,7 +191,7 @@ fn create_statement(
         0,
         1,
     );
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     let created =
         statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, 0).expect("create");
     wtxn.commit().expect("commit");
@@ -399,7 +399,7 @@ fn rebuild_statements_skips_tombstoned() {
 
     // Tombstone the dead one.
     {
-        let wtxn = metadata.write_txn().expect("wtxn");
+        let wtxn = metadata.statement_write_txn().expect("wtxn");
         statement_tombstone(&wtxn, dead, brain_core::TombstoneReason::UserRequest, 0)
             .expect("tombstone");
         wtxn.commit().expect("commit");

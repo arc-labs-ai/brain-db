@@ -61,7 +61,7 @@ use brain_metadata::tables::relation::{
     RelationMetadata, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use brain_metadata::tables::statement::{
-    tombstone_reason, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+    tombstone_reason, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 use brain_metadata::DeclScope;
 use brain_metadata::RelationAttribution;
@@ -215,7 +215,7 @@ fn create_fact(
     object: &str,
     evidence: &[MemoryId],
 ) -> StatementId {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let ev = pack_evidence_ids(
         &wtxn,
         scope(),
@@ -287,7 +287,7 @@ fn soft_forget(db: &MetadataDb, mem: MemoryId) {
     let undo = Some(UndoWriteCtx {
         grace_expiry_unix_nanos: NOW + GRACE,
     });
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     cascade_forget_to_statements(&wtxn, mem, THRESHOLD, BATCH, NOW, undo).unwrap();
     cascade_forget_to_edges(&wtxn, scope(), mem, NOW, undo).unwrap();
     wtxn.commit().unwrap();
@@ -295,7 +295,7 @@ fn soft_forget(db: &MetadataDb, mem: MemoryId) {
 
 /// Hard FORGET `mem`: same cascade with `undo: None` — no undo log.
 fn hard_forget(db: &MetadataDb, mem: MemoryId) {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     cascade_forget_to_statements(&wtxn, mem, THRESHOLD, BATCH, NOW, None).unwrap();
     cascade_forget_to_edges(&wtxn, scope(), mem, NOW, None).unwrap();
     wtxn.commit().unwrap();
@@ -303,7 +303,7 @@ fn hard_forget(db: &MetadataDb, mem: MemoryId) {
 
 /// Replay the undo log for `mem` and return the summary.
 fn revert(db: &MetadataDb, mem: MemoryId) -> RevertSummary {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let s = cascade_revert_forget(&wtxn, scope(), mem, NOW, BATCH).unwrap();
     wtxn.commit().unwrap();
     s
@@ -338,7 +338,7 @@ struct RelObs {
 
 fn stmt_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
     let rtxn = db.read_txn().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let guard = t.get(&id.to_bytes()).unwrap().unwrap();
     guard.value()
 }
@@ -610,12 +610,12 @@ proptest! {
         // Rewrite the guarded statement's reason to a foreign one — as if
         // the operator deleted it for an unrelated reason after the FORGET.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut row = t.get(&s_guarded.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut row = t.get(s_guarded.to_bytes()).unwrap().unwrap().value();
                 row.tombstone_reason = tombstone_reason::USER_REQUEST;
-                t.insert(&s_guarded.to_bytes(), &row).unwrap();
+                t.put_graph_row(&s_guarded.to_bytes(), &row).unwrap();
             }
             wtxn.commit().unwrap();
         }

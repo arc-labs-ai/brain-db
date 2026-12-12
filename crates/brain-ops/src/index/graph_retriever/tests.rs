@@ -1296,7 +1296,7 @@ mod unified_walk {
             1,
         );
         {
-            let wtxn = metadata.write_txn().expect("wtxn");
+            let wtxn = metadata.statement_write_txn().expect("wtxn");
             statement_create(
                 &wtxn,
                 __ts(),
@@ -2881,7 +2881,7 @@ mod session_scope {
             1_700_000_000_000_000_000,
             1,
         );
-        let wtxn = metadata.write_txn().expect("wtxn");
+        let wtxn = metadata.statement_write_txn().expect("wtxn");
         statement_create(
             &wtxn,
             __ts(),

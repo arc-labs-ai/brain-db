@@ -448,9 +448,9 @@ fn collect_pairs_for_statement(
 
     // Evidence and related statements are addressed in the statement's scope.
     let stmt_scope = {
-        use brain_metadata::tables::statement::STATEMENTS_TABLE;
+        use brain_metadata::tables::statement::OpenStatementRows;
         let table = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| WorkerError::Ops(format!("open STATEMENTS_TABLE: {e}")))?;
         let row = table
             .get(&sid.to_bytes())

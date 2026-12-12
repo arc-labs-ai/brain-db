@@ -368,7 +368,7 @@ pub fn erasure_phase1_resume_pass(
             SubjectKeyState::Erased => {}
         }
         let wtxn = metadata
-            .write_txn()
+            .statement_write_txn()
             .map_err(|e| WorkerError::Ops(format!("phase1 resume wtxn: {e}")))?;
         match subject_erase_phase1_live_store(&wtxn, metadata.aids(), keys, scope, subject) {
             Err(e) => {

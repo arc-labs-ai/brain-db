@@ -79,7 +79,7 @@ use brain_metadata::tables::edge::{
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
-use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use redb::ReadTransaction;
 
@@ -782,7 +782,7 @@ fn push_statements(
         None
     } else {
         Some(
-            rtxn.open_table(STATEMENTS_TABLE)
+            rtxn.open_statement_rows()
                 .map_err(|e| GraphError::IndexUnavailable(format!("open statements table: {e}")))?,
         )
     };

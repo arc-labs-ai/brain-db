@@ -589,7 +589,7 @@ fn apply(
             Ok(format!("id={:?} force={force}", got.map(|x| x.raw())))
         }
         Op::CreateStatement { name } => {
-            let w = db.write_txn().unwrap();
+            let w = db.statement_write_txn().unwrap();
             let pid = predicate_intern_or_get(&w, DeclScope::base(NS), PREDICATES[name], 0, NOW)
                 .map_err(model_rejection)?;
             let s = statement_for(&w, pid, entities[0]);
@@ -635,7 +635,7 @@ fn apply(
             let mut next = row.clone();
             next.id = StatementId::new();
             drop(rtxn);
-            let w = db.write_txn().unwrap();
+            let w = db.statement_write_txn().unwrap();
             let id = statement_supersede(&w, scope(), SessionId::DEFAULT, old, &next, NOW)
                 .map_err(model_rejection)?;
             w.commit().unwrap();
@@ -680,7 +680,7 @@ fn apply(
             else {
                 return Ok("no statement; skipped".into());
             };
-            let w = db.write_txn().unwrap();
+            let w = db.statement_write_txn().unwrap();
             statement_tombstone(&w, id, TombstoneReason::UserRequest, NOW)
                 .map_err(model_rejection)?;
             w.commit().unwrap();
@@ -750,7 +750,7 @@ fn dropping_the_highest_numbered_predicate_then_declaring_a_new_one_leaves_old_r
     w.commit().unwrap();
     let mut model = Model::default();
     for name in ["prefers", "likes"] {
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         let p = predicate_intern_or_get(&w, DeclScope::base(NS), name, 0, NOW).unwrap();
         let s = statement_for(&w, p, subject);
         let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
@@ -779,7 +779,7 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
     let w = db.write_txn().unwrap();
     schema_upload(&w, &initial, brain_metadata::tables::scope::SPACE_BASE, NOW).unwrap();
     w.commit().unwrap();
-    let w = db.write_txn().unwrap();
+    let w = db.statement_write_txn().unwrap();
     let p = predicate_id_by_qname(&w, DeclScope::base(NS), "prefers")
         .unwrap()
         .unwrap();

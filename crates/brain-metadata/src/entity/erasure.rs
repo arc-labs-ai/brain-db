@@ -176,6 +176,7 @@
 //! ([`crate::erasure_receipt`]) is where that limit travels.
 
 use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use std::num::NonZeroUsize;
 
 use brain_crypto::{LogSigner, WriteOnceReplica};
@@ -195,7 +196,7 @@ use crate::tables::forget_undo::{forget_undo_memory_bounds, ForgetUndoKey, FORGE
 use crate::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+use crate::tables::statement::{OpenStatementRows, StatementMetadata};
 use brain_core::{MemoryId, RelationId};
 use redb::ReadableTable;
 
@@ -418,7 +419,7 @@ pub fn subject_erase_phase1<R: WriteOnceReplica>(
     }
     let destruction = keys.destroy_subject(signer, subject, now_unix_ms)?;
     let wtxn = db
-        .write_txn()
+        .statement_write_txn()
         .map_err(|e| Phase1Error::Transaction(format!("phase 1 write txn: {e}")))?;
     let live_store = subject_erase_phase1_live_store(&wtxn, db.aids(), keys, scope, subject)?;
     wtxn.commit()
@@ -453,7 +454,7 @@ pub fn subject_erase_phase1<R: WriteOnceReplica>(
 /// when no destruction licenses the sweep; [`Phase1Error::Store`] on a
 /// storage failure.
 pub fn subject_erase_phase1_live_store(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     aids: Option<&crate::AidsCache>,
     keys: &dyn crate::EntityKeys,
     scope: RowScope,
@@ -495,7 +496,7 @@ impl LiveStoreSweep {
 /// # Errors
 /// As [`subject_erase_phase1_live_store`].
 pub fn subject_erase_live_store_step(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     aids: Option<&crate::AidsCache>,
     keys: &dyn crate::EntityKeys,
     scope: RowScope,
@@ -745,7 +746,7 @@ fn unname_subject_memory_rows(
 /// statements per call. Unnames at most `limit` rows. Idempotent — a second
 /// pass finds no row naming the subject.
 fn unname_subject_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     subject: SubjectId,
     limit: usize,
@@ -753,7 +754,7 @@ fn unname_subject_statements(
     let held = subject.to_bytes();
     let mut more = false;
     let doomed: Vec<([u8; 16], StatementMetadata)> = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let mut found = Vec::new();
         for entry in t.iter()? {
             let (k, v) = entry?;
@@ -773,10 +774,10 @@ fn unname_subject_statements(
     };
 
     let mut unnamed = 0usize;
-    let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
+    let mut t = wtxn.open_statement_rows_mut()?;
     for (id, mut row) in doomed {
         row.asserted_by_bytes = None;
-        t.put_graph_row(wtxn, &id, &row)?;
+        t.put_graph_row(&id, &row)?;
         unnamed += 1;
     }
     Ok(Bounded {
@@ -970,7 +971,7 @@ mod tests {
         let (whole_db, whole_keys) = seeded(&whole_dir);
         let (stepped_db, stepped_keys) = seeded(&stepped_dir);
 
-        let txn = whole_db.write_txn().unwrap();
+        let txn = whole_db.statement_write_txn().unwrap();
         let whole =
             subject_erase_phase1_live_store(&txn, None, &whole_keys, scope(), ALICE).unwrap();
         txn.commit().unwrap();
@@ -985,7 +986,7 @@ mod tests {
         let one = NonZeroUsize::new(1).unwrap();
         let mut steps = Vec::new();
         loop {
-            let txn = stepped_db.write_txn().unwrap();
+            let txn = stepped_db.statement_write_txn().unwrap();
             let step =
                 subject_erase_live_store_step(&txn, None, &stepped_keys, scope(), ALICE, one)
                     .unwrap();
@@ -1020,7 +1021,7 @@ mod tests {
         assert_eq!(affected, whole.affected_memory_ids);
 
         for (db, keys) in [(&whole_db, &whole_keys), (&stepped_db, &stepped_keys)] {
-            let txn = db.write_txn().unwrap();
+            let txn = db.statement_write_txn().unwrap();
             let again = subject_erase_live_store_step(&txn, None, keys, scope(), ALICE, one);
             assert!(matches!(again, Ok(LiveStoreSweep::Done(r)) if r.is_empty()));
         }
@@ -1031,7 +1032,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (db, mut keys) = seeded(&dir);
         let one = NonZeroUsize::new(1).unwrap();
-        let txn = db.write_txn().unwrap();
+        let txn = db.statement_write_txn().unwrap();
         assert!(matches!(
             subject_erase_live_store_step(&txn, None, &keys, scope(), BOB, one),
             Err(Phase1Error::KeyStillLive)

@@ -103,7 +103,7 @@ fn schema_replay_applies_an_uncommitted_record_once_at_boot() {
         select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
     let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
     let outcome = commit_space_schema(
-        db.write_txn().unwrap(),
+        db.statement_write_txn().unwrap(),
         &SpaceSchemaRequest::from_record(&record).unwrap(),
         Lsn(5),
     )

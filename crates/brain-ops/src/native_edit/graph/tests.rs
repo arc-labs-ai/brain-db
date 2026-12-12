@@ -144,7 +144,7 @@ impl Generation {
     }
 
     fn check(&self, edit: &SpaceEdit) -> Result<SpaceEditAnswer, OpError> {
-        let wtxn = self.db.write_txn().unwrap();
+        let wtxn = self.db.statement_write_txn().unwrap();
         check_space_edit(&wtxn, edit, &self.keys).map_err(edit_refusal)
     }
 
@@ -153,9 +153,13 @@ impl Generation {
         let request = self.prepare(body);
         let staged = self.stage(&request)?;
         request.check_answer(&self.check(&staged)?)?;
-        let outcome =
-            commit_space_edit(self.db.write_txn().unwrap(), &staged, &self.keys, Lsn(lsn))
-                .map_err(edit_refusal)?;
+        let outcome = commit_space_edit(
+            self.db.statement_write_txn().unwrap(),
+            &staged,
+            &self.keys,
+            Lsn(lsn),
+        )
+        .map_err(edit_refusal)?;
         assert!(
             matches!(outcome, SpaceEditOutcome::Applied(_)),
             "{outcome:?}"

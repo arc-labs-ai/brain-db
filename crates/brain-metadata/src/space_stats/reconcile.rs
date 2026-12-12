@@ -25,7 +25,7 @@ use crate::tables::{
     memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE},
     relation::RELATION_METADATA_TABLE,
     scope::RowScope,
-    statement::STATEMENTS_TABLE,
+    statement::OpenStatementRows,
 };
 use crate::PublishedSpaceRecords;
 
@@ -466,13 +466,15 @@ impl StatsRebuildScan {
             .map_err(SpaceStatsError::from)?
             .peekable();
         let mut header = SpaceStatsHeader::ready(self.attempt.inactive());
-        self.scan_graph(snapshot, ENTITIES_TABLE, &mut header, |row| {
+        self.scan_graph(snapshot.open_table(ENTITIES_TABLE), &mut header, |row| {
             (row.scope(), GraphCensus::entity(&row))
         })?;
-        self.scan_graph(snapshot, RELATION_METADATA_TABLE, &mut header, |row| {
-            (row.scope(), GraphCensus::relation(&row))
-        })?;
-        self.scan_graph(snapshot, STATEMENTS_TABLE, &mut header, |row| {
+        self.scan_graph(
+            snapshot.open_table(RELATION_METADATA_TABLE),
+            &mut header,
+            |row| (row.scope(), GraphCensus::relation(&row)),
+        )?;
+        self.scan_graph(snapshot.open_statement_rows(), &mut header, |row| {
             (row.scope(), GraphCensus::statement(&row))
         })?;
         loop {
@@ -513,14 +515,11 @@ impl StatsRebuildScan {
 
     fn scan_graph<V: redb::Value + 'static>(
         &self,
-        snapshot: &ReadTransaction,
-        definition: redb::TableDefinition<'_, [u8; 16], V>,
+        table: Result<impl ReadableTable<[u8; 16], V>, redb::TableError>,
         header: &mut SpaceStatsHeader,
         project: impl for<'a> Fn(V::SelfType<'a>) -> (RowScope, GraphCensus),
     ) -> Result<(), StatsRebuildError> {
-        let table = snapshot
-            .open_table(definition)
-            .map_err(SpaceStatsError::from)?;
+        let table = table.map_err(SpaceStatsError::from)?;
         for entry in table.iter().map_err(SpaceStatsError::from)? {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err(StatsRebuildError::Disconnected);

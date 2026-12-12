@@ -41,7 +41,7 @@ use brain_metadata::space_edit::{
 use brain_metadata::statement::resolve::{tier_from_byte, tier_to_byte};
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::tables::scope::RowScope;
-use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
@@ -607,7 +607,7 @@ fn row_in(
     id: StatementId,
 ) -> Result<StatementMetadata, OpError> {
     let table = snapshot
-        .open_table(STATEMENTS_TABLE)
+        .open_statement_rows()
         .map_err(|e| OpError::Internal(format!("statements table: {e}")))?;
     let row: Option<StatementMetadata> = table
         .get(&id.to_bytes())
@@ -927,7 +927,7 @@ mod tests {
                 1,
             );
             statement.valid_from_unix_nanos = Some(T0);
-            let wtxn = self.db.write_txn().unwrap();
+            let wtxn = self.db.statement_write_txn().unwrap();
             statement_create(&wtxn, self.scope, SessionId::DEFAULT, &statement, T0).unwrap();
             wtxn.commit().unwrap();
             id
@@ -969,12 +969,18 @@ mod tests {
         }
 
         fn check(&self, edit: &SpaceEdit) -> Result<SpaceEditAnswer, OpError> {
-            let wtxn = self.db.write_txn().unwrap();
+            let wtxn = self.db.statement_write_txn().unwrap();
             check_space_edit(&wtxn, edit, &self.keys).map_err(edit_refusal)
         }
 
         fn commit(&self, edit: &SpaceEdit, lsn: u64) -> SpaceEditOutcome {
-            commit_space_edit(self.db.write_txn().unwrap(), edit, &self.keys, Lsn(lsn)).unwrap()
+            commit_space_edit(
+                self.db.statement_write_txn().unwrap(),
+                edit,
+                &self.keys,
+                Lsn(lsn),
+            )
+            .unwrap()
         }
 
         fn receipt(&self, request: RequestId) -> Option<SpaceEditReceipt> {

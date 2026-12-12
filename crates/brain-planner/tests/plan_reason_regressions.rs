@@ -339,7 +339,7 @@ fn attach_statement(
         1_700_000_000_000_000_000,
         ExtractorId::from(0),
     )]);
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let id = statement_create(
         &wtxn,
         test_scope(),

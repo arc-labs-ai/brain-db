@@ -32,7 +32,7 @@
 //! [`contest_resolve`] — so nothing here re-decides a contest by re-reading
 //! the rows.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::{
     CellMember, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome, Polarity,
     Predicate, PredicateFacts, Refinement, Side, Standing, Statement, StatementId, StatementKind,
@@ -48,7 +48,7 @@ use crate::tables::merge::{CellResettle, CurrencyReroute, EvidenceFold};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, statement_from_metadata, subject_kind_byte, EvidenceEntryRow,
-    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 
 use super::cell::{
@@ -240,7 +240,7 @@ impl CellEnding {
 /// folded evidence list and the contest row exactly, or `None` when nothing
 /// moved.
 pub fn cell_resettle(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     subject: EntityId,
     predicate: brain_core::PredicateId,
@@ -402,7 +402,7 @@ pub fn cell_resettle(
 /// would undo a correction. Every entry a fold added is removed from the
 /// claim it was folded into (see [`unfold_evidence`]).
 pub fn cell_resettle_revert(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     subject: EntityId,
     resettle: &CellResettle,
@@ -430,7 +430,7 @@ pub fn cell_resettle_revert(
     }
     for c in resettle.claims.iter().rev() {
         let found: Option<StatementMetadata> = {
-            let t = wtxn.open_table(STATEMENTS_TABLE)?;
+            let t = wtxn.open_statement_rows()?;
             let row = t.get(&c.statement_id_bytes)?.map(|g| g.value());
             row
         };
@@ -453,8 +453,8 @@ pub fn cell_resettle_revert(
         m.state_since_unix_nanos = c.state_since_before;
         m.record_invalidated_at_unix_nanos = c.record_invalidated_at_before;
         {
-            let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-            t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
+            let mut t = wtxn.open_statement_rows_mut()?;
+            t.put_graph_row(&m.statement_id_bytes, &m)?;
         }
         super::crud::flip_by_subject_to_current(
             wtxn,
@@ -483,12 +483,12 @@ pub fn cell_resettle_revert(
 /// the claim's extraction instant. A claim that is gone, or that no longer
 /// carries an added entry, keeps what it has.
 fn unfold_evidence(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     fold: &EvidenceFold,
 ) -> Result<(), StatementOpError> {
     let found: Option<StatementMetadata> = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let row = t.get(&fold.into_bytes)?.map(|g| g.value());
         row
     };
@@ -675,7 +675,7 @@ fn cell_rows(
             ids.push(v.value());
         }
     }
-    let st = wtxn.open_table(STATEMENTS_TABLE)?;
+    let st = wtxn.open_statement_rows()?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
@@ -1016,7 +1016,7 @@ pub fn contest_claims(
         }
         row.contradicting_statement_ids
     };
-    let st = wtxn.open_table(STATEMENTS_TABLE)?;
+    let st = wtxn.open_statement_rows()?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
@@ -1035,7 +1035,7 @@ pub fn contest_claims(
 /// perform this lives with the operation's caller — the highest tier present
 /// in the contest, which is strictly more than either single claim's.
 pub fn contest_resolve(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     subject: EntityId,
     predicate: brain_core::PredicateId,
@@ -1081,13 +1081,13 @@ pub fn contest_resolve(
 
 /// Return a claim to the current index only after its cell has no open dispute.
 fn restore_current(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     id: StatementId,
     now_unix_nanos: u64,
 ) -> Result<(), StatementOpError> {
     let mut m: StatementMetadata = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let found = t.get(&id.to_bytes())?.map(|g| g.value());
         found.ok_or(StatementOpError::NotFound(id))?
     };
@@ -1114,8 +1114,8 @@ fn restore_current(
     let (subject_bytes, kind_byte, predicate_id, confidence) =
         (m.subject_entity_bytes, m.kind, m.predicate_id, m.confidence);
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.put_graph_row(&m.statement_id_bytes, &m)?;
     }
     super::crud::flip_by_subject_to_current(
         wtxn,
@@ -1157,7 +1157,7 @@ pub fn contest_list_open(
     let mut rewrites: Vec<(ContestIndexKey, ContradictionAudit)> = Vec::new();
     {
         let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
-        let st = wtxn.open_table(STATEMENTS_TABLE)?;
+        let st = wtxn.open_statement_rows()?;
         let (lo, hi) = crate::tables::contradiction::contest_index_scope_bounds(scope);
         for entry in t.range(lo..=hi)? {
             let (k, v) = entry?;
@@ -1313,7 +1313,7 @@ mod tests {
     }
 
     fn write(db: &crate::MetadataDb, s: &Statement, now: u64) -> StatementId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, now).unwrap();
         wtxn.commit().unwrap();
         id
@@ -1836,7 +1836,7 @@ mod tests {
             let pred = intern(&db, name, single);
             let writer = backend();
 
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let memories: Vec<brain_core::MemoryId> = (1..=9u64)
                 .map(|slot| {
                     resident_memory::write_memory(
@@ -1873,7 +1873,7 @@ mod tests {
             let earlier_before = load(&db, earlier.id);
             let later_before = load(&db, later.id);
 
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let resettle = cell_resettle(&wtxn, scope, subj, pred, &[earlier.id], T0 + 2)
                 .unwrap()
                 .expect("the fold moved a claim");
@@ -1925,7 +1925,7 @@ mod tests {
                 }
             }
 
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             cell_resettle_revert(&wtxn, scope, subj, &resettle).unwrap();
             wtxn.commit().unwrap();
             assert_eq!(load(&db, earlier.id), earlier_before, "{name}");
@@ -1973,7 +1973,7 @@ mod tests {
         write(&db, &b, T0 + 1);
         assert_eq!(load(&db, a.id).currency, Currency::Contested);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let open = contest_list_open(&wtxn, test_scope(), 16, T0 + 2).unwrap();
         assert_eq!(open.len(), 1, "the contest is listed while it is open");
         contest_resolve(&wtxn, test_scope(), subj, pred, b.id, T0 + 3).unwrap();
@@ -2009,7 +2009,7 @@ mod tests {
         write(&db, &a, T0);
         write(&db, &b, T0 + 1);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         crate::statement::statement_tombstone(
             &wtxn,
             a.id,
@@ -2020,7 +2020,7 @@ mod tests {
         wtxn.commit().unwrap();
         let tombstoned = load(&db, a.id);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         restore_current(&wtxn, test_scope(), a.id, T0 + 3).unwrap();
         wtxn.commit().unwrap();
 
@@ -2032,7 +2032,7 @@ mod tests {
             tombstoned.state_since_unix_nanos
         );
         let rtxn = db.read_txn().unwrap();
-        let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let statements = rtxn.open_statement_rows().unwrap();
         assert_eq!(
             statements
                 .get(&a.id.to_bytes())
@@ -2174,7 +2174,7 @@ mod tests {
     /// a row. Deriving FROM the opening claim is only safe because the digest
     /// stands between the two.
     fn create(db: &crate::MetadataDb, s: &Statement, now: u64) -> CellEnding {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let ending = crate::statement::crud::statement_create_resolved(
             &wtxn,
             test_scope(),

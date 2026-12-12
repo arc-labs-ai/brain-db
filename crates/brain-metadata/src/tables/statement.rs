@@ -1,6 +1,6 @@
 //! Statement family — 13 tables.
 //!
-//! - [`STATEMENTS_TABLE`]                   — primary `StatementId → StatementMetadata`.
+//! - the statement table                   — primary `StatementId → StatementMetadata`.
 //! - [`STATEMENTS_BY_SUBJECT_TABLE`]        — subject-anchored secondary.
 //! - [`STATEMENTS_BY_CELL_TABLE`]           — the cell index: `(subject, predicate)`.
 //! - [`STATEMENTS_BY_PREDICATE_TABLE`]      — predicate-anchored secondary.
@@ -40,8 +40,7 @@ use smallvec::SmallVec;
 // primary `STATEMENTS_TABLE` stays keyed by `StatementId`; the scope
 // lives on the row.
 
-pub const STATEMENTS_TABLE: TableDefinition<'static, [u8; 16], StatementMetadata> =
-    TableDefinition::new("statements");
+pub use crate::space_stats::OpenStatementRows;
 
 /// `(namespace_id, space_id_bytes, EntityId, kind, predicate_id,
 /// is_current, statement_id)` → `StatementId.to_bytes()`.

@@ -687,7 +687,7 @@ fn an_entity_tombstone_from_another_namespace_leaves_the_row_active_after_replay
 /// the inner wall. The owner's own tombstone still retires its row.
 #[test]
 fn a_statement_tombstone_from_another_space_leaves_the_row_current_after_replay() {
-    use brain_metadata::tables::statement::STATEMENTS_TABLE;
+    use brain_metadata::tables::statement::OpenStatementRows;
 
     let dir = tempfile::tempdir().unwrap();
     let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
@@ -765,7 +765,7 @@ fn a_statement_tombstone_from_another_space_leaves_the_row_current_after_replay(
 
     let (replayed, _) = replay_into_fresh_store(dir.path(), appended);
     let rtxn = replayed.read_txn().unwrap();
-    let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let table = rtxn.open_statement_rows().unwrap();
     let defended_row = table
         .get(&defended.to_bytes())
         .unwrap()
@@ -894,7 +894,7 @@ fn a_relation_tombstone_from_another_space_leaves_the_sidecar_current_after_repl
 /// hold is answered 404 and its record does not fail the boot.
 #[test]
 fn a_statement_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
-    use brain_metadata::tables::statement::STATEMENTS_TABLE;
+    use brain_metadata::tables::statement::OpenStatementRows;
 
     let dir = tempfile::tempdir().unwrap();
     let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
@@ -922,7 +922,7 @@ fn a_statement_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     assert_eq!(replayed_count, 1);
 
     let rtxn = replayed.read_txn().unwrap();
-    let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let table = rtxn.open_statement_rows().unwrap();
     assert!(
         table.get(&ghost.to_bytes()).unwrap().is_none(),
         "replay must not invent the row the write path refused",
@@ -1326,7 +1326,7 @@ fn an_entity_unmerge_from_another_namespace_leaves_the_merge_standing_after_repl
 /// the mutator's and nothing in the recovery path would notice its loss.
 #[test]
 fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_replay() {
-    use brain_metadata::tables::statement::STATEMENTS_TABLE;
+    use brain_metadata::tables::statement::OpenStatementRows;
 
     let dir = tempfile::tempdir().unwrap();
     let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
@@ -1416,7 +1416,7 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
 
     let (replayed, _) = replay_into_fresh_store(dir.path(), appended);
     let rtxn = replayed.read_txn().unwrap();
-    let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let table = rtxn.open_statement_rows().unwrap();
     let defended_row = table
         .get(&defended.to_bytes())
         .unwrap()

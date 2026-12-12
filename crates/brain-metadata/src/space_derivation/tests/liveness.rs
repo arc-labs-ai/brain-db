@@ -82,7 +82,7 @@ fn merged_pair(db: &crate::MetadataDb, first: MemoryId) -> (EntityId, EntityId) 
     )
     .unwrap();
     let (alice, alyss) = (seeded.entities()[0], seeded.entities()[1]);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     merge_entity(
         &wtxn,
         alice,
@@ -250,7 +250,7 @@ fn extraction_drops_a_statement_of_an_undeclared_kind() {
         at_unix_nanos: 5,
     };
     let request = SpaceSchemaRequest::new(origin, mode, 1).unwrap();
-    commit_space_schema(db.write_txn().unwrap(), &request, Lsn(1)).unwrap();
+    commit_space_schema(db.statement_write_txn().unwrap(), &request, Lsn(1)).unwrap();
 
     let applied = commit(
         &db,

@@ -18,8 +18,8 @@
 //! Same function, same wtxn type, exactly the same effects.
 
 use brain_metadata::db::MetadataReopenCause;
+use brain_metadata::StatementWriteTransaction;
 use brain_planner::executor::writer::WriteRefusal;
-use redb::WriteTransaction;
 
 use crate::write::{Phase, PhaseAck, Write};
 
@@ -370,7 +370,7 @@ impl From<redb::CommitError> for ApplyError {
 /// entity key source for anything that touches a name (the row holds none),
 /// and the space key source for a registry row that provisions a space.
 pub fn dispatch(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     store: &brain_metadata::MetadataDb,
     phase: &Phase,
     write: &Write,

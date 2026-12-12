@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_metadata::StatementWriteTransaction;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -110,7 +111,7 @@ fn seed_entity(
 }
 
 fn seed_statement(
-    txn: &redb::WriteTransaction,
+    txn: &StatementWriteTransaction,
     scope: RowScope,
     subject: EntityId,
     text: &str,
@@ -169,7 +170,7 @@ fn build_fixture() -> PublishedSpace {
     let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &[SPACE]);
     let space = fixture.space(SPACE);
     let db = records(&fixture, space);
-    let txn = db.begin_write().unwrap();
+    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
     let scope = RowScope::new(fixture.namespace(), space);
     let keys = fixture_entity_keys();
     let alpha = EntityId::from_bytes([1; 16]);

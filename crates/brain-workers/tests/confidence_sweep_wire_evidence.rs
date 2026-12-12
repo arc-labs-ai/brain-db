@@ -122,7 +122,7 @@ fn seed_wire_written_fact(
     extracted_at: u64,
     caller_confidence: f32,
 ) -> StatementId {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let subj = EntityId::new();
     let obj = EntityId::new();
     brain_metadata::entity::ops::entity_put_named(
@@ -279,7 +279,7 @@ fn seed_mixed_evidence_fact(
     extracted_at: u64,
     entry_confidence: f32,
 ) -> StatementId {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let subj = EntityId::new();
     let obj = EntityId::new();
     brain_metadata::entity::ops::entity_put_named(

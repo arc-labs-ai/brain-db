@@ -145,7 +145,7 @@ fn contest_the_cell(
 ) -> (StatementId, StatementId) {
     let first = claim(subject, predicate, values.0, 1);
     let second = claim(subject, predicate, values.1, 2);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     statement_create(&wtxn, scope, SessionId::DEFAULT, &first, T0).unwrap();
     statement_create(&wtxn, scope, SessionId::DEFAULT, &second, T0 + 1).unwrap();
     wtxn.commit().unwrap();
@@ -283,7 +283,7 @@ fn a_single_valued_cell_takes_new_claims_into_its_open_dispute_until_resolution(
     let opening = contest_row(&db, scope, subject, predicate).unwrap();
     let c = claim(subject, predicate, "manager", 3);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     assert_eq!(
         statement_create(&wtxn, scope, SessionId::DEFAULT, &c, T0 + 2).unwrap(),
         c.id
@@ -305,7 +305,7 @@ fn a_single_valued_cell_takes_new_claims_into_its_open_dispute_until_resolution(
     }
     drop(rtxn);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     contest_resolve(&wtxn, scope, subject, predicate, c.id, T0 + 3).unwrap();
     wtxn.commit().unwrap();
 
@@ -316,7 +316,7 @@ fn a_single_valued_cell_takes_new_claims_into_its_open_dispute_until_resolution(
 
     let mut next = claim(subject, predicate, "director", 3);
     next.tier = TrustTier::Asserted;
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     assert_eq!(
         statement_create(&wtxn, scope, SessionId::DEFAULT, &next, T0 + 4).unwrap(),
         next.id

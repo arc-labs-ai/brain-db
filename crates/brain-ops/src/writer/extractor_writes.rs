@@ -26,6 +26,7 @@ use brain_core::{Relation, Statement, StatementKind, StatementObject, SubjectRef
 use brain_metadata::relation::ops::{relation_create, RelationOpError};
 use brain_metadata::statement::{pack_evidence_ids, statement_create, StatementOpError};
 use brain_metadata::RowScope;
+use brain_metadata::StatementWriteTransaction;
 use redb::WriteTransaction;
 
 /// What the worker hands to [`statement_create_internal`]. Mirrors
@@ -103,7 +104,7 @@ pub struct RelationCreatePayload {
 /// Build a `Statement` value from `payload` and call
 /// [`statement_create`]. Returns the newly-allocated `StatementId`.
 pub fn statement_create_internal(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     payload: &StatementCreatePayload,
 ) -> Result<StatementId, StatementOpError> {
@@ -292,7 +293,7 @@ mod tests {
         let subject = put_person(&mut db, "Priya");
 
         let (predicate_id, statement_id) = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let pid = predicate_intern_or_get(
                 &wtxn,
                 brain_metadata::DeclScope::base("brain"),

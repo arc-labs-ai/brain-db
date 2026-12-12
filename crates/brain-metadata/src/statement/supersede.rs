@@ -8,16 +8,16 @@
 //! decision itself is made by [`crate::statement::statement_create`] (see
 //! `crud.rs`); this module only supplies the primitive + the surfaces.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use std::future::Future;
 use std::pin::Pin;
 
 use brain_core::{Statement, SubjectRef};
 use brain_core::{StatementId, StatementKind};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable};
 
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+use crate::tables::statement::{OpenStatementRows, StatementMetadata};
 
 use super::row_write::{
     flip_by_subject_to_noncurrent, insert_new_statement, recompute_confidence_from_evidence,
@@ -40,7 +40,7 @@ use super::StatementOpError;
 /// ([`crate::statement::resolve`]); this is the primitive an explicit
 /// supersede operation names a row with.
 pub fn statement_supersede(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     session: brain_core::SessionId,
     old_id: StatementId,
@@ -51,7 +51,7 @@ pub fn statement_supersede(
 
     // Load old.
     let mut old = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let row: Option<StatementMetadata> = t.get(&old_id.to_bytes())?.map(|g| g.value());
         row.ok_or(StatementOpError::NotFound(old_id))?
     };
@@ -103,7 +103,7 @@ pub fn statement_supersede(
 
     // ID uniqueness on new.
     {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         if t.get(&new_statement.id.to_bytes())?.is_some() {
             return Err(StatementOpError::AlreadyExists(new_statement.id));
         }
@@ -167,8 +167,8 @@ pub fn statement_supersede(
     old.is_current = 0;
 
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.put_graph_row(wtxn, &old.statement_id_bytes, &old)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.put_graph_row(&old.statement_id_bytes, &old)?;
     }
 
     // Flip the by-subject index for old: current -> non-current.
@@ -409,7 +409,7 @@ mod question_vector_tests {
     }
 
     fn create(db: &mut crate::MetadataDb, statement: &Statement) {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), SessionId::DEFAULT, statement, 1).unwrap();
         wtxn.commit().unwrap();
     }
@@ -449,7 +449,7 @@ mod question_vector_tests {
             wtxn.commit().unwrap();
         }
         let new = fresh_fact(subject, predicate, "new");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let returned =
             statement_supersede(&wtxn, test_scope(), SessionId::DEFAULT, old.id, &new, 2).unwrap();
         wtxn.commit().unwrap();

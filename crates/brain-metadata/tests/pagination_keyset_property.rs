@@ -340,7 +340,7 @@ proptest! {
         // objects → all current, none superseded).
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for (i, (pi, conf)) in rows.iter().enumerate() {
                 let s = fact(subject, preds[*pi], &format!("o{i}"), *conf);
                 let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();
@@ -394,7 +394,7 @@ proptest! {
 
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for (i, conf) in confs.iter().enumerate() {
                 // Distinct subject per row so every Fact stays current.
                 let subj = {
@@ -483,7 +483,7 @@ proptest! {
         // n cumulative Facts, all current.
         let mut created: Vec<StatementId> = Vec::with_capacity(n);
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for i in 0..n {
                 let s = fact(subject, pred, &format!("o{i}"), 0.9);
                 created.push(statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap());
@@ -522,7 +522,7 @@ proptest! {
         match mutation {
             MidMutation::Supersede => {
                 let replacement = fact(subject, pred, "REPLACEMENT", 0.9);
-                let wtxn = db.write_txn().unwrap();
+                let wtxn = db.statement_write_txn().unwrap();
                 let rid = statement_supersede(
                     &wtxn,
                     scope,
@@ -537,7 +537,7 @@ proptest! {
                 expected.insert(rid.to_bytes());
             }
             MidMutation::Tombstone => {
-                let wtxn = db.write_txn().unwrap();
+                let wtxn = db.statement_write_txn().unwrap();
                 statement_tombstone(&wtxn, victim, TombstoneReason::UserRequest, T0).unwrap();
                 wtxn.commit().unwrap();
                 // Tombstoned + uncollected → excluded (include_tombstoned=false).
@@ -811,7 +811,7 @@ proptest! {
         let mut a_ids: Vec<StatementId> = Vec::with_capacity(na);
         let mut b_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for i in 0..na {
                 let s = fact(subj_a, pred, &format!("a{i}"), 0.9);
                 a_ids.push(statement_create(&wtxn, sa, SessionId::DEFAULT, &s, T0).unwrap());
@@ -891,7 +891,7 @@ fn deterministic_walk_reaches_past_the_old_1000_ceiling() {
     let total = 1050usize; // strictly past the former 1000-row window.
     let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         for i in 0..total {
             let s = fact(subject, pred, &format!("o{i}"), 0.9);
             let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();

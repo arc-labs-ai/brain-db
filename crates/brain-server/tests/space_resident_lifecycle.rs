@@ -1230,7 +1230,7 @@ fn seed_claims(
 
     let (namespace, name) = predicate.split_once(':').unwrap();
     let db = fixture.pin(published).open_clean(cache()).unwrap();
-    let txn = db.write_txn().unwrap();
+    let txn = db.statement_write_txn().unwrap();
     let scope = brain_metadata::RowScope::new(
         NamespaceId::from(LOCAL_NAMESPACE),
         published.paths.identity().space(),

@@ -2131,7 +2131,7 @@ mod tests {
         assert!(f.keys.destroy_subject(SUBJECT));
         let old = f.pointer(1).unwrap();
         let id = Fixture::id(1);
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         let erased = crate::entity::erasure::subject_erase_phase1_live_store(
             &wtxn, None, &f.keys, f.scope, SUBJECT,
         )

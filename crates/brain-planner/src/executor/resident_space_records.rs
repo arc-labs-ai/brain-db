@@ -16,6 +16,7 @@ pub use postings::ProcessLexicalAnalyzer;
 #[path = "resident_space_records_tests.rs"]
 mod tests;
 
+use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -608,11 +609,8 @@ impl RecordsPhaseSnapshot<'_> {
         ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
     ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         let frontier = self.frontier()?;
-        let edges = table_len(self.txn, EDGES_TABLE)?;
-        let claims = table_len(
-            self.txn,
-            brain_metadata::tables::statement::STATEMENTS_TABLE,
-        )?;
+        let edges = table_len(self.txn.open_table(EDGES_TABLE))?;
+        let claims = table_len(brain_metadata::space_stats::statement_snapshot(self.txn))?;
         let lexical = match verify_lexical_stamp(self.txn, &ProcessLexicalAnalyzer.stamp()) {
             Ok(()) => LexicalState::Ready,
             Err(LexicalPostingsError::StampAbsent | LexicalPostingsError::StampMismatch { .. }) => {
@@ -651,10 +649,9 @@ impl RecordsPhaseSnapshot<'_> {
 
 /// Entries in `table`; a table this generation never wrote holds none.
 fn table_len<K: redb::Key + 'static, V: redb::Value + 'static>(
-    txn: &redb::ReadTransaction,
-    table: redb::TableDefinition<'_, K, V>,
+    table: Result<redb::ReadOnlyTable<K, V>, redb::TableError>,
 ) -> Result<u64, ResidentSpaceRecordsError> {
-    match txn.open_table(table) {
+    match table {
         Ok(table) => Ok(table.len()?),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
         Err(error) => Err(error.into()),
@@ -901,7 +898,11 @@ impl ResidentSpaceUse {
         &self,
         claim: &SpaceClaim,
     ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
-        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        let txn = self
+            .records
+            .db
+            .statement_write_txn()
+            .map_err(MetadataDbError::from)?;
         Ok(brain_metadata::apply_space_claim_in_txn(&txn, claim, Lsn(1))?.into_receipt())
     }
 
@@ -913,7 +914,11 @@ impl ResidentSpaceUse {
         lsn: Lsn,
         claim: &SpaceClaim,
     ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
-        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        let txn = self
+            .records
+            .db
+            .statement_write_txn()
+            .map_err(MetadataDbError::from)?;
         self.records.pin.require_encode_owner(
             &self.records.db,
             &txn,
@@ -970,9 +975,12 @@ impl ResidentSpaceUse {
         &self,
         active: SpacePlacement,
         map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
-        commit: impl FnOnce(&MetadataDb, redb::WriteTransaction) -> Result<T, E>,
+        commit: impl FnOnce(&MetadataDb, StatementWriteTransaction) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.commit_usage(active, map_error, |txn| commit(&self.records.db, txn))
+        commit(
+            &self.records.db,
+            self.owned_write_txn(active).map_err(map_error)?,
+        )
     }
 
     /// Answers what committing `edit` would answer, and writes nothing. An
@@ -1056,8 +1064,12 @@ impl ResidentSpaceUse {
     fn owned_write_txn(
         &self,
         active: SpacePlacement,
-    ) -> Result<redb::WriteTransaction, ResidentSpaceRecordsError> {
-        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+    ) -> Result<StatementWriteTransaction, ResidentSpaceRecordsError> {
+        let txn = self
+            .records
+            .db
+            .statement_write_txn()
+            .map_err(MetadataDbError::from)?;
         self.records.pin.require_encode_owner(
             &self.records.db,
             &txn,
@@ -1115,7 +1127,11 @@ impl ResidentSpaceUse {
         derivations: &[SpaceDerivation],
         keys: &dyn EntityKeys,
     ) -> Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError> {
-        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        let txn = self
+            .records
+            .db
+            .statement_write_txn()
+            .map_err(MetadataDbError::from)?;
         self.records.pin.require_encode_owner(
             &self.records.db,
             &txn,
@@ -1904,7 +1920,7 @@ fn check_derivation_in(
     keys: &dyn EntityKeys,
 ) -> Result<SpaceDerivationApplied, ResidentSpaceRecordsError> {
     require_derivation_owner(identity, namespace, derivation)?;
-    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let txn = db.statement_write_txn().map_err(MetadataDbError::from)?;
     let applied = brain_metadata::apply_space_derivation_in_txn(&txn, derivation, keys, Lsn(1))?;
     drop(txn);
     Ok(applied)
@@ -1922,7 +1938,7 @@ fn check_derivations_in(
     }
     brain_metadata::check_space_derivations_restarting(
         || {
-            db.write_txn()
+            db.statement_write_txn()
                 .map_err(|error| ResidentSpaceRecordsError::from(MetadataDbError::from(error)))
         },
         derivations,
@@ -1931,7 +1947,7 @@ fn check_derivations_in(
 }
 
 fn commit_derivations_in(
-    txn: redb::WriteTransaction,
+    txn: StatementWriteTransaction,
     identity: SpaceIdentity,
     namespace: NamespaceId,
     derivations: &[SpaceDerivation],
@@ -1969,14 +1985,14 @@ fn check_edit_in(
     keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, ResidentSpaceRecordsError> {
     require_edit_owner(identity, namespace, edit)?;
-    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let txn = db.statement_write_txn().map_err(MetadataDbError::from)?;
     let answer = check_space_edit(&txn, edit, keys)?;
     drop(txn);
     Ok(answer)
 }
 
 fn commit_edit_in(
-    txn: redb::WriteTransaction,
+    txn: StatementWriteTransaction,
     identity: SpaceIdentity,
     namespace: NamespaceId,
     edit: &SpaceEdit,
@@ -2006,14 +2022,14 @@ fn check_schema_in(
     request: &SpaceSchemaRequest,
 ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
     require_schema_owner(identity, namespace, request)?;
-    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let txn = db.statement_write_txn().map_err(MetadataDbError::from)?;
     let outcome = check_space_schema(&txn, request)?;
     drop(txn);
     Ok(outcome)
 }
 
 fn commit_schema_in(
-    txn: redb::WriteTransaction,
+    txn: StatementWriteTransaction,
     identity: SpaceIdentity,
     namespace: NamespaceId,
     request: &SpaceSchemaRequest,

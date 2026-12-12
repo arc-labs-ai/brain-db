@@ -805,7 +805,7 @@ impl RealWriterHandle {
             // safe — nothing interleaves to steal the span.
             let _md_span =
                 tracing::info_span!("brain.metadata.write", phases = write.phases.len()).entered();
-            let wtxn = match store.write_txn() {
+            let wtxn = match store.statement_write_txn() {
                 Ok(w) => w,
                 Err(e) => {
                     record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());

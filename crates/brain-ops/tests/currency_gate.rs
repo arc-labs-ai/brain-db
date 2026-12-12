@@ -28,7 +28,7 @@ mod published_space {
 use brain_metadata::space_edit::{check_space_edit, commit_space_edit};
 use brain_metadata::statement::resolve::{currency_to_byte, tier_byte};
 use brain_metadata::tables::statement::{
-    StatementMetadata, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_SUBJECT_TABLE,
 };
 use brain_ops::{edit_refusal, EditTarget, EditView, NativeSpaceEdit, OpError, RequestCaller};
 use brain_protocol::{
@@ -141,7 +141,7 @@ impl Fixture {
         )
         .unwrap();
         commit_space_claim(
-            self.records.begin_write().unwrap(),
+            brain_metadata::StatementWriteTransaction::begin(&self.records, None).unwrap(),
             &claim,
             Lsn(u64::from(rid)),
         )
@@ -192,12 +192,17 @@ fn edit(fix: &Fixture, body: RequestBody, caller: RequestCaller) -> Result<Respo
     )?;
     let keys = fixture_entity_keys();
     {
-        let txn = fix.records.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&fix.records, None).unwrap();
         let answer = check_space_edit(&txn, &edit, &keys).map_err(edit_refusal)?;
         request.check_answer(&answer)?;
     }
-    let outcome = commit_space_edit(fix.records.begin_write().unwrap(), &edit, &keys, Lsn(100))
-        .map_err(edit_refusal)?;
+    let outcome = commit_space_edit(
+        brain_metadata::StatementWriteTransaction::begin(&fix.records, None).unwrap(),
+        &edit,
+        &keys,
+        Lsn(100),
+    )
+    .map_err(edit_refusal)?;
     let snapshot = fix.records.begin_read().unwrap();
     request.response(
         &edit,
@@ -212,16 +217,16 @@ fn edit(fix: &Fixture, body: RequestBody, caller: RequestCaller) -> Result<Respo
 
 fn read_row(metadata: &Database, id: [u8; 16]) -> StatementMetadata {
     let rtxn = metadata.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let guard = t.get(&id).unwrap().expect("row present");
     guard.value()
 }
 
 fn write_row(metadata: &Database, row: &StatementMetadata) {
-    let wtxn = metadata.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(metadata, None).unwrap();
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-        t.insert(&row.statement_id_bytes, row).unwrap();
+        let mut t = wtxn.open_statement_rows_mut().unwrap();
+        t.put_graph_row(&row.statement_id_bytes, row).unwrap();
     }
     wtxn.commit().unwrap();
 }

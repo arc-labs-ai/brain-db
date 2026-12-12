@@ -423,7 +423,7 @@ mod tests {
             1,
         );
         s.valid_from_unix_nanos = Some(valid_from);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id

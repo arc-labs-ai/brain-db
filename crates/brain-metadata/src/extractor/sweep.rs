@@ -4,7 +4,7 @@
 //! Individual sweepers live in `brain-workers::workers::*` and
 //! call into this module for the metadata-side scan-and-delete.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use redb::{ReadableTable, WriteTransaction};
 
 use brain_core::{StatementId, StatementKind, StatementObject, TombstoneReason};
@@ -20,11 +20,11 @@ use crate::tables::audit::{
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    confidence_bucket, statement_from_metadata, tombstone_reason, StatementMetadata,
-    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    confidence_bucket, statement_from_metadata, tombstone_reason, OpenStatementRows,
+    StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
     STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
     STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 
 /// Shared summary returned by every sweeper.
@@ -45,7 +45,7 @@ pub struct SweepSummary {
 /// `retention_seconds == 0` means "disabled" — the caller is
 /// expected to short-circuit before invoking, but we double-check.
 pub fn sweep_superseded_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     retention_seconds: u64,
     now_unix_nanos: u64,
     batch_cap: usize,
@@ -76,7 +76,7 @@ pub fn sweep_superseded_statements(
     // the user's intent (the row is "valid until X"; sweep when
     // retention past X expires).
     let victims: Vec<[u8; 16]> = {
-        let table = wtxn.open_table(STATEMENTS_TABLE)?;
+        let table = wtxn.open_statement_rows()?;
         let mut out = Vec::new();
         for entry in table.iter()? {
             let (_, v) = entry?;
@@ -116,7 +116,7 @@ pub fn sweep_superseded_statements(
     // here would orphan all of those secondary rows.
     for key in &victims {
         let row = {
-            let t = wtxn.open_table(STATEMENTS_TABLE)?;
+            let t = wtxn.open_statement_rows()?;
             let guard = t.get(key)?;
             guard.map(|g| g.value())
         };
@@ -181,7 +181,7 @@ pub fn sweep_superseded_statements(
 /// `entity_resolution_audit` (that table is the entity-resolution log and
 /// has no statement-lifecycle discriminator).
 pub fn reclaim_retracted_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     grace_nanos: u64,
     now_unix_nanos: u64,
     batch_cap: usize,
@@ -195,7 +195,7 @@ pub fn reclaim_retracted_statements(
 
     // Phase 1: collect victim ids under an immutable scan.
     let victims: Vec<[u8; 16]> = {
-        let table = wtxn.open_table(STATEMENTS_TABLE)?;
+        let table = wtxn.open_statement_rows()?;
         let mut out = Vec::new();
         for entry in table.iter()? {
             let (_, v) = entry?;
@@ -220,7 +220,7 @@ pub fn reclaim_retracted_statements(
     // Phase 2: re-check + delete each id in the same write txn.
     for key in &victims {
         let row = {
-            let t = wtxn.open_table(STATEMENTS_TABLE)?;
+            let t = wtxn.open_statement_rows()?;
             let guard = t.get(key)?;
             guard.map(|g| g.value())
         };
@@ -261,7 +261,7 @@ fn retention_anchor(row: &StatementMetadata) -> u64 {
 /// so this is a no-op until a schema declares `retention`. `dry_run` counts
 /// without mutating.
 pub fn sweep_expired_by_retention(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     now_unix_nanos: u64,
     batch_cap: usize,
     dry_run: bool,
@@ -270,7 +270,7 @@ pub fn sweep_expired_by_retention(
     let mut summary = SweepSummary::default();
 
     let victims: Vec<[u8; 16]> = {
-        let stmts = wtxn.open_table(STATEMENTS_TABLE)?;
+        let stmts = wtxn.open_statement_rows()?;
         let preds = wtxn.open_table(PREDICATES_TABLE)?;
         let mut retention_cache: HashMap<u32, u64> = HashMap::new();
         let mut out = Vec::new();
@@ -354,7 +354,10 @@ fn is_reclaimable(row: &StatementMetadata, cutoff_ns: u64) -> bool {
 /// Remove one retracted row from `STATEMENTS_TABLE`, its secondary indexes,
 /// including the session index, evidence tables, and the statement
 /// question-vector table, honouring the dense-chain invariant for mid-chain rows.
-fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), StatementOpError> {
+fn reclaim_one(
+    wtxn: &StatementWriteTransaction,
+    row: &StatementMetadata,
+) -> Result<(), StatementOpError> {
     let id_bytes = row.statement_id_bytes;
     // Strip the SAME scoped index keys the row was written under.
     let ns = row.namespace_id;
@@ -362,8 +365,8 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
 
     // 1. Primary row.
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.remove_graph_row(wtxn, &id_bytes)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.remove_graph_row(&id_bytes)?;
     }
 
     // 2. by_subject — only for resolved-entity subjects. Tombstoning
@@ -642,7 +645,7 @@ pub fn scan_stale_statements(
     batch_cap: usize,
 ) -> Result<SweepSummary, StatementOpError> {
     let mut summary = SweepSummary::default();
-    let table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let table = rtxn.open_statement_rows()?;
     for entry in table.iter()? {
         let (_, v) = entry?;
         let row = v.value();
@@ -797,10 +800,10 @@ mod reclaim_tests {
         let obj = make_entity(db, &format!("obj-{pred}"));
         let p = intern_fact(db, pred, false);
         let s = fresh_fact(subj, p, obj);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_retract(&wtxn, s.id, TombstoneReason::Retract, T0).unwrap();
         wtxn.commit().unwrap();
         s.id
@@ -829,7 +832,7 @@ mod reclaim_tests {
         let id = create_and_retract(&mut db, "p_grace");
         // now is exactly at the cutoff boundary minus 1ns → not elapsed.
         let now = T0 + GRACE - 1;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 0);
@@ -842,7 +845,7 @@ mod reclaim_tests {
         let (_d, mut db) = open_db();
         let id = create_and_retract(&mut db, "p_elapsed");
         let now = T0 + GRACE;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 1);
@@ -871,7 +874,7 @@ mod reclaim_tests {
             .unwrap();
         wtxn.commit().unwrap();
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, T0 + GRACE, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 1, "the statement row is physically gone");
@@ -904,7 +907,7 @@ mod reclaim_tests {
         let obj = make_entity(db, &format!("obj-{tag}"));
         let p = intern_fact_with_retention(db, tag, ttl_secs);
         let s = fresh_fact(subj, p, obj);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
         s.id
@@ -916,7 +919,7 @@ mod reclaim_tests {
         let id = live_fact(&mut db, "ret_keep", TEN_DAYS_SECS);
         // 5 days < 10-day TTL → not expired.
         let now = T0 + 5 * DAY_NS;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let s = sweep_expired_by_retention(&wtxn, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(s.deleted, 0, "within TTL, nothing is tombstoned");
@@ -930,20 +933,20 @@ mod reclaim_tests {
         let id = live_fact(&mut db, "ret_exp", TEN_DAYS_SECS);
         // 11 days > 10-day TTL → expired: the sweep soft-tombstones it.
         let expire_at = T0 + 11 * DAY_NS;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let s = sweep_expired_by_retention(&wtxn, expire_at, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(s.deleted, 1, "past TTL, the live statement is tombstoned");
 
         // A second sweep is idempotent — the row is already tombstoned.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let again = sweep_expired_by_retention(&wtxn, expire_at, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(again.deleted, 0, "already-tombstoned rows are not re-swept");
 
         // The retention tombstone rides the standard grace → hard-reclaim path.
         let reclaim_at = expire_at + GRACE;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let r = reclaim_retracted_statements(&wtxn, GRACE, reclaim_at, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(r.deleted, 1, "RetentionExpired row is reclaimed past grace");
@@ -957,7 +960,7 @@ mod reclaim_tests {
         // TTL 0 = no policy (the default).
         let id = live_fact(&mut db, "ret_none", 0);
         let now = T0 + 100 * DAY_NS;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let s = sweep_expired_by_retention(&wtxn, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(s.deleted, 0, "a predicate without retention is never swept");
@@ -972,15 +975,15 @@ mod reclaim_tests {
         let obj = make_entity(&mut db, "obj-tomb");
         let p = intern_fact(&mut db, "p_tomb", false);
         let s = fresh_fact(subj, p, obj);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(&wtxn, s.id, TombstoneReason::UserRequest, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + GRACE * 10;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 0);
@@ -997,16 +1000,16 @@ mod reclaim_tests {
         let p = intern_fact(&mut db, "p_sup", true);
         let f1 = fresh_fact(subj, p, o1);
         let f2 = fresh_fact(subj, p, o2);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         // f2 auto-supersedes f1 (stateful predicate).
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + GRACE * 10;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 0);
@@ -1021,7 +1024,7 @@ mod reclaim_tests {
         let (_d, mut db) = open_db();
         let id = create_and_retract(&mut db, "p_dry");
         let now = T0 + GRACE;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 256, true).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.dry_run_would_delete, 1);
@@ -1040,7 +1043,7 @@ mod reclaim_tests {
         create_and_retract(&mut db, "p_cap_b");
         create_and_retract(&mut db, "p_cap_c");
         let now = T0 + GRACE;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 2, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 2, "batch cap of 2 limits the delete count");
@@ -1052,7 +1055,7 @@ mod reclaim_tests {
         let subj = make_entity(&mut db, "subj-tables");
         let obj = make_entity(&mut db, "obj-tables");
         let p = intern_fact(&mut db, "p_tables", false);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
             MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0),
@@ -1070,19 +1073,19 @@ mod reclaim_tests {
 
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_retract(&wtxn, s.id, TombstoneReason::Retract, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + GRACE;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         reclaim_retracted_statements(&wtxn, GRACE, now, 256, false).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let sc = test_scope();
         // Primary gone.
-        let prim = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let prim = rtxn.open_statement_rows().unwrap();
         assert!(prim.get(&s.id.to_bytes()).unwrap().is_none());
         // by_subject (both bits) gone — range over each prefix is empty.
         let bys = rtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE).unwrap();
@@ -1162,10 +1165,10 @@ mod reclaim_tests {
         f1.valid_from_unix_nanos = Some(T0);
         let mut f2 = fresh_fact(subj, p, o2);
         f2.valid_from_unix_nanos = Some(T0 + 1);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(
             &wtxn,
             test_scope(),
@@ -1183,13 +1186,13 @@ mod reclaim_tests {
         };
 
         // Retract both members.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_retract(&wtxn, f1.id, TombstoneReason::Retract, T0).unwrap();
         statement_retract(&wtxn, f2.id, TombstoneReason::Retract, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + GRACE;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, now, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 2);
@@ -1232,7 +1235,7 @@ mod reclaim_tests {
     fn disabled_grace_is_noop() {
         let (_d, mut db) = open_db();
         let id = create_and_retract(&mut db, "p_disabled");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, 0, T0 + GRACE * 100, 256, false).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.deleted, 0);
@@ -1393,7 +1396,7 @@ mod supersession_sweep_tests {
         let o1 = make_entity(&mut db, "o1-sweep");
         let o2 = make_entity(&mut db, "o2-sweep");
         let p = intern_stateful_fact(&mut db, "p_sweep");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
             MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0),
@@ -1408,14 +1411,14 @@ mod supersession_sweep_tests {
 
         statement_create(&wtxn, test_scope(), SESSION, &f1, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), SESSION, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         // Sweep past retention: cutoff = now - retention = T0, so f1's
         // valid_to (T0) qualifies.
         let now = T0 + RETENTION_NS;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             sweep_superseded_statements(&wtxn, RETENTION_SECONDS, now, 256, false).unwrap();
         wtxn.commit().unwrap();
@@ -1533,7 +1536,7 @@ mod supersession_sweep_tests {
         let o1 = make_entity(&mut db, "o1-noop");
         let o2 = make_entity(&mut db, "o2-noop");
         let p = intern_stateful_fact(&mut db, "p_noop");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
             MemoryId::pack(9, brain_core::SessionId::DEFAULT.into(), 0),
@@ -1542,11 +1545,11 @@ mod supersession_sweep_tests {
         let f2 = fact_with_evidence(subj, p, o2, mem);
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             sweep_superseded_statements(&wtxn, 0, T0 + RETENTION_NS * 100, 256, false).unwrap();
         wtxn.commit().unwrap();
@@ -1564,7 +1567,7 @@ mod supersession_sweep_tests {
         let o1 = make_entity(&mut db, "o1-dry");
         let o2 = make_entity(&mut db, "o2-dry");
         let p = intern_stateful_fact(&mut db, "p_dry");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
             MemoryId::pack(11, brain_core::SessionId::DEFAULT.into(), 0),
@@ -1577,12 +1580,12 @@ mod supersession_sweep_tests {
         f2.valid_from_unix_nanos = Some(T0);
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + RETENTION_NS;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             sweep_superseded_statements(&wtxn, RETENTION_SECONDS, now, 256, true).unwrap();
         wtxn.commit().unwrap();

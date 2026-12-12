@@ -51,7 +51,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::{aggregate_confidence, ConfidenceConfig, EvidenceEntry, StatementKind};
 use brain_core::{EvidenceOverflowId, StatementId};
 use brain_metadata::statement::{evidence_overflow_load, rekey_predicate_index};
-use brain_metadata::tables::statement::{EvidenceEntryRow, StatementMetadata, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{EvidenceEntryRow, OpenStatementRows, StatementMetadata};
 use brain_ops::ConfidenceSweepMetrics;
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::SharedMetadataDb;
@@ -380,7 +380,7 @@ impl ConfidenceSweepWorker {
             .read_txn()
             .map_err(|e| WorkerError::Internal(format!("confidence sweep rtxn: {e}")))?;
         let table = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| WorkerError::Internal(format!("open STATEMENTS: {e}")))?;
 
         let mut out: Vec<Candidate> = Vec::new();
@@ -460,7 +460,7 @@ impl ConfidenceSweepWorker {
         updates: &[PendingUpdate],
     ) -> Result<(), WorkerError> {
         let wtxn = metadata
-            .write_txn()
+            .statement_write_txn()
             .map_err(|e| WorkerError::Internal(format!("confidence sweep wtxn: {e}")))?;
         // Bucket re-keys deferred until the STATEMENTS handle drops — the
         // shared `rekey_predicate_index` opens STATEMENTS_BY_PREDICATE
@@ -473,7 +473,7 @@ impl ConfidenceSweepWorker {
             Vec::new();
         {
             let mut s_table = wtxn
-                .open_table(STATEMENTS_TABLE)
+                .open_statement_rows_mut()
                 .map_err(|e| WorkerError::Internal(format!("open STATEMENTS (w): {e}")))?;
             for u in updates {
                 let key = u.id.to_bytes();
@@ -496,7 +496,7 @@ impl ConfidenceSweepWorker {
                     brain_metadata::RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes);
                 meta.confidence = u.new_confidence;
                 s_table
-                    .insert(key, meta)
+                    .put_graph_row(&key, &meta)
                     .map_err(|e| WorkerError::Internal(format!("insert STATEMENTS: {e}")))?;
                 rekey_moves.push((
                     row_scope,
@@ -923,7 +923,7 @@ mod tests {
         evidence_age_offset_ns: u64,
         kind: StatementKind,
     ) -> StatementId {
-        let wtxn = metadata.write_txn().unwrap();
+        let wtxn = metadata.statement_write_txn().unwrap();
 
         let subj = EntityId::new();
         let obj = EntityId::new();
@@ -1382,7 +1382,7 @@ mod tests {
         let extracted_at = now.saturating_sub(age_ns);
 
         let stmt_id = {
-            let wtxn = fx.metadata.write_txn().unwrap();
+            let wtxn = fx.metadata.statement_write_txn().unwrap();
             let subj = EntityId::new();
             let obj = EntityId::new();
             entity_put_named(

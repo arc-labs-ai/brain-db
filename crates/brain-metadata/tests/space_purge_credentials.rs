@@ -110,7 +110,7 @@ mod tests {
         }
 
         fn purge(&mut self, space: [u8; 16]) -> SpacePurgeReport {
-            let wtxn = self.metadata.write_txn().unwrap();
+            let wtxn = self.metadata.statement_write_txn().unwrap();
             let report = space_purge(
                 &wtxn,
                 None,
@@ -195,7 +195,7 @@ mod tests {
             "sk-space",
         );
 
-        let wtxn = store.metadata.write_txn().unwrap();
+        let wtxn = store.metadata.statement_write_txn().unwrap();
         let result = space_purge(
             &wtxn,
             None,

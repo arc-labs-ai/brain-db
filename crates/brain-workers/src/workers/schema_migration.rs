@@ -319,7 +319,7 @@ impl SchemaMigrationWorker {
             // sweep collapses to "+2 flagged / 0 cleared") and ran two extra
             // full-table scans on top of the sweep's own scan.
             let wtxn = metadata
-                .write_txn()
+                .statement_write_txn()
                 .map_err(|e| WorkerError::Internal(format!("flag_sweep wtxn: {e}")))?;
             let stats = sweep_and_count(&wtxn, &job.namespace, &active)?;
             wtxn.commit()
@@ -389,13 +389,15 @@ fn memory_text_for_reextraction(
 /// full-table scans. Here the scan that computes the updates is the same
 /// one that produces the counts.
 fn sweep_and_count(
-    wtxn: &redb::WriteTransaction,
+    wtxn: &brain_metadata::StatementWriteTransaction,
     namespace: &str,
     active_predicate_ids: &std::collections::HashSet<brain_core::PredicateId>,
 ) -> Result<SweepStats, WorkerError> {
     use brain_core::PredicateId;
     use brain_metadata::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
-    use brain_metadata::tables::statement::{statement_flags, StatementMetadata, STATEMENTS_TABLE};
+    use brain_metadata::tables::statement::{
+        statement_flags, OpenStatementRows, StatementMetadata,
+    };
     use redb::ReadableTable;
     use std::collections::HashSet;
 
@@ -432,7 +434,7 @@ fn sweep_and_count(
     let mut seen_memories: HashSet<[u8; 16]> = HashSet::new();
     let updates: Vec<([u8; 16], StatementMetadata)> = {
         let t = wtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| WorkerError::Internal(format!("flag_sweep stmts open: {e}")))?;
         let mut out = Vec::new();
         for entry in t
@@ -477,10 +479,10 @@ fn sweep_and_count(
 
     {
         let mut t = wtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows_mut()
             .map_err(|e| WorkerError::Internal(format!("flag_sweep stmts open-w: {e}")))?;
         for (k, row) in updates {
-            t.insert(&k, &row)
+            t.put_graph_row(&k, &row)
                 .map_err(|e| WorkerError::Internal(format!("flag_sweep stmts insert: {e}")))?;
         }
     }
@@ -534,7 +536,7 @@ mod tests {
     use brain_metadata::schema::store::schema_upload;
     use brain_metadata::statement::statement_create;
     use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-    use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
+    use brain_metadata::tables::statement::{statement_flags, OpenStatementRows};
 
     use brain_ops::RealWriterHandle;
     use brain_planner::{SharedMetadataDb, WriterHandle};
@@ -687,7 +689,7 @@ mod tests {
         namespace: &str,
         predicate_name: &str,
     ) -> (StatementId, PredicateId) {
-        let wtxn = metadata.write_txn().unwrap();
+        let wtxn = metadata.statement_write_txn().unwrap();
         let pid =
             predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW)
                 .unwrap();
@@ -734,7 +736,7 @@ mod tests {
 
     fn statement_has_outside_flag(metadata: &SharedMetadataDb, sid: StatementId) -> bool {
         let rtxn = metadata.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&sid.to_bytes()).unwrap().unwrap().value();
         row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA)
     }

@@ -124,7 +124,7 @@ fn contest_the_cell(
 ) -> (StatementId, StatementId) {
     let first = claim(StatementId::new(), subject, predicate, values.0, 1);
     let second = claim(StatementId::new(), subject, predicate, values.1, 2);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     statement_create(&wtxn, scope(), SessionId::DEFAULT, &first, at).unwrap();
     statement_create(&wtxn, scope(), SessionId::DEFAULT, &second, at + 1).unwrap();
     wtxn.commit().unwrap();
@@ -206,7 +206,7 @@ fn merge_re_keys_the_contest_so_the_survivors_cell_reads_contested() {
     assert_eq!(before.outcome, contradiction_outcome::PENDING);
 
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         merge_entity(
             &wtxn,
             survivor,
@@ -296,7 +296,7 @@ fn both_sides_contesting_produce_one_contest_after_the_merge() {
     assert_ne!(survivor_before.audit_id_bytes, merged_before.audit_id_bytes);
 
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         merge_entity(
             &wtxn,
             survivor,
@@ -364,7 +364,7 @@ fn unmerge_returns_each_contest_to_the_cell_it_came_from() {
     let merged_before = contest_row(&db, merged, predicate).unwrap();
 
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         merge_entity(
             &wtxn,
             survivor,
@@ -379,7 +379,7 @@ fn unmerge_returns_each_contest_to_the_cell_it_came_from() {
         wtxn.commit().unwrap();
     }
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         unmerge_entity(&wtxn, merged, MergeActor::System, T0 + 200).unwrap();
         wtxn.commit().unwrap();
     }
@@ -429,7 +429,7 @@ fn the_merge_audit_id_survives_a_replay() {
         let (dir, db) = open_db();
         put_entity(&db, survivor, "acme");
         put_entity(&db, merged, "acme holdings");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let outcome = merge_entity(
             &wtxn,
             survivor,

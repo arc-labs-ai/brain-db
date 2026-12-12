@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
@@ -334,9 +335,7 @@ fn claim_records(shard: &std::path::Path) -> Vec<brain_storage::wal::payload::Sp
 fn claim_rows(records_path: &std::path::Path) -> Vec<[u8; 16]> {
     let db = brain_metadata::MetadataDb::open(records_path).expect("open exact records store");
     let txn = db.read_txn().expect("begin exact records read");
-    let table = txn
-        .open_table(brain_metadata::tables::statement::STATEMENTS_TABLE)
-        .expect("open statements table");
+    let table = txn.open_statement_rows().expect("open statements table");
     assert_eq!(
         txn.open_table(brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE)
             .expect("open evidence index")

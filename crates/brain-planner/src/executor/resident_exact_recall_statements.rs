@@ -8,6 +8,7 @@ use brain_metadata::tables::entity_mention::{
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use brain_metadata::tables::statement::decode_object;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_protocol::MatchedStatement;
 
 use super::*;
@@ -340,7 +341,7 @@ where
         return Ok(result);
     }
     let txn = read.snapshot.txn;
-    let statements = txn.open_table(STATEMENTS_TABLE).map_err(index_error)?;
+    let statements = txn.open_statement_rows().map_err(index_error)?;
     let mentions = MentionReads::open(txn)?;
     let mut seen = HashSet::new();
     for candidate in candidates.into_iter().take(top_k) {

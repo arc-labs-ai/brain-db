@@ -1,7 +1,7 @@
 //! Slot reclamation removes a memory's metadata, payloads, indexes, and pointer.
 //! Sealed frame bytes remain until compaction. Erasure relies on key destruction.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::{EdgeKindRef, MemoryId, NodeRef};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::ReclaimPayload;
@@ -22,7 +22,7 @@ use crate::tables::memory::{memory_scope_index_remove, MEMORIES_TABLE};
 use crate::tables::memory_payload;
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
-use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
+use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
@@ -41,7 +41,7 @@ impl MetadataDb {
     pub fn apply_reclaim(&self, lsn: u64, p: &ReclaimPayload) -> Result<(), MetadataSinkError> {
         p.validate()
             .map_err(|reason| MetadataSinkError::Corruption(reason.into()))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             // O(1) delete: `ReclaimPayload.memory_id` carries the row's
             // primary key directly, so no scan is needed. The row names the
@@ -155,7 +155,7 @@ fn purge_adjacent_edges(
 /// exhausted evidence tombstones the claim, and the evidence index agrees.
 /// Cross-scope hits leave the foreign statement and its index entry untouched.
 fn strip_evidence_rows(
-    wtxn: &redb::WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     namespace_id: u32,
     space_id_bytes: [u8; 16],
     id: MemoryId,
@@ -179,7 +179,7 @@ fn strip_evidence_rows(
     let mut evidence_effects = Vec::new();
     let mut evidence_to_remove = Vec::new();
     {
-        let mut statements = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
+        let mut statements = wtxn.open_statement_rows_mut().map_err(transient)?;
         for statement_id in &victims {
             let row = statements
                 .get(statement_id)
@@ -211,7 +211,7 @@ fn strip_evidence_rows(
                         DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
                     ));
                     statements
-                        .put_graph_row(wtxn, statement_id, &row)
+                        .put_graph_row(statement_id, &row)
                         .map_err(transient)?;
                 }
             }
@@ -264,6 +264,7 @@ mod tests {
     use crate::tables::forget_undo::{outcome, record_kind, ForgetUndoRecord};
     use crate::tables::memory::MEMORIES_BY_SCOPE_TABLE;
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use crate::tables::statement::OpenStatementRows;
     use crate::tables::statement::{
         confidence_bucket, evidence_overflow_key, statement_from_metadata, EvidenceEntryRow,
         StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
@@ -396,7 +397,7 @@ mod tests {
     fn seed_evidence_claim(db: &MetadataDb, entries: Vec<EvidenceEntry>) -> StatementMetadata {
         let scope = RowScope::from_bytes(1, aid(1).into());
         let subject = mid(1_000, 1);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         test_support::write_memory(&wtxn, scope, subject).unwrap();
         for entry in &entries {
             test_support::write_memory(&wtxn, scope, entry.memory_id).unwrap();
@@ -425,7 +426,7 @@ mod tests {
         );
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
-        let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let statements = rtxn.open_statement_rows().unwrap();
         let row = statements.get(&claim.id.to_bytes()).unwrap().unwrap();
         row.value()
     }
@@ -460,7 +461,7 @@ mod tests {
 
         let after_first = {
             let rtxn = db.read_txn().unwrap();
-            let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let statements = rtxn.open_statement_rows().unwrap();
             let overflow = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
             let mut rows = Vec::new();
             let mut expected_index = BTreeSet::new();
@@ -583,7 +584,7 @@ mod tests {
         reclaim(&db, 1, victim);
 
         let rtxn = db.read_txn().unwrap();
-        let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let statements = rtxn.open_statement_rows().unwrap();
         for before in after_first {
             let after = statements
                 .get(&before.statement_id_bytes)
@@ -629,10 +630,10 @@ mod tests {
                     row.statement_id_bytes = [0; 16];
                     row.namespace_id = scope.namespace_id;
                     row.space_id_bytes = scope.space_id_bytes;
-                    let wtxn = db.write_txn().unwrap();
-                    wtxn.open_table(STATEMENTS_TABLE)
+                    let wtxn = db.statement_write_txn().unwrap();
+                    wtxn.open_statement_rows_mut()
                         .unwrap()
-                        .insert(&row.statement_id_bytes, &row)
+                        .put_graph_row(&row.statement_id_bytes, &row)
                         .unwrap();
                     wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)
                         .unwrap()
@@ -652,7 +653,7 @@ mod tests {
 
                 let ((), events) = log_capture::capture(|| reclaim(&db, 1, victim));
                 let rtxn = db.read_txn().unwrap();
-                let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+                let statements = rtxn.open_statement_rows().unwrap();
                 let index = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
                 if let Some(foreign) = foreign {
                     assert_eq!(
@@ -803,7 +804,7 @@ mod tests {
         db.apply(1, TS + 1_000_000_000, &payload).unwrap();
         let after = {
             let rtxn = db.read_txn().unwrap();
-            let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let table = rtxn.open_statement_rows().unwrap();
             let guard = table.get(&before.statement_id_bytes).unwrap().unwrap();
             guard.value()
         };
@@ -814,7 +815,7 @@ mod tests {
         assert_eq!(after.confidence, 0.0);
         db.apply(1, TS + 2_000_000_000, &payload).unwrap();
         let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let table = rtxn.open_statement_rows().unwrap();
         assert_eq!(
             table
                 .get(&before.statement_id_bytes)

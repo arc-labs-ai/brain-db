@@ -33,6 +33,7 @@
 //! themselves and, for a soft FORGET, the undo log.
 
 use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
     INLINE_EVIDENCE_CAP,
@@ -54,8 +55,8 @@ use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABL
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     evidence_overflow_key, tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow,
-    EvidenceOverflow, StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_TABLE,
+    EvidenceOverflow, OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
+    STATEMENTS_BY_EVIDENCE_TABLE,
 };
 
 /// Confidence threshold below which a statement that loses its only
@@ -131,7 +132,7 @@ pub struct CascadeSummary {
 /// `confidence_threshold` is zero; otherwise it is tombstoned with
 /// reason `SourceMemoryForgotten`.
 pub fn cascade_forget_to_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     memory_id: MemoryId,
     confidence_threshold: f32,
     batch_cap: usize,
@@ -148,7 +149,7 @@ pub fn cascade_forget_to_statements(
     // the same pass avoids re-scanning the statements table.
     let mut affected: Vec<AffectedStatement> = Vec::new();
     {
-        let table = wtxn.open_table(STATEMENTS_TABLE)?;
+        let table = wtxn.open_statement_rows()?;
         for entry in table.iter()? {
             let (_, v) = entry?;
             let row = v.value();
@@ -180,7 +181,7 @@ pub fn cascade_forget_to_statements(
 /// statements that cite the memory. `scanned` counts the index rows read.
 /// The outcomes per statement are those of [`cascade_forget_to_statements`].
 pub fn cascade_forget_to_cited_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     memory_id: MemoryId,
     confidence_threshold: f32,
@@ -212,7 +213,7 @@ pub fn cascade_forget_to_cited_statements(
     }
     let mut affected: Vec<AffectedStatement> = Vec::with_capacity(citing.len());
     {
-        let table = wtxn.open_table(STATEMENTS_TABLE)?;
+        let table = wtxn.open_statement_rows()?;
         for statement_id in citing {
             let Some(row) = table.get(&statement_id)?.map(|guard| guard.value()) else {
                 continue;
@@ -304,7 +305,7 @@ fn affected_statement(
 /// entry, re-score, journal the undo record of a soft FORGET, and tombstone
 /// every statement whose evidence is gone.
 fn cascade_affected_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     affected: Vec<AffectedStatement>,
     memory_bytes: [u8; 16],
     confidence_threshold: f32,
@@ -317,7 +318,7 @@ fn cascade_affected_statements(
     let mut evidence_effects = Vec::new();
     let mut overflow_reclaim: Vec<(RowScope, EvidenceOverflowId)> = Vec::new();
     {
-        let mut table = wtxn.open_table(STATEMENTS_TABLE)?;
+        let mut table = wtxn.open_statement_rows_mut()?;
         let mut overflow_table = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
         // Reverse evidence index. Every affected statement had the
         // forgotten memory in its evidence list, so it owns a
@@ -367,7 +368,7 @@ fn cascade_affected_statements(
             if remaining.is_empty() {
                 row.evidence_inline.clear();
                 row.evidence_overflow_id_bytes = None;
-                table.put_graph_row(wtxn, &row.statement_id_bytes, &row)?;
+                table.put_graph_row(&row.statement_id_bytes, &row)?;
                 if let Some(oid) = prior_overflow_id {
                     overflow_reclaim.push((scope, oid));
                 }
@@ -408,7 +409,7 @@ fn cascade_affected_statements(
                 row.evidence_overflow_id_bytes = Some(oid.to_bytes());
             }
 
-            table.put_graph_row(wtxn, &row.statement_id_bytes, &row)?;
+            table.put_graph_row(&row.statement_id_bytes, &row)?;
             write_statement_undo(
                 wtxn,
                 undo,
@@ -875,7 +876,7 @@ pub enum CascadeRevertError {
 /// referenced memory drains across successive worker cycles, and because
 /// each consumed row is deleted in-txn, a re-run resumes cleanly.
 pub fn cascade_revert_forget(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     memory_id: MemoryId,
     now_unix_nanos: u64,
@@ -927,14 +928,14 @@ pub fn cascade_revert_forget(
 /// Restore one statement from an undo record. See
 /// [`cascade_revert_forget`] for the step-by-step contract.
 fn revert_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     dep_bytes: [u8; 16],
     rec: &ForgetUndoRecord,
     now_unix_nanos: u64,
     summary: &mut RevertSummary,
 ) -> Result<(), CascadeRevertError> {
     let row_opt = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let guard = t.get(&dep_bytes)?;
         guard.map(|g| g.value())
     };
@@ -1049,8 +1050,8 @@ fn revert_statement(
     }
 
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.put_graph_row(wtxn, &dep_bytes, &row)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.put_graph_row(&dep_bytes, &row)?;
     }
 
     if untomb {
@@ -1527,7 +1528,7 @@ mod edge_cascade_tests {
         assert_eq!(summary.relations_tombstoned, 1);
 
         // Revert.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let rsummary = cascade_revert_forget(&wtxn, test_scope(), mem, NOW + 2, 256).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(rsummary.relations_reverted, 1);
@@ -1563,7 +1564,7 @@ mod statement_cascade_overflow_tests {
     use crate::statement::statement_create;
     use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::statement::{
-        StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+        OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
     };
     use crate::MetadataDb;
     use brain_core::{
@@ -1693,7 +1694,7 @@ mod statement_cascade_overflow_tests {
             NOW,
             1,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
@@ -1707,7 +1708,7 @@ mod statement_cascade_overflow_tests {
 
     fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let guard = t.get(&id.to_bytes()).unwrap().unwrap();
         guard.value()
     }
@@ -1725,7 +1726,7 @@ mod statement_cascade_overflow_tests {
         let stmt = make_statement(&mut db, subj, pred, ev);
 
         // Forget the first memory — leaves 8 surviving, fits inline.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
@@ -1748,7 +1749,7 @@ mod statement_cascade_overflow_tests {
         let ev = pack_ids_for_test(&mut db, memory_ids.clone());
         let stmt = make_statement(&mut db, subj, pred, ev);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         cascade_forget_to_statements(&wtxn, memory_ids[3], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
 
@@ -1779,7 +1780,7 @@ mod statement_cascade_overflow_tests {
 
         // Forget all 9 in sequence; the last call should tombstone.
         for mid in &memory_ids {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             cascade_forget_to_statements(&wtxn, *mid, 0.2, 100, NOW + 1, None).unwrap();
             wtxn.commit().unwrap();
         }
@@ -1814,7 +1815,7 @@ mod statement_cascade_overflow_tests {
         let other_ev = pack_ids_for_test(&mut db, ids(3)[2..].to_vec());
         let retracted = make_statement(&mut db, subj, other_pred, other_ev);
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             crate::statement::statement_retract(
                 &wtxn,
                 retracted,
@@ -1825,7 +1826,7 @@ mod statement_cascade_overflow_tests {
             wtxn.commit().unwrap();
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 2, None).unwrap();
         wtxn.commit().unwrap();
 
@@ -1881,7 +1882,7 @@ mod statement_cascade_overflow_tests {
                 NOW,
                 1,
             );
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             crate::statement::statement_supersede(
                 &wtxn,
                 test_scope(),
@@ -1894,7 +1895,7 @@ mod statement_cascade_overflow_tests {
             wtxn.commit().unwrap();
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 2, None).unwrap();
         wtxn.commit().unwrap();
 
@@ -1943,7 +1944,7 @@ mod statement_cascade_overflow_tests {
         assert!(evidence_row_present(&db, memory_ids[0], stmt));
         assert!(evidence_row_present(&db, memory_ids[1], stmt));
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
@@ -1968,7 +1969,7 @@ mod statement_cascade_overflow_tests {
         let stmt = make_statement(&mut db, subj, pred, ev);
         assert!(evidence_row_present(&db, memory_ids[0], stmt));
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
@@ -1993,7 +1994,7 @@ mod statement_cascade_overflow_tests {
             assert!(evidence_row_present(&db, *mid, stmt));
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         cascade_forget_to_statements(&wtxn, memory_ids[4], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
 
@@ -2020,7 +2021,7 @@ mod statement_cascade_overflow_tests {
         let stmt = make_statement(&mut db, subj, pred, ev);
         let before = statement_row(&db, stmt).confidence;
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[7], 0.05, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
@@ -2059,7 +2060,7 @@ mod statement_cascade_overflow_tests {
         let ev = pack_ids_for_test(&mut db, memory_ids.clone());
         let stmt = make_statement(&mut db, subj, pred, ev);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, soft_undo())
                 .unwrap();
@@ -2068,7 +2069,7 @@ mod statement_cascade_overflow_tests {
         assert!(!evidence_row_present(&db, memory_ids[0], stmt));
         assert_eq!(statement_row(&db, stmt).evidence_inline.len(), 1);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let rsummary =
             cascade_revert_forget(&wtxn, test_scope(), memory_ids[0], NOW + 2, 256).unwrap();
         wtxn.commit().unwrap();
@@ -2094,24 +2095,24 @@ mod statement_cascade_overflow_tests {
         let stmt = make_statement(&mut db, subj, pred, ev);
 
         // Soft FORGET tombstones it with SourceMemoryForgotten + undo.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         cascade_forget_to_statements(&wtxn, m, 0.2, 100, NOW + 1, soft_undo()).unwrap();
         wtxn.commit().unwrap();
 
         // Rewrite the reason to UserRequest — simulating a row the operator
         // deleted for a different reason after the FORGET.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut row = t.get(&stmt.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut row = t.get(stmt.to_bytes()).unwrap().unwrap().value();
                 row.tombstone_reason = stmt_tombstone_reason::USER_REQUEST;
-                t.insert(&stmt.to_bytes(), &row).unwrap();
+                t.put_graph_row(&stmt.to_bytes(), &row).unwrap();
             }
             wtxn.commit().unwrap();
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let rsummary = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 2, 256).unwrap();
         wtxn.commit().unwrap();
         // Evidence restored, but the tombstone is respected.
@@ -2146,28 +2147,28 @@ mod statement_cascade_overflow_tests {
             make_statement(&mut db, subj, pred, ev)
         };
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let fsummary =
             cascade_forget_to_statements(&wtxn, m, 0.2, 100, NOW + 1, soft_undo()).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(fsummary.tombstoned_statement_ids.len(), 3);
 
         // Revert only two per batch.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let first = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 2, 2).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(first.scanned, 2);
         assert_eq!(first.statements_untombstoned, 2);
 
         // Replay drains the remaining one.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let second = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 3, 2).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(second.scanned, 1);
         assert_eq!(second.statements_untombstoned, 1);
 
         // A third run is a structural no-op.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let third = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 4, 2).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(third.scanned, 0);
@@ -2205,7 +2206,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000_000_000_000;
 
     fn create_event(
-        wtxn: &WriteTransaction,
+        wtxn: &StatementWriteTransaction,
         scope: RowScope,
         predicate: PredicateId,
         memories: &[MemoryId],
@@ -2246,7 +2247,7 @@ mod tests {
     #[must_use]
     fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
         let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let table = rtxn.open_statement_rows().unwrap();
         let guard = table.get(&id.to_bytes()).unwrap().unwrap();
         guard.value()
     }
@@ -2285,7 +2286,7 @@ mod tests {
             .collect();
         let forgotten = memories[0];
         let other_memory = MemoryId::pack(NamespaceId::SYSTEM.raw(), 10, 1);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         for (scope, memory) in memories
             .iter()
             .copied()
@@ -2371,10 +2372,10 @@ mod tests {
 
         // An uncommitted cascade leaves the pending dependents available for reclamation.
         let (before_reclaim, cascade_rows) = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let summary =
                 cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW, None).unwrap();
-            let table = wtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let table = wtxn.open_statement_rows().unwrap();
             let rows =
                 [inline, overflow].map(|id| table.get(&id.to_bytes()).unwrap().unwrap().value());
             (summary, rows)
@@ -2491,7 +2492,7 @@ mod tests {
             other_before_bytes,
         );
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let after_reclaim =
             cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();

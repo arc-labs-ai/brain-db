@@ -1960,8 +1960,8 @@ pub fn entity_is_cited_inside_wtxn(
     use crate::tables::edge::{range_bounds, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::relation::RELATION_METADATA_TABLE;
     use crate::tables::statement::{
-        StatementMetadata, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
-        STATEMENTS_TABLE,
+        OpenStatementRows, StatementMetadata, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+        STATEMENTS_BY_SUBJECT_ID_TABLE,
     };
     use brain_core::NodeRef;
 
@@ -1989,7 +1989,7 @@ pub fn entity_is_cited_inside_wtxn(
         }
     }
     {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         for id in cited_statements {
             let row: Option<StatementMetadata> = t.get(&id)?.map(|g| g.value());
             if row.is_some_and(|m| m.is_readable()) {
@@ -2762,7 +2762,7 @@ mod tests {
     fn merge_for_resolution(db: &MetadataDb, source: EntityId, survivor: EntityId) {
         use crate::entity::merge::{merge_entity, MergeActor};
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         merge_entity(
             &wtxn,
             survivor,

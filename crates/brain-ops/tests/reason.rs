@@ -507,7 +507,7 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
             .executor
             .tenant_store()
             .unwrap()
-            .write_txn()
+            .statement_write_txn()
             .expect("write txn");
         let alice = seed_entity(&wtxn, scope, "Alice", fix.ids[0]);
         let bob = seed_entity(&wtxn, scope, "Bob", fix.ids[1]);

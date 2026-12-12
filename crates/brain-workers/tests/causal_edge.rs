@@ -155,7 +155,7 @@ fn seed_causal_statement(
     cause_mem: MemoryId,
     confidence: f32,
 ) -> StatementId {
-    let wtxn = fixture.metadata.write_txn().unwrap();
+    let wtxn = fixture.metadata.statement_write_txn().unwrap();
     let now = now_unix_nanos();
     // 1. Entity type for the subject (any type works; the resolver only
     //    requires existence).

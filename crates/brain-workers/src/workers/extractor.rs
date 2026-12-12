@@ -45,6 +45,7 @@
 //!   budget. It is charged to the memory only when the provider is demonstrably
 //!   reachable; an exhausted memory gets a terminal audit row and leaves the
 //!   extraction queue.
+use brain_metadata::StatementWriteTransaction;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -3531,7 +3532,7 @@ fn memory_scope_and_session(
 fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
     use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
     use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
+    use brain_metadata::tables::statement::{OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE};
 
     let scope = memory_scope_and_session(store, memory_id).0;
     let metadata = store;
@@ -3545,7 +3546,7 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
         };
         let (Ok(by_ev), Ok(stmts)) = (
             rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE),
-            rtxn.open_table(STATEMENTS_TABLE),
+            rtxn.open_statement_rows(),
         ) else {
             return;
         };
@@ -5042,7 +5043,7 @@ async fn apply_outcome_in_store(
     let body = if let Some(dis) = worker.entity_disambiguator.as_deref() {
         let mut pending: Vec<PendingVerdict> = Vec::new();
         let plan_txn = db_guard
-            .write_txn()
+            .statement_write_txn()
             .map_err(|e| ApplyError::storage("write_txn", &e))?;
         let (plan_txn, plan_body) =
             run_apply_body(apply, plan_txn, &mut Disambiguation::Collect(&mut pending))?;
@@ -5096,7 +5097,7 @@ async fn apply_outcome_in_store(
                 }
             }
             let wtxn = db_guard
-                .write_txn()
+                .statement_write_txn()
                 .map_err(|e| ApplyError::storage("write_txn", &e))?;
             let (wtxn, body) = run_apply_body(apply, wtxn, &mut Disambiguation::Replay(&verdicts))?;
             wtxn.commit()
@@ -5105,7 +5106,7 @@ async fn apply_outcome_in_store(
         }
     } else {
         let wtxn = db_guard
-            .write_txn()
+            .statement_write_txn()
             .map_err(|e| ApplyError::storage("write_txn", &e))?;
         let (wtxn, body) = run_apply_body(apply, wtxn, &mut Disambiguation::Off)?;
         wtxn.commit()
@@ -5336,9 +5337,9 @@ struct MemoryApply<'a> {
 
 fn run_apply_body(
     apply: MemoryApply<'_>,
-    wtxn: redb::WriteTransaction,
+    wtxn: StatementWriteTransaction,
     disambiguation: &mut Disambiguation<'_>,
-) -> Result<(redb::WriteTransaction, ApplyBody), ApplyError> {
+) -> Result<(StatementWriteTransaction, ApplyBody), ApplyError> {
     let MemoryApply {
         worker,
         store,

@@ -4,6 +4,7 @@
 //! scope by delegating to the idempotent `brain_metadata::registry` helpers —
 //! the same helpers WAL recovery replays, so live apply and replay converge.
 
+use brain_metadata::StatementWriteTransaction;
 use brain_metadata::{RegistryError, SpacePurgeError};
 use brain_planner::executor::writer::WriteRefusal;
 use redb::WriteTransaction;
@@ -92,7 +93,7 @@ pub fn apply_space_create(
 /// readable content under a destroyed key. `None` is a cold cache and there
 /// is nothing to reach.
 pub fn apply_space_delete(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     aids: Option<&brain_metadata::AidsCache>,
     space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     phase: &Phase,
@@ -184,7 +185,7 @@ mod tests {
 
     fn apply(db: &MetadataDb, phase: Phase, space: SpaceId, ns: NamespaceId) -> PhaseAck {
         let w = write_for(phase.clone(), space, ns);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let ack = dispatch(&wtxn, db, &phase, &w).unwrap();
         wtxn.commit().unwrap();
         ack

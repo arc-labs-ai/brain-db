@@ -104,6 +104,7 @@ pub enum MetadataReopenCause {
 pub struct MetadataDb {
     db: Arc<Database>,
     lifecycle: Option<StoreLifecycle>,
+    statement_maintainers: Option<Arc<crate::StatementMaintainers>>,
     schema_version: u32,
     path: PathBuf,
     legacy_write_fault: std::sync::OnceLock<MetadataReopenCause>,
@@ -580,6 +581,7 @@ impl MetadataDb {
             schema_version,
             path,
             legacy_write_fault: std::sync::OnceLock::new(),
+            statement_maintainers: None,
             checkpoints: CheckpointProgress::new(durable_lsn),
             entity_keys: None,
             space_keys: None,
@@ -735,6 +737,24 @@ impl MetadataDb {
     /// outside the writer task must not invoke this.
     pub fn write_txn(&self) -> Result<WriteTransaction, TransactionError> {
         self.db.begin_write()
+    }
+
+    pub fn with_statement_maintainers(
+        mut self,
+        maintainers: Arc<crate::StatementMaintainers>,
+    ) -> Self {
+        self.statement_maintainers = (!maintainers.is_empty()).then_some(maintainers);
+        self
+    }
+
+    pub fn statement_maintainers(&self) -> Option<&Arc<crate::StatementMaintainers>> {
+        self.statement_maintainers.as_ref()
+    }
+
+    pub fn statement_write_txn(
+        &self,
+    ) -> Result<crate::StatementWriteTransaction, TransactionError> {
+        crate::StatementWriteTransaction::begin(&self.db, self.statement_maintainers.as_ref())
     }
 
     /// The schema version this file was opened at. Cached; reading

@@ -70,7 +70,12 @@ fn seed_ticket_declaration(fixture: &PublishedSpace, space: SpaceId) {
         at_unix_nanos: 1,
     };
     let request = SpaceSchemaRequest::new(origin, SpaceSchemaMode::Merge(declarations), 1).unwrap();
-    commit_space_schema(records.begin_write().unwrap(), &request, Lsn(1)).unwrap();
+    commit_space_schema(
+        brain_metadata::StatementWriteTransaction::begin(&records, None).unwrap(),
+        &request,
+        Lsn(1),
+    )
+    .unwrap();
 }
 
 fn get(fixture: &PublishedSpace, space: SpaceId) -> Result<ResponseBody, OpError> {

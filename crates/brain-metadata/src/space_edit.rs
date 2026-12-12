@@ -24,6 +24,7 @@ mod relation;
 #[cfg(test)]
 mod tests;
 
+use crate::StatementWriteTransaction;
 use std::collections::HashSet;
 
 use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
@@ -48,7 +49,7 @@ use crate::statement::{
 };
 use crate::tables::entity_mention::EntityKeys;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{statement_from_metadata, StatementMetadata, STATEMENTS_TABLE};
+use crate::tables::statement::{statement_from_metadata, OpenStatementRows, StatementMetadata};
 
 pub use answer::SpaceEditAnswer;
 pub use entity::{
@@ -572,7 +573,7 @@ impl SpaceEditOutcome {
 /// caller rolls `txn` back. A request id already on record answers its stored
 /// answer; under a different digest or operation it is corruption.
 pub fn check_space_edit(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
@@ -586,7 +587,7 @@ pub fn check_space_edit(
 /// `lsn`, and commits `txn` as one atomic step. A refusal commits nothing. A
 /// request id already on record changes nothing but the next LSN.
 pub fn commit_space_edit(
-    txn: WriteTransaction,
+    txn: StatementWriteTransaction,
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
     lsn: Lsn,
@@ -617,7 +618,7 @@ pub fn commit_space_edit(
 /// Entity keys seal and open entity spellings; no claim or relation
 /// operation reads them.
 fn apply_op(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
@@ -723,7 +724,7 @@ fn apply_op(
 /// Writes the replacement under the edit's writer and moves the old claim to
 /// Superseded. A contested claim leaves its contest only by resolution.
 fn supersede(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     edit: &SpaceEdit,
     scope: RowScope,
     old_id: StatementId,
@@ -791,7 +792,7 @@ fn row_in_scope(
     scope: RowScope,
     id: StatementId,
 ) -> Result<StatementMetadata, SpaceEditError> {
-    let table = txn.open_table(STATEMENTS_TABLE)?;
+    let table = txn.open_statement_rows()?;
     let row: Option<StatementMetadata> = table.get(&id.to_bytes())?.map(|guard| guard.value());
     row.filter(|row| row.scope() == scope)
         .ok_or_else(|| StatementOpError::NotFound(id).into())

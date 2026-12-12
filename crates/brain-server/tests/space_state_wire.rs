@@ -243,7 +243,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
 fn assert_recount(path: &std::path::Path, state: &SpaceStateResponse, live_statements: u64) {
     use brain_metadata::tables::{
         entity::ENTITIES_TABLE, memory::MEMORIES_TABLE, relation::RELATION_METADATA_TABLE,
-        session::SESSIONS_TABLE, statement::STATEMENTS_TABLE,
+        session::SESSIONS_TABLE, statement::OpenStatementRows,
         vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
     };
     use brain_protocol::ops::space_state::{SpaceCounts, StoreClassBytes};
@@ -295,7 +295,7 @@ fn assert_recount(path: &std::path::Path, state: &SpaceStateResponse, live_state
         }
     }
     let mut statements = 0;
-    for entry in read.open_table(STATEMENTS_TABLE).unwrap().iter().unwrap() {
+    for entry in read.open_statement_rows().unwrap().iter().unwrap() {
         let (_, cell) = entry.unwrap();
         let row = cell.value();
         if row.is_current() && row.is_readable() {

@@ -6,6 +6,7 @@
 //! merge proposal naming the entity it retires, so no proposal points at an
 //! entity that no longer stands on its own.
 
+use crate::StatementWriteTransaction;
 use std::collections::HashSet;
 
 use brain_core::{EntityId, MemoryId, SessionId, SubjectId};
@@ -222,7 +223,7 @@ pub fn rename(
 /// Merges `merged` into `survivor` and removes every proposal naming
 /// `merged`.
 pub fn merge(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     cx: &EntityEditContext<'_>,
     survivor: EntityId,
     merged: EntityId,
@@ -253,7 +254,7 @@ pub fn merge(
 
 /// Reverses the merge of `merged` within its grace period.
 pub fn unmerge(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     cx: &EntityEditContext<'_>,
     merged: EntityId,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {

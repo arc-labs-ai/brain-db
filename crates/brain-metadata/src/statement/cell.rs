@@ -5,7 +5,7 @@
 //! An open dispute in a single-valued cell takes precedence over the ladder.
 //! The cell read for a write is narrowed to the incoming claim's kind.
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::{
     Cardinality, Claim, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome,
     Predicate, PredicateFacts, Refinement, Rung, Side, Statement, StatementId, StatementKind,
@@ -20,7 +20,7 @@ use crate::tables::merge::EvidenceFold;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, metadata_from_statement, statement_from_metadata, EvidenceEntryRow,
-    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 
 use super::resolve::{contest_audit_id, contest_record, currency_to_byte, CellEnding};
@@ -236,7 +236,7 @@ fn decide<H: Refinement>(
 /// world-time rung and the registry row the write validated against can never
 /// disagree about whether the value may change.
 pub fn resolve_cell(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     session: brain_core::SessionId,
     incoming: &Statement,
@@ -379,7 +379,7 @@ pub fn resolve_cell(
 /// The ending names the contest the claim is in and every other claim that
 /// contest names, including claims a widened contest already held.
 fn insert_contesting(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     session: brain_core::SessionId,
     subject: EntityId,
@@ -436,7 +436,7 @@ pub fn cell_has_open_dispute(
 
 /// Insert a claim as the cell's current value.
 pub fn insert_current(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     session: brain_core::SessionId,
     s: &Statement,
@@ -455,7 +455,7 @@ pub fn insert_current(
 /// change also ended the claim's world-time interval, and never over a
 /// caller-pinned end.
 pub fn retire(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     id: StatementId,
     currency: Currency,
@@ -464,7 +464,7 @@ pub fn retire(
     now_unix_nanos: u64,
 ) -> Result<(), StatementOpError> {
     let mut m: StatementMetadata = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let found = t.get(&id.to_bytes())?.map(|g| g.value());
         found.ok_or(StatementOpError::NotFound(id))?
     };
@@ -489,8 +489,8 @@ pub fn retire(
     let (subject_bytes, kind_byte, predicate_id, confidence) =
         (m.subject_entity_bytes, m.kind, m.predicate_id, m.confidence);
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.put_graph_row(&m.statement_id_bytes, &m)?;
     }
     if was_current {
         flip_by_subject_to_noncurrent(
@@ -524,13 +524,13 @@ pub fn retire(
 /// entries and in one overflow row beyond it, and every memory a new entry
 /// cites indexes the target claim, so a FORGET of that memory reaches it.
 pub fn fold_evidence_into(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     target: StatementId,
     incoming: &Statement,
     now_unix_nanos: u64,
 ) -> Result<Option<EvidenceFold>, StatementOpError> {
     let mut m: StatementMetadata = {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         let row: Option<StatementMetadata> = t.get(&target.to_bytes())?.map(|g| g.value());
         row.ok_or(StatementOpError::NotFound(target))?
     };
@@ -608,15 +608,15 @@ pub fn restore_evidence(
 /// Write the claim row `m` with `confidence`, re-keying its predicate-index
 /// entry when it is current and the confidence moved.
 pub fn store_confidence(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     m: &mut StatementMetadata,
     confidence: f32,
 ) -> Result<(), StatementOpError> {
     let old_confidence = m.confidence;
     m.confidence = confidence;
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.put_graph_row(wtxn, &m.statement_id_bytes, &*m)?;
+        let mut t = wtxn.open_statement_rows_mut()?;
+        t.put_graph_row(&m.statement_id_bytes, &*m)?;
     }
     if m.is_current() && (old_confidence - m.confidence).abs() > f32::EPSILON {
         super::crud::rekey_predicate_index(
@@ -706,7 +706,7 @@ pub fn load_current_cell(
             ids.push(v.value());
         }
     }
-    let st = wtxn.open_table(STATEMENTS_TABLE)?;
+    let st = wtxn.open_statement_rows()?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
@@ -830,7 +830,7 @@ mod tests {
     }
 
     fn write(db: &crate::MetadataDb, s: &Statement, now: u64) -> StatementId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, now).unwrap();
         wtxn.commit().unwrap();
         id

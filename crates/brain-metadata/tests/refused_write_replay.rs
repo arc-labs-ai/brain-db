@@ -301,7 +301,7 @@ fn space_create_record(byte: u8, at: u64) -> WalRecord {
 /// destroyed before a single row is released.
 fn purge_space(meta: &MetadataDb, byte: u8) -> SpacePurgeReport {
     let s = scope(byte);
-    let wtxn = meta.write_txn().expect("write txn");
+    let wtxn = meta.statement_write_txn().expect("write txn");
     let report = space_delete_registry(
         &wtxn,
         None,

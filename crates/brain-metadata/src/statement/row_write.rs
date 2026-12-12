@@ -3,6 +3,7 @@
 //! the confidence recompute over evidence, and the flip of a claim to
 //! non-current.
 
+use crate::StatementWriteTransaction;
 use brain_core::{EvidenceEntry, EvidenceRef, Statement, StatementKind, SubjectRef};
 use redb::{ReadableTable, WriteTransaction};
 
@@ -61,7 +62,7 @@ pub fn validate_statement_shape(s: &Statement) -> Result<(), StatementOpError> {
 /// Used by both `statement_create` (root path) and `statement_supersede`
 /// (new-statement path).
 pub fn insert_new_statement(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     session: brain_core::SessionId,
     s: &Statement,

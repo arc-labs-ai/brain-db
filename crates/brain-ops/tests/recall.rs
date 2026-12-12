@@ -767,7 +767,7 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
         MentionCitationRow, MentionIdentity, MentionPayload, MentionSequence, SubjectDataKeys,
     };
     use brain_metadata::tables::scope::RowScope;
-    use brain_metadata::tables::statement::{metadata_from_statement, STATEMENTS_TABLE};
+    use brain_metadata::tables::statement::metadata_from_statement;
     use brain_metadata::DeclScope;
     use brain_planner::executor::ExactRecallInputs;
     use brain_planner::query::{
@@ -809,7 +809,7 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
             let entity = EntityId::new();
             let keys = InMemoryEntityKeys::new([8; 32]);
             let mut candidates = Vec::new();
-            let txn = db.begin_write().unwrap();
+            let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
             let predicate = predicate_intern_or_get(
                 &txn,
                 DeclScope::space("brain", scope.space_id_bytes),
@@ -848,9 +848,9 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
                 );
                 let mut row = metadata_from_statement(&s, scope);
                 row.currency = currency;
-                txn.open_table(STATEMENTS_TABLE)
+                txn.open_statement_rows_mut()
                     .unwrap()
-                    .insert(id.to_bytes(), &row)
+                    .put_graph_row(&id.to_bytes(), &row)
                     .unwrap();
                 if index < 3 {
                     let identity =
@@ -959,7 +959,7 @@ fn live_statement_rule_is_shared() {
         MentionCitationRow, MentionIdentity, MentionPayload, MentionSequence, SubjectDataKeys,
     };
     use brain_metadata::tables::scope::RowScope;
-    use brain_metadata::tables::statement::{metadata_from_statement, STATEMENTS_TABLE};
+    use brain_metadata::tables::statement::metadata_from_statement;
     use brain_metadata::DeclScope;
     use brain_planner::executor::ExactRecallInputs;
     use brain_planner::query::{
@@ -1006,7 +1006,7 @@ fn live_statement_rule_is_shared() {
             let entity = EntityId::new();
             let keys = InMemoryEntityKeys::new([8; 32]);
             let mut candidates = Vec::new();
-            let txn = db.begin_write().unwrap();
+            let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
             let predicate = predicate_intern_or_get(
                 &txn,
                 DeclScope::space("brain", scope.space_id_bytes),
@@ -1066,9 +1066,9 @@ fn live_statement_rule_is_shared() {
                     index == 1,
                     "{case}",
                 );
-                txn.open_table(STATEMENTS_TABLE)
+                txn.open_statement_rows_mut()
                     .unwrap()
-                    .insert(id.to_bytes(), &row)
+                    .put_graph_row(&id.to_bytes(), &row)
                     .unwrap();
                 {
                     let identity =

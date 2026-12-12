@@ -22,7 +22,7 @@ use brain_metadata::space_usage::{
     SpaceUsageError, SpaceUsageOutcome, UsageFeedback, UsageTarget, UsageVerdict,
 };
 use brain_metadata::tables::scope::RowScope;
-use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE};
 use brain_protocol::envelope::request::{
     FeedbackVerdictWire, MemoryFeedbackItem, MemoryFeedbackRequest, RequestBody, WireUuid,
     MEMORY_FEEDBACK_MAX_WRONG_CLAIMS,
@@ -281,7 +281,7 @@ fn wrong_claims(
         };
         let statements = match &mut statements {
             Some(table) => table,
-            None => statements.insert(txn.open_table(STATEMENTS_TABLE).map_err(storage)?),
+            None => statements.insert(txn.open_statement_rows().map_err(storage)?),
         };
         let memory = entry.memory().to_be_bytes();
         let low = (scope.namespace_id, scope.space_id_bytes, memory, [0u8; 16]);
@@ -459,7 +459,7 @@ mod tests {
                 T0,
                 1,
             );
-            let wtxn = self.db.write_txn().unwrap();
+            let wtxn = self.db.statement_write_txn().unwrap();
             brain_metadata::statement::write_statement_rows(
                 &wtxn,
                 self.scope,
@@ -472,7 +472,7 @@ mod tests {
         }
 
         fn tombstone(&self, id: StatementId) {
-            let wtxn = self.db.write_txn().unwrap();
+            let wtxn = self.db.statement_write_txn().unwrap();
             brain_metadata::statement::statement_tombstone(
                 &wtxn,
                 id,

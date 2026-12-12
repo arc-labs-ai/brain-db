@@ -27,7 +27,7 @@ use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{statement_flags, OpenStatementRows};
 use brain_ops::{
     Phase, RealWriterHandle, SchemaFlagSweepJob, SchemaMigrationMetrics, Write, WriteId,
 };
@@ -168,7 +168,7 @@ fn write_statement(
     namespace: &str,
     predicate_name: &str,
 ) -> StatementId {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let pid =
         predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW).unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
@@ -201,7 +201,7 @@ fn write_statement(
 
 fn statement_has_outside_flag(metadata: &SharedMetadataDb, sid: StatementId) -> bool {
     let rtxn = metadata.read_txn().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let row = t.get(&sid.to_bytes()).unwrap().unwrap().value();
     row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA)
 }

@@ -6,7 +6,7 @@ use crate::tables::{
     statement::StatementMetadata,
 };
 
-pub trait GraphRow: for<'a> Value<SelfType<'a> = Self> + Sized + 'static {
+trait GraphRow: for<'a> Value<SelfType<'a> = Self> + Sized + 'static {
     fn projection(&self) -> (RowScope, GraphCensus);
 }
 
@@ -28,6 +28,11 @@ impl GraphRow for StatementMetadata {
     }
 }
 
+trait RawGraphRow: GraphRow {}
+
+impl RawGraphRow for EntityMetadata {}
+impl RawGraphRow for RelationMetadata {}
+
 pub trait GraphRowTable<Row> {
     fn put_graph_row(
         &mut self,
@@ -43,7 +48,7 @@ pub trait GraphRowTable<Row> {
     ) -> Result<(), StorageError>;
 }
 
-impl<Row: GraphRow> GraphRowTable<Row> for Table<'_, [u8; 16], Row> {
+impl<Row: RawGraphRow> GraphRowTable<Row> for Table<'_, [u8; 16], Row> {
     fn put_graph_row(
         &mut self,
         txn: &WriteTransaction,
@@ -51,16 +56,7 @@ impl<Row: GraphRow> GraphRowTable<Row> for Table<'_, [u8; 16], Row> {
         row: &Row,
     ) -> Result<(), StorageError> {
         let before = self.insert(key, row)?.map(|previous| previous.value());
-        let (scope, after) = row.projection();
-        let before = match before.as_ref().map(GraphRow::projection) {
-            Some((previous_scope, before)) if previous_scope == scope => before,
-            Some((previous_scope, before)) => {
-                update(txn, previous_scope, before, GraphCensus::default())?;
-                GraphCensus::default()
-            }
-            None => GraphCensus::default(),
-        };
-        update(txn, scope, before, after)
+        maintain_put(txn, before.as_ref(), row)
     }
 
     fn remove_graph_row(
@@ -68,12 +64,36 @@ impl<Row: GraphRow> GraphRowTable<Row> for Table<'_, [u8; 16], Row> {
         txn: &WriteTransaction,
         key: &[u8; 16],
     ) -> Result<(), StorageError> {
-        if let Some(previous) = self.remove(key)? {
-            let (scope, before) = previous.value().projection();
-            update(txn, scope, before, GraphCensus::default())?;
-        }
-        Ok(())
+        maintain_remove(txn, self.remove(key)?.map(|row| row.value()).as_ref())
     }
+}
+
+fn maintain_put<Row: GraphRow>(
+    txn: &WriteTransaction,
+    before: Option<&Row>,
+    row: &Row,
+) -> Result<(), StorageError> {
+    let (scope, after) = row.projection();
+    let before = match before.map(GraphRow::projection) {
+        Some((previous_scope, before)) if previous_scope == scope => before,
+        Some((previous_scope, before)) => {
+            update(txn, previous_scope, before, GraphCensus::default())?;
+            GraphCensus::default()
+        }
+        None => GraphCensus::default(),
+    };
+    update(txn, scope, before, after)
+}
+
+fn maintain_remove<Row: GraphRow>(
+    txn: &WriteTransaction,
+    previous: Option<&Row>,
+) -> Result<(), StorageError> {
+    if let Some(previous) = previous {
+        let (scope, before) = previous.projection();
+        update(txn, scope, before, GraphCensus::default())?;
+    }
+    Ok(())
 }
 
 fn update(
@@ -92,3 +112,12 @@ pub fn stats_storage_error(error: SpaceStatsError) -> StorageError {
         error => StorageError::Io(std::io::Error::other(error)),
     }
 }
+
+#[path = "statement_transaction.rs"]
+mod statement_transaction;
+
+pub use statement_transaction::{
+    materialize_statement_rows, statement_snapshot, OpenStatementRows, ResidentStatementChanges,
+    ResidentStatementIndexMaintainer, StatementChange, StatementIndexMaintainer,
+    StatementMaintainers, StatementRowWriter, StatementWriteTransaction,
+};

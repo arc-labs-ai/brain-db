@@ -197,7 +197,7 @@ proptest! {
 
         // Write inside a wtxn and commit.
         {
-            let wtxn = db.begin_write().unwrap();
+            let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
             let written = statement_create(&wtxn, RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]), brain_core::SessionId::DEFAULT, &stmt, T0).expect("create");
             prop_assert_eq!(written, sid);
             wtxn.commit().unwrap();
@@ -275,7 +275,7 @@ fn known_text_value_roundtrips() {
         1,
     );
     {
-        let wtxn = db.begin_write().unwrap();
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
         statement_create(
             &wtxn,
             RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),

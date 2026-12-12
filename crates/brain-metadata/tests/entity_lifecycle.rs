@@ -1005,7 +1005,7 @@ fn renaming_a_merged_entity_leaves_its_identity_tag_unchanged() {
     let (_dir, db, keys) = store(&[alice()]);
     let source = EntityId::new();
     let target = EntityId::new();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     for (id, spelling) in [(source, "Priya Patel"), (target, "P. Patel")] {
         let original = mention(alice(), 1, NOW, spelling);
         entity_put(&wtxn, keys.as_ref(), scope(), id, person(), &original).unwrap();
@@ -1519,7 +1519,7 @@ fn a_surviving_statement_keeps_a_nameless_row_alive_and_does_not_become_unsuppor
     let id = EntityId::new();
     let statement_id = StatementId::new();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     entity_put(
         &wtxn,
         keys.as_ref(),
@@ -1632,7 +1632,7 @@ fn an_entity_cited_only_by_a_voided_claim_is_collectable() {
     let id = EntityId::new();
     let statement_id = StatementId::new();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     entity_put(
         &wtxn,
         keys.as_ref(),
@@ -1679,7 +1679,7 @@ fn an_entity_cited_only_by_a_voided_claim_is_collectable() {
     wtxn.commit().unwrap();
 
     // Void the claim: it was never true, so no read reports it.
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let outcome = brain_metadata::recovery::currency::void_statement(
         &wtxn,
         scope(),

@@ -15,7 +15,7 @@ use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use crate::tables::memory::{flags, memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::DeclScope;
-use crate::tables::statement::{tombstone_reason, StatementMetadata, STATEMENTS_TABLE};
+use crate::tables::statement::{tombstone_reason, OpenStatementRows, StatementMetadata};
 use crate::MetadataDb;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -133,7 +133,7 @@ fn statement(
     predicate: PredicateId,
     evidence: &[MemoryId],
 ) -> StatementId {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let evidence: EvidenceRef = pack_evidence_ids(
         &wtxn,
         scope(),
@@ -207,7 +207,7 @@ fn relation(db: &MetadataDb, from: EntityId, to: EntityId, evidence: Vec<MemoryI
 
 fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
     let rtxn = db.read_txn().unwrap();
-    let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let table = rtxn.open_statement_rows().unwrap();
     let row = table.get(&id.to_bytes()).unwrap().unwrap().value();
     row
 }
@@ -239,7 +239,7 @@ fn mention_count(db: &MetadataDb, id: EntityId) -> Option<u32> {
 
 fn forget(db: &MetadataDb, id: MemoryId, transition: SpaceForgetTransition) -> SpaceForgetCascade {
     set_active(db, id, false);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let cascade = apply_space_forget_cascade(&wtxn, scope(), id, transition, FORGOT_AT).unwrap();
     wtxn.commit().unwrap();
     cascade
@@ -247,7 +247,7 @@ fn forget(db: &MetadataDb, id: MemoryId, transition: SpaceForgetTransition) -> S
 
 fn restore(db: &MetadataDb, id: MemoryId) -> SpaceForgetRevert {
     set_active(db, id, true);
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let reverted = revert_space_forget(&wtxn, scope(), id, RESTORED_AT).unwrap();
     wtxn.commit().unwrap();
     reverted

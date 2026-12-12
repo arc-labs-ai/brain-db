@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_metadata::StatementWriteTransaction;
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use brain_core::{
@@ -127,7 +128,7 @@ fn seed_entity(txn: &redb::WriteTransaction, scope: RowScope, id: u32, name: &st
 }
 
 fn seed_statement(
-    txn: &redb::WriteTransaction,
+    txn: &StatementWriteTransaction,
     scope: RowScope,
     subject: [u8; 16],
     predicate: &str,
@@ -408,7 +409,7 @@ fn statement_list_pages_cover_every_row_once() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = db.begin_write().unwrap();
+    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
 
     let subject = seed_entity(&txn, scope, 1000, "Subject");
     let mut expected = BTreeSet::new();
@@ -465,7 +466,7 @@ fn statement_list_pages_past_one_thousand() {
     let c = || fix.caller(space, FULL);
     let scope = RowScope::new(fix.namespace(), space);
     let db = records(&fix, space);
-    let txn = db.begin_write().unwrap();
+    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
 
     let subject = seed_entity(&txn, scope, 1_000_000, "BigSubject");
     const BIG: u32 = 1050; // strictly past the 1000-row ceiling.

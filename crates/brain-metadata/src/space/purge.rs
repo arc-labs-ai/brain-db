@@ -44,6 +44,7 @@
 //! and a read drops a node whose row is gone.
 
 use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use std::collections::BTreeSet;
 
 use brain_core::{EntityId, MemoryId, NamespaceId, NodeRef, StatementId};
@@ -105,10 +106,10 @@ use crate::tables::session::{
 };
 use crate::tables::space::{space_key, SPACES_TABLE};
 use crate::tables::statement::{
-    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
-    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
-    STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
+    OpenStatementRows, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE,
+    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
@@ -219,7 +220,7 @@ pub enum SpacePurgeError {
 /// must abandon the metadata transaction on error; committed credential
 /// erasure is not rolled back with it.
 pub fn space_purge(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     aids: Option<&AidsCache>,
     space_keys: &dyn crate::registry::keys::SpaceKeys,
     credentials: Option<&mut LlmCredentialDb>,
@@ -661,14 +662,14 @@ fn purge_memories(
 /// question-vector rows go for every collected id, so a statement whose primary
 /// row is already gone leaves none of them behind.
 fn purge_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     space_id: [u8; 16],
     ids: &IdSet,
 ) -> Result<u64, SpacePurgeError> {
     let mut erased = 0u64;
     for id in ids {
         let row = {
-            let table = wtxn.open_table(STATEMENTS_TABLE)?;
+            let table = wtxn.open_statement_rows()?;
             let hit = table.get(id)?;
             let row = hit.map(|guard| guard.value());
             row
@@ -679,8 +680,7 @@ fn purge_statements(
         if row.space_id_bytes != space_id {
             continue;
         }
-        wtxn.open_table(STATEMENTS_TABLE)?
-            .remove_graph_row(wtxn, id)?;
+        wtxn.open_statement_rows_mut()?.remove_graph_row(id)?;
         erased += 1;
     }
     Ok(erased)
@@ -1668,7 +1668,7 @@ mod tests {
     /// created directly with NO evidence link; a relation; a memory-anchored
     /// edge; sessions; and a space-scoped declaration.
     fn seed(db: &MetadataDb, namespace: &str, space_string: &str) -> Seeded {
-        let wtxn = db.write_txn().expect("write txn");
+        let wtxn = db.statement_write_txn().expect("write txn");
         let namespace_id = namespace_intern_or_get(&wtxn, namespace, T0)
             .expect("intern namespace")
             .raw();
@@ -2293,7 +2293,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("credential directory");
         let mut credentials = LlmCredentialDb::open(directory.path().join("llm_credentials.redb"))
             .expect("credential store");
-        let wtxn = db.write_txn().expect("write txn");
+        let wtxn = db.statement_write_txn().expect("write txn");
         let report = space_purge(
             &wtxn,
             db.aids(),
@@ -2801,6 +2801,11 @@ mod tests {
                 ($name, rows)
             }};
         }
+        let statements = match crate::space_stats::statement_snapshot(&rtxn) {
+            Ok(table) => table.len().expect("len"),
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(error) => panic!("open statements table: {error}"),
+        };
         vec![
             count!("memories", MEMORIES_TABLE),
             count!(
@@ -2854,7 +2859,7 @@ mod tests {
             count!("relation_types_by_scope", RELATION_TYPES_BY_SCOPE_TABLE),
             count!("extractors", EXTRACTORS_TABLE),
             count!("extractors_by_scope", EXTRACTORS_BY_SCOPE_TABLE),
-            count!("statements", STATEMENTS_TABLE),
+            ("statements", statements),
             count!("statements_by_subject", STATEMENTS_BY_SUBJECT_TABLE),
             count!(
                 "statements_by_cell",
@@ -3014,7 +3019,7 @@ mod tests {
         }
         purge(&db, seeded.namespace_id, seeded.space);
         let rtxn = db.read_txn().expect("read txn");
-        let statements = rtxn.open_table(STATEMENTS_TABLE).expect("statements");
+        let statements = rtxn.open_statement_rows().expect("statements");
         assert!(statements
             .get(&seeded.statements[0])
             .expect("get statement")
@@ -3443,7 +3448,7 @@ mod tests {
                 "a surviving space's entity was erased"
             );
         }
-        let statements = rtxn.open_table(STATEMENTS_TABLE).expect("statements");
+        let statements = rtxn.open_statement_rows().expect("statements");
         for id in sibling.statements.iter().chain(stranger.statements.iter()) {
             assert!(
                 statements.get(id).expect("get statement").is_some(),

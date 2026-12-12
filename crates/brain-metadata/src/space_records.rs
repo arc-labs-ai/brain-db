@@ -169,9 +169,25 @@ pub struct PublishedSpaceRecords {
     generation: PinnedSpaceGeneration,
     diagnostic_path: PathBuf,
     owner: SpaceRecordsOwnerStamp,
+    statement_maintainers: Option<std::sync::Arc<crate::StatementMaintainers>>,
 }
 
 impl PublishedSpaceRecords {
+    pub fn with_statement_maintainers(
+        mut self,
+        maintainers: Option<&std::sync::Arc<crate::StatementMaintainers>>,
+    ) -> Self {
+        self.statement_maintainers = maintainers.cloned();
+        self
+    }
+
+    fn attach_maintainers(&self, db: MetadataDb) -> MetadataDb {
+        match &self.statement_maintainers {
+            Some(maintainers) => db.with_statement_maintainers(maintainers.clone()),
+            None => db,
+        }
+    }
+
     /// Caller retains the matching resident lifecycle and counted use. The
     /// engine must be the one opened with this pin by open_clean_pinned.
     /// All identity checks precede the single scoped receipt/row transaction.
@@ -309,6 +325,7 @@ impl PublishedSpaceRecords {
             generation,
             diagnostic_path: paths.records(),
             owner: SpaceRecordsOwnerStamp::from_snapshot(snapshot),
+            statement_maintainers: None,
         })
     }
 
@@ -343,7 +360,7 @@ impl PublishedSpaceRecords {
         let db = builder.open(&descriptor_path).map_err(engine_error)?;
         let schema_version = validate_space_schema(&db, &self.owner)?;
         let db = MetadataDb::from_opened(db, descriptor_path, schema_version, durable_lsn);
-        Ok((db, self))
+        Ok((self.attach_maintainers(db), self))
     }
 
     /// Open the attested Active inode during exclusive replay. redb may
@@ -360,7 +377,7 @@ impl PublishedSpaceRecords {
         let schema_version = validate_space_schema(&db, &self.owner)?;
         let durable_lsn = load_durable_lsn(&db)?;
         let db = MetadataDb::from_opened(db, descriptor_path, schema_version, durable_lsn);
-        Ok((db, self))
+        Ok((self.attach_maintainers(db), self))
     }
 }
 

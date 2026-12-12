@@ -9,6 +9,7 @@
 //! - [`DerivedRetraction`]s: cells whose matching current claims the memory
 //!   withdraws, tombstoned as [`TombstoneReason::ExtractorRetraction`].
 
+use crate::StatementWriteTransaction;
 use std::collections::HashSet;
 
 use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
@@ -57,8 +58,8 @@ use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope, TypeScope};
 use crate::tables::statement::{
-    cell_index_key, statement_from_metadata, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_TABLE,
+    cell_index_key, statement_from_metadata, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_CELL_TABLE,
 };
 
 mod batch;
@@ -1096,7 +1097,7 @@ impl SpaceDerivationApplied {
 /// Applies the record, advances the generation's next LSN past `lsn`, and
 /// commits `txn` as one atomic step. A refusal commits nothing.
 pub fn commit_space_derivation(
-    txn: WriteTransaction,
+    txn: StatementWriteTransaction,
     derivation: &SpaceDerivation,
     keys: &dyn EntityKeys,
     lsn: Lsn,
@@ -1120,7 +1121,7 @@ fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceDerivat
 /// the caller drops it. Repeating a recorded origin with the same content
 /// writes nothing; with different content it is corruption.
 pub fn apply_space_derivation_in_txn(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     derivation: &SpaceDerivation,
     keys: &dyn EntityKeys,
     lsn: Lsn,
@@ -1232,7 +1233,7 @@ struct GraphRows {
 }
 
 fn apply_graph(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     derivation: &SpaceDerivation,
     graph: &DerivedGraph,
     keys: &dyn EntityKeys,
@@ -1745,7 +1746,7 @@ fn matching_current_claims(
         }
         ids
     };
-    let statements = txn.open_table(STATEMENTS_TABLE)?;
+    let statements = txn.open_statement_rows()?;
     let mut matched = Vec::new();
     for id in ids {
         let Some(row): Option<StatementMetadata> = statements.get(&id)?.map(|g| g.value()) else {
@@ -1838,7 +1839,7 @@ fn require_unused_ids(
             return Err(taken());
         }
     }
-    let statements = txn.open_table(STATEMENTS_TABLE)?;
+    let statements = txn.open_statement_rows()?;
     for s in &graph.statements {
         if statements.get(&s.id.to_bytes())?.is_some() {
             return Err(taken());
@@ -2550,7 +2551,6 @@ mod tests {
     };
     use brain_core::{MemoryKind, TrustTier};
     use brain_storage::NamespaceUuid;
-    use redb::ReadableTableMetadata;
 
     const NAMESPACE: NamespaceId = NamespaceId(7);
     const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
@@ -2718,18 +2718,35 @@ mod tests {
         derivation: &SpaceDerivation,
         lsn: u64,
     ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
-        commit_space_derivation(db.write_txn().unwrap(), derivation, &keys(), Lsn(lsn))
+        commit_space_derivation(
+            db.statement_write_txn().unwrap(),
+            derivation,
+            &keys(),
+            Lsn(lsn),
+        )
     }
 
     fn len<K: redb::Key + 'static, V: redb::Value + 'static>(
         db: &crate::MetadataDb,
         table: TableDefinition<K, V>,
     ) -> u64 {
-        match db.read_txn().unwrap().open_table(table) {
+        len_open_table(db.read_txn().unwrap().open_table(table))
+    }
+
+    fn len_open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        table: Result<impl redb::ReadableTable<K, V>, redb::TableError>,
+    ) -> u64 {
+        match table {
             Ok(t) => t.len().unwrap(),
             Err(redb::TableError::TableDoesNotExist(_)) => 0,
             Err(e) => panic!("{e}"),
         }
+    }
+
+    fn statement_len(db: &crate::MetadataDb) -> u64 {
+        len_open_table(crate::space_stats::statement_snapshot(
+            &db.read_txn().unwrap(),
+        ))
     }
 
     #[test]
@@ -3169,7 +3186,7 @@ mod tests {
 
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(len(&db, ENTITY_MENTIONS_TABLE), 2);
-        assert_eq!(len(&db, STATEMENTS_TABLE), 2);
+        assert_eq!(statement_len(&db), 2);
         assert_eq!(len(&db, RELATION_METADATA_TABLE), 1);
         assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
         let rtxn = db.read_txn().unwrap();
@@ -3240,7 +3257,7 @@ mod tests {
             ))
         ));
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
-        assert_eq!(len(&db, STATEMENTS_TABLE), 2);
+        assert_eq!(statement_len(&db), 2);
     }
 
     /// A graph whose every confidence is `confidence`, built through the
@@ -3343,7 +3360,7 @@ mod tests {
         assert_eq!(receipt.counts(), DerivedCounts::default());
         assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
         assert_eq!(len(&db, ENTITIES_TABLE), 0);
-        assert_eq!(len(&db, STATEMENTS_TABLE), 0);
+        assert_eq!(statement_len(&db), 0);
 
         let absent = extraction(memory(9), graph());
         assert!(matches!(
@@ -3810,7 +3827,17 @@ mod tests {
         for<'a> K::SelfType<'a>: std::fmt::Debug,
         for<'a> V::SelfType<'a>: std::fmt::Debug,
     {
-        let table = match rtxn.open_table(table) {
+        dump_open_table(rtxn.open_table(table))
+    }
+
+    fn dump_open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        table: Result<impl redb::ReadableTable<K, V>, redb::TableError>,
+    ) -> Vec<String>
+    where
+        for<'a> K::SelfType<'a>: std::fmt::Debug,
+        for<'a> V::SelfType<'a>: std::fmt::Debug,
+    {
+        let table = match table {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Vec::new(),
             Err(e) => panic!("{e}"),
@@ -3838,7 +3865,7 @@ mod tests {
             dump(&r, ENTITY_MENTIONS_BY_SUBJECT_TABLE),
             dump(&r, ENTITY_MENTIONS_BY_MEMORY_TABLE),
             dump(&r, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE),
-            dump(&r, STATEMENTS_TABLE),
+            dump_open_table(r.open_statement_rows()),
             dump(&r, STATEMENTS_BY_SUBJECT_TABLE),
             dump(&r, STATEMENTS_BY_CELL_TABLE),
             dump(&r, STATEMENTS_BY_EVIDENCE_TABLE),

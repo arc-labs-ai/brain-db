@@ -14,7 +14,7 @@ use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity_type::ENTITY_TYPES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
-use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::{entity_list_by_type, predicate_get, predicate_list, RowScope};
 use redb::{
     Database, MultimapTableHandle, ReadableDatabase, ReadableTable, ReadableTableMetadata,
@@ -54,7 +54,7 @@ fn main() {
     );
     count(
         "statements",
-        rtxn.open_table(STATEMENTS_TABLE)
+        rtxn.open_statement_rows()
             .map(|t| t.len().unwrap())
             .unwrap_or(0),
     );

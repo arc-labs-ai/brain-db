@@ -6,6 +6,7 @@
 //! join a contest. The receipt records that ending and the id the content is
 //! stored under, so a repeated request answers exactly as the first did.
 
+use crate::StatementWriteTransaction;
 use std::collections::HashSet;
 
 use brain_core::truth::{Polarity, WriterChannel};
@@ -35,7 +36,7 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope};
-use crate::tables::statement::STATEMENTS_TABLE;
+use crate::tables::statement::OpenStatementRows;
 
 /// Key: `namespace u32 | space id (16) | request id (16)`, so a space's
 /// receipts are one contiguous range.
@@ -355,7 +356,7 @@ impl SpaceClaimOutcome {
 /// Applies the claim, advances the generation's next LSN past `lsn`, and commits `txn` as one
 /// atomic step. A refusal commits nothing.
 pub fn commit_space_claim(
-    txn: WriteTransaction,
+    txn: StatementWriteTransaction,
     claim: &SpaceClaim,
     lsn: Lsn,
 ) -> Result<SpaceClaimOutcome, SpaceClaimError> {
@@ -384,7 +385,7 @@ pub fn commit_space_claim(
 /// The ladder runs at the claim's operation time, so replaying the record reaches the same
 /// ending.
 pub fn apply_space_claim_in_txn(
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     claim: &SpaceClaim,
     lsn: Lsn,
 ) -> Result<SpaceClaimOutcome, SpaceClaimError> {
@@ -409,7 +410,7 @@ pub fn apply_space_claim_in_txn(
         return Err(SpaceClaimCorruption::ConflictingRepeat.into());
     }
     {
-        let statements = txn.open_table(STATEMENTS_TABLE)?;
+        let statements = txn.open_statement_rows()?;
         if statements.get(&claim.statement_id.to_bytes())?.is_some() {
             return Err(SpaceClaimCorruption::StatementIdTaken.into());
         }
@@ -736,7 +737,7 @@ mod tests {
     use super::*;
     use crate::tables::predicate::PREDICATES_TABLE;
     use crate::tables::statement::{
-        cell_index_bounds, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+        cell_index_bounds, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
     };
     use brain_core::{EntityId, SpaceId};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
@@ -886,14 +887,20 @@ mod tests {
             let (_dir, db, identity, namespace, scope, evidence) = fixture();
             let claim = claim_with(identity, namespace, evidence, object, writer());
             let sid = claim.statement_id;
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let receipt = apply_space_claim_in_txn(&wtxn, &claim, Lsn(2))
                 .unwrap()
                 .receipt()
                 .to_owned();
             wtxn.commit().unwrap();
             let rtxn = db.read_txn().unwrap();
-            assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 1);
+            assert_eq!(
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                1
+            );
             assert_eq!(table_len(&rtxn, STATEMENTS_BY_SUBJECT_TABLE), 1);
             assert_eq!(table_len(&rtxn, STATEMENTS_BY_SUBJECT_ID_TABLE), 1);
             assert_eq!(table_len(&rtxn, STATEMENTS_BY_CELL_TABLE), 1);
@@ -959,7 +966,7 @@ mod tests {
                 StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
                 writer,
             );
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)).unwrap();
             wtxn.commit().unwrap();
             let rtxn = db.read_txn().unwrap();
@@ -1010,7 +1017,7 @@ mod tests {
             let claim = SpaceClaim::from_wal(identity, namespace, &payload).unwrap();
             assert_eq!(claim.schema_version, stored);
             assert_eq!(claim.writer, writer());
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)).unwrap();
             wtxn.commit().unwrap();
             let rtxn = db.read_txn().unwrap();
@@ -1028,7 +1035,7 @@ mod tests {
         let request = RequestId::new();
         let sid = StatementId::new();
         let claim = claim(identity, namespace, vec![evidence], request, [9; 32], sid);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let receipt = match apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)).unwrap() {
             SpaceClaimOutcome::Inserted(receipt) => receipt,
             SpaceClaimOutcome::ExactRepeat(_) => panic!("first claim is inserted"),
@@ -1036,7 +1043,7 @@ mod tests {
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
         let row = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .unwrap()
             .get(&sid.to_bytes())
             .unwrap()
@@ -1084,13 +1091,13 @@ mod tests {
             [9; 32],
             StatementId::new(),
         );
-        let first = db.write_txn().unwrap();
+        let first = db.statement_write_txn().unwrap();
         let inserted = match apply_space_claim_in_txn(&first, &claim, Lsn(2)).unwrap() {
             SpaceClaimOutcome::Inserted(r) => r,
             _ => unreachable!(),
         };
         first.commit().unwrap();
-        let second = db.write_txn().unwrap();
+        let second = db.statement_write_txn().unwrap();
         let repeated = match apply_space_claim_in_txn(&second, &claim, Lsn(3)).unwrap() {
             SpaceClaimOutcome::ExactRepeat(r) => r,
             _ => unreachable!(),
@@ -1098,7 +1105,13 @@ mod tests {
         assert_eq!(inserted, repeated);
         second.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
-        assert_eq!(rtxn.open_table(STATEMENTS_TABLE).unwrap().len().unwrap(), 1);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1128,7 +1141,7 @@ mod tests {
                 [8; 32],
                 StatementId::new(),
             );
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             assert!(
                 matches!(apply_space_claim_in_txn(&wtxn, &claim, Lsn(9)), Err(SpaceClaimError::EvidenceNotFound(id)) if id == evidence)
             );
@@ -1139,7 +1152,13 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(rtxn.open_table(STATEMENTS_TABLE).unwrap().len().unwrap(), 0);
+            assert_eq!(
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                0
+            );
             assert_eq!(
                 rtxn.open_table(STATEMENTS_BY_CELL_TABLE)
                     .unwrap()
@@ -1200,7 +1219,7 @@ mod tests {
             table_len(&rtxn, PREDICATES_TABLE)
         };
         let undeclared = reserved_claim(identity, namespace, evidence, "not_registered");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             apply_space_claim_in_txn(&wtxn, &undeclared, Lsn(2)),
             Err(SpaceClaimError::InvalidClaim(SpaceClaimInvalid::UnknownPredicate(name)))
@@ -1209,11 +1228,17 @@ mod tests {
         drop(wtxn);
         let rtxn = db.read_txn().unwrap();
         assert_eq!(table_len(&rtxn, PREDICATES_TABLE), predicates_before);
-        assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 0);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
         drop(rtxn);
 
         let declared = reserved_claim(identity, namespace, evidence, "behavior_tone");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let receipt = apply_space_claim_in_txn(&wtxn, &declared, Lsn(3))
             .unwrap()
             .into_receipt();
@@ -1224,7 +1249,13 @@ mod tests {
         assert_eq!(receipt.predicate_id(), system.raw());
         let rtxn = db.read_txn().unwrap();
         assert_eq!(table_len(&rtxn, PREDICATES_TABLE), predicates_before);
-        assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 1);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1239,7 +1270,7 @@ mod tests {
             [3; 32],
             sid,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         apply_space_claim_in_txn(&wtxn, &first, Lsn(1)).unwrap();
         wtxn.commit().unwrap();
         let second = claim(
@@ -1250,7 +1281,7 @@ mod tests {
             [4; 32],
             sid,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             apply_space_claim_in_txn(&wtxn, &second, Lsn(2)),
             Err(SpaceClaimError::Corruption(
@@ -1259,7 +1290,13 @@ mod tests {
         ));
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
-        assert_eq!(rtxn.open_table(STATEMENTS_TABLE).unwrap().len().unwrap(), 1);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            1
+        );
         assert!(
             read_space_claim_receipt(&rtxn, identity, namespace, second.request_id)
                 .unwrap()
@@ -1278,14 +1315,20 @@ mod tests {
             [5; 32],
             StatementId::new(),
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             apply_space_claim_in_txn(&wtxn, &claim, Lsn(0)),
             Err(SpaceClaimError::MissingLsn)
         ));
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
-        assert_eq!(rtxn.open_table(STATEMENTS_TABLE).unwrap().len().unwrap(), 0);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
         let predicates = rtxn.open_table(PREDICATES_TABLE).unwrap();
         assert!(predicates
             .iter()
@@ -1305,7 +1348,7 @@ mod tests {
             [1; 32],
             StatementId::new(),
         );
-        let first = db.write_txn().unwrap();
+        let first = db.statement_write_txn().unwrap();
         apply_space_claim_in_txn(&first, &original, Lsn(2)).unwrap();
         first.commit().unwrap();
         for conflicting in [
@@ -1326,7 +1369,7 @@ mod tests {
                 StatementId::new(),
             ),
         ] {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             assert!(matches!(
                 apply_space_claim_in_txn(&wtxn, &conflicting, Lsn(3)),
                 Err(SpaceClaimError::Corruption(
@@ -1341,7 +1384,13 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(rtxn.open_table(STATEMENTS_TABLE).unwrap().len().unwrap(), 1);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -1675,7 +1724,7 @@ mod tests {
     }
 
     fn apply(db: &crate::MetadataDb, claim: &SpaceClaim, lsn: u64) -> SpaceClaimOutcome {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let outcome = apply_space_claim_in_txn(&wtxn, claim, Lsn(lsn)).unwrap();
         wtxn.commit().unwrap();
         outcome
@@ -1746,7 +1795,13 @@ mod tests {
             read_space_claim_receipt(&rtxn, identity, namespace, asserted.request_id).unwrap(),
             Some(won)
         );
-        assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 2);
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
+                .unwrap()
+                .len()
+                .unwrap(),
+            2
+        );
     }
 
     /// A space predicate is volatile only once a schema overlay declares it;
@@ -1837,14 +1892,20 @@ mod tests {
                 writer(),
             )
             .unwrap();
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             assert!(matches!(
                 apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)),
                 Err(SpaceClaimError::Statement(StatementOpError::UnknownSubject(id))) if id == subject
             ));
             wtxn.commit().unwrap();
             let rtxn = db.read_txn().unwrap();
-            assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 0);
+            assert_eq!(
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                0
+            );
             assert!(
                 read_space_claim_receipt(&rtxn, identity, namespace, claim.request_id)
                     .unwrap()
@@ -2164,7 +2225,7 @@ mod tests {
             at_unix_nanos: 5,
         };
         let request = SpaceSchemaRequest::new(origin, mode, version).unwrap();
-        commit_space_schema(db.write_txn().unwrap(), &request, Lsn(1)).unwrap();
+        commit_space_schema(db.statement_write_txn().unwrap(), &request, Lsn(1)).unwrap();
     }
 
     fn refused_as_undeclared(db: &crate::MetadataDb, claim: &SpaceClaim, qname: &str) {
@@ -2172,10 +2233,13 @@ mod tests {
             let rtxn = db.read_txn().unwrap();
             (
                 table_len(&rtxn, PREDICATES_TABLE),
-                table_len(&rtxn, STATEMENTS_TABLE),
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
             )
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(matches!(
             apply_space_claim_in_txn(&wtxn, claim, Lsn(9)),
             Err(SpaceClaimError::InvalidClaim(SpaceClaimInvalid::UnknownPredicate(name)))
@@ -2186,7 +2250,10 @@ mod tests {
         assert_eq!(
             (
                 table_len(&rtxn, PREDICATES_TABLE),
-                table_len(&rtxn, STATEMENTS_TABLE),
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
             ),
             before
         );
@@ -2258,10 +2325,13 @@ mod tests {
             let rtxn = db.read_txn().unwrap();
             (
                 table_len(&rtxn, PREDICATES_TABLE),
-                table_len(&rtxn, STATEMENTS_TABLE),
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
             )
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let Err(error) = apply_space_claim_in_txn(&wtxn, claim, Lsn(9)) else {
             panic!("the claim was admitted");
         };
@@ -2271,7 +2341,10 @@ mod tests {
         assert_eq!(
             (
                 table_len(&rtxn, PREDICATES_TABLE),
-                table_len(&rtxn, STATEMENTS_TABLE),
+                crate::space_stats::statement_snapshot(&rtxn)
+                    .unwrap()
+                    .len()
+                    .unwrap(),
             ),
             before
         );
@@ -2290,7 +2363,7 @@ mod tests {
         use crate::entity::merge::{merge_entity, MergeActor};
         use crate::entity::ops::{entity_tombstone, EntityOpError};
         let (_dir, db, identity, namespace, scope, evidence) = fixture();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         merge_entity(
             &wtxn,
             OBJECT,

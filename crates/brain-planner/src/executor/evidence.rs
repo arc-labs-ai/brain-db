@@ -6,7 +6,7 @@ use brain_metadata::entity::ops::{
     rendered_name_from, MentionResidency,
 };
 use brain_metadata::statement::statement_get;
-use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE};
 use brain_metadata::{EntityKeys, RowScope};
 use redb::ReadableTable;
 
@@ -24,7 +24,7 @@ pub fn statement_allowed(
     let Some(sessions) = sessions else {
         return true;
     };
-    let Ok(table) = rtxn.open_table(STATEMENTS_TABLE) else {
+    let Ok(table) = rtxn.open_statement_rows() else {
         return false;
     };
     let Ok(Some(row)) = table.get(id.to_bytes()) else {

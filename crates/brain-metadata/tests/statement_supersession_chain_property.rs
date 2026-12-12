@@ -150,7 +150,7 @@ fn create_value_stmt(
         // the cell is contested instead.
         s.valid_from_unix_nanos = Some(extracted_at);
     }
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let stored = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, extracted_at).unwrap();
     wtxn.commit().unwrap();
     stored

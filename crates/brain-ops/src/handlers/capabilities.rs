@@ -130,7 +130,12 @@ mod tests {
             at_unix_nanos: 1,
         };
         let request = SpaceSchemaRequest::new(origin, mode, version).unwrap();
-        commit_space_schema(db.write_txn().unwrap(), &request, Lsn(u64::from(version))).unwrap();
+        commit_space_schema(
+            db.statement_write_txn().unwrap(),
+            &request,
+            Lsn(u64::from(version)),
+        )
+        .unwrap();
     }
 
     /// A space reports the namespaces its active schema declares names

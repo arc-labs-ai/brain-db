@@ -15,7 +15,7 @@
 //! is not naturally re-runnable, the apply method guards on current
 //! state (see `apply_entity_create`).
 
-use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
 use brain_core::{EntityId, StatementId, TombstoneReason};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::PhaseBodyRecord;
@@ -58,7 +58,7 @@ use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use crate::tables::entity_mention::AttributeIntent;
 use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::{
-    statement_flags, statement_from_metadata, StatementMetadata, STATEMENTS_TABLE,
+    statement_flags, statement_from_metadata, OpenStatementRows, StatementMetadata,
 };
 use brain_protocol::schema::{parse_schema, validate_with};
 use brain_protocol::schema_drop_target::{PREDICATE, RELATION_TYPE};
@@ -396,7 +396,7 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             // Both endpoints are the record's to merge, or neither is: the
             // survivor adopts the merged row's edges, statements and the
@@ -468,7 +468,7 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             // The merged row's survivor shares its scope (a merge never
             // crosses tenants), so the merged row's owner settles both.
@@ -589,7 +589,7 @@ impl MetadataDb {
         // The WAL body's `meta` is the full StatementMetadata, so it
         // carries the owning scope verbatim.
         let scope = b.meta.scope();
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             // The overflow row goes in BEFORE the create and OUTSIDE the
             // already-present guard. Before, because `statement_create`
@@ -608,7 +608,7 @@ impl MetadataDb {
             }
             // Idempotent re-replay: skip if the row is already present.
             let already = {
-                let t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
+                let t = wtxn.open_statement_rows().map_err(transient)?;
                 let g = t.get(&s.id.to_bytes()).map_err(transient)?;
                 g.is_some()
             };
@@ -717,7 +717,7 @@ impl MetadataDb {
             )
         })?;
         let old_id = StatementId::from(b.old_id);
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             // The replacement's overflow evidence, on the same terms as a
             // create's: `statement_supersede` inserts the new row through
@@ -738,7 +738,7 @@ impl MetadataDb {
             // means the supersession (including the old row's flip) already
             // ran.
             let already = {
-                let t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
+                let t = wtxn.open_statement_rows().map_err(transient)?;
                 let g = t.get(&new_s.id.to_bytes()).map_err(transient)?;
                 g.is_some()
             };
@@ -788,10 +788,10 @@ impl MetadataDb {
         })?;
         let id = StatementId::from(b.id);
         let reason = TombstoneReason::from_u8(b.reason).unwrap_or(TombstoneReason::UserRequest);
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             let owner = {
-                let t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
+                let t = wtxn.open_statement_rows().map_err(transient)?;
                 let row: Option<StatementMetadata> =
                     t.get(&id.to_bytes()).map_err(transient)?.map(|g| g.value());
                 row.map(|row| row.scope())
@@ -875,7 +875,7 @@ impl MetadataDb {
         let subject = EntityId::from(b.subject);
         let predicate = brain_core::PredicateId(b.predicate_id);
         let survivor = StatementId::from(b.survivor);
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             let outcome = {
                 let t = wtxn
@@ -950,7 +950,7 @@ impl MetadataDb {
         let b = decode_statement_void(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_void decode: {e}")))?;
         let id = StatementId::from(b.id);
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             match void_statement(
                 &wtxn,
@@ -1003,7 +1003,7 @@ impl MetadataDb {
                 b.new_tier
             ))
         })?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             match retier_statement(&wtxn, b.scope(), id, new_tier, b.at_unix_nanos) {
                 Ok(RetierOutcome::Retiered { .. }) | Ok(RetierOutcome::AlreadyAtTier(_)) => {}
@@ -1184,19 +1184,19 @@ fn entity_row_owner(
 /// inside the caller's write txn. Mirrors the live apply path's
 /// schemaless-create stamp.
 fn stamp_implicit_predicate(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     id: StatementId,
 ) -> Result<(), MetadataSinkError> {
     let key = id.to_bytes();
     let existing: Option<StatementMetadata> = {
-        let t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
+        let t = wtxn.open_statement_rows().map_err(transient)?;
         let g = t.get(&key).map_err(transient)?;
         g.map(|guard| guard.value())
     };
     if let Some(mut row) = existing {
         if row.set_flag(statement_flags::IMPLICIT_PREDICATE) {
-            let mut t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
-            t.put_graph_row(wtxn, &key, &row).map_err(transient)?;
+            let mut t = wtxn.open_statement_rows_mut().map_err(transient)?;
+            t.put_graph_row(&key, &row).map_err(transient)?;
         }
     }
     Ok(())
@@ -1266,7 +1266,7 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let b = decode_space_delete(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("space_delete decode: {e}")))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
+        let wtxn = self.statement_write_txn().map_err(transient)?;
         {
             crate::registry::space_delete_registry(
                 &wtxn,
@@ -3935,7 +3935,7 @@ mod tests {
             db.apply_space_create(1, &space_create_body(scope)).unwrap();
             db.apply_schema_update(2, &schema).unwrap();
 
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let first = space_delete_registry(
                 &wtxn,
                 None,
@@ -3955,7 +3955,7 @@ mod tests {
                 let rtxn = db.read_txn().unwrap();
                 assert!(schema_get(&rtxn, decl, 1).unwrap().is_some());
             }
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             // This key source refuses every destruction, so declaration-only
             // cleanup must not ask it to destroy a key.
             let report = if direct {
@@ -4329,7 +4329,7 @@ define predicate admires {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::statement::statement_get;
         use crate::tables::statement::{
-            metadata_from_statement, statement_flags, STATEMENTS_TABLE,
+            metadata_from_statement, statement_flags, OpenStatementRows,
         };
 
         let dir = TempDir::new().unwrap();
@@ -4354,7 +4354,7 @@ define predicate admires {
         // Predicate was re-interned away from the PredicateId(0) placeholder.
         assert_ne!(got.predicate, brain_core::PredicateId::from(0));
         // IMPLICIT_PREDICATE was stamped (schemaless write).
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&sid.to_bytes()).unwrap().map(|g| g.value()).unwrap();
         assert!(row.flags & statement_flags::IMPLICIT_PREDICATE != 0);
     }
@@ -4498,7 +4498,7 @@ define predicate admires {
     fn statement_tombstone_replays_and_is_idempotent() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::tables::statement::{
-            metadata_from_statement, tombstone_reason, STATEMENTS_TABLE,
+            metadata_from_statement, tombstone_reason, OpenStatementRows,
         };
 
         let dir = TempDir::new().unwrap();
@@ -4520,7 +4520,7 @@ define predicate admires {
         db.apply_statement_tombstone(21, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&sid.to_bytes()).unwrap().map(|g| g.value()).unwrap();
         assert!(row.is_tombstoned());
         assert_eq!(row.is_current, 0);
@@ -4543,7 +4543,7 @@ define predicate admires {
     fn replayed_statement_create_the_write_path_refused_is_skipped() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::schema::predicate::predicate_intern_with_subject;
-        use crate::tables::statement::{metadata_from_statement, STATEMENTS_TABLE};
+        use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
         use brain_core::StatementKind;
 
         let dir = TempDir::new().unwrap();
@@ -4584,7 +4584,7 @@ define predicate admires {
             .expect("a create the write path refused must not fail recovery");
 
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         assert!(
             t.get(&s.id.to_bytes()).unwrap().is_none(),
             "the skip must not write the refused statement"
@@ -4603,7 +4603,7 @@ define predicate admires {
     fn replayed_statement_tombstone_survives_the_row_being_reclaimed() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::tables::statement::{
-            metadata_from_statement, tombstone_reason, STATEMENTS_TABLE,
+            metadata_from_statement, tombstone_reason, OpenStatementRows,
         };
 
         let dir = TempDir::new().unwrap();
@@ -4626,10 +4626,10 @@ define predicate admires {
 
         // The reclaim sweep removes a retracted row outright.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                t.remove(&sid.to_bytes()).unwrap();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                t.remove_graph_row(&sid.to_bytes()).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -4639,7 +4639,7 @@ define predicate admires {
             .expect("a tombstone whose row was reclaimed must not fail recovery");
 
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         assert!(
             t.get(&sid.to_bytes()).unwrap().is_none(),
             "the skip must not resurrect the reclaimed row"
@@ -4654,7 +4654,7 @@ define predicate admires {
     fn a_statement_tombstone_from_a_sibling_space_is_skipped_and_the_owners_applies() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::tables::statement::{
-            metadata_from_statement, tombstone_reason, STATEMENTS_TABLE,
+            metadata_from_statement, tombstone_reason, OpenStatementRows,
         };
 
         let dir = TempDir::new().unwrap();
@@ -4693,7 +4693,7 @@ define predicate admires {
         outcome.expect("a cross-tenant tombstone must not fail the boot");
 
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let defended_row = t
             .get(&defended_id.to_bytes())
             .unwrap()
@@ -4733,7 +4733,7 @@ define predicate admires {
     fn a_statement_tombstone_from_another_namespace_or_a_zero_scope_is_skipped() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::tables::statement::{
-            metadata_from_statement, tombstone_reason, STATEMENTS_TABLE,
+            metadata_from_statement, tombstone_reason, OpenStatementRows,
         };
 
         let dir = TempDir::new().unwrap();
@@ -4771,7 +4771,7 @@ define predicate admires {
         }
 
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         assert!(
             !t.get(&sid.to_bytes())
                 .unwrap()

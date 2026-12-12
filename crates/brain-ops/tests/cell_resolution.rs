@@ -48,7 +48,7 @@ use brain_metadata::statement::resolve::currency_to_byte;
 use brain_metadata::tables::contradiction::{
     contradiction_outcome, ContradictionAudit, STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
-use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
 use brain_metadata::StatementListFilter;
 use brain_ops::resolution::{read_declared_cell, resolve_cell};
 use brain_ops::{NativeSpaceRead, OpError, RequestCaller};
@@ -161,7 +161,7 @@ impl Fixture {
         )
         .unwrap();
         commit_space_claim(
-            self.records.begin_write().unwrap(),
+            brain_metadata::StatementWriteTransaction::begin(&self.records, None).unwrap(),
             &claim,
             Lsn(u64::from(rid)),
         )
@@ -210,16 +210,16 @@ fn read(fix: &Fixture, body: RequestBody) -> Result<ResponseBody, OpError> {
 
 fn read_row(metadata: &Database, id: [u8; 16]) -> StatementMetadata {
     let rtxn = metadata.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let guard = t.get(&id).unwrap().expect("row present");
     guard.value()
 }
 
 fn write_row(metadata: &Database, row: &StatementMetadata) {
-    let wtxn = metadata.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(metadata, None).unwrap();
     {
-        let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-        t.insert(&row.statement_id_bytes, row).unwrap();
+        let mut t = wtxn.open_statement_rows_mut().unwrap();
+        t.put_graph_row(&row.statement_id_bytes, row).unwrap();
     }
     wtxn.commit().unwrap();
 }

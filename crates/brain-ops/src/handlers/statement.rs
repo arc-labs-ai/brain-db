@@ -30,8 +30,8 @@ fn statement_row_in_scope(
     scope: brain_metadata::RowScope,
     id: StatementId,
 ) -> bool {
-    use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
-    let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
+    use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
+    let Ok(t) = rtxn.open_statement_rows() else {
         return false;
     };
     let row: Option<StatementMetadata> = t.get(&id.to_bytes()).ok().flatten().map(|g| g.value());
@@ -1147,7 +1147,7 @@ mod supersession_walk_tests {
     };
     use brain_metadata::statement::statement_get;
     use brain_metadata::tables::scope::RowScope;
-    use brain_metadata::tables::statement::{metadata_from_statement, STATEMENTS_TABLE};
+    use brain_metadata::tables::statement::metadata_from_statement;
     use brain_metadata::MetadataDb;
 
     const NOW: u64 = 1_700_000_000_000_000_000;
@@ -1172,14 +1172,14 @@ mod supersession_walk_tests {
 
     fn insert_rows(db: &MetadataDb, rows: &[(Statement, Option<StatementId>)]) {
         let scope = RowScope::from_bytes(0, [0u8; 16]);
-        let wtxn = db.write_txn().expect("write txn");
+        let wtxn = db.statement_write_txn().expect("write txn");
         {
-            let mut table = wtxn.open_table(STATEMENTS_TABLE).expect("statements table");
+            let mut table = wtxn.open_statement_rows_mut().expect("statements table");
             for (s, next) in rows {
                 let mut metadata = metadata_from_statement(s, scope);
                 metadata.superseded_by_bytes = next.map(|id| id.to_bytes());
                 table
-                    .insert(&s.id.to_bytes(), &metadata)
+                    .put_graph_row(&s.id.to_bytes(), &metadata)
                     .expect("insert statement row");
             }
         }

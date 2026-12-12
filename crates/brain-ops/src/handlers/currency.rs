@@ -23,7 +23,7 @@ use brain_metadata::tables::contradiction::{
     contradiction_outcome, ContradictionAudit, STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
 use brain_metadata::tables::statement::{
-    cell_index_bounds, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_TABLE,
+    cell_index_bounds, OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
 };
 use brain_metadata::RowScope;
 use brain_planner::resolution::CELL_ROW_CAP;
@@ -93,7 +93,7 @@ pub fn contest_in(
 
     let row = {
         let t = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| OpError::Internal(format!("statements table: {e}")))?;
         let found: Option<StatementMetadata> = t
             .get(&target.to_bytes())
@@ -138,7 +138,7 @@ pub fn contest_in(
 
     let cell = cell_members(rtxn, namespace_id, space_id_bytes, &row)?;
     let statements = rtxn
-        .open_table(STATEMENTS_TABLE)
+        .open_statement_rows()
         .map_err(|e| OpError::Internal(format!("statements table: {e}")))?;
 
     let target_bytes = target.to_bytes();

@@ -70,7 +70,7 @@ mod edit {
     /// Stores one current claim through the write path and returns its id.
     fn claim(db: &MetadataDb) -> StatementId {
         let evidence = MemoryId::pack(NAMESPACE.raw(), 1, 1);
-        let txn = db.write_txn().unwrap();
+        let txn = db.statement_write_txn().unwrap();
         brain_metadata::test_support::write_memory(&txn, scope(), evidence).unwrap();
         let subject = EntityId::new();
         entity_put_named(
@@ -158,13 +158,13 @@ mod edit {
         assert!(!receipt(&db, request_id), "a check writes no receipt");
         assert_eq!(next_lsn(&db), before, "a check advances no LSN");
 
-        let txn = db.write_txn().unwrap();
+        let txn = db.statement_write_txn().unwrap();
         let outcome = commit_edit_in(txn, owner(), NAMESPACE, &edit, &keys(), Lsn(9)).unwrap();
         assert_eq!(outcome, SpaceEditOutcome::Applied(answer));
         assert!(receipt(&db, request_id));
         assert_eq!(next_lsn(&db), 10);
 
-        let txn = db.write_txn().unwrap();
+        let txn = db.statement_write_txn().unwrap();
         let repeat = commit_edit_in(txn, owner(), NAMESPACE, &edit, &keys(), Lsn(10)).unwrap();
         assert_eq!(
             repeat,
@@ -189,7 +189,7 @@ mod edit {
                     SpaceEditCorruption::WrongOwner
                 )))
             ));
-            let txn = db.write_txn().unwrap();
+            let txn = db.statement_write_txn().unwrap();
             assert!(matches!(
                 commit_edit_in(txn, identity, namespace, &edit, &keys(), Lsn(9)),
                 Err(ResidentSpaceRecordsError::Edit(SpaceEditError::Corruption(
@@ -260,7 +260,7 @@ mod schema {
         assert!(!receipt(&db, request_id));
         assert_eq!(next_lsn(&db), 0);
 
-        let txn = db.write_txn().unwrap();
+        let txn = db.statement_write_txn().unwrap();
         assert_eq!(
             commit_schema_in(txn, owner(), NAMESPACE, &first, Lsn(4)).unwrap(),
             SpaceSchemaOutcome::Applied { version: 1 }
@@ -293,7 +293,7 @@ mod schema {
                     SpaceSchemaError::Corruption(SpaceSchemaCorruption::WrongOwner)
                 ))
             ));
-            let txn = db.write_txn().unwrap();
+            let txn = db.statement_write_txn().unwrap();
             assert!(matches!(
                 commit_schema_in(txn, identity, namespace, &first, Lsn(4)),
                 Err(ResidentSpaceRecordsError::SpaceSchema(

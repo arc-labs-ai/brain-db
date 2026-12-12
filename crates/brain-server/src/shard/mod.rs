@@ -783,6 +783,7 @@ pub struct ShardSpawnConfig {
     index_params: IndexParams,
     /// Maximum number of occupied or reserved slots in the memory index's pending tier.
     pending_capacity: PendingCapacity,
+    statement_maintainers: Option<Arc<brain_metadata::StatementMaintainers>>,
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
     maintenance_worker_configs: [(WorkerKind, WorkerConfig); 10],
@@ -1258,6 +1259,14 @@ pub enum ShardSpawnConfigError {
 const SHARD_CHANNEL_CAPACITY: usize = 1024;
 
 impl ShardSpawnConfig {
+    pub fn with_statement_maintainers(
+        mut self,
+        maintainers: Arc<brain_metadata::StatementMaintainers>,
+    ) -> Self {
+        self.statement_maintainers = Some(maintainers);
+        self
+    }
+
     #[must_use]
     pub fn with_telemetry_switches(
         mut self,
@@ -1339,6 +1348,7 @@ impl ShardSpawnConfig {
             // needs writes to land attaches a source explicitly.
             key_sources: None,
             generation_custody: None,
+            statement_maintainers: None,
             space_link_policy: crate::config::WorkersConfig::default()
                 .space_link_policy()
                 .expect("the default edge sections form a space link policy"),
@@ -1511,6 +1521,7 @@ impl ShardSpawnConfig {
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
             generation_custody: None,
+            statement_maintainers: None,
             space_link_policy: cfg.workers.space_link_policy()?,
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
@@ -4939,6 +4950,10 @@ fn spawn_shard_with_bounds(
     let metadata = MetadataDb::open_counted(&metadata_path, Arc::clone(&metadata_io))?;
     #[cfg(not(feature = "telemetry"))]
     let metadata = MetadataDb::open(&metadata_path)?;
+    let metadata = match &cfg.statement_maintainers {
+        Some(maintainers) => metadata.with_statement_maintainers(maintainers.clone()),
+        None => metadata,
+    };
     let metadata: SharedMetadataDb = Arc::new(metadata);
 
     // The durable binding owns the vector space even when the arena is lost.

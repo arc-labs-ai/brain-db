@@ -29,6 +29,7 @@
 //! The generation's tenant rows, sealed under the space payload key, name no
 //! subject: no step selects them, and the knowledge-base subject is refused.
 
+use crate::StatementWriteTransaction;
 use std::num::NonZeroUsize;
 
 use brain_core::{EntityId, MemoryId, NamespaceId, RequestId};
@@ -219,7 +220,7 @@ impl SubjectSweep {
 /// the caller to drop.
 pub fn space_subject_sweep<R: WriteOnceReplica>(
     records: &MetadataDb,
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     root: &GenerationRootKeys<'_, R>,
     binding: GenerationBindingId,
     erased: &GenerationSubjectErased,
@@ -311,7 +312,7 @@ fn named_memories(
 /// left, and a hard-forgotten one changes no dependent row.
 fn hard_forget(
     records: &MetadataDb,
-    txn: &WriteTransaction,
+    txn: &StatementWriteTransaction,
     erased: &GenerationSubjectErased,
     namespace: NamespaceId,
     memories: &[MemoryId],
@@ -478,7 +479,7 @@ mod tests {
             limit: usize,
         ) -> Result<SubjectSweep, SpaceSubjectErasureError> {
             let root = GenerationRootKeys::new(identity(), &mut self.custody, &self.ring).unwrap();
-            let txn = self.db.write_txn().unwrap();
+            let txn = self.db.statement_write_txn().unwrap();
             let out = space_subject_sweep(
                 &self.db,
                 &txn,
@@ -609,7 +610,7 @@ mod tests {
     /// Soft-forgets `slot` as a client FORGET does and journals one undo
     /// record for it, as its cascade does for a statement it changed.
     fn soft_forget_with_undo(g: &Generation, slot: u64) {
-        let txn = g.db.write_txn().unwrap();
+        let txn = g.db.statement_write_txn().unwrap();
         let forget = ForgetPayload {
             memory_id: mem(slot),
             request_id: RequestId(uuid::Uuid::from_bytes([9; 16])),
@@ -987,7 +988,7 @@ mod tests {
         let erased_bob = GenerationSubjectErased::new(identity(), BOB, &bob).unwrap();
         let root =
             GenerationRootKeys::new(other_generation(), &mut live.custody, &live.ring).unwrap();
-        let txn = live.db.write_txn().unwrap();
+        let txn = live.db.statement_write_txn().unwrap();
         assert!(matches!(
             space_subject_sweep(
                 &live.db,

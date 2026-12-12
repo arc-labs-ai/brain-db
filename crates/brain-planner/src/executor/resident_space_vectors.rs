@@ -1108,8 +1108,13 @@ pub mod fixture {
                     DerivationSettlement::Graph(graph),
                 )
                 .unwrap();
-                commit_space_derivation(self.db.write_txn().unwrap(), &derivation, &keys, Lsn(lsn))
-                    .unwrap();
+                commit_space_derivation(
+                    self.db.statement_write_txn().unwrap(),
+                    &derivation,
+                    &keys,
+                    Lsn(lsn),
+                )
+                .unwrap();
             }
             let queued =
                 entity_embed_queue(&self.db.read_txn().unwrap(), &keys, usize::MAX).unwrap();

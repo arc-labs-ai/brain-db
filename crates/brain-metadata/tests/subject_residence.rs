@@ -113,7 +113,7 @@ fn refusal(
     predicate: PredicateId,
 ) -> (String, std::mem::Discriminant<StatementOpError>) {
     let s = claim(subject, predicate, "engineer");
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let err = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0)
         .expect_err("the write must be refused");
     drop(wtxn);
@@ -169,7 +169,7 @@ fn the_resident_space_may_still_claim_about_its_own_subject() {
     put_entity(&db, space_a(), subject, "priya");
 
     let s = claim(subject, predicate, "engineer");
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     statement_create(&wtxn, space_a(), SessionId::DEFAULT, &s, T0).unwrap();
     wtxn.commit().unwrap();
 
@@ -193,13 +193,13 @@ fn two_spaces_cannot_share_one_cell() {
 
     {
         let s = claim(subject, predicate, "engineer");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, space_a(), SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
     }
     {
         let s = claim(subject, predicate, "auditor");
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         assert!(
             matches!(
                 statement_create(&wtxn, space_b(), SessionId::DEFAULT, &s, T0 + 1),

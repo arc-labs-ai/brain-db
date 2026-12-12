@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_metadata::StatementWriteTransaction;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -109,7 +110,7 @@ fn seed_entity(
 }
 
 fn seed_statement(
-    txn: &redb::WriteTransaction,
+    txn: &StatementWriteTransaction,
     scope: RowScope,
     subject: EntityId,
     text: &str,
@@ -319,7 +320,7 @@ fn statement_does_not_leak_across_namespaces() {
     let mut own_statement = None;
     for (space, foreign) in [(primary, false), (sibling, true)] {
         let db = records(&fixture, space);
-        let txn = db.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let own = RowScope::new(fixture.namespace(), space);
         let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
         seed_entity(&txn, &fixture_entity_keys(), scope, subject, "Acme Subject");
@@ -375,7 +376,7 @@ fn spaces_isolated_within_one_namespace() {
     let second = EntityId::from_bytes([2; 16]);
     let statement = {
         let db = records(&fixture, primary);
-        let txn = db.begin_write().unwrap();
+        let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let scope = RowScope::new(fixture.namespace(), primary);
         seed_entity(&txn, &fixture_entity_keys(), scope, first, "John Smith");
         let statement = seed_statement(&txn, scope, first, "lead");

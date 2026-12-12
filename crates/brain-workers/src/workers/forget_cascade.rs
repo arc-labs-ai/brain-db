@@ -257,7 +257,7 @@ impl ForgetCascadeWorker {
                 WorkerError::Internal(format!("cascade memory {:?} not found", job.memory_id))
             })?;
         let wtxn = metadata
-            .write_txn()
+            .statement_write_txn()
             .map_err(|e| WorkerError::Internal(format!("cascade write_txn: {e}")))?;
         let stmt_summary = cascade_forget_to_statements(
             &wtxn,
@@ -385,7 +385,7 @@ mod tests {
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::{statement_create, statements_citing_memory};
     use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata};
-    use brain_metadata::tables::statement::STATEMENTS_TABLE;
+    use brain_metadata::tables::statement::OpenStatementRows;
     use brain_metadata::MetadataDb;
     use brain_ops::ForgetCascadeMode;
     use smallvec::SmallVec;
@@ -520,7 +520,7 @@ mod tests {
             1,
         );
         s.confidence = stmt_conf;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
@@ -528,14 +528,14 @@ mod tests {
 
     fn statement_confidence(db: &MetadataDb, stmt_id: StatementId) -> Option<f32> {
         let rtxn = db.read_txn().ok()?;
-        let t = rtxn.open_table(STATEMENTS_TABLE).ok()?;
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&stmt_id.to_bytes()).ok().flatten()?.value();
         Some(row.confidence)
     }
 
     fn statement_evidence_len(db: &MetadataDb, stmt_id: StatementId) -> Option<usize> {
         let rtxn = db.read_txn().ok()?;
-        let t = rtxn.open_table(STATEMENTS_TABLE).ok()?;
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&stmt_id.to_bytes()).ok().flatten()?.value();
         Some(row.evidence_inline.len())
     }
@@ -544,9 +544,7 @@ mod tests {
         let Ok(rtxn) = db.read_txn() else {
             return false;
         };
-        let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
-            return false;
-        };
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&stmt_id.to_bytes());
         match row {
             Ok(Some(g)) => g.value().is_tombstoned(),
@@ -571,7 +569,7 @@ mod tests {
             }),
             ForgetCascadeMode::Hard => None,
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let stmt_summary = cascade_forget_to_statements(
             &wtxn,
             job.memory_id,
@@ -599,7 +597,7 @@ mod tests {
         memory_id: MemoryId,
         now_unix_nanos: u64,
     ) -> brain_metadata::cascade::RevertSummary {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let summary =
             cascade_revert_forget(&wtxn, __ts(), memory_id, now_unix_nanos, PER_JOB_BATCH_CAP)
                 .unwrap();
@@ -972,7 +970,7 @@ mod tests {
         // The row stays present so audit can walk it; tombstoned + 0
         // evidence + reason set.
         let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let row = t.get(&s.to_bytes()).unwrap().unwrap().value();
         assert!(row.is_tombstoned());
         assert!(row.evidence_inline.is_empty());
@@ -1492,7 +1490,7 @@ mod tests {
         let survivor = entity_named_by(&mut db, "merge-survivor", surviving, NOW);
         let merged = entity_named_by(&mut db, "merge-loser", forgotten, NOW + 1);
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             brain_metadata::entity::merge::merge_entity(
                 &wtxn,
                 survivor,

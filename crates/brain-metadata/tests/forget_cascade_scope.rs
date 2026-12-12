@@ -17,7 +17,7 @@ mod tests {
     };
     use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::statement::{
-        StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
+        OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
     };
     use brain_metadata::{DeclScope, MetadataDb, RowScope};
     use redb::{ReadableTable, WriteTransaction};
@@ -180,7 +180,7 @@ mod tests {
 
     fn row(db: &MetadataDb, id: StatementId) -> Option<StatementMetadata> {
         let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let table = rtxn.open_statement_rows().unwrap();
         let row = table.get(&id.to_bytes()).unwrap().map(|row| row.value());
         row
     }
@@ -217,7 +217,7 @@ mod tests {
         let f = Fixture::new();
         let claim_a = f.claim(f.subject_a, wire_evidence(&[f.memory_a]));
         let mut claim_b = f.claim(f.subject_b, wire_evidence(&[f.memory_a]));
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         assert_eq!(
             statement_create(&wtxn, f.space_a, SessionId::DEFAULT, &claim_a, NOW).unwrap(),
             claim_a.id,
@@ -248,7 +248,7 @@ mod tests {
         assert_eq!(before.1, !refused);
         assert_eq!(before.2, refused);
 
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         {
             let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let mut forgotten = memories
@@ -291,7 +291,7 @@ mod tests {
         let mut refusals = Vec::new();
         for memory in [missing_memory, f.memory_a, foreign_memory] {
             candidate.evidence = wire_evidence(&[memory]);
-            let wtxn = f.db.write_txn().unwrap();
+            let wtxn = f.db.statement_write_txn().unwrap();
             let error = statement_create(&wtxn, f.space_b, SessionId::DEFAULT, &candidate, NOW)
                 .unwrap_err();
             refusals.push(std::mem::discriminant(&error));
@@ -318,7 +318,7 @@ mod tests {
         for unavailable in [f.memory_a, MemoryId::from_raw(99)] {
             let mut ids = resident_ids.clone();
             *ids.last_mut().unwrap() = unavailable;
-            let wtxn = f.db.write_txn().unwrap();
+            let wtxn = f.db.statement_write_txn().unwrap();
             let evidence =
                 pack_evidence_entries(&wtxn, f.space_b, ids.into_iter().map(entry).collect(), NOW)
                     .unwrap();
@@ -333,7 +333,7 @@ mod tests {
                 assert!(!evidence_present(&f.db, f.space_b, memory, candidate.id));
             }
         }
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         let evidence = pack_evidence_entries(
             &wtxn,
             f.space_b,
@@ -363,7 +363,7 @@ mod tests {
     fn foreign_evidence_cannot_fold_into_a_resident_claim() {
         let f = Fixture::new();
         let resident = f.claim(f.subject_b, wire_evidence(&[f.memory_b]));
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         assert_eq!(
             statement_create(&wtxn, f.space_b, SessionId::DEFAULT, &resident, NOW).unwrap(),
             resident.id,
@@ -371,7 +371,7 @@ mod tests {
         wtxn.commit().unwrap();
         let before = snapshot(&f, resident.id);
         let incoming = f.claim(f.subject_b, wire_evidence(&[f.memory_a]));
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         let error =
             statement_create(&wtxn, f.space_b, SessionId::DEFAULT, &incoming, NOW).unwrap_err();
         assert_evidence_refused(error);
@@ -385,13 +385,13 @@ mod tests {
     fn explicit_supersession_cannot_insert_foreign_evidence() {
         let f = Fixture::new();
         let resident = f.claim(f.subject_b, wire_evidence(&[f.memory_b]));
-        let wtxn = f.db.write_txn().unwrap();
+        let wtxn = f.db.statement_write_txn().unwrap();
         statement_create(&wtxn, f.space_b, SessionId::DEFAULT, &resident, NOW).unwrap();
         wtxn.commit().unwrap();
         let before = snapshot(&f, resident.id);
         for unavailable in [f.memory_a, MemoryId::from_raw(99)] {
             let replacement = f.claim(f.subject_b, wire_evidence(&[unavailable]));
-            let wtxn = f.db.write_txn().unwrap();
+            let wtxn = f.db.statement_write_txn().unwrap();
             let error = statement_supersede(
                 &wtxn,
                 f.space_b,

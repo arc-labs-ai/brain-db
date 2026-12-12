@@ -79,7 +79,7 @@ fn build_fixture(n: usize) -> Fixture {
     // freshly-minted Person, object = another freshly-minted Person.
     let mut seeded = Vec::with_capacity(n);
     {
-        let wtxn = db.write_txn().expect("write_txn");
+        let wtxn = db.statement_write_txn().expect("write_txn");
         for i in 0..n {
             let subj_id = EntityId::new();
             let subj_name = format!("subj_{i}");
@@ -215,7 +215,7 @@ fn bench_statement_create_fact(c: &mut Criterion) {
                 now,
                 1,
             );
-            let wtxn = fixture.db.write_txn().expect("write_txn");
+            let wtxn = fixture.db.statement_write_txn().expect("write_txn");
             statement_create(
                 &wtxn,
                 bench_scope(),
@@ -315,7 +315,7 @@ fn bench_statement_supersede(c: &mut Criterion) {
                 now,
                 1,
             );
-            let wtxn = fixture.db.write_txn().expect("write_txn");
+            let wtxn = fixture.db.statement_write_txn().expect("write_txn");
             let written = statement_supersede(
                 &wtxn,
                 bench_scope(),

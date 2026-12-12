@@ -1154,7 +1154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let db = open_db(&dir);
-            let wtxn = db.begin_write().unwrap();
+            let wtxn = crate::StatementWriteTransaction::begin(&db, None).unwrap();
             schema_upload(
                 &wtxn,
                 &acme_schema_v1(),
@@ -1185,7 +1185,7 @@ mod tests {
         use crate::schema::apply::flag_statements_outside_schema;
         use crate::schema::predicate::{predicate_intern_or_get, predicates_active_for_schema};
         use crate::statement::crud::statement_create;
-        use crate::tables::statement::{statement_flags, STATEMENTS_TABLE};
+        use crate::tables::statement::{statement_flags, OpenStatementRows};
         use brain_core::{EntityId, ExtractorId, MemoryId, SessionId, StatementId, StatementKind};
         use brain_core::{
             EvidenceEntry, EvidenceRef, Statement, StatementObject, StatementValue, SubjectRef,
@@ -1200,7 +1200,7 @@ mod tests {
         // write a statement for each.
         let subject = EntityId::new();
         let (sid_inside, sid_outside) = {
-            let wtxn = db.begin_write().unwrap();
+            let wtxn = crate::StatementWriteTransaction::begin(db, None).unwrap();
             // Ensure the subject exists.
             use crate::entity::ops::entity_put_named;
             use brain_core::Entity;
@@ -1292,7 +1292,7 @@ mod tests {
         }
         {
             let rtxn = db.begin_read().unwrap();
-            let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let t = rtxn.open_statement_rows().unwrap();
             let inside_pre = t.get(&sid_inside.to_bytes()).unwrap().unwrap().value();
             let outside_pre = t.get(&sid_outside.to_bytes()).unwrap().unwrap().value();
             assert!(
@@ -1315,13 +1315,13 @@ mod tests {
             predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap()
         };
         {
-            let wtxn = db.begin_write().unwrap();
+            let wtxn = crate::StatementWriteTransaction::begin(db, None).unwrap();
             flag_statements_outside_schema(&wtxn, "acme", &active).unwrap();
             wtxn.commit().unwrap();
         }
 
         let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let inside = t.get(&sid_inside.to_bytes()).unwrap().unwrap().value();
         let outside = t.get(&sid_outside.to_bytes()).unwrap().unwrap().value();
         assert!(

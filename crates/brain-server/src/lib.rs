@@ -1359,7 +1359,13 @@ mod linux_main {
             .with_telemetry_switches(telemetry_switches)
             .with_live_worker_intervals(worker_intervals)
             .with_generation_custody(key_sources);
-        let configs = vec![spawn_cfg; shard_count];
+        let statement_maintainers = Arc::new(brain_metadata::StatementMaintainers::new(
+            Vec::new(),
+            Vec::new(),
+            cfg.hnsw.pending_capacity.get(),
+        ));
+        let configs =
+            vec![spawn_cfg.with_statement_maintainers(statement_maintainers); shard_count];
 
         std::thread::scope(|scope| {
             let initializers: Vec<_> = configs

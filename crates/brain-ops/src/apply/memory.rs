@@ -890,7 +890,7 @@ mod tests {
             .unwrap();
             wtxn.commit().unwrap();
         }
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let report = brain_metadata::space_delete_registry(
             &wtxn,
             db.aids(),

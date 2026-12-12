@@ -350,7 +350,7 @@ fn a_statement_citing_the_entity_keeps_the_row_unnamed_and_stays_current() {
     let id = EntityId::new();
     let statement_id = StatementId::new();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     entity_put(
         &wtxn,
         keys.as_ref(),
@@ -676,7 +676,7 @@ fn phase_two_keeps_an_orphaned_row_that_something_readable_still_cites() {
     let id = EntityId::new();
     let statement_id = StatementId::new();
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     entity_put(
         &wtxn,
         keys.as_ref(),

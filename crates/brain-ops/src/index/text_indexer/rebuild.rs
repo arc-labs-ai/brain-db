@@ -35,7 +35,7 @@ use brain_index::{
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::predicate::PREDICATES_TABLE;
-use brain_metadata::tables::statement::{decode_object, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{decode_object, OpenStatementRows};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
 use redb::ReadableTable;
@@ -300,7 +300,7 @@ fn iterate_statements(
         .read_txn()
         .map_err(|e| RebuildError::Metadata(format!("read_txn: {e}")))?;
     let stmts = rtxn
-        .open_table(STATEMENTS_TABLE)
+        .open_statement_rows()
         .map_err(|e| RebuildError::Metadata(format!("open STATEMENTS_TABLE: {e}")))?;
     let _entities = rtxn
         .open_table(ENTITIES_TABLE)

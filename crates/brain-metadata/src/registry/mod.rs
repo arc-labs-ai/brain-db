@@ -33,6 +33,7 @@
 
 pub mod keys;
 
+use crate::StatementWriteTransaction;
 use std::num::NonZeroU64;
 
 use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
@@ -485,7 +486,7 @@ pub fn space_list(
 /// anything, and refuses the whole purge if it cannot: see its docs for
 /// why the ordering is the guarantee.
 pub fn space_delete_registry(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     aids: Option<&crate::AidsCache>,
     space_keys: &dyn SpaceKeys,
     credentials: Option<&mut LlmCredentialDb>,
@@ -727,7 +728,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 0, 100, true).unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 0, 200, true).unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 5, 300, true).unwrap();
@@ -767,7 +768,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for session in [0, 7] {
             touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
         }
@@ -782,13 +783,13 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for session in [0, 7, 7] {
             touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
         }
         w.commit().unwrap();
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for session in [0, 7, 7] {
             tombstone_space_memory(&w, 3, space).unwrap();
             tombstone_session_memory(&w, 3, space, session).unwrap();
@@ -804,13 +805,13 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for session in [7, 7, 8] {
             touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
         }
         w.commit().unwrap();
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for _ in 0..2 {
             tombstone_space_memory(&w, 3, space).unwrap();
             tombstone_session_memory(&w, 3, space, 7).unwrap();
@@ -830,7 +831,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for session in [0, 7, 7, 8] {
             touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
         }
@@ -845,7 +846,7 @@ mod tests {
         }
         drop(r);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         {
             let mut sessions = w.open_table(SESSIONS_TABLE).unwrap();
             let key = session_key(3, space, 7);
@@ -866,7 +867,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for session in [7, 7, 7, 8] {
             touch_on_write(&w, &keys, 3, space, "u:1", session, 100, true).unwrap();
         }
@@ -886,7 +887,7 @@ mod tests {
         };
         check(3);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for _ in 0..3 {
             tombstone_space_memory(&w, 3, space).unwrap();
             tombstone_session_memory(&w, 3, space, 7).unwrap();
@@ -894,7 +895,7 @@ mod tests {
         w.commit().unwrap();
         check(0);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         tombstone_space_memory(&w, 3, space).unwrap();
         tombstone_session_memory(&w, 3, space, 8).unwrap();
         w.commit().unwrap();
@@ -902,13 +903,13 @@ mod tests {
         assert_eq!(scope_bound(&r, 3, space, &[]).unwrap(), ScopeBound::Empty);
         drop(r);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         restore_space_memory(&w, 3, space).unwrap();
         restore_session_memory(&w, 3, space, 7, 1).unwrap();
         w.commit().unwrap();
         check(1);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         drop_space_memory(&w, 3, space, false).unwrap();
         drop_session_memory(&w, 3, space, 7, false).unwrap();
         w.commit().unwrap();
@@ -920,7 +921,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for at in [100, 200] {
             touch_on_write(&w, &keys, 3, space, "u:1", 7, at, true).unwrap();
         }
@@ -940,7 +941,7 @@ mod tests {
         assert!(session_get(&r, 3, space, 7).unwrap().is_none());
         assert_eq!(space_get(&r, 3, space).unwrap().unwrap().session_count, 0);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         restore_space_memory(&w, 3, space).unwrap();
         restore_session_memory(&w, 3, space, 7, 100).unwrap();
         w.commit().unwrap();
@@ -965,7 +966,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 7, 100, true).unwrap();
         let scope = RowScope::from_bytes(3, space);
         let memory = brain_core::MemoryId::pack(3, 1, 1);
@@ -1011,7 +1012,7 @@ mod tests {
             let mut created_at = [0; 9];
             for (step, (slot, operation)) in steps.into_iter().enumerate() {
                 let session = (slot % 3) as u64;
-                let w = db.write_txn().unwrap();
+                let w = db.statement_write_txn().unwrap();
                 rows[slot] = match (rows[slot], operation) {
                     (RowState::Absent, 0) => {
                         touch_on_write(&w, &keys, 3, space, "u:1", session, step as u64, true)
@@ -1069,7 +1070,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 0, 100, true).unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 0, 200, true).unwrap();
         touch_on_write(&w, &keys, 4, space, "u:1", 0, 300, true).unwrap();
@@ -1093,7 +1094,7 @@ mod tests {
         );
         drop(r);
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         for _ in 0..3 {
             drop_space_memory(&w, 3, space, false).unwrap();
         }
@@ -1109,7 +1110,7 @@ mod tests {
     fn memory_count_transitions_do_not_provision_an_absent_space() {
         let (_d, db) = db();
         let space = [0x11; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         tombstone_space_memory(&w, 3, space).unwrap();
         restore_space_memory(&w, 3, space).unwrap();
         drop_space_memory(&w, 3, space, false).unwrap();
@@ -1125,7 +1126,7 @@ mod tests {
         let mut credentials = credentials(&directory, &db, 1);
         let keys = InMemorySpaceKeys::new();
         let space = [0x22; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         let (_m, created) = space_create(&w, &keys, 1, space, "u:22".into(), 10, None).unwrap();
         assert!(created);
         let (_m, created2) = space_create(&w, &keys, 1, space, "u:22".into(), 20, None).unwrap();
@@ -1134,7 +1135,7 @@ mod tests {
             .unwrap();
         w.commit().unwrap();
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         assert!(
             space_delete_registry(
                 &w,
@@ -1178,7 +1179,7 @@ mod tests {
         let explicit = [0xE1; 16];
         let implicit = [0x1A; 16];
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         space_create(&w, &keys, 4, explicit, "u:explicit".into(), 10, None).unwrap();
         touch_on_write(&w, &keys, 4, implicit, "u:implicit", 0, 20, true).unwrap();
         w.commit().unwrap();
@@ -1203,7 +1204,7 @@ mod tests {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x77; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         space_create(&w, &keys, 6, space, "u:77".into(), 10, None).unwrap();
         space_create(&w, &keys, 6, space, "u:77".into(), 20, None).unwrap();
         touch_on_write(&w, &keys, 6, space, "u:77", 0, 30, true).unwrap();
@@ -1221,7 +1222,7 @@ mod tests {
         let refuse = RefuseSpaceKeys;
         let space = [0x9F; 16];
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         let explicit = space_create(&w, &refuse, 7, space, "u:9f".into(), 10, None);
         assert!(
             matches!(
@@ -1259,7 +1260,7 @@ mod tests {
         let refuse = RefuseSpaceKeys;
         let space = [0xA1; 16];
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         assert!(matches!(
             touch_on_write(&w, &refuse, 11, space, "u:a1", 6, 20, true),
             Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
@@ -1287,7 +1288,7 @@ mod tests {
         // provisions no space at all, rather than provisioning one that
         // the entity graph will later refuse to serve.
         let (_d, db) = db();
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         assert!(matches!(
             space_create(&w, db.space_keys(), 8, [1; 16], "u:1".into(), 10, None),
             Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
@@ -1362,13 +1363,13 @@ mod tests {
             row_present_at_destruction: AtomicBool::new(false),
         };
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         space_create(&w, &probe, 9, space, "u:aa".into(), 10, None).unwrap();
         w.commit().unwrap();
         let (ns, space_name) = names(9, space);
         assert!(probe.holds_space_key(&ns, &space_name));
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         assert!(
             space_delete_registry(
                 &w,
@@ -1409,11 +1410,11 @@ mod tests {
         let mut credentials = credentials(&directory, &db, 10);
         let keys = InMemorySpaceKeys::new();
         let space = [0xBB; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         space_create(&w, &keys, 10, space, "u:bb".into(), 10, None).unwrap();
         w.commit().unwrap();
 
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         let out = space_delete_registry(
             &w,
             None,
@@ -1447,7 +1448,7 @@ mod tests {
         let mut credentials = credentials(&directory, &db, 11);
         let keys = InMemorySpaceKeys::new();
         let space = [0xCC; 16];
-        let w = db.write_txn().unwrap();
+        let w = db.statement_write_txn().unwrap();
         assert!(
             !space_delete_registry(&w, None, &keys, Some(&mut credentials), 11, space, 1)
                 .unwrap()

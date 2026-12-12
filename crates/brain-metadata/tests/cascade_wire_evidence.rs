@@ -22,7 +22,7 @@ use brain_core::{
 };
 use brain_metadata::cascade::{cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx};
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
 use brain_metadata::DeclScope;
 use brain_metadata::{
     entity_put_named, normalize_name, predicate_intern, statement_create, MetadataDb, RowScope,
@@ -149,7 +149,7 @@ fn wire_evidence(ids: &[MemoryId]) -> EvidenceRef {
 fn create_wire_written_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId {
     let subject = put_entity(db, &format!("ada-{}", ids.len()));
     let pred = intern_fact_pred(db, &format!("knows_wire_{}", ids.len()));
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let s = Statement::new_root(
         StatementId::new(),
         StatementKind::Fact,
@@ -172,7 +172,7 @@ fn create_wire_written_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId {
 
 fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
     let rtxn = db.read_txn().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let guard = t.get(&id.to_bytes()).unwrap().unwrap();
     guard.value()
 }
@@ -207,7 +207,7 @@ fn forgetting_one_of_two_wire_citations_keeps_the_callers_confidence() {
     let mems = memory_ids(&db, 2);
     let stmt = create_wire_written_fact(&db, &mems);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let summary =
         cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, None).unwrap();
     wtxn.commit().unwrap();
@@ -233,14 +233,14 @@ fn reverting_a_forgotten_wire_citation_keeps_the_callers_confidence() {
     let mems = memory_ids(&db, 2);
     let stmt = create_wire_written_fact(&db, &mems);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let summary =
         cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, soft_undo())
             .unwrap();
     wtxn.commit().unwrap();
     assert_eq!(summary.evidence_dropped, 1);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let rsummary = cascade_revert_forget(&wtxn, scope(), mems[0], NOW + 2, BATCH).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(rsummary.statements_reverted, 1);
@@ -264,7 +264,7 @@ fn forgetting_the_sole_wire_citation_still_tombstones() {
     let mems = memory_ids(&db, 1);
     let stmt = create_wire_written_fact(&db, &mems);
 
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let summary =
         cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, None).unwrap();
     wtxn.commit().unwrap();
@@ -305,7 +305,7 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
             }
         })
         .collect();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let s = Statement::new_root(
         StatementId::new(),
         StatementKind::Fact,
@@ -342,7 +342,7 @@ fn forgetting_one_of_three_mixed_citations_recomputes_over_the_survivors() {
 
     let one_fact_tau_ns: u64 = 365 * 86_400 * 1_000_000_000;
     let forget_at = NOW + one_fact_tau_ns;
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let summary =
         cascade_forget_to_statements(&wtxn, mems[2], THRESHOLD, BATCH, forget_at, None).unwrap();
     wtxn.commit().unwrap();

@@ -1933,7 +1933,13 @@ mod tests {
             DerivationSettlement::Graph(graph),
         )
         .unwrap();
-        commit_space_derivation(f.db.write_txn().unwrap(), &derivation, &keys(), Lsn(lsn)).unwrap();
+        commit_space_derivation(
+            f.db.statement_write_txn().unwrap(),
+            &derivation,
+            &keys(),
+            Lsn(lsn),
+        )
+        .unwrap();
     }
 
     fn queue(f: &Fixture, keys: &InMemoryEntityKeys) -> Vec<EmbedCandidate> {

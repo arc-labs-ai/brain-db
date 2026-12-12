@@ -276,7 +276,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             NOW,
             1,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         stmt_ids.push(id);
@@ -404,7 +404,7 @@ fn snapshot(db: &MetadataDb, built: &BuiltGraph) -> GraphSnap {
 }
 
 fn commit_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> (u32, u32) {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let out = merge_entity(
         &wtxn,
         survivor,
@@ -421,7 +421,7 @@ fn commit_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> (u32, 
 }
 
 fn commit_unmerge(db: &MetadataDb, merged: EntityId) -> EntityId {
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = db.statement_write_txn().unwrap();
     let survivor = unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), UNMERGE_AT).unwrap();
     wtxn.commit().unwrap();
     survivor
@@ -652,7 +652,7 @@ proptest! {
 
         // Run the whole merge inside a txn, then drop it without commit.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             merge_entity(
                 &wtxn,
                 survivor,
@@ -677,7 +677,7 @@ proptest! {
         let rtxn = db.read_txn().unwrap();
         prop_assert_eq!(entity_get(&rtxn, &keys(), merged).unwrap().unwrap().merged_into, None);
         drop(rtxn);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), UNMERGE_AT).unwrap_err();
         prop_assert!(
             matches!(err, EntityMergeOpError::NotMerged(_)),
@@ -849,7 +849,7 @@ fn unmerge_dropped_before_commit_leaves_merged_state_intact() {
 
     // Run unmerge, drop before commit.
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), UNMERGE_AT).unwrap();
         // Intentional: no commit → rollback.
     }

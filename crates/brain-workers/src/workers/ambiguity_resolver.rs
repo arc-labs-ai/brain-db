@@ -523,7 +523,7 @@ impl AmbiguityResolverWorker {
         let source = EntityId::from(proposal.source_entity);
         let candidate = EntityId::from(proposal.candidate_entity);
         let wtxn = metadata
-            .write_txn()
+            .statement_write_txn()
             .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
         match merge_entity(
             &wtxn,

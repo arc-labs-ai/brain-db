@@ -745,7 +745,7 @@ mod index {
         // not a supersession — which the contest test below depends on.
         s.valid_from_unix_nanos = Some(at);
         s.valid_to_unix_nanos = valid_to;
-        let wtxn = db.write_txn().expect("wtxn");
+        let wtxn = db.statement_write_txn().expect("wtxn");
         statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, at).expect("create");
         wtxn.commit().expect("commit");
         id
@@ -923,7 +923,7 @@ mod index {
 
         let id = write_attribute(&store, subject, retracted, "penicillin", NOW);
         {
-            let wtxn = store.write_txn().expect("wtxn");
+            let wtxn = store.statement_write_txn().expect("wtxn");
             statement_retract(&wtxn, id, TombstoneReason::Retract, NOW + 1).expect("retract");
             wtxn.commit().expect("commit");
         }
@@ -1044,7 +1044,7 @@ mod index {
             NOW,
             1,
         );
-        let wtxn = db.write_txn().expect("wtxn");
+        let wtxn = db.statement_write_txn().expect("wtxn");
         statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).expect("create");
         wtxn.commit().expect("commit");
     }

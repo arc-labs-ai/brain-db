@@ -24,6 +24,7 @@
 //! soft-forgotten memory discards the undo records the soft one left: the
 //! cascade can no longer be reverted.
 
+use crate::StatementWriteTransaction;
 use brain_core::{MemoryId, StatementId};
 use redb::{ReadableTable, WriteTransaction};
 
@@ -126,7 +127,7 @@ pub enum SpaceForgetCascadeError {
 /// # Errors
 /// Storage errors, and dependent rows that do not decode.
 pub fn apply_space_forget_cascade(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     memory_id: MemoryId,
     transition: SpaceForgetTransition,
@@ -175,7 +176,7 @@ pub fn apply_space_forget_cascade(
 /// # Errors
 /// Storage errors, and dependent rows that do not decode.
 pub fn revert_space_forget(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     memory_id: MemoryId,
     restored_at_unix_nanos: u64,

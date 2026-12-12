@@ -399,3 +399,8 @@ mod storage_floor {
         println!("FLOOR metadata.redb empty = {bytes} bytes");
     }
 }
+
+pub use space_stats::{
+    ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,
+    StatementIndexMaintainer, StatementMaintainers, StatementWriteTransaction,
+};
