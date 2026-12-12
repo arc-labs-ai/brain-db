@@ -325,23 +325,33 @@ impl SpaceOperations {
                 .await?;
             (published, read.records().clone())
         };
+        let subject_limits = ctx.recall_subject_limits();
         let span = tracing::Span::current();
         let (result, stages) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
-                    let result = query.execute_recorded(
-                        &reader,
-                        deadline,
-                        txn_context,
-                        |subject| {
-                            #[cfg(feature = "wal-crash-test-hooks")]
-                            tracing::debug!("recall worker key lookup");
-                            keys.payload_key(subject).map(ReadPayloadKey)
-                        },
-                        &mut stages,
-                    );
+                    let result = query
+                        .with_subject_recall(
+                            &reader,
+                            Arc::clone(keys) as Arc<dyn brain_metadata::EntityKeys + Send + Sync>,
+                            subject_limits,
+                            &deadline,
+                        )
+                        .and_then(|query| {
+                            query.execute_recorded(
+                                &reader,
+                                deadline,
+                                txn_context,
+                                |subject| {
+                                    #[cfg(feature = "wal-crash-test-hooks")]
+                                    tracing::debug!("recall worker key lookup");
+                                    keys.payload_key(subject).map(ReadPayloadKey)
+                                },
+                                &mut stages,
+                            )
+                        });
                     #[cfg(feature = "wal-crash-test-hooks")]
                     tracing::debug!(
                         cancelled = matches!(

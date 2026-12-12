@@ -33,6 +33,7 @@ use crate::handlers::HypeCleanup;
 use crate::index::text_indexer::LexicalUpdates;
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
+use crate::subject_recall::SubjectRecallLimits;
 use crate::subscribe::{EventBus, EventEnvelope, SubscriptionRegistry};
 use crate::txn::TxnStore;
 use crate::writer::WalSink;
@@ -108,6 +109,7 @@ impl CrossEncoderSlot {
 #[derive(Clone)]
 pub struct OpsContext {
     recall_diversity_threshold: f32,
+    recall_subject_limits: SubjectRecallLimits,
     hype_cleanup: Arc<HypeCleanup>,
     /// Inner executor context — embedder, index, metadata, writer.
     /// Handlers borrow this to call brain-planner's `execute_*`.
@@ -332,6 +334,15 @@ impl OpsContext {
         self.recall_diversity_threshold
     }
 
+    pub fn with_recall_subject_limits(mut self, limits: SubjectRecallLimits) -> Self {
+        self.recall_subject_limits = limits;
+        self
+    }
+
+    pub fn recall_subject_limits(&self) -> SubjectRecallLimits {
+        self.recall_subject_limits
+    }
+
     /// Bind the authenticated namespace ID and name together for this request.
     #[must_use]
     pub fn with_named_caller_namespace(mut self, id: brain_core::NamespaceId, name: &str) -> Self {
@@ -514,6 +525,7 @@ impl OpsContext {
             executor,
             hype_cleanup,
             recall_diversity_threshold: 0.0,
+            recall_subject_limits: SubjectRecallLimits::default(),
             caller_namespace_name: None,
             caller_connection_id: [0u8; 16],
             caller_trust_tier: brain_core::TrustTier::Observed,

@@ -117,7 +117,7 @@ When `text` is empty, the content-hash dedup path hashes the vector bytes instea
 ```rust
 struct RecallRequest {
     cue_text: String,                        // the query
-    subject_name: String,                    // optional subject hint; never inferred from the cue
+    subject_name: String,                    // optional subject ranking hint
     max_results: u32,                        // safety cap on returned items; 0 = server default
     confidence_threshold: f32,               // [0, 1]; results below this are excluded
     session_filter: Option<Vec<SessionId>>,  // None = no filter
@@ -139,7 +139,7 @@ enum RecallScope { Space, Namespace }
 
 RECALL uses one path: lexical and semantic (ANN) lanes run by default, graph expansion runs when `include_graph` is set, and claim lookup uses the declared `resolved_cell`. A `txn_id` overlays that transaction's buffered writes on all lanes.
 
-There is likewise **no read "mode"**. `subject_name` is a hint and never addresses a claim cell; the server does not infer subjects or cells from the cue.
+There is likewise **no read "mode"**. A nonblank `subject_name` seeds subject statement ranking. With a blank hint, the server may detect known subject names in the cue. Subject ranking needs a cue. A hint without a cue is accepted and does not change the answer. Claim lookup uses only caller-declared `resolved_cell`.
 
 Fields:
 

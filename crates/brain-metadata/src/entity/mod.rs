@@ -10,6 +10,7 @@ pub mod merge;
 pub mod ops;
 pub mod reindex;
 pub mod review;
+pub mod subject_names;
 pub mod trigram;
 pub mod types;
 pub mod vector_frames;

@@ -110,7 +110,8 @@ impl SpaceRecordsOwnerStamp {
 /// the stamp for its row layout and indexes. A different stamp is refused
 /// before the database is returned to callers; incompatible files require a
 /// fresh data directory.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+/// Version 7 adds `subject_postings`, `subject_names` and `subject_names_by_entity`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -510,6 +511,31 @@ mod tests {
             }
             other => panic!("expected SchemaTooOld, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn schema_six_store_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, path) = fresh_db(&dir);
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SCHEMA_META_TABLE)
+            .unwrap()
+            .insert(SCHEMA_VERSION_KEY, &6)
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+
+        let result = crate::MetadataDb::open(&path);
+        assert!(
+            matches!(
+                result,
+                Err(crate::MetadataDbError::Schema(SchemaError::SchemaTooOld {
+                    found: 6,
+                    current: 7,
+                }))
+            ),
+            "expected schema 6 to be refused by schema 7, got {result:?}"
+        );
     }
 
     // -----------------------------------------------------------------

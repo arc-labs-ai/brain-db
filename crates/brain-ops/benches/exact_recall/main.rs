@@ -1,6 +1,7 @@
 //! Exact-space RECALL on the production resident path over a seeded generation.
 //!
 //! Flags: `--rows 1000,10000` (row counts) and `--samples N` (RECALLs per arm).
+//! Use `--subject-recall` for the paired subject-lane benchmark (10,000 rows, 2,000 samples per arm by default).
 //! Cargo's own flags (`--bench`) and unknown arguments are ignored.
 
 #[cfg(target_os = "linux")]
@@ -18,16 +19,21 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use brain_ops::handlers::recall::ResidentRecall;
+    use brain_ops::subject_recall::{detect_subjects, SubjectRecallLimits};
     use brain_ops::test_support::keyed_ops_context_for_tests;
     use brain_ops::RequestCaller;
     use brain_planner::executor::QueryDeadline;
     use brain_protocol::ops::memory::RecallRequest;
 
-    use crate::fixture::{recall_keys, unit_vector, SeededSpace, CUE};
+    use crate::fixture::{
+        recall_keys, subject_keys, unit_vector, SeededSpace, CUE, FILTER_SESSION, SUBJECT_NAME,
+    };
     use crate::probes::{ArmReport, Latencies, Memory, SyscallTally, ThreadIo, TracedLanes};
 
     const DEFAULT_ROWS: [u64; 3] = [1_000, 10_000, 100_000];
@@ -78,32 +84,54 @@ mod linux {
     struct Args {
         rows: Vec<u64>,
         samples: usize,
+        subject_recall: bool,
+        rss_child: Option<bool>,
     }
 
     fn parse_args() -> Args {
-        let mut args = Args {
-            rows: DEFAULT_ROWS.to_vec(),
-            samples: DEFAULT_SAMPLES,
-        };
+        let mut rows = None;
+        let mut samples = None;
+        let mut subject_recall = false;
+        let mut rss_child = None;
         let mut iter = std::env::args().skip(1);
         while let Some(flag) = iter.next() {
             match flag.as_str() {
+                "--subject-recall" => subject_recall = true,
+                "--subject-rss-enabled" => rss_child = Some(true),
+                "--subject-rss-disabled" => rss_child = Some(false),
                 "--rows" => {
                     let value = iter.next().expect("--rows needs a comma-separated list");
-                    args.rows = value
-                        .split(',')
-                        .map(|rows| rows.trim().parse().expect("--rows must be integers"))
-                        .collect();
+                    rows = Some(
+                        value
+                            .split(',')
+                            .map(|rows| rows.trim().parse().expect("--rows must be integers"))
+                            .collect(),
+                    );
                 }
                 "--samples" => {
-                    args.samples = iter
-                        .next()
-                        .and_then(|value| value.parse().ok())
-                        .expect("--samples needs an integer");
+                    samples = Some(
+                        iter.next()
+                            .expect("--samples needs an integer")
+                            .parse()
+                            .expect("--samples needs an integer"),
+                    );
                 }
                 _ => {}
             }
         }
+        let subject = subject_recall || rss_child.is_some();
+        let args = Args {
+            rows: rows.unwrap_or_else(|| {
+                if subject {
+                    vec![10_000]
+                } else {
+                    DEFAULT_ROWS.to_vec()
+                }
+            }),
+            samples: samples.unwrap_or(if subject { 2_000 } else { DEFAULT_SAMPLES }),
+            subject_recall,
+            rss_child,
+        };
         assert!(
             args.samples > 0 && !args.rows.is_empty() && !args.rows.contains(&0),
             "--rows and --samples must be positive"
@@ -308,9 +336,242 @@ mod linux {
         }
     }
 
+    thread_local! {
+        static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct BenchAllocator;
+
+    #[global_allocator]
+    static ALLOCATOR: BenchAllocator = BenchAllocator;
+
+    impl BenchAllocator {
+        fn record(bytes: usize) {
+            ALLOCATED.with(|total| {
+                if let Some(previous) = total.get() {
+                    total.set(Some(previous + bytes));
+                }
+            });
+        }
+    }
+
+    // SAFETY: all operations forward their pointer and layout contracts to System.
+    unsafe impl GlobalAlloc for BenchAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            Self::record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            Self::record(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            Self::record(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SubjectArm {
+        Disabled,
+        Known,
+        NoMatch,
+        Session,
+    }
+
+    impl SubjectArm {
+        const ALL: [Self; 4] = [Self::Disabled, Self::Known, Self::NoMatch, Self::Session];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Disabled => "disabled",
+                Self::Known => "known",
+                Self::NoMatch => "no-match",
+                Self::Session => "session",
+            }
+        }
+
+        fn limits(self) -> SubjectRecallLimits {
+            if matches!(self, Self::Disabled) {
+                SubjectRecallLimits::new(0, 32, 256, 64, 128).unwrap()
+            } else {
+                SubjectRecallLimits::default()
+            }
+        }
+
+        fn cue(self) -> String {
+            let name = if matches!(self, Self::NoMatch) {
+                "Unknown"
+            } else {
+                SUBJECT_NAME
+            };
+            format!(
+                "{CUE} from the available records please describe which activities appear across \
+                 different conversations and identify any recurring ways people usually spend their \
+                 time when talking together about hobbies they enjoy with {name}"
+            )
+        }
+    }
+
+    struct SubjectTrial {
+        mode: SubjectArm,
+        caller: RequestCaller,
+        reader: brain_planner::executor::ResidentSpaceRead,
+        lexical: Arc<brain_index::TantivyLexicalRetriever>,
+        cue: String,
+        keys: Arc<brain_metadata::InMemoryEntityKeys>,
+        times: Vec<Duration>,
+    }
+
+    impl SubjectTrial {
+        fn new(
+            mode: SubjectArm,
+            space: &SeededSpace,
+            lexical: Arc<brain_index::TantivyLexicalRetriever>,
+            samples: usize,
+        ) -> Self {
+            Self {
+                mode,
+                caller: caller(space),
+                reader: space.read(),
+                lexical,
+                cue: mode.cue(),
+                keys: Arc::new(subject_keys()),
+                times: Vec::with_capacity(samples),
+            }
+        }
+
+        fn recall(
+            &self,
+            fixture: &brain_ops::test_support::KeyedOpsFixture,
+            trace: bool,
+        ) -> brain_protocol::ops::memory::RecallResponseFrame {
+            let request = RecallRequest {
+                cue_text: self.cue.clone(),
+                session_filter: matches!(self.mode, SubjectArm::Session)
+                    .then(|| vec![FILTER_SESSION]),
+                ..request(trace)
+            };
+            let deadline = QueryDeadline::new(Instant::now() + DEADLINE, Arc::default());
+            futures_lite::future::block_on(ResidentRecall::prepare(
+                request,
+                &self.caller,
+                &fixture.ctx,
+            ))
+            .unwrap()
+            .with_statement_search(self.lexical.clone())
+            .with_subject_recall(
+                &self.reader,
+                self.keys.clone(),
+                self.mode.limits(),
+                &deadline,
+            )
+            .unwrap()
+            .execute(&self.reader, deadline, None, |_| Ok(subject_keys()))
+            .unwrap()
+        }
+
+        fn detection_bytes(&self) -> usize {
+            self.reader
+                .with_scoped_snapshot(
+                    brain_planner::executor::QueryExecutionError::Records,
+                    |txn, scope| {
+                        ALLOCATED.set(Some(0));
+                        let result = detect_subjects(
+                            txn,
+                            scope,
+                            self.keys.as_ref(),
+                            "",
+                            &self.cue,
+                            self.mode.limits(),
+                            &|| Ok(()),
+                        );
+                        let bytes = ALLOCATED.replace(None).expect("allocation counter enabled");
+                        std::hint::black_box(result?);
+                        Ok(bytes)
+                    },
+                )
+                .unwrap()
+        }
+
+        fn report(self, fixture: &brain_ops::test_support::KeyedOpsFixture, rows: u64) {
+            let trace = self
+                .recall(fixture, true)
+                .trace
+                .expect("traced subject recall");
+            let mut statements = trace
+                .retrievers
+                .iter()
+                .filter(|lane| lane.name == brain_protocol::RetrieverNameWire::Statement);
+            let lexical_hits = statements.next().map_or(0, |lane| lane.candidates.len());
+            let subject_hits = statements.next().map_or(0, |lane| lane.candidates.len());
+            let detection_bytes = self.detection_bytes();
+            let latency = Latencies::new(self.times);
+            println!("subject_recall rows={rows} arm={} samples={} p50_us={} p99_us={} lexical_hits={lexical_hits} subject_hits={subject_hits} cue_tokens={} detection_bytes={detection_bytes}",
+                self.mode.name(), latency.len(), latency.p50_us(), latency.p99_us(),
+                self.cue.split_whitespace().count());
+        }
+    }
+
+    fn run_subject(rows: u64, samples: usize) {
+        for flag in ["--subject-rss-disabled", "--subject-rss-enabled"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([flag, "--rows", &rows.to_string()])
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "subject measurement child {flag} failed: {status}"
+            );
+        }
+
+        let disabled = SeededSpace::build_subject(rows, false, false);
+        let enabled = SeededSpace::build_subject(rows, true, false);
+        let (_root, fixture) = context(false);
+        let without_index = disabled.statement_search();
+        let with_index = enabled.statement_search();
+        let mut trials = SubjectArm::ALL.map(|mode| {
+            let (space, lexical) = if matches!(mode, SubjectArm::Disabled) {
+                (&disabled, &without_index)
+            } else {
+                (&enabled, &with_index)
+            };
+            SubjectTrial::new(mode, space, lexical.clone(), samples)
+        });
+        for trial in &trials {
+            std::hint::black_box(trial.recall(&fixture, false));
+        }
+        for round in 0..samples {
+            for step in 0..trials.len() {
+                let trial = &mut trials[(round + step) % SubjectArm::ALL.len()];
+                let start = Instant::now();
+                let answer = trial.recall(&fixture, false);
+                trial.times.push(start.elapsed());
+                std::hint::black_box(answer);
+            }
+        }
+        for trial in trials {
+            trial.report(&fixture, rows);
+        }
+    }
+
     pub fn run() {
         let args = parse_args();
         for rows in args.rows {
+            if let Some(enabled) = args.rss_child {
+                SeededSpace::build_subject(rows, enabled, true);
+                continue;
+            }
+            if args.subject_recall {
+                run_subject(rows, args.samples);
+                continue;
+            }
             let lexical = SeededSpace::build(rows, false);
             run_arm(Mode::LexicalWarm, &lexical, args.samples);
             run_arm(Mode::LexicalCold, &lexical, args.samples.min(COLD_SAMPLES));

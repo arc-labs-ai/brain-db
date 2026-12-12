@@ -158,45 +158,40 @@ pub enum EntityOpError {
 // Normalization.
 // ---------------------------------------------------------------------------
 
-/// Normalize a name for tagging.
-///
-/// 1. `trim()` leading/trailing whitespace.
-/// 2. `to_lowercase()` — Unicode-aware via the Rust stdlib.
-/// 3. Collapse any internal whitespace run (spaces / tabs / newlines)
-///    to a single ASCII space.
-/// 4. Strip a leading English determiner (`the / a / an / this /
-///    that`). LLM extractors routinely emit `"the customer support
-///    team"`, `"the Phoenix project"`, etc.; stripping the article
-///    folds those into the same tag as the bare form so repeated
-///    extractions converge on one EntityId.
-///
-/// Two spellings that normalise alike produce one tag and are therefore
-/// **one entity**.
-///
-/// Idempotent: `normalize_name(normalize_name(s)) == normalize_name(s)`.
+/// Fold spelling for name tagging and cue detection.
 #[must_use]
-pub fn normalize_name(s: &str) -> String {
+pub fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    // Fold to canonical composition (NFC) FIRST so a precomposed "São Paulo"
-    // (`ã` = U+00E3) and a decomposed one (`a` + U+0303) produce the same key
-    // — otherwise the same real-world name splits into duplicate entities
-    // depending on the client's input method. Casefolding follows.
-    let collapsed: String = s
-        .nfc()
+
+    s.nfc()
         .collect::<String>()
         .trim()
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
-    strip_leading_determiner(&collapsed).to_string()
+        .join(" ")
+}
+
+/// Normalize a name for tagging.
+///
+/// Steps 1–3 are shared with [`fold_name`].
+///
+/// 1. Compose Unicode to NFC, then trim leading and trailing whitespace.
+/// 2. Lowercase using Unicode-aware rules.
+/// 3. Collapse internal whitespace runs to a single ASCII space.
+/// 4. Strip a leading English determiner (`the / a / an / this / that`).
+///
+/// Two spellings that normalise alike produce one tag.
+#[must_use]
+pub fn normalize_name(s: &str) -> String {
+    strip_leading_determiner(&fold_name(s)).to_string()
 }
 
 /// Strip a leading English determiner from a lowercase normalized
 /// name. Returns the input unchanged when no determiner matches or
 /// when the residue would be empty (a bare `"the"` stays as
 /// `"the"` rather than collapsing to an empty key).
-fn strip_leading_determiner(s: &str) -> &str {
+pub fn strip_leading_determiner(s: &str) -> &str {
     const ARTICLES: &[&str] = &["the ", "a ", "an ", "this ", "that "];
     for art in ARTICLES {
         if let Some(rest) = s.strip_prefix(art) {
@@ -524,6 +519,7 @@ fn index_spelling(
         row.entity_id(),
         &trigrams,
     )?;
+    super::subject_names::index_subject_name(wtxn, keys, scope, row.entity_id(), spelling)?;
     Ok(())
 }
 
@@ -2584,6 +2580,7 @@ pub fn teardown_resolver_indexes(
             t.remove(&v)?;
         }
     }
+    super::subject_names::unindex_subject_names(wtxn, scope, row.entity_id())?;
     super::trigram::remove_all_entity_trigrams(wtxn, scope, row.entity_type(), row.entity_id())?;
     entity_vector_remove(wtxn, row.entity_id())?;
     let _ = keys;

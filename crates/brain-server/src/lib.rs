@@ -1364,7 +1364,10 @@ mod linux_main {
             .with_live_worker_intervals(worker_intervals)
             .with_generation_custody(key_sources);
         let statement_maintainers = Arc::new(brain_metadata::StatementMaintainers::new(
-            Vec::new(),
+            vec![
+                Arc::new(brain_metadata::statement::SubjectPostingsMaintainer)
+                    as Arc<dyn brain_metadata::StatementIndexMaintainer>,
+            ],
             Vec::new(),
             cfg.hnsw.pending_capacity.get(),
         ));

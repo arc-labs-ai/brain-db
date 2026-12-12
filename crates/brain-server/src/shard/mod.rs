@@ -111,6 +111,7 @@ use brain_metadata::tables::shard_model::{
 };
 use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
+use brain_ops::subject_recall::SubjectRecallLimits;
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
@@ -755,6 +756,7 @@ impl PublicationCache {
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
     recall_diversity_threshold: f32,
+    recall_subject_limits: SubjectRecallLimits,
     runtime_memory: Option<ShardRuntimeMemory>,
     boot_nonce: BootNonce,
     receipt_config: crate::config::ReceiptConfig,
@@ -1258,6 +1260,9 @@ pub enum ShardSpawnConfigError {
     /// The query-embed hedge delay is out of range.
     #[error("retrieval.query_embed_hedge_ms: {0}")]
     QueryEmbedHedge(#[from] brain_ops::HedgeDelayTooLong),
+    /// A `[retrieval.subject_recall]` setting is out of range or inconsistent.
+    #[error("retrieval.subject_recall.{0}")]
+    SubjectRecall(brain_ops::subject_recall::SubjectRecallLimitError),
 }
 
 /// Bounds the number of queued requests in a shard's request channel.
@@ -1311,6 +1316,7 @@ impl ShardSpawnConfig {
             receipt_config: crate::config::ReceiptConfig::default(),
             recall_diversity_threshold: crate::config::RetrievalConfig::default()
                 .diversity_threshold,
+            recall_subject_limits: SubjectRecallLimits::default(),
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1369,6 +1375,7 @@ impl ShardSpawnConfig {
         deps: ShardDeps,
     ) -> Result<Self, ShardSpawnConfigError> {
         let pending_capacity = Self::validate_pending_capacity(cfg.hnsw.pending_capacity)?;
+        let recall_subject_limits = Self::subject_recall_limits(&cfg.retrieval.subject_recall)?;
         let bounds = brain_core::bounds::active();
         let causal_whitelist: Vec<(String, String)> = cfg
             .workers
@@ -1393,6 +1400,7 @@ impl ShardSpawnConfig {
             boot_nonce: BootNonce::from_clock(),
             receipt_config: cfg.monitoring.receipts.clone(),
             recall_diversity_threshold: cfg.retrieval.diversity_threshold,
+            recall_subject_limits,
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1542,6 +1550,19 @@ impl ShardSpawnConfig {
     pub fn with_live_worker_intervals(mut self, publisher: LiveWorkerIntervalPublisher) -> Self {
         self.live_worker_intervals = Some(publisher);
         self
+    }
+
+    fn subject_recall_limits(
+        settings: &crate::config::SubjectRecallSettings,
+    ) -> Result<SubjectRecallLimits, ShardSpawnConfigError> {
+        SubjectRecallLimits::new(
+            settings.max_subjects,
+            settings.max_cue_tokens,
+            settings.max_name_probes,
+            settings.per_subject_window,
+            settings.request_window,
+        )
+        .map_err(ShardSpawnConfigError::SubjectRecall)
     }
 
     fn validate_pending_capacity(
@@ -5344,6 +5365,7 @@ fn spawn_shard_with_bounds(
     let query_metrics_for_handle: Arc<brain_ops::QueryMetrics> =
         Arc::new(brain_ops::QueryMetrics::new());
     let recall_diversity_threshold = cfg.recall_diversity_threshold;
+    let recall_subject_limits = cfg.recall_subject_limits;
     let query_metrics_for_closure = query_metrics_for_handle.clone();
     // The write path's family is built out here for the same reason:
     // the writer itself lives inside the executor closure, so the
@@ -5943,6 +5965,7 @@ fn spawn_shard_with_bounds(
                     Arc::clone(&hype_cleanup_for_shard),
                 )
                 .with_recall_diversity_threshold(recall_diversity_threshold)
+                .with_recall_subject_limits(recall_subject_limits)
                 .with_event_bus(event_bus.clone())
                 .with_extractor_registry(extractor_registry)
                 .with_classifier_config(classifier_config)
@@ -8966,6 +8989,116 @@ mod tests {
                 limit: 1_000,
             })
         ));
+    }
+
+    #[test]
+    fn subject_recall_config_rejects_invalid_limits() {
+        use crate::config::{Config, RetrievalConfig, SubjectRecallSettings};
+
+        let defaults = SubjectRecallSettings::default();
+        let required_probes =
+            SubjectRecallLimits::windows(defaults.max_cue_tokens) + 4 * defaults.max_subjects;
+        let invalid = [
+            (
+                "max_subjects",
+                SubjectRecallSettings {
+                    max_subjects: 9,
+                    ..defaults
+                },
+            ),
+            (
+                "max_cue_tokens",
+                SubjectRecallSettings {
+                    max_cue_tokens: 65,
+                    ..defaults
+                },
+            ),
+            (
+                "max_name_probes",
+                SubjectRecallSettings {
+                    max_name_probes: 2049,
+                    ..defaults
+                },
+            ),
+            (
+                "per_subject_window",
+                SubjectRecallSettings {
+                    per_subject_window: 257,
+                    request_window: 512,
+                    ..defaults
+                },
+            ),
+            (
+                "request_window",
+                SubjectRecallSettings {
+                    request_window: 513,
+                    ..defaults
+                },
+            ),
+            (
+                "per_subject_window",
+                SubjectRecallSettings {
+                    per_subject_window: 0,
+                    ..defaults
+                },
+            ),
+            (
+                "request_window",
+                SubjectRecallSettings {
+                    request_window: 0,
+                    ..defaults
+                },
+            ),
+            (
+                "per_subject_window",
+                SubjectRecallSettings {
+                    per_subject_window: 2,
+                    request_window: 1,
+                    ..defaults
+                },
+            ),
+            (
+                "max_name_probes",
+                SubjectRecallSettings {
+                    max_name_probes: required_probes - 1,
+                    ..defaults
+                },
+            ),
+        ];
+        let mut cfg = Config::for_tests();
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert_eq!(spawn.recall_subject_limits, SubjectRecallLimits::default());
+        for (setting, limits) in invalid {
+            cfg.retrieval.subject_recall = limits;
+            let Err(error @ ShardSpawnConfigError::SubjectRecall(_)) =
+                ShardSpawnConfig::from_config(&cfg, stub_shard_deps())
+            else {
+                panic!("expected subject recall config refusal for {setting}: {limits:?}");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("retrieval.subject_recall.{setting}")),
+                "{error}"
+            );
+        }
+
+        #[derive(serde::Deserialize)]
+        struct RetrievalSection {
+            retrieval: RetrievalConfig,
+        }
+        let section: RetrievalSection =
+            toml::from_str("[retrieval.subject_recall]\nmax_subjects = 0\n").unwrap();
+        assert_eq!(
+            section.retrieval.subject_recall,
+            SubjectRecallSettings {
+                max_subjects: 0,
+                ..defaults
+            }
+        );
+        cfg.retrieval = section.retrieval;
+        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
+        assert!(!spawn.recall_subject_limits.enabled());
     }
 
     #[test]

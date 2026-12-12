@@ -4447,6 +4447,276 @@ define predicate admires {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subject_postings_match_recount_after_restart() {
+        use crate::entity::subject_names::{
+            subject_name_tag, SUBJECT_NAMES_BY_ENTITY_TABLE, SUBJECT_NAMES_TABLE,
+        };
+        use crate::recovery::memory::cascade_space_forget;
+        use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
+        use crate::statement::{
+            statement_create, StatementEligibility, SubjectPostingsMaintainer,
+            SUBJECT_POSTINGS_TABLE,
+        };
+        use crate::tables::entity::ENTITIES_TABLE;
+        use crate::tables::entity_mention::AttributeIntent;
+        use crate::tables::memory::MEMORIES_TABLE;
+        use crate::tables::statement::{
+            metadata_from_statement, subject_kind_byte, OpenStatementRows,
+        };
+        use brain_core::{
+            EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, RequestId, SessionId, SourceGroup,
+        };
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let scope = test_scope();
+        let keys = keys();
+        let survivor = person_entity("Replay Survivor");
+        let merged = person_entity("Replay Duplicate");
+        let alias = "Replay Alias";
+        let kept_memory = MemoryId::pack(scope.namespace_id, 2, 1);
+        let forgotten_memory = MemoryId::pack(scope.namespace_id, 3, 1);
+        let statement = |memory_id| {
+            let mut statement = schemaless_statement(merged.id);
+            statement.evidence =
+                EvidenceRef::Inline(Box::new(smallvec::smallvec![EvidenceEntry {
+                    memory_id,
+                    source_group: SourceGroup::from_group_id(1),
+                    confidence_milli: 900,
+                    timestamp_unix_nanos: NOW,
+                    extractor_id: ExtractorId::from(0),
+                }]));
+            statement
+        };
+        let kept = statement(kept_memory);
+        let forgotten = statement(forgotten_memory);
+        let registered = |dir| {
+            fresh_db(dir).with_statement_maintainers(Arc::new(crate::StatementMaintainers::new(
+                vec![Arc::new(SubjectPostingsMaintainer)],
+                vec![],
+                0,
+            )))
+        };
+        let seed_sources = |db: &MetadataDb| {
+            let txn = db.write_txn().unwrap();
+            for id in [kept_memory, forgotten_memory] {
+                crate::test_support::write_memory(&txn, scope, id).unwrap();
+            }
+            txn.commit().unwrap();
+        };
+        let forget = |db: &MetadataDb| {
+            let txn = db.statement_write_txn().unwrap();
+            let payload = ForgetPayload {
+                memory_id: forgotten_memory,
+                request_id: RequestId::from([9; 16]),
+                space_id: scope.space(),
+                namespace_id: scope.namespace(),
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            };
+            let prior = db
+                .forget_memory_in_txn(&txn, 16, NOW + 3, &payload)
+                .unwrap();
+            cascade_space_forget(&txn, &payload, prior, NOW + 3).unwrap();
+            txn.commit().unwrap();
+        };
+        let check = |db: &MetadataDb| {
+            let read = db.read_txn().unwrap();
+            let memories = read.open_table(MEMORIES_TABLE).unwrap();
+            assert!(memories
+                .get(forgotten_memory.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .is_hard_forgotten());
+            let mut postings = BTreeSet::new();
+            for entry in read.open_statement_rows().unwrap().iter().unwrap() {
+                let (_, row) = entry.unwrap();
+                let row = row.value();
+                if row.subject_kind != subject_kind_byte::ENTITY {
+                    continue;
+                }
+                if let Some(eligible) = StatementEligibility::of(&row, scope) {
+                    let source = eligible.source().to_be_bytes();
+                    assert!(memories.get(source).unwrap().unwrap().value().is_active());
+                    postings.insert((
+                        (
+                            row.namespace_id,
+                            row.space_id_bytes,
+                            row.subject_entity_bytes,
+                            row.extracted_at_unix_nanos,
+                            row.statement_id_bytes,
+                        ),
+                        source,
+                    ));
+                }
+            }
+            assert_eq!(
+                postings,
+                BTreeSet::from([(
+                    (
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        survivor.id.to_bytes(),
+                        kept.extracted_at_unix_nanos,
+                        kept.id.to_bytes()
+                    ),
+                    kept_memory.to_be_bytes(),
+                )])
+            );
+            let actual_postings = read
+                .open_table(SUBJECT_POSTINGS_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|entry| {
+                    let (key, source) = entry.unwrap();
+                    (key.value(), source.value())
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                actual_postings, postings,
+                "postings differ from statement recount"
+            );
+
+            let mut names = BTreeSet::new();
+            for entry in read.open_table(ENTITIES_TABLE).unwrap().iter().unwrap() {
+                let (key, row) = entry.unwrap();
+                let row_scope = row.value().scope();
+                let id = key.value();
+                let entity = entity_get(&read, &keys, EntityId::from(id))
+                    .unwrap()
+                    .unwrap();
+                for spelling in entity.canonical_name.iter().chain(&entity.aliases) {
+                    let tag = subject_name_tag(&keys, spelling).unwrap().unwrap();
+                    names.insert((row_scope.namespace_id, row_scope.space_id_bytes, tag, id));
+                }
+            }
+            assert_eq!(names.len(), 3);
+            let reverse = names
+                .iter()
+                .map(|&(ns, space, tag, id)| (ns, space, id, tag))
+                .collect::<BTreeSet<_>>();
+            let actual_names = read
+                .open_table(SUBJECT_NAMES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .collect::<BTreeSet<_>>();
+            let actual_reverse = read
+                .open_table(SUBJECT_NAMES_BY_ENTITY_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                actual_names, names,
+                "forward names differ from entity recount"
+            );
+            assert_eq!(
+                actual_reverse, reverse,
+                "reverse names differ from entity recount"
+            );
+            (actual_postings, actual_names, actual_reverse)
+        };
+
+        let live_dir = TempDir::new().unwrap();
+        {
+            let live = registered(&live_dir);
+            seed_sources(&live);
+            let txn = live.statement_write_txn().unwrap();
+            for entity in [&survivor, &merged] {
+                entity_put_named(
+                    &txn,
+                    &keys,
+                    scope,
+                    entity,
+                    Some(FIXTURE_SUBJECT),
+                    SessionId::DEFAULT,
+                    MemoryId::from_raw(1),
+                    NOW,
+                )
+                .unwrap();
+            }
+            super::entity_rename(
+                &txn,
+                &keys,
+                merged.id,
+                &mention_body(alias, NOW + 1).to_mention(AttributeIntent::Unchanged),
+            )
+            .unwrap();
+            for (name, statement) in [("kept", &kept), ("forgotten", &forgotten)] {
+                let mut statement = statement.clone();
+                statement.predicate = super::predicate_intern_or_get(
+                    &txn,
+                    DeclScope::space("app", scope.space_id_bytes),
+                    name,
+                    0,
+                    NOW,
+                )
+                .unwrap();
+                assert_eq!(
+                    statement_create(&txn, scope, SessionId::DEFAULT, &statement, NOW).unwrap(),
+                    statement.id
+                );
+            }
+            super::merge_entity(
+                &txn,
+                survivor.id,
+                merged.id,
+                0.95,
+                "duplicate".into(),
+                super::MergeActor::System,
+                7 * 24 * 60 * 60,
+                NOW + 2,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            forget(&live);
+        }
+        let live = registered(&live_dir);
+        let expected = check(&live);
+
+        let replay_dir = TempDir::new().unwrap();
+        let replay = registered(&replay_dir);
+        seed_sources(&replay);
+        let replay_all = || {
+            replay
+                .apply_entity_create(10, &create_body(&survivor, scope))
+                .unwrap();
+            replay
+                .apply_entity_create(11, &create_body(&merged, scope))
+                .unwrap();
+            replay
+                .apply_entity_rename(12, &entity_rename_from(scope, merged.id, alias, NOW + 1))
+                .unwrap();
+            for (lsn, name, statement) in [(13, "kept", &kept), (14, "forgotten", &forgotten)] {
+                let body = encode_statement_create(&StatementCreateBody {
+                    meta: metadata_from_statement(statement, scope),
+                    predicate_intern_hint: Some(("app".into(), name.into())),
+                    evidence_overflow: Vec::new(),
+                });
+                replay.apply_statement_create(lsn, &body).unwrap();
+            }
+            replay
+                .apply_entity_merge(
+                    15,
+                    &entity_merge_from(scope, merged.id, survivor.id, NOW + 2),
+                )
+                .unwrap();
+            forget(&replay);
+        };
+        replay_all();
+        assert_eq!(check(&replay), expected);
+        replay_all();
+        assert_eq!(check(&replay), expected);
+    }
+
     #[test]
     fn replayed_statement_is_reachable_by_a_session_scoped_read() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};

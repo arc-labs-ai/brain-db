@@ -240,14 +240,14 @@ pub struct EdgeRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallRequest {
     pub cue_text: String,
-    /// A subject named by the caller, as a name, to seed the graph lane.
+    /// An optional name that seeds subject statement ranking.
     ///
     /// **Rank only.** It is resolved server-side through a name index, which
     /// can resolve to the wrong entity when two entities share a name, so it
     /// may raise a candidate and must never address a cell. Declaring the
     /// cell is [`Self::resolved_cell`], which carries the subject's id.
-    /// Empty when the caller names no subject. The server never mines subjects
-    /// from the cue.
+    /// With an empty hint, the server may detect known subject names in the cue.
+    /// Subject ranking needs a cue. A hint without a cue is accepted and does not change the answer.
     pub subject_name: String,
     /// Safety cap on returned items (set members / episodic hits). NOT a
     /// ranking knob — the answer's shape comes from the data + kind, never
