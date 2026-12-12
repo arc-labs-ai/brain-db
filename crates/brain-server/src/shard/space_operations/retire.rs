@@ -101,6 +101,10 @@ pub async fn delete_space(
         Err(OpError::NotFound { what: "space", .. }) => return Ok(absent),
         Err(error) => return Err(error),
     };
+    operations
+        .stores
+        .check_admission(key.namespace())
+        .map_err(OpError::from)?;
     let admitted = operations
         .enqueue(key, LaneJob::Retire(job), JobClass::Foreground, None)
         .await;
@@ -225,6 +229,7 @@ impl SpaceOperations {
         custody: NamespaceCustody,
         job: &RetireJob,
     ) -> Result<(LaneHold, SpaceRetirePayload, u64, Arc<GenerationReadKeys>), OpError> {
+        let control = self.stores.get(key.namespace()).map_err(OpError::from)?;
         if let Some(cause) = custody.faulted() {
             return Err(unavailable(format!(
                 "namespace key custody requires reconciliation: {cause}"
@@ -247,7 +252,6 @@ impl SpaceOperations {
             now_unix_nanos()?,
         )
         .map_err(|error| OpError::InvalidRequest(format!("SPACE_DELETE: {error}")))?;
-        let control = self.stores.get(key.namespace()).map_err(unavailable)?;
         begin_space_retirement(
             control.db(),
             identity,

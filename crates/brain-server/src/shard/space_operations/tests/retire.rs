@@ -114,6 +114,118 @@ fn is_retryable_refusal(result: Result<impl std::fmt::Debug, OpError>) -> bool {
 }
 
 #[test]
+fn space_delete_preserves_quarantined_custody_before_lane_admission() {
+    assert_quarantined_delete(QuarantineOrder::BeforeAdmission);
+}
+
+#[test]
+fn space_delete_preserves_quarantined_custody_after_lane_admission() {
+    assert_quarantined_delete(QuarantineOrder::AfterAdmission);
+}
+
+#[derive(Clone, Copy)]
+enum QuarantineOrder {
+    BeforeAdmission,
+    AfterAdmission,
+}
+
+fn assert_quarantined_delete(order: QuarantineOrder) {
+    use brain_planner::executor::context::StoreGate;
+    use futures_lite::future::{poll_once, yield_now};
+
+    use super::super::super::quarantine::Quarantine;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let gate = Arc::new(Quarantine::assess(fixture.stores.catalog(), None));
+        let control = fixture.stores.get(fixture.namespace).unwrap();
+        let placements = SpacePlacements::new(control.db(), fixture.paths.uuid(), LIMIT).unwrap();
+        let (wal, drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone().with_gate(gate.clone()),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap(),
+        );
+        let slot_key = key(&fixture, fixture.first);
+        let published = owner.published(slot_key, None).await.unwrap();
+        assert_eq!(published.identity(), fixture.first);
+        drop(published);
+
+        let writer = fixture.caller(fixture.first, None);
+        let intent = fixture.intent(fixture.first, &writer, 1, RequestId::from([1; 16]), 11);
+        let ahead = glommio::spawn_local(owner.clone().persist_encode(writer, intent));
+        let held = drain.recv_async().await.unwrap();
+        expect_payload(&held, fixture.first);
+        let depth = || owner.registry.sample().max_lane_depth();
+        let initial_depth = depth();
+        assert_eq!(initial_depth, 1);
+
+        let quarantine = || {
+            gate.enter(fixture.namespace, fixture.paths.uuid(), "replica lost");
+        };
+        if matches!(order, QuarantineOrder::BeforeAdmission) {
+            quarantine();
+        }
+        let mut deleting = std::pin::pin!(owner
+            .clone()
+            .delete_space(deleter(fixture.first.space()), delete()));
+        let mut response = None;
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while depth() == initial_depth && std::time::Instant::now() < until {
+            response = poll_once(deleting.as_mut()).await;
+            if response.is_some() {
+                break;
+            }
+            yield_now().await;
+        }
+        let observed_depth = depth();
+        if matches!(order, QuarantineOrder::AfterAdmission) {
+            quarantine();
+        }
+        deliver(held, &owner, Lsn(1));
+        ahead.await.unwrap();
+
+        let result = match order {
+            QuarantineOrder::BeforeAdmission => {
+                assert_eq!(
+                    observed_depth, initial_depth,
+                    "quarantined delete entered the lane"
+                );
+                response.expect("quarantined delete must answer while the write is held")
+            }
+            QuarantineOrder::AfterAdmission => {
+                assert_eq!(
+                    observed_depth,
+                    initial_depth + 1,
+                    "delete must queue before quarantine"
+                );
+                assert!(response.is_none());
+                deleting.await
+            }
+        };
+        match result {
+            Err(OpError::NamespaceCustodyLost { namespace, detail }) => {
+                assert_eq!(namespace, fixture.paths.uuid().to_string());
+                assert!(detail.starts_with("keystore.quarantined:"), "{detail}");
+            }
+            other => panic!("expected permanent namespace custody loss, got {other:?}"),
+        }
+        let placement = placements.lookup(fixture.first.space()).unwrap().unwrap();
+        assert!(matches!(placement.state(), PlacementState::Active(_)));
+        assert_eq!(
+            owner.registry.resident(slot_key).unwrap().identity(),
+            fixture.first
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+#[test]
 fn retire_erases_only_the_space_and_a_repeat_finds_nothing() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {

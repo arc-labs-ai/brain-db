@@ -857,7 +857,10 @@ impl NamespaceStores {
 
     /// Whether an operation may resolve `namespace`: the gate's refusal,
     /// except for the lift's admitting view.
-    fn admission(&self, namespace: brain_core::NamespaceId) -> Result<(), MetadataDbError> {
+    pub fn check_admission(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<(), MetadataDbError> {
         if self.admitted == Some(namespace) {
             return Ok(());
         }
@@ -896,7 +899,7 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        self.admission(namespace)?;
+        self.check_admission(namespace)?;
         let mut state = self.registry.state.lock();
         let mut evicted = false;
         let (opening, grants) = loop {
@@ -993,7 +996,7 @@ impl NamespaceStores {
         F: FnOnce(Box<dyn FnOnce() -> Result<SharedMetadataDb, MetadataDbError> + Send>) -> Fut,
         Fut: Future<Output = Result<SharedMetadataDb, MetadataDbError>>,
     {
-        self.admission(namespace)?;
+        self.check_admission(namespace)?;
         let opening = {
             let state = self.registry.state.lock();
             match state.slots.get(&namespace) {
