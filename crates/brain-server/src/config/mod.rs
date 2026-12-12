@@ -1421,6 +1421,9 @@ pub struct RetrievalConfig {
     /// the text indexer rebuilds it. Default `"english"`.
     #[serde(default = "default_lexical_language")]
     pub lexical_language: String,
+    /// Memory lexical ranking parameters under `[retrieval.bm25]`.
+    #[serde(default)]
+    pub bm25: brain_core::Bm25Config,
 }
 
 impl Default for RetrievalConfig {
@@ -1428,6 +1431,7 @@ impl Default for RetrievalConfig {
         Self {
             ef_occupancy_scaling: false,
             lexical_language: default_lexical_language(),
+            bm25: brain_core::Bm25Config::default(),
         }
     }
 }

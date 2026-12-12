@@ -37,7 +37,7 @@ pub mod truth;
 pub mod worker_state;
 
 pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
-pub use retrieval_config::RetrievalTuning;
+pub use retrieval_config::{Bm25Config, RetrievalTuning};
 
 pub use edges::{
     edge::{Edge, EdgeKind, EdgeOrigin},
