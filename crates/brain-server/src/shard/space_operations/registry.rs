@@ -471,6 +471,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// drops `work` unanswered: the caller answers with the refusal. Once
     /// admitted, the job runs even when its caller stops waiting.
     ///
+    /// A background job waits for the lane's background seat until its
+    /// deadline. A full foreground lane is refused at once.
     /// The job waits in the lane at most until `deadline` or the lane's own
     /// limit, whichever comes first; the caller awaits its answer through
     /// the returned [`LaneWait`].
@@ -486,9 +488,19 @@ impl<J: LaneWork> SpaceRegistry<J> {
         F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let (slot, _published, _) = self.resolve(key, deadline, None).await?;
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
-        let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
+        let (slot, admission, queued) = loop {
+            let (slot, _published, _) = self.resolve(key, deadline, None).await?;
+            if class == JobClass::Background && Instant::now() < waits_until {
+                if let Some(freed) = slot.lane().background_seat_wait() {
+                    drop(slot);
+                    wait_for_seat(freed, waits_until).await;
+                    continue;
+                }
+            }
+            let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
+            break (slot, admission, queued);
+        };
         let wait = LaneWait {
             slot: Arc::downgrade(&slot),
             queued,
@@ -1229,6 +1241,16 @@ impl<J: LaneWork> SpaceRegistry<J> {
     fn slot(&self, key: SlotKey) -> Option<Arc<Slot<J>>> {
         self.slots.lock().get(&key).cloned()
     }
+}
+
+async fn wait_for_seat(freed: flume::Receiver<()>, until: Instant) {
+    futures_lite::future::or(
+        async {
+            let _ = freed.recv_async().await;
+        },
+        glommio::timer::sleep(until.saturating_duration_since(Instant::now())),
+    )
+    .await;
 }
 
 fn ledger_refusal(error: SpaceStoreBudgetError) -> OpError {

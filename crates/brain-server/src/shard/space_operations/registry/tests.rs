@@ -464,6 +464,80 @@ fn eviction_never_takes_a_busy_slot() {
 }
 
 #[test]
+fn a_background_job_waits_for_the_background_seat() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 15));
+        let long = Duration::from_secs(10);
+        drop(registry.published(a, within(long)).await.unwrap());
+        let slot = registry.slot(a).unwrap();
+        let (admitted, _queued) = slot
+            .lane()
+            .try_submit(HeldWrite, JobClass::Background, within(long))
+            .unwrap();
+        assert_eq!(admitted, LaneAdmission::StartDriver);
+        drop(slot);
+        let mut second = Box::pin(registry.submit(
+            a,
+            HeldWrite,
+            JobClass::Background,
+            within(long),
+            |_slot, _job: HeldWrite| async {},
+        ));
+        let first_poll = futures_lite::future::poll_once(&mut second).await;
+        assert!(
+            first_poll.is_none(),
+            "background submit completed with {:?}",
+            first_poll.map(|result| result.err())
+        );
+        finish_writes(&registry, a).await;
+        assert!(futures_lite::future::poll_once(&mut second)
+            .await
+            .expect("freeing the seat must resolve the wait before the deadline")
+            .is_ok());
+        assert_eq!(summary(&registry)["backpressure_queue_full"], 0);
+    });
+}
+
+#[test]
+fn a_background_seat_held_past_the_deadline_is_refused_queue_full() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 15));
+        let long = Duration::from_secs(10);
+        drop(registry.published(a, within(long)).await.unwrap());
+        let slot = registry.slot(a).unwrap();
+        let (admitted, _queued) = slot
+            .lane()
+            .try_submit(HeldWrite, JobClass::Background, within(long))
+            .unwrap();
+        assert_eq!(admitted, LaneAdmission::StartDriver);
+        drop(slot);
+        let error = refusal(
+            registry
+                .submit(
+                    a,
+                    HeldWrite,
+                    JobClass::Background,
+                    within(Duration::from_millis(1)),
+                    |_slot, _job: HeldWrite| async {},
+                )
+                .await,
+        );
+        assert!(matches!(
+            error,
+            OpError::SpaceWriteBackpressure {
+                cause: BackpressureCause::QueueFull,
+                ..
+            }
+        ));
+        finish_writes(&registry, a).await;
+    });
+}
+
+#[test]
 fn concurrent_first_reads_cold_open_once() {
     let fixture = Fixture::new(1);
     run_on_shard(move || async move {

@@ -2,9 +2,10 @@
 //! resident space.
 //!
 //! A lane admits at most `depth` foreground writes and one background job
-//! (extractor, link or entity work) at a time; anything beyond that is
-//! refused at once with [`BackpressureCause::QueueFull`] and a retry estimate
-//! taken from the lane's measured service time. Jobs run strictly in
+//! (extractor, link or entity work) at a time. A background job beyond the
+//! seat waits through the registry until its deadline. A foreground job
+//! beyond `depth` is refused at once with [`BackpressureCause::QueueFull`]
+//! and a retry estimate taken from the lane's measured service time. Jobs run strictly in
 //! admission order, one at a time, on the lane's driver. A job whose deadline
 //! passes before it starts is answered [`BackpressureCause::QueueDeadline`]
 //! and never runs, even while the job ahead of it is still running: its
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use brain_ops::{BackpressureCause, OpError};
 
 use super::metrics::RegistryMetrics;
+use super::residency::ResidencySignal;
 
 /// The shortest retry hint a lane gives.
 const RETRY_AFTER_FLOOR_MS: u32 = 5;
@@ -159,6 +161,7 @@ pub struct WriteLane<J> {
     foreground: AtomicUsize,
     /// The background seat is held.
     background: AtomicBool,
+    background_freed: ResidencySignal,
     /// A driver is draining the lane.
     running: AtomicBool,
     /// Time from a job's start to its answer.
@@ -178,6 +181,7 @@ impl<J: LaneWork> WriteLane<J> {
             depth,
             foreground: AtomicUsize::new(0),
             background: AtomicBool::new(false),
+            background_freed: ResidencySignal::default(),
             running: AtomicBool::new(false),
             service: Ewma::default(),
             append: Ewma::default(),
@@ -322,6 +326,16 @@ impl<J: LaneWork> WriteLane<J> {
         self.queued() == 0 && !self.running.load(Ordering::SeqCst)
     }
 
+    /// `None` when the background seat is free now; otherwise a receiver that
+    /// resolves, disconnected, once the job holding it is answered.
+    pub fn background_seat_wait(&self) -> Option<flume::Receiver<()>> {
+        let seen = self.background_freed.epoch();
+        if !self.background.load(Ordering::Acquire) {
+            return None;
+        }
+        self.background_freed.listen(seen)
+    }
+
     pub fn load(&self) -> LaneLoad {
         LaneLoad {
             queued: self.queued(),
@@ -343,7 +357,10 @@ impl<J: LaneWork> WriteLane<J> {
             JobClass::Foreground => {
                 self.foreground.fetch_sub(1, Ordering::AcqRel);
             }
-            JobClass::Background => self.background.store(false, Ordering::Release),
+            JobClass::Background => {
+                self.background.store(false, Ordering::Release);
+                self.background_freed.notify();
+            }
         }
     }
 }

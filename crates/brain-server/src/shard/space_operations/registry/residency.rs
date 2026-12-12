@@ -144,6 +144,7 @@ fn at_least_one(value: usize) -> NonZeroUsize {
 /// draining generation closes, and when a withdrawn generation's last read
 /// handles drop. An open notes the epoch before it tries; a notification
 /// after that wakes it, however soon it starts listening.
+/// A lane also keeps one to announce that its background seat is free.
 #[derive(Default)]
 pub struct ResidencySignal {
     epoch: AtomicU64,
