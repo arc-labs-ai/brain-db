@@ -143,8 +143,8 @@ pub struct HedgedEmbed {
 /// Embed a recall's query cue, sending one hedge through `embedder` when the
 /// first request is still open after `hedge`'s delay.
 ///
-/// When both requests fail, the first request's error is returned. Awaited on
-/// the shard's Glommio executor, whose timer measures the delay; a dispatcher
+/// When both requests fail, the first request's error is returned. A pending
+/// primary starts the hedge timer on the shard's Glommio executor. A dispatcher
 /// whose pass occupies the calling thread is placed exactly as
 /// [`crate::embedding::embed_query_reactor_safe`] places it and is never
 /// hedged.
@@ -163,12 +163,13 @@ pub async fn embed_query_hedged(
         }
     };
     let mut primary = embedder.embed_query(text);
-    let mut timer = glommio::timer::Timer::new(delay);
+    let mut timer = None;
     let before_delay = std::future::poll_fn(|cx| {
         if let Poll::Ready(result) = primary.as_mut().poll(cx) {
             return Poll::Ready(Some(result));
         }
-        match Pin::new(&mut timer).poll(cx) {
+        let timer = timer.get_or_insert_with(|| glommio::timer::Timer::new(delay));
+        match Pin::new(timer).poll(cx) {
             Poll::Ready(_) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }

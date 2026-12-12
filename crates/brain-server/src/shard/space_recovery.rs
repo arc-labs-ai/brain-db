@@ -2644,35 +2644,76 @@ mod tests {
         );
     }
 
-    /// A namespace whose destruction-log replica is gone refuses the boot at
-    /// the first record replayed into it, as custody naming the replica path,
-    /// on every attempt, and nothing is applied.
+    /// Replay refuses a missing destruction-log replica and names its path.
+    /// Startup quarantines that namespace and preserves its unapplied record.
     #[test]
     fn startup_recovery_names_a_missing_custody_replica() {
         let fixture = Fixture::new();
         let payload = fixture.payload(3, "written before the replica was lost");
         fixture.write_wal(vec![payload.wal_record()]);
+        let record = WalReader::open(fixture.layout.wal_dir(), SHARD)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
         let replica = fixture
             .root
             .path()
             .join("replica")
             .join(fixture.paths.uuid().to_string());
         std::fs::remove_dir_all(&replica).unwrap();
+        let spaces_replica = replica.join("spaces");
         for _ in 0..2 {
-            match spawn_shard(
-                0,
-                fixture.spawn_config(crate::shard::tests::stub_dispatcher()),
+            let stores = stores_of(&fixture);
+            let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+            match ReconciledSpaceWal::reconcile(
+                &mut arena,
+                fixture.layout.clone(),
+                SHARD,
+                &stores,
+                Some(fixture.custody.clone()),
+                &Arc::new(crate::shard::quarantine::Quarantine::empty()),
+                REPAIR_CAPACITY,
             ) {
                 Err(ShardError::Recovery(RecoveryError::SinkError {
                     lsn: 1,
                     source: MetadataSinkError::CustodyUnavailable(reason),
                 })) => {
-                    assert!(reason.contains("keystore.replica_unavailable"), "{reason}");
-                    assert!(reason.contains(&replica.display().to_string()), "{reason}");
+                    assert!(reason.contains("keystore.replica_lost"), "{reason}");
+                    assert!(
+                        reason.contains(&spaces_replica.display().to_string()),
+                        "{reason}"
+                    );
                 }
-                Err(error) => panic!("unexpected startup refusal: {error}"),
-                Ok(_) => panic!("startup replayed without the namespace's custody replica"),
+                Err(error) => panic!("unexpected replay refusal: {error}"),
+                Ok(_) => panic!("replayed without the namespace's custody replica"),
             }
+            assert_eq!(MetadataSink::durable_lsn(stores.shared().as_ref()), 0);
+            drop((arena, stores));
+
+            let (handle, joiner) = spawn_shard(
+                0,
+                fixture.spawn_config(crate::shard::tests::stub_dispatcher()),
+            )
+            .unwrap_or_else(|error| panic!("startup failed to quarantine the namespace: {error}"));
+            let access = handle
+                .namespace_stores
+                .as_ref()
+                .unwrap()
+                .get(fixture.namespace);
+            drop(handle);
+            joiner.join().unwrap();
+            let Err(brain_metadata::MetadataDbError::KeyCustodyLost { namespace, detail }) = access
+            else {
+                panic!("the namespace should refuse access for confirmed custody loss");
+            };
+            assert_eq!(namespace, fixture.paths.uuid().to_string());
+            assert!(detail.contains("custody_lost"), "{detail}");
+            assert_eq!(
+                HeldRecords::load(&fixture.paths).unwrap(),
+                std::collections::BTreeMap::from([(record.lsn.raw(), record.clone())])
+            );
+            assert!(!replica.try_exists().unwrap());
             let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
             assert_eq!(MetadataSink::durable_lsn(&shared), 0);
         }
