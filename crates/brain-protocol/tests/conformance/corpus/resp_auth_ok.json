@@ -17,6 +17,7 @@
     34,
     34
   ],
+  "space_name": "support",
   "bound_shard_id": 5,
   "permissions": {
     "can_encode": true,

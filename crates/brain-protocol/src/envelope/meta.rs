@@ -18,9 +18,21 @@ pub fn carries_envelope(opcode: Opcode) -> bool {
 }
 
 /// Brain-assigned operation identity, packed as boot, shard and sequence.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(from = "RequestIdBytes", into = "RequestIdBytes")]
+/// On the wire it is a 16-byte CBOR byte string, big-endian.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ServerRequestId(pub u128);
+
+impl Serialize for ServerRequestId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RequestIdBytes::from(*self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerRequestId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RequestIdBytes::deserialize(deserializer).map(Self::from)
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct RequestIdBytes(#[serde(with = "crate::cbor::byte_array16")] [u8; 16]);

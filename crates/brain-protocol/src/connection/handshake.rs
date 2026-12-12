@@ -188,6 +188,11 @@ pub struct AuthOkPayload {
     /// derived from the presented credential, never claimed by the client.
     #[serde(with = "serde_bytes")]
     pub space_id: WireUuid,
+    /// The name the key binds its space by: the string `space_id` derives
+    /// from in `namespace`, and the same string a delegated request names as
+    /// `act_as.space` for that space. `None` for a key minted by storage id,
+    /// whose space has no name.
+    pub space_name: Option<String>,
     /// Runtime shard ID this space is bound to.
     pub bound_shard_id: u16,
     pub permissions: SpacePermissions,
@@ -477,6 +482,7 @@ mod tests {
     fn auth_ok_payload_round_trips() {
         let original = AuthOkPayload {
             space_id: sample_uuid(7),
+            space_name: Some("01a26961-64f5-7c00-bb01-0def32cfc36b".to_string()),
             bound_shard_id: 3,
             permissions: SpacePermissions {
                 can_encode: true,

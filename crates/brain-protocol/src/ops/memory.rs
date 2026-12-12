@@ -2059,8 +2059,8 @@ pub struct RecallTraceCandidate {
     pub item_id: WireMemoryId,
     /// How to interpret `item_id`.
     pub kind: RecallCandidateKind,
-    /// A human-readable label for the item — the memory text, entity name, or a
-    /// rendered statement/relation. Full-detail mode only; truncated server-side.
+    /// A memory's text, cut to at most 256 bytes on a character boundary.
+    /// Empty when the memory is no longer active, and for any other kind.
     pub text: String,
     /// This lane's raw score for this item.
     pub score: f32,

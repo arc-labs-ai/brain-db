@@ -153,13 +153,13 @@
     "name": "resp_auth_ok",
     "opcode": "0x0082",
     "kind": "response",
-    "payload_len": 197
+    "payload_len": 216
   },
   {
     "name": "resp_auth_ok_act_as",
     "opcode": "0x0082",
     "kind": "response",
-    "payload_len": 197
+    "payload_len": 209
   },
   {
     "name": "resp_encode",
@@ -412,6 +412,54 @@
     "opcode": "0x00F2",
     "kind": "response",
     "payload_len": 216
+  },
+  {
+    "name": "req_space_state",
+    "opcode": "0x007D",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_space_state",
+    "opcode": "0x00FD",
+    "kind": "response",
+    "payload_len": 288
+  },
+  {
+    "name": "resp_space_state_bytes",
+    "opcode": "0x00FD",
+    "kind": "response",
+    "payload_len": 289
+  },
+  {
+    "name": "req_receipt_lookup",
+    "opcode": "0x007E",
+    "kind": "request",
+    "payload_len": 39
+  },
+  {
+    "name": "req_receipt_lookup_by_request_id",
+    "opcode": "0x007E",
+    "kind": "request",
+    "payload_len": 41
+  },
+  {
+    "name": "resp_receipt_lookup_found",
+    "opcode": "0x00FE",
+    "kind": "response",
+    "payload_len": 269
+  },
+  {
+    "name": "resp_receipt_lookup_in_flight",
+    "opcode": "0x00FE",
+    "kind": "response",
+    "payload_len": 176
+  },
+  {
+    "name": "resp_receipt_lookup_not_found",
+    "opcode": "0x00FE",
+    "kind": "response",
+    "payload_len": 176
   },
   {
     "name": "req_session_create",

@@ -288,7 +288,7 @@ Each schema opcode carries its own required permission bit from the minted key, 
 | `SCHEMA_DROP` (`0x0125`) | `ADMIN` — it narrows a declaration destructively |
 | `SCHEMA_REPLACE` (`0x0127`) | `ADMIN`, and the handler additionally rejects the call unless `force_drop_existing` is exactly `true` (see [`./03_opcodes.md`](./03_opcodes.md) §2.1) |
 
-The split is deliberate: a key that may add declarations must not be able to drop or narrow a namespace. Note that `SpacePermissions` in `AUTH_OK` ([`04_handshake.md`](./04_handshake.md) §5.2) surfaces `can_admin` but has no boolean for the `SCHEMA_UPLOAD` bit, so a client cannot read its schema-write capability off the handshake — it discovers it by being refused.
+The split is deliberate: a key that may add declarations must not be able to drop or narrow a namespace. Note that `SpacePermissions` in `AUTH_OK` ([`04_handshake.md`](./04_handshake.md) §5.3) surfaces `can_admin` but has no boolean for the `SCHEMA_UPLOAD` bit, so a client cannot read its schema-write capability off the handshake — it discovers it by being refused.
 
 Unauthorized requests return substrate `ErrorCategory::Authorization` with code `AdminPermissionRequired`.
 

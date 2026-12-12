@@ -976,7 +976,7 @@ fn resident_trace_retriever(
                 Some(RecallTraceCandidate {
                     item_id: id.raw(),
                     kind: brain_protocol::ops::memory::RecallCandidateKind::Memory,
-                    text: String::new(),
+                    text: candidate.snippet.clone().unwrap_or_default(),
                     score: candidate.score,
                 })
             })
@@ -2412,12 +2412,15 @@ pub mod tests {
             };
             FUSED_CEILING
         ];
+        // Each lane keeps 64 candidates, each text cut to 256 bytes
+        // (brain-planner/src/executor/resident_exact_recall.rs TRACE_SAMPLE,
+        // TRACE_TEXT_BYTES).
         for lane in &mut trace.retrievers {
             lane.candidates = vec![
                 RecallTraceCandidate {
                     item_id: u128::MAX,
                     kind: brain_protocol::ops::memory::RecallCandidateKind::Memory,
-                    text: String::new(),
+                    text: "x".repeat(256),
                     score,
                 };
                 64
