@@ -14,6 +14,5 @@ pub const TXN_OVERLAY_ENTRIES: usize = 4096;
 /// Claims one hit's stale-evidence check reads. A hit evidencing more claims
 /// is never flagged stale.
 pub const STALE_EVIDENCE_CLAIMS: usize = 32;
-/// `DerivedFrom` edges one `Consolidated` hit's collapse reads. A hit holding
-/// more collapses none of its sources.
+/// Maximum number of `DerivedFrom` edges used to assess one summary's coverage.
 pub const CONSOLIDATED_SOURCES: usize = 32;

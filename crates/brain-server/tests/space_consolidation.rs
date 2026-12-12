@@ -3,8 +3,8 @@
 //! Two memories of one subject that the link worker finds near-identical are
 //! queued for consolidation. The consolidation worker summarises them
 //! through the namespace's own LLM credential, embeds the summary and writes
-//! one `Consolidated` memory derived from both; RECALL then answers the
-//! summary in place of its sources. A sibling space holding a similar memory
+//! one `Consolidated` memory derived from both. RECALL keeps matching
+//! sources and can retrieve the summary on its own. A sibling space holding a similar memory
 //! is untouched, and the space's consolidation queue and hint clear.
 //!
 //! The server embeds on a keyword fixture, so texts sharing a keyword embed
@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::{MemoryKindWire, MemoryResult, RecallRequest};
+use brain_protocol::{EncodeRequest, MemoryKindWire, MemoryResult, RecallRequest};
 use brain_server::shard::WorkerAction;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -45,6 +45,8 @@ const API_KEY: &str = "sk-fixture-consolidation-key";
 const INVOICE: &str = "K. Lane says the invoice is overdue at Acme.";
 const INVOICE_AGAIN: &str = "K. Lane says the invoice is still overdue at Acme.";
 const LUNCH: &str = "M. Park has lunch plans for Friday.";
+const EARLIEST: u64 = 1_700_000_000_000_000_000;
+const LATEST: u64 = EARLIEST + 1_000_000_000;
 const SUMMARY: &str = "K. Lane reports that the Acme invoice is overdue.";
 
 /// The marker of the consolidation prompt's system block.
@@ -135,16 +137,22 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
 }
 
 /// The hits RECALL answers for `cue` in `space`, with their text.
-async fn recall(client: &mut Client, space: Space, cue: &str) -> Vec<MemoryResult> {
+async fn recall(
+    client: &mut Client,
+    space: Space,
+    cue: &str,
+    age_bound: Option<u64>,
+    max_results: u32,
+) -> Vec<MemoryResult> {
     let request = RecallRequest {
         scope: Default::default(),
         trace: false,
         cue_text: cue.into(),
         subject_name: String::new(),
-        max_results: 20,
+        max_results,
         confidence_threshold: 0.0,
         session_filter: None,
-        age_bound_unix_nanos: None,
+        age_bound_unix_nanos: age_bound,
         as_of_record_time_unix_nanos: None,
         kind_filter: None,
         salience_floor: 0.0,
@@ -180,8 +188,24 @@ fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) 
     (hinted, queued)
 }
 
+async fn encode_dated(client: &mut Client, text: &str, time: u64) -> u128 {
+    let request = RequestBody::Encode(EncodeRequest {
+        text: text.into(),
+        session_id: 0,
+        txn_id: None,
+        occurred_at_unix_nanos: Some(time),
+        act_as: TARGET.act_as(SUBJECT),
+        wait: brain_protocol::WaitMode::Ack,
+        allow_duplicates: false,
+    });
+    match client.call(request).await {
+        (_, ResponseBody::Encode(response)) => response.memory_id,
+        (opcode, body) => panic!("dated ENCODE failed: opcode={opcode} {body:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
+async fn near_duplicates_consolidate_into_a_dated_summary_and_recall_keeps_evidence() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
     let provider = FixtureProvider::start().await;
@@ -204,8 +228,8 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
     let mut target_events = Subscription::open(&server, TARGET).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
 
-    let a = svc.encode(TARGET, SUBJECT, INVOICE).await.memory_id;
-    let b = svc.encode(TARGET, SUBJECT, INVOICE_AGAIN).await.memory_id;
+    let a = encode_dated(&mut svc, INVOICE, LATEST).await;
+    let b = encode_dated(&mut svc, INVOICE_AGAIN, EARLIEST).await;
     let c = svc.encode(TARGET, SUBJECT, LUNCH).await.memory_id;
     let e = svc.encode(SIBLING, SUBJECT, INVOICE).await.memory_id;
     target_events.link_events(&[a, b, c]).await;
@@ -221,7 +245,7 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
                 .expect("the shard answers"),
             "the space consolidation worker is registered"
         );
-        let hits = recall(&mut svc, TARGET, "invoice").await;
+        let hits = recall(&mut svc, TARGET, "reports", None, 20).await;
         if hits.iter().any(|hit| hit.text == SUMMARY) {
             break hits;
         }
@@ -235,10 +259,38 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
     let summary = hits.iter().find(|hit| hit.text == SUMMARY).unwrap();
     assert_eq!(summary.kind, MemoryKindWire::Consolidated);
     assert!(![a, b, c, e].contains(&summary.memory_id));
-    assert!(
-        !hits.iter().any(|hit| [a, b].contains(&hit.memory_id)),
-        "the summary answers in place of its sources: {hits:?}"
-    );
+    assert_eq!(summary.occurred_at_unix_nanos, Some(LATEST));
+    let (_, path) = active_records(data_dir.path(), TARGET, Some(scratch.path()));
+    let records = open_copy(&path, scratch.path()).expect("open copied generation");
+    let txn = records.read_txn().unwrap();
+    let table = txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .unwrap();
+    let row = redb::ReadableTable::get(&table, &summary.memory_id.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    let span = row.source_time_span().expect("consolidated source span");
+    assert_eq!((span.earliest(), span.latest()), (EARLIEST, LATEST));
+
+    let on_boundary = recall(&mut svc, TARGET, "reports", Some(LATEST), 20).await;
+    assert!(on_boundary
+        .iter()
+        .any(|hit| hit.memory_id == summary.memory_id));
+    let too_old = recall(&mut svc, TARGET, "reports", Some(LATEST + 1), 20).await;
+    assert!(too_old.iter().all(|hit| hit.memory_id != summary.memory_id));
+
+    let evidence = recall(&mut svc, TARGET, "invoice", None, 20).await;
+    assert!(evidence.iter().any(|hit| hit.memory_id == a));
+    assert!(evidence.iter().any(|hit| hit.memory_id == b));
+    assert!(evidence
+        .iter()
+        .all(|hit| hit.memory_id != summary.memory_id));
+
+    let diverse = recall(&mut svc, TARGET, "invoice lunch", None, 2).await;
+    assert_eq!(diverse.len(), 2);
+    assert!([a, b].contains(&diverse[0].memory_id));
+    assert_eq!(diverse[1].memory_id, c);
 
     let consolidations = provider.consolidations();
     let [request] = consolidations.as_slice() else {
@@ -251,7 +303,7 @@ async fn near_duplicates_consolidate_and_recall_answers_the_summary() {
     assert!(request.contains(INVOICE) && request.contains(INVOICE_AGAIN));
     assert!(!request.contains(LUNCH), "only the cluster is summarised");
 
-    let sibling = recall(&mut svc, SIBLING, "invoice").await;
+    let sibling = recall(&mut svc, SIBLING, "invoice", None, 20).await;
     assert!(
         sibling.iter().any(|hit| hit.memory_id == e),
         "the sibling answers its own memory: {sibling:?}"

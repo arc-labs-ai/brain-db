@@ -284,6 +284,7 @@ fn resident_recall_plan(
 
 /// A passage query normalized for the exact space read owner.
 pub struct ResidentRecall {
+    diversity_threshold: f32,
     request: RecallRequest,
     claim: Option<ClaimRequest>,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
@@ -476,6 +477,7 @@ impl ResidentRecall {
             (None, 0.0)
         };
         Ok(Self {
+            diversity_threshold: ctx.recall_diversity_threshold(),
             request: req,
             claim,
             query_vector,
@@ -569,7 +571,8 @@ impl ResidentRecall {
             req.confidence_threshold,
         )
         .read_at(now)
-        .with_salience_floor(req.salience_floor);
+        .with_salience_floor(req.salience_floor)
+        .with_diversity_threshold(self.diversity_threshold);
         if let Some(txn) = txn_context {
             crate::state::txn_lens::attach_recall_overlay(
                 &txn.store,
@@ -2681,6 +2684,7 @@ pub mod tests {
         // refusal made while planning answers with the row quota.
         request.confidence_threshold = 2.0;
         let recall = ResidentRecall {
+            diversity_threshold: 0.0,
             request,
             claim,
             query_vector: Some(([1; 16], [0.5; brain_embed::VECTOR_DIM])),
@@ -2745,6 +2749,7 @@ pub mod tests {
         request.cue_text = cue.into();
         let claim = refuse_unsupported_resident_recall(&mut request).unwrap();
         ResidentRecall {
+            diversity_threshold: 0.0,
             request,
             claim,
             query_vector: None,

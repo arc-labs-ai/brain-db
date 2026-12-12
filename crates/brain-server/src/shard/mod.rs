@@ -754,6 +754,7 @@ impl PublicationCache {
 /// Validated settings and shared dependencies for shard startup.
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
+    recall_diversity_threshold: f32,
     runtime_memory: Option<ShardRuntimeMemory>,
     boot_nonce: BootNonce,
     receipt_config: crate::config::ReceiptConfig,
@@ -1294,6 +1295,8 @@ impl ShardSpawnConfig {
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: crate::config::ReceiptConfig::default(),
+            recall_diversity_threshold: crate::config::RetrievalConfig::default()
+                .diversity_threshold,
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1373,6 +1376,7 @@ impl ShardSpawnConfig {
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: cfg.monitoring.receipts.clone(),
+            recall_diversity_threshold: cfg.retrieval.diversity_threshold,
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -5315,6 +5319,7 @@ fn spawn_shard_with_bounds(
     let retriever_metrics_for_closure = retriever_metrics_for_handle.clone();
     let query_metrics_for_handle: Arc<brain_ops::QueryMetrics> =
         Arc::new(brain_ops::QueryMetrics::new());
+    let recall_diversity_threshold = cfg.recall_diversity_threshold;
     let query_metrics_for_closure = query_metrics_for_handle.clone();
     // The write path's family is built out here for the same reason:
     // the writer itself lives inside the executor closure, so the
@@ -5912,6 +5917,7 @@ fn spawn_shard_with_bounds(
                     graph_retriever_for_ops,
                     Arc::clone(&hype_cleanup_for_shard),
                 )
+                .with_recall_diversity_threshold(recall_diversity_threshold)
                 .with_event_bus(event_bus.clone())
                 .with_extractor_registry(extractor_registry)
                 .with_classifier_config(classifier_config)

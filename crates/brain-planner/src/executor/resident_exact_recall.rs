@@ -36,9 +36,12 @@ use super::*;
 
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
+#[path = "resident_exact_recall_diversity.rs"]
+mod diversity;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
+use diversity::Diversity;
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -60,6 +63,7 @@ pub struct ExactRecallInputs<'a> {
     read_at_unix_nanos: u64,
     salience_floor: f32,
     retrieval_end: Option<&'a mut Option<Instant>>,
+    diversity_threshold: f32,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -117,7 +121,15 @@ impl<'a> ExactRecallInputs<'a> {
             read_at_unix_nanos: 0,
             salience_floor: 0.0,
             retrieval_end: None,
+            diversity_threshold: 0.0,
         }
+    }
+
+    /// Cosine threshold for near-duplicate detection. Zero disables diversity.
+    #[must_use]
+    pub fn with_diversity_threshold(mut self, threshold: f32) -> Self {
+        self.diversity_threshold = threshold;
+        self
     }
 
     /// Record when candidate retrieval hands off to fusion.
@@ -465,6 +477,7 @@ impl RecallTxnOverlay {
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         out: &mut Vec<RankedItem>,
         mut work: Option<&mut LaneWork>,
+        diversity: &mut Diversity,
     ) -> RecallResult<()> {
         let (model, query_vector) = lane.vector;
         let threshold = lane.threshold;
@@ -485,6 +498,7 @@ impl RecallTxnOverlay {
             if !accepted {
                 continue;
             }
+            diversity.note(row, vector)?;
             let score = crate::vsa::cosine(query_vector, vector);
             let retained = score.is_finite() && score > 0.0 && score >= threshold;
             if let Some(work) = work.as_deref_mut() {
@@ -1729,6 +1743,12 @@ impl ResidentSpaceUse {
                     let weigher = RecallWeigher::open(txn, scope, &inputs)?;
                     let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
+                    let limit = pipeline.limit.get();
+                    let mut diversity = Diversity::new(if limit > 1 {
+                        inputs.diversity_threshold
+                    } else {
+                        0.0
+                    });
                     if let Some(lane) = &pipeline.semantic {
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
@@ -1750,6 +1770,7 @@ impl ResidentSpaceUse {
                             &accepts,
                             &mut payload_keys,
                             work.as_mut(),
+                            &mut diversity,
                         )?;
                         if let Some(overlay) = inputs.overlay.as_ref() {
                             let overlay_start = metrics.is_some().then(Instant::now);
@@ -1759,6 +1780,7 @@ impl ResidentSpaceUse {
                                 &accepts,
                                 &mut semantic,
                                 work.as_mut(),
+                                &mut diversity,
                             )?;
                             overlay.drop_tombstoned(&mut semantic);
                             if let Some(start) = overlay_start {
@@ -1811,7 +1833,8 @@ impl ResidentSpaceUse {
                     } else {
                         0
                     };
-                    let mut weighing = BoundedWeighing::new(pipeline.limit.get(), seed_count);
+                    let mut weighing = BoundedWeighing::new(limit, seed_count)
+                        .require_complete(diversity.active(limit));
                     weighing.weigh_direct(&mut reads, ranks)?;
                     let mut graph_elapsed = Duration::ZERO;
                     if let Some(graph_budget) = pipeline.graph_budget {
@@ -1859,12 +1882,10 @@ impl ResidentSpaceUse {
                             metrics.graph =
                                 Some(work.finish(graph_budget, &graph_ranked, graph_elapsed));
                         }
-                        let graph_ids: Vec<MemoryId> =
-                            graph_items.iter().map(|(id, _)| *id).collect();
                         // A graph-only score is at most half the lowest weighed direct score
                         // and a weight at most 1.5, so a weighed graph-only hit stays behind
                         // every direct hit.
-                        weighing.weigh_graph(&mut reads, &graph_ids, |last_direct_score| {
+                        weighing.weigh_graph(&mut reads, |last_direct_score| {
                             graph_ranked
                                 .into_iter()
                                 .map(|item| FusedItem {
@@ -1911,7 +1932,9 @@ impl ResidentSpaceUse {
                     let (mut ranks, weights) = weighing.finish(|| Ok(context.check()?))?;
                     let limit_inputs = ranks.len() as u64;
                     let limit_start = metrics.is_some().then(Instant::now);
-                    let survivors = ranks.len().min(pipeline.limit.get());
+                    diversity.promote(&mut ranks, limit, || Ok(context.check()?))?;
+                    drop(diversity);
+                    let survivors = ranks.len().min(limit);
                     if let Some(metrics) = &mut metrics {
                         let (kept, dropped) = ranks.split_at(survivors);
                         let mut kept_ranks = Vec::with_capacity(kept.len());
@@ -2059,6 +2082,7 @@ impl ResidentSpaceUse {
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut RecallKeys<'_, K, F>,
         mut work: Option<&mut LaneWork>,
+        diversity: &mut Diversity,
     ) -> RecallResult<Vec<RankedItem>>
     where
         K: SubjectDataKeys,
@@ -2109,6 +2133,7 @@ impl ResidentSpaceUse {
                         .map_err(ResidentSpaceRecordsError::from)?;
                     context.check()?;
                     if let Some(candidate) = candidate {
+                        diversity.note(&row, &candidate)?;
                         let score = crate::vsa::cosine(vector, &candidate);
                         let retained = score.is_finite() && score > 0.0 && score >= threshold;
                         if let Some(work) = work.as_deref_mut() {
@@ -2322,10 +2347,6 @@ impl CandidateReads for SnapshotReads<'_> {
 
     fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>> {
         self.edges.sources(summary)
-    }
-
-    fn holders(&mut self, memory: MemoryId) -> RecallResult<Vec<MemoryId>> {
-        self.edges.holders(memory)
     }
 
     fn check(&mut self) -> RecallResult<()> {

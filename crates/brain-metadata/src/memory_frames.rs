@@ -98,6 +98,25 @@ pub fn read_generation_memory_frame(
     Ok(Some(vector))
 }
 
+/// An owned decoded embedding, wiped when released.
+pub struct DecodedMemoryVector(Box<[f32; VECTOR_DIM]>);
+
+impl DecodedMemoryVector {
+    pub fn new(vector: &[f32; VECTOR_DIM]) -> Self {
+        Self(Box::new(*vector))
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for DecodedMemoryVector {
+    fn drop(&mut self) {
+        self.0.as_mut().zeroize();
+    }
+}
+
 type DecodedRows = Vec<(u128, [f32; VECTOR_DIM])>;
 
 const DECODED_ROW_BYTES: usize = std::mem::size_of::<(u128, [f32; VECTOR_DIM])>();
@@ -115,8 +134,8 @@ fn wipe_rows(rows: &mut DecodedRows) {
 /// The caller owns the lock on the handles and the read snapshot; this reader
 /// borrows both. Each frame is authenticated and decoded at most once per
 /// reader while its decoded rows fit `cache_budget_bytes`; past the budget a
-/// frame is decoded for the row asked and not retained. Decoded vectors live
-/// only in the reader and are wiped when it drops. The row's key is checked
+/// frame is decoded for the row asked and not retained. Cached decoded frames
+/// are wiped when the reader drops. The row's key is checked
 /// on every read against the keys passed for that row's subject, so a destroyed key refuses even a frame already decoded.
 pub struct GenerationFrameReader<'a, 'h> {
     scan: &'a mut HandleScan<'h>,
