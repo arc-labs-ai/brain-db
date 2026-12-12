@@ -11,8 +11,10 @@ use brain_index::RankedItemId;
 use brain_planner::config::StatementCandidateLimit;
 use brain_planner::executor::statement_lanes::{StatementLane, StatementLanes};
 use brain_planner::executor::{
-    ExactRecallInputs, ExactRecallMetrics, QueryDeadline, QueryExecutionError, RecallLaneMetrics,
-    ResidentSpaceRead, ResidentSpaceRecordsError,
+    statement_vector_cue, ExactRecallInputs, ExactRecallMetrics, QueryDeadline,
+    QueryExecutionError, RecallLaneMetrics, ResidentSpaceRead, ResidentSpaceRecordsError,
+    ResidentSpaceVectors, ResidentStatementVectorScorer, StatementVectorAdmission,
+    StatementVectorWidth,
 };
 use brain_planner::query::{
     AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse, GraphExpand, Hydrate,
@@ -517,6 +519,37 @@ impl ResidentRecall {
             .add(lane)
             .map_err(OpError::RecallPlan)?;
         Ok(self)
+    }
+
+    /// Reuses the prepared cue without a provider call. Only an admitted vector
+    /// lane shares the statement allowance. Register it after lexical and subject.
+    pub fn with_statement_vectors(
+        self,
+        vectors: &Arc<ResidentSpaceVectors>,
+        width: StatementVectorWidth,
+    ) -> Result<(Self, StatementVectorAdmission), OpError> {
+        let cue_model = self.query_vector.as_ref().map(|(model, _)| *model);
+        match vectors.statements().admission(cue_model) {
+            StatementVectorAdmission::Admitted => {
+                let (_, query_vector) = self.query_vector.as_ref().expect("admitted implies a cue");
+                let Some(cue) = statement_vector_cue(query_vector, width) else {
+                    return Ok((self, StatementVectorAdmission::NoCue));
+                };
+                let scorer = ResidentStatementVectorScorer::new(
+                    Arc::clone(vectors),
+                    cue,
+                    cue_model.expect("admitted implies a cue model"),
+                );
+                let record_time = self.request.as_of_record_time_unix_nanos;
+                let recall = self.with_statement_lane(StatementLane::owned(
+                    Arc::new(scorer),
+                    "statement_vector",
+                    record_time,
+                ))?;
+                Ok((recall, StatementVectorAdmission::Admitted))
+            }
+            admission => Ok((self, admission)),
+        }
     }
 
     /// Plans this recall against [`resident_recall_stats`] of its cue, refusing a
