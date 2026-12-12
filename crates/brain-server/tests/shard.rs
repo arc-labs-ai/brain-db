@@ -586,12 +586,9 @@ async fn wal_persists_across_restart() {
             .expect("blocking 2")
             .expect("join 2");
     }
-    // The three ENCODE records persist at LSNs 1, 2, 3. The shutdown
-    // snapshot (enabled now that PQ persistence is wired) may append
-    // CHECKPOINT_BEGIN/END records after them when the recovered HNSW
-    // is non-empty — those are expected and not part of this test's
-    // contract, so assert the encode records specifically rather than
-    // the full WAL contents.
+    // The three encodes persist at LSNs 1, 2, and 3, and the WAL stays
+    // gap-free. Other records are checkpoint bookkeeping or stage
+    // notifications from resumed extraction.
     use brain_storage::wal::kinds::WalRecordKind;
     let shard_dir = data_path.join("0");
     let uuid = read_shard_uuid(&shard_dir);
@@ -607,9 +604,6 @@ async fn wal_persists_across_restart() {
         vec![1, 2, 3],
         "the three encodes must persist at sequential LSNs across restart"
     );
-    // Any trailing records must be checkpoint bookkeeping, and the LSN
-    // sequence must stay gap-free overall (the reader already enforces
-    // this — a gap would have surfaced as a WalReadError above).
     for r in &records {
         assert!(
             matches!(
@@ -617,6 +611,7 @@ async fn wal_persists_across_restart() {
                 WalRecordKind::Encode
                     | WalRecordKind::CheckpointBegin
                     | WalRecordKind::CheckpointEnd
+                    | WalRecordKind::StageCompleted
             ),
             "unexpected WAL record kind {:?}",
             r.kind
