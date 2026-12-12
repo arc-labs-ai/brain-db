@@ -169,10 +169,10 @@ kind = "openai"
 # naming the widths it does serve, so a mistyped width is not discovered by a
 # refused boot.
 #
-base_url   = "https://api.openai.com/v1"
-model      = "text-embedding-3-small"
 dimensions = 1024
-key_env    = "BRAIN_EMBED_OPENAI_KEY"
+model = "text-embedding-3-small"
+key_env = "BRAIN_EMBED_OPENAI_KEY"
+base_url = "https://api.openai.com/v1"
 
 # There is no [llm] provider key, here or anywhere: each namespace registers
 # its own at run time through LLM_CREDENTIAL_PUT and Brain seals it in the
@@ -401,10 +401,10 @@ backend = "disabled"
 
 # The extraction worker and model bundle ship in the image.
 [extraction.worker]
-mode = "worker"          # worker | disabled
+mode = "worker"              # worker | disabled
 model = "gliner2.5-multi-v1"
 idle_timeout_sec = 300
-threads = 0              # use the cores left after shards
+threads = 0                  # use the cores left after shards
 batch_max = 16
 max_inflight_batches = 2
 memory_limit_mb = 512
