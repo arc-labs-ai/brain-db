@@ -16,6 +16,7 @@ mod reasoning_read;
 mod resident_space_links;
 mod resident_space_records;
 mod resident_space_vectors;
+mod resident_statement_vector_scorer;
 pub mod result;
 mod space_access;
 mod space_store_budget;
@@ -47,6 +48,7 @@ pub use resident_space_vectors::{
     StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementWarmStep,
     WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
+pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
     InferenceStream, InferenceStreamTerminal, Path, PathFrame, PathResult, PathStream,
