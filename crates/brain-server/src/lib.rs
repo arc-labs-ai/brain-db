@@ -1662,6 +1662,7 @@ mod linux_main {
                 base_url: base_url.to_owned(),
                 model: "text-embedding-3-small".to_owned(),
                 dimensions: brain_embed::VECTOR_DIM as u32,
+                prefix_truncation: false,
                 key_env: None,
                 key_file: Some(key_file),
             })
