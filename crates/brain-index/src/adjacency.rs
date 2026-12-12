@@ -296,8 +296,8 @@ mod tests {
         let mut random = Xorshift::new(0x4d59_5df4_d0f3_3173);
         let pairs: Vec<_> = (0..200)
             .map(|_| {
-                let from = key((random.next() % 32) as u8);
-                let to = key((random.next() % 32) as u8);
+                let from = key((random.next_u64() % 32) as u8);
+                let to = key((random.next_u64() % 32) as u8);
                 (from, to)
             })
             .collect();
