@@ -25,7 +25,7 @@ const COMMON_FILES: [&str; 3] = [
     "tokenizer.json",
 ];
 
-use super::ExtractionModel;
+use super::{BatchProgress, ExtractionModel};
 
 pub const NAME: &str = "gliner2.5-multi-v1";
 
@@ -43,7 +43,12 @@ impl Model {
 }
 
 impl ExtractionModel for Model {
-    fn extract(&self, request: Request, budget: &MemoryBudget) -> Result<Vec<Output>, Failure> {
+    fn extract(
+        &self,
+        request: Request,
+        budget: &MemoryBudget,
+        progress: &BatchProgress,
+    ) -> Result<Vec<Output>, Failure> {
         let mut output = Predictions::new(request.items.iter().map(|item| item.memory_id));
         let planner = Planner::new(&self.encoder);
         let available = budget.activation_bytes()?;
@@ -67,9 +72,17 @@ impl ExtractionModel for Model {
             remaining = &remaining[width..];
             let mut windows = Vec::with_capacity(WINDOW_BUFFER);
             let mut extract = |batch: &[Window<'_>]| {
-                self.extract_windows(batch, &schema, &options, (budget, available), &mut output)
+                self.extract_windows(
+                    batch,
+                    &schema,
+                    &options,
+                    (budget, available),
+                    &mut output,
+                    progress,
+                )
             };
             for (row, item) in request.items.iter().enumerate() {
+                progress.check_connected()?;
                 let text = classifier_prefix(&item.text);
                 planner.visit_windows(text, &schema, |range, tokens| {
                     windows.push(Window::new(row, range.start, tokens, &text[range]));
@@ -95,11 +108,13 @@ impl Model {
         options: &ExtractOptions,
         (budget, available): (&MemoryBudget, u64),
         output: &mut Predictions,
+        progress: &BatchProgress,
     ) -> Result<(), Failure> {
         let span = Span::current();
         let queued_at = std::time::Instant::now();
         let mut pending = windows;
         while !pending.is_empty() {
+            progress.check_connected()?;
             let mut admission = Admission::new(available, rayon::current_num_threads());
             let wave = admission.fill(&mut pending, &self.shape, output, budget.metrics());
             if wave.is_empty() {
@@ -117,10 +132,14 @@ impl Model {
             let predictions = wave
                 .par_iter()
                 .map(|window| {
-                    span.in_scope(|| {
+                    let result = span.in_scope(|| {
                         self.encoder
                             .extract_batch(&[window.text()], schema, options)
-                    })
+                    });
+                    if result.is_ok() {
+                        progress.window_completed();
+                    }
+                    result
                 })
                 .collect::<Result<Vec<_>, _>>();
             drop(flight);

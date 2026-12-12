@@ -22,6 +22,15 @@ struct ReceivedInput {
 }
 
 fn fixture(batch_max: NonZeroUsize) -> (tempfile::TempDir, UnixListener, ExtractionWorkerClient) {
+    fixture_with_config(ExtractionWorkerConfig {
+        batch_max,
+        ..ExtractionWorkerConfig::default()
+    })
+}
+
+fn fixture_with_config(
+    config: ExtractionWorkerConfig,
+) -> (tempfile::TempDir, UnixListener, ExtractionWorkerClient) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("extraction.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -30,10 +39,7 @@ fn fixture(batch_max: NonZeroUsize) -> (tempfile::TempDir, UnixListener, Extract
     command.arg("60");
     let client = ExtractionWorkerClient {
         inner: Arc::new(Inner {
-            config: ExtractionWorkerConfig {
-                batch_max,
-                ..ExtractionWorkerConfig::default()
-            },
+            config,
             version: "fixture".into(),
             command: Mutex::new(command),
             socket,
@@ -350,10 +356,12 @@ fn real_worker_concurrent_start_and_idle_reap() {
     }
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "W3");
     assert_eq!(client.inner.metrics.restarts.get(), 0);
-    long_batch_under_memory_limit(&runtime);
 }
 
-fn long_batch_under_memory_limit(runtime: &tokio::runtime::Runtime) {
+#[test]
+#[ignore = "requires the Linux worker binary and packed extraction model bundle"]
+fn real_worker_long_batch_under_memory_limit() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let client = configured_real_client(
         runtime.handle(),
@@ -379,10 +387,14 @@ fn long_batch_under_memory_limit(runtime: &tokio::runtime::Runtime) {
         )
         .unwrap();
     assert!(!probe_row(&client, 0).is_empty());
+    let first_batch = client.inner.next_batch.load(Relaxed);
     let started = Instant::now();
     let rows = batch.predict_batch(&inputs).unwrap();
-    let throughput = rows.len() as f64 / started.elapsed().as_secs_f64();
-    assert_eq!(rows.len(), 11);
+    let elapsed = started.elapsed();
+    assert_eq!(rows.len(), 16);
+    assert_eq!(client.inner.next_batch.load(Relaxed), first_batch + 1);
+    assert_eq!(client.inner.metrics.restarts.get(), 0);
+    assert_eq!(client.inner.metrics.batch_splits.get(), 0);
     let pid = client
         .inner
         .process
@@ -400,8 +412,9 @@ fn long_batch_under_memory_limit(runtime: &tokio::runtime::Runtime) {
         .parse()
         .unwrap();
     println!(
-        "conv-26 threads=11 rows={} peak_rss_kib={peak_kib} items_per_sec={throughput:.2}",
-        rows.len()
+        "conv-26 threads=11 rows={} peak_rss_kib={peak_kib} batch_ms={} restarts=0",
+        rows.len(),
+        elapsed.as_millis()
     );
     assert!(peak_kib <= 512 * 1024);
     let mut metrics = String::new();
@@ -434,7 +447,14 @@ fn pause_worker(client: &ExtractionWorkerClient) {
 #[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 async fn real_worker_batch_timeout_restarts() {
     let dir = tempfile::tempdir().unwrap();
-    let client = real_client(&tokio::runtime::Handle::current(), dir.path(), 30);
+    let client = configured_real_client(
+        &tokio::runtime::Handle::current(),
+        dir.path(),
+        ExtractionWorkerConfig {
+            progress_stall_sec: 5.try_into().unwrap(),
+            ..ExtractionWorkerConfig::default()
+        },
+    );
     client
         .inner
         .start(Instant::now() + Duration::from_secs(5))
@@ -455,10 +475,8 @@ async fn real_worker_batch_timeout_restarts() {
             }],
         };
         assert!(matches!(
-            client
-                .inner
-                .exchange_admitted(&request, Instant::now() + Duration::from_millis(200)),
-            Err(ExtractorError::ClassifierUnavailable { .. })
+            client.inner.exchange(&request),
+            Err(ExchangeError::ProgressStall)
         ));
     });
     assert!(!tokio::task::block_in_place(|| probe_row(&client, 0)).is_empty());
@@ -766,4 +784,160 @@ async fn model_unavailable_counts_failures_and_settles_queue() {
         wal_extractions(dir.path()),
         ids.into_iter().map(|id| (id, 1)).collect()
     );
+}
+
+#[test]
+fn slow_worker_progress_extends_exchange_past_thirty_seconds() {
+    let (_dir, listener, client) = fixture_with_config(ExtractionWorkerConfig {
+        progress_stall_sec: 5.try_into().unwrap(),
+        batch_item_budget_sec: 3.try_into().unwrap(),
+        ..ExtractionWorkerConfig::default()
+    });
+    let batch = Request {
+        v: VERSION,
+        batch_id: 1,
+        model: &client.inner.config.model,
+        labels: &["Person"],
+        threshold: 0.75,
+        items: (1_u128..=16)
+            .map(|id| Input {
+                memory_id: id.to_be_bytes(),
+                text: "Ada",
+            })
+            .collect(),
+    };
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let (mut stream, bytes) = receive(&listener);
+            let request: Received = ciborium::from_reader(&bytes[..]).unwrap();
+            assert_eq!(request.items.len(), 16);
+            for _ in 0..16 {
+                thread::sleep(Duration::from_secs(2));
+                stream.deadline = Instant::now() + Duration::from_secs(1);
+                stream.write_all(&[0; 4]).unwrap();
+            }
+            reply(stream, request);
+        });
+        let started = Instant::now();
+        let rows = client.inner.exchange(&batch).unwrap().items;
+        assert!(started.elapsed() > Duration::from_secs(30));
+        assert_eq!(rows.len(), 16);
+    });
+    assert_eq!(client.inner.metrics.progress_stalls.get(), 0);
+    assert_eq!(client.inner.metrics.restarts.get(), 0);
+}
+
+#[test]
+fn worker_without_progress_or_liveness_restarts_once() {
+    let (_dir, listener, client) = fixture_with_config(ExtractionWorkerConfig {
+        progress_stall_sec: 1.try_into().unwrap(),
+        ..ExtractionWorkerConfig::default()
+    });
+    thread::scope(|scope| {
+        let started = Instant::now();
+        let result = scope.spawn(|| classify_one(&client));
+        let (_stall, _) = receive(&listener);
+        let (_probe, ping) = receive(&listener);
+        assert!(ping.is_empty());
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(matches!(
+            result.join().unwrap(),
+            Err(ExtractorError::ClassifierUnavailable {
+                code: "progress_stall",
+                ..
+            })
+        ));
+        let recovery = scope.spawn(|| classify_one(&client));
+        let (stream, bytes) = receive(&listener);
+        reply(stream, ciborium::from_reader(&bytes[..]).unwrap());
+        assert!(recovery.join().unwrap().is_ok());
+    });
+    assert_eq!(client.inner.metrics.progress_stalls.get(), 1);
+    assert_eq!(client.inner.metrics.restarts.get(), 1);
+}
+
+#[test]
+fn timed_out_batch_splits_and_isolates_stalled_memory() {
+    let (_dir, listener, client) = fixture_with_config(ExtractionWorkerConfig {
+        progress_stall_sec: 1.try_into().unwrap(),
+        ..ExtractionWorkerConfig::default()
+    });
+    let model = client
+        .for_batch((1..=4).map(MemoryId::from_raw).collect(), 0.75)
+        .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for (width, poison) in [(4, true), (2, true), (1, true), (1, false), (2, false)] {
+                let (stream, bytes) = receive(&listener);
+                let request: Received = ciborium::from_reader(&bytes[..]).unwrap();
+                assert_eq!(request.items.len(), width);
+                assert_eq!(
+                    request.items.iter().any(|item| item.text == "Poison"),
+                    poison
+                );
+                if poison {
+                    let (mut probe, ping) = receive(&listener);
+                    assert!(ping.is_empty());
+                    probe.write_all(&[0; 4]).unwrap();
+                    drop(stream);
+                } else {
+                    reply(stream, request);
+                }
+            }
+        });
+        let rows = model
+            .predict_batch_within(
+                &[
+                    ("Poison", &["Person"]),
+                    ("Ada", &["Person"]),
+                    ("A", &["Person"]),
+                    ("B", &["Person"]),
+                ],
+                &ClassifyBudget::new(Instant::now() + Duration::from_secs(12), Arc::default()),
+            )
+            .unwrap();
+        assert!(!rows.is_finished(0));
+        assert!(matches!(
+            rows.failure(0),
+            Some(ExtractorError::ClassifierUnavailable {
+                code: "progress_stall",
+                ..
+            })
+        ));
+        for index in 1..4 {
+            assert!(rows.is_finished(index) && rows.failure(index).is_none());
+        }
+    });
+    assert_eq!(client.inner.metrics.progress_stalls.get(), 3);
+    assert_eq!(client.inner.metrics.batch_splits.get(), 2);
+    assert_eq!(client.inner.metrics.restarts.get(), 0);
+}
+
+#[test]
+fn continuing_progress_cannot_extend_the_overall_batch_budget() {
+    let (_dir, listener, client) = fixture_with_config(ExtractionWorkerConfig {
+        progress_stall_sec: 4.try_into().unwrap(),
+        batch_item_budget_sec: 1.try_into().unwrap(),
+        ..ExtractionWorkerConfig::default()
+    });
+    thread::scope(|scope| {
+        let started = Instant::now();
+        let result = scope.spawn(|| classify_one(&client));
+        let (mut stream, _) = receive(&listener);
+        thread::sleep(Duration::from_millis(500));
+        stream.write_all(&[0; 4]).unwrap();
+        assert!(matches!(
+            result.join().unwrap(),
+            Err(ExtractorError::ClassifierUnavailable {
+                code: "batch_deadline",
+                ..
+            })
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the exchange outlasted the overall budget"
+        );
+    });
+    assert_eq!(client.inner.metrics.progress_stalls.get(), 0);
+    assert_eq!(client.inner.metrics.restarts.get(), 0);
 }

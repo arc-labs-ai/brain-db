@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex, Notify, Semaphore};
 use tracing::{Instrument, Span};
 
 use crate::config::Config;
-use crate::model::ExtractionModel;
+use crate::model::{BatchProgress, ExtractionModel};
 use crate::protocol::{self, Failure, ModelLoadCause, Request, Response};
 use crate::runtime::{Activity, MemoryBudget};
 
@@ -38,7 +38,12 @@ impl Scheduler {
         self.active.wait_until_idle(timeout).await;
     }
 
-    pub fn submit(self: &Arc<Self>, request: Request, send: oneshot::Sender<Response>) {
+    pub fn submit(
+        self: &Arc<Self>,
+        request: Request,
+        send: oneshot::Sender<Response>,
+        progress: watch::Sender<()>,
+    ) {
         let batch_id = request.batch_id;
         if let Err(error) =
             request.validate_for(self.config.model().name(), self.config.batch_max())
@@ -54,18 +59,27 @@ impl Scheduler {
         let worker = Arc::clone(self);
         tokio::spawn(
             async move {
-                let model = Arc::clone(&worker.model).lock_owned().await;
-                if send.is_closed() {
-                    return;
-                }
+                let model = tokio::select! {
+                    () = progress.closed() => return,
+                    model = Arc::clone(&worker.model).lock_owned() => model,
+                };
                 let span = Span::current();
+                let finished = Arc::new(Notify::new());
+                let done = Arc::clone(&finished);
+                let batch_progress = BatchProgress::new(progress.clone());
                 rayon::spawn_fifo(move || {
                     span.in_scope(|| {
-                        let result = worker.run_batch(model, request);
+                        let result = worker.run_batch(model, request, &batch_progress);
                         reply(send, Response::new(batch_id, result));
-                        drop((active, slot));
+                        drop(active);
+                        done.notify_one();
                     })
                 });
+                tokio::select! {
+                    () = progress.closed() => {}
+                    () = finished.notified() => {}
+                }
+                drop(slot);
             }
             .instrument(tracing::debug_span!("extraction worker batch", batch_id)),
         );
@@ -75,7 +89,9 @@ impl Scheduler {
         &self,
         mut model: tokio::sync::OwnedMutexGuard<ModelState>,
         request: Request,
+        progress: &BatchProgress,
     ) -> Result<Vec<protocol::Output>, Failure> {
+        progress.check_connected()?;
         if let ModelState::Unavailable(cause) = &*model {
             return Err(Failure::model_unavailable(Arc::clone(cause)));
         }
@@ -101,7 +117,7 @@ impl Scheduler {
             }
         }
         match &*model {
-            ModelState::Loaded(model) => model.extract(request, &self.rss),
+            ModelState::Loaded(model) => model.extract(request, &self.rss, progress),
             _ => unreachable!("worker loaded model"),
         }
     }
@@ -139,6 +155,7 @@ mod tests {
 
         for batch_id in [1, 2] {
             let (send, receive) = oneshot::channel();
+            let (progress, _changes) = watch::channel(());
             scheduler.submit(
                 Request {
                     v: protocol::VERSION,
@@ -152,6 +169,7 @@ mod tests {
                     }],
                 },
                 send,
+                progress,
             );
             let response = tokio::time::timeout(Duration::from_secs(5), receive)
                 .await
