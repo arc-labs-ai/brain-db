@@ -171,20 +171,10 @@ impl SpaceOperations {
         self
     }
 
-    pub fn statement_vectors_enabled(&self) -> bool {
-        self.statement_vectors.is_some()
-    }
-
     pub fn statement_vector_settings(&self) -> Option<StatementVectorSettings> {
         self.statement_vectors
             .as_ref()
             .map(|shard| shard.settings())
-    }
-
-    pub fn statement_vector_directory(&self) -> Option<&Arc<StatementVectorDirectory>> {
-        self.statement_vectors
-            .as_ref()
-            .map(|shard| shard.directory())
     }
 
     pub fn request_statement_warm(&self, key: SlotKey) {
