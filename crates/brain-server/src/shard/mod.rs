@@ -3351,7 +3351,7 @@ impl Shard {
         match selector {
             AuditSelector::Memory(mem) => {
                 let mut merged = Vec::new();
-                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                rebuild::TenantStores::visit(&stores, &mut |_, store| {
                     let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
                     let idx = rtxn
                         .open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)
@@ -3371,14 +3371,15 @@ impl Shard {
                         per_store,
                     )?;
                     merged.extend(rows);
-                }
+                    Ok(())
+                })?;
                 Ok(merge_extraction_pages(merged, limit, |row| {
                     row.audit_id_bytes
                 }))
             }
             AuditSelector::Extractor(ext) => {
                 let mut merged = Vec::new();
-                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                rebuild::TenantStores::visit(&stores, &mut |_, store| {
                     let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
                     let idx = rtxn
                         .open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)
@@ -3398,14 +3399,15 @@ impl Shard {
                         per_store,
                     )?;
                     merged.extend(rows);
-                }
+                    Ok(())
+                })?;
                 Ok(merge_extraction_pages(merged, limit, |row| {
                     row.audit_id_bytes
                 }))
             }
             AuditSelector::Time { since, until } => {
                 let mut merged = Vec::new();
-                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                rebuild::TenantStores::visit(&stores, &mut |_, store| {
                     let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
                     let idx = rtxn
                         .open_table(EXTRACTOR_AUDIT_BY_TIME_TABLE)
@@ -3425,7 +3427,8 @@ impl Shard {
                         per_store,
                     )?;
                     merged.extend(rows);
-                }
+                    Ok(())
+                })?;
                 Ok(merge_extraction_pages(merged, limit, |row| {
                     (row.started_at_unix_nanos, row.audit_id_bytes)
                 }))
@@ -3441,7 +3444,7 @@ impl Shard {
                 let lo = Bound::Included((0u32, [0u8; 16], [0u8; 16]));
                 let hi = Bound::Included((u32::MAX, [0xffu8; 16], [0xffu8; 16]));
                 let mut ordered = Vec::new();
-                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                rebuild::TenantStores::visit(&stores, &mut |_, store| {
                     // A store without its keys answers every surface `None`:
                     // the rows are still listed, their words are not.
                     let keys = store.entity_keys().ok();
@@ -3474,7 +3477,8 @@ impl Shard {
                             candidate_name,
                         });
                     }
-                }
+                    Ok(())
+                })?;
                 ordered.sort_by_key(|v| (v.audit.created_at_unix_nanos, v.audit.audit_id_bytes));
                 let next = if ordered.len() > limit {
                     let last = &ordered[limit - 1].audit;
@@ -3656,7 +3660,17 @@ impl Shard {
 
         let mut entries: u64 = 0;
         let mut first_error: Option<String> = None;
-        for (namespace, store) in sweep.pairs() {
+        for &namespace in sweep.namespaces() {
+            let store = match sweep.open(namespace) {
+                Ok(Some(store)) => store,
+                // quarantined: it refuses every read, and its lift rebuilds its lexical indexes
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::error!(namespace = namespace.raw(), %error, "namespace lexical rebuild failed; remaining namespaces still run");
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
             let spaces = match tantivy_recovery::namespace_spaces(namespace, store.as_ref()) {
                 Ok(spaces) => spaces,
                 Err(error) => {
@@ -5112,20 +5126,27 @@ fn spawn_shard_with_bounds(
             source: tantivy_recovery::RecoveryError::Stores(reason),
         }
     })?;
-    {
-        let namespaces: Vec<(brain_core::NamespaceId, &brain_metadata::MetadataDb)> = tenant_stores
-            .pairs()
-            .map(|(namespace, store)| (namespace, store.as_ref()))
-            .collect();
-        let lexical_recovery = crate::shard::tantivy_recovery::recover_tantivy_on_open(
-            &lexical_indexes,
-            &lexical_dirs,
-            &namespaces,
-        )
-        .map_err(|source| ShardError::TantivyRecoveryFailed { source })?;
-        summary.record_lexical(&lexical_recovery);
-        lexical_recovery.log();
+    let mut recovery =
+        crate::shard::tantivy_recovery::LexicalRecovery::new(&lexical_indexes, &lexical_dirs);
+    let mut failed: Option<tantivy_recovery::RecoveryError> = None;
+    let visited = rebuild::TenantStores::visit(&tenant_stores, &mut |namespace, store| {
+        recovery
+            .recover_namespace(namespace, store.as_ref())
+            .map_err(|error| {
+                let text = error.to_string();
+                failed = Some(error);
+                text
+            })
+    });
+    if let Some(source) = failed {
+        return Err(ShardError::TantivyRecoveryFailed { source });
     }
+    visited.map_err(|reason| ShardError::TantivyRecoveryFailed {
+        source: tantivy_recovery::RecoveryError::Stores(reason),
+    })?;
+    let lexical_recovery = recovery.finish();
+    summary.record_lexical(&lexical_recovery);
+    lexical_recovery.log();
     // One retriever over the same registry the indexer workers write
     // through, so the read path and the rebuild path share one view of every
     // namespace's indexes.

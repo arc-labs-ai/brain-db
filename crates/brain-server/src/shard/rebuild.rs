@@ -63,14 +63,36 @@ impl DerivedIndexes {
 /// the namespace registry and no tenant row. So an index is current only when
 /// it holds every namespace's rows at once: a rebuild gathers across this whole
 /// set and publishes ONCE, and a currency proof digests the same set.
+/// The rows are gathered one store at a time.
 ///
 /// The production implementor is [`NamespaceSweep`], which is the only way to
 /// obtain one outside tests — a bare store handle does not implement this
 /// trait in a non-test build, so the shard store cannot reach a rebuild by
 /// being passed where a tenant store belongs.
 pub trait TenantStores {
-    /// The stores to read, in a stable order.
-    fn tenant_stores(&self) -> &[SharedMetadataDb];
+    /// Calls `visit` with each namespace and its store, in ascending namespace
+    /// order, holding one store at a time. Each handle is released before the
+    /// next store opens, so a sweep needs one store slot whatever the shard's
+    /// namespace count. Answers the namespaces skipped because they are
+    /// quarantined. Refuses with the first store that will not open, or the
+    /// first error `visit` returns.
+    fn visit(
+        &self,
+        visit: &mut dyn FnMut(brain_core::NamespaceId, &SharedMetadataDb) -> Result<(), String>,
+    ) -> Result<Swept, String>;
+}
+
+/// What one visit covered: the namespaces it left out because their key custody
+/// is lost.
+#[derive(Debug, Default)]
+pub struct Swept {
+    quarantined: Vec<brain_core::NamespaceId>,
+}
+
+impl Swept {
+    pub fn quarantined(&self) -> &[brain_core::NamespaceId] {
+        &self.quarantined
+    }
 }
 
 /// Whether `ns_root` holds a directory named by a namespace address.
@@ -99,18 +121,24 @@ fn holds_namespace_directory(ns_root: &std::path::Path) -> bool {
 /// tenant publishes that tenant's entities as absent. This is the one caller
 /// for which partial coverage is worse than no rebuild at all.
 /// A quarantined namespace (its key custody is lost) is the one exception:
-/// it is left out and named in `quarantined()`, because it refuses every read
+/// it is left out and named in the visit's `Swept`, because it refuses every read
 /// until its quarantine lifts and the lift rebuilds over a sweep that admits it.
+///
+/// **Bounded.** The sweep holds no store: it names the namespaces to cover,
+/// and a visit opens one store at a time and releases it before opening the
+/// next. So a shard with more namespaces than its store capacity is swept
+/// within that capacity. A namespace whose store cannot be admitted, because
+/// every slot is held by a live handle, refuses the sweep like any other
+/// store that will not open.
 #[derive(Debug)]
 pub struct NamespaceSweep {
+    stores: NamespaceStores,
     namespaces: Vec<brain_core::NamespaceId>,
-    stores: Vec<SharedMetadataDb>,
-    quarantined: Vec<brain_core::NamespaceId>,
 }
 
 impl NamespaceSweep {
-    /// Open the store for every namespace directory the shard holds, in
-    /// ascending namespace order.
+    /// Names every namespace directory the shard holds, in ascending namespace
+    /// order; opens nothing.
     ///
     /// The shard's `namespaces.catalog` is what names those directories: each
     /// is named by an address, and the interned id is not recoverable from
@@ -154,53 +182,52 @@ impl NamespaceSweep {
             }
         };
         ids.sort_unstable();
-        let mut namespaces = Vec::with_capacity(ids.len());
-        let mut stores_opened = Vec::with_capacity(ids.len());
-        let mut quarantined = Vec::new();
-        for id in ids {
-            let namespace = brain_core::NamespaceId::from(id);
-            match stores.get(namespace) {
-                Ok(store) => {
-                    namespaces.push(namespace);
-                    stores_opened.push(store);
-                }
-                Err(brain_metadata::MetadataDbError::KeyCustodyLost { .. }) => {
-                    quarantined.push(namespace);
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "namespace {id}'s store will not open: {error}; refusing to publish a \
-                     derived index that would report its rows as absent"
-                    ))
-                }
-            }
-        }
         Ok(Self {
-            namespaces,
-            stores: stores_opened,
-            quarantined,
+            stores: stores.clone(),
+            namespaces: ids.into_iter().map(brain_core::NamespaceId::from).collect(),
         })
     }
 
-    pub fn quarantined(&self) -> &[brain_core::NamespaceId] {
-        &self.quarantined
+    /// The namespaces the sweep covers, ascending.
+    pub fn namespaces(&self) -> &[brain_core::NamespaceId] {
+        &self.namespaces
     }
 
-    /// Each namespace with the store its rows live in, in ascending namespace
-    /// order.
-    ///
-    /// A per-namespace derived index — either lexical index — is addressed by
-    /// namespace, so a caller rebuilding one needs the id as well as the
-    /// store. A shard-wide index does not, which is what
-    /// [`TenantStores::tenant_stores`] still answers.
-    pub fn pairs(&self) -> impl Iterator<Item = (brain_core::NamespaceId, &SharedMetadataDb)> {
-        self.namespaces.iter().copied().zip(self.stores.iter())
+    /// Opens one covered namespace's store. `None`: the namespace is quarantined.
+    /// The caller releases the handle before opening the next. This is the
+    /// visiting form for a caller that awaits between namespaces.
+    pub fn open(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Option<SharedMetadataDb>, String> {
+        match self.stores.get(namespace) {
+            Ok(store) => Ok(Some(store)),
+            Err(brain_metadata::MetadataDbError::KeyCustodyLost { .. }) => Ok(None),
+            Err(error) => Err(format!(
+                "namespace {}'s store will not open: {error}; refusing to publish a \
+                 derived index that would report its rows as absent",
+                namespace.raw()
+            )),
+        }
     }
 }
 
 impl TenantStores for NamespaceSweep {
-    fn tenant_stores(&self) -> &[SharedMetadataDb] {
-        &self.stores
+    fn visit(
+        &self,
+        visit: &mut dyn FnMut(brain_core::NamespaceId, &SharedMetadataDb) -> Result<(), String>,
+    ) -> Result<Swept, String> {
+        let mut swept = Swept::default();
+        for &namespace in &self.namespaces {
+            match self.open(namespace)? {
+                Some(store) => {
+                    visit(namespace, &store)?;
+                    drop(store);
+                }
+                None => swept.quarantined.push(namespace),
+            }
+        }
+        Ok(swept)
     }
 }
 
@@ -211,8 +238,12 @@ impl TenantStores for NamespaceSweep {
 /// satisfies a rebuild's store argument.
 #[cfg(test)]
 impl TenantStores for SharedMetadataDb {
-    fn tenant_stores(&self) -> &[SharedMetadataDb] {
-        std::slice::from_ref(self)
+    fn visit(
+        &self,
+        visit: &mut dyn FnMut(brain_core::NamespaceId, &SharedMetadataDb) -> Result<(), String>,
+    ) -> Result<Swept, String> {
+        visit(brain_core::NamespaceId::from(1), self)?;
+        Ok(Swept::default())
     }
 }
 
@@ -242,9 +273,9 @@ type EntityRow = (EntityId, String, Option<[f32; VECTOR_DIM]>);
 /// whole gather rather than contributing a namespace's rows as unnamed: an
 /// index published over a readable subset is indistinguishable from a complete
 /// one, which is the failure this gather exists to prevent.
-fn entity_rows(stores: &dyn TenantStores) -> Result<Vec<EntityRow>, String> {
+fn entity_rows(stores: &dyn TenantStores) -> Result<(Vec<EntityRow>, Swept), String> {
     let mut rows = Vec::new();
-    for store in stores.tenant_stores() {
+    let swept = stores.visit(&mut |_, store| {
         let entity_keys = store
             .entity_keys()
             .map_err(|e| format!("no entity key source for {}: {e}", store.path().display()))?;
@@ -257,9 +288,10 @@ fn entity_rows(stores: &dyn TenantStores) -> Result<Vec<EntityRow>, String> {
                     format!("metadata scan failed for {}: {e:?}", store.path().display())
                 })?,
         );
-    }
+        Ok(())
+    })?;
     rows.sort_by_key(|(id, _, _)| id.to_bytes());
-    Ok(rows)
+    Ok((rows, swept))
 }
 
 /// Digest every live entity and its durable vector across every namespace,
@@ -268,9 +300,14 @@ fn entity_rows(stores: &dyn TenantStores) -> Result<Vec<EntityRow>, String> {
 /// the sorted keys can be compared with an index's `live_keys()`. Returns
 /// `None` when any live entity lacks a durable vector: the index is then
 /// ineligible because rebuilding it would re-embed that entity's canonical
-/// name, which a snapshot cannot prove it reproduced.
+/// name, which a snapshot cannot prove it reproduced. Also `None` when the
+/// visit left out a quarantined namespace. A proof over a set missing a tenant
+/// cannot show a snapshot current.
 pub fn entity_currency(stores: &dyn TenantStores) -> Currency<[u8; 16]> {
-    let rows = entity_rows(stores).map_err(|e| format!("entity currency: {e}"))?;
+    let (rows, swept) = entity_rows(stores).map_err(|e| format!("entity currency: {e}"))?;
+    if !swept.quarantined().is_empty() {
+        return Ok(None);
+    }
     let mut digest = brain_index::persistence::SourceDigest::new("brain.entity_hnsw");
     let mut keys = Vec::with_capacity(rows.len());
     for (id, _name, vector) in rows {
@@ -347,7 +384,7 @@ fn rebuild_entity_hnsw_rows(
     stores: &dyn TenantStores,
     dispatcher: &dyn Dispatcher,
 ) -> Result<(usize, usize), String> {
-    let entities = entity_rows(stores).map_err(|e| format!("entity HNSW rebuild: {e}"))?;
+    let (entities, _) = entity_rows(stores).map_err(|e| format!("entity HNSW rebuild: {e}"))?;
 
     if entities.is_empty() {
         // Publish an empty index so a rebuild after every entity was
@@ -562,8 +599,14 @@ mod tests {
     /// An explicit store set, for the tests that seed two namespaces.
     struct TenantSet(Vec<SharedMetadataDb>);
     impl TenantStores for TenantSet {
-        fn tenant_stores(&self) -> &[SharedMetadataDb] {
-            &self.0
+        fn visit(
+            &self,
+            visit: &mut dyn FnMut(brain_core::NamespaceId, &SharedMetadataDb) -> Result<(), String>,
+        ) -> Result<Swept, String> {
+            for (index, store) in self.0.iter().enumerate() {
+                visit(brain_core::NamespaceId::from(index as u32 + 1), store)?;
+            }
+            Ok(Swept::default())
         }
     }
 
@@ -982,6 +1025,8 @@ mod tests {
     /// assertion is on the rows — the two tenant entities are in the index and
     /// the shard store's decoy is not — because "an index exists" is exactly
     /// what was true while the entity HNSW came up empty after every restart.
+    /// The resolver keeps the default capacity of one open namespace store,
+    /// so the sweep covers both tenants only by visiting them one at a time.
     #[test]
     fn a_boot_rebuild_indexes_tenant_namespace_rows_and_never_the_shard_store() {
         use brain_planner::executor::context::FixtureKeySources;
@@ -1008,10 +1053,14 @@ mod tests {
             (a, b)
         };
         assert_ne!(tenant_a, tenant_b, "two tenants hold two namespaces");
-        let ns_a = resolver.get(tenant_a).expect("tenant-a's store opens");
-        let ns_b = resolver.get(tenant_b).expect("tenant-b's store opens");
-        let a = seed_one_entity(&ns_a, "Tenant A", 1);
-        let b = seed_one_entity(&ns_b, "Tenant B", 2);
+        let a = {
+            let ns_a = resolver.get(tenant_a).expect("tenant-a's store opens");
+            seed_one_entity(&ns_a, "Tenant A", 1)
+        };
+        let b = {
+            let ns_b = resolver.get(tenant_b).expect("tenant-b's store opens");
+            seed_one_entity(&ns_b, "Tenant B", 2)
+        };
         // The shard store holds the namespace registry and no tenant row, so
         // an index carrying this row was built from the wrong file.
         let decoy = seed_one_entity(&shard_store, "Shard Store Decoy", 3);
@@ -1116,7 +1165,8 @@ mod tests {
             .metadata_db();
         std::fs::create_dir_all(&unopenable).unwrap();
 
-        let err = NamespaceSweep::complete(&resolver, root.path())
+        let sweep = NamespaceSweep::complete(&resolver, root.path()).expect("the catalog reads");
+        let err = TenantStores::visit(&sweep, &mut |_, _| Ok(()))
             .expect_err("an unopenable namespace store refuses the sweep");
         assert!(
             err.contains("namespace 7"),
@@ -1158,7 +1208,7 @@ mod tests {
             Arc::new(MetadataDb::open(root.path().join("metadata.redb")).expect("open"));
         let resolver = NamespaceStores::new(shard_store, root.path().to_path_buf());
         let stores = NamespaceSweep::complete(&resolver, root.path()).expect("sweep");
-        assert!(stores.tenant_stores().is_empty());
+        assert!(stores.namespaces().is_empty());
         let index = entity_index();
         assert_eq!(
             rebuild_entity_hnsw(&index, &stores, &StubDispatcher).unwrap(),

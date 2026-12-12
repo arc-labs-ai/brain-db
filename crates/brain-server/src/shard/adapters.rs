@@ -182,21 +182,15 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                     claimed: &mut std::collections::HashSet<[u8; 16]>,
                     out: &mut RebuildScan<D>,
                     claim: bool|
-         -> Result<(), RebuildSourceError> {
-            let rtxn = metadata
-                .read_txn()
-                .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
+         -> Result<(), String> {
+            let rtxn = metadata.read_txn().map_err(|e| format!("read_txn: {e}"))?;
             let table = rtxn
                 .open_table(MEMORIES_TABLE)
-                .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
+                .map_err(|e| format!("open memories: {e}"))?;
             let mut vectors =
                 RebuildFrameReader::new(metadata, &rtxn, self.read_index_budget_bytes);
-            for entry in table
-                .iter()
-                .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
-            {
-                let (key_guard, row_guard) =
-                    entry.map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
+            for entry in table.iter().map_err(|e| format!("memories iter: {e}"))? {
+                let (key_guard, row_guard) = entry.map_err(|e| format!("memories row: {e}"))?;
                 let key = key_guard.value();
                 let authoritative = if claim {
                     claimed.insert(key)
@@ -238,10 +232,11 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
             }
             Ok(())
         };
-        for metadata in crate::shard::rebuild::TenantStores::tenant_stores(&stores) {
-            scan(metadata, &mut claimed, &mut out, true)?;
-        }
-        scan(&shard_store, &mut claimed, &mut out, false)?;
+        crate::shard::rebuild::TenantStores::visit(&stores, &mut |_, metadata| {
+            scan(metadata, &mut claimed, &mut out, true)
+        })
+        .map_err(RebuildSourceError::Failed)?;
+        scan(&shard_store, &mut claimed, &mut out, false).map_err(RebuildSourceError::Failed)?;
         Ok(out)
     }
 }
@@ -972,24 +967,18 @@ impl SnapshotSource for ShardSnapshotSource {
             // The derived snapshots are caches over rows this bundle already
             // captured, so a sweep that cannot be completed costs the bundle
             // nothing but the snapshots: the restore rebuilds them from rows.
-            // Omit those caches when a namespace is quarantined so the bundle
-            // never records its rows as absent.
+            // A quarantined namespace makes the currency proof ineligible,
+            // so the bundle never records its rows as absent.
             match crate::shard::rebuild::NamespaceSweep::complete(
                 &self.tenant_stores,
                 &self.shard_root,
             ) {
-                Ok(stores) if stores.quarantined().is_empty() => {
-                    crate::shard::rebuild::save_derived_snapshots(
-                        dir,
-                        self.shard_uuid,
-                        durable_lsn_for_hnsw,
-                        &stores,
-                        &self.derived,
-                    )
-                }
-                Ok(stores) => tracing::debug!(
-                    quarantined = stores.quarantined().len(),
-                    "derived HNSW snapshots skipped: a namespace is quarantined",
+                Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
+                    dir,
+                    self.shard_uuid,
+                    durable_lsn_for_hnsw,
+                    &stores,
+                    &self.derived,
                 ),
                 Err(reason) => tracing::debug!(
                     %reason,
