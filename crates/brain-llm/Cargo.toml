@@ -9,21 +9,35 @@ publish.workspace = true
 description = "LLM transport clients (Anthropic, OpenAI) for Brain's LLM extractor tier."
 
 [dependencies]
+# The resolved sizing table carries the derivation budget and the provider
+# runtime's width.
+brain-core = { path = "../brain-core" }
+# The embedding dispatcher implements `brain_embed::Dispatcher` and hashes its
+# fingerprint with `brain_embed`'s own derivation. The edge runs this way and
+# not the other so `reqwest` and `tokio` stay out of `brain-embed`, which is
+# the crate an embedder of the engine compiles.
+brain-embed = { path = "../brain-embed" }
+base64 = { workspace = true }
 blake3 = { workspace = true }
-# Cache guard for the broker resolver's per-namespace entries. Workspace-wide
-# already; no new download.
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror.workspace = true
-# `rt-multi-thread` + `net`: the broker resolver owns a small runtime so its
-# hyper-based HTTP has a reactor, because its caller runs on glommio (#34).
-tokio = { workspace = true, features = ["time", "rt-multi-thread", "net"] }
+# `rt-multi-thread` + `net`: provider HTTP owns a small runtime so its
+# hyper-based client has a reactor, because its caller runs on glommio.
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "net", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+# Negotiation is driven against scripted provider responses, which are built
+# as `http::Response` and converted into the `reqwest::Response` a provider
+# would have returned.
+http = { workspace = true }
+# Embedding dispatch is async; its tests drive one future at a time against a
+# scripted transport and need no reactor.
+futures-lite.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["server", "tokio"] }
 http-body-util.workspace = true

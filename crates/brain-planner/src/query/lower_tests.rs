@@ -1,0 +1,945 @@
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::{Duration, Instant};
+
+use brain_core::SpaceId;
+use brain_storage::wal::Lsn;
+use brain_storage::{NamespaceUuid, SpaceIdentity};
+use uuid::Uuid;
+
+use super::*;
+use crate::config::PlannerConfig;
+use crate::error::PlanError;
+use crate::recall_limits::{
+    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, LEXICAL_CANDIDATES, RETURNED_EDGES,
+    SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+};
+use crate::retrieval::fusion::DEFAULT_K;
+
+const RRF_K: NonZeroU32 = NonZeroU32::new(DEFAULT_K).expect("positive default RRF constant");
+
+fn bound(generation: u128, dimension: Option<usize>) -> BoundQuery {
+    let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
+    let identity = SpaceIdentity::new(
+        namespace,
+        SpaceId(Uuid::from_u128(2)),
+        Uuid::from_u128(generation),
+    )
+    .unwrap();
+    BoundQuery::new(
+        QueryScope::from_authorized(identity),
+        Some("cue"),
+        dimension,
+        RowPredicateSummary::Filtered,
+        3,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap()
+}
+
+fn lexical(bound: &BoundQuery) -> LogicalPlan {
+    LogicalPlan::LexicalTopK(LexicalTopK::new(bound, 12).unwrap())
+}
+
+fn recall(bound: &BoundQuery, include_edges: bool) -> LogicalPlan {
+    let mut lanes = Vec::new();
+    if let Some(dimension) = bound.vector_dimension() {
+        let vector = LogicalPlan::AnnTopK(AnnTopK::new(bound, dimension, 12).unwrap());
+        lanes.push(LogicalPlan::Filter(
+            Filter::new(vector, bound.row_predicate()).unwrap(),
+        ));
+    }
+    lanes.push(LogicalPlan::Filter(
+        Filter::new(lexical(bound), bound.row_predicate()).unwrap(),
+    ));
+    let fused = LogicalPlan::Fuse(Fuse::new(lanes).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(fused, bound.limit().get()).unwrap());
+    LogicalPlan::Hydrate(Hydrate::new(limited, include_edges).unwrap())
+}
+
+/// The fusion of the unfiltered vector and lexical lanes a graph lane seeds from.
+fn seeds(bound: &BoundQuery) -> LogicalPlan {
+    let mut lanes = Vec::new();
+    if let Some(dimension) = bound.vector_dimension() {
+        lanes.push(LogicalPlan::AnnTopK(
+            AnnTopK::new(bound, dimension, 12).unwrap(),
+        ));
+    }
+    lanes.push(lexical(bound));
+    LogicalPlan::Fuse(Fuse::new(lanes).unwrap())
+}
+
+fn unary(plan: &PhysicalPlan, operator: UnaryOperator) -> &PhysicalPlan {
+    let PhysicalPlan::Unary(node) = plan else {
+        panic!("expected {operator:?}, got {plan:?}");
+    };
+    assert_eq!(node.operator(), operator);
+    node.input()
+}
+
+fn access(plan: &PhysicalPlan, strategy: AccessStrategy) {
+    let PhysicalPlan::Access(node) = plan else {
+        panic!("expected {strategy:?}, got {plan:?}");
+    };
+    assert_eq!(node.strategy(), strategy);
+}
+
+fn unary_budget(plan: &PhysicalPlan, operator: UnaryOperator) -> OperatorBudget {
+    let PhysicalPlan::Unary(node) = plan else {
+        panic!("expected {operator:?}, got {plan:?}");
+    };
+    assert_eq!(node.operator(), operator);
+    plan.budget()
+}
+
+fn visit(plan: &PhysicalPlan, check: &mut impl FnMut(&PhysicalPlan)) {
+    check(plan);
+    match plan {
+        PhysicalPlan::Access(_) => {}
+        PhysicalPlan::Unary(node) => visit(node.input(), check),
+        PhysicalPlan::Fuse(node) => {
+            for input in node.inputs() {
+                visit(input, check);
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_recall_lowers_to_current_pipeline() {
+    let bound = bound(3, Some(384));
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
+    let physical = outcome.pipeline().unwrap();
+    let limited = unary(
+        physical,
+        UnaryOperator::Hydrate {
+            include_edges: true,
+        },
+    );
+    let PhysicalPlan::Fuse(fuse) = unary(limited, UnaryOperator::Limit(bound.limit())) else {
+        panic!("expected two-lane fusion");
+    };
+    assert_eq!(fuse.rrf_k().get(), DEFAULT_K);
+    let [vector, lexical] = fuse.inputs() else {
+        panic!("expected two lanes")
+    };
+    let filter = UnaryOperator::Filter(bound.row_predicate());
+    access(
+        unary(vector, filter),
+        AccessStrategy::ExactVectorScan { row_cap: 4096 },
+    );
+    access(unary(lexical, filter), AccessStrategy::GenerationPostings);
+}
+
+#[test]
+fn lowering_preserves_scope_on_every_leaf() {
+    let authorized = bound(3, Some(384));
+    let other_generation = bound(4, Some(384));
+    let logical = recall(&authorized, true);
+    let outcome = PhysicalPlan::lower_exact_recall(&authorized, &logical).unwrap();
+    let physical = outcome.pipeline().unwrap();
+
+    let mut leaves = 0;
+    visit(physical, &mut |node| {
+        if let PhysicalPlan::Access(_) = node {
+            assert_eq!(node.scope(), authorized.scope());
+            leaves += 1;
+        }
+    });
+    assert_eq!(leaves, 2);
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&other_generation, &logical),
+        Err(ExactRecallLoweringError::Physical(
+            PhysicalPlanError::ScopeMismatch
+        ))
+    );
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound(3, None), &logical),
+        Err(ExactRecallLoweringError::VectorDimensionMismatch)
+    );
+}
+
+#[test]
+fn lowering_builds_graph_overlay_lanes() {
+    let bound = bound(3, None);
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
+    let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(lexical(&bound)).unwrap());
+
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, graph)),
+        Err(ExactRecallLoweringError::InvalidShape {
+            operator: "GraphExpand",
+            cause: UnsupportedShape::GraphInputNotDirectLanes,
+        })
+    );
+
+    let overlay_outcome =
+        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, overlay)).unwrap();
+    let overlay_plan = overlay_outcome.pipeline().unwrap();
+    let overlay_ranked = unary(
+        unary(
+            overlay_plan,
+            UnaryOperator::Hydrate {
+                include_edges: true,
+            },
+        ),
+        UnaryOperator::Limit(bound.limit()),
+    );
+    let overlay_node = unary(overlay_ranked, UnaryOperator::TxnOverlay);
+    assert_eq!(
+        unary_budget(overlay_ranked, UnaryOperator::TxnOverlay).candidates(),
+        TXN_OVERLAY_ENTRIES as u64
+    );
+    let overlay_lane = unary(overlay_node, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
+    access(overlay_lane, AccessStrategy::GenerationPostings);
+}
+
+#[test]
+fn lowering_fuses_three_ranked_lanes() {
+    let bound = bound(3, Some(384));
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
+    let vector = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
+    let lanes = vec![vector, lexical(&bound), graph];
+    let logical = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
+    let plan = outcome.pipeline().unwrap();
+    let ranked = unary(
+        unary(
+            plan,
+            UnaryOperator::Hydrate {
+                include_edges: true,
+            },
+        ),
+        UnaryOperator::Limit(bound.limit()),
+    );
+    let PhysicalPlan::Fuse(fuse) = ranked else {
+        panic!("expected four-lane fusion");
+    };
+    assert_eq!(fuse.inputs().len(), 3);
+    assert_eq!(fuse.rrf_k().get(), DEFAULT_K);
+    let [vector, lexical_lane, graph_lane] = fuse.inputs() else {
+        panic!("expected three lanes");
+    };
+    access(
+        vector,
+        AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
+    );
+    access(lexical_lane, AccessStrategy::GenerationPostings);
+    access(graph_lane, AccessStrategy::Graph);
+
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
+    let overlay_fuse = LogicalPlan::Fuse(
+        Fuse::new(vec![
+            LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
+            lexical(&bound),
+            graph,
+        ])
+        .unwrap(),
+    );
+    let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(overlay_fuse).unwrap());
+    let overlay_logical = hydrate_ranked(&bound, overlay);
+    let overlay_outcome = PhysicalPlan::lower_exact_recall(&bound, &overlay_logical).unwrap();
+    let overlay_plan = overlay_outcome.pipeline().unwrap();
+    let ranked = unary(
+        unary(
+            overlay_plan,
+            UnaryOperator::Hydrate {
+                include_edges: true,
+            },
+        ),
+        UnaryOperator::Limit(bound.limit()),
+    );
+    let overlay_node = unary(ranked, UnaryOperator::TxnOverlay);
+    let PhysicalPlan::Fuse(fuse) = overlay_node else {
+        panic!("expected overlay over three-lane fusion");
+    };
+    assert_eq!(fuse.inputs().len(), 3);
+    assert_eq!(fuse.rrf_k().get(), DEFAULT_K);
+    assert_eq!(
+        unary_budget(ranked, UnaryOperator::TxnOverlay).candidates(),
+        TXN_OVERLAY_ENTRIES as u64
+    );
+}
+
+#[test]
+fn lowered_budget_matches_resident_limits() {
+    let bound = bound(3, Some(384));
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
+    let physical = outcome.pipeline().unwrap();
+    assert_eq!(
+        physical.budget(),
+        OperatorBudget::new(3, 3, 8 * 1024 * 1024, 4096)
+    );
+    let limited = unary(
+        physical,
+        UnaryOperator::Hydrate {
+            include_edges: true,
+        },
+    );
+    assert_eq!(limited.budget(), OperatorBudget::new(0, 3, 0, 0));
+    let fused = unary(limited, UnaryOperator::Limit(bound.limit()));
+    assert_eq!(fused.budget(), OperatorBudget::new(0, 69_632, 0, 0));
+    let PhysicalPlan::Fuse(fuse) = fused else {
+        panic!("expected two-lane fusion");
+    };
+    let [vector, lexical] = fuse.inputs() else {
+        panic!("expected two lanes")
+    };
+    let filter = UnaryOperator::Filter(bound.row_predicate());
+    for (filtered, strategy, budget) in [
+        (
+            vector,
+            AccessStrategy::ExactVectorScan { row_cap: 4096 },
+            OperatorBudget::new(4096, 4096, 0, 0),
+        ),
+        (
+            lexical,
+            AccessStrategy::GenerationPostings,
+            OperatorBudget::new(u64::MAX, 65_536, 0, 0),
+        ),
+    ] {
+        assert_eq!(filtered.budget(), budget);
+        let leaf = unary(filtered, filter);
+        assert_eq!(leaf.budget(), budget);
+        access(leaf, strategy);
+    }
+}
+
+#[test]
+fn cue_only_recall_omits_vector_lane() {
+    let bound = bound(3, None);
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, false)).unwrap();
+    let physical = outcome.pipeline().unwrap();
+    let limited = unary(
+        physical,
+        UnaryOperator::Hydrate {
+            include_edges: false,
+        },
+    );
+    let ranked = unary(limited, UnaryOperator::Limit(bound.limit()));
+    let filtered = unary(ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
+    access(
+        unary(filtered, UnaryOperator::Filter(bound.row_predicate())),
+        AccessStrategy::GenerationPostings,
+    );
+
+    let no_cue = BoundQuery::new(
+        bound.scope(),
+        None,
+        None,
+        bound.row_predicate(),
+        bound.limit().get(),
+        bound.deadline(),
+    )
+    .unwrap();
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&no_cue, &recall(&bound, false)),
+        Err(ExactRecallLoweringError::MissingCue)
+    );
+}
+
+#[test]
+fn rewritten_k_preserves_complete_exact_recall_lanes() {
+    let bound = bound(3, Some(384));
+    let logical = recall(&bound, true);
+    let original = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
+    let rewritten = logical.rewrite(NonZeroUsize::new(2).unwrap());
+    let lowered = PhysicalPlan::lower_exact_recall(&bound, &rewritten).unwrap();
+    assert_eq!(lowered, original);
+}
+
+fn hydrate_ranked(bound: &BoundQuery, ranked: LogicalPlan) -> LogicalPlan {
+    let limited = LogicalPlan::Limit(Limit::new(ranked, bound.limit().get()).unwrap());
+    LogicalPlan::Hydrate(Hydrate::new(limited, true).unwrap())
+}
+
+#[test]
+fn rewritten_pruned_recall_preserves_surviving_lane_ranking() {
+    let authorized = bound(3, Some(384));
+    let contradictory = RowPredicateSummary::Contradictory;
+    let filtered = authorized.row_predicate();
+    let rewritten_recall = |vector_predicate, lexical_predicate| {
+        let vector = LogicalPlan::AnnTopK(AnnTopK::new(&authorized, 384, 12).unwrap());
+        let lanes = vec![
+            LogicalPlan::Filter(Filter::new(vector, vector_predicate).unwrap()),
+            LogicalPlan::Filter(Filter::new(lexical(&authorized), lexical_predicate).unwrap()),
+        ];
+        let fused = LogicalPlan::Fuse(Fuse::new(lanes).unwrap());
+        hydrate_ranked(&authorized, fused).rewrite(NonZeroUsize::new(2).unwrap())
+    };
+
+    let empty = rewritten_recall(contradictory, contradictory);
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&authorized, &empty),
+        Ok(ExactRecallPlan::Empty(authorized.scope()))
+    );
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound(4, Some(384)), &empty),
+        Err(ExactRecallLoweringError::Physical(
+            PhysicalPlanError::ScopeMismatch
+        ))
+    );
+    let fused_empty = LogicalPlan::Fuse(Fuse::new(vec![empty]).unwrap());
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&authorized, &hydrate_ranked(&authorized, fused_empty)),
+        Ok(ExactRecallPlan::Empty(authorized.scope()))
+    );
+
+    for (logical, strategy, candidates, has_filter) in [
+        (
+            rewritten_recall(contradictory, filtered),
+            AccessStrategy::GenerationPostings,
+            LEXICAL_CANDIDATES,
+            true,
+        ),
+        (
+            rewritten_recall(filtered, contradictory),
+            AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
+            SCAN_ROWS,
+            true,
+        ),
+        (
+            hydrate_ranked(&authorized, lexical(&authorized)),
+            AccessStrategy::GenerationPostings,
+            LEXICAL_CANDIDATES,
+            false,
+        ),
+    ] {
+        let outcome = PhysicalPlan::lower_exact_recall(&authorized, &logical).unwrap();
+        assert_eq!(outcome.scope(), authorized.scope());
+        let plan = outcome.pipeline().unwrap();
+        let limited = unary(
+            plan,
+            UnaryOperator::Hydrate {
+                include_edges: true,
+            },
+        );
+        let ranked = unary(limited, UnaryOperator::Limit(authorized.limit()));
+        assert_eq!(ranked.budget(), OperatorBudget::new(0, candidates, 0, 0));
+        let lane = unary(ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
+        let leaf = if has_filter {
+            unary(lane, UnaryOperator::Filter(filtered))
+        } else {
+            lane
+        };
+        access(leaf, strategy);
+    }
+}
+
+#[test]
+fn lowering_unsupported_shape_keeps_cause() {
+    let bound = bound(3, Some(384));
+    let fused = || LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound)]).unwrap());
+    for (operator, logical, expected_cause) in [
+        (
+            "LexicalTopK",
+            lexical(&bound),
+            UnsupportedShape::ExpectedHydrate,
+        ),
+        (
+            "Limit",
+            LogicalPlan::Limit(Limit::new(lexical(&bound), bound.limit().get()).unwrap()),
+            UnsupportedShape::ExpectedHydrate,
+        ),
+        (
+            "LexicalTopK",
+            LogicalPlan::Hydrate(Hydrate::new(lexical(&bound), false).unwrap()),
+            UnsupportedShape::ExpectedLimit,
+        ),
+        (
+            "Fuse",
+            hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(vec![fused()]).unwrap())),
+            UnsupportedShape::NotARetrievalLane,
+        ),
+    ] {
+        let Err(ExactRecallLoweringError::InvalidShape {
+            operator: actual_operator,
+            cause,
+        }) = PhysicalPlan::lower_exact_recall(&bound, &logical)
+        else {
+            panic!("expected InvalidShape with cause");
+        };
+        assert_eq!(actual_operator, operator);
+        assert_eq!(cause, expected_cause);
+    }
+    let overlay_in_fuse = LogicalPlan::Fuse(
+        Fuse::new(vec![
+            lexical(&bound),
+            LogicalPlan::TxnOverlay(TxnOverlay::new(lexical(&bound)).unwrap()),
+        ])
+        .unwrap(),
+    );
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, overlay_in_fuse)),
+        Err(ExactRecallLoweringError::InvalidShape {
+            operator: "TxnOverlay",
+            cause: UnsupportedShape::OverlayInsideLane,
+        })
+    );
+    let duplicate = LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound), lexical(&bound)]).unwrap());
+    assert_eq!(
+        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, duplicate)),
+        Err(ExactRecallLoweringError::InvalidFusionInputs)
+    );
+}
+
+fn declared_cell() -> ClaimCell {
+    ClaimCell::new([7; 16], "ns:name").unwrap()
+}
+
+#[test]
+fn lowering_keeps_claim_lane_outside_fusion() {
+    let bound = bound(3, Some(384));
+    let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds(&bound), 1, 1).unwrap());
+    let lanes = vec![
+        LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
+        lexical(&bound),
+        graph,
+    ];
+    let logical = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
+
+    let plain = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
+    let claimed =
+        PhysicalPlan::lower_exact_recall_with_claims(&bound, &logical, Some(&claim)).unwrap();
+    assert_eq!(claimed.pipeline(), plain.pipeline());
+    let mut strategies = Vec::new();
+    visit(claimed.pipeline().unwrap(), &mut |node| {
+        if let PhysicalPlan::Access(access) = node {
+            strategies.push(access.strategy());
+        }
+    });
+    assert_eq!(strategies.len(), 3);
+    assert!(!strategies.contains(&AccessStrategy::Claim));
+
+    let lane = claimed.claim().expect("claim lane beside the pipeline");
+    access(lane.leaf(), AccessStrategy::Claim);
+    assert_eq!(lane.cell(), &declared_cell());
+    assert_eq!(lane.row_limit(), CLAIM_ROWS as u64);
+    assert_eq!(lane.leaf().scope(), bound.scope());
+
+    let pruned = hydrate_ranked(
+        &bound,
+        LogicalPlan::Filter(
+            Filter::new(lexical(&bound), RowPredicateSummary::Contradictory).unwrap(),
+        ),
+    )
+    .rewrite(NonZeroUsize::new(2).unwrap());
+    let only = PhysicalPlan::lower_exact_recall_with_claims(&bound, &pruned, Some(&claim)).unwrap();
+    assert!(only.pipeline().is_none());
+    assert_eq!(only.claim().unwrap().cell(), &declared_cell());
+
+    let in_fusion = Fuse::new(vec![
+        lexical(&bound),
+        LogicalPlan::ClaimLookup(ClaimLookup::new(&bound, declared_cell()).unwrap()),
+    ]);
+    assert_eq!(
+        in_fusion,
+        Err(crate::query::logical::LogicalPlanError::IncompatibleInput { operator: "Fuse" })
+    );
+}
+
+fn graph_recall(bound: &BoundQuery, graph_seeds: LogicalPlan, fanout: usize) -> LogicalPlan {
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(graph_seeds, 1, fanout).unwrap());
+    let lanes = vec![
+        LogicalPlan::AnnTopK(AnnTopK::new(bound, 384, 12).unwrap()),
+        lexical(bound),
+        graph,
+    ];
+    hydrate_ranked(bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()))
+}
+
+fn graph_leaf_budget(plan: &ExactRecallPlan) -> OperatorBudget {
+    let mut budget = None;
+    visit(plan.pipeline().unwrap(), &mut |node| {
+        if let PhysicalPlan::Access(access) = node {
+            if access.strategy() == AccessStrategy::Graph {
+                budget = Some(node.budget());
+            }
+        }
+    });
+    budget.expect("graph access leaf")
+}
+
+#[test]
+fn graph_leaf_budget_carries_node_fanout() {
+    let bound = bound(3, Some(384));
+    for fanout in [1, GRAPH_FANOUT] {
+        let outcome =
+            PhysicalPlan::lower_exact_recall(&bound, &graph_recall(&bound, seeds(&bound), fanout))
+                .unwrap();
+        let budget = graph_leaf_budget(&outcome);
+        assert_eq!(budget.fanout(), fanout as u64);
+        assert_eq!(budget.rows(), GRAPH_EDGE_ENTRIES as u64);
+        assert_eq!(budget.candidates(), GRAPH_EDGE_ENTRIES as u64);
+    }
+
+    let logical = graph_recall(&bound, seeds(&bound), 1);
+    let rewritten = logical.rewrite(NonZeroUsize::new(2).unwrap());
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &rewritten).unwrap();
+    assert_eq!(graph_leaf_budget(&outcome).fanout(), 1);
+}
+
+#[test]
+fn graph_seeds_must_be_the_sibling_direct_lanes() {
+    let bound = bound(3, Some(384));
+    let vector = || LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
+    let reordered = LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound), vector()]).unwrap());
+    assert!(PhysicalPlan::lower_exact_recall(&bound, &graph_recall(&bound, reordered, 1)).is_ok());
+
+    let filtered = || {
+        vec![
+            LogicalPlan::Filter(Filter::new(vector(), RowPredicateSummary::Filtered).unwrap()),
+            LogicalPlan::Filter(
+                Filter::new(lexical(&bound), RowPredicateSummary::Filtered).unwrap(),
+            ),
+        ]
+    };
+    let graph_seeds = LogicalPlan::Fuse(Fuse::new(filtered()).unwrap());
+    let mut lanes = filtered();
+    lanes.push(LogicalPlan::GraphExpand(
+        GraphExpand::new(graph_seeds, 1, GRAPH_FANOUT).unwrap(),
+    ));
+    let production = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
+    let outcome = PhysicalPlan::lower_exact_recall(&bound, &production).unwrap();
+    assert_eq!(graph_leaf_budget(&outcome).fanout(), GRAPH_FANOUT as u64);
+
+    let mismatched = [
+        lexical(&bound),
+        LogicalPlan::Fuse(Fuse::new(vec![vector()]).unwrap()),
+        LogicalPlan::Fuse(Fuse::new(vec![lexical(&bound), lexical(&bound), vector()]).unwrap()),
+        LogicalPlan::Fuse(
+            Fuse::new(vec![
+                vector(),
+                LogicalPlan::Filter(
+                    Filter::new(lexical(&bound), RowPredicateSummary::Filtered).unwrap(),
+                ),
+            ])
+            .unwrap(),
+        ),
+    ];
+    for graph_seeds in mismatched {
+        assert_eq!(
+            PhysicalPlan::lower_exact_recall(&bound, &graph_recall(&bound, graph_seeds, 1)),
+            Err(ExactRecallLoweringError::InvalidShape {
+                operator: "GraphExpand",
+                cause: UnsupportedShape::GraphInputNotDirectLanes,
+            })
+        );
+    }
+}
+
+fn recall_envelope() -> QueryBudget {
+    QueryBudget::new(OperatorBudget::new(
+        CANDIDATES,
+        CANDIDATES,
+        TEXT_BYTES,
+        RETURNED_EDGES,
+    ))
+}
+
+fn observed(rows: u64, vector_rows: u64, lexical: LexicalState) -> SpaceStats {
+    SpaceStats::observed(
+        SpaceCounts::new(rows, vector_rows, 0, 0).unwrap(),
+        lexical,
+        VectorResidency::OnDisk,
+        Lsn(1),
+        1,
+    )
+    .unwrap()
+}
+
+fn planned(
+    bound: &BoundQuery,
+    logical: &LogicalPlan,
+    claim: Option<&ClaimLookup>,
+    stats: SpaceStats,
+) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
+    let config = PlannerConfig::default();
+    let context = SpacePlanContext::new(&config, stats, recall_envelope());
+    PhysicalPlan::lower_exact_recall_planned(bound, logical, claim, &context)
+        .map(|planned| planned.into_plan())
+}
+
+fn leaf_estimates(plan: &PhysicalPlan) -> Vec<(AccessStrategy, Estimate)> {
+    let mut leaves = Vec::new();
+    visit(plan, &mut |node| {
+        if let PhysicalPlan::Access(access) = node {
+            leaves.push((access.strategy(), node.estimate()));
+        }
+    });
+    leaves
+}
+
+#[test]
+fn planned_lowering_refuses_vector_scan_over_cap() {
+    let cue_only = bound(3, None);
+    let bound = bound(3, Some(384));
+    let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
+    let over = observed(SCAN_ROWS + 1, SCAN_ROWS + 1, LexicalState::Ready);
+    let refused = Err(ExactRecallLoweringError::InvalidShape {
+        operator: "AnnTopK",
+        cause: UnsupportedShape::ScanRowsExceeded {
+            rows: 4097,
+            cap: 4096,
+        },
+    });
+    for logical in [
+        recall(&bound, true),
+        graph_recall(&bound, seeds(&bound), 1),
+        hydrate_ranked(
+            &bound,
+            LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
+        ),
+    ] {
+        assert_eq!(planned(&bound, &logical, None, over), refused);
+        assert_eq!(planned(&bound, &logical, Some(&claim), over), refused);
+        assert!(planned(
+            &bound,
+            &logical,
+            None,
+            observed(SCAN_ROWS + 1, SCAN_ROWS, LexicalState::Ready)
+        )
+        .is_ok());
+    }
+
+    let lexical_only = planned(
+        &cue_only,
+        &recall(&cue_only, false),
+        None,
+        observed(100_000, 100_000, LexicalState::Ready),
+    );
+    assert!(lexical_only.is_ok());
+}
+
+#[test]
+fn planned_scan_leaves_carry_exact_estimates() {
+    let bound = bound(3, Some(384));
+    for (rows, vector_rows) in [(0, 0), (10, 7), (SCAN_ROWS + 9, SCAN_ROWS)] {
+        let plan = planned(
+            &bound,
+            &recall(&bound, true),
+            None,
+            observed(rows, vector_rows, LexicalState::Ready),
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_estimates(plan.pipeline().unwrap()),
+            vec![
+                (
+                    AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
+                    Estimate::Exact(vector_rows),
+                ),
+                (
+                    AccessStrategy::GenerationPostings,
+                    Estimate::Estimated(rows.min(LEXICAL_CANDIDATES)),
+                ),
+            ]
+        );
+    }
+    let huge = planned(
+        &bound,
+        &recall(&bound, true),
+        None,
+        observed(LEXICAL_CANDIDATES + 1, 1, LexicalState::Ready),
+    )
+    .unwrap();
+    assert_eq!(
+        leaf_estimates(huge.pipeline().unwrap())[1].1,
+        Estimate::Estimated(LEXICAL_CANDIDATES)
+    );
+    let without_postings = planned(
+        &bound,
+        &recall(&bound, true),
+        None,
+        observed(10, 7, LexicalState::Absent),
+    )
+    .unwrap();
+    assert_eq!(
+        leaf_estimates(without_postings.pipeline().unwrap())[1].1,
+        Estimate::Unknown
+    );
+}
+
+#[test]
+fn unknown_stats_lower_exactly_as_without_stats() {
+    let cue_only = bound(4, None);
+    let bound = bound(3, Some(384));
+    let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
+    let cases = [
+        (&bound, recall(&bound, true), None),
+        (&bound, recall(&bound, false), Some(&claim)),
+        (&bound, graph_recall(&bound, seeds(&bound), 1), None),
+        (&cue_only, recall(&cue_only, false), None),
+    ];
+    for (bound, logical, claim) in cases {
+        let before = PhysicalPlan::lower_exact_recall_with_claims(bound, &logical, claim).unwrap();
+        let unknown = planned(bound, &logical, claim, SpaceStats::unknown()).unwrap();
+        assert_eq!(unknown, before);
+        let no_stats = SpaceStats::unknown();
+        assert_eq!(
+            unknown.explain(bound.limit(), None, &no_stats),
+            before.explain(bound.limit(), None, &no_stats)
+        );
+        let mut estimates = Vec::new();
+        visit(unknown.pipeline().unwrap(), &mut |node| {
+            estimates.push(node.estimate())
+        });
+        assert!(estimates
+            .iter()
+            .all(|estimate| *estimate == Estimate::Unknown));
+
+        let known = planned(bound, &logical, claim, observed(10, 7, LexicalState::Ready)).unwrap();
+        assert_ne!(known, before);
+        let known_text = known
+            .explain(bound.limit(), None, &no_stats)
+            .replace("estimate=exact(7)", "estimate=unknown")
+            .replace("estimate=estimated(10)", "estimate=unknown")
+            .replace("estimate=estimated(3)", "estimate=unknown");
+        assert_eq!(known_text, before.explain(bound.limit(), None, &no_stats));
+    }
+}
+
+#[test]
+fn planned_limit_and_hydrate_estimate_the_rows_returned() {
+    let bound = bound(3, Some(384));
+    let limit = bound.limit().get() as u64;
+    for (rows, returned) in [(0, 0), (limit - 1, limit - 1), (limit, limit), (10, limit)] {
+        let plan = planned(
+            &bound,
+            &recall(&bound, true),
+            None,
+            observed(rows, rows, LexicalState::Ready),
+        )
+        .unwrap();
+        let hydrate = plan.pipeline().unwrap();
+        let PhysicalPlan::Unary(hydrate_node) = hydrate else {
+            panic!("exact recall is rooted at Hydrate");
+        };
+        assert!(matches!(
+            hydrate_node.operator(),
+            UnaryOperator::Hydrate { .. }
+        ));
+        let PhysicalPlan::Unary(limit_node) = hydrate_node.input() else {
+            panic!("Hydrate consumes Limit");
+        };
+        assert!(matches!(limit_node.operator(), UnaryOperator::Limit(_)));
+        assert_eq!(
+            hydrate.estimate(),
+            Estimate::Estimated(returned),
+            "rows={rows}"
+        );
+        assert_eq!(
+            hydrate_node.input().estimate(),
+            Estimate::Estimated(returned),
+            "rows={rows}"
+        );
+    }
+}
+
+#[test]
+fn planned_lowering_stores_the_admitted_estimate() {
+    let bound = bound(3, Some(384));
+    let config = PlannerConfig::default();
+    for stats in [
+        SpaceStats::unknown(),
+        observed(1_000, 1_000, LexicalState::Ready),
+    ] {
+        let context = SpacePlanContext::new(&config, stats, recall_envelope());
+        let planned =
+            PhysicalPlan::lower_exact_recall_planned(&bound, &recall(&bound, true), None, &context)
+                .unwrap();
+        let recomputed = planned.plan().estimated_cost_ms(&stats, false);
+        assert!(planned.estimated_cost_ms() > 0.0);
+        assert!((planned.estimated_cost_ms() - recomputed).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
+fn planned_lowering_refuses_plans_over_the_cost_budget() {
+    let bound = bound(3, Some(384));
+    let stats = observed(SCAN_ROWS, SCAN_ROWS, LexicalState::Ready);
+    let admitted_config = PlannerConfig::default();
+    let admitted = SpacePlanContext::new(&admitted_config, stats, recall_envelope());
+    let estimate =
+        PhysicalPlan::lower_exact_recall_planned(&bound, &recall(&bound, true), None, &admitted)
+            .unwrap()
+            .estimated_cost_ms();
+    for (budget_ms, refused) in [(estimate, false), (estimate - 0.5, true)] {
+        let config = PlannerConfig {
+            cost_budget_ms: budget_ms,
+            ..PlannerConfig::default()
+        };
+        let context = SpacePlanContext::new(&config, stats, recall_envelope());
+        let result =
+            PhysicalPlan::lower_exact_recall_planned(&bound, &recall(&bound, true), None, &context);
+        if refused {
+            assert_eq!(
+                result.unwrap_err(),
+                ExactRecallLoweringError::Cost(PlanError::QueryTooExpensive {
+                    estimated_ms: estimate,
+                    budget_ms,
+                })
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+}
+
+#[test]
+fn planned_lexical_leaf_estimates_document_frequency() {
+    let bound = bound(3, None);
+    let stats = |counts| {
+        SpaceStats::observed(
+            counts,
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+            Lsn(1),
+            1,
+        )
+        .unwrap()
+    };
+    let counts = SpaceCounts::new(100_000, 0, 0, 0).unwrap();
+    for (counts, expected) in [
+        (counts, LEXICAL_CANDIDATES),
+        (counts.with_lexical_postings_estimate(40), 40),
+        (
+            counts.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1),
+            LEXICAL_CANDIDATES,
+        ),
+    ] {
+        let plan = planned(&bound, &recall(&bound, false), None, stats(counts)).unwrap();
+        assert_eq!(
+            leaf_estimates(plan.pipeline().unwrap()),
+            vec![(
+                AccessStrategy::GenerationPostings,
+                Estimate::Estimated(expected),
+            )]
+        );
+    }
+}
+
+#[test]
+fn statement_postings_are_planned_only_for_populated_spaces() {
+    let bound = bound(3, None);
+    for (claims, expected) in [(0, None), (1, Some(1)), (1000, Some(3))] {
+        let stats = SpaceStats::observed(
+            SpaceCounts::new(5, 0, 0, claims).unwrap(),
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+            Lsn(1),
+            1,
+        )
+        .unwrap();
+        let plan = planned(&bound, &recall(&bound, false), None, stats).unwrap();
+        let mut statement_budget = None;
+        visit(plan.pipeline().unwrap(), &mut |node| {
+            if let PhysicalPlan::Access(access) = node {
+                if access.strategy() == AccessStrategy::StatementPostings {
+                    statement_budget = Some(node.budget().candidates());
+                }
+            }
+        });
+        assert_eq!(statement_budget, expected);
+    }
+}

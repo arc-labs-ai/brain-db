@@ -1,7 +1,78 @@
 {
-  "answer_kind": "None",
-  "memories": [],
-  "is_final": true,
-  "cumulative_count": 0,
-  "estimated_remaining": 0
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 33,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "shape": 5,
+    "shape_disposition": 0,
+    "claims": [],
+    "claims_next_cursor": [],
+    "evidence_complete": true,
+    "memories": [],
+    "is_final": true,
+    "cumulative_count": 0,
+    "estimated_remaining": 0
+  }
 }

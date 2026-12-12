@@ -14,6 +14,7 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use crate::tables::merge_review_queue::{
     proposal_status, MergeReviewProposal, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
 };
+use crate::tables::scope::RowScope;
 
 /// Errors from the review-queue layer. All "row missing" / "wrong
 /// state" cases are structured so callers can map them to wire errors
@@ -43,8 +44,10 @@ pub enum MergeReviewError {
 /// resolve attempt avoid the conflict; the worker re-evaluating an
 /// existing proposal uses [`update_proposal_status`] instead of
 /// re-inserting.
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue_merge_proposal(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     proposal_id: MergeId,
     source: EntityId,
     candidate: EntityId,
@@ -53,6 +56,7 @@ pub fn enqueue_merge_proposal(
     now_unix_nanos: u64,
 ) -> Result<MergeId, MergeReviewError> {
     let row = MergeReviewProposal::new_pending(
+        scope,
         proposal_id.to_bytes(),
         source.to_bytes(),
         candidate.to_bytes(),
@@ -62,11 +66,22 @@ pub fn enqueue_merge_proposal(
     );
     {
         let mut t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
-        t.insert(&row.proposal_id, &row)?;
+        t.insert(
+            &(scope.namespace_id, scope.space_id_bytes, row.proposal_id),
+            &row,
+        )?;
     }
     {
         let mut s = wtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
-        s.insert(&(row.status, row.proposal_id), &())?;
+        s.insert(
+            &(
+                row.status,
+                scope.namespace_id,
+                scope.space_id_bytes,
+                row.proposal_id,
+            ),
+            &(),
+        )?;
     }
     Ok(proposal_id)
 }
@@ -74,10 +89,17 @@ pub fn enqueue_merge_proposal(
 /// Read a proposal by id. Returns `Ok(None)` when the row doesn't exist.
 pub fn proposal_get(
     rtxn: &ReadTransaction,
+    scope: RowScope,
     proposal_id: MergeId,
 ) -> Result<Option<MergeReviewProposal>, MergeReviewError> {
     let t = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
-    let row = t.get(&proposal_id.to_bytes())?.map(|g| g.value());
+    let row = t
+        .get(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            proposal_id.to_bytes(),
+        ))?
+        .map(|g| g.value());
     Ok(row)
 }
 
@@ -85,10 +107,17 @@ pub fn proposal_get(
 /// (worker promotion path needs read + write atomic).
 pub fn proposal_get_inside_wtxn(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     proposal_id: MergeId,
 ) -> Result<Option<MergeReviewProposal>, MergeReviewError> {
     let t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
-    let row = t.get(&proposal_id.to_bytes())?.map(|g| g.value());
+    let row = t
+        .get(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            proposal_id.to_bytes(),
+        ))?
+        .map(|g| g.value());
     Ok(row)
 }
 
@@ -104,13 +133,60 @@ pub fn list_proposals_by_status(
     }
     let s = rtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
     let q = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
-    let lo = (status, [0u8; 16]);
-    let hi = (status, [0xFFu8; 16]);
+    let lo = (status, 0u32, [0u8; 16], [0u8; 16]);
+    let hi = (status, u32::MAX, [0xFFu8; 16], [0xFFu8; 16]);
     let mut out: Vec<MergeReviewProposal> = Vec::new();
     for entry in s.range(lo..=hi)? {
         let (k, _) = entry?;
-        let (_, id_bytes) = k.value();
-        if let Some(row) = q.get(&id_bytes)?.map(|g| g.value()) {
+        let (_, namespace_id, space_id_bytes, id_bytes) = k.value();
+        if let Some(row) = q
+            .get(&(namespace_id, space_id_bytes, id_bytes))?
+            .map(|g| g.value())
+        {
+            out.push(row);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// List up to `limit` of ONE scope's proposals in the given status, in
+/// `proposal_id` order. The `(status, namespace_id, space_id_bytes, …)` index
+/// key puts a scope's rows at a contiguous prefix, so the scan starts and ends
+/// inside the caller's own tenant and `limit` counts only rows it owns.
+///
+/// This is the listing an operator gets: a proposal belongs to the
+/// `(namespace, space)` that parked it, and no caller sees another's. The
+/// deployment-wide [`list_proposals_by_status`] is the sweep the
+/// ambiguity-resolver worker runs across every tenant.
+pub fn list_proposals_by_status_in_scope(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    status: u8,
+    limit: usize,
+) -> Result<Vec<MergeReviewProposal>, MergeReviewError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let s = rtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
+    let q = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
+    let lo = (status, scope.namespace_id, scope.space_id_bytes, [0u8; 16]);
+    let hi = (
+        status,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        [0xFFu8; 16],
+    );
+    let mut out: Vec<MergeReviewProposal> = Vec::new();
+    for entry in s.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (_, namespace_id, space_id_bytes, id_bytes) = k.value();
+        if let Some(row) = q
+            .get(&(namespace_id, space_id_bytes, id_bytes))?
+            .map(|g| g.value())
+        {
             out.push(row);
             if out.len() >= limit {
                 break;
@@ -131,6 +207,7 @@ pub fn list_proposals_by_status(
 #[allow(clippy::too_many_arguments)]
 pub fn update_proposal_status(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     proposal_id: MergeId,
     new_status: u8,
     last_recheck_confidence: f32,
@@ -140,7 +217,7 @@ pub fn update_proposal_status(
     let current = {
         let t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
         let row = t
-            .get(&id_bytes)?
+            .get(&(scope.namespace_id, scope.space_id_bytes, id_bytes))?
             .map(|g| g.value())
             .ok_or(MergeReviewError::NotFound(proposal_id))?;
         row
@@ -155,12 +232,25 @@ pub fn update_proposal_status(
     }
     {
         let mut t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
-        t.insert(&id_bytes, &next)?;
+        t.insert(&(scope.namespace_id, scope.space_id_bytes, id_bytes), &next)?;
     }
     if old_status != new_status {
         let mut s = wtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
-        s.remove(&(old_status, id_bytes))?;
-        s.insert(&(new_status, id_bytes), &())?;
+        s.remove(&(
+            old_status,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id_bytes,
+        ))?;
+        s.insert(
+            &(
+                new_status,
+                scope.namespace_id,
+                scope.space_id_bytes,
+                id_bytes,
+            ),
+            &(),
+        )?;
     }
     Ok(next)
 }
@@ -170,6 +260,7 @@ pub fn update_proposal_status(
 /// touching the status index.
 pub fn update_proposal_recheck(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     proposal_id: MergeId,
     last_recheck_confidence: f32,
     now_unix_nanos: u64,
@@ -178,7 +269,7 @@ pub fn update_proposal_recheck(
     let current = {
         let t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
         let row = t
-            .get(&id_bytes)?
+            .get(&(scope.namespace_id, scope.space_id_bytes, id_bytes))?
             .map(|g| g.value())
             .ok_or(MergeReviewError::NotFound(proposal_id))?;
         row
@@ -187,7 +278,7 @@ pub fn update_proposal_recheck(
     next.last_recheck_confidence = last_recheck_confidence;
     next.last_recheck_unix_nanos = now_unix_nanos;
     let mut t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
-    t.insert(&id_bytes, &next)?;
+    t.insert(&(scope.namespace_id, scope.space_id_bytes, id_bytes), &next)?;
     Ok(())
 }
 
@@ -203,6 +294,9 @@ mod tests {
     use tempfile::TempDir;
 
     const NOW: u64 = 1_700_000_000_000_000_000;
+    fn scope() -> RowScope {
+        RowScope::from_bytes(1, [1u8; 16])
+    }
 
     fn db(dir: &TempDir) -> MetadataDb {
         MetadataDb::open(dir.path().join("metadata.redb")).expect("open")
@@ -219,6 +313,7 @@ mod tests {
             let wtxn = d.write_txn().unwrap();
             enqueue_merge_proposal(
                 &wtxn,
+                scope(),
                 pid,
                 source,
                 candidate,
@@ -230,7 +325,7 @@ mod tests {
             wtxn.commit().unwrap();
         }
         let rtxn = d.read_txn().unwrap();
-        let got = proposal_get(&rtxn, pid).unwrap().unwrap();
+        let got = proposal_get(&rtxn, scope(), pid).unwrap().unwrap();
         assert_eq!(got.source_entity, source.to_bytes());
         assert_eq!(got.candidate_entity, candidate.to_bytes());
         assert!((got.confidence - 0.82).abs() < 1e-6);
@@ -250,6 +345,7 @@ mod tests {
             let wtxn = d.write_txn().unwrap();
             enqueue_merge_proposal(
                 &wtxn,
+                scope(),
                 pid,
                 EntityId::new(),
                 EntityId::new(),
@@ -264,6 +360,7 @@ mod tests {
             let wtxn = d.write_txn().unwrap();
             let updated = update_proposal_status(
                 &wtxn,
+                scope(),
                 pid,
                 proposal_status::AUTO_APPLIED,
                 0.97,
@@ -292,6 +389,7 @@ mod tests {
             let wtxn = d.write_txn().unwrap();
             enqueue_merge_proposal(
                 &wtxn,
+                scope(),
                 pid,
                 EntityId::new(),
                 EntityId::new(),
@@ -304,11 +402,11 @@ mod tests {
         }
         {
             let wtxn = d.write_txn().unwrap();
-            update_proposal_recheck(&wtxn, pid, 0.85, NOW + 1_000_000_000).unwrap();
+            update_proposal_recheck(&wtxn, scope(), pid, 0.85, NOW + 1_000_000_000).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = d.read_txn().unwrap();
-        let got = proposal_get(&rtxn, pid).unwrap().unwrap();
+        let got = proposal_get(&rtxn, scope(), pid).unwrap().unwrap();
         assert_eq!(got.status, proposal_status::PENDING);
         assert!((got.last_recheck_confidence - 0.85).abs() < 1e-6);
         assert_eq!(got.last_recheck_unix_nanos, NOW + 1_000_000_000);
@@ -321,9 +419,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         let wtxn = d.write_txn().unwrap();
-        let err =
-            update_proposal_status(&wtxn, MergeId::new(), proposal_status::APPROVED, 0.5, NOW)
-                .unwrap_err();
+        let err = update_proposal_status(
+            &wtxn,
+            scope(),
+            MergeId::new(),
+            proposal_status::APPROVED,
+            0.5,
+            NOW,
+        )
+        .unwrap_err();
         assert!(matches!(err, MergeReviewError::NotFound(_)));
     }
 }

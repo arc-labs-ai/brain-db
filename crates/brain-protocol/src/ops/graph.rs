@@ -41,16 +41,22 @@ pub enum GraphNodeKindWire {
     /// `include_memory_edges`, as the far endpoint of a memory↔memory
     /// edge. `label` is a text snippet.
     Memory = 2,
+    /// A node kind this build cannot name reads as unknown; the surrounding
+    /// graph response still decodes, so a peer one version ahead can describe
+    /// a node kind this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// Kind of a graph edge.
 ///
-/// The first four variants are the typed-graph projections. The remaining
+/// The first four variants are the typed-graph projections. The next
 /// eight are the stored memory↔memory edge kinds, one variant each, so a
 /// `SimilarTo` link is distinguishable from a `FollowedBy` link by the
 /// single `kind` byte alone — no companion field. Their discriminants are
 /// `4 + brain_core::EdgeKind as u8`, i.e. they preserve `EdgeKind`'s own
-/// ordering.
+/// ordering. `Unknown` is the thirteenth and absorbs any kind byte this
+/// build does not know.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -93,6 +99,11 @@ pub enum GraphEdgeKindWire {
     /// Memory→memory: the source is part of the target. `label` is
     /// `"part_of"`.
     PartOf = 11,
+    /// An edge kind this build cannot name reads as unknown; the surrounding
+    /// graph frame still decodes, so a peer one version ahead can describe an
+    /// edge kind this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// One graph node. `id` is the 16-byte entity / statement / memory id; the

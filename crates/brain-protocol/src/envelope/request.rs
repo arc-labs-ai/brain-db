@@ -1,10 +1,8 @@
 //! Request-frame payload codecs.
 //!
 //! One variant of [`RequestBody`] per server-bound opcode. Structured
-//! fields are CBOR-encoded; the raw embedding blob for
-//! `ENCODE_VECTOR_DIRECT_REQ` lives in the trailing raw section of the
-//! payload and is composed at the [`crate::Frame`] layer — it is *not*
-//! part of the CBOR-encoded bytes this module produces.
+//! fields are CBOR-encoded. The ENCODE_VECTOR_DIRECT_REQ codec adds the
+//! raw vector tail after the body's CBOR.
 //!
 //! ## Wire-domain types
 //!
@@ -20,7 +18,7 @@
 // attribute noise.
 #![allow(clippy::enum_variant_names)]
 
-use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+use crate::cbor::{from_cbor_bytes, write_cbor};
 use crate::codec::opcode::Opcode;
 use crate::connection::handshake::{AuthPayload, HelloPayload};
 use crate::error::ProtocolError;
@@ -29,7 +27,7 @@ use crate::error::ProtocolError;
 // Helper aliases for spec-domain primitive types as carried on the wire.
 // ---------------------------------------------------------------------------
 
-/// 16-byte UUID-shaped identifier (`SpaceId`, `RequestId`, `TxnId`).
+/// 16-byte UUID-shaped identifier (`SpaceId`, `TxnId`).
 pub type WireUuid = [u8; 16];
 
 /// Wire-side `SessionId` — 8 bytes / `u64`.
@@ -48,15 +46,19 @@ pub use crate::connection::stream::{
 };
 pub use crate::ops::admin::*;
 pub use crate::ops::capabilities::*;
+pub use crate::ops::embed_credential::*;
 pub use crate::ops::entity::*;
 pub use crate::ops::extractor::*;
 pub use crate::ops::graph::*;
+pub use crate::ops::llm_credential::*;
 pub use crate::ops::memory::*;
 pub use crate::ops::procedural::*;
 pub use crate::ops::query::*;
+pub use crate::ops::receipt_lookup::ReceiptLookupRequest;
 pub use crate::ops::relation::*;
 pub use crate::ops::session::*;
 pub use crate::ops::space::*;
+pub use crate::ops::space_state::SpaceStateRequest;
 pub use crate::ops::statement::*;
 pub use crate::ops::subscribe::*;
 pub use crate::ops::txn::*;
@@ -65,9 +67,8 @@ pub use crate::shared::enums::*;
 pub use crate::shared::primitives::*;
 
 /// One variant per server-bound opcode. The variant carries the
-/// CBOR-encoded structured payload; raw vector blobs (for opcodes
-/// that include them) are appended by the [`crate::Frame`] layer as the
-/// trailing raw section, not by this enum.
+/// structured payload. ENCODE_VECTOR_DIRECT_REQ also carries the raw
+/// vector tail after its body map.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RequestBody {
     /// Opening handshake frame (connection-level, stream 0).
@@ -84,6 +85,7 @@ pub enum RequestBody {
     Unlink(UnlinkRequest),
     MemoryList(MemoryListRequest),
     MemoryInspect(MemoryInspectRequest),
+    MemoryFeedback(MemoryFeedbackRequest),
     GraphFetch(GraphFetchRequest),
     Subscribe(SubscribeRequest),
     Unsubscribe(UnsubscribeRequest),
@@ -95,19 +97,10 @@ pub enum RequestBody {
     Ping(PingRequest),
     ClientPong(ClientPongRequest),
     Bye(ByeRequest),
-    AdminStats(AdminStatsRequest),
-    AdminSnapshot(AdminSnapshotRequest),
-    AdminRestore(AdminRestoreRequest),
-    AdminIntegrityCheck(AdminIntegrityCheckRequest),
-    AdminMigrateEmbeddings(AdminMigrateEmbeddingsRequest),
-    AdminCreateSession(AdminCreateSessionRequest),
-    AdminRenameSession(AdminRenameSessionRequest),
-    AdminMoveMemory(AdminMoveMemoryRequest),
-    AdminReclassify(AdminReclassifyRequest),
-    AdminListTombstoned(AdminListTombstonedRequest),
+    AdminListMergeProposals(AdminListMergeProposalsRequest),
+    AdminApproveMerge(AdminApproveMergeRequest),
+    AdminRejectMerge(AdminRejectMergeRequest),
     AdminListPendingContradictions(AdminListPendingContradictionsRequest),
-    AdminBackfill(AdminBackfillRequest),
-    AdminBackfillCancel(AdminBackfillCancelRequest),
 
     // Typed-graph namespace.
     EntityCreate(EntityCreateRequest),
@@ -118,6 +111,7 @@ pub enum RequestBody {
     EntityUnmerge(EntityUnmergeRequest),
     EntityResolve(EntityResolveRequest),
     EntityList(EntityListRequest),
+    EntityTypeList(EntityTypeListRequest),
     EntityTombstone(EntityTombstoneRequest),
 
     // Statement ops.
@@ -128,6 +122,9 @@ pub enum RequestBody {
     StatementRetract(StatementRetractRequest),
     StatementHistory(StatementHistoryRequest),
     StatementList(StatementListRequest),
+    StatementResolveConflict(StatementResolveConflictRequest),
+    StatementVoid(StatementVoidRequest),
+    StatementRetier(StatementRetierRequest),
 
     // Relation ops.
     RelationCreate(RelationCreateRequest),
@@ -161,10 +158,25 @@ pub enum RequestBody {
     // Space & session registry.
     SpaceCreate(SpaceCreateRequest),
     SpaceList(SpaceListRequest),
+    ReceiptLookup(ReceiptLookupRequest),
+    SpaceState(SpaceStateRequest),
     SpaceDelete(SpaceDeleteRequest),
     SessionCreate(SessionCreateRequest),
     SessionList(SessionListRequest),
     SessionDelete(SessionDeleteRequest),
+
+    // A tenant's own LLM provider key, which the model derivation stages
+    // bill to.
+    LlmCredentialPut(LlmCredentialPutRequest),
+    LlmCredentialGet(LlmCredentialGetRequest),
+    LlmCredentialDelete(LlmCredentialDeleteRequest),
+    LlmCredentialVerify(LlmCredentialVerifyRequest),
+
+    // A tenant's own embedding key, which every write and every semantic
+    // read bills to.
+    EmbedCredentialPut(EmbedCredentialPutRequest),
+    EmbedCredentialGet(EmbedCredentialGetRequest),
+    EmbedCredentialDelete(EmbedCredentialDeleteRequest),
 }
 
 impl RequestBody {
@@ -184,6 +196,7 @@ impl RequestBody {
             Self::Unlink(_) => Opcode::UnlinkReq,
             Self::MemoryList(_) => Opcode::MemoryListReq,
             Self::MemoryInspect(_) => Opcode::MemoryInspectReq,
+            Self::MemoryFeedback(_) => Opcode::MemoryFeedbackReq,
             Self::GraphFetch(_) => Opcode::GraphFetchReq,
             Self::Subscribe(_) => Opcode::SubscribeReq,
             Self::Unsubscribe(_) => Opcode::UnsubscribeReq,
@@ -195,19 +208,10 @@ impl RequestBody {
             Self::Ping(_) => Opcode::Ping,
             Self::ClientPong(_) => Opcode::ClientPong,
             Self::Bye(_) => Opcode::Bye,
-            Self::AdminStats(_) => Opcode::AdminStatsReq,
-            Self::AdminSnapshot(_) => Opcode::AdminSnapshotReq,
-            Self::AdminRestore(_) => Opcode::AdminRestoreReq,
-            Self::AdminIntegrityCheck(_) => Opcode::AdminIntegrityCheckReq,
-            Self::AdminMigrateEmbeddings(_) => Opcode::AdminMigrateEmbeddingsReq,
-            Self::AdminCreateSession(_) => Opcode::AdminCreateSessionReq,
-            Self::AdminRenameSession(_) => Opcode::AdminRenameSessionReq,
-            Self::AdminMoveMemory(_) => Opcode::AdminMoveMemoryReq,
-            Self::AdminReclassify(_) => Opcode::AdminReclassifyReq,
-            Self::AdminListTombstoned(_) => Opcode::AdminListTombstonedReq,
+            Self::AdminListMergeProposals(_) => Opcode::AdminListMergeProposalsReq,
+            Self::AdminApproveMerge(_) => Opcode::AdminApproveMergeReq,
+            Self::AdminRejectMerge(_) => Opcode::AdminRejectMergeReq,
             Self::AdminListPendingContradictions(_) => Opcode::AdminListPendingContradictionsReq,
-            Self::AdminBackfill(_) => Opcode::AdminBackfillReq,
-            Self::AdminBackfillCancel(_) => Opcode::AdminBackfillCancelReq,
             Self::EntityCreate(_) => Opcode::EntityCreateReq,
             Self::EntityGet(_) => Opcode::EntityGetReq,
             Self::EntityUpdate(_) => Opcode::EntityUpdateReq,
@@ -216,6 +220,7 @@ impl RequestBody {
             Self::EntityUnmerge(_) => Opcode::EntityUnmergeReq,
             Self::EntityResolve(_) => Opcode::EntityResolveReq,
             Self::EntityList(_) => Opcode::EntityListReq,
+            Self::EntityTypeList(_) => Opcode::EntityTypeListReq,
             Self::EntityTombstone(_) => Opcode::EntityTombstoneReq,
             Self::StatementCreate(_) => Opcode::StatementCreateReq,
             Self::StatementGet(_) => Opcode::StatementGetReq,
@@ -224,6 +229,9 @@ impl RequestBody {
             Self::StatementRetract(_) => Opcode::StatementRetractReq,
             Self::StatementHistory(_) => Opcode::StatementHistoryReq,
             Self::StatementList(_) => Opcode::StatementListReq,
+            Self::StatementResolveConflict(_) => Opcode::StatementResolveConflictReq,
+            Self::StatementVoid(_) => Opcode::StatementVoidReq,
+            Self::StatementRetier(_) => Opcode::StatementRetierReq,
             Self::RelationCreate(_) => Opcode::RelationCreateReq,
             Self::RelationGet(_) => Opcode::RelationGetReq,
             Self::RelationSupersede(_) => Opcode::RelationSupersedeReq,
@@ -243,98 +251,159 @@ impl RequestBody {
             Self::MaterializeProcedural(_) => Opcode::MaterializeProceduralReq,
             Self::SpaceCreate(_) => Opcode::SpaceCreateReq,
             Self::SpaceList(_) => Opcode::SpaceListReq,
+            Self::ReceiptLookup(_) => Opcode::ReceiptLookupReq,
+            Self::SpaceState(_) => Opcode::SpaceStateReq,
             Self::SpaceDelete(_) => Opcode::SpaceDeleteReq,
             Self::SessionCreate(_) => Opcode::SessionCreateReq,
             Self::SessionList(_) => Opcode::SessionListReq,
             Self::SessionDelete(_) => Opcode::SessionDeleteReq,
+            Self::LlmCredentialPut(_) => Opcode::LlmCredentialPutReq,
+            Self::LlmCredentialGet(_) => Opcode::LlmCredentialGetReq,
+            Self::LlmCredentialDelete(_) => Opcode::LlmCredentialDeleteReq,
+            Self::LlmCredentialVerify(_) => Opcode::LlmCredentialVerifyReq,
+            Self::EmbedCredentialPut(_) => Opcode::EmbedCredentialPutReq,
+            Self::EmbedCredentialGet(_) => Opcode::EmbedCredentialGetReq,
+            Self::EmbedCredentialDelete(_) => Opcode::EmbedCredentialDeleteReq,
         }
     }
 
-    /// Encode the structured body to bytes via CBOR. The returned vector
-    /// is suitable for placement in a [`crate::Frame::payload`]; vector
-    /// blobs (where this opcode supports them) are appended by callers.
+    /// Whether a retry can run the operation again without applying a write.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::EntityResolve(request) => !request.allow_create,
+            Self::SchemaUpload(request) => request.dry_run,
+            Self::Recall(_)
+            | Self::Plan(_)
+            | Self::Reason(_)
+            | Self::MemoryList(_)
+            | Self::MemoryInspect(_)
+            | Self::GraphFetch(_)
+            | Self::GetCapabilities(_)
+            | Self::AdminListMergeProposals(_)
+            | Self::AdminListPendingContradictions(_)
+            | Self::EntityGet(_)
+            | Self::EntityList(_)
+            | Self::EntityTypeList(_)
+            | Self::StatementGet(_)
+            | Self::StatementHistory(_)
+            | Self::StatementList(_)
+            | Self::RelationGet(_)
+            | Self::RelationListFrom(_)
+            | Self::RelationListTo(_)
+            | Self::RelationTraverse(_)
+            | Self::SchemaGet(_)
+            | Self::SchemaList(_)
+            | Self::SchemaValidate(_)
+            | Self::ExtractorList(_)
+            | Self::QueryExplain(_)
+            | Self::QueryTrace(_)
+            | Self::MaterializeProcedural(_)
+            | Self::SpaceList(_)
+            | Self::SpaceState(_)
+            | Self::ReceiptLookup(_)
+            | Self::SessionList(_)
+            | Self::LlmCredentialGet(_)
+            | Self::LlmCredentialVerify(_)
+            | Self::EmbedCredentialGet(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Encode the body, including a raw vector tail when the opcode uses one.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        self.encode_into(&mut buffer);
+        buffer
+    }
+
+    /// Append the body after any metadata prefix.
+    pub fn encode_into(&self, buffer: &mut Vec<u8>) {
         match self {
-            Self::Hello(r) => to_cbor_bytes(r),
-            Self::Auth(r) => to_cbor_bytes(r),
-            Self::Encode(r) => to_cbor_bytes(r),
+            Self::Hello(r) => write_cbor(r, buffer),
+            Self::Auth(r) => write_cbor(r, buffer),
+            Self::Encode(r) => write_cbor(r, buffer),
             Self::EncodeVectorDirect(r) => {
-                let mut p = to_cbor_bytes(r);
-                p.extend_from_slice(&crate::codec::cbor::f32_slice_to_le_bytes(&r.vector));
-                p
+                write_cbor(r, buffer);
+                crate::cbor::append_f32_le(&r.vector, buffer);
             }
-            Self::Recall(r) => to_cbor_bytes(r),
-            Self::Plan(r) => to_cbor_bytes(r),
-            Self::Reason(r) => to_cbor_bytes(r),
-            Self::Forget(r) => to_cbor_bytes(r),
-            Self::Link(r) => to_cbor_bytes(r),
-            Self::Unlink(r) => to_cbor_bytes(r),
-            Self::MemoryList(r) => to_cbor_bytes(r),
-            Self::MemoryInspect(r) => to_cbor_bytes(r),
-            Self::GraphFetch(r) => to_cbor_bytes(r),
-            Self::Subscribe(r) => to_cbor_bytes(r),
-            Self::Unsubscribe(r) => to_cbor_bytes(r),
-            Self::GetCapabilities(r) => to_cbor_bytes(r),
-            Self::TxnBegin(r) => to_cbor_bytes(r),
-            Self::TxnCommit(r) => to_cbor_bytes(r),
-            Self::TxnAbort(r) => to_cbor_bytes(r),
-            Self::CancelStream(r) => to_cbor_bytes(r),
-            Self::Ping(r) => to_cbor_bytes(r),
-            Self::ClientPong(r) => to_cbor_bytes(r),
-            Self::Bye(r) => to_cbor_bytes(r),
-            Self::AdminStats(r) => to_cbor_bytes(r),
-            Self::AdminSnapshot(r) => to_cbor_bytes(r),
-            Self::AdminRestore(r) => to_cbor_bytes(r),
-            Self::AdminIntegrityCheck(r) => to_cbor_bytes(r),
-            Self::AdminMigrateEmbeddings(r) => to_cbor_bytes(r),
-            Self::AdminCreateSession(r) => to_cbor_bytes(r),
-            Self::AdminRenameSession(r) => to_cbor_bytes(r),
-            Self::AdminMoveMemory(r) => to_cbor_bytes(r),
-            Self::AdminReclassify(r) => to_cbor_bytes(r),
-            Self::AdminListTombstoned(r) => to_cbor_bytes(r),
-            Self::AdminListPendingContradictions(r) => to_cbor_bytes(r),
-            Self::AdminBackfill(r) => to_cbor_bytes(r),
-            Self::AdminBackfillCancel(r) => to_cbor_bytes(r),
-            Self::EntityCreate(r) => to_cbor_bytes(r),
-            Self::EntityGet(r) => to_cbor_bytes(r),
-            Self::EntityUpdate(r) => to_cbor_bytes(r),
-            Self::EntityRename(r) => to_cbor_bytes(r),
-            Self::EntityMerge(r) => to_cbor_bytes(r),
-            Self::EntityUnmerge(r) => to_cbor_bytes(r),
-            Self::EntityResolve(r) => to_cbor_bytes(r),
-            Self::EntityList(r) => to_cbor_bytes(r),
-            Self::EntityTombstone(r) => to_cbor_bytes(r),
-            Self::StatementCreate(r) => to_cbor_bytes(r),
-            Self::StatementGet(r) => to_cbor_bytes(r),
-            Self::StatementSupersede(r) => to_cbor_bytes(r),
-            Self::StatementTombstone(r) => to_cbor_bytes(r),
-            Self::StatementRetract(r) => to_cbor_bytes(r),
-            Self::StatementHistory(r) => to_cbor_bytes(r),
-            Self::StatementList(r) => to_cbor_bytes(r),
-            Self::RelationCreate(r) => to_cbor_bytes(r),
-            Self::RelationGet(r) => to_cbor_bytes(r),
-            Self::RelationSupersede(r) => to_cbor_bytes(r),
-            Self::RelationTombstone(r) => to_cbor_bytes(r),
-            Self::RelationListFrom(r) => to_cbor_bytes(r),
-            Self::RelationListTo(r) => to_cbor_bytes(r),
-            Self::RelationTraverse(r) => to_cbor_bytes(r),
-            Self::SchemaUpload(r) => to_cbor_bytes(r),
-            Self::SchemaGet(r) => to_cbor_bytes(r),
-            Self::SchemaList(r) => to_cbor_bytes(r),
-            Self::SchemaValidate(r) => to_cbor_bytes(r),
-            Self::SchemaReplace(r) => to_cbor_bytes(r),
-            Self::SchemaDrop(r) => to_cbor_bytes(r),
-            Self::ExtractorList(r) => to_cbor_bytes(r),
-            Self::QueryExplain(r) => to_cbor_bytes(r),
-            Self::QueryTrace(r) => to_cbor_bytes(r),
-            Self::MaterializeProcedural(r) => to_cbor_bytes(r),
-            Self::SpaceCreate(r) => to_cbor_bytes(r),
-            Self::SpaceList(r) => to_cbor_bytes(r),
-            Self::SpaceDelete(r) => to_cbor_bytes(r),
-            Self::SessionCreate(r) => to_cbor_bytes(r),
-            Self::SessionList(r) => to_cbor_bytes(r),
-            Self::SessionDelete(r) => to_cbor_bytes(r),
+            Self::Recall(r) => write_cbor(r, buffer),
+            Self::Plan(r) => write_cbor(r, buffer),
+            Self::Reason(r) => write_cbor(r, buffer),
+            Self::Forget(r) => write_cbor(r, buffer),
+            Self::Link(r) => write_cbor(r, buffer),
+            Self::Unlink(r) => write_cbor(r, buffer),
+            Self::MemoryList(r) => write_cbor(r, buffer),
+            Self::MemoryInspect(r) => write_cbor(r, buffer),
+            Self::MemoryFeedback(r) => write_cbor(r, buffer),
+            Self::GraphFetch(r) => write_cbor(r, buffer),
+            Self::Subscribe(r) => write_cbor(r, buffer),
+            Self::Unsubscribe(r) => write_cbor(r, buffer),
+            Self::GetCapabilities(r) => write_cbor(r, buffer),
+            Self::TxnBegin(r) => write_cbor(r, buffer),
+            Self::TxnCommit(r) => write_cbor(r, buffer),
+            Self::TxnAbort(r) => write_cbor(r, buffer),
+            Self::CancelStream(r) => write_cbor(r, buffer),
+            Self::Ping(r) => write_cbor(r, buffer),
+            Self::ClientPong(r) => write_cbor(r, buffer),
+            Self::Bye(r) => write_cbor(r, buffer),
+            Self::AdminListMergeProposals(r) => write_cbor(r, buffer),
+            Self::AdminApproveMerge(r) => write_cbor(r, buffer),
+            Self::AdminRejectMerge(r) => write_cbor(r, buffer),
+            Self::AdminListPendingContradictions(r) => write_cbor(r, buffer),
+            Self::EntityCreate(r) => write_cbor(r, buffer),
+            Self::EntityGet(r) => write_cbor(r, buffer),
+            Self::EntityUpdate(r) => write_cbor(r, buffer),
+            Self::EntityRename(r) => write_cbor(r, buffer),
+            Self::EntityMerge(r) => write_cbor(r, buffer),
+            Self::EntityUnmerge(r) => write_cbor(r, buffer),
+            Self::EntityResolve(r) => write_cbor(r, buffer),
+            Self::EntityList(r) => write_cbor(r, buffer),
+            Self::EntityTypeList(r) => write_cbor(r, buffer),
+            Self::EntityTombstone(r) => write_cbor(r, buffer),
+            Self::StatementCreate(r) => write_cbor(r, buffer),
+            Self::StatementGet(r) => write_cbor(r, buffer),
+            Self::StatementSupersede(r) => write_cbor(r, buffer),
+            Self::StatementTombstone(r) => write_cbor(r, buffer),
+            Self::StatementRetract(r) => write_cbor(r, buffer),
+            Self::StatementHistory(r) => write_cbor(r, buffer),
+            Self::StatementList(r) => write_cbor(r, buffer),
+            Self::StatementResolveConflict(r) => write_cbor(r, buffer),
+            Self::StatementVoid(r) => write_cbor(r, buffer),
+            Self::StatementRetier(r) => write_cbor(r, buffer),
+            Self::RelationCreate(r) => write_cbor(r, buffer),
+            Self::RelationGet(r) => write_cbor(r, buffer),
+            Self::RelationSupersede(r) => write_cbor(r, buffer),
+            Self::RelationTombstone(r) => write_cbor(r, buffer),
+            Self::RelationListFrom(r) => write_cbor(r, buffer),
+            Self::RelationListTo(r) => write_cbor(r, buffer),
+            Self::RelationTraverse(r) => write_cbor(r, buffer),
+            Self::SchemaUpload(r) => write_cbor(r, buffer),
+            Self::SchemaGet(r) => write_cbor(r, buffer),
+            Self::SchemaList(r) => write_cbor(r, buffer),
+            Self::SchemaValidate(r) => write_cbor(r, buffer),
+            Self::SchemaReplace(r) => write_cbor(r, buffer),
+            Self::SchemaDrop(r) => write_cbor(r, buffer),
+            Self::ExtractorList(r) => write_cbor(r, buffer),
+            Self::QueryExplain(r) => write_cbor(r, buffer),
+            Self::QueryTrace(r) => write_cbor(r, buffer),
+            Self::MaterializeProcedural(r) => write_cbor(r, buffer),
+            Self::SpaceCreate(r) => write_cbor(r, buffer),
+            Self::SpaceList(r) => write_cbor(r, buffer),
+            Self::ReceiptLookup(r) => write_cbor(r, buffer),
+            Self::SpaceState(r) => write_cbor(r, buffer),
+            Self::SpaceDelete(r) => write_cbor(r, buffer),
+            Self::SessionCreate(r) => write_cbor(r, buffer),
+            Self::SessionList(r) => write_cbor(r, buffer),
+            Self::SessionDelete(r) => write_cbor(r, buffer),
+            Self::LlmCredentialPut(r) => write_cbor(r, buffer),
+            Self::LlmCredentialGet(r) => write_cbor(r, buffer),
+            Self::LlmCredentialDelete(r) => write_cbor(r, buffer),
+            Self::LlmCredentialVerify(r) => write_cbor(r, buffer),
+            Self::EmbedCredentialPut(r) => write_cbor(r, buffer),
+            Self::EmbedCredentialGet(r) => write_cbor(r, buffer),
+            Self::EmbedCredentialDelete(r) => write_cbor(r, buffer),
         }
     }
 
@@ -347,10 +416,10 @@ impl RequestBody {
             Opcode::Auth => Self::Auth(from_cbor_bytes(bytes)?),
             Opcode::EncodeReq => Self::Encode(from_cbor_bytes(bytes)?),
             Opcode::EncodeVectorDirectReq => {
-                let (mut req, consumed) = crate::codec::cbor::from_cbor_prefix::<
+                let (mut req, consumed) = crate::cbor::from_cbor_prefix::<
                     crate::ops::memory::EncodeVectorDirectRequest,
                 >(bytes)?;
-                req.vector = crate::codec::cbor::le_bytes_to_f32_vec(&bytes[consumed..])?;
+                req.vector = crate::cbor::le_bytes_to_f32_vec(&bytes[consumed..])?;
                 Self::EncodeVectorDirect(req)
             }
             Opcode::RecallReq => Self::Recall(from_cbor_bytes(bytes)?),
@@ -361,6 +430,7 @@ impl RequestBody {
             Opcode::UnlinkReq => Self::Unlink(from_cbor_bytes(bytes)?),
             Opcode::MemoryListReq => Self::MemoryList(from_cbor_bytes(bytes)?),
             Opcode::MemoryInspectReq => Self::MemoryInspect(from_cbor_bytes(bytes)?),
+            Opcode::MemoryFeedbackReq => Self::MemoryFeedback(from_cbor_bytes(bytes)?),
             Opcode::GraphFetchReq => Self::GraphFetch(from_cbor_bytes(bytes)?),
             Opcode::SubscribeReq => Self::Subscribe(from_cbor_bytes(bytes)?),
             Opcode::UnsubscribeReq => Self::Unsubscribe(from_cbor_bytes(bytes)?),
@@ -372,23 +442,14 @@ impl RequestBody {
             Opcode::Ping => Self::Ping(from_cbor_bytes(bytes)?),
             Opcode::ClientPong => Self::ClientPong(from_cbor_bytes(bytes)?),
             Opcode::Bye => Self::Bye(from_cbor_bytes(bytes)?),
-            Opcode::AdminStatsReq => Self::AdminStats(from_cbor_bytes(bytes)?),
-            Opcode::AdminSnapshotReq => Self::AdminSnapshot(from_cbor_bytes(bytes)?),
-            Opcode::AdminRestoreReq => Self::AdminRestore(from_cbor_bytes(bytes)?),
-            Opcode::AdminIntegrityCheckReq => Self::AdminIntegrityCheck(from_cbor_bytes(bytes)?),
-            Opcode::AdminMigrateEmbeddingsReq => {
-                Self::AdminMigrateEmbeddings(from_cbor_bytes(bytes)?)
+            Opcode::AdminListMergeProposalsReq => {
+                Self::AdminListMergeProposals(from_cbor_bytes(bytes)?)
             }
-            Opcode::AdminCreateSessionReq => Self::AdminCreateSession(from_cbor_bytes(bytes)?),
-            Opcode::AdminRenameSessionReq => Self::AdminRenameSession(from_cbor_bytes(bytes)?),
-            Opcode::AdminMoveMemoryReq => Self::AdminMoveMemory(from_cbor_bytes(bytes)?),
-            Opcode::AdminReclassifyReq => Self::AdminReclassify(from_cbor_bytes(bytes)?),
-            Opcode::AdminListTombstonedReq => Self::AdminListTombstoned(from_cbor_bytes(bytes)?),
+            Opcode::AdminApproveMergeReq => Self::AdminApproveMerge(from_cbor_bytes(bytes)?),
+            Opcode::AdminRejectMergeReq => Self::AdminRejectMerge(from_cbor_bytes(bytes)?),
             Opcode::AdminListPendingContradictionsReq => {
                 Self::AdminListPendingContradictions(from_cbor_bytes(bytes)?)
             }
-            Opcode::AdminBackfillReq => Self::AdminBackfill(from_cbor_bytes(bytes)?),
-            Opcode::AdminBackfillCancelReq => Self::AdminBackfillCancel(from_cbor_bytes(bytes)?),
             Opcode::EntityCreateReq => Self::EntityCreate(from_cbor_bytes(bytes)?),
             Opcode::EntityGetReq => Self::EntityGet(from_cbor_bytes(bytes)?),
             Opcode::EntityUpdateReq => Self::EntityUpdate(from_cbor_bytes(bytes)?),
@@ -397,6 +458,7 @@ impl RequestBody {
             Opcode::EntityUnmergeReq => Self::EntityUnmerge(from_cbor_bytes(bytes)?),
             Opcode::EntityResolveReq => Self::EntityResolve(from_cbor_bytes(bytes)?),
             Opcode::EntityListReq => Self::EntityList(from_cbor_bytes(bytes)?),
+            Opcode::EntityTypeListReq => Self::EntityTypeList(from_cbor_bytes(bytes)?),
             Opcode::EntityTombstoneReq => Self::EntityTombstone(from_cbor_bytes(bytes)?),
             Opcode::StatementCreateReq => Self::StatementCreate(from_cbor_bytes(bytes)?),
             Opcode::StatementGetReq => Self::StatementGet(from_cbor_bytes(bytes)?),
@@ -405,6 +467,11 @@ impl RequestBody {
             Opcode::StatementRetractReq => Self::StatementRetract(from_cbor_bytes(bytes)?),
             Opcode::StatementHistoryReq => Self::StatementHistory(from_cbor_bytes(bytes)?),
             Opcode::StatementListReq => Self::StatementList(from_cbor_bytes(bytes)?),
+            Opcode::StatementResolveConflictReq => {
+                Self::StatementResolveConflict(from_cbor_bytes(bytes)?)
+            }
+            Opcode::StatementVoidReq => Self::StatementVoid(from_cbor_bytes(bytes)?),
+            Opcode::StatementRetierReq => Self::StatementRetier(from_cbor_bytes(bytes)?),
             Opcode::RelationCreateReq => Self::RelationCreate(from_cbor_bytes(bytes)?),
             Opcode::RelationGetReq => Self::RelationGet(from_cbor_bytes(bytes)?),
             Opcode::RelationSupersedeReq => Self::RelationSupersede(from_cbor_bytes(bytes)?),
@@ -426,10 +493,21 @@ impl RequestBody {
             }
             Opcode::SpaceCreateReq => Self::SpaceCreate(from_cbor_bytes(bytes)?),
             Opcode::SpaceListReq => Self::SpaceList(from_cbor_bytes(bytes)?),
+            Opcode::ReceiptLookupReq => Self::ReceiptLookup(from_cbor_bytes(bytes)?),
+            Opcode::SpaceStateReq => Self::SpaceState(from_cbor_bytes(bytes)?),
             Opcode::SpaceDeleteReq => Self::SpaceDelete(from_cbor_bytes(bytes)?),
             Opcode::SessionCreateReq => Self::SessionCreate(from_cbor_bytes(bytes)?),
             Opcode::SessionListReq => Self::SessionList(from_cbor_bytes(bytes)?),
             Opcode::SessionDeleteReq => Self::SessionDelete(from_cbor_bytes(bytes)?),
+            Opcode::LlmCredentialPutReq => Self::LlmCredentialPut(from_cbor_bytes(bytes)?),
+            Opcode::LlmCredentialGetReq => Self::LlmCredentialGet(from_cbor_bytes(bytes)?),
+            Opcode::LlmCredentialDeleteReq => Self::LlmCredentialDelete(from_cbor_bytes(bytes)?),
+            Opcode::LlmCredentialVerifyReq => Self::LlmCredentialVerify(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialPutReq => Self::EmbedCredentialPut(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialGetReq => Self::EmbedCredentialGet(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialDeleteReq => {
+                Self::EmbedCredentialDelete(from_cbor_bytes(bytes)?)
+            }
             other => return Err(ProtocolError::UnknownOpcode(other.as_u16())),
         })
     }
@@ -454,7 +532,6 @@ impl RequestBody {
 /// let no_override = RequestBody::Encode(EncodeRequest {
 ///     text: "hi".into(),
 ///     session_id: 0,
-///     request_id: [0; 16],
 ///     txn_id: None,
 ///     occurred_at_unix_nanos: None,
 ///     act_as: None,
@@ -466,10 +543,14 @@ impl RequestBody {
 /// let with_override = RequestBody::Encode(EncodeRequest {
 ///     text: "hi".into(),
 ///     session_id: 0,
-///     request_id: [0; 16],
 ///     txn_id: None,
 ///     occurred_at_unix_nanos: None,
-///     act_as: Some(ActAs { namespace: "acme".into(), space_id: "acme:u1".into(), grant: 0 }),
+///     act_as: Some(ActAs {
+///         namespace: "acme".into(),
+///         space: "acme:u1".into(),
+///         subject: String::new(),
+///         grant: 0,
+///     }),
 ///     wait: WaitMode::Ack,
 ///     allow_duplicates: false,
 /// });
@@ -487,10 +568,12 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::Unlink(r) => r.act_as.as_ref(),
         RequestBody::MemoryList(r) => r.act_as.as_ref(),
         RequestBody::MemoryInspect(r) => r.act_as.as_ref(),
+        RequestBody::MemoryFeedback(r) => r.act_as(),
         RequestBody::GraphFetch(r) => r.act_as.as_ref(),
         RequestBody::EntityCreate(r) => r.act_as.as_ref(),
         RequestBody::EntityGet(r) => r.act_as.as_ref(),
         RequestBody::EntityList(r) => r.act_as.as_ref(),
+        RequestBody::EntityTypeList(r) => r.act_as.as_ref(),
         RequestBody::EntityResolve(r) => r.act_as.as_ref(),
         RequestBody::StatementCreate(r) => r.act_as.as_ref(),
         RequestBody::StatementGet(r) => r.act_as.as_ref(),
@@ -503,10 +586,19 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::Subscribe(r) => r.act_as.as_ref(),
         RequestBody::SpaceCreate(r) => r.act_as.as_ref(),
         RequestBody::SpaceList(r) => r.act_as.as_ref(),
+        RequestBody::ReceiptLookup(r) => r.act_as.as_ref(),
+        RequestBody::SpaceState(r) => r.act_as.as_ref(),
         RequestBody::SpaceDelete(r) => r.act_as.as_ref(),
         RequestBody::SessionCreate(r) => r.act_as.as_ref(),
         RequestBody::SessionList(r) => r.act_as.as_ref(),
         RequestBody::SessionDelete(r) => r.act_as.as_ref(),
+        RequestBody::LlmCredentialPut(r) => r.act_as.as_ref(),
+        RequestBody::LlmCredentialGet(r) => r.act_as.as_ref(),
+        RequestBody::LlmCredentialDelete(r) => r.act_as.as_ref(),
+        RequestBody::LlmCredentialVerify(r) => r.act_as.as_ref(),
+        RequestBody::EmbedCredentialPut(r) => r.act_as.as_ref(),
+        RequestBody::EmbedCredentialGet(r) => r.act_as.as_ref(),
+        RequestBody::EmbedCredentialDelete(r) => r.act_as.as_ref(),
         // Delegation is established once, at begin, and is fixed for the
         // life of the txn: TXN_BEGIN carries the `act_as` and every write
         // buffered under this txn commits as that identity. TXN_COMMIT /
@@ -518,8 +610,8 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         // `schema_namespaces` to the effective namespace, and every schema
         // op binds its namespace check to the effective caller. The
         // mutating ones (UPLOAD / REPLACE / DROP) still need SCHEMA_UPLOAD /
-        // ADMIN on the effective caller, which a delegated op only gets via
-        // an explicit `act_as.grant` (see `ActAs::grant`).
+        // SCHEMA_ADMIN on the effective caller, which a delegated op only
+        // gets via an explicit `act_as.grant` (see `ActAs::grant`).
         RequestBody::GetCapabilities(r) => r.act_as.as_ref(),
         RequestBody::SchemaUpload(r) => r.act_as.as_ref(),
         RequestBody::SchemaGet(r) => r.act_as.as_ref(),
@@ -527,6 +619,33 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::SchemaValidate(r) => r.act_as.as_ref(),
         RequestBody::SchemaReplace(r) => r.act_as.as_ref(),
         RequestBody::SchemaDrop(r) => r.act_as.as_ref(),
+        // The typed-graph mutation verbs, the query-introspection pair and
+        // the remaining single-space ops. These were the last requests with no
+        // `act_as` field, which meant a shared-pool gateway could not offer
+        // them to a tenant at all: with nowhere to put the identity they would
+        // have run as the gateway's own principal, in the gateway's own space.
+        // Each is scoped to the effective `(namespace, space)` like every
+        // other delegated op, and the mutating ones still need their bit on
+        // the effective caller.
+        RequestBody::EntityUpdate(r) => r.act_as.as_ref(),
+        RequestBody::EntityRename(r) => r.act_as.as_ref(),
+        RequestBody::EntityMerge(r) => r.act_as.as_ref(),
+        RequestBody::EntityUnmerge(r) => r.act_as.as_ref(),
+        RequestBody::EntityTombstone(r) => r.act_as.as_ref(),
+        RequestBody::StatementSupersede(r) => r.act_as.as_ref(),
+        RequestBody::StatementTombstone(r) => r.act_as.as_ref(),
+        RequestBody::StatementRetract(r) => r.act_as.as_ref(),
+        RequestBody::StatementResolveConflict(r) => r.act_as.as_ref(),
+        RequestBody::StatementVoid(r) => r.act_as.as_ref(),
+        RequestBody::StatementRetier(r) => r.act_as.as_ref(),
+        RequestBody::StatementHistory(r) => r.act_as.as_ref(),
+        RequestBody::RelationSupersede(r) => r.act_as.as_ref(),
+        RequestBody::RelationTombstone(r) => r.act_as.as_ref(),
+        RequestBody::ExtractorList(r) => r.act_as.as_ref(),
+        RequestBody::QueryExplain(r) => r.act_as.as_ref(),
+        RequestBody::QueryTrace(r) => r.act_as.as_ref(),
+        RequestBody::MaterializeProcedural(r) => r.act_as.as_ref(),
+        RequestBody::EncodeVectorDirect(r) => r.act_as.as_ref(),
         // Exhaustive on purpose: no `_ => None`.
         //
         // Silently dropping an `act_as` is a tenancy violation that returns
@@ -537,10 +656,20 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         // the two an op is.
         //
         // These carry no `act_as` field on the wire and always run as the
-        // connection's key-bound identity.
+        // connection's key-bound identity. Three kinds, and the reason differs
+        // for each:
+        //
+        //   - Handshake and stream control (HELLO, AUTH, PING, CLIENT_PONG,
+        //     BYE, UNSUBSCRIBE, CANCEL_STREAM). These are properties of the
+        //     connection itself; there is no data to scope.
+        //   - TXN_COMMIT / TXN_ABORT. Delegation is established once at
+        //     TXN_BEGIN and fixed for the life of the txn, so a selector on
+        //     the commit would be a second, conflicting answer.
+        //   - The ADMIN_* family. Operator ops against the deployment, not
+        //     tenant data — they are gated on ADMIN on the connection
+        //     principal and deliberately have no delegated form.
         RequestBody::Hello(_) => None,
         RequestBody::Auth(_) => None,
-        RequestBody::EncodeVectorDirect(_) => None,
         RequestBody::Unsubscribe(_) => None,
         RequestBody::TxnCommit(_) => None,
         RequestBody::TxnAbort(_) => None,
@@ -548,34 +677,10 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::Ping(_) => None,
         RequestBody::ClientPong(_) => None,
         RequestBody::Bye(_) => None,
-        RequestBody::AdminStats(_) => None,
-        RequestBody::AdminSnapshot(_) => None,
-        RequestBody::AdminRestore(_) => None,
-        RequestBody::AdminIntegrityCheck(_) => None,
-        RequestBody::AdminMigrateEmbeddings(_) => None,
-        RequestBody::AdminCreateSession(_) => None,
-        RequestBody::AdminRenameSession(_) => None,
-        RequestBody::AdminMoveMemory(_) => None,
-        RequestBody::AdminReclassify(_) => None,
-        RequestBody::AdminListTombstoned(_) => None,
+        RequestBody::AdminListMergeProposals(_) => None,
+        RequestBody::AdminApproveMerge(_) => None,
+        RequestBody::AdminRejectMerge(_) => None,
         RequestBody::AdminListPendingContradictions(_) => None,
-        RequestBody::AdminBackfill(_) => None,
-        RequestBody::AdminBackfillCancel(_) => None,
-        RequestBody::EntityUpdate(_) => None,
-        RequestBody::EntityRename(_) => None,
-        RequestBody::EntityMerge(_) => None,
-        RequestBody::EntityUnmerge(_) => None,
-        RequestBody::EntityTombstone(_) => None,
-        RequestBody::StatementSupersede(_) => None,
-        RequestBody::StatementTombstone(_) => None,
-        RequestBody::StatementRetract(_) => None,
-        RequestBody::StatementHistory(_) => None,
-        RequestBody::RelationSupersede(_) => None,
-        RequestBody::RelationTombstone(_) => None,
-        RequestBody::ExtractorList(_) => None,
-        RequestBody::QueryExplain(_) => None,
-        RequestBody::QueryTrace(_) => None,
-        RequestBody::MaterializeProcedural(_) => None,
     }
 }
 
@@ -614,7 +719,6 @@ mod tests {
         round_trip(RequestBody::Encode(EncodeRequest {
             text: "hello brain".into(),
             session_id: 1_u64,
-            request_id: sample_uuid(2),
             txn_id: Some(sample_uuid(3)),
             occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
             act_as: None,
@@ -628,12 +732,12 @@ mod tests {
         round_trip(RequestBody::Encode(EncodeRequest {
             text: "hello brain".into(),
             session_id: 1_u64,
-            request_id: sample_uuid(2),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: Some(ActAs {
                 namespace: "acme".into(),
-                space_id: "acme:space".into(),
+                space: "acme:space".into(),
+                subject: String::new(),
                 grant: 0,
             }),
             wait: WaitMode::Ack,
@@ -658,9 +762,9 @@ mod tests {
                 kind: EdgeKindWire::Caused,
                 weight: 0.9,
             }],
-            request_id: sample_uuid(2),
             txn_id: Some(sample_uuid(3)),
             deduplicate: true,
+            act_as: None,
         }));
     }
 
@@ -680,10 +784,15 @@ mod tests {
             include_edges: true,
             include_graph: false,
             include_text: true,
-            request_id: Some(sample_uuid(7)),
             txn_id: None,
             trace: true,
             act_as: None,
+            want: Some(WantWire::Singular),
+            resolved_cell: Some(ResolvedCell {
+                subject: sample_uuid(9),
+                predicate: "acme:budget_owner".into(),
+            }),
+            claims_cursor: Vec::new(),
         }));
     }
 
@@ -707,7 +816,6 @@ mod tests {
                 },
                 strategy_hint: Some(PlanStrategy::AStar),
                 session_filter: None,
-                request_id: None,
                 txn_id: None,
                 trace: false,
                 act_as: None,
@@ -728,7 +836,6 @@ mod tests {
                 session_filter: None,
                 max_inferences: 50,
                 budget_wall_time_ms: 5_000,
-                request_id: None,
                 txn_id: None,
                 trace: false,
                 act_as: None,
@@ -742,7 +849,6 @@ mod tests {
             round_trip(RequestBody::Forget(ForgetRequest {
                 memory_id: sample_memory_id(),
                 mode,
-                request_id: sample_uuid(8),
                 txn_id: None,
                 act_as: None,
             }));
@@ -754,11 +860,11 @@ mod tests {
         round_trip(RequestBody::Forget(ForgetRequest {
             memory_id: sample_memory_id(),
             mode: ForgetMode::Hard,
-            request_id: sample_uuid(8),
             txn_id: None,
             act_as: Some(ActAs {
                 namespace: "acme".into(),
-                space_id: "acme:space".into(),
+                space: "acme:space".into(),
+                subject: String::new(),
                 grant: 0,
             }),
         }));
@@ -799,7 +905,8 @@ mod tests {
             max_inflight: 16,
             act_as: Some(ActAs {
                 namespace: "acme".into(),
-                space_id: "acme:space".into(),
+                space: "acme:space".into(),
+                subject: String::new(),
                 grant: 0,
             }),
         }));
@@ -826,7 +933,8 @@ mod tests {
             timeout_seconds: 60,
             act_as: Some(crate::ops::memory::ActAs {
                 namespace: "acme".to_string(),
-                space_id: "support-bot:user123".to_string(),
+                space: "support-bot:user123".to_string(),
+                subject: String::new(),
                 grant: 0,
             }),
         }));
@@ -872,89 +980,17 @@ mod tests {
 
     #[test]
     fn admin_round_trips() {
-        round_trip(RequestBody::AdminStats(AdminStatsRequest {
-            detail: StatsDetail::PerShard,
-        }));
-        round_trip(RequestBody::AdminSnapshot(AdminSnapshotRequest {
-            snapshot_name: "nightly".into(),
-            target_path: Some("/var/brain/snapshots/2026-05-10".into()),
-            include_wal: true,
-            request_id: sample_uuid(11),
-        }));
-        round_trip(RequestBody::AdminRestore(AdminRestoreRequest {
-            snapshot_name: "nightly".into(),
-            target_shard: Some(2),
-            request_id: sample_uuid(12),
-        }));
-        round_trip(RequestBody::AdminIntegrityCheck(
-            AdminIntegrityCheckRequest {
-                scope: CheckScope::PerShard(vec![0, 1, 2]),
-                repair_if_possible: false,
-            },
+        round_trip(RequestBody::AdminListMergeProposals(
+            AdminListMergeProposalsRequest { limit: 50 },
         ));
-        round_trip(RequestBody::AdminIntegrityCheck(
-            AdminIntegrityCheckRequest {
-                scope: CheckScope::QuickSample,
-                repair_if_possible: true,
-            },
-        ));
-        round_trip(RequestBody::AdminMigrateEmbeddings(
-            AdminMigrateEmbeddingsRequest {
-                target_model: ModelIdentifier {
-                    name: "bge-large-en-v1.5".into(),
-                    fingerprint: sample_uuid(13),
-                },
-                batch_size: 100,
-                rate_limit_qps: 0,
-            },
-        ));
-        round_trip(RequestBody::AdminCreateSession(AdminCreateSessionRequest {
-            name: "personal".into(),
-            description: "personal notes".into(),
-            request_id: sample_uuid(14),
+        round_trip(RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
+            proposal_id: [7u8; 16],
         }));
-        round_trip(RequestBody::AdminRenameSession(AdminRenameSessionRequest {
-            session_id: 15_u64,
-            new_name: "renamed".into(),
+        round_trip(RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
+            proposal_id: [7u8; 16],
         }));
-        round_trip(RequestBody::AdminMoveMemory(AdminMoveMemoryRequest {
-            memory_id: sample_memory_id(),
-            new_session_id: 16_u64,
-        }));
-        round_trip(RequestBody::AdminReclassify(AdminReclassifyRequest {
-            memory_id: sample_memory_id(),
-            new_kind: MemoryKindWire::Consolidated,
-        }));
-        round_trip(RequestBody::AdminListTombstoned(
-            AdminListTombstonedRequest {
-                session_id: Some(17_u64),
-                max_age_seconds: 3600,
-                limit: 100,
-            },
-        ));
         round_trip(RequestBody::AdminListPendingContradictions(
             AdminListPendingContradictionsRequest { limit: 50 },
-        ));
-        round_trip(RequestBody::AdminBackfill(AdminBackfillRequest {
-            scope: BackfillScope::All,
-            extractor_ids: vec![1, 2, 3],
-            dry_run: true,
-            request_id: sample_uuid(21),
-        }));
-        round_trip(RequestBody::AdminBackfill(AdminBackfillRequest {
-            scope: BackfillScope::MemoryRange {
-                start: sample_memory_id(),
-                end_inclusive: sample_memory_id().saturating_add(1024),
-            },
-            extractor_ids: vec![7],
-            dry_run: false,
-            request_id: sample_uuid(22),
-        }));
-        round_trip(RequestBody::AdminBackfillCancel(
-            AdminBackfillCancelRequest {
-                backfill_id: sample_uuid(23),
-                request_id: sample_uuid(24),
-            },
         ));
     }
 
@@ -1001,7 +1037,8 @@ mod tests {
     fn capabilities_and_schema_ops_carry_act_as() {
         let sel = ActAs {
             namespace: "acme".into(),
-            space_id: "acme:u1".into(),
+            space: "acme:u1".into(),
+            subject: String::new(),
             grant: 1 << 4,
         };
         let bodies = [
@@ -1012,8 +1049,8 @@ mod tests {
                 schema_document: "namespace acme\n".into(),
                 dry_run: false,
                 allow_breaking: false,
-                request_id: sample_uuid(4),
                 act_as: Some(sel.clone()),
+                scope: crate::SchemaScope::Namespace,
             }),
             RequestBody::SchemaGet(SchemaGetRequest {
                 namespace: "acme".into(),
@@ -1029,20 +1066,21 @@ mod tests {
             RequestBody::SchemaValidate(SchemaValidateRequest {
                 schema_document: "namespace acme\n".into(),
                 act_as: Some(sel.clone()),
+                scope: Some(SchemaScope::Namespace),
             }),
             RequestBody::SchemaReplace(SchemaReplaceRequest {
                 schema_document: "namespace acme\n".into(),
                 force_drop_existing: true,
-                request_id: sample_uuid(5),
                 act_as: Some(sel.clone()),
+                scope: SchemaScope::Namespace,
             }),
             RequestBody::SchemaDrop(SchemaDropRequest {
                 namespace: "acme".into(),
                 target_kind: 0,
                 target_name: "p".into(),
                 force: false,
-                request_id: sample_uuid(6),
                 act_as: Some(sel.clone()),
+                scope: SchemaScope::Namespace,
             }),
         ];
         for body in bodies {
@@ -1050,8 +1088,7 @@ mod tests {
             round_trip(body);
         }
 
-        // Back-compat: the historical fieldless GET_CAPABILITIES body is the
-        // empty CBOR map, and still is when `act_as` is None.
+        // An absent `act_as` encodes as the empty CBOR map.
         let empty = RequestBody::GetCapabilities(GetCapabilitiesRequest::default());
         assert_eq!(empty.encode(), vec![0xA0]);
         assert_eq!(
@@ -1061,46 +1098,61 @@ mod tests {
         assert!(act_as_of(&empty).is_none());
     }
 
-    /// `grant` is optional on the `act_as` map: absent → 0 on decode, 0 →
-    /// omitted on encode. A two-key selector from an old peer decodes, and a
-    /// no-grant selector from a new peer is byte-identical to the old form.
+    /// `subject` and `grant` are both optional on the `act_as` map: absent →
+    /// empty / 0 on decode, empty / 0 → omitted on encode.
+    ///
+    /// Neither key is in the map when nobody is delegating for an end user or
+    /// granting anything, the same way `act_as` itself is absent when nobody
+    /// is acting as anyone. What this pins is that the round trip is
+    /// byte-identical, so the common two-key selector costs nothing extra on
+    /// the wire — a peer that omits them is not required to send them.
     #[test]
-    fn act_as_grant_is_optional_and_omitted_when_zero() {
+    fn act_as_subject_and_grant_are_optional_and_omitted_when_unset() {
         #[derive(serde::Serialize)]
-        struct LegacyActAs<'a> {
+        struct BareActAs<'a> {
             namespace: &'a str,
-            space_id: &'a str,
+            space: &'a str,
         }
-        let legacy = crate::codec::cbor::to_cbor_bytes(&LegacyActAs {
+        let bare = crate::cbor::to_cbor_bytes(&BareActAs {
             namespace: "acme",
-            space_id: "acme:u1",
+            space: "acme:u1",
         });
-        let decoded: ActAs = crate::codec::cbor::from_cbor_bytes(&legacy).unwrap();
+        let decoded: ActAs = crate::cbor::from_cbor_bytes(&bare).unwrap();
         assert_eq!(decoded.grant, 0);
-        assert_eq!(crate::codec::cbor::to_cbor_bytes(&decoded), legacy);
+        assert_eq!(decoded.subject, "");
+        assert_eq!(crate::cbor::to_cbor_bytes(&decoded), bare);
 
         let granted = ActAs {
             grant: 1 << 5,
+            ..decoded.clone()
+        };
+        let bytes = crate::cbor::to_cbor_bytes(&granted);
+        assert_ne!(bytes, bare, "a non-zero grant must reach the wire");
+        let back: ActAs = crate::cbor::from_cbor_bytes(&bytes).unwrap();
+        assert_eq!(back.grant, 1 << 5);
+
+        let for_user = ActAs {
+            subject: "user-42".into(),
             ..decoded
         };
-        let bytes = crate::codec::cbor::to_cbor_bytes(&granted);
-        assert_ne!(bytes, legacy, "a non-zero grant must reach the wire");
-        let back: ActAs = crate::codec::cbor::from_cbor_bytes(&bytes).unwrap();
-        assert_eq!(back.grant, 1 << 5);
+        let bytes = crate::cbor::to_cbor_bytes(&for_user);
+        assert_ne!(bytes, bare, "a named subject must reach the wire");
+        let back: ActAs = crate::cbor::from_cbor_bytes(&bytes).unwrap();
+        assert_eq!(back.subject, "user-42");
     }
 
     #[test]
     fn act_as_of_returns_selector_for_supported_ops() {
         let selector = ActAs {
             namespace: "acme".into(),
-            space_id: "acme:space".into(),
+            space: "acme:space".into(),
+            subject: String::new(),
             grant: 0,
         };
 
         let encode = RequestBody::Encode(EncodeRequest {
             text: "x".into(),
             session_id: 0,
-            request_id: sample_uuid(1),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: Some(selector.clone()),
@@ -1123,17 +1175,18 @@ mod tests {
             include_edges: false,
             include_graph: false,
             include_text: false,
-            request_id: None,
             txn_id: None,
             trace: false,
             act_as: Some(selector.clone()),
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
         });
         assert_eq!(act_as_of(&recall), Some(&selector));
 
         let forget = RequestBody::Forget(ForgetRequest {
             memory_id: sample_memory_id(),
             mode: ForgetMode::Soft,
-            request_id: sample_uuid(1),
             txn_id: None,
             act_as: Some(selector.clone()),
         });
@@ -1149,7 +1202,6 @@ mod tests {
             },
             strategy_hint: None,
             session_filter: None,
-            request_id: None,
             txn_id: None,
             trace: false,
             act_as: Some(selector.clone()),
@@ -1163,7 +1215,6 @@ mod tests {
             session_filter: None,
             max_inferences: 1,
             budget_wall_time_ms: 1,
-            request_id: None,
             txn_id: None,
             trace: false,
             act_as: Some(selector.clone()),
@@ -1175,7 +1226,6 @@ mod tests {
             target: sample_memory_id(),
             kind: EdgeKindWire::Caused,
             weight: 1.0,
-            request_id: sample_uuid(1),
             txn_id: None,
             act_as: Some(selector.clone()),
         });
@@ -1185,7 +1235,6 @@ mod tests {
             source: sample_memory_id(),
             target: sample_memory_id(),
             kind: EdgeKindWire::Caused,
-            request_id: sample_uuid(1),
             txn_id: None,
             act_as: Some(selector.clone()),
         });
@@ -1197,7 +1246,6 @@ mod tests {
             aliases: Vec::new(),
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: sample_uuid(1),
             act_as: Some(selector.clone()),
         });
         assert_eq!(act_as_of(&entity_create), Some(&selector));
@@ -1207,7 +1255,6 @@ mod tests {
             resolution_context: String::new(),
             entity_type_hint: 0,
             allow_create: false,
-            request_id: sample_uuid(1),
             act_as: Some(selector.clone()),
         });
         assert_eq!(act_as_of(&entity_resolve), Some(&selector));
@@ -1243,7 +1290,6 @@ mod tests {
             event_at_unix_nanos: 0,
             schema_version: 0,
             session_id: 0,
-            request_id: sample_uuid(1),
             act_as: Some(selector.clone()),
         });
         assert_eq!(act_as_of(&statement_create), Some(&selector));
@@ -1259,7 +1305,6 @@ mod tests {
             valid_from_unix_nanos: 0,
             valid_to_unix_nanos: 0,
             session_id: 0,
-            request_id: sample_uuid(1),
             act_as: Some(selector.clone()),
         });
         assert_eq!(act_as_of(&relation_create), Some(&selector));
@@ -1272,7 +1317,6 @@ mod tests {
             max_nodes: 100,
             time_at_unix_nanos: 0,
             include_superseded: false,
-            request_id: sample_uuid(1),
             act_as: Some(selector.clone()),
         });
         assert_eq!(act_as_of(&relation_traverse), Some(&selector));
@@ -1342,13 +1386,187 @@ mod tests {
         assert_eq!(act_as_of(&txn_begin), Some(&selector));
     }
 
+    /// Sixteen ops that carry an `act_as` selector: the typed-graph
+    /// mutation verbs, the query-introspection pair, direct vector encode,
+    /// procedural materialization and the extractor list.
+    ///
+    /// Each is round-tripped through encode → decode *before* the assertion,
+    /// so this fails two different ways: if the field never reaches the wire,
+    /// and if `act_as_of` has no arm for the variant. Either one means a
+    /// shared-pool gateway silently runs the op as its own principal, in its
+    /// own space, while the caller believes it ran as the tenant.
+    #[test]
+    fn newly_delegable_ops_carry_their_selector_across_the_wire() {
+        let selector = ActAs {
+            namespace: "acme".into(),
+            space: "acme:space".into(),
+            subject: String::new(),
+            grant: 0,
+        };
+        let sel = || Some(selector.clone());
+
+        let relation_create = RelationCreateRequest {
+            relation_type: "r".into(),
+            from_entity: sample_uuid(1),
+            to_entity: sample_uuid(2),
+            properties_blob: Vec::new(),
+            evidence: EvidenceRefWire::Inline(Vec::new()),
+            extractor_id: 0,
+            confidence: 1.0,
+            valid_from_unix_nanos: 0,
+            valid_to_unix_nanos: 0,
+            session_id: 0,
+            act_as: None,
+        };
+        let statement_create = StatementCreateRequest {
+            kind: StatementKindWire::Fact,
+            subject: sample_uuid(1),
+            predicate: "p".into(),
+            object: StatementObjectWire::Value(StatementValueWire::Text("v".into())),
+            confidence: 1.0,
+            evidence: EvidenceRefWire::Inline(Vec::new()),
+            extractor_id: 0,
+            valid_from_unix_nanos: 0,
+            valid_to_unix_nanos: 0,
+            event_at_unix_nanos: 0,
+            schema_version: 0,
+            session_id: 0,
+            act_as: None,
+        };
+        let query = QueryRequest {
+            text: "q".into(),
+            entity_anchor: None,
+            kind_filter: Vec::new(),
+            predicate_filter: Vec::new(),
+            session_filter: None,
+            time_filter: None,
+            as_of_record_time_unix_nanos: None,
+            confidence_min: None,
+            include_tombstoned: false,
+            include_superseded: false,
+            limit: 10,
+            retrievers: RetrieverSelectionWire::Auto,
+            fusion_config: None,
+        };
+
+        let bodies = vec![
+            RequestBody::EntityUpdate(EntityUpdateRequest {
+                entity_id: sample_uuid(1),
+                canonical_name: "n".into(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                act_as: sel(),
+            }),
+            RequestBody::EntityRename(EntityRenameRequest {
+                entity_id: sample_uuid(1),
+                new_canonical_name: "n2".into(),
+                move_to_alias: true,
+                act_as: sel(),
+            }),
+            RequestBody::EntityMerge(EntityMergeRequest {
+                survivor: sample_uuid(1),
+                merged: sample_uuid(2),
+                confidence: 1.0,
+                reason: "dup".into(),
+                act_as: sel(),
+            }),
+            RequestBody::EntityUnmerge(EntityUnmergeRequest {
+                merged_entity: sample_uuid(1),
+                act_as: sel(),
+            }),
+            RequestBody::EntityTombstone(EntityTombstoneRequest {
+                entity_id: sample_uuid(1),
+                reason: "gone".into(),
+                act_as: sel(),
+            }),
+            RequestBody::StatementSupersede(StatementSupersedeRequest {
+                old_statement_id: sample_uuid(1),
+                new_statement: statement_create.clone(),
+                act_as: sel(),
+            }),
+            RequestBody::StatementTombstone(StatementTombstoneRequest {
+                statement_id: sample_uuid(1),
+                reason: 0,
+                reason_message: "m".into(),
+                act_as: sel(),
+            }),
+            RequestBody::StatementRetract(StatementRetractRequest {
+                statement_id: sample_uuid(1),
+                reason: 0,
+                reason_message: "m".into(),
+                act_as: sel(),
+            }),
+            RequestBody::StatementHistory(StatementHistoryRequest {
+                anchor_id: sample_uuid(1),
+                include_tombstoned: true,
+                limit: 10,
+                cursor: Vec::new(),
+                act_as: sel(),
+            }),
+            RequestBody::RelationSupersede(RelationSupersedeRequest {
+                old_relation_id: sample_uuid(1),
+                new_relation: relation_create.clone(),
+                act_as: sel(),
+            }),
+            RequestBody::RelationTombstone(RelationTombstoneRequest {
+                relation_id: sample_uuid(1),
+                reason: 2,
+                reason_message: "gone".into(),
+                act_as: sel(),
+            }),
+            RequestBody::ExtractorList(ExtractorListRequest { act_as: sel() }),
+            RequestBody::QueryExplain(QueryExplainRequest {
+                query: query.clone(),
+                act_as: sel(),
+            }),
+            RequestBody::QueryTrace(QueryTraceRequest {
+                query: query.clone(),
+                act_as: sel(),
+            }),
+            RequestBody::MaterializeProcedural(MaterializeProceduralRequest {
+                space_id: sample_uuid(1),
+                session_filter: None,
+                top_k: 5,
+                min_confidence: 0.5,
+                categories: Vec::new(),
+                act_as: sel(),
+            }),
+            RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+                text: "t".into(),
+                vector: vec![0.0; 4],
+                model_fingerprint: [0u8; 16],
+                session_id: 0,
+                kind: MemoryKindWire::Episodic,
+                salience_hint: 0.5,
+                edges: Vec::new(),
+                txn_id: None,
+                deduplicate: false,
+                act_as: sel(),
+            }),
+        ];
+        assert_eq!(bodies.len(), 16, "one case per newly-delegable op");
+
+        for body in bodies {
+            let opcode = body.opcode();
+            let bytes = body.encode();
+            let decoded = RequestBody::decode(opcode, &bytes)
+                .unwrap_or_else(|e| panic!("decode failed for {opcode:?}: {e}"));
+            assert_eq!(decoded, body, "{opcode:?} did not round-trip");
+            assert_eq!(
+                act_as_of(&decoded),
+                Some(&selector),
+                "{opcode:?} lost its act_as selector between the wire and \
+                 `act_as_of` — the op would run as the connection principal"
+            );
+        }
+    }
+
     #[test]
     fn act_as_of_returns_none_when_absent_or_unsupported() {
         // Supported op, but no override set.
         let encode = RequestBody::Encode(EncodeRequest {
             text: "x".into(),
             session_id: 0,
-            request_id: sample_uuid(1),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -1423,8 +1641,8 @@ mod tests {
         round_trip(RequestBody::SchemaReplace(SchemaReplaceRequest {
             schema_document: "namespace acme\ndefine entity_type Widget { attributes {} }\n".into(),
             force_drop_existing: true,
-            request_id: [0xAB; 16],
             act_as: None,
+            scope: SchemaScope::Namespace,
         }));
     }
 

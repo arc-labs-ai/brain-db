@@ -1,12 +1,34 @@
 # 07.06 Embedding Migration
 
-The procedure for changing the embedding model on a running deployment. This is the operational playbook; the operations spec covers the wire interface (`ADMIN_MIGRATE_EMBEDDINGS`).
+The procedure for changing the embedding model on a running deployment.
+
+> **Status: specified, not built.** The engine provides no migration route.
+> The substrate migration opcodes are retired and reserved and return
+> `BadOpcode` without closing the connection.
+>
+> **Refusal is built; conversion is not.** A shard's arena holds one
+> embedding-model fingerprint, and both the write path and the semantic read
+> path refuse any other ([`05_fingerprinting.md`](05_fingerprinting.md) §6). So
+> a model swap on a populated deployment is visible immediately — named
+> refusals and an `ERROR` at spawn — rather than as quietly degraded recall.
+> What is missing is the way *through*: nothing re-embeds the existing corpus,
+> so the only paths are to restore the original model or to re-ingest into a
+> fresh data set.
+>
+> **Every configuration key, table column, error name and flag named below is
+> part of the design and does not exist.** `[migration]` is not a config
+> section; writing one is a boot failure, because the config is
+> `deny_unknown_fields`.
+>
+> Read this file as the design for that work, and as the reason a model swap on
+> a populated deployment is currently a re-ingest rather than a migration. Each
+> section below describes intended behaviour, not current behaviour.
 
 ## 1. Why migrations happen
 
 Operators change the embedding model when:
 
-- A better model is released (BGE upgrades, new model families).
+- A better model is released, or the configured endpoint starts serving one.
 - The deployment's needs change (multilingual, domain-specific).
 - A bug is discovered in the current model (poor performance on specific input types).
 
@@ -27,18 +49,20 @@ In practice, this is more careful — Brain stays available throughout, and the 
 
 Before starting a migration, the operator verifies:
 
-- **Disk space** — re-embedding produces new vectors; if the new model has higher dimensionality, additional storage is needed. Brain's `ADMIN_STATS` reports the projected disk usage.
-- **Model compatibility** — the new model's output dimensionality. If it differs from the current dim, the arena needs to be rebuilt with new slot size (a heavier operation).
+- **Disk space** — re-embedding produces new vectors; if the new model has higher dimensionality, additional storage is needed. What an operator sizes against today is `brain_arena_capacity_bytes`, `brain_arena_used_bytes` and `brain_wal_size_bytes` on `GET /metrics`; no surface projects the figure for a migration that cannot run.
+- **Model compatibility** — the width the new model answers in. The engine's width is `brain_core::VECTOR_DIM` = 1024, and it is a constant rather than a default: the dispatcher asserts it on every row, the arena header records it and refuses an arena that disagrees, `[embedder] dimensions` is refused at load for any other value, and it fixes the 4096 plaintext bytes of a sealed redb embedding. Arena slots remain 64 metadata bytes. A model that answers natively at 1024 lanes, or one that truncates to 1024 on request, is in-width; anything else is the §5 case. A width change requires migrating stored vector payloads and compatibility assertions, including the arena header; it does not change arena slot geometry. The loader accepts version 1 and the build's exact dimension, with no backward reader or migration path. §5 is the design for that; it is the heavier half of an operation that does not exist.
+
+  **The engine's width has moved before.** A deployment holding data at an earlier width cannot read its arena at 1024: the loader refuses it with `BadVectorDim`, naming both. That is not the migration below, which re-embeds a corpus the engine can still open; it is a re-ingest into a fresh data set.
 - **Backup** — a snapshot taken before migration ensures the old state is recoverable. Always recommended.
 
 ## 4. Same-dim migration
 
-If the new model produces vectors of the same dimensionality (e.g., another 384-dim model), migration is in-place:
+If the new model answers at the engine's width (1024 lanes, natively or by truncation), migration is in-place:
 
-1. **Phase 1: Setup.** Operator deploys the new model alongside the old. Both fingerprints are registered in Brain's fingerprint table.
+1. **Phase 1: Setup.** Operator deploys the new model alongside the old. Both fingerprints are registered in Brain's fingerprint table — which would need a registration path: today the table is written only by WAL recovery, with an empty model name ([`05_fingerprinting.md`](05_fingerprinting.md) §8).
 2. **Phase 2: Migration runs.** Background worker re-embeds memories one shard at a time, batch by batch.
 3. **Phase 3: Cutover.** Once all memories are re-embedded, the operator updates configuration to use the new model as the active one. Old fingerprint is retired.
-4. **Phase 4: Cleanup.** Old model files are removed from disk.
+4. **Phase 4: Cleanup.** The old endpoint's declaration and its credential are removed, and its recorded reference set with them.
 
 Throughout, Brain is queryable. Queries embed with whichever model is currently active. As migration proceeds, more memories match the active fingerprint; query coverage increases over time.
 
@@ -76,21 +100,25 @@ The worker:
 
 - Processes memories in batches (typically 100–1000 at a time).
 - Pauses periodically to let request-serving cores breathe.
-- Logs progress and exposes it via `ADMIN_STATS`.
+- Logs progress and exposes it as a metric family.
 - Is resumable — interruption doesn't lose progress (each memory's migration is atomic).
 
 ## 7. Rate limiting
 
-The migration worker can be rate-limited to avoid impacting query performance:
+The migration worker would need a rate limit, so that re-embedding does not take the shard's core away from request-serving. The design shape is a per-second embed budget:
 
 ```
+# DESIGN ONLY — `[migration]` is not a config section and never has been.
+# Writing it into a config file is a boot failure.
 [migration]
-embeddings_per_second = 100   # default; tune for the deployment
+embeddings_per_second = 100
 ```
 
-At 100/s on a single shard, a 1M-memory shard takes ~3 hours. Faster rates risk competing with request-serving for CPU.
+The cost per embed is a round trip to the endpoint, which is a property of that endpoint and the path to it ([`02_inference_pipeline.md`](02_inference_pipeline.md) §18) — so the sizing figure has to be measured on the deployment rather than quoted here. A second cost the local arrangement did not have is the bill: a migration re-embeds the whole corpus, and every one of those embeds is charged.
 
-If GPU is available, migration uses it (with batching) for much higher throughput — typically 10K/s, completing a 1M-memory migration in ~2 minutes.
+What a rate limit would actually have to respect is the **endpoint's** limit, not a core's ([`04_batching_gpu.md`](04_batching_gpu.md) §8), which is the harder half: the engine gets no signal about that limit except a throttle on a request it already sent, and nothing in it paces itself today.
+
+Two levers the shipped engine already has would do some of the work: the batch helper, which sends up to 32 texts in one request ([`04_batching_gpu.md`](04_batching_gpu.md) §4), and `max_concurrent_passes`, which bounds the round trips one shard holds open.
 
 ## 8. Atomic per-memory updates
 
@@ -109,10 +137,12 @@ The mechanism uses the same epoch-based publication as encode (see [14. Concurre
 
 ## 9. Query behavior during migration
 
-A query embedded with the new (active) model:
+This section assumes a capability the engine does not have. Everything below depends on **cross-fingerprint exclusion**, and there is none ([`05_fingerprinting.md`](05_fingerprinting.md) §6): a query is compared against every candidate regardless of which model wrote it. A migration would have to ship the exclusion filter alongside the re-embedding pass, or the "partial coverage" it trades against would instead be cross-geometry noise.
+
+Given the filter, a query embedded with the new (active) model:
 
 - Matches memories with the new fingerprint.
-- Does not match memories with the old fingerprint (cross-fingerprint exclusion).
+- Does not match memories with the old fingerprint.
 
 During migration, the matching subset grows as more memories are re-embedded. Query coverage might be 0% at the start, 50% at the midpoint, 100% at completion.
 
@@ -120,7 +150,7 @@ For operationally-sensitive deployments, two strategies:
 
 ### 9.1 Migrate before swapping
 
-Run `ADMIN_MIGRATE_EMBEDDINGS` while the old model is still active. The migration produces new-fingerprint vectors as a side effect, but queries continue to use the old model. Once migration is complete, the operator swaps the active model — at which point all memories already have the new fingerprint, and queries see 100% coverage immediately.
+Run the migration while the old model is still active. The migration produces new-fingerprint vectors as a side effect, but queries continue to use the old model. Once migration is complete, the operator swaps the active model — at which point all memories already have the new fingerprint, and queries see 100% coverage immediately.
 
 This is the recommended approach.
 
@@ -136,16 +166,18 @@ The migration worker's progress is persisted (per-memory atomic updates plus a "
 
 Memories already migrated stay migrated; memories not yet processed are processed next.
 
-### 10.2 New model fails to load
+### 10.2 The new endpoint cannot be reached
 
-If the new model can't be loaded (corrupted weights, configuration error), migration aborts and reports the failure. Brain continues running with the current model.
+If the new endpoint refuses the credential, answers in the wrong width, or cannot be reached at all, migration aborts and reports the failure. Brain continues running against the current endpoint.
+
+A migration also has to decide what a **mid-pass** fault means, which a load failure never raised: a throttle or an upstream fault partway through a corpus leaves the corpus half-migrated. The cursor of §10.1 is what a resumable pass would read, and nothing in the engine writes one.
 
 ### 10.3 Re-embedding fails for specific memories
 
 If embedding a specific memory's text fails (e.g., the text is corrupted or contains characters the new model can't handle), the migration:
 
 - Logs the failure with the memory ID.
-- Marks the memory as "migration-deferred".
+- Marks the memory as deferred. This needs a flag bit on the memory row; the only spare one that names anything close is `STALE` (bit 3), which today nothing sets and one path clears.
 - Continues with other memories.
 
 After migration completes, deferred memories can be addressed individually (re-encoded by the agent, hard-deleted, or re-tried with operator intervention).
@@ -161,7 +193,7 @@ A different-dim migration may need 2× disk space. If Brain runs out:
 
 ## 11. Aborting a migration
 
-The operator can abort an in-progress migration via `ADMIN_ABORT_MIGRATION`. Behavior:
+An abort would have the following behaviour:
 
 - Same-dim migration: half-migrated memories have the new fingerprint and the new vector; the other half have old fingerprint and old vector. Configuration determines which the active model is. The operator can re-start migration with the same or a different new model.
 
@@ -169,20 +201,17 @@ The operator can abort an in-progress migration via `ADMIN_ABORT_MIGRATION`. Beh
 
 Aborting is rare. The common path is "let it finish".
 
-## 12. The fingerprint registry
+## 12. There is no fingerprint registry
 
-When a new model is registered (before its first encode), Brain adds it to the per-shard fingerprint registry:
+A migration would need to record *two* models as legitimate for the duration of the pass, and nowhere records more than one: a shard's model is the single fingerprint in its arena header, and the write path refuses anything else ([`05_fingerprinting.md`](05_fingerprinting.md) §6, §8). Whatever admits the second model for the length of a migration is part of the migration, and is not built.
 
-```sql
-INSERT INTO model_fingerprints
-VALUES (new_fp, 'bge-base-en-v1.5', timestamp_now, vector_dim_768)
-```
-
-The registry persists across restarts. Migrations leave the old fingerprint in the registry (it's part of history); a separate `ADMIN_RETIRE_FINGERPRINT` operation removes it after migration completes and the operator confirms no memories carry it.
+No fingerprint record carries a dimension field either, which is why `ENCODE_VECTOR_DIRECT` checks a submitted vector's length against the server's `VECTOR_DIM` rather than against anything the fingerprint claims.
 
 ## 13. Cross-version migrations
 
-Migrations between major model families (e.g., switching from BGE to a multilingual model) are supported by the same machinery as same-family upgrades. Brain doesn't care about model lineage; it only cares about fingerprints and dimensions.
+Migrations between major model families (e.g., switching to a multilingual model) would use the same machinery as same-family upgrades. Brain doesn't care about model lineage; it cares about vector spaces and widths. A replacement answering at 1024 lanes is the easy case (§4); any other width is the §5 case, which needs a new arena format version.
+
+A migration would also have to **suspend the startup probe's refusal**. A boot against an endpoint serving another space refuses to start today, naming both spaces ([`02_inference_pipeline.md`](02_inference_pipeline.md) §16) — which is the correct behaviour for every case except a migration, and is therefore another piece whatever admits the second model has to carry.
 
 The risk: very different models may produce dramatically different retrieval quality. Operators should test on a development environment before running the migration in production.
 

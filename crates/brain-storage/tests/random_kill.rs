@@ -3,11 +3,11 @@
 //! For 1000 deterministically-seeded iterations:
 //!
 //! 1. Create a fresh shard (arena + WAL).
-//! 2. Append N records, each ack'd by `pwritev2(RWF_DSYNC)`.
+//! 2. Append N records, each ack'd by `write_at` + `fdatasync`.
 //! 3. Clean-shutdown the WAL.
 //! 4. Simulate a crash by truncating the segment file at a random byte
-//!    offset (covers the "last `pwritev2` was partial" case as well as
-//!    any cleanly-flushed prefix).
+//!    offset (covers the "last write was partial" case as well as any
+//!    cleanly-flushed prefix).
 //! 5. Reopen and call `recover`.
 //! 6. Assert that the set of recovered records is exactly the prefix that
 //!    physically survived the truncation — no extras, no gaps.
@@ -15,9 +15,9 @@
 //! ## Why file truncation, not `kill -9`
 //!
 //! The contract is purely about *file state after a crash*: the kernel
-//! may have written any prefix of the last `pwritev2`. Truncation at a
-//! random byte simulates that prefix space exactly — deterministically,
-//! fast, and without OS-coupling.
+//! may have written any prefix of the last batch. Truncation at a random
+//! byte simulates that prefix space exactly — deterministically, fast,
+//! and without OS-coupling.
 //!
 //! ## Reproducing a failure
 //!
@@ -27,14 +27,31 @@
 //!
 //! Add a one-shot test against that exact seed to reproduce.
 
+#![allow(clippy::cast_possible_truncation)]
+
 use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId};
 use brain_storage::arena::ArenaFile;
-use brain_storage::recovery::{recover, InMemoryMetadataSink};
+use brain_storage::recovery::{recover, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord, WAL_SEGMENT_HEADER_LEN};
 use std::fs;
 use std::path::Path;
 
 const N_RECORDS: u64 = 100;
+
+/// Stand-in length for one sealed payload. The codec requires only that
+/// `sealed_text` be non-empty — a record with no sealed text is one no
+/// encode path can write — so the value is free and the length is not.
+const SEALED_TEXT_LEN: usize = 64;
+
+/// The plaintext byte length the record states. It rides the record because
+/// replay stamps it on the row it rebuilds and cannot measure a ciphertext.
+const PLAINTEXT_LEN: u32 = 24;
+
+/// The tenant every record here is written under. Named in both places a
+/// record states a namespace — the payload field and the memory id — because
+/// replay refuses a record whose two statements disagree, and routed to its own
+/// store because that is the store a tenant read of it resolves through.
+const FIXTURE_NAMESPACE: u32 = 1;
 /// Default smoke-test iteration count. Runs every `cargo test`.
 const SMOKE_ITERATIONS: u64 = 100;
 /// Full-sweep iteration count. Gated behind `#[ignore]`
@@ -95,21 +112,36 @@ fn gen_record(rng: &mut u64, slot: u64) -> WalRecord {
     let r4 = rng_next(rng);
 
     let payload = EncodePayload {
-        memory_id: MemoryId::pack(1, slot, 1),
+        memory_id: MemoryId::pack(FIXTURE_NAMESPACE, slot, 1),
         request_id: RequestId::from(bytes16_from(r1)),
         space_id: SpaceId::from(bytes16_from(r2)),
-        namespace_id: brain_core::NamespaceId::SYSTEM,
+        namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
         session_id: SessionId(r3),
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: bytes16_from(r4),
-        text: format!("slot {slot}"),
-        vector: vec![0.5; 384],
+        // Opaque bytes, and deliberately not a ciphertext. The encode path
+        // seals the text and the embedding before the record is appended;
+        // this layer links no cryptographic implementation and never
+        // interprets either field, so a fixture here is a byte container.
+        // What the test needs of these bytes is that a torn tail is never
+        // returned as a valid record, which needs no key.
+        sealed_text: vec![slot as u8 | 0x80; SEALED_TEXT_LEN],
+        text_len: PLAINTEXT_LEN,
+        sealed_vector: vec![slot as u8 | 0x40; brain_core::VECTOR_DIM * 4],
+        vector_dims: brain_core::VECTOR_DIM as u16,
         edges: vec![],
         request_hash: [0; 32],
         response_payload: vec![],
         deduplicate: false,
+        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
+        // record only for a write that asked to deduplicate, because replay
+        // can no longer compute one from a sealed text.
+        content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: 1_700_000_000_000_000_000,
+        subject: None,
+        tier: brain_core::TrustTier::Observed as u8,
     };
     WalRecord::from_typed(
         Lsn(0),
@@ -236,9 +268,9 @@ fn run_iteration(seed: u64, trunc_strategy: TruncStrategy) -> Result<(), String>
 
     let mut arena =
         ArenaFile::open(&arena_path, shard_uuid, 256).map_err(|e| format!("arena reopen: {e}"))?;
-    let mut sink = InMemoryMetadataSink::new();
-    let (report, _allocator) = recover(&mut arena, &wal_dir, shard_uuid, &mut sink)
-        .map_err(|e| format!("recover: {e}"))?;
+    let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
+    let (report, _allocator) =
+        recover(&mut arena, &wal_dir, shard_uuid, &sink).map_err(|e| format!("recover: {e}"))?;
 
     // -- Assertions. --
 
@@ -260,7 +292,9 @@ fn run_iteration(seed: u64, trunc_strategy: TruncStrategy) -> Result<(), String>
             report.records_discarded
         ));
     }
-    let sink_lsns: Vec<u64> = sink.applied().keys().copied().collect();
+    // Across every sink: the assertion is which LSNs replayed, not which store
+    // each one landed in.
+    let sink_lsns: Vec<u64> = sink.applied_everywhere().keys().copied().collect();
     let expected_lsns: Vec<u64> = (1..=expected).collect();
     if sink_lsns != expected_lsns {
         return Err(format!(

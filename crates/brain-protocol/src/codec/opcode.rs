@@ -16,12 +16,12 @@
 //! `0x002N → 0x00AN`; typed-graph follows the same convention: e.g.
 //! `0x0130 ENTITY_CREATE` (req) ↔ `0x01B0 ENTITY_CREATE_RESP`.
 //!
-//! ## Reserved ranges
+//! ## Unallocated ranges
 //!
-//! Reserved (low byte) inside the `0x00xx` namespace: `0x70–0x7F`
-//! (server-bound, open for future ops) and `0xF0–0xFE` (client-bound,
-//! reserved future).
-
+//! Inside the `0x00xx` namespace the low bytes still unallocated are
+//! `0x7A–0x7F` (server-bound) and `0xFA–0xFE` (client-bound). `0x00FF`
+//! is `Error` and is not part of that run.
+//!
 use crate::error::ProtocolError;
 
 /// Wire-protocol opcode.
@@ -62,6 +62,10 @@ pub enum Opcode {
     MemoryListResp = 0x00A7,
     MemoryInspectReq = 0x0028,
     MemoryInspectResp = 0x00A8,
+    /// Recall feedback: the caller's verdicts on recalled memories. Writes,
+    /// so it needs the ENCODE permission bit.
+    MemoryFeedbackReq = 0x0029,
+    MemoryFeedbackResp = 0x00A9,
     EncodeVectorDirectReq = 0x002A,
     EncodeVectorDirectResp = 0x00AA,
 
@@ -89,45 +93,6 @@ pub enum Opcode {
     CancelStream = 0x0050,
     CancelStreamAck = 0x00D0,
 
-    // Admin operations
-    AdminStatsReq = 0x0060,
-    AdminStatsResp = 0x00E0,
-    AdminSnapshotReq = 0x0061,
-    AdminSnapshotResp = 0x00E1,
-    AdminRestoreReq = 0x0062,
-    AdminRestoreResp = 0x00E2,
-    AdminIntegrityCheckReq = 0x0063,
-    AdminIntegrityCheckResp = 0x00E3,
-    AdminMigrateEmbeddingsReq = 0x0064,
-    AdminMigrateEmbeddingsResp = 0x00E4,
-    AdminCreateSessionReq = 0x0065,
-    AdminCreateSessionResp = 0x00E5,
-    AdminRenameSessionReq = 0x0066,
-    AdminRenameSessionResp = 0x00E6,
-    AdminMoveMemoryReq = 0x0067,
-    AdminMoveMemoryResp = 0x00E7,
-    AdminReclassifyReq = 0x0068,
-    AdminReclassifyResp = 0x00E8,
-    AdminListTombstonedReq = 0x0069,
-    AdminListTombstonedResp = 0x00E9,
-    // Embedding-layer admin ops (handler implementations pending — wire
-    // surface allocated alongside the canonical admin range).
-    AdminTokenizeReq = 0x006A,
-    AdminTokenizeResp = 0x00EA,
-    AdminRegisterModelReq = 0x006B,
-    AdminRegisterModelResp = 0x00EB,
-    AdminAbortMigrationReq = 0x006C,
-    AdminAbortMigrationResp = 0x00EC,
-    AdminRetireFingerprintReq = 0x006D,
-    AdminRetireFingerprintResp = 0x00ED,
-    // Operator control surface for the per-shard backfill worker:
-    // re-run extractors over a `(memory_range × extractor_ids)` grid
-    // and cancel an in-flight run by request id.
-    AdminBackfillReq = 0x006E,
-    AdminBackfillResp = 0x00EE,
-    AdminBackfillCancelReq = 0x006F,
-    AdminBackfillCancelResp = 0x00EF,
-
     // Space & session registry (cognitive namespace, non-admin, scoped to
     // the caller's (namespace, space)). Allocated from the reserved
     // 0x70–0x75 / 0xF0–0xF5 low-byte range.
@@ -143,6 +108,36 @@ pub enum Opcode {
     SessionListResp = 0x00F4,
     SessionDeleteReq = 0x0075,
     SessionDeleteResp = 0x00F5,
+
+    // Tenant LLM provider credentials (0x0076-0x0079). A tenant brings
+    // their own provider key and Brain's extraction and HyPE stages bill
+    // to it. These sit with spaces and sessions rather than in the
+    // typed-graph namespace: a key is registered on a fresh deployment,
+    // before any schema has been declared.
+    LlmCredentialPutReq = 0x0076,
+    LlmCredentialPutResp = 0x00F6,
+    LlmCredentialGetReq = 0x0077,
+    LlmCredentialGetResp = 0x00F7,
+    LlmCredentialDeleteReq = 0x0078,
+    LlmCredentialDeleteResp = 0x00F8,
+    LlmCredentialVerifyReq = 0x0079,
+    LlmCredentialVerifyResp = 0x00F9,
+
+    // Tenant embedding credentials (0x007A-0x007C). A tenant brings their
+    // own embedding key and every write and every semantic read bills to
+    // it. Separate from the LLM-credential ops above because the shapes
+    // differ in the one way that matters: these carry no model, since a
+    // shard's index holds vectors from exactly one embedding model.
+    EmbedCredentialPutReq = 0x007A,
+    EmbedCredentialPutResp = 0x00FA,
+    EmbedCredentialGetReq = 0x007B,
+    EmbedCredentialGetResp = 0x00FB,
+    EmbedCredentialDeleteReq = 0x007C,
+    EmbedCredentialDeleteResp = 0x00FC,
+    SpaceStateReq = 0x007D,
+    SpaceStateResp = 0x00FD,
+    ReceiptLookupReq = 0x007E,
+    ReceiptLookupResp = 0x00FE,
 
     // Errors
     Error = 0x00FF,
@@ -200,6 +195,8 @@ pub enum Opcode {
     EntityListResp = 0x01B7,
     EntityTombstoneReq = 0x0138,
     EntityTombstoneResp = 0x01B8,
+    EntityTypeListReq = 0x0139,
+    EntityTypeListResp = 0x01B9,
 
     // Statement operations (0x0140-0x014F low-byte range).
     StatementCreateReq = 0x0140,
@@ -216,6 +213,12 @@ pub enum Opcode {
     StatementHistoryResp = 0x01C5,
     StatementListReq = 0x0146,
     StatementListResp = 0x01C6,
+    StatementResolveConflictReq = 0x0147,
+    StatementResolveConflictResp = 0x01C7,
+    StatementVoidReq = 0x0148,
+    StatementVoidResp = 0x01C8,
+    StatementRetierReq = 0x0149,
+    StatementRetierResp = 0x01C9,
 
     // Relation operations (0x0150-0x015F low-byte range).
     RelationCreateReq = 0x0150,
@@ -249,15 +252,25 @@ pub enum Opcode {
     MaterializeProceduralResp = 0x01E4,
 
     // Typed-graph admin operations (0x0170-0x017F req / 0x01F0-0x01FF
-    // resp). Operator-facing reconciliation surface. Only the
-    // contradiction list is implemented; 0x0170-0x0177 remain spec-only.
+    // resp). Operator-facing reconciliation surface: the merge-review
+    // queue and the contradiction audit. 0x0173-0x0177 are unallocated.
+    //
+    // The merge-review trio is the operator half of entity-ambiguity
+    // resolution: the resolver parks a proposal it is neither confident
+    // enough to apply nor willing to discard, and these decide it.
+    AdminListMergeProposalsReq = 0x0170,
+    AdminListMergeProposalsResp = 0x01F0,
+    AdminApproveMergeReq = 0x0171,
+    AdminApproveMergeResp = 0x01F1,
+    AdminRejectMergeReq = 0x0172,
+    AdminRejectMergeResp = 0x01F2,
     AdminListPendingContradictionsReq = 0x0178,
     AdminListPendingContradictionsResp = 0x01F8,
 }
 
 impl Opcode {
     /// Decode a u16 opcode value. Returns [`ProtocolError::UnknownOpcode`]
-    /// for values not assigned in the spec table.
+    /// for values not assigned in the wire table.
     pub fn from_u16(v: u16) -> Result<Self, ProtocolError> {
         Ok(match v {
             // Cognitive + connection + admin namespace.
@@ -289,6 +302,8 @@ impl Opcode {
             0x00A7 => Self::MemoryListResp,
             0x0028 => Self::MemoryInspectReq,
             0x00A8 => Self::MemoryInspectResp,
+            0x0029 => Self::MemoryFeedbackReq,
+            0x00A9 => Self::MemoryFeedbackResp,
             0x002A => Self::EncodeVectorDirectReq,
             0x00AA => Self::EncodeVectorDirectResp,
 
@@ -309,39 +324,6 @@ impl Opcode {
             0x0050 => Self::CancelStream,
             0x00D0 => Self::CancelStreamAck,
 
-            0x0060 => Self::AdminStatsReq,
-            0x00E0 => Self::AdminStatsResp,
-            0x0061 => Self::AdminSnapshotReq,
-            0x00E1 => Self::AdminSnapshotResp,
-            0x0062 => Self::AdminRestoreReq,
-            0x00E2 => Self::AdminRestoreResp,
-            0x0063 => Self::AdminIntegrityCheckReq,
-            0x00E3 => Self::AdminIntegrityCheckResp,
-            0x0064 => Self::AdminMigrateEmbeddingsReq,
-            0x00E4 => Self::AdminMigrateEmbeddingsResp,
-            0x0065 => Self::AdminCreateSessionReq,
-            0x00E5 => Self::AdminCreateSessionResp,
-            0x0066 => Self::AdminRenameSessionReq,
-            0x00E6 => Self::AdminRenameSessionResp,
-            0x0067 => Self::AdminMoveMemoryReq,
-            0x00E7 => Self::AdminMoveMemoryResp,
-            0x0068 => Self::AdminReclassifyReq,
-            0x00E8 => Self::AdminReclassifyResp,
-            0x0069 => Self::AdminListTombstonedReq,
-            0x00E9 => Self::AdminListTombstonedResp,
-            0x006A => Self::AdminTokenizeReq,
-            0x00EA => Self::AdminTokenizeResp,
-            0x006B => Self::AdminRegisterModelReq,
-            0x00EB => Self::AdminRegisterModelResp,
-            0x006C => Self::AdminAbortMigrationReq,
-            0x00EC => Self::AdminAbortMigrationResp,
-            0x006D => Self::AdminRetireFingerprintReq,
-            0x00ED => Self::AdminRetireFingerprintResp,
-            0x006E => Self::AdminBackfillReq,
-            0x00EE => Self::AdminBackfillResp,
-            0x006F => Self::AdminBackfillCancelReq,
-            0x00EF => Self::AdminBackfillCancelResp,
-
             0x0070 => Self::SpaceCreateReq,
             0x00F0 => Self::SpaceCreateResp,
             0x0071 => Self::SpaceListReq,
@@ -354,6 +336,25 @@ impl Opcode {
             0x00F4 => Self::SessionListResp,
             0x0075 => Self::SessionDeleteReq,
             0x00F5 => Self::SessionDeleteResp,
+
+            0x0076 => Self::LlmCredentialPutReq,
+            0x00F6 => Self::LlmCredentialPutResp,
+            0x0077 => Self::LlmCredentialGetReq,
+            0x00F7 => Self::LlmCredentialGetResp,
+            0x0078 => Self::LlmCredentialDeleteReq,
+            0x00F8 => Self::LlmCredentialDeleteResp,
+            0x0079 => Self::LlmCredentialVerifyReq,
+            0x00F9 => Self::LlmCredentialVerifyResp,
+            0x007A => Self::EmbedCredentialPutReq,
+            0x00FA => Self::EmbedCredentialPutResp,
+            0x007B => Self::EmbedCredentialGetReq,
+            0x00FB => Self::EmbedCredentialGetResp,
+            0x007C => Self::EmbedCredentialDeleteReq,
+            0x00FC => Self::EmbedCredentialDeleteResp,
+            0x007D => Self::SpaceStateReq,
+            0x00FD => Self::SpaceStateResp,
+            0x007E => Self::ReceiptLookupReq,
+            0x00FE => Self::ReceiptLookupResp,
 
             0x00FF => Self::Error,
 
@@ -375,7 +376,9 @@ impl Opcode {
             0x0137 => Self::EntityListReq,
             0x01B7 => Self::EntityListResp,
             0x0138 => Self::EntityTombstoneReq,
+            0x0139 => Self::EntityTypeListReq,
             0x01B8 => Self::EntityTombstoneResp,
+            0x01B9 => Self::EntityTypeListResp,
 
             // Statement operations.
             0x0140 => Self::StatementCreateReq,
@@ -392,6 +395,12 @@ impl Opcode {
             0x01C5 => Self::StatementHistoryResp,
             0x0146 => Self::StatementListReq,
             0x01C6 => Self::StatementListResp,
+            0x0147 => Self::StatementResolveConflictReq,
+            0x01C7 => Self::StatementResolveConflictResp,
+            0x0148 => Self::StatementVoidReq,
+            0x01C8 => Self::StatementVoidResp,
+            0x0149 => Self::StatementRetierReq,
+            0x01C9 => Self::StatementRetierResp,
 
             // Relation operations.
             0x0150 => Self::RelationCreateReq,
@@ -419,6 +428,12 @@ impl Opcode {
             0x0164 => Self::MaterializeProceduralReq,
             0x01E4 => Self::MaterializeProceduralResp,
 
+            0x0170 => Self::AdminListMergeProposalsReq,
+            0x01F0 => Self::AdminListMergeProposalsResp,
+            0x0171 => Self::AdminApproveMergeReq,
+            0x01F1 => Self::AdminApproveMergeResp,
+            0x0172 => Self::AdminRejectMergeReq,
+            0x01F2 => Self::AdminRejectMergeResp,
             0x0178 => Self::AdminListPendingContradictionsReq,
             0x01F8 => Self::AdminListPendingContradictionsResp,
 
@@ -481,19 +496,7 @@ impl Opcode {
         !self.is_request()
     }
 
-    /// True if this opcode is in the admin range:
-    /// low byte `0x60..=0x6F` (req) or `0xE0..=0xEF` (resp),
-    /// namespace `0x00`. Widened past `0x6D / 0xED` when the
-    /// backfill-control opcodes (`ADMIN_BACKFILL`,
-    /// `ADMIN_BACKFILL_CANCEL`) landed.
-    ///
-    /// `SchemaReplace` (`0x0127` / `0x01A7`) and `SchemaDrop` (`0x0125` /
-    /// `0x01A5`) are admin-only by design — the destructive namespace
-    /// reset and the single-declaration narrow — but their low bytes fall
-    /// outside the typed-graph admin range, so they are called out
-    /// explicitly. The additive
-    /// `SchemaUpload`/`SchemaGet`/`SchemaList`/`SchemaValidate` and the
-    /// `Extractor*` introspection ops are intentionally *not* admin.
+    /// True for typed-graph reconciliation and destructive schema operations.
     #[inline]
     #[must_use]
     pub fn is_admin(self) -> bool {
@@ -503,8 +506,7 @@ impl Opcode {
                 | Opcode::SchemaReplaceResp
                 | Opcode::SchemaDropReq
                 | Opcode::SchemaDropResp
-        ) || (self.namespace() == 0x00 && matches!(self.low_byte(), 0x60..=0x6F | 0xE0..=0xEF))
-            || (self.namespace() == 0x01 && matches!(self.low_byte(), 0x70..=0x7F | 0xF0..=0xFF))
+        ) || (self.namespace() == 0x01 && matches!(self.low_byte(), 0x70..=0x7F | 0xF0..=0xFF))
     }
 
     /// True if this opcode is in the typed-graph namespace (`0x01xx`).
@@ -578,6 +580,8 @@ mod tests {
         (0x00A7, Opcode::MemoryListResp),
         (0x0028, Opcode::MemoryInspectReq),
         (0x00A8, Opcode::MemoryInspectResp),
+        (0x0029, Opcode::MemoryFeedbackReq),
+        (0x00A9, Opcode::MemoryFeedbackResp),
         (0x002A, Opcode::EncodeVectorDirectReq),
         (0x00AA, Opcode::EncodeVectorDirectResp),
         // Subscription
@@ -598,39 +602,6 @@ mod tests {
         // Stream control
         (0x0050, Opcode::CancelStream),
         (0x00D0, Opcode::CancelStreamAck),
-        // Admin
-        (0x0060, Opcode::AdminStatsReq),
-        (0x00E0, Opcode::AdminStatsResp),
-        (0x0061, Opcode::AdminSnapshotReq),
-        (0x00E1, Opcode::AdminSnapshotResp),
-        (0x0062, Opcode::AdminRestoreReq),
-        (0x00E2, Opcode::AdminRestoreResp),
-        (0x0063, Opcode::AdminIntegrityCheckReq),
-        (0x00E3, Opcode::AdminIntegrityCheckResp),
-        (0x0064, Opcode::AdminMigrateEmbeddingsReq),
-        (0x00E4, Opcode::AdminMigrateEmbeddingsResp),
-        (0x0065, Opcode::AdminCreateSessionReq),
-        (0x00E5, Opcode::AdminCreateSessionResp),
-        (0x0066, Opcode::AdminRenameSessionReq),
-        (0x00E6, Opcode::AdminRenameSessionResp),
-        (0x0067, Opcode::AdminMoveMemoryReq),
-        (0x00E7, Opcode::AdminMoveMemoryResp),
-        (0x0068, Opcode::AdminReclassifyReq),
-        (0x00E8, Opcode::AdminReclassifyResp),
-        (0x0069, Opcode::AdminListTombstonedReq),
-        (0x00E9, Opcode::AdminListTombstonedResp),
-        (0x006A, Opcode::AdminTokenizeReq),
-        (0x00EA, Opcode::AdminTokenizeResp),
-        (0x006B, Opcode::AdminRegisterModelReq),
-        (0x00EB, Opcode::AdminRegisterModelResp),
-        (0x006C, Opcode::AdminAbortMigrationReq),
-        (0x00EC, Opcode::AdminAbortMigrationResp),
-        (0x006D, Opcode::AdminRetireFingerprintReq),
-        (0x00ED, Opcode::AdminRetireFingerprintResp),
-        (0x006E, Opcode::AdminBackfillReq),
-        (0x00EE, Opcode::AdminBackfillResp),
-        (0x006F, Opcode::AdminBackfillCancelReq),
-        (0x00EF, Opcode::AdminBackfillCancelResp),
         // Space & session registry
         (0x0070, Opcode::SpaceCreateReq),
         (0x00F0, Opcode::SpaceCreateResp),
@@ -644,6 +615,24 @@ mod tests {
         (0x00F4, Opcode::SessionListResp),
         (0x0075, Opcode::SessionDeleteReq),
         (0x00F5, Opcode::SessionDeleteResp),
+        (0x0076, Opcode::LlmCredentialPutReq),
+        (0x00F6, Opcode::LlmCredentialPutResp),
+        (0x0077, Opcode::LlmCredentialGetReq),
+        (0x00F7, Opcode::LlmCredentialGetResp),
+        (0x0078, Opcode::LlmCredentialDeleteReq),
+        (0x00F8, Opcode::LlmCredentialDeleteResp),
+        (0x0079, Opcode::LlmCredentialVerifyReq),
+        (0x00F9, Opcode::LlmCredentialVerifyResp),
+        (0x007A, Opcode::EmbedCredentialPutReq),
+        (0x00FA, Opcode::EmbedCredentialPutResp),
+        (0x007B, Opcode::EmbedCredentialGetReq),
+        (0x00FB, Opcode::EmbedCredentialGetResp),
+        (0x007C, Opcode::EmbedCredentialDeleteReq),
+        (0x00FC, Opcode::EmbedCredentialDeleteResp),
+        (0x007D, Opcode::SpaceStateReq),
+        (0x00FD, Opcode::SpaceStateResp),
+        (0x007E, Opcode::ReceiptLookupReq),
+        (0x00FE, Opcode::ReceiptLookupResp),
         // Errors
         (0x00FF, Opcode::Error),
         // Typed-graph — schema
@@ -683,6 +672,8 @@ mod tests {
         (0x01B7, Opcode::EntityListResp),
         (0x0138, Opcode::EntityTombstoneReq),
         (0x01B8, Opcode::EntityTombstoneResp),
+        (0x0139, Opcode::EntityTypeListReq),
+        (0x01B9, Opcode::EntityTypeListResp),
         // Typed-graph — statement
         (0x0140, Opcode::StatementCreateReq),
         (0x01C0, Opcode::StatementCreateResp),
@@ -698,6 +689,12 @@ mod tests {
         (0x01C5, Opcode::StatementHistoryResp),
         (0x0146, Opcode::StatementListReq),
         (0x01C6, Opcode::StatementListResp),
+        (0x0147, Opcode::StatementResolveConflictReq),
+        (0x01C7, Opcode::StatementResolveConflictResp),
+        (0x0148, Opcode::StatementVoidReq),
+        (0x01C8, Opcode::StatementVoidResp),
+        (0x0149, Opcode::StatementRetierReq),
+        (0x01C9, Opcode::StatementRetierResp),
         // Typed-graph — relation
         (0x0150, Opcode::RelationCreateReq),
         (0x01D0, Opcode::RelationCreateResp),
@@ -723,6 +720,13 @@ mod tests {
         // Typed-graph — procedural memory materialization
         (0x0164, Opcode::MaterializeProceduralReq),
         (0x01E4, Opcode::MaterializeProceduralResp),
+        // Typed-graph — admin (merge review)
+        (0x0170, Opcode::AdminListMergeProposalsReq),
+        (0x01F0, Opcode::AdminListMergeProposalsResp),
+        (0x0171, Opcode::AdminApproveMergeReq),
+        (0x01F1, Opcode::AdminApproveMergeResp),
+        (0x0172, Opcode::AdminRejectMergeReq),
+        (0x01F2, Opcode::AdminRejectMergeResp),
         // Typed-graph — admin (contradiction reconciliation)
         (0x0178, Opcode::AdminListPendingContradictionsReq),
         (0x01F8, Opcode::AdminListPendingContradictionsResp),
@@ -747,16 +751,15 @@ mod tests {
             Opcode::from_u16(0x0000),
             Err(ProtocolError::UnknownOpcode(0x0000))
         ));
-        // 0x0076 is still-unassigned in the server-bound range of the 0x00xx
-        // namespace (the registry ops occupy 0x70–0x75).
+        // 0x007F is unassigned in the server-bound 0x00xx range.
         assert!(matches!(
-            Opcode::from_u16(0x0076),
-            Err(ProtocolError::UnknownOpcode(0x0076))
+            Opcode::from_u16(0x007F),
+            Err(ProtocolError::UnknownOpcode(0x007F))
         ));
-        // 0x0139 is a not-yet-assigned typed-graph entity opcode.
+        // 0x013A is a not-yet-assigned typed-graph entity opcode.
         assert!(matches!(
-            Opcode::from_u16(0x0139),
-            Err(ProtocolError::UnknownOpcode(0x0139))
+            Opcode::from_u16(0x013A),
+            Err(ProtocolError::UnknownOpcode(0x013A))
         ));
         // 0x0200 is in the reserved future namespace.
         assert!(matches!(
@@ -780,14 +783,18 @@ mod tests {
 
     #[test]
     fn admin_range_predicate() {
-        assert!(Opcode::AdminStatsReq.is_admin());
-        assert!(Opcode::AdminListTombstonedResp.is_admin());
         assert!(!Opcode::EncodeReq.is_admin());
         assert!(!Opcode::Ping.is_admin());
         assert!(!Opcode::Error.is_admin());
         // Typed-graph *data* ops are never admin...
         assert!(!Opcode::EntityCreateReq.is_admin());
         // ...but typed-graph admin ops (0x017x / 0x01Fx) are.
+        assert!(Opcode::AdminListMergeProposalsReq.is_admin());
+        assert!(Opcode::AdminListMergeProposalsResp.is_admin());
+        assert!(Opcode::AdminApproveMergeReq.is_admin());
+        assert!(Opcode::AdminApproveMergeResp.is_admin());
+        assert!(Opcode::AdminRejectMergeReq.is_admin());
+        assert!(Opcode::AdminRejectMergeResp.is_admin());
         assert!(Opcode::AdminListPendingContradictionsReq.is_admin());
         assert!(Opcode::AdminListPendingContradictionsResp.is_admin());
     }
@@ -810,32 +817,10 @@ mod tests {
     #[test]
     fn typed_graph_predicate_split() {
         assert!(!Opcode::EncodeReq.is_typed_graph());
-        assert!(!Opcode::AdminStatsReq.is_typed_graph());
         assert!(Opcode::EntityCreateReq.is_typed_graph());
         assert!(Opcode::EntityRenameResp.is_typed_graph());
         assert!(Opcode::StatementCreateReq.is_typed_graph());
         assert!(Opcode::QueryExplainReq.is_typed_graph());
-    }
-
-    #[test]
-    fn admin_range_includes_embedding_admin_ops() {
-        // The four embedding-layer admin opcodes added alongside the
-        // canonical admin range. They MUST classify as admin so dispatch
-        // and authorization wrappers find them.
-        assert!(Opcode::AdminTokenizeReq.is_admin());
-        assert!(Opcode::AdminTokenizeResp.is_admin());
-        assert!(Opcode::AdminRegisterModelReq.is_admin());
-        assert!(Opcode::AdminRegisterModelResp.is_admin());
-        assert!(Opcode::AdminAbortMigrationReq.is_admin());
-        assert!(Opcode::AdminAbortMigrationResp.is_admin());
-        assert!(Opcode::AdminRetireFingerprintReq.is_admin());
-        assert!(Opcode::AdminRetireFingerprintResp.is_admin());
-        // The backfill-control opcodes widened the range to 0x6F / 0xEF;
-        // confirm they classify as admin too.
-        assert!(Opcode::AdminBackfillReq.is_admin());
-        assert!(Opcode::AdminBackfillResp.is_admin());
-        assert!(Opcode::AdminBackfillCancelReq.is_admin());
-        assert!(Opcode::AdminBackfillCancelResp.is_admin());
     }
 
     /// Drift guard: every enum variant MUST appear in `ALL`. If a new

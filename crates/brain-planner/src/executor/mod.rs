@@ -1,6 +1,6 @@
 //! Executor side of the planner.
 //!
-//! Read-only and non-write paths: recall, plan, reason, path. Plus
+//! Read-only and non-write paths: plan, reason, path. Plus
 //! the WriterHandle trait + WriterError + EdgeOutcome /
 //! ForgetOutcome that wire handlers use for outcome classification.
 //! Writes are owned by `brain_ops::RealWriterHandle::submit(Write)`.
@@ -8,10 +8,17 @@
 pub mod analogical;
 pub mod context;
 pub mod error;
-pub mod path;
+mod evidence;
+mod path;
+mod query_context;
 pub mod reason;
-pub mod recall;
+mod reasoning_read;
+mod resident_space_links;
+mod resident_space_records;
+mod resident_space_vectors;
 pub mod result;
+mod space_access;
+mod space_store_budget;
 pub mod stance;
 pub mod writer;
 
@@ -19,16 +26,40 @@ pub use context::{
     BackfillControl, ExecutorContext, PendingMemorySnapshot, SharedMetadataDb, TxnSnapshot,
 };
 pub use error::ExecError;
-pub use path::{execute_path, execute_path_stream};
-pub use reason::{execute_reason, execute_reason_stream};
-pub use recall::execute_recall;
+pub use path::{execute_path, execute_path_stream, path_stream};
+pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
+pub use reason::{execute_reason, execute_reason_stream, reason_stream};
+pub use reasoning_read::ResidentReasoning;
+pub use resident_space_links::{
+    plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
+};
+pub use resident_space_records::statement_lanes;
+pub use resident_space_records::{
+    ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
+    ExactRecallOutput, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,
+    RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead,
+    ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
+};
+pub use resident_space_vectors::{
+    with_vector_snapshot, EntityHits, MemoryChange, MemoryRevision, ResidentSpaceVectors,
+    SpaceVectorSnapshot, SpaceVectorsError, WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
+};
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
     InferenceStream, InferenceStreamTerminal, Path, PathFrame, PathResult, PathStream,
     PathStreamTerminal, PlanExecutionMetadata, PlanStatus, PlanTraceDirection,
     PlanTraceMeetingPoint, PlanTraceNode, ReasonResult, ReasonStatus, ReasonTrace, ReasonTraceBase,
     ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceScoreBreakdown,
-    ReasonTraceTrim, ReasonTraceWalk, RecallHit, RecallResult,
+    ReasonTraceTrim, ReasonTraceWalk,
+};
+pub use space_access::{
+    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessDrained, SpaceAccessError, SpaceAccessGate,
+    SpaceAccessState, SpaceReadCapacity, SpaceReadPermit, SpaceWritePermit,
+};
+pub use space_store_budget::{
+    SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
+    SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreCloseAttempt, SpaceStoreOpenAttempt,
+    SpaceStoreResource,
 };
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,

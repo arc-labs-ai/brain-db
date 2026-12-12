@@ -1,0 +1,684 @@
+//! Planning of a space generation's derived memory links: similarity
+//! (`SimilarTo`) and temporal succession (`FollowedBy`).
+//!
+//! Planning checks the revision of its snapshot against the resident memory
+//! index. Apply rechecks edges against generation state. Only memories of
+//! the same subject are ever linked.
+
+use brain_core::{MemoryId, VECTOR_DIM};
+use brain_metadata::tables::memory::{
+    space_timeline_key, space_timeline_prefix_space, MemoryMetadata,
+    MEMORIES_BY_SPACE_TIMELINE_TABLE, SPACE_TIMELINE_KEY_LEN,
+};
+use brain_metadata::{
+    AutoEdgePolicy, FollowedLink, LinkFailure, LinkStageOutcome, SimilarLink, SourceLinks,
+    SpaceLinkBatch, SpaceLinkPolicy, SubjectDataKeys, TemporalEdgePolicy,
+};
+use redb::ReadableTable;
+
+use super::resident_space_vectors::{
+    subject_partition, with_vector_snapshot, MemoryRevision, ResidentSpaceVectors,
+    SpaceVectorSnapshot, SpaceVectorsError, WarmStep, WarmVector,
+};
+use super::ResidentSpaceRead;
+
+/// Timeline rows one temporal predecessor search reads at most.
+pub const TEMPORAL_PROBE_ROWS: usize = 64;
+
+/// Neighbour queries one source's similarity search makes at most; each
+/// later query follows retired memories dropped from the index.
+const SIMILAR_QUERIES: usize = 3;
+
+/// A link plan for one batch of sources.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpaceLinkPlan {
+    /// The memory index warmed `rows` more rows and nothing was planned; the
+    /// same sources are planned again. A superseded snapshot returns zero rows.
+    Warming { rows: u32 },
+    /// The batch to commit.
+    Planned(PlannedSpaceLinks),
+}
+
+/// One batch and the resident memory revision that its snapshot observed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedSpaceLinks {
+    batch: SpaceLinkBatch,
+    revision: MemoryRevision,
+}
+
+impl PlannedSpaceLinks {
+    pub fn new(batch: SpaceLinkBatch, revision: MemoryRevision) -> Self {
+        Self { batch, revision }
+    }
+
+    pub fn batch(&self) -> &SpaceLinkBatch {
+        &self.batch
+    }
+
+    pub fn into_parts(self) -> (SpaceLinkBatch, MemoryRevision) {
+        (self.batch, self.revision)
+    }
+}
+
+/// One queued source as the planning snapshot holds it.
+struct Source {
+    id: MemoryId,
+    row: MemoryMetadata,
+    vector: Option<[f32; VECTOR_DIM]>,
+}
+
+/// Plan both link stages for `sources`, at most
+/// [`brain_metadata::MAX_LINK_SOURCES`] distinct queued memories of the
+/// snapshot's generation, as batch `batch` derived at `derived_at`.
+///
+/// A source absent or inactive in the snapshot settles `Empty` for both
+/// stages. A disabled stage settles `Empty`. Similarity needs the warm memory
+/// index: while it warms, one warming step runs and the plan is
+/// [`SpaceLinkPlan::Warming`]; a generation too large for it fails
+/// similarity with [`LinkFailure::SpaceTooLarge`]. Every source is inserted
+/// into the index before any is searched, so sources of one batch find each
+/// other.
+///
+/// # Errors
+/// A foreign snapshot, a row or frame that cannot be read, or a batch its
+/// constructor refuses.
+pub fn plan_space_links(
+    snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
+    policy: &SpaceLinkPolicy,
+    sources: &[MemoryId],
+    batch: [u8; 16],
+    derived_at_unix_nanos: u64,
+) -> Result<SpaceLinkPlan, SpaceVectorsError> {
+    if vectors.identity() != snapshot.identity() {
+        return Err(SpaceVectorsError::ForeignGeneration);
+    }
+    let result = plan_at_revision(
+        snapshot,
+        vectors,
+        revision,
+        policy,
+        sources,
+        batch,
+        derived_at_unix_nanos,
+    );
+    if !vectors.memory_revision_is_current(revision)
+        || matches!(&result, Err(SpaceVectorsError::MemoryRevisionChanged))
+    {
+        return Ok(SpaceLinkPlan::Warming { rows: 0 });
+    }
+    result
+}
+
+fn plan_at_revision(
+    snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
+    policy: &SpaceLinkPolicy,
+    sources: &[MemoryId],
+    batch: [u8; 16],
+    derived_at_unix_nanos: u64,
+) -> Result<SpaceLinkPlan, SpaceVectorsError> {
+    let warm = match policy.auto() {
+        None => WarmStep::Warm,
+        Some(_) => match vectors.warm_memories(snapshot, revision)? {
+            WarmStep::Warming { rows } => return Ok(SpaceLinkPlan::Warming { rows }),
+            step => step,
+        },
+    };
+
+    let mut live = Vec::with_capacity(sources.len());
+    let mut planned = Vec::with_capacity(sources.len());
+    for (at, id) in sources.iter().enumerate() {
+        match snapshot.memory(*id)? {
+            Some(row) if row.is_active() => {
+                let vector = snapshot.memory_vector(&row)?;
+                live.push((
+                    at,
+                    Source {
+                        id: *id,
+                        row,
+                        vector,
+                    },
+                ));
+            }
+            _ => {}
+        }
+        planned.push(None);
+    }
+
+    let mut over_capacity = warm == WarmStep::OverCapacity;
+    if policy.auto().is_some() && !over_capacity {
+        let admitted: Vec<_> = live
+            .iter()
+            .filter_map(|(_, s)| {
+                s.vector
+                    .map(|v| WarmVector::new(s.id, s.row.subject(), s.row.embedding_model_fp, v))
+            })
+            .collect();
+        over_capacity = !vectors.admit_memories(snapshot, revision, &admitted)?;
+    }
+
+    for (at, source) in &live {
+        let (auto, similar) = match policy.auto() {
+            None => (LinkStageOutcome::Empty, Vec::new()),
+            Some(_) if over_capacity => (
+                LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
+                Vec::new(),
+            ),
+            Some(auto) => similar_links(snapshot, vectors, revision, auto, source)?,
+        };
+        let (temporal, followed) = match policy.temporal() {
+            None => (LinkStageOutcome::Empty, None),
+            Some(temporal) => match predecessor(snapshot, temporal, source)? {
+                Some(link) => (LinkStageOutcome::Linked, Some(link)),
+                None => (LinkStageOutcome::Empty, None),
+            },
+        };
+        planned[*at] = Some(SourceLinks::new(
+            source.id, auto, similar, temporal, followed,
+        )?);
+    }
+
+    let sources = sources
+        .iter()
+        .zip(planned)
+        .map(|(id, links)| links.map_or_else(|| SourceLinks::empty(*id), Ok))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = SpaceLinkBatch::new(
+        snapshot.identity(),
+        snapshot.scope().namespace(),
+        batch,
+        derived_at_unix_nanos,
+        sources,
+    )?;
+    Ok(SpaceLinkPlan::Planned(PlannedSpaceLinks::new(
+        batch,
+        revision.clone(),
+    )))
+}
+
+/// [`plan_space_links`] over one snapshot of `read`'s generation opened with
+/// `keys`.
+///
+/// # Errors
+/// As [`with_vector_snapshot`] and [`plan_space_links`].
+pub fn propose_space_links(
+    read: &ResidentSpaceRead,
+    keys: &dyn SubjectDataKeys,
+    vectors: &ResidentSpaceVectors,
+    policy: &SpaceLinkPolicy,
+    sources: &[MemoryId],
+    batch: [u8; 16],
+    derived_at_unix_nanos: u64,
+) -> Result<SpaceLinkPlan, SpaceVectorsError> {
+    if vectors.identity() != read.identity() {
+        return Err(SpaceVectorsError::ForeignGeneration);
+    }
+    let Some(revision) = vectors.memory_revision() else {
+        return Ok(SpaceLinkPlan::Warming { rows: 0 });
+    };
+    with_vector_snapshot(read, keys, |snapshot| {
+        plan_space_links(
+            snapshot,
+            vectors,
+            &revision,
+            policy,
+            sources,
+            batch,
+            derived_at_unix_nanos,
+        )
+    })
+}
+
+/// The `top_k` nearest active memories of the source's subject and
+/// embedding model scoring at least the threshold. Hits the snapshot shows
+/// retired leave the index.
+fn similar_links(
+    snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+    vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
+    policy: &AutoEdgePolicy,
+    source: &Source,
+) -> Result<(LinkStageOutcome, Vec<SimilarLink>), SpaceVectorsError> {
+    let Some(vector) = source.vector else {
+        return Ok((LinkStageOutcome::Failed(LinkFailure::NoVector), Vec::new()));
+    };
+    let partition = subject_partition(source.row.subject());
+    let model = source.row.embedding_model_fp;
+    let mut links = Vec::with_capacity(policy.top_k());
+    let mut retired_total = 0;
+    for _ in 0..SIMILAR_QUERIES {
+        let k = policy.top_k() + 1 + retired_total;
+        let Some(hits) = vectors.memory_neighbours(snapshot, &vector, partition, model, k)? else {
+            return Ok((
+                LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
+                Vec::new(),
+            ));
+        };
+        links.clear();
+        let mut retired = Vec::new();
+        for (peer, score) in hits {
+            if links.len() == policy.top_k() || score < policy.threshold() {
+                break;
+            }
+            if peer == source.id {
+                continue;
+            }
+            match snapshot.memory(peer)? {
+                Some(row) if !row.is_active() => retired.push(peer),
+                Some(row) if row.subject() == source.row.subject() => {
+                    links.push(SimilarLink::new(peer, score.min(1.0))?);
+                }
+                _ => {}
+            }
+        }
+        if retired.is_empty() {
+            break;
+        }
+        retired_total += retired.len();
+        vectors.forget_memories(snapshot, revision, &retired)?;
+    }
+    let outcome = if links.is_empty() {
+        LinkStageOutcome::Empty
+    } else {
+        LinkStageOutcome::Linked
+    };
+    Ok((outcome, links))
+}
+
+/// The source's nearest earlier active memory of the same subject (and
+/// session, unless the policy links across sessions) within the window,
+/// found by walking the snapshot's timeline backwards from the source for at
+/// most [`TEMPORAL_PROBE_ROWS`] rows. A predecessor whose vector of the same
+/// model scores below the topical threshold is no link; a pair without two
+/// such vectors skips that gate.
+fn predecessor(
+    snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    policy: &TemporalEdgePolicy,
+    source: &Source,
+) -> Result<Option<FollowedLink>, SpaceVectorsError> {
+    let scope = snapshot.scope();
+    let created_at = source.row.created_at_unix_nanos;
+    let upper = space_timeline_key(
+        scope.namespace_id,
+        scope.space_id_bytes,
+        created_at,
+        source.row.session_id,
+        source.id.to_be_bytes(),
+    );
+    let lower = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    let mut candidates = Vec::with_capacity(TEMPORAL_PROBE_ROWS);
+    {
+        let timeline = snapshot
+            .txn()
+            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+        for entry in timeline
+            .range(lower.as_slice()..upper.as_slice())?
+            .rev()
+            .take(TEMPORAL_PROBE_ROWS)
+        {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.len() != SPACE_TIMELINE_KEY_LEN {
+                continue;
+            }
+            let at = u64::from_be_bytes(key[20..28].try_into().unwrap_or_default());
+            let gap = created_at.saturating_sub(at);
+            if gap > policy.window_nanos() {
+                break;
+            }
+            let session = u64::from_be_bytes(key[28..36].try_into().unwrap_or_default());
+            if !policy.cross_session() && session != source.row.session_id {
+                continue;
+            }
+            let id = MemoryId::from_be_bytes(key[36..52].try_into().unwrap_or_default());
+            candidates.push((id, gap));
+        }
+    }
+    for (id, gap) in candidates {
+        let Some(row) = snapshot.memory(id)? else {
+            continue;
+        };
+        if id == source.id || !row.is_active() || row.subject() != source.row.subject() {
+            continue;
+        }
+        if policy.topical() > 0.0 && row.embedding_model_fp == source.row.embedding_model_fp {
+            if let (Some(a), Some(b)) = (source.vector, snapshot.memory_vector(&row)?) {
+                if brain_index::cosine(&a, &b).is_some_and(|c| c < policy.topical()) {
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(match policy.weight_at(gap) {
+            Some(weight) => Some(FollowedLink::new(id, weight)?),
+            None => None,
+        });
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use brain_core::bounds::{MachineBounds, SlotStoreBounds};
+    use brain_metadata::{AutoEdgePolicy, LinkFailure, SourceLinks, TemporalEdgePolicy};
+
+    use super::super::resident_space_vectors::fixture::*;
+    use super::super::resident_space_vectors::{WarmState, WARM_ROWS_PER_STEP};
+    use super::*;
+
+    const BATCH: [u8; 16] = [0xB7; 16];
+
+    fn vectors(g: &Generation) -> Arc<ResidentSpaceVectors> {
+        ResidentSpaceVectors::new(
+            g.identity,
+            SlotStoreBounds::for_machine(&MachineBounds {
+                space_records_cache_share_bytes: 1 << 40,
+                ..MachineBounds::default()
+            }),
+        )
+    }
+
+    fn auto(top_k: usize, threshold: f32) -> AutoEdgePolicy {
+        AutoEdgePolicy::new(top_k, threshold).unwrap()
+    }
+
+    fn temporal(window_secs: u64, topical: f32, cross_session: bool) -> TemporalEdgePolicy {
+        TemporalEdgePolicy::new(window_secs, 0.1, topical, cross_session).unwrap()
+    }
+
+    fn both() -> SpaceLinkPolicy {
+        SpaceLinkPolicy::new(Some(auto(4, 0.8)), Some(temporal(1800, 0.4, false)))
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_a_stale_temporal_plan() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0))]);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let revision = v.memory_revision().unwrap();
+
+        let result = g.snapshot(|snapshot| {
+            let change = v.begin_memory_change();
+            g.forget(1);
+            change.finish(std::iter::once(id(1)), false);
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(1)], BATCH, AT)
+        });
+
+        assert_eq!(result.unwrap(), SpaceLinkPlan::Warming { rows: 0 });
+    }
+
+    /// Plan until the index is warm; panics if warming never ends.
+    fn plan(
+        g: &Generation,
+        v: &ResidentSpaceVectors,
+        policy: &SpaceLinkPolicy,
+        sources: &[MemoryId],
+    ) -> SpaceLinkBatch {
+        for _ in 0..16 {
+            let revision = v.memory_revision().unwrap();
+            match g
+                .snapshot(|s| plan_space_links(s, v, &revision, policy, sources, BATCH, AT))
+                .unwrap()
+            {
+                SpaceLinkPlan::Planned(planned) => return planned.into_parts().0,
+                SpaceLinkPlan::Warming { .. } => {}
+            }
+        }
+        panic!("the index never warmed");
+    }
+
+    fn source(batch: &SpaceLinkBatch, slot: u64) -> &SourceLinks {
+        batch
+            .sources()
+            .iter()
+            .find(|s| s.source() == id(slot))
+            .unwrap()
+    }
+
+    fn peers(links: &SourceLinks) -> Vec<MemoryId> {
+        links.similar().iter().map(|l| l.peer()).collect()
+    }
+
+    #[test]
+    fn resident_space_links_sources_of_one_batch_find_each_other() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(5))]);
+        let v = vectors(&g);
+        // Both sources are committed after the index warmed.
+        let revision = v.memory_revision().unwrap();
+        g.snapshot(|s| v.warm_memories(s, &revision)).unwrap();
+        g.add(&[Memory::new(2, axis(0)), Memory::new(3, toward(0, 1, 0.95))]);
+        let batch = plan(&g, &v, &both(), &[id(2), id(3)]);
+        assert_eq!(batch.identity(), g.identity);
+        assert_eq!(batch.batch(), BATCH);
+        assert_eq!(peers(source(&batch, 2)), [id(3)]);
+        assert_eq!(peers(source(&batch, 3)), [id(2)]);
+        assert_eq!(source(&batch, 2).auto(), LinkStageOutcome::Linked);
+        let weight = source(&batch, 2).similar()[0].weight();
+        assert!((weight - 0.95).abs() < 1e-4, "{weight}");
+    }
+
+    #[test]
+    fn resident_space_links_similarity_keeps_threshold_top_k_subject_and_model() {
+        let g = Generation::new(1);
+        let mut alice = Memory::new(5, toward(0, 1, 0.99));
+        alice.subject = Some(ALICE);
+        let mut other_model = Memory::new(6, toward(0, 1, 0.99));
+        other_model.model = OTHER_MODEL;
+        g.add(&[
+            Memory::new(1, axis(0)),
+            Memory::new(2, toward(0, 1, 0.97)),
+            Memory::new(3, toward(0, 1, 0.9)),
+            Memory::new(4, toward(0, 1, 0.5)),
+            alice,
+            other_model,
+        ]);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(Some(auto(2, 0.8)), None);
+        let batch = plan(&g, &v, &policy, &[id(1)]);
+        assert_eq!(peers(source(&batch, 1)), [id(2), id(3)]);
+        let policy = SpaceLinkPolicy::new(Some(auto(8, 0.8)), None);
+        let batch = plan(&g, &v, &policy, &[id(1)]);
+        assert_eq!(peers(source(&batch, 1)), [id(2), id(3)]);
+        assert_eq!(source(&batch, 1).temporal(), LinkStageOutcome::Empty);
+    }
+
+    #[test]
+    fn resident_space_links_a_forgotten_peer_is_dropped_and_leaves_the_index() {
+        let g = Generation::new(1);
+        g.add(&[
+            Memory::new(1, axis(0)),
+            Memory::new(2, toward(0, 1, 0.99)),
+            Memory::new(3, toward(0, 1, 0.9)),
+        ]);
+        let v = vectors(&g);
+        plan(&g, &v, &both(), &[id(1)]);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 3 });
+        g.forget(2);
+        let batch = plan(&g, &v, &both(), &[id(1)]);
+        assert_eq!(peers(source(&batch, 1)), [id(3)]);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 2 });
+    }
+
+    #[test]
+    fn resident_space_links_stale_and_vectorless_sources() {
+        let g = Generation::new(1);
+        let mut bare = Memory::new(3, axis(0));
+        bare.vector = None;
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0)), bare]);
+        g.forget(2);
+        let v = vectors(&g);
+        let batch = plan(&g, &v, &both(), &[id(2), id(9), id(3)]);
+        assert_eq!(source(&batch, 2), &SourceLinks::empty(id(2)).unwrap());
+        assert_eq!(source(&batch, 9), &SourceLinks::empty(id(9)).unwrap());
+        assert_eq!(
+            source(&batch, 3).auto(),
+            LinkStageOutcome::Failed(LinkFailure::NoVector)
+        );
+        // Without a vector the topical gate is skipped: slot 1 precedes it.
+        assert_eq!(
+            source(&batch, 3).followed().map(|f| f.predecessor()),
+            Some(id(1))
+        );
+    }
+
+    #[test]
+    fn resident_space_links_disabled_stages_settle_empty_without_warming() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        let batch = plan(&g, &v, &SpaceLinkPolicy::new(None, None), &[id(2)]);
+        assert_eq!(source(&batch, 2), &SourceLinks::empty(id(2)).unwrap());
+        assert_eq!(v.memory_state(), WarmState::Cold);
+    }
+
+    #[test]
+    fn resident_space_links_answer_warming_until_the_index_is_warm() {
+        let g = Generation::new(1);
+        let count = WARM_ROWS_PER_STEP as u64 + 10;
+        let memories: Vec<_> = (1..=count).map(|s| Memory::new(s, random(s))).collect();
+        g.add(&memories);
+        let v = vectors(&g);
+        let revision = v.memory_revision().unwrap();
+        let first = g
+            .snapshot(|s| plan_space_links(s, &v, &revision, &both(), &[id(1)], BATCH, AT))
+            .unwrap();
+        assert_eq!(first, SpaceLinkPlan::Warming { rows: 512 });
+        let revision = v.memory_revision().unwrap();
+        let second = g
+            .snapshot(|s| plan_space_links(s, &v, &revision, &both(), &[id(1)], BATCH, AT))
+            .unwrap();
+        assert!(matches!(second, SpaceLinkPlan::Planned(_)), "{second:?}");
+    }
+
+    #[test]
+    fn resident_space_links_over_capacity_fails_similarity_only() {
+        let g = Generation::new(1);
+        let count = WARM_ROWS_PER_STEP as u64 + 1;
+        let memories: Vec<_> = (1..=count).map(|s| Memory::new(s, axis(0))).collect();
+        g.add(&memories);
+        let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
+        let batch = plan(&g, &v, &both(), &[id(count)]);
+        let links = source(&batch, count);
+        assert_eq!(
+            links.auto(),
+            LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge)
+        );
+        assert_eq!(
+            links.followed().map(|f| f.predecessor()),
+            Some(id(count - 1))
+        );
+    }
+
+    #[test]
+    fn resident_space_links_predecessor_respects_session_and_subject() {
+        let g = Generation::new(1);
+        let mut other_session = Memory::new(3, axis(0));
+        other_session.session = 2;
+        let mut alice = Memory::new(4, axis(0));
+        alice.subject = Some(ALICE);
+        g.add(&[
+            Memory::new(1, axis(0)),
+            Memory::new(2, axis(0)),
+            other_session,
+            alice,
+            Memory::new(5, axis(0)),
+        ]);
+        g.forget(2);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let batch = plan(&g, &v, &policy, &[id(5)]);
+        let followed = source(&batch, 5).followed().unwrap();
+        assert_eq!(followed.predecessor(), id(1));
+        let expected = policy.temporal().unwrap().weight_at(4 * SECOND).unwrap();
+        assert_eq!(followed.weight(), expected);
+        let across = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, true)));
+        let batch = plan(&g, &v, &across, &[id(5)]);
+        assert_eq!(
+            source(&batch, 5).followed().map(|f| f.predecessor()),
+            Some(id(3))
+        );
+    }
+
+    #[test]
+    fn resident_space_links_predecessor_walk_is_bounded() {
+        let g = Generation::new(1);
+        let mut memories = vec![Memory::new(1, axis(0))];
+        for slot in 2..=TEMPORAL_PROBE_ROWS as u64 + 1 {
+            let mut m = Memory::new(slot, axis(0));
+            m.session = 2;
+            memories.push(m);
+        }
+        let last = TEMPORAL_PROBE_ROWS as u64 + 2;
+        memories.push(Memory::new(last, axis(0)));
+        g.add(&memories);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let batch = plan(&g, &v, &policy, &[id(last)]);
+        assert_eq!(source(&batch, last).temporal(), LinkStageOutcome::Empty);
+        // One row fewer between them and the walk reaches slot 1.
+        let g = Generation::new(1);
+        memories.remove(1);
+        g.add(&memories);
+        let batch = plan(&g, &vectors(&g), &policy, &[id(last)]);
+        assert_eq!(
+            source(&batch, last).followed().map(|f| f.predecessor()),
+            Some(id(1))
+        );
+    }
+
+    #[test]
+    fn resident_space_links_predecessor_window_and_topical_gate() {
+        let g = Generation::new(1);
+        let mut old = Memory::new(1, axis(0));
+        old.at = AT;
+        let mut recent = Memory::new(2, axis(0));
+        recent.at = AT + 2_000 * SECOND;
+        g.add(&[old, recent]);
+        let v = vectors(&g);
+        let window = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let batch = plan(&g, &v, &window, &[id(2)]);
+        assert_eq!(source(&batch, 2).temporal(), LinkStageOutcome::Empty);
+
+        let g = Generation::new(1);
+        g.add(&[
+            Memory::new(1, axis(0)),
+            Memory::new(2, toward(0, 1, 0.3)),
+            Memory::new(3, toward(0, 1, 0.5)),
+        ]);
+        let v = vectors(&g);
+        let gated = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.4, false)));
+        let batch = plan(&g, &v, &gated, &[id(2), id(3)]);
+        assert_eq!(source(&batch, 2).temporal(), LinkStageOutcome::Empty);
+        assert_eq!(
+            source(&batch, 3).followed().map(|f| f.predecessor()),
+            Some(id(2))
+        );
+    }
+
+    #[test]
+    fn resident_space_links_a_sibling_generation_contributes_nothing() {
+        let g = Generation::new(1);
+        let sibling = Generation::new(2);
+        g.add(&[Memory::new(1, axis(0))]);
+        sibling.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        let revision = v.memory_revision().unwrap();
+        let refused =
+            sibling.snapshot(|s| plan_space_links(s, &v, &revision, &both(), &[id(2)], BATCH, AT));
+        assert!(matches!(refused, Err(SpaceVectorsError::ForeignGeneration)));
+        let revision = v.memory_revision().unwrap();
+        let refused = g.snapshot_as(sibling.identity, &keys(), |s| {
+            plan_space_links(s, &v, &revision, &both(), &[id(1)], BATCH, AT)
+        });
+        assert!(matches!(refused, Err(SpaceVectorsError::ForeignGeneration)));
+        let batch = plan(&g, &v, &both(), &[id(1)]);
+        assert_eq!(source(&batch, 1).auto(), LinkStageOutcome::Empty);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+    }
+}

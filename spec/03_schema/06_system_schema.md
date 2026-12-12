@@ -1,23 +1,16 @@
 # 03.06 System Schema
 
-The built-in `brain:` namespace types are loaded by parsing a
-static schema string at `MetadataDb::open` time — replacing the
-hand-seeded `BUILTIN_PREDICATES` /
-`BUILTIN_RELATION_TYPES` / Person bootstrap from phases
-16.1 / 17.3 / 18.3.
-
-This makes the parser + validator + persistence path the
-load-bearing route for **every** type registered with Brain
-(including the built-ins), so the user-facing
-`SCHEMA_UPLOAD` shares its code paths with the bootstrap.
+The built-in `brain:` namespace types are loaded by parsing a static schema
+string at `MetadataDb::open`. The parser, the validator and the persistence
+path are therefore the load-bearing route for **every** type registered with
+Brain, built-ins included, so a user `SCHEMA_UPLOAD` shares its code paths with
+the bootstrap.
 
 Cross-references:
-- [`./04_namespaces.md`](./04_namespaces.md) §6 — reserved
-  `brain:` namespace.
-- [`./05_versioning.md`](./05_versioning.md) §4 — built-in
-  version stamping.
-- Earlier hand-seeded paths for entity / statement / relation
-  registry rows — superseded by the parsed system schema.
+- [`./04_namespaces.md`](./04_namespaces.md) §6 — reserved `brain:` namespace.
+- [`./05_versioning.md`](./05_versioning.md) §4 — built-in version stamping.
+- [`./03_validator.md`](./03_validator.md) §1 — `validate_system_schema` vs the
+  user-facing `validate`.
 
 ## 1. Source
 
@@ -27,215 +20,139 @@ The system schema lives at:
 crates/brain-metadata/src/system_schema/schema.brain
 ```
 
-It's `include_str!()`-embedded into the binary, so no runtime
-file I/O. Single source-of-truth text; the validator + parser
-operate on it like any user schema.
+It is `include_str!()`-embedded into the binary, so there is no runtime file
+I/O. Single source of truth; the parser and validator operate on it like any
+user schema, except that it clears `validate_system_schema()` rather than
+`validate()` — the one rule that differs is that `namespace brain` is allowed.
 
-Sketch:
+## 2. What the seed declares
 
-```text
-# Brain system schema. Loaded at MetadataDb::open.
-# Defines built-in entity types, predicates, and relation types
-# used by Brain for bootstrapping. Users CANNOT redefine
-# anything under the `brain:` namespace.
+Source order pins the ids, because each intern path allocates monotonically.
+On a fresh database:
 
-namespace brain
+| Declaration | Ids, in source order |
+|---|---|
+| Entity types | `Person` 1, `Organization` 2, `Project` 3, `Event` 4, `Place` 5, `Concept` 6 |
+| Predicates | `brain:behavior_tone` 1, `brain:behavior_style` 2, `brain:behavior_avoids` 3, `brain:behavior_prefers` 4, `brain:behavior_constraint` 5 |
+| Relation types | `brain:related_to` 1, `brain:reports_to` 2, `brain:co_authored` 3, `brain:family_of` 4 |
+| Extractors | `brain:entity_mentions` 1, `brain:classifier` 2, `brain:llm_predicate` 3 |
 
-# --- Entity types ---------------------------------------------
+User entity types are allocated from id 7 upward.
 
-define entity_type Person {
-    attributes {
-        email:    text optional unique
-        role:     text optional
-        team:     text optional
-        timezone: text optional
-    }
-}
+### 2.1 Six entity types, and why the classifier tracks them
 
-# --- Predicates -----------------------------------------------
+The six built-in nouns are the classifier's label set, supplied per
+inference call rather than baked into the model, so the classifier follows the
+active schema's vocabulary with no per-schema retraining. The qname is **not**
+passed through unchanged: the namespace is stripped and camel case split before
+the model sees it (`Person`, `Clone Env`), and the model's output is mapped back
+to qnames. Each type carries
+optional attributes — `Person` has `email` (unique), `role`, `team`,
+`timezone`; `Organization` has `domain` and `industry`; and so on. Optional
+attributes are advisory hints extractors or user code may populate; the
+substrate never requires one.
 
-define predicate is_a {
-    kind: Fact
-    object: Entity<Any>
-    description: "Subject is an instance of the object entity type."
-}
+### 2.2 Five predicates, and the open vocabulary
 
-define predicate has_name {
-    kind: Fact
-    object: Value<text>
-    description: "Subject's canonical name as a text value."
-}
+The seed declares **only** the five `behavior_*` predicates, and that is a
+contract, not an omission. Predicates are an **open vocabulary**: every other
+predicate — `works_at`, `lives_in`, `knows` — is coined at write time by
+`predicate_intern_or_get`, and a statement's semantics and supersession come
+from its **kind**, never from a pre-seeded predicate list. Seeding a fixed
+domain vocabulary would be unbounded, and the kinds model is what replaced it.
 
-define predicate mentions {
-    kind: Fact
-    object: Any
-    description: "Generic mention — subject mentions object."
-}
+The five that are seeded exist because `MATERIALIZE_PROCEDURAL` resolves them
+**by qname**, not by id or id range: the handler looks up
+`brain:behavior_tone`, `brain:behavior_style`, `brain:behavior_prefers`,
+`brain:behavior_avoids` and `brain:behavior_constraint` in the registry, skips
+any that is absent, and renders the matches into three sections — tone and
+style, preferences, constraints. All five are `kind: Preference` with
+`stateful: true`, so a fresh observation supersedes the prior one for the same
+`(subject, predicate)` pair, and each object is free text because procedural
+memory is consumed by a model rather than by the typed-graph retriever.
 
-define predicate related_to {
-    kind: Fact
-    object: Entity<Any>
-    description: "Generic relation between subject and object entities."
-}
+A predicate's `stateful` flag is explicit here for a reason: left unset, the
+kind-derived default is stateful only for `Attribute` and `Directive`. `Fact`,
+`Preference`, `Event` and `Relation` accumulate, so a single-valued preference
+must say `stateful: true` to supersede.
 
-define predicate prefers {
-    kind: Preference
-    object: Value<text>
-    description: "Generic Preference about the subject (any text value)."
-}
+### 2.3 Four relation types
 
-define predicate scheduled {
-    kind: Event
-    object: Any
-    description: "Generic Event scheduled at event_at_unix_nanos."
-}
+`brain:related_to` (many-to-many, symmetric), `brain:reports_to`
+(many-to-one — a second create on the same `from` auto-supersedes),
+`brain:co_authored` (many-to-many, symmetric, canonicalised from/to byte-wise)
+and `brain:family_of` (`from: Person`, `to: Person`, many-to-many, symmetric;
+the specific kinship role rides the statement detail, not the relation type).
+The first three take `from: Any` / `to: Any`.
 
-# --- Procedural memory (behavior_*) ---------------------------
-# Five Preference predicates an agent uses to record its own
-# standing behavior. Materialised together by
-# MATERIALIZE_PROCEDURAL into a single system-prompt block.
+### 2.4 Three extractors
 
-define predicate behavior_tone {
-    kind: Preference
-    object: Value<text>
-    description: "Agent's preferred communication tone (e.g. 'async-first', 'concise')."
-}
+`brain:entity_mentions` is a `pattern` tier carrying one regex — an initials
+form that requires a literal `X.` before the name. `brain:classifier` is a
+`classifier` tier using the extraction model with `feature_extraction: builtin`,
+a 0.5 acceptance floor and `trigger: on encode`. `brain:llm_predicate` is an
+`llm` tier with a structured-output JSON schema and a 0.7 confidence threshold,
+whose prompt is templated with the declared entity types, the candidate
+predicates and the declared kinds, so it too follows the live schema.
 
-define predicate behavior_style {
-    kind: Preference
-    object: Value<text>
-    description: "Agent's preferred output style (e.g. 'terse', 'verbose with examples')."
-}
+All three declare `target: entity_or_statement`, because each tier emits across
+the full entity-type label space plus statements; the runtime kind-routing in
+`brain-extractors` fans out per emitted item. They register through the
+system-schema bootstrap's `schema_apply` → `extractor_intern` path, and
+`brain-server`'s shard spawn materialises them into the runtime
+`ExtractorRegistry` so they fire on every ENCODE.
 
-define predicate behavior_avoids {
-    kind: Preference
-    object: Value<text>
-    description: "Behavior the agent declines to perform (e.g. 'speculation about user motives')."
-}
-
-define predicate behavior_prefers {
-    kind: Preference
-    object: Value<text>
-    description: "Behavior the agent affirmatively prefers (e.g. 'cite sources inline')."
-}
-
-define predicate behavior_constraint {
-    kind: Preference
-    object: Value<text>
-    description: "Hard constraint the agent must respect (e.g. 'never modify .env without confirmation')."
-}
-
-# --- Relation types -------------------------------------------
-
-define relation_type related_to {
-    from: Any
-    to: Any
-    cardinality: many-to-many
-    description: "Generic relation between two entities."
-}
-
-define relation_type reports_to {
-    from: Any
-    to: Any
-    cardinality: many-to-one
-    description: "Generic ManyToOne relation; second create on same `from` auto-supersedes."
-}
-
-define relation_type co_authored {
-    from: Any
-    to: Any
-    cardinality: many-to-many
-    symmetric: true
-    description: "Generic symmetric ManyToMany relation."
-}
-```
-
-## 2. Bootstrap path
+## 3. Bootstrap path
 
 At `MetadataDb::open`:
 
 ```text
-1. Open or create the redb file.
-2. Run `schema_active(rtxn, "brain")`:
-   - if Some(v): system schema already seeded; nothing to do.
-   - if None: seed.
-3. Seed path:
-   - parse(include_str!("schema.brain")) → AST.
-   - validate(&ast) → ValidatedSchema (panic on error — this is
-     compile-time content; a failure is a build bug).
-   - schema_upload(&wtxn, &validated, now): writes the
-     SCHEMA_VERSIONS row for ("brain", 1), the active-version
-     row, and the entity_types / predicates / relation_types
-     definitions.
-   - commit.
+1. Materialize every metadata table.
+2. parse_schema(include_str!("schema.brain")) -> AST.
+3. validate_system_schema(&ast) -> ValidatedSchema.
+4. Seed the reserved `brain` namespace at NamespaceId::SYSTEM (0).
+5. schema_active(rtxn, base("brain")):
+     - None    -> schema_upload(wtxn, &validated, SPACE_BASE, now)
+     - Some(v) -> reconcile_system_schema(wtxn, &validated, v, now)
+6. Commit.
 ```
 
-The seed is idempotent: re-opening an existing DB skips the seed
-because `schema_active(rtxn, "brain")` already returns `Some(1)`.
+Parse and validate failures **panic**. The source is `include_str!()` content,
+so a failure is a build bug, not a runtime condition.
 
-If the system schema content changes between versions of the
-binary, the running deployment **doesn't** auto-upgrade. The next
-deployment that opens the redb file with a newer binary picks up
-the new content only if the existing `brain` namespace version is
-bumped explicitly via a binary-bootstrap migration (see §07 Q11).
-For v1, this is fine — the system schema is stable across the
-release.
+The two branches are both idempotent for inputs matching the stored state. On a
+fresh database the seed writes the version row for `("brain", base, 1)`, the
+active-version pointer, and the entity-type / predicate / relation-type /
+extractor definition rows. On every later open the embedded schema's **whole**
+vocabulary is re-applied against the stored `brain:` namespace, so a binary
+upgrade that adds a built-in back-fills the missing rows: same-content rows
+no-op, missing rows land, and a genuinely diverged row surfaces as a hard error
+rather than silently overwriting an operator-visible conflict.
 
-## 3. What this replaces
+Back-filling the whole vocabulary is load-bearing, not a convenience. The
+classifier reads the `brain:` entity types as its label set, so a database
+seeded before a type landed would otherwise produce no labels at all and the
+extraction pipeline would yield no entities.
 
-| Pre-19 (hand-seeded)                       | Post-19 (system schema)                |
-|---|---|
-| `BUILTIN_PREDICATES` const in `db.rs`      | `define predicate ...` blocks         |
-| `BUILTIN_RELATION_TYPES` const in `db.rs`  | `define relation_type ...` blocks     |
-| `seed_builtin_entity_types` for `Person`   | `define entity_type Person { ... }`   |
-| `seed_builtin_predicates` writer fn        | `seed_system_schema` (parser path)    |
-| `seed_builtin_relation_types` writer fn    | same                                  |
+## 4. Version stability
 
-The downstream `EntityTypeDefinition`, `PredicateDefinition`,
-`RelationTypeDefinition` rows are byte-identical to the previous
-hand-seeded versions. Integration tests don't change. The diff
-is internal to the bootstrap path.
+The system schema ships at version 1 for the `brain:` namespace. Adding a type
+is forwards-compatible — write paths ignore ids they do not know. Removing or
+renaming one is not: existing rows in deployed databases hold the interned id.
 
-## 4. Version 1 stability
+The ids above are stable across reopens because each intern path allocates
+`max(existing) + 1`, and they are pinned by tests that assert the exact
+`(id, name)` pairs for entity types, predicates, relation types and extractors.
+A further test asserts that `brain:works_at` is **not** seeded, which is the
+open-vocabulary contract stated as an assertion.
 
-The system schema ships at version 1 and SHOULD NOT change shape
-during v1. Adding new types is forwards-compatible (write paths
-ignore unknown ids); removing or renaming is not (existing rows
-in user DBs would break references).
+`SchemaVersionRow.validator_version` records the validator shape a stored
+source was accepted under, so a later binary can tell when its validator's
+understanding has moved. `VALIDATOR_VERSION` is 1.
 
-The five `behavior_*` predicates (added for procedural memory; see
-[`../04_wire_protocol/03_opcodes.md`](../04_wire_protocol/03_opcodes.md))
-occupy `PredicateId` slots 21–25 in deterministic order
-(`behavior_tone = 21`, `behavior_style = 22`, `behavior_avoids = 23`,
-`behavior_prefers = 24`, `behavior_constraint = 25`). The ids are
-pinned because `MATERIALIZE_PROCEDURAL`'s renderer filters on the id
-range — re-ordering would silently break the materialiser.
+## 5. Reading the system schema
 
-The validator-version field (§05 §2.1) gives Brain a way
-to detect when the validator's understanding of the system schema
-has evolved. v1 fixes validator-version = 1.
-
-## 5. Tests
-
-This section verifies:
-
-- `MetadataDb::open` on a fresh dir parses + applies the system
-  schema; `schema_active("brain")` returns `Some(1)`.
-- Re-opening the same dir is a no-op (no second version row).
-- All built-in type IDs (Person, related_to, reports_to,
-  co_authored, brain:is_a, etc.) match the pre-19 hand-seeded
-  IDs — verifies the system schema is the same definitions in DSL
-  form.
-- An invariant test in `system_schema/mod.rs` parses + validates
-  the embedded string at compile time of the test suite (no
-  runtime panic at `MetadataDb::open`).
-
-## 6. Open questions
-
-See [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md). Notably:
-
-- Q11 — Binary-bootstrap migration when the system schema's
-  content changes across binary versions.
-- Q12 — Should the system schema be queryable via the same
-  `SCHEMA_GET` opcode the user types use? Yes; the only
-  difference is `namespace = "brain"` is read-only at upload.
+The system schema is queryable through the same `SCHEMA_GET` opcode the user
+types use: `namespace = "brain"` is readable by every caller and is the one
+namespace a caller may read besides its own. It is read-only at upload —
+`validate()` refuses a user document declaring `namespace brain`.

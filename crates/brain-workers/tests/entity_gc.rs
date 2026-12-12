@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! End-to-end tests for the entity-GC background worker.
 //!
 //! The inbound-reference counting is unit-tested in brain-metadata
@@ -7,6 +6,8 @@
 //! count), the tombstone-only effect, the audit row, and the
 //! off-by-default safety.
 
+use brain_metadata::DeclScope;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,16 +16,14 @@ use brain_core::{
     Entity, EntityId, EntityType, EvidenceRef, ExtractorId, PredicateId, Statement, StatementId,
     StatementKind, StatementObject, StatementValue, SubjectRef,
 };
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::audit::{resolution_outcome, ENTITY_RESOLUTION_AUDIT_TABLE};
 use brain_metadata::tables::entity::flags as entity_flags;
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::workers::entity_gc::EntityGcWorker;
 use brain_workers::{Worker, WorkerContext};
 use redb::ReadableTable;
@@ -38,15 +37,26 @@ const GRACE_SECS: u64 = 30 * 24 * 60 * 60;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, b) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, b) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCD; 16]
@@ -55,23 +65,22 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     metadata: SharedMetadataDb,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     Fixture {
         metadata,
         ops,
@@ -81,7 +90,7 @@ fn build_fixture() -> Fixture {
 
 async fn run_one(
     worker: &EntityGcWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let wctx = WorkerContext {
         ops,
@@ -114,7 +123,22 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str, created: u64) -> EntityI
         created,
     );
     let wtxn = metadata.write_txn().unwrap();
-    entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        __ts(),
+        &e,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        // The MENTION's `recorded_at`, which is what the GC grace is measured
+        // from: an entity row holds no timestamp, so the `created` passed to
+        // `Entity::new_active` above is not a date this worker can read. A
+        // fixed `1` here dated every entity to 1970 and put all of them past
+        // any grace window.
+        created,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -123,7 +147,7 @@ fn intern_predicate(metadata: &SharedMetadataDb, name: &str, created: u64) -> Pr
     let wtxn = metadata.write_txn().unwrap();
     let id = predicate_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         Some(StatementKind::Fact),
         /* object: Value */ 2,
@@ -153,13 +177,16 @@ fn seed_subject_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("v".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
         created,
         1,
     );
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, created).unwrap();
     wtxn.commit().unwrap();
     id
@@ -167,7 +194,13 @@ fn seed_subject_statement(
 
 fn is_tombstoned(metadata: &SharedMetadataDb, id: EntityId) -> bool {
     let rtxn = metadata.read_txn().unwrap();
-    let e = entity_get(&rtxn, id).unwrap().expect("entity row present");
+    let e = entity_get(
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        id,
+    )
+    .unwrap()
+    .expect("entity row present");
     e.flags & entity_flags::TOMBSTONED != 0
 }
 

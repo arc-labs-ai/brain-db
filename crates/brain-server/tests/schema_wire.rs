@@ -7,8 +7,8 @@
 //! parser/validator) and asserts:
 //!
 //! - Each request opcode produces the matching response opcode.
-//! - UPLOAD bumps the per-namespace version counter.
-//! - LIST returns newest-first.
+//! - UPLOAD at `scope = space` bumps the space's version counter, and GET and
+//!   LIST answer the space's active version only.
 //! - Parse / validation errors ride in the response body's
 //!   `validation_errors` field with `schema_version == 0` (not as
 //!   ERROR frames).
@@ -25,42 +25,16 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::{
-    SchemaGetRequest, SchemaListRequest, SchemaUploadRequest, SchemaValidateRequest,
+    SchemaGetRequest, SchemaListRequest, SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start, start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -143,26 +117,50 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
 }
 
-fn upload_request(source: &str) -> RequestBody {
+/// SCHEMA_UPLOAD of `source` at the caller's own space.
+fn space_upload_request(source: &str, dry_run: bool) -> RequestBody {
     RequestBody::SchemaUpload(SchemaUploadRequest {
         schema_document: source.into(),
-        dry_run: false,
+        dry_run,
         allow_breaking: false,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
+        scope: SchemaScope::Space,
     })
+}
+
+/// A connection of namespace `acme` bound to a space it has created, on a
+/// server whose real keystore lets SPACE_CREATE publish.
+async fn acme_space_client(server: &Server) -> TcpStream {
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    let acme = server.mint(
+        "acme",
+        *uuid::Uuid::now_v7().as_bytes(),
+        brain_metadata::api_keys::bits::FULL,
+    );
+    complete_handshake(&mut client, &acme).await;
+    let create = RequestBody::SpaceCreate(brain_protocol::envelope::request::SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+    });
+    match round_trip(&mut client, 101, create).await {
+        (_, ResponseBody::SpaceCreate(response)) => assert!(response.created),
+        (opcode, other) => panic!("SPACE_CREATE failed: 0x{opcode:04x} {other:?}"),
+    }
+    client
 }
 
 const ACME_V1: &str = "namespace acme\n\
@@ -178,19 +176,12 @@ const ACME_V2: &str = "namespace acme\n\
 
 #[tokio::test(flavor = "current_thread")]
 async fn upload_get_list_smoke() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    let acme = server.mint(
-        "acme",
-        *uuid::Uuid::now_v7().as_bytes(),
-        brain_metadata::api_keys::bits::FULL,
-    );
-    complete_handshake(&mut client, &acme).await;
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = acme_space_client(&server).await;
 
     // UPLOAD v1.
-    let (opcode, body) = round_trip(&mut client, 1, upload_request(ACME_V1)).await;
+    let (opcode, body) = round_trip(&mut client, 1, space_upload_request(ACME_V1, false)).await;
     assert_eq!(opcode, Opcode::SchemaUploadResp.as_u16());
     match body {
         ResponseBody::SchemaUpload(r) => {
@@ -251,20 +242,13 @@ async fn upload_get_list_smoke() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn upload_bumps_version_and_list_is_newest_first() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    let acme = server.mint(
-        "acme",
-        *uuid::Uuid::now_v7().as_bytes(),
-        brain_metadata::api_keys::bits::FULL,
-    );
-    complete_handshake(&mut client, &acme).await;
+async fn upload_bumps_version_and_list_holds_the_active_version() {
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = acme_space_client(&server).await;
 
-    let (_, _) = round_trip(&mut client, 1, upload_request(ACME_V1)).await;
-    let (_, body) = round_trip(&mut client, 3, upload_request(ACME_V2)).await;
+    let (_, _) = round_trip(&mut client, 1, space_upload_request(ACME_V1, false)).await;
+    let (_, body) = round_trip(&mut client, 3, space_upload_request(ACME_V2, false)).await;
     match body {
         ResponseBody::SchemaUpload(r) => {
             assert_eq!(r.schema_version, 2);
@@ -285,9 +269,8 @@ async fn upload_bumps_version_and_list_is_newest_first() {
     .await;
     match body {
         ResponseBody::SchemaList(r) => {
-            assert_eq!(r.items.len(), 2);
+            assert_eq!(r.items.len(), 1, "a space keeps only its active version");
             assert_eq!(r.items[0].schema_version, 2);
-            assert_eq!(r.items[1].schema_version, 1);
         }
         other => panic!("expected SchemaListResp, got {other:?}"),
     }
@@ -296,21 +279,14 @@ async fn upload_bumps_version_and_list_is_newest_first() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn get_by_explicit_version_returns_that_version_not_active() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    let acme = server.mint(
-        "acme",
-        *uuid::Uuid::now_v7().as_bytes(),
-        brain_metadata::api_keys::bits::FULL,
-    );
-    complete_handshake(&mut client, &acme).await;
+async fn get_by_explicit_version_answers_only_the_active_version() {
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = acme_space_client(&server).await;
 
     // Upload v1, then v2 (adds a predicate). Active becomes v2.
-    let (_, _) = round_trip(&mut client, 1, upload_request(ACME_V1)).await;
-    let (_, _) = round_trip(&mut client, 3, upload_request(ACME_V2)).await;
+    let (_, _) = round_trip(&mut client, 1, space_upload_request(ACME_V1, false)).await;
+    let (_, _) = round_trip(&mut client, 3, space_upload_request(ACME_V2, false)).await;
 
     // GET active → v2 (carries the predicate).
     let (_, body) = round_trip(
@@ -331,8 +307,9 @@ async fn get_by_explicit_version_returns_that_version_not_active() {
         other => panic!("expected SchemaGetResp, got {other:?}"),
     }
 
-    // GET explicit version=1 → still readable, without the v2 predicate.
-    let (_, body) = round_trip(
+    // GET explicit version=1 → NotFound: a space keeps only its active
+    // version.
+    let (opcode, body) = round_trip(
         &mut client,
         7,
         RequestBody::SchemaGet(SchemaGetRequest {
@@ -342,37 +319,25 @@ async fn get_by_explicit_version_returns_that_version_not_active() {
         }),
     )
     .await;
-    match body {
-        ResponseBody::SchemaGet(r) => {
-            assert_eq!(r.schema_version, 1);
-            assert!(!r.schema_document.contains("define predicate"));
-        }
-        other => panic!("expected SchemaGetResp, got {other:?}"),
-    }
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{body:?}");
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn validate_dry_run_returns_would_be_version() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    let acme = server.mint(
-        "acme",
-        *uuid::Uuid::now_v7().as_bytes(),
-        brain_metadata::api_keys::bits::FULL,
-    );
-    complete_handshake(&mut client, &acme).await;
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = acme_space_client(&server).await;
 
-    // Validate on empty active namespace → would_be = 1.
+    // Validate on a space with no schema → would_be = 1.
     let (_, body) = round_trip(
         &mut client,
         1,
         RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: ACME_V1.into(),
             act_as: None,
+            scope: Some(SchemaScope::Space),
         }),
     )
     .await;
@@ -385,25 +350,31 @@ async fn validate_dry_run_returns_would_be_version() {
         other => panic!("expected SchemaValidateResp, got {other:?}"),
     }
 
-    // Persist v1, validate again — would_be should now be 2.
-    let (_, _) = round_trip(&mut client, 3, upload_request(ACME_V1)).await;
+    // Persist v1; a dry-run upload now predicts version 2.
+    let (_, _) = round_trip(&mut client, 3, space_upload_request(ACME_V1, false)).await;
+    let (_, body) = round_trip(&mut client, 5, space_upload_request(ACME_V1, true)).await;
+    match body {
+        ResponseBody::SchemaUpload(r) => {
+            assert_eq!(r.schema_version, 2);
+        }
+        other => panic!("expected SchemaUploadResp, got {other:?}"),
+    }
     let (_, body) = round_trip(
         &mut client,
-        5,
+        9,
         RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: ACME_V1.into(),
             act_as: None,
+            scope: Some(SchemaScope::Space),
         }),
     )
     .await;
     match body {
-        ResponseBody::SchemaValidate(r) => {
-            assert_eq!(r.would_be_version, 2);
-        }
+        ResponseBody::SchemaValidate(r) => assert_eq!(r.would_be_version, 2),
         other => panic!("expected SchemaValidateResp, got {other:?}"),
     }
 
-    // LIST still has 1 entry — validate is a dry run.
+    // LIST still names version 1 — validate and dry runs persist nothing.
     let (_, body) = round_trip(
         &mut client,
         7,
@@ -416,7 +387,10 @@ async fn validate_dry_run_returns_would_be_version() {
     )
     .await;
     match body {
-        ResponseBody::SchemaList(r) => assert_eq!(r.items.len(), 1),
+        ResponseBody::SchemaList(r) => {
+            assert_eq!(r.items.len(), 1);
+            assert_eq!(r.items[0].schema_version, 1);
+        }
         other => panic!("expected SchemaListResp, got {other:?}"),
     }
 
@@ -431,7 +405,12 @@ async fn parse_error_rides_in_validation_errors_not_error_frame() {
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
 
-    let (opcode, body) = round_trip(&mut client, 1, upload_request("namespace 123\n")).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        1,
+        space_upload_request("namespace -x\n", false),
+    )
+    .await;
     assert_eq!(
         opcode,
         Opcode::SchemaUploadResp.as_u16(),
@@ -460,7 +439,10 @@ async fn reserved_brain_namespace_validation_error() {
     let (_, body) = round_trip(
         &mut client,
         1,
-        upload_request("namespace brain\ndefine entity_type Foo { attributes {} }\n"),
+        space_upload_request(
+            "namespace brain\ndefine entity_type Foo { attributes {} }\n",
+            false,
+        ),
     )
     .await;
     match body {
@@ -485,7 +467,7 @@ async fn empty_document_returns_error_frame() {
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
 
-    let (opcode, body) = round_trip(&mut client, 1, upload_request("")).await;
+    let (opcode, body) = round_trip(&mut client, 1, space_upload_request("", false)).await;
     assert_eq!(opcode, Opcode::Error.as_u16());
     match body {
         ResponseBody::Error(_) => {}
@@ -524,11 +506,9 @@ async fn schema_get_missing_returns_error_frame() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn system_schema_visible_via_schema_get() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = acme_space_client(&server).await;
 
     let (_, body) = round_trip(
         &mut client,

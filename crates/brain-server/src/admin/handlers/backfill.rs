@@ -5,9 +5,7 @@
 //! onto the extractor channel. The resumable worker walks
 //! `memory_range × extractor_ids` under a durable per-(memory,
 //! extractor) checkpoint table, reports progress, and is cancellable.
-//! Admin is HTTP-only on the wire, so these routes are the sole
-//! operator surface for the worker (the `ADMIN_BACKFILL` /
-//! `ADMIN_BACKFILL_CANCEL` opcodes reject at dispatch).
+//! Operators submit, inspect, and cancel resumable runs through these HTTP routes.
 //!
 //! The worker is per-shard, so a single logical run spans every shard.
 //! We mint one `BackfillId` and submit it to every shard's worker
@@ -47,7 +45,7 @@ use hyper::body::Incoming;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 /// Per-request cap on extractor ids — one logical backfill run targets a
@@ -64,7 +62,7 @@ pub async fn submit(
     let query = req.uri().query().unwrap_or("").to_owned();
     let (range, extractor_ids, dry_run) = match parse_run_params(&query) {
         Ok(parts) => parts,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
     // One id spans every shard; submit is idempotent by request id.
@@ -109,7 +107,7 @@ pub async fn submit(
     if submitted.is_empty() {
         // No shard accepted the submit. Per-shard detail already logged;
         // keep it off the wire.
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "backfill submit failed on every shard\n",
         ));
@@ -199,7 +197,7 @@ pub async fn status(
     }
 
     if progress.is_empty() && !shard_errors.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "backfill progress failed on every shard\n",
         ));
@@ -252,7 +250,7 @@ pub async fn cancel(
     let id = match Uuid::parse_str(id_str) {
         Ok(u) => BackfillId::from_uuid(u),
         Err(e) => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("invalid backfill id `{id_str}`: {e}\n"),
             ))
@@ -272,7 +270,7 @@ pub async fn cancel(
     }
 
     if cancelled.is_empty() && !shard_errors.is_empty() {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "backfill cancel failed on every shard\n",
         ));

@@ -1,0 +1,294 @@
+{
+  "title": "Brain — Resources",
+  "uid": "brain-resources",
+  "schemaVersion": 39,
+  "tags": [
+    "brain"
+  ],
+  "time": {"from":"now-6h","to":"now"},
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": {"type":"prometheus","uid":"prometheus"},
+        "query": {
+          "query": "label_values(brain_up, instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "label_values(brain_up, instance)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Busy Time by Work and Shard (detailed)",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":0},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "description": "Executor time by work category. The global shard represents process-wide pools.",
+      "fieldConfig": {"defaults":{"unit":"suffix: s/s"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (instance, shard, work) (rate(brain_busy_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}} · {{work}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Brain CPU by Exported Thread",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":0},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "description": "Instance identifies the process exporter. Thread names are the exported Linux names.",
+      "fieldConfig": {"defaults":{"unit":"suffix: cores"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (instance, threadname) (rate(namedprocess_namegroup_thread_cpu_seconds_total{job=\"process\",groupname=\"brain-server\"}[5m]))",
+          "legendFormat": "{{instance}} · {{threadname}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Metadata I/O by Store and Direction",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":8},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"Bps"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (instance, store, direction) (rate(brain_storage_io_bytes_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · {{store}} · {{direction}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "WAL Segments by Shard",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":8},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "brain_wal_segments{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · shard {{shard}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Space Write Append Latency",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":16},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"ms"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (instance, shard, le) (rate(brain_space_write_append_seconds_bucket{instance=~\"$instance\"}[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p50",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_space_write_append_seconds_bucket{instance=~\"$instance\"}[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p99",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Space Write Service p99",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":16},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"ms"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_space_write_service_seconds_bucket{instance=~\"$instance\"}[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p99",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Brain RSS, Accounted Memory and Residual",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":24},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "description": "Accounted memory includes the budget ledger reservation (reserved). Residual is process RSS minus all accounted structures.",
+      "fieldConfig": {"defaults":{"unit":"bytes"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (instance, structure) (brain_memory_bytes{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} · {{structure}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "brain:memory_unattributed_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · RSS residual",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "process_memory_resident_bytes{job=\"brain-server\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · process RSS",
+          "refId": "C",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Brain Process Memory",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":24},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"bytes"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "process_memory_resident_bytes{job=\"brain-server\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · RSS",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "process_memory_virtual_bytes{job=\"brain-server\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · virtual",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "LLM Calls in Flight",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":32},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "brain_llm_calls_in_flight{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Extraction Worker Batch Latency",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":32},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"ms"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (instance, le) (rate(brain_extraction_worker_batch_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "{{instance}} · p50",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, le) (rate(brain_extraction_worker_batch_ms_bucket{instance=~\"$instance\"}[5m])))",
+          "legendFormat": "{{instance}} · p99",
+          "refId": "B",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Extractor LLM Spend Rate",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":0,"y":40},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: µUSD/s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (rate(brain_extractor_llm_micro_usd_spent_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "LLM Bytes in Flight",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":12,"x":12,"y":40},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"bytes"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "brain_llm_bytes_in_flight{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Executor Busy Time by Shard",
+      "type": "timeseries",
+      "gridPos": {"h":8,"w":24,"x":0,"y":48},
+      "datasource": {"type":"prometheus","uid":"prometheus"},
+      "fieldConfig": {"defaults":{"unit":"suffix: s/s"},"overrides":[]},
+      "targets": [
+        {
+          "expr": "sum by (instance, shard) (rate(brain_busy_seconds_total{instance=~\"$instance\",shard!=\"global\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}}",
+          "refId": "A",
+          "datasource": {"type":"prometheus","uid":"prometheus"}
+        }
+      ]
+    }
+  ]
+}

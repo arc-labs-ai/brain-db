@@ -1,10 +1,9 @@
 //! Server-Sent Events (server side).
 //!
-//! Wire format per WHATWG HTML §9.2. Server-side only for now; a reconnecting
-//! `EventSource` client is a follow-up paired with the HTTP-client
-//! decision. Server-side reconnect works through the standard
-//! `Request<_>::headers()` API: the handler reads `Last-Event-ID`
-//! itself and resumes from the right position.
+//! Wire format per WHATWG HTML §9.2. Server side only — this crate
+//! ships no `EventSource` client. Reconnect is the handler's job and
+//! needs nothing from here: it reads `Last-Event-ID` off
+//! `Request<_>::headers()` and resumes from that position.
 //!
 //! ## Pattern
 //!

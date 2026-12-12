@@ -1,210 +1,209 @@
-//! Multi-frame cursor pagination for the four typed-graph list read ops
-//! (`ENTITY_LIST` / `STATEMENT_LIST` / `RELATION_LIST_FROM` / `_TO`).
-//!
-//! Each op inserts more rows than the page limit, then walks every page
-//! by feeding the previous response's `next_cursor` back in. The proof for
-//! all four is identical:
-//!  a. every row appears exactly once across the pages (no duplicate),
-//!  b. no overlaps and no gaps versus the full single-page snapshot,
-//!  c. `next_cursor` is empty only on the final page,
-//!  d. a malformed cursor is rejected with an error, never a panic.
-//!
-//! Drives the real `dispatch` → handler path, the same code the wire layer
-//! calls, with a strict-mode `RequestCaller` bound to one interned
-//! namespace + space (mirrors `typed_graph_namespace_isolation.rs`).
+//! Keyset pagination of entities, statements and relations in a published space.
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use brain_metadata::StatementWriteTransaction;
+use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_core::{
+    Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, Polarity, Relation,
+    RelationId, SessionId, SpaceId, Statement, StatementId, StatementKind, StatementObject,
+    StatementValue, SubjectRef, TrustTier, WriterChannel,
+};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::api_keys::bits::FULL;
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+use brain_metadata::relation::{ops::relation_create, types::relation_type_intern_or_get};
+use brain_metadata::schema::predicate::predicate_intern_or_get;
+use brain_metadata::statement::crud::statement_create;
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::tables::relation::RelationAttribution;
+use brain_metadata::tables::scope::DeclScope;
+use brain_metadata::{RowScope, SpacePlacements};
+use brain_ops::{NativeSpaceRead, OpError, RequestCaller};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    EntityCreateRequest, EntityCreateResponse, EntityListRequest, EntityListResponseFrame,
-    EvidenceRefWire, RelationCreateRequest, RelationCreateResponse, RelationListFromRequest,
+    EntityListRequest, EntityListResponseFrame, RelationListFromRequest,
     RelationListFromResponseFrame, RelationListToRequest, RelationListToResponseFrame,
-    StatementCreateRequest, StatementCreateResponse, StatementKindWire, StatementListRequest,
-    StatementListResponseFrame, StatementObjectWire, StatementValueWire,
+    StatementListRequest, StatementListResponseFrame,
 };
+use brain_storage::SpaceGenerationPaths;
 
-// ---------------------------------------------------------------------------
-// Mock dispatcher (text-driven deterministic vectors).
-// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+}
+
+use published_space::PublishedSpace;
 
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
-
-struct Fixture {
-    ctx: OpsContext,
-    metadata: SharedMetadataDb,
+fn records(fixture: &PublishedSpace, space: SpaceId) -> redb::Database {
+    let stores = &fixture.context_for(space).executor.stores;
+    let catalog = stores.catalog();
+    let locator = catalog.lookup(fixture.namespace()).unwrap();
+    let tenant = stores.get(fixture.namespace()).unwrap();
+    let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+        .unwrap()
+        .lookup(space)
+        .unwrap()
+        .unwrap();
+    let paths = SpaceGenerationPaths::new(
+        catalog.shard_root(),
+        &locator,
+        placement.intent().identity(),
+    )
+    .unwrap();
+    redb::Database::open(paths.records()).unwrap()
 }
 
-impl Fixture {
-    fn intern_namespace(&self, name: &str) -> brain_core::NamespaceId {
-        let wtxn = self.metadata.write_txn().expect("write txn");
-        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0)
-            .expect("intern namespace");
-        wtxn.commit().expect("commit");
-        id
-    }
-}
-
-fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
-    let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
-        embedder,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
-
-    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
-    std::mem::forget(tempdir);
-    Fixture { ctx, metadata }
-}
-
-const SPACE: [u8; 16] = [0xC1; 16];
-
-fn caller(namespace: &str) -> RequestCaller {
-    let space = brain_core::SpaceId(uuid::Uuid::from_bytes(SPACE));
-    RequestCaller::from_scope(
-        space,
-        [0u8; 16],
-        [0u8; 16],
-        namespace.to_string(),
-        brain_metadata::api_keys::bits::FULL,
+fn read(
+    fixture: &PublishedSpace,
+    caller: RequestCaller,
+    body: RequestBody,
+) -> Result<ResponseBody, OpError> {
+    let space = caller.space_id;
+    let request = NativeSpaceRead::prepare(&caller, body)?;
+    fixture.read(space).with_scoped_snapshot(
+        |error| OpError::Internal(error.to_string()),
+        |txn, scope| request.read(txn, scope, &fixture_entity_keys()),
     )
 }
 
-fn req_id(n: u32) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[..4].copy_from_slice(&n.to_le_bytes());
-    b
+const SPACE: &str = "graph";
+
+fn build_fixture() -> PublishedSpace {
+    PublishedSpace::new(Arc::new(MockDispatcher), &[SPACE])
 }
 
-// ---------------------------------------------------------------------------
-// Wire op drivers.
-// ---------------------------------------------------------------------------
-
-async fn create_entity(fix: &Fixture, c: RequestCaller, req: u32, canonical: &str) -> [u8; 16] {
-    let request = EntityCreateRequest {
-        entity_type_id: 1, // brain:Person, seeded at id = 1.
-        canonical_name: canonical.to_string(),
-        aliases: Vec::new(),
-        attributes_blob: Vec::new(),
-        session_id: 0,
-        request_id: req_id(req),
-        act_as: None,
-    };
-    let outcome = dispatch(RequestBody::EntityCreate(request), c, &fix.ctx)
-        .await
-        .expect("entity_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::EntityCreate(EntityCreateResponse { entity_id }) => entity_id,
-        other => panic!("expected EntityCreate, got {other:?}"),
-    }
+fn seed_entity(txn: &redb::WriteTransaction, scope: RowScope, id: u32, name: &str) -> [u8; 16] {
+    let id = EntityId::from_bytes((u128::from(id) + 1).to_be_bytes());
+    let entity = Entity::new_active(
+        id,
+        EntityType::PERSON_ID,
+        name.to_owned(),
+        normalize_name(name),
+        1,
+    );
+    entity_put_named(
+        txn,
+        &fixture_entity_keys(),
+        scope,
+        &entity,
+        Some(FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
+    id.to_bytes()
 }
 
-async fn create_statement(
-    fix: &Fixture,
-    c: RequestCaller,
-    req: u32,
+fn seed_statement(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
     subject: [u8; 16],
     predicate: &str,
     value: &str,
 ) -> [u8; 16] {
-    let request = StatementCreateRequest {
-        kind: StatementKindWire::Fact,
-        subject,
-        predicate: predicate.to_string(),
-        object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
-        confidence: 0.95,
-        evidence: EvidenceRefWire::Inline(Vec::new()),
-        extractor_id: 0,
-        valid_from_unix_nanos: 0,
-        valid_to_unix_nanos: 0,
-        event_at_unix_nanos: 0,
-        schema_version: 0,
-        session_id: 0,
-        request_id: req_id(req),
-        act_as: None,
-    };
-    let outcome = dispatch(RequestBody::StatementCreate(request), c, &fix.ctx)
-        .await
-        .expect("statement_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::StatementCreate(StatementCreateResponse { statement_id, .. }) => statement_id,
-        other => panic!("expected StatementCreate, got {other:?}"),
-    }
+    let predicate = predicate_intern_or_get(
+        txn,
+        DeclScope::base(published_space::NAMESPACE_NAME),
+        predicate,
+        1,
+        1,
+    )
+    .unwrap();
+    statement_create(
+        txn,
+        scope,
+        SessionId::DEFAULT,
+        &Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(EntityId::from_bytes(subject)),
+            predicate,
+            StatementObject::Value(StatementValue::Text(value.into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.95,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1,
+            1,
+        ),
+        1,
+    )
+    .unwrap()
+    .to_bytes()
 }
 
-async fn create_relation(
-    fix: &Fixture,
-    c: RequestCaller,
-    req: u32,
+fn seed_relation(
+    txn: &redb::WriteTransaction,
+    scope: RowScope,
     from: [u8; 16],
     to: [u8; 16],
-    relation_type: &str,
 ) -> [u8; 16] {
-    let request = RelationCreateRequest {
-        relation_type: relation_type.to_string(),
-        from_entity: from,
-        to_entity: to,
-        properties_blob: Vec::new(),
-        evidence: EvidenceRefWire::Inline(Vec::new()),
-        extractor_id: 0,
-        confidence: 0.95,
-        valid_from_unix_nanos: 0,
-        valid_to_unix_nanos: 0,
-        session_id: 0,
-        request_id: req_id(req),
-        act_as: None,
-    };
-    let outcome = dispatch(RequestBody::RelationCreate(request), c, &fix.ctx)
-        .await
-        .expect("relation_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::RelationCreate(RelationCreateResponse { relation_id }) => relation_id,
-        other => panic!("expected RelationCreate, got {other:?}"),
-    }
+    let relation_type = relation_type_intern_or_get(
+        txn,
+        DeclScope::base(published_space::NAMESPACE_NAME),
+        "knows",
+        1,
+        1,
+    )
+    .unwrap();
+    relation_create(
+        txn,
+        scope,
+        &RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        &Relation::new_root(
+            RelationId::new(),
+            relation_type,
+            EntityId::from_bytes(from),
+            EntityId::from_bytes(to),
+            0.95,
+            Vec::new(),
+            ExtractorId::from(0),
+            1,
+            false,
+        ),
+        1,
+    )
+    .unwrap()
+    .to_bytes()
 }
 
-// --- list one page ---
-
-async fn entity_page(fix: &Fixture, c: RequestCaller, limit: u32, cursor: Vec<u8>) -> Page {
+fn entity_page(fix: &PublishedSpace, c: RequestCaller, limit: u32, cursor: Vec<u8>) -> Page {
     let req = EntityListRequest {
         entity_type_id: 1,
         name_prefix: String::new(),
@@ -215,10 +214,8 @@ async fn entity_page(fix: &Fixture, c: RequestCaller, limit: u32, cursor: Vec<u8
         cursor,
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::EntityList(req), c, &fix.ctx)
-        .await
-        .expect("entity_list dispatch");
-    match single_body(outcome) {
+    let outcome = read(fix, c, RequestBody::EntityList(req)).expect("entity_list read");
+    match outcome {
         ResponseBody::EntityList(EntityListResponseFrame {
             items, next_cursor, ..
         }) => Page {
@@ -229,8 +226,8 @@ async fn entity_page(fix: &Fixture, c: RequestCaller, limit: u32, cursor: Vec<u8
     }
 }
 
-async fn statement_page(
-    fix: &Fixture,
+fn statement_page(
+    fix: &PublishedSpace,
     c: RequestCaller,
     subject: [u8; 16],
     limit: u32,
@@ -249,10 +246,8 @@ async fn statement_page(
         cursor,
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::StatementList(req), c, &fix.ctx)
-        .await
-        .expect("statement_list dispatch");
-    match single_body(outcome) {
+    let outcome = read(fix, c, RequestBody::StatementList(req)).expect("statement_list read");
+    match outcome {
         ResponseBody::StatementList(StatementListResponseFrame {
             items, next_cursor, ..
         }) => Page {
@@ -263,8 +258,8 @@ async fn statement_page(
     }
 }
 
-async fn relation_from_page(
-    fix: &Fixture,
+fn relation_from_page(
+    fix: &PublishedSpace,
     c: RequestCaller,
     from: [u8; 16],
     limit: u32,
@@ -281,10 +276,9 @@ async fn relation_from_page(
         cursor,
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::RelationListFrom(req), c, &fix.ctx)
-        .await
-        .expect("relation_list_from dispatch");
-    match single_body(outcome) {
+    let outcome =
+        read(fix, c, RequestBody::RelationListFrom(req)).expect("relation_list_from read");
+    match outcome {
         ResponseBody::RelationListFrom(RelationListFromResponseFrame {
             items,
             next_cursor,
@@ -297,8 +291,8 @@ async fn relation_from_page(
     }
 }
 
-async fn relation_to_page(
-    fix: &Fixture,
+fn relation_to_page(
+    fix: &PublishedSpace,
     c: RequestCaller,
     to: [u8; 16],
     limit: u32,
@@ -315,10 +309,8 @@ async fn relation_to_page(
         cursor,
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::RelationListTo(req), c, &fix.ctx)
-        .await
-        .expect("relation_list_to dispatch");
-    match single_body(outcome) {
+    let outcome = read(fix, c, RequestBody::RelationListTo(req)).expect("relation_list_to read");
+    match outcome {
         ResponseBody::RelationListTo(RelationListToResponseFrame {
             items, next_cursor, ..
         }) => Page {
@@ -362,282 +354,289 @@ const N: u32 = 7; // 7 rows over a limit of 3 → pages of 3, 3, 1.
 
 #[test]
 fn entity_list_pages_cover_every_row_once() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        fix.intern_namespace("acme");
-        let c = || caller("acme");
+    let fix = build_fixture();
+    let space = fix.space(SPACE);
+    let c = || fix.caller(space, FULL);
+    let scope = RowScope::new(fix.namespace(), space);
+    let db = records(&fix, space);
+    let txn = db.begin_write().unwrap();
 
-        let mut expected = BTreeSet::new();
-        for i in 0..N {
-            let id = create_entity(&fix, c(), i, &format!("Person {i}")).await;
-            expected.insert(id);
+    let mut expected = BTreeSet::new();
+    for i in 0..N {
+        let id = seed_entity(&txn, scope, i, &format!("Person {i}"));
+        expected.insert(id);
+    }
+
+    txn.commit().unwrap();
+    drop(db);
+
+    let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+        let page = entity_page(&fix, c(), LIMIT, cursor);
+        let next = page.next_cursor.clone();
+        pages.push(page.ids);
+        if next.is_empty() {
+            break;
         }
+        cursor = next;
+    }
+    assert_tiles(&pages, LIMIT as usize, &expected);
+    assert!(
+        pages.last().unwrap().len() < LIMIT as usize
+            || pages.len() * (LIMIT as usize) == N as usize,
+        "final page short",
+    );
 
-        let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = entity_page(&fix, c(), LIMIT, cursor).await;
-            let next = page.next_cursor.clone();
-            pages.push(page.ids);
-            if next.is_empty() {
-                break;
-            }
-            cursor = next;
-        }
-        assert_tiles(&pages, LIMIT as usize, &expected);
-        assert!(
-            pages.last().unwrap().len() < LIMIT as usize
-                || pages.len() * (LIMIT as usize) == N as usize,
-            "final page short",
-        );
-
-        // (d) a malformed cursor is rejected, not paniced through.
-        let bad = EntityListRequest {
-            entity_type_id: 1,
-            name_prefix: String::new(),
-            mention_count_min: 0,
-            include_tombstoned: false,
-            include_merged: false,
-            limit: LIMIT,
-            cursor: vec![9, 9, 9],
-            act_as: None,
-        };
-        assert!(dispatch(RequestBody::EntityList(bad), c(), &fix.ctx)
-            .await
-            .is_err());
-    });
+    // (d) A malformed cursor is rejected.
+    let bad = EntityListRequest {
+        entity_type_id: 1,
+        name_prefix: String::new(),
+        mention_count_min: 0,
+        include_tombstoned: false,
+        include_merged: false,
+        limit: LIMIT,
+        cursor: vec![9, 9, 9],
+        act_as: None,
+    };
+    assert!(read(&fix, c(), RequestBody::EntityList(bad)).is_err());
 }
 
 #[test]
 fn statement_list_pages_cover_every_row_once() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        fix.intern_namespace("acme");
-        let c = || caller("acme");
+    let fix = build_fixture();
+    let space = fix.space(SPACE);
+    let c = || fix.caller(space, FULL);
+    let scope = RowScope::new(fix.namespace(), space);
+    let db = records(&fix, space);
+    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
 
-        let subject = create_entity(&fix, c(), 1000, "Subject").await;
-        let mut expected = BTreeSet::new();
-        for i in 0..N {
-            // Distinct predicate per statement so each stays a separate
-            // current Fact (no supersession / consolidation collapse).
-            let id = create_statement(
-                &fix,
-                c(),
-                i,
-                subject,
-                &format!("acme:attr{i}"),
-                &format!("value {i}"),
-            )
-            .await;
-            expected.insert(id);
-        }
-
-        let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = statement_page(&fix, c(), subject, LIMIT, cursor).await;
-            let next = page.next_cursor.clone();
-            pages.push(page.ids);
-            if next.is_empty() {
-                break;
-            }
-            cursor = next;
-        }
-        assert_tiles(&pages, LIMIT as usize, &expected);
-
-        let bad = StatementListRequest {
+    let subject = seed_entity(&txn, scope, 1000, "Subject");
+    let mut expected = BTreeSet::new();
+    for i in 0..N {
+        // Distinct predicate per statement so each stays a separate
+        // current Fact (no supersession / consolidation collapse).
+        let id = seed_statement(
+            &txn,
+            scope,
             subject,
-            predicate: String::new(),
-            kind: 0,
-            min_confidence: 0.0,
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            only_current: true,
-            include_tombstoned: false,
-            limit: LIMIT,
-            cursor: vec![1, 2, 3, 4],
-            act_as: None,
-        };
-        assert!(dispatch(RequestBody::StatementList(bad), c(), &fix.ctx)
-            .await
-            .is_err());
-    });
+            &format!("attr{i}"),
+            &format!("value {i}"),
+        );
+        expected.insert(id);
+    }
+
+    txn.commit().unwrap();
+    drop(db);
+
+    let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+        let page = statement_page(&fix, c(), subject, LIMIT, cursor);
+        let next = page.next_cursor.clone();
+        pages.push(page.ids);
+        if next.is_empty() {
+            break;
+        }
+        cursor = next;
+    }
+    assert_tiles(&pages, LIMIT as usize, &expected);
+
+    let bad = StatementListRequest {
+        subject,
+        predicate: String::new(),
+        kind: 0,
+        min_confidence: 0.0,
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        only_current: true,
+        include_tombstoned: false,
+        limit: LIMIT,
+        cursor: vec![1, 2, 3, 4],
+        act_as: None,
+    };
+    assert!(read(&fix, c(), RequestBody::StatementList(bad)).is_err());
 }
 
-/// Regression: keyset pagination must reach rows past the former
-/// 1000-row in-memory window. The old handler fetched a fixed
-/// `LIST_LIMIT_MAX`-row window from the store and paginated it in memory,
-/// so any row beyond 1000 was unreachable and every page re-fetched +
-/// re-sorted the whole window. Insert > 1000 statements under one subject
-/// and prove every one is emitted, exactly once, across the full walk.
+/// Each of the 1,050 statements under one subject appears exactly once.
 #[test]
 fn statement_list_pages_past_one_thousand() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        fix.intern_namespace("acme");
-        let c = || caller("acme");
+    let fix = build_fixture();
+    let space = fix.space(SPACE);
+    let c = || fix.caller(space, FULL);
+    let scope = RowScope::new(fix.namespace(), space);
+    let db = records(&fix, space);
+    let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
 
-        let subject = create_entity(&fix, c(), 1_000_000, "BigSubject").await;
-        const BIG: u32 = 1050; // strictly past the 1000-row ceiling.
-        let mut expected = BTreeSet::new();
-        for i in 0..BIG {
-            let id = create_statement(
-                &fix,
-                c(),
-                i,
-                subject,
-                &format!("acme:attr{i}"),
-                &format!("value {i}"),
-            )
-            .await;
-            expected.insert(id);
-        }
-        assert_eq!(expected.len(), BIG as usize, "creates must be distinct");
+    let subject = seed_entity(&txn, scope, 1_000_000, "BigSubject");
+    const BIG: u32 = 1050; // strictly past the 1000-row ceiling.
+    let mut expected = BTreeSet::new();
+    for i in 0..BIG {
+        let id = seed_statement(
+            &txn,
+            scope,
+            subject,
+            &format!("attr{i}"),
+            &format!("value {i}"),
+        );
+        expected.insert(id);
+    }
+    assert_eq!(expected.len(), BIG as usize, "creates must be distinct");
 
-        let page_limit: u32 = 250;
-        let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = statement_page(&fix, c(), subject, page_limit, cursor).await;
-            let next = page.next_cursor.clone();
-            pages.push(page.ids);
-            if next.is_empty() {
-                break;
-            }
-            cursor = next;
+    let page_limit: u32 = 250;
+    txn.commit().unwrap();
+    drop(db);
+
+    let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+        let page = statement_page(&fix, c(), subject, page_limit, cursor);
+        let next = page.next_cursor.clone();
+        pages.push(page.ids);
+        if next.is_empty() {
+            break;
         }
-        assert_tiles(&pages, page_limit as usize, &expected);
-        // Must have needed more than four full pages of 250 — i.e. we
-        // genuinely paged past 1000.
-        let total: usize = pages.iter().map(Vec::len).sum();
-        assert_eq!(total, BIG as usize, "every row past 1000 reachable");
-        assert!(pages.len() >= 5, "should span > 1000 rows across pages");
-    });
+        cursor = next;
+    }
+    assert_tiles(&pages, page_limit as usize, &expected);
+    // Must have needed more than four full pages of 250 — i.e. we
+    // genuinely paged past 1000.
+    let total: usize = pages.iter().map(Vec::len).sum();
+    assert_eq!(total, BIG as usize, "every row past 1000 reachable");
+    assert!(pages.len() >= 5, "should span > 1000 rows across pages");
 }
 
 /// Same reachability guarantee for the relation edge-index walk.
 #[test]
 fn relation_list_from_pages_past_one_thousand() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        fix.intern_namespace("acme");
-        let c = || caller("acme");
+    let fix = build_fixture();
+    let space = fix.space(SPACE);
+    let c = || fix.caller(space, FULL);
+    let scope = RowScope::new(fix.namespace(), space);
+    let db = records(&fix, space);
+    let txn = db.begin_write().unwrap();
 
-        let from = create_entity(&fix, c(), 1_000_000, "BigFrom").await;
-        const BIG: u32 = 1050;
-        let mut expected = BTreeSet::new();
-        for i in 0..BIG {
-            let to = create_entity(&fix, c(), 2_000_000 + i, &format!("To {i}")).await;
-            let id = create_relation(&fix, c(), i, from, to, "acme:knows").await;
-            expected.insert(id);
-        }
-        assert_eq!(expected.len(), BIG as usize, "creates must be distinct");
+    let from = seed_entity(&txn, scope, 1_000_000, "BigFrom");
+    const BIG: u32 = 1050;
+    let mut expected = BTreeSet::new();
+    for i in 0..BIG {
+        let to = seed_entity(&txn, scope, 2_000_000 + i, &format!("To {i}"));
+        let id = seed_relation(&txn, scope, from, to);
+        expected.insert(id);
+    }
+    assert_eq!(expected.len(), BIG as usize, "creates must be distinct");
 
-        let page_limit: u32 = 250;
-        let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = relation_from_page(&fix, c(), from, page_limit, cursor).await;
-            let next = page.next_cursor.clone();
-            pages.push(page.ids);
-            if next.is_empty() {
-                break;
-            }
-            cursor = next;
+    let page_limit: u32 = 250;
+    txn.commit().unwrap();
+    drop(db);
+
+    let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+        let page = relation_from_page(&fix, c(), from, page_limit, cursor);
+        let next = page.next_cursor.clone();
+        pages.push(page.ids);
+        if next.is_empty() {
+            break;
         }
-        assert_tiles(&pages, page_limit as usize, &expected);
-        let total: usize = pages.iter().map(Vec::len).sum();
-        assert_eq!(total, BIG as usize, "every relation past 1000 reachable");
-        assert!(pages.len() >= 5, "should span > 1000 rows across pages");
-    });
+        cursor = next;
+    }
+    assert_tiles(&pages, page_limit as usize, &expected);
+    let total: usize = pages.iter().map(Vec::len).sum();
+    assert_eq!(total, BIG as usize, "every relation past 1000 reachable");
+    assert!(pages.len() >= 5, "should span > 1000 rows across pages");
 }
 
 #[test]
 fn relation_list_from_pages_cover_every_row_once() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        fix.intern_namespace("acme");
-        let c = || caller("acme");
+    let fix = build_fixture();
+    let space = fix.space(SPACE);
+    let c = || fix.caller(space, FULL);
+    let scope = RowScope::new(fix.namespace(), space);
+    let db = records(&fix, space);
+    let txn = db.begin_write().unwrap();
 
-        let from = create_entity(&fix, c(), 1000, "From").await;
-        let mut expected = BTreeSet::new();
-        for i in 0..N {
-            let to = create_entity(&fix, c(), 2000 + i, &format!("To {i}")).await;
-            let id = create_relation(&fix, c(), i, from, to, "acme:knows").await;
-            expected.insert(id);
+    let from = seed_entity(&txn, scope, 1000, "From");
+    let mut expected = BTreeSet::new();
+    for i in 0..N {
+        let to = seed_entity(&txn, scope, 2000 + i, &format!("To {i}"));
+        let id = seed_relation(&txn, scope, from, to);
+        expected.insert(id);
+    }
+
+    txn.commit().unwrap();
+    drop(db);
+
+    let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+        let page = relation_from_page(&fix, c(), from, LIMIT, cursor);
+        let next = page.next_cursor.clone();
+        pages.push(page.ids);
+        if next.is_empty() {
+            break;
         }
+        cursor = next;
+    }
+    assert_tiles(&pages, LIMIT as usize, &expected);
 
-        let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = relation_from_page(&fix, c(), from, LIMIT, cursor).await;
-            let next = page.next_cursor.clone();
-            pages.push(page.ids);
-            if next.is_empty() {
-                break;
-            }
-            cursor = next;
-        }
-        assert_tiles(&pages, LIMIT as usize, &expected);
-
-        let bad = RelationListFromRequest {
-            from_entity: from,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: LIMIT,
-            cursor: vec![0xFF; 8],
-            act_as: None,
-        };
-        assert!(dispatch(RequestBody::RelationListFrom(bad), c(), &fix.ctx)
-            .await
-            .is_err());
-    });
+    let bad = RelationListFromRequest {
+        from_entity: from,
+        relation_type_filter: String::new(),
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        include_superseded: false,
+        include_tombstoned: false,
+        limit: LIMIT,
+        cursor: vec![0xFF; 8],
+        act_as: None,
+    };
+    assert!(read(&fix, c(), RequestBody::RelationListFrom(bad)).is_err());
 }
 
 #[test]
 fn relation_list_to_pages_cover_every_row_once() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        fix.intern_namespace("acme");
-        let c = || caller("acme");
+    let fix = build_fixture();
+    let space = fix.space(SPACE);
+    let c = || fix.caller(space, FULL);
+    let scope = RowScope::new(fix.namespace(), space);
+    let db = records(&fix, space);
+    let txn = db.begin_write().unwrap();
 
-        let to = create_entity(&fix, c(), 1000, "To").await;
-        let mut expected = BTreeSet::new();
-        for i in 0..N {
-            let from = create_entity(&fix, c(), 2000 + i, &format!("From {i}")).await;
-            let id = create_relation(&fix, c(), i, from, to, "acme:knows").await;
-            expected.insert(id);
+    let to = seed_entity(&txn, scope, 1000, "To");
+    let mut expected = BTreeSet::new();
+    for i in 0..N {
+        let from = seed_entity(&txn, scope, 2000 + i, &format!("From {i}"));
+        let id = seed_relation(&txn, scope, from, to);
+        expected.insert(id);
+    }
+
+    txn.commit().unwrap();
+    drop(db);
+
+    let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+        let page = relation_to_page(&fix, c(), to, LIMIT, cursor);
+        let next = page.next_cursor.clone();
+        pages.push(page.ids);
+        if next.is_empty() {
+            break;
         }
+        cursor = next;
+    }
+    assert_tiles(&pages, LIMIT as usize, &expected);
 
-        let mut pages: Vec<Vec<[u8; 16]>> = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = relation_to_page(&fix, c(), to, LIMIT, cursor).await;
-            let next = page.next_cursor.clone();
-            pages.push(page.ids);
-            if next.is_empty() {
-                break;
-            }
-            cursor = next;
-        }
-        assert_tiles(&pages, LIMIT as usize, &expected);
-
-        let bad = RelationListToRequest {
-            to_entity: to,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: LIMIT,
-            cursor: vec![7; 40],
-            act_as: None,
-        };
-        assert!(dispatch(RequestBody::RelationListTo(bad), c(), &fix.ctx)
-            .await
-            .is_err());
-    });
+    let bad = RelationListToRequest {
+        to_entity: to,
+        relation_type_filter: String::new(),
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        include_superseded: false,
+        include_tombstoned: false,
+        limit: LIMIT,
+        cursor: vec![7; 40],
+        act_as: None,
+    };
+    assert!(read(&fix, c(), RequestBody::RelationListTo(bad)).is_err());
 }

@@ -19,14 +19,17 @@ use brain_core::{
     StatementKind,
 };
 use brain_core::{StatementObject, SubjectRef};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{
     statement_create, statement_get, statement_list, statement_supersede, StatementListFilter,
 };
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::tables::predicate::PREDICATES_TABLE;
+use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
+use redb::ReadableTable;
 
 fn bench_scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
@@ -59,7 +62,7 @@ fn build_fixture(n: usize) -> Fixture {
     // needs its own interned predicate.
     let related_to: PredicateId = {
         let wtxn = db.write_txn().expect("write_txn");
-        let id = predicate_intern_or_get(&wtxn, "brain", "related_to", 1, now)
+        let id = predicate_intern_or_get(&wtxn, DeclScope::base("brain"), "related_to", 1, now)
             .expect("intern predicate");
         wtxn.commit().expect("commit predicate");
         id
@@ -76,7 +79,7 @@ fn build_fixture(n: usize) -> Fixture {
     // freshly-minted Person, object = another freshly-minted Person.
     let mut seeded = Vec::with_capacity(n);
     {
-        let wtxn = db.write_txn().expect("write_txn");
+        let wtxn = db.statement_write_txn().expect("write_txn");
         for i in 0..n {
             let subj_id = EntityId::new();
             let subj_name = format!("subj_{i}");
@@ -87,8 +90,17 @@ fn build_fixture(n: usize) -> Fixture {
                 normalize_name(&subj_name),
                 now,
             );
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &subj)
-                .expect("subj entity_put");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &subj,
+                Some(FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("subj entity_put");
 
             let obj_id = EntityId::new();
             let obj_name = format!("obj_{i}");
@@ -99,8 +111,17 @@ fn build_fixture(n: usize) -> Fixture {
                 normalize_name(&obj_name),
                 now,
             );
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &obj)
-                .expect("obj entity_put");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &obj,
+                Some(FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("obj entity_put");
 
             let stmt_id = StatementId::new();
             let s = brain_core::Statement::new_root(
@@ -109,6 +130,9 @@ fn build_fixture(n: usize) -> Fixture {
                 SubjectRef::Entity(subj_id),
                 related_to,
                 StatementObject::Entity(obj_id),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
                 0.9,
                 brain_core::EvidenceRef::default(),
                 ExtractorId::from(0),
@@ -155,8 +179,17 @@ fn bench_statement_create_fact(c: &mut Criterion) {
         {
             let name = format!("xfix_{i}");
             let e = Entity::new_active(*id, PERSON, name.clone(), normalize_name(&name), now);
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &e)
-                .expect("entity_put");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &e,
+                Some(FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("entity_put");
         }
         wtxn.commit().expect("commit");
     }
@@ -173,13 +206,16 @@ fn bench_statement_create_fact(c: &mut Criterion) {
                 SubjectRef::Entity(extra_subjects[i]),
                 related_to,
                 StatementObject::Entity(extra_objects[i]),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
                 0.9,
                 brain_core::EvidenceRef::default(),
                 ExtractorId::from(0),
                 now,
                 1,
             );
-            let wtxn = fixture.db.write_txn().expect("write_txn");
+            let wtxn = fixture.db.statement_write_txn().expect("write_txn");
             statement_create(
                 &wtxn,
                 bench_scope(),
@@ -270,13 +306,16 @@ fn bench_statement_supersede(c: &mut Criterion) {
                 SubjectRef::Entity(subj),
                 related_to,
                 StatementObject::Entity(obj),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
                 0.92,
                 brain_core::EvidenceRef::default(),
                 ExtractorId::from(0),
                 now,
                 1,
             );
-            let wtxn = fixture.db.write_txn().expect("write_txn");
+            let wtxn = fixture.db.statement_write_txn().expect("write_txn");
             let written = statement_supersede(
                 &wtxn,
                 bench_scope(),

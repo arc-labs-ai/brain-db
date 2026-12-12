@@ -1,9 +1,9 @@
 //! Model fingerprint computation.
 //!
-//! Every memory's stored fingerprint
-//! depends on this; changing the algorithm orphans every stored vector.
-//! See `crates/brain-metadata/src/tables/model_fingerprint.rs` for the
-//! storage side.
+//! Every memory's stored fingerprint depends on this; changing the
+//! algorithm orphans every stored vector. A shard's arena header
+//! records the one model its vectors were produced by, and the write
+//! and query paths refuse anything else.
 //!
 //! ## Algorithm
 //!
@@ -23,6 +23,9 @@
 //!
 //! Note: `weights_file` is hashed *separately* into 32 bytes (the full
 //! BLAKE3 output), then those 32 bytes are appended to the outer hasher.
+//!
+//! This module also owns [`EmbedRole`], the side of retrieval a vector was
+//! produced for, which the cue cache keys on beside the text.
 
 use std::io::Read;
 use std::path::Path;
@@ -33,7 +36,7 @@ use std::path::Path;
 /// bytes — the full BLAKE3 output, NOT truncated). Caller computes it
 /// via [`blake3_hash_file`] or equivalent.
 ///
-/// `vector_dim` is the model's output dim (= 384 for BGE-small).
+/// `vector_dim` is the engine's stored vector width.
 /// `normalize` is `true` for Brain (we always L2-normalise).
 ///
 /// Returns the 16-byte truncated BLAKE3.
@@ -62,15 +65,74 @@ pub fn compute_fingerprint(
         .expect("invariant: BLAKE3 digest is 32 bytes, so the 16-byte prefix exists")
 }
 
-/// Compute the BLAKE3-truncated-16 of a text string. The cache in
-/// `crate::dispatcher::cache` uses this as its key — 16 bytes are enough
-/// that collision probability at 10⁶ entries is ≈ 10⁻¹⁹.
+/// Compute the model fingerprint of a model served over an API.
+///
+/// A hosted model has no `config.json`, no `tokenizer.json` and no weights
+/// file, so [`compute_fingerprint`]'s inputs do not exist for it. What
+/// identifies it instead is `vector_space`: the name of the space its rows
+/// live in, measured from the rows themselves and recorded by the boot that
+/// bound it. Two endpoints whose rows compare as one space are served under
+/// one name and therefore one fingerprint, so a deployment may move behind a
+/// proxy, or onto a kernel of another precision, without orphaning a vector;
+/// an endpoint answering another space is refused before a dispatcher is
+/// built.
+///
+/// Neither the model id nor the host is hashed on its own. A proxy may expose
+/// the same model under another name, and the same name may be served by
+/// another model, so neither identifies a space; only the rows do.
+///
+/// `vector_dim` and `normalize` carry the same meaning as in
+/// [`compute_fingerprint`]: the stored width, and whether the vector is
+/// L2-normalised before it is stored. A model asked for a different width
+/// answers in a different vector space, so it is a different fingerprint and
+/// an arena bound to the old one refuses it.
+///
+/// `vector_space` is length-prefixed, so no identity hashes the bytes another
+/// one does. The `api:` domain tag keeps this key space separate from the
+/// local one, so no hosted model can collide with a model on disk.
+///
+/// Returns the 16-byte truncated BLAKE3.
 #[must_use]
-pub fn blake3_hash_text(text: &str) -> [u8; 16] {
-    let full = blake3::hash(text.as_bytes());
+pub fn compute_api_fingerprint(vector_space: &str, vector_dim: u32, normalize: bool) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"api:");
+    hasher.update(b"vector_space:");
+    hasher.update(&(vector_space.len() as u64).to_le_bytes());
+    hasher.update(vector_space.as_bytes());
+    hasher.update(b"vector_dim:");
+    hasher.update(&vector_dim.to_le_bytes());
+    hasher.update(b"normalize:");
+    hasher.update(&[u8::from(normalize)]);
+    let full = hasher.finalize();
     full.as_bytes()[..16]
         .try_into()
         .expect("invariant: BLAKE3 digest is 32 bytes, so the 16-byte prefix exists")
+}
+
+/// Which side of asymmetric retrieval a vector was produced for.
+///
+/// A provider may answer the same text differently on each side — a
+/// retrieval prefix in the text, or a request field the text never carries
+/// — so a cached vector belongs to one side and never satisfies the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedRole {
+    /// A stored vector: ENCODE memory text, entity canonical names,
+    /// statement text.
+    Passage,
+    /// A lookup vector: RECALL / PLAN / REASON cues.
+    Query,
+}
+
+impl EmbedRole {
+    /// The byte that separates this role's cue-cache key space from the
+    /// other's.
+    #[must_use]
+    pub const fn key_tag(self) -> u8 {
+        match self {
+            Self::Passage => 0,
+            Self::Query => 1,
+        }
+    }
 }
 
 /// Compute the BLAKE3 of a file by streaming 64 KiB chunks. Avoids
@@ -157,14 +219,88 @@ mod tests {
     }
 
     #[test]
-    fn blake3_hash_text_deterministic_and_16_bytes() {
-        let a = blake3_hash_text("hello");
-        let b = blake3_hash_text("hello");
+    fn an_api_model_and_a_local_model_never_share_a_fingerprint() {
+        // Both hash into 16 bytes an arena header records, and the write path
+        // refuses a vector whose fingerprint is not the one the arena bound.
+        // A local model and a hosted one that collided would let the hosted
+        // one's vectors into an arena built by the local one.
+        let local = compute_fingerprint(b"config", b"tokenizer", &[0x11; 32], 384, true);
+        let api = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true);
+        assert_ne!(local, api);
+    }
+
+    #[test]
+    fn an_api_fingerprint_is_deterministic() {
+        let a = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true);
+        let b = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true);
         assert_eq!(a, b);
-        assert_eq!(a.len(), 16);
-        let c = blake3_hash_text("hellO"); // case sensitive
-        assert_ne!(a, c);
-        let d = blake3_hash_text("");
-        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn an_api_fingerprint_differs_on_dim_change() {
+        // The dimension is what the arena slot, the HNSW graph and the PQ
+        // codebook are built for. A model asked for a different width is a
+        // different model, and its vectors must not be admitted to an arena
+        // bound to the old one.
+        let a = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true);
+        let b = compute_api_fingerprint("openai:text-embedding-3-small:384", 768, true);
+        assert_ne!(a, b);
+    }
+
+    /// Two endpoints whose rows measure into one space are served under one
+    /// name, whatever host serves them and whatever each calls the model.
+    /// This is what lets a deployment move behind a proxy without re-embedding
+    /// every vector it owns.
+    #[test]
+    fn two_endpoints_measured_into_one_space_share_a_fingerprint() {
+        assert_eq!(
+            compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true),
+            compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true),
+        );
+    }
+
+    /// Two endpoints whose rows measure into two spaces are two fingerprints,
+    /// even at the same model name and width: a local engine serving its own
+    /// weights under a borrowed name would otherwise poison the index.
+    #[test]
+    fn an_api_fingerprint_differs_on_vector_space_change() {
+        let a = compute_api_fingerprint("api.openai.com:text-embedding-3-small:384", 384, true);
+        let b = compute_api_fingerprint("localhost:8000:text-embedding-3-small:384", 384, true);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn an_api_fingerprint_differs_on_normalize_change() {
+        let a = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true);
+        let b = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, false);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_vector_space_cannot_be_confused_with_the_fields_around_it() {
+        // An identity is a tagged digest and may contain this function's
+        // own labels. The length it is prefixed with is what keeps it from
+        // spelling the bytes of a different call.
+        assert_ne!(
+            compute_api_fingerprint("avector_dim:", 384, true),
+            compute_api_fingerprint("a", 384, true),
+        );
+    }
+
+    #[test]
+    fn api_fingerprint_known_vector() {
+        // Pins the algorithm's byte ordering. An arena records this value on
+        // first boot and refuses every other one, so a change here orphans
+        // every vector a hosted embedder stored.
+        let fp = compute_api_fingerprint("openai:text-embedding-3-small:384", 384, true);
+        let expected: [u8; 16] = [
+            0x93, 0xbe, 0x5f, 0x52, 0xd5, 0x00, 0xb8, 0x70, 0x58, 0x21, 0x6f, 0xfb, 0x0b, 0x14,
+            0x02, 0xb8,
+        ];
+        assert_eq!(
+            fp, expected,
+            "fingerprint algorithm changed; recompute the expected value and ensure no stored \
+             fingerprints rely on the old algorithm"
+        );
     }
 }

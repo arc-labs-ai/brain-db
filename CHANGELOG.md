@@ -1,5 +1,110 @@
 # Changelog
 
+## [0.4.3](https://github.com/arc-labs-ai/brain-db/compare/v0.4.2...v0.4.3) (2026-11-20)
+
+
+### Features
+
+* added kinds.json for local ([38a0b17](https://github.com/arc-labs-ai/brain-db/commit/38a0b1751a18c4fb876fa16d0ab4cf90c3468e9d))
+* **llm:** admit derivation by the bytes it holds, and price every billed call ([6eae7e0](https://github.com/arc-labs-ai/brain-db/commit/6eae7e0dd99d71d88d05b9b87740f182b65d3309))
+* machine-sized capacity, derivation off the request lane, and a boot that will not lose a write ([4ff427c](https://github.com/arc-labs-ai/brain-db/commit/4ff427c7fa8b68e815bf11ac73ad5f0884a364ea))
+
+
+### Bug Fixes
+
+* boot past a refused replay, and accept both nullable conventions ([7589baa](https://github.com/arc-labs-ai/brain-db/commit/7589baad57cfb972531d8495c980d11c1a65726b))
+* **metadata:** give the id allocators a persistent high-water mark ([f8c779e](https://github.com/arc-labs-ai/brain-db/commit/f8c779e3a7d9cd40a6fa0b063c04112514398932))
+* **ops:** ack the row that exists, bound what a client may send, and name a degraded read ([302d52b](https://github.com/arc-labs-ai/brain-db/commit/302d52b6426c1de35304c489369e64a840fd6ada))
+* **ops:** require a minimum provider-key length before sealing ([6cf45ca](https://github.com/arc-labs-ai/brain-db/commit/6cf45ca6e6bb389903e98f216a837996e1bc83e2))
+* **storage:** stop boot from silently discarding acked writes ([a84f665](https://github.com/arc-labs-ai/brain-db/commit/a84f665b25a53ac2e028632db15ca52cae51d9b7))
+* **tests:** drop the schema argument two call sites still passed ([dbddc2c](https://github.com/arc-labs-ai/brain-db/commit/dbddc2c0697d3fc90421eac7fd10377791dfc6c5))
+* **workers:** keep derivation out of the request lane ([10b3cb7](https://github.com/arc-labs-ai/brain-db/commit/10b3cb7036a753f7fa1148bd10defb4edb74de32))
+
+
+### Refactoring
+
+* **server:** give brain-server a lib target, and derive capacity from the machine ([0fd81fe](https://github.com/arc-labs-ai/brain-db/commit/0fd81fe544c663b5850cc4091d5a84c56f6c257a))
+
+## [0.4.2](https://github.com/arc-labs-ai/brain-db/compare/v0.4.1...v0.4.2) (2026-11-13)
+
+
+### Features
+
+* **entity:** report the entity types a caller can use, with their ids ([17757c9](https://github.com/arc-labs-ai/brain-db/commit/17757c996ba6829fd169dbba233563eb8a9c6d48))
+
+
+### Bug Fixes
+
+* **core:** refuse a server-stamped tombstone reason from a caller ([75f73e9](https://github.com/arc-labs-ai/brain-db/commit/75f73e9b48c6ec807894f80f2dce2bb8b1d71729))
+* **deps:** take the quinn-udp patch for RUSTSEC-2026-0538 ([2f718e0](https://github.com/arc-labs-ai/brain-db/commit/2f718e0ff49bc42096863d83efe4a98755c3ab3a))
+* **extraction:** stop a capitalisation heuristic corrupting names, and keep a named object a thing ([f24f3ea](https://github.com/arc-labs-ai/brain-db/commit/f24f3eacf0790e27f23439a07e0a69e6882f40d0))
+* **extractors:** cover long input with overlapping GLiNER windows ([64cc46c](https://github.com/arc-labs-ai/brain-db/commit/64cc46c2ae4ef34eef4985aba652fd8fd8e7d748))
+* **extractors:** extract entities as their own section, not per statement ([8bd20c9](https://github.com/arc-labs-ai/brain-db/commit/8bd20c97c8cbe3020aa3051fef050ed5898e7045))
+* **extractors:** refuse to coin an entity type the schema cannot declare ([346d340](https://github.com/arc-labs-ai/brain-db/commit/346d340d6918b89aa8c50955c4232dfca8f7445a))
+* **extractors:** resolve the LLM extractor's credential at dispatch ([5f7ffb6](https://github.com/arc-labs-ai/brain-db/commit/5f7ffb617e9f57ed75d866bce8b6daae2e09efcd))
+* **llm:** retry a completion the model rejects over its temperature ([9027da0](https://github.com/arc-labs-ai/brain-db/commit/9027da04339854490af6c889254aeb3c517674d1))
+* **metadata:** skip a replayed record that no longer applies ([1f62931](https://github.com/arc-labs-ai/brain-db/commit/1f62931fe6387ca9eaa5d9caacc54b5ea0c1dcff))
+* **ops:** refuse an edge to itself, and a recall gate outside [0, 1] ([9773863](https://github.com/arc-labs-ai/brain-db/commit/977386391ccb2d499a1efeefa0f666dc7a4cebbe))
+* **ops:** resolve an entity by alias without a type hint ([5be6f3c](https://github.com/arc-labs-ai/brain-db/commit/5be6f3ce575866dd2f7ba61fd4020148f29f2d77))
+* **ops:** stamp the caller's namespace on a vector-direct write ([6aeaf29](https://github.com/arc-labs-ai/brain-db/commit/6aeaf29f6a257e268112c395dfb2fd005487e85a))
+* **planner:** reject text that is only whitespace ([6c94690](https://github.com/arc-labs-ai/brain-db/commit/6c94690197da1614385ef98115cc63a850ee7904))
+* **protocol:** classify a retired relation like a retired statement ([c94d927](https://github.com/arc-labs-ai/brain-db/commit/c94d92748fa0a1ed0ce85c5da273496a0190e760))
+* **protocol:** remove the LLM credential scope selector ([34e2c57](https://github.com/arc-labs-ai/brain-db/commit/34e2c573d8eba1b3e5135c08fcee3539e9a9960f))
+* **workers:** stamp the caller namespace on derived edges, and skip a refused statement on replay ([775a201](https://github.com/arc-labs-ai/brain-db/commit/775a2010809952553acb74520c4845cc9cff5ec5))
+
+## [0.4.1](https://github.com/arc-labs-ai/brain-db/compare/v0.4.0...v0.4.1) (2026-11-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* `[llm] api_key` and the `[llm.broker]` block are removed. A deployment that set either must register a provider credential per namespace instead; there is no migration path, because an operator key and a tenant key are not the same money.
+
+### Features
+
+* give every tenant its own sealed provider key ([#50](https://github.com/arc-labs-ai/brain-db/issues/50)) ([0d77533](https://github.com/arc-labs-ai/brain-db/commit/0d7753334d879f00b6afbeacdf28b111e6820ee1))
+
+
+### Bug Fixes
+
+* **config:** resolve LLM credentials through the per-namespace broker ([5640b9f](https://github.com/arc-labs-ai/brain-db/commit/5640b9f3752d2dee980ff1dc174650cf97c96f18))
+* **storage:** report each reflink failure once, not once per file ([a8d299e](https://github.com/arc-labs-ai/brain-db/commit/a8d299e928a65643c7a5c8182566b550caf8c7d2))
+
+## [0.4.0](https://github.com/arc-labs-ai/brain-db/compare/v0.3.1...v0.4.0) (2026-10-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **protocol:** one shape per id, one name per value
+* **llm:** `[llm] mode` is gone and `[llm.broker]` is required. A config without a broker section no longer starts, and `[llm] api_key` does not substitute for one.
+
+### Features
+
+* **llm:** resolve every namespace's credential through the broker ([4958900](https://github.com/arc-labs-ai/brain-db/commit/4958900625c7e0c733ceaa1d00ea4bdc2f4906ea))
+* **protocol:** let every tenant-scoped request carry act_as ([721a96b](https://github.com/arc-labs-ai/brain-db/commit/721a96b4f292bf3fe1fe1ef358e813b861536954))
+
+
+### Bug Fixes
+
+* **extractor:** let a failed stage say why it failed ([4617234](https://github.com/arc-labs-ai/brain-db/commit/46172343d24d52272f6a51711e15e5849e0d003f))
+* **graph:** export the entities no statement names ([fb0b815](https://github.com/arc-labs-ai/brain-db/commit/fb0b815ed78b03687c71481df7c5fdbb97c26994))
+* **hype:** let a failed stage say why it failed ([49ed8bd](https://github.com/arc-labs-ai/brain-db/commit/49ed8bd48d9cbdff13315f94b7fed167b69e4104))
+* **hype:** size the completion budget for reasoning models, and say so when it is not ([7f9f5e6](https://github.com/arc-labs-ai/brain-db/commit/7f9f5e6f0d2019003d9c270a840218cd1205f3b7))
+* **llm:** let the broker's negative credential gate heal itself ([fe99f0c](https://github.com/arc-labs-ai/brain-db/commit/fe99f0c6f4039aae6f4307889ead5cd361a375c9))
+* **llm:** retry without temperature when a model refuses an explicit one ([c00bf9e](https://github.com/arc-labs-ai/brain-db/commit/c00bf9e4cceac2f6398ef6dc9793d12a7320b425))
+* **llm:** run provider completions on a Tokio runtime, not the shard executor ([8089eb8](https://github.com/arc-labs-ai/brain-db/commit/8089eb83d6c476c0403e10b0526eb09a39058a50))
+* **memory:** refuse an inspect of a forgotten memory ([9987ed8](https://github.com/arc-labs-ai/brain-db/commit/9987ed882c2439645b0a7a1db013bf220c71a135))
+* **memory:** report an absent memory as NotFound, not a success flag ([2be3d7f](https://github.com/arc-labs-ai/brain-db/commit/2be3d7fe4597817359d767e32649a9ab743702e6))
+* **protocol:** one shape per id, one name per value ([17bd159](https://github.com/arc-labs-ai/brain-db/commit/17bd159e1fadfbfb9eaf9390dadb41f7b86c2f77))
+* **schema:** answer a failed drop with its reasons, not an internal error ([68fd372](https://github.com/arc-labs-ai/brain-db/commit/68fd372cebb1b66caefcf49d56943dcbe44adf5e))
+* **schema:** resolve shared entity types when re-validating a narrowed schema ([77b2546](https://github.com/arc-labs-ai/brain-db/commit/77b2546445f9a0c7a9d5a2101a65625d8559d500))
+* **workers:** distinguish a hype stage that failed from one that found nothing ([ffbdd8d](https://github.com/arc-labs-ai/brain-db/commit/ffbdd8d46e2213ba40bbffe65c7ce8b8cc4aea1a))
+
+
+### Refactoring
+
+* **ops:** collapse the wall-clock and the last reach-arounds ([98266d7](https://github.com/arc-labs-ai/brain-db/commit/98266d7fc90e6dd5a23ad7563f4f53b73ebc3a24))
+* **ops:** give the writer downcast its own module ([0df285a](https://github.com/arc-labs-ai/brain-db/commit/0df285a676df06ec5124cd167bdfeeb3566dc9c3))
+
 ## [0.3.1](https://github.com/arc-labs-ai/brain-db/compare/v0.3.0...v0.3.1) (2026-10-21)
 
 

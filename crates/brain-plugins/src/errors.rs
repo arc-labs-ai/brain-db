@@ -1,20 +1,20 @@
 //! Plugin error taxonomy.
 //!
-//! All plugin entry points return [`PluginResult`]. The host translates
-//! errors into structured tracing events and applies the fail-open
-//! pipeline policy — a plugin error never aborts the host pipeline.
+//! All plugin entry points return [`PluginResult`]. The registry
+//! translates an error into a structured tracing event and applies the
+//! fail-open policy — a plugin error never aborts the caller.
 
 use thiserror::Error;
 
 /// Result alias used across the plugin surface.
 pub type PluginResult<T> = std::result::Result<T, PluginError>;
 
-/// All errors a plugin or the host can produce.
+/// All errors a plugin or the registry can produce.
 #[derive(Debug, Error)]
 pub enum PluginError {
     /// Configuration handed to `initialize` is missing required keys or
-    /// has the wrong shape. Returned during registration; the host
-    /// rejects the registration so a malformed plugin never executes.
+    /// has the wrong shape. Returned during registration, which is
+    /// rejected, so a malformed plugin never executes.
     #[error("plugin {plugin_id}: invalid configuration: {message}")]
     InvalidConfig {
         plugin_id: &'static str,
@@ -32,8 +32,8 @@ pub enum PluginError {
     #[error("connector `{id}` is not registered")]
     ConnectorNotFound { id: String },
 
-    /// Plugin panicked inside its body. The host catches the panic so
-    /// the pipeline can continue with un-enriched items; the variant
+    /// Plugin panicked inside its body. The registry catches the panic
+    /// so the caller can continue with un-enriched items; the variant
     /// carries the panic message for the audit row.
     #[error("plugin {plugin_id} panicked: {message}")]
     Panicked {
@@ -42,8 +42,8 @@ pub enum PluginError {
     },
 
     /// Plugin reported a logical failure — e.g. upstream API timeout,
-    /// schema mismatch, configured budget exhausted. The host logs and
-    /// (for enrichers) continues with un-enriched items.
+    /// schema mismatch, configured budget exhausted. The registry logs
+    /// it and, for enrichers, continues with un-enriched items.
     #[error("plugin {plugin_id} failed: {message}")]
     Failed {
         plugin_id: &'static str,

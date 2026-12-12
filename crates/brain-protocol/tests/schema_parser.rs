@@ -6,7 +6,8 @@
 
 use brain_protocol::schema::{
     parse_schema, AttrType, CardinalityAst, ExtractorField, ExtractorKindAst, ExtractorTarget,
-    LiteralValue, ObjectTypeDecl, ParseError, SchemaItem, StatementKindAst, TriggerExpr,
+    HierarchyTierAst, LiteralValue, ObjectTypeDecl, ParseError, SchemaItem, StatementKindAst,
+    TriggerExpr,
 };
 
 const FULL_SCHEMA: &str = r#"
@@ -347,4 +348,136 @@ fn syntax_error_reports_position() {
         }
         other => panic!("expected Syntax error, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// §6a / §6b — the two declared inputs the resolution ladder reads.
+// ---------------------------------------------------------------------------
+
+/// `volatile` is parsed from the declaration and never inferred. A predicate
+/// that declares `stateful: true` without `volatile` stays non-volatile:
+/// deriving volatility from supersession behaviour would let a later claim
+/// retire a fact that cannot change.
+#[test]
+fn volatile_is_declared_and_never_derived_from_stateful() {
+    let src = "namespace acme\n\
+               define predicate lives_in { kind: Fact object: Any volatile: true }\n\
+               define predicate born_in { kind: Fact object: Any stateful: true }\n\
+               define predicate role { kind: Fact object: Any }\n";
+    let schema = parse_schema(src).expect("parses");
+    let p = |name: &str| {
+        schema
+            .items
+            .iter()
+            .find_map(|i| match i {
+                SchemaItem::Predicate(p) if p.name == name => Some(p),
+                _ => None,
+            })
+            .expect("predicate present")
+    };
+    assert!(p("lives_in").volatile);
+    assert!(
+        !p("born_in").volatile,
+        "a stateful predicate must not become volatile by inference"
+    );
+    assert!(p("born_in").resolved_stateful());
+    assert!(!p("role").volatile, "the default is false");
+}
+
+/// `hierarchy` carries the tier it is declared at, and `false` is the
+/// explicit spelling of "not a hierarchy".
+#[test]
+fn hierarchy_carries_its_declared_tier() {
+    let src = "namespace acme\n\
+               define entity_type Place { }\n\
+               define relation_type within { from: Place to: Place cardinality: many-to-one hierarchy: curated }\n\
+               define relation_type near { from: Place to: Place cardinality: many-to-many hierarchy: false }\n\
+               define relation_type touches { from: Place to: Place cardinality: many-to-many }\n";
+    let schema = parse_schema(src).expect("parses");
+    let r = |name: &str| {
+        schema
+            .items
+            .iter()
+            .find_map(|i| match i {
+                SchemaItem::RelationType(r) if r.name == name => Some(r),
+                _ => None,
+            })
+            .expect("relation type present")
+    };
+    assert_eq!(r("within").hierarchy, Some(HierarchyTierAst::Curated));
+    assert_eq!(r("near").hierarchy, None);
+    assert_eq!(r("touches").hierarchy, None);
+}
+
+const MAX_NESTING_DEPTH: usize = 64;
+
+fn assert_json_depth_error(field: &str, open: char, suffix: &str) {
+    let prefix = format!("namespace t\ndefine extractor x {{ {field}");
+    let column = prefix.rsplit_once('\n').unwrap().1.len() + MAX_NESTING_DEPTH - 1;
+    for nested in [MAX_NESTING_DEPTH - 1, 2 * MAX_NESTING_DEPTH] {
+        let brackets = open.to_string().repeat(nested);
+        let src = format!("{prefix}{brackets}{suffix}");
+        match parse_schema(&src).unwrap_err() {
+            ParseError::Syntax { line, col, message } => {
+                assert_eq!((line, col), (2, column));
+                assert_eq!(
+                    message,
+                    format!("bracket nesting depth exceeds maximum of {MAX_NESTING_DEPTH}")
+                );
+            }
+            other => panic!("expected Syntax depth error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_hash() {
+    assert_json_depth_error("kind: llmschema: {#", '{', "");
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_slash() {
+    assert_json_depth_error("examples: [/", '[', "/]}");
+    assert_json_depth_error("examples: [/", '[', "");
+}
+
+#[test]
+fn json_depth_guard_counts_brackets_after_consecutive_quotes() {
+    assert_json_depth_error("schema: {\"\"\"\"", '[', "\"\"\"}");
+}
+
+#[test]
+fn json_nesting_at_the_limit_parses() {
+    let depth = MAX_NESTING_DEPTH - 2;
+    let open = "[".repeat(depth);
+    let close = "]".repeat(depth);
+    let brackets_in_string = "[{".repeat(MAX_NESTING_DEPTH);
+    let src = format!(
+        r##"namespace t
+define extractor x {{
+    kind: llm
+    target: entity Person
+    schema # before colon
+    : # before body
+    {{"value": {open}"\"#/{brackets_in_string}"{close}}}
+}}"##
+    );
+    assert_eq!(parse_schema(&src).unwrap().items.len(), 1);
+}
+
+#[test]
+fn dsl_regex_and_heredoc_remain_opaque_after_json() {
+    let brackets = "[{(".repeat(MAX_NESTING_DEPTH);
+    let regex = r"\[\{\(".repeat(MAX_NESTING_DEPTH);
+    let src = format!(
+        r#"namespace t
+define extractor x {{
+    kind: llm
+    target: entity Person
+    examples: [{{}}]
+    patterns [ /{regex}/ ]
+    prompt: """{brackets}"""
+}}"#
+    );
+    assert_eq!(parse_schema(&src).unwrap().items.len(), 1);
 }

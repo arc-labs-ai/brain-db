@@ -116,6 +116,17 @@ pub struct PredicateDef {
     /// natural semantics unless the schema author overrides them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stateful: Option<bool>,
+    /// The predicate's value legitimately changes over time, so a later
+    /// `valid_from` supersedes the earlier claim rather than contesting it.
+    ///
+    /// Defaults to `false`, and the default is not derived from any other
+    /// field: an undeclared predicate yields a contested conflict, never a
+    /// silent adoption of whichever claim arrived last. `stateful` is a
+    /// different question — it decides whether a new claim retires the prior
+    /// one on write — and a stateful predicate whose value cannot change
+    /// ("was born in") must stay non-volatile.
+    #[serde(default)]
+    pub volatile: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Explicit time-to-live for statements of this predicate. When set, a
@@ -261,10 +272,52 @@ pub struct RelationTypeDef {
     pub cardinality: CardinalityAst,
     #[serde(default)]
     pub symmetric: bool,
+    /// Declares this relation type a refinement hierarchy, at the trust tier
+    /// the declaration carries. An edge `A → B` of a hierarchy type means A is
+    /// finer than B, and that is what the refinement walk reads.
+    ///
+    /// `None` means the type is an ordinary edge and refines nothing. A
+    /// declared tier below `Asserted` is refused: a hierarchy edge changes how
+    /// truth resolves for the whole namespace, so an end user's observation
+    /// must not be able to alter contradiction semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hierarchy: Option<HierarchyTierAst>,
     #[serde(default)]
     pub properties: Vec<AttributeDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// The trust tier a hierarchy declaration is made at, as named in the DSL.
+/// Mirrors `brain_core::TrustTier`; only `Asserted` and `Curated` are legal
+/// on a hierarchy, and the lower two exist so the refusal can name the tier
+/// the author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HierarchyTierAst {
+    Reported,
+    Observed,
+    Asserted,
+    Curated,
+}
+
+impl HierarchyTierAst {
+    /// Whether this tier may declare a hierarchy. Only `Asserted` and
+    /// `Curated` may.
+    #[must_use]
+    pub fn admits_hierarchy(self) -> bool {
+        matches!(self, Self::Asserted | Self::Curated)
+    }
+
+    /// The DSL spelling, for rendering and for error messages.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reported => "reported",
+            Self::Observed => "observed",
+            Self::Asserted => "asserted",
+            Self::Curated => "curated",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -470,6 +523,7 @@ mod tests {
                         value_type: AttrType::Text,
                     },
                     stateful: None,
+                    volatile: false,
                     description: None,
                     retention: None,
                 }),
@@ -481,6 +535,7 @@ mod tests {
                         value_type: AttrType::Text,
                     },
                     stateful: None,
+                    volatile: false,
                     description: None,
                     retention: None,
                 }),
@@ -490,6 +545,7 @@ mod tests {
                     to_type: "Person".into(),
                     cardinality: CardinalityAst::ManyToOne,
                     symmetric: false,
+                    hierarchy: None,
                     properties: vec![],
                     description: None,
                 }),

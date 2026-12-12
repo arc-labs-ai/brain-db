@@ -1,5 +1,7 @@
 //! LexicalRetriever criterion benches.
 //!
+//! The lexical index is per namespace.
+//!
 //! Three benches:
 //!
 //! 1. Memory scope, single-term query (target p50 10 ms).
@@ -17,41 +19,86 @@
 //! cargo bench -p brain-index --bench lexical_retrieve -- --quick
 //! ```
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use brain_core::StatementKind;
 use brain_core::{MemoryId, MemoryKind, SpaceId, StatementId};
 use brain_index::{
-    LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
-    TantivyLexicalRetriever, TantivyShard,
+    LexicalDirs, LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever,
+    LexicalRetrieverConfig, LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever,
+    WriterPermits, DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
 };
 use criterion::{black_box, criterion_group, Criterion};
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
 
 const CORPUS: usize = 10_000;
+const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
+fn home() -> SpaceId {
+    SpaceId::from([1u8; 16])
+}
+
+fn home_address() -> SpaceAddress {
+    SpaceAddress::new(NS, home())
+}
+
+#[derive(Debug)]
+struct TestDirs {
+    root: PathBuf,
+}
+
+impl LexicalDirs for TestDirs {
+    fn dir(
+        &self,
+        space: SpaceAddress,
+        scope: LexicalScope,
+    ) -> Result<PathBuf, brain_index::LexicalOpenError> {
+        let leaf = match scope {
+            LexicalScope::MemoryText => "memory-text",
+            LexicalScope::StatementText => "statement-text",
+        };
+        Ok(self
+            .root
+            .join(space.namespace().raw().to_string())
+            .join(space.space().0.to_string())
+            .join(leaf))
+    }
+}
+
+fn registry(root: &Path) -> Arc<LexicalIndexes> {
+    Arc::new(LexicalIndexes::new(
+        Arc::new(TestDirs {
+            root: root.to_path_buf(),
+        }),
+        // Above the spaces this bench touches, so no index is ever closed
+        // and reopened mid-run: a reopen hands the retriever fresh readers and
+        // shows up as a latency step the bench itself caused.
+        DEFAULT_RESIDENT_SPACES,
+        WriterPermits::new(DEFAULT_WRITER_PERMITS),
+    ))
+}
 
 // ---------------------------------------------------------------------------
 // Corpus builders. Reused across bench groups so setup is amortised.
 // ---------------------------------------------------------------------------
 
-fn build_memory_corpus() -> (TempDir, Arc<TantivyShard>) {
+fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let dir = TempDir::new().expect("tempdir");
-    let startup = TantivyShard::open(dir.path()).expect("open");
-    let shard = startup.shard;
-    let schema = shard.memory_text.index.schema();
+    let indexes = registry(dir.path());
+    let lexical = indexes.get(home_address()).expect("open");
+    let schema = lexical.memory_text.index.schema();
     let mem_id = schema.get_field("memory_id").unwrap();
     let text = schema.get_field("text").unwrap();
-    let space = schema.get_field("space_id").unwrap();
     let kind = schema.get_field("kind").unwrap();
     let created = schema.get_field("created_at").unwrap();
 
-    let mut writer = shard
+    let mut writer = lexical
         .memory_text
         .index
         .writer_with_num_threads(1, 200_000_000)
         .expect("writer");
-    let space_bytes: [u8; 16] = SpaceId::new().into();
 
     for i in 0..CORPUS {
         let mut doc = TantivyDocument::default();
@@ -64,20 +111,19 @@ fn build_memory_corpus() -> (TempDir, Arc<TantivyShard>) {
             i
         );
         doc.add_text(text, &body);
-        doc.add_bytes(space, &space_bytes);
         doc.add_u64(kind, 0);
         doc.add_u64(created, (i as u64) * 1000);
         writer.add_document(doc).expect("add");
     }
     writer.commit().expect("commit");
-    (dir, shard)
+    (dir, indexes, lexical)
 }
 
-fn build_statement_corpus() -> (TempDir, Arc<TantivyShard>) {
+fn build_statement_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let dir = TempDir::new().expect("tempdir");
-    let startup = TantivyShard::open(dir.path()).expect("open");
-    let shard = startup.shard;
-    let schema = shard.statements.index.schema();
+    let indexes = registry(dir.path());
+    let lexical = indexes.get(home_address()).expect("open");
+    let schema = lexical.statements.index.schema();
     let stmt_id = schema.get_field("statement_id").unwrap();
     let subj = schema.get_field("subject_name").unwrap();
     let pred_name = schema.get_field("predicate_name").unwrap();
@@ -87,7 +133,7 @@ fn build_statement_corpus() -> (TempDir, Arc<TantivyShard>) {
     let bucket = schema.get_field("confidence_bucket").unwrap();
     let extracted = schema.get_field("extracted_at").unwrap();
 
-    let mut writer = shard
+    let mut writer = lexical
         .statements
         .index
         .writer_with_num_threads(1, 200_000_000)
@@ -111,7 +157,7 @@ fn build_statement_corpus() -> (TempDir, Arc<TantivyShard>) {
         writer.add_document(doc).expect("add");
     }
     writer.commit().expect("commit");
-    (dir, shard)
+    (dir, indexes, lexical)
 }
 
 // ---------------------------------------------------------------------------
@@ -119,8 +165,8 @@ fn build_statement_corpus() -> (TempDir, Arc<TantivyShard>) {
 // ---------------------------------------------------------------------------
 
 fn bench_memory_single_term(c: &mut Criterion) {
-    let (_dir, shard) = build_memory_corpus();
-    let retriever = TantivyLexicalRetriever::new(shard).expect("retriever");
+    let (_dir, indexes, _lexical) = build_memory_corpus();
+    let retriever = TantivyLexicalRetriever::new(indexes);
     let query = LexicalQuery {
         terms: vec!["quick".into()],
         ..Default::default()
@@ -130,7 +176,13 @@ fn bench_memory_single_term(c: &mut Criterion) {
     c.bench_function("lexical memory single-term @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(black_box(&query), LexicalScope::MemoryText, &config)
+                .retrieve(
+                    NS,
+                    &[home()],
+                    black_box(&query),
+                    LexicalScope::MemoryText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });
@@ -138,8 +190,8 @@ fn bench_memory_single_term(c: &mut Criterion) {
 }
 
 fn bench_memory_multi_term_filter(c: &mut Criterion) {
-    let (_dir, shard) = build_memory_corpus();
-    let retriever = TantivyLexicalRetriever::new(shard).expect("retriever");
+    let (_dir, indexes, _lexical) = build_memory_corpus();
+    let retriever = TantivyLexicalRetriever::new(indexes);
     let query = LexicalQuery {
         terms: vec!["quick".into(), "brown".into()],
         filters: LexicalFilters {
@@ -154,7 +206,13 @@ fn bench_memory_multi_term_filter(c: &mut Criterion) {
     c.bench_function("lexical memory multi-term + filter @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(black_box(&query), LexicalScope::MemoryText, &config)
+                .retrieve(
+                    NS,
+                    &[home()],
+                    black_box(&query),
+                    LexicalScope::MemoryText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });
@@ -162,8 +220,8 @@ fn bench_memory_multi_term_filter(c: &mut Criterion) {
 }
 
 fn bench_statement_single_term(c: &mut Criterion) {
-    let (_dir, shard) = build_statement_corpus();
-    let retriever = TantivyLexicalRetriever::new(shard).expect("retriever");
+    let (_dir, indexes, _lexical) = build_statement_corpus();
+    let retriever = TantivyLexicalRetriever::new(indexes);
     let query = LexicalQuery {
         terms: vec!["paris".into()],
         ..Default::default()
@@ -173,7 +231,13 @@ fn bench_statement_single_term(c: &mut Criterion) {
     c.bench_function("lexical statement single-term @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(black_box(&query), LexicalScope::StatementText, &config)
+                .retrieve(
+                    NS,
+                    &[home()],
+                    black_box(&query),
+                    LexicalScope::StatementText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });

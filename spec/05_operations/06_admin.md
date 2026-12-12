@@ -12,66 +12,109 @@ Admin operations are:
 
 They're separate from cognitive primitives because their failure modes, latency, and access patterns are different.
 
+**They are also on a different plane.** Admin is an HTTP listener on its own
+port (`[server] admin_addr`), gated by a bearer admin token (`[admin] token`,
+or `BRAIN__ADMIN__TOKEN` from the environment — prefer the environment for a
+production secret) — not a family of wire opcodes.
+
+The substrate admin opcode ranges are retired and reserved. Frames carrying
+them return `BadOpcode` and leave the connection open. See
+[03 Opcodes](../04_wire_protocol/03_opcodes.md) §3.
+
+**Four** `ADMIN_*` opcodes are genuine per-shard wire ops and are dispatched —
+the typed-graph admin range: `ADMIN_LIST_MERGE_PROPOSALS` (0x0170),
+`ADMIN_APPROVE_MERGE` (0x0171), `ADMIN_REJECT_MERGE` (0x0172) and
+`ADMIN_LIST_PENDING_CONTRADICTIONS` (0x0178). Each acts on reconciliation state
+a shard itself owns — the merge-review queue and the contradiction audit —
+rather than on the deployment, which is why they answer inline rather than on
+this listener. The merge-review trio is scoped to the caller's
+`(namespace, space)`. Body schemas are in
+[`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md)
+§"Admin frames".
+
+Where a heading in this section reads `ADMIN_SOMETHING`, the route beneath it is
+what exists.
+
 ## 2. The catalog
 
-| Operation | Purpose |
+The admin plane, as it is routed today. `?shard=N` selects a shard where the
+operation is per-shard; most listings fan out across shards.
+
+| Route | Purpose |
 |---|---|
-| ADMIN_STATS | Get per-shard or per-agent statistics |
-| ADMIN_SNAPSHOT_CREATE | Create a point-in-time backup |
-| ADMIN_SNAPSHOT_RESTORE | Restore from a snapshot |
-| ADMIN_SNAPSHOT_LIST | List available snapshots |
-| ADMIN_SNAPSHOT_DELETE | Remove a snapshot |
-| ADMIN_REBUILD_ANN | Trigger immediate HNSW rebuild |
-| ADMIN_RECOVER_METADATA | Rebuild metadata from WAL |
-| ADMIN_CONTEXT_CREATE | Create a context with explicit settings |
-| ADMIN_CONTEXT_DELETE | Delete a context (and its memories) |
-| ADMIN_CONTEXT_RENAME | Rename a context |
-| ADMIN_AGENT_CREATE | Create an agent |
-| ADMIN_AGENT_DELETE | Delete all data for an agent |
-| ADMIN_AGENT_QUOTA_SET | Set per-agent quotas |
-| ADMIN_RESTORE_FORGOTTEN | Undo a soft-FORGET within grace |
-| ADMIN_EXPLAIN_PLAN | Get the planner's plan for a request |
-| ADMIN_HEALTH_CHECK | Detailed health report |
-| ADMIN_FLUSH_CACHES | Drop in-memory caches (for testing) |
-| ADMIN_PROMOTE_TO_CONSOLIDATED | Promote a Semantic memory to Consolidated |
+| `GET /healthz` | Liveness — is the admin accept loop running |
+| `GET /readyz` | Readiness — at least one shard, and every shard's executor still draining |
+| `GET /metrics` | Prometheus exposition for the whole process |
+| `GET /v1/diagnostics/debug-snapshot?shard=N` | Point-in-time per-shard runtime state |
+| `POST /v1/diagnostics/profile` | On-demand profile capture |
+| `POST /v1/snapshots` | Take a snapshot |
+| `GET /v1/snapshots` | List snapshots across shards |
+| `POST /v1/snapshots/{id}/restore` | Restore a shard from a snapshot (destructive) |
+| `DELETE /v1/snapshots/{id}` | Delete a snapshot |
+| `POST /v1/rebuild-ann` | Rebuild the memory HNSW |
+| `POST /v1/rebuild?index=<target>` | Rebuild a named derived index |
+| `POST /v1/extract/backfill` | Re-enqueue memories through the extractor tiers |
+| `POST /v1/backfill` / `GET /v1/backfill` / `DELETE /v1/backfill/{id}` | Submit, poll and cancel a backfill run |
+| `GET /v1/workers` | Worker inventory and state |
+| `POST /v1/workers/{name}/{stop\|start\|run-now}` | Pause, resume or trigger one worker |
+| `GET /v1/bounds` | Startup sizing and fixed store limits |
+| `GET /v1/config` | Whole config or a subtree (`?key=a.b.c`) |
+| `POST /v1/config/reload` | Re-read the file; apply the live-safe subset, report the rest as `requires_restart` |
+| `POST /v1/config?key=…&value=…` | Set the one runtime-settable key |
+| `GET /v1/audit` / `GET /v1/audit/export` | Extraction and resolution audit rows, paginated or bulk |
+| `GET /v1/schema/review` | Predicate review queue — names the corpus coined that no schema declared |
+| `POST /v1/api-keys` / `GET /v1/api-keys` / `DELETE /v1/api-keys/{id}` | Mint, list and revoke scope-bound API keys |
+| `POST /v1/memories/{id}/restore?namespace=…` | Undo a soft FORGET within grace |
+| `GET /v1/shards` / `POST /v1/shards` / `DELETE /v1/shards/{id}` | List, create and delete shards |
 
-## 3. ADMIN_STATS
+Specified in this section and **not built**:
 
-```
-ADMIN_STATS(scope, scope_id?) → StatsResponse
-```
+| Named here | Status |
+|---|---|
+| `ADMIN_RECOVER_METADATA` | No route, no opcode. Metadata is rebuilt only by WAL replay at boot |
+| `ADMIN_CONTEXT_RENAME` | Nothing renames a session or a space, on either plane |
+| `ADMIN_AGENT_QUOTA_SET` | No quota surface on the admin plane |
+| `ADMIN_FLUSH_CACHES` | No route; caches are dropped by restarting |
+| `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route or opcode |
+| `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
+| Per-space statistics and space routes | The admin plane registers no `/v1/spaces` route; `GET` and `DELETE` answer 404. Spaces are managed on the data plane (§9) |
+| Moving memories, reclassifying memories, and listing tombstones | No operator routes. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
+| Token inspection and embedding migration | No operator routes. See [07.06 Migration](../07_embedding/06_migration.md) |
 
-Where scope is one of:
+## 3. Statistics — `GET /metrics` and the debug snapshot
 
-- `Substrate`: global stats for the running substrate.
-- `Shard`: per-shard stats (requires shard_id).
-- `Agent`: per-agent stats.
-- `Context`: per-context stats.
-
-Returns:
-
-```rust
-struct StatsResponse {
-    timestamp: u64,
-    counts: BTreeMap<String, u64>,
-    latencies: BTreeMap<String, LatencyHistogram>,
-    storage: StorageStats,
-    indexes: IndexStats,
-}
-```
-
-Counts include: memory_count, edge_count, encodes_per_min, recalls_per_min, etc.
-
-Latencies include: p50, p99 for each operation.
-
-Storage: arena size, WAL size, metadata size, tombstone ratio.
-
-Indexes: HNSW size, recall estimate, last rebuild.
-
-## 4. ADMIN_SNAPSHOT_CREATE
+There is no single stats call and no `StatsResponse`. Two surfaces, split by
+what they are good at:
 
 ```
-ADMIN_SNAPSHOT_CREATE(shard_id, name?) → SnapshotResponse
+GET /metrics                                  → Prometheus exposition
+GET /v1/diagnostics/debug-snapshot?shard=N    → per-shard runtime state
+```
+
+`/metrics` carries the counts and latency histograms — per-operation
+request families, storage and WAL gauges, HNSW gauges, worker counters, the
+derivation backlog and admission families. It is the only surface with
+history, because a scrape interval is what makes a rate. The catalog of
+families is [17.01 Signals](../17_observability/01_signals.md); families that
+are declared but not yet emitted are marked there and in
+[17.03 Alerts](../17_observability/03_alerts.md).
+
+The debug snapshot is a point-in-time structure for one shard, and v1
+populates four fields: `workers` (the scheduler snapshot), `pending_requests`
+(the shard's dispatch-queue depth), `derivation_queue` (the extraction
+backlog), and `in_memory_state_summary` (HNSW plus storage stats).
+`pending_requests` and `derivation_queue` are deliberately separate: the first
+is requests waiting milliseconds for the executor, the second is memories
+waiting minutes to hours to become graph, and summing them hides both.
+`active_tasks` and `recent_errors` are specified and not populated.
+
+**Scopes.** Per-shard works, through `?shard=N`. There is no per-space or
+per-session stats surface.
+
+## 4. Snapshot create — `POST /v1/snapshots`
+
+```
+POST /v1/snapshots[?shard=N]
 ```
 
 Creates a coherent backup of the shard:
@@ -85,23 +128,10 @@ The snapshot is hosted in a snapshots directory, with a stable name. It can be c
 
 Detailed in [08.06 Snapshots](../08_storage/06_snapshots.md).
 
-Returns:
-
-```rust
-struct SnapshotResponse {
-    snapshot_id: SnapshotId,
-    name: String,
-    lsn: u64,
-    created_at: u64,
-    size_bytes: u64,
-    location: String,
-}
-```
-
-## 5. ADMIN_SNAPSHOT_RESTORE
+## 5. Snapshot restore — `POST /v1/snapshots/{id}/restore`
 
 ```
-ADMIN_SNAPSHOT_RESTORE(shard_id, snapshot_id) → RestoreResponse
+POST /v1/snapshots/<id>/restore[?shard=N]
 ```
 
 Restores a shard from a snapshot:
@@ -115,83 +145,125 @@ This is destructive — the shard's current state is lost. The snapshot becomes 
 
 For DR scenarios where the current shard is corrupted, this is the path back.
 
-## 6. ADMIN_SNAPSHOT_LIST and DELETE
+## 6. Snapshot list and delete
 
 ```
-ADMIN_SNAPSHOT_LIST(shard_id) → Vec<SnapshotInfo>
-ADMIN_SNAPSHOT_DELETE(snapshot_id) → ()
+GET    /v1/snapshots                  → every shard's snapshots
+DELETE /v1/snapshots/<id>[?shard=N]
 ```
 
-List shows all snapshots for a shard. Delete removes one (frees the underlying files via reference counting).
+The listing fans out across shards. Delete removes one (frees the underlying
+files via reference counting). All four snapshot routes share one
+prefix-registered entry point that dispatches on `(method, path)`.
 
-## 7. ADMIN_REBUILD_ANN
+## 7. Index rebuild — `POST /v1/rebuild-ann` and `POST /v1/rebuild`
 
 ```
-ADMIN_REBUILD_ANN(shard_id) → RebuildResponse
+POST /v1/rebuild-ann[?shard=N]            → 201 {"entries":N,"elapsed_ms":N,"shard":N}
+POST /v1/rebuild?index=<target>[&shard=N] → 201 {"index":"…","entries":N,"elapsed_ms":N,"shard":N}
 ```
 
-Triggers an immediate HNSW rebuild on the shard. The rebuild runs in the background:
+Two routes, one job. `/v1/rebuild-ann` rebuilds the memory HNSW and names it
+in the path; `/v1/rebuild` takes the index to rebuild as `?index=<target>` and
+reaches the same machinery. `/v1/rebuild-ann` is exactly
+`/v1/rebuild?index=<the memory HNSW>` with the target implied.
 
-```rust
-struct RebuildResponse {
-    rebuild_id: u64,
-    started_at: u64,
-    estimated_duration_sec: u32,
-}
-```
+**The call is synchronous**, and the response reports what it did — the entry
+count and the elapsed milliseconds. There is no rebuild id and nothing to
+poll: a caller that returns from this route is a caller whose rebuild has
+finished.
 
-The client can poll status via `ADMIN_STATS`.
+Both routes default to shard 0 when `shard` is omitted. Named rebuilds take
+`memory_hnsw`, `entity_hnsw`, `all`, `tantivy_memory` or `tantivy_statement`.
+Unknown targets, including `hype_hnsw` and `statement_question_hnsw`, return
+HTTP 400 with an `application/problem+json` response whose detail is
+`unknown index: expected one of memory_hnsw, entity_hnsw, all, tantivy_memory, tantivy_statement`
+(`crates/brain-server/src/admin/handlers/rebuild.rs:81-120`).
 
 Use cases:
 - After bulk deletions, when tombstone ratio is high.
 - Before benchmarks, for fresh graph quality.
 - For debugging ANN issues.
 
-## 8. ADMIN_RECOVER_METADATA
+## 8. Metadata recovery — not an operation
+
+**Not built, on either plane.** There is no route and no opcode that rebuilds
+the metadata store on demand.
+
+What exists is the boot path: a shard replays its WAL into the metadata store
+every time it spawns, and refuses to spawn when the log holds damage that
+would lose an acked write. The deliberate repair path for that case is
+`wal::repair`, a library call with a plan-and-token shape, not an admin
+operation. See [18.02 Crash recovery](../18_failure_recovery/02_crash_recovery.md).
+
+A deployment whose metadata is corrupt while its WAL is intact therefore
+restores from a snapshot (§5) or restarts the shard on an intact log; it does
+not call anything.
+
+## 9. Spaces and sessions — data-plane ops
+
+A **space** is the tenant's store; a **session** is the tier below it
+([20. Tenancy](../20_tenancy/00_purpose.md)). Neither is administered by an
+`ADMIN_*` operation: both are first-class wire ops, because an agent creates and
+lists its own sessions.
 
 ```
-ADMIN_RECOVER_METADATA(shard_id) → RecoverResponse
+SPACE_CREATE / SPACE_LIST / SPACE_DELETE          (wire)
+SESSION_CREATE / SESSION_LIST / SESSION_DELETE    (wire)
 ```
 
-Rebuilds the metadata store from the WAL (if the metadata is corrupted but the WAL is intact). Heavy and rarely needed.
+The admin plane registers no `/v1/spaces` route: `GET` and `DELETE` on it answer
+404.
 
-The shard is offline during recovery. For a 1M-memory shard: ~30 sec to a few minutes.
+**Deleting a space is the data-plane op `SPACE_DELETE` (opcode `0x0072`).** It
+takes no space name: it erases the caller's own space, resolved from the API
+key or `act_as`. It needs a data-plane key with the `FORGET` permission and no
+admin secret (`SPACE_CREATE` needs `ENCODE`, `SPACE_LIST` needs `RECALL`). The
+erase is committed through the writer, WAL before ack, and answers
+`{space, existed, memories_forgotten}`, where `existed` is false when the space
+had no registry row to remove. `SPACE_CREATE` refuses to re-create a deleted
+name with `StateConflict`. The apply path reaches no provider credential store,
+so the space's own provider overrides are not purged by `SPACE_DELETE` and stay
+readable until a caller holding that store removes them; the apply logs the
+warning `space delete erased no provider override` when the report shows no
+credential purge. There is no confirmation step and no dry run. Clients: the Python SDK's
+`delete_space(SpaceDeleteRequest(request_id=...))` and brain-edge's
+`DELETE /v1/spaces`.
 
-## 9. ADMIN_CONTEXT_*
+**Nothing renames a space or a session**, on either plane.
 
-```
-ADMIN_CONTEXT_CREATE(agent_id, name, settings) → ContextResponse
-ADMIN_CONTEXT_DELETE(context_id, force?) → DeleteResponse
-ADMIN_CONTEXT_RENAME(context_id, new_name) → RenameResponse
-```
+## 10. Identity — the API-key routes
 
-CREATE: explicit context creation with settings (rather than the implicit creation at first ENCODE).
-
-DELETE: removes a context and (optionally) all its memories. With `force: true`, all memories in the context are FORGOTTEN as part of the delete. Without force, the delete fails if the context has memories.
-
-RENAME: change the context's name. The ContextId is unchanged.
-
-## 10. ADMIN_AGENT_*
-
-```
-ADMIN_AGENT_CREATE(name, settings) → AgentResponse
-ADMIN_AGENT_DELETE(agent_id, mode) → DeleteResponse
-ADMIN_AGENT_QUOTA_SET(agent_id, quotas) → QuotaResponse
-```
-
-CREATE: creates a new agent. Returns the AgentId.
-
-DELETE: removes the agent and all its memories, contexts, edges. Heavy. With `mode: HardDelete`, vectors and texts are zeroed immediately.
-
-QUOTA_SET: configures per-agent limits (max memories, max contexts, max RPS).
-
-## 11. ADMIN_RESTORE_FORGOTTEN
+There is no "agent" object to create. Identity enters Brain as a **key**:
 
 ```
-ADMIN_RESTORE_FORGOTTEN(memory_id) → RestoreResponse
+POST   /v1/api-keys          → mint a key (namespace, permissions, and exactly
+                               one of space / space_id; optional user_id /
+                               org_id audit tags, neither of which is an
+                               identity or authorization field)
+GET    /v1/api-keys          → list
+DELETE /v1/api-keys/{id}     → revoke
 ```
 
-Undoes a Soft FORGET within the grace period. Served on the admin HTTP plane as `POST /v1/memories/{id}/restore`. It un-tombstones the memory (making it searchable again) and replays the forget undo log to reverse the soft cascade: for each dependent statement / relation the cascade touched it re-attaches the stripped evidence, re-adds the reverse-index row, recomputes confidence, and un-tombstones rows still carrying reason `SourceMemoryForgotten`. Replay is idempotent — each consumed undo row is deleted in-txn, so a re-run is a structural no-op. See [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md) (the additive undo log) for the mechanism.
+Minting interns the namespace and binds the space and permissions to the key,
+which is why this route is the bootstrap for everything else (§16). Deleting
+an identity's data is the `SPACE_DELETE` in §9, not a separate operation.
+
+**Quotas are not here.** No admin route sets a per-space memory, session or
+rate limit. Brain enforces no quota of its own; the `quota:` response header
+is populated by the deployment in front of it.
+
+## 11. Undo a soft FORGET — `POST /v1/memories/{id}/restore`
+
+```
+POST /v1/memories/<memory_id>/restore?namespace=<name>
+```
+
+The id is the 128-bit `MemoryId` as a `u128` in the path. The owning namespace
+is named explicitly in the query string, because the admin plane has no API
+key to resolve the `(namespace, space)` pair from.
+
+Undoes a Soft FORGET within the grace period. It un-tombstones the memory (making it searchable again) and replays the forget undo log to reverse the soft cascade: for each dependent statement / relation the cascade touched it re-attaches the stripped evidence, re-adds the reverse-index row, recomputes confidence, and un-tombstones rows still carrying reason `SourceMemoryForgotten`. Replay is idempotent — each consumed undo row is deleted in-txn, so a re-run is a structural no-op. See [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md) (the additive undo log) for the mechanism.
 
 Fails if:
 - The memory was hard-forgotten (no undo log was written — the data is gone).
@@ -199,85 +271,100 @@ Fails if:
 
 This is admin-only because it can resurrect data the agent expected to be gone. Compliance-sensitive.
 
-## 12. ADMIN_EXPLAIN_PLAN
+## 12. Plan inspection — `QUERY_EXPLAIN` and `QUERY_TRACE`
+
+Two **data-plane** opcodes, not an admin operation: `QUERY_EXPLAIN` runs the
+planner without executing and returns the plan; `QUERY_TRACE` returns what an
+executed query actually did. Both are rendered by `brain_planner::explain`.
+
+They are on the data plane because the caller debugging a slow query is the
+caller that issued it, and the plan is scoped to their own request. Useful for
+debugging slow queries — and for seeing which of the two the engine is doing,
+since a plan and a trace disagree exactly where the estimate was wrong.
+
+## 13. Health — `GET /healthz` and `GET /readyz`
+
+Two probes, and the split is the point:
 
 ```
-ADMIN_EXPLAIN_PLAN(request) → PlanResponse
+GET /healthz   → is the admin accept loop running  (liveness)
+GET /readyz    → can this node serve data-plane traffic now  (readiness)
 ```
 
-Runs the planner without executing. Returns the plan for inspection:
+A node is ready **iff** it has at least one shard and every shard's executor
+loop is still draining requests. Both answer with a status, not a report.
 
-```rust
-struct PlanResponse {
-    plan_text: String,        // Human-readable plan
-    estimated_cost_ms: f32,
-    parameters: BTreeMap<String, String>,
-}
-```
+**The per-check report is not built.** Disk space, WAL fsync latency, HNSW
+recall estimate and embedder availability are not rolled up into a
+`HealthResponse` with a `Degraded` middle state; a reader wanting those looks
+at the corresponding metric families, where the HNSW recall estimate is
+itself one of the deferred ones. Per-shard liveness is the only one of the
+five that reaches a probe, through `/readyz`.
 
-Useful for debugging slow queries.
+### 13.1 Startup sizing — `GET /v1/bounds`
 
-## 13. ADMIN_HEALTH_CHECK
+Supply the operator bearer token. A successful request returns HTTP 200 and a
+JSON object with the sizing values resolved at startup. Missing operator
+authorization returns HTTP 401 with a Bearer challenge and an authorization
+problem body.
 
-```
-ADMIN_HEALTH_CHECK() → HealthResponse
-```
+The limits below are JSON numbers. These fields describe fixed limits for the
+life of the process.
 
-Returns:
+| Field | Limit |
+|---|---|
+| `namespace_metadata_cache_bytes_per_store` | Bytes per namespace metadata database |
+| `shard_metadata_cache_bytes_per_store` | Bytes per shard metadata database |
+| `space_records_cache_bytes_per_store` | Bytes per space record database |
+| `space_graph_cache_bytes_per_store` | Bytes per shard space graph cache |
+| `space_publication_cache_bytes_per_store` | Bytes per temporary space publication database |
+| `aids_cache_bytes_per_store` | Bytes per namespace aid database |
+| `credentials_cache_bytes_per_store` | Bytes per namespace LLM credential database |
+| `llm_response_cache_bytes_per_store` | Bytes per shard LLM response database |
+| `api_keys_cache_bytes_per_store` | Bytes per process API key database |
+| `erasure_receipts_cache_bytes_per_store` | Bytes per erasure receipt database during an append |
+| `open_namespace_stores_per_shard` | Resident namespace slots per shard, each covering metadata, aids and credentials |
+| `stats_rebuild_scans_per_shard` | Dedicated stats rebuild scan slots per shard, at least 1 |
+| `stats_rebuild_scan_cache_bytes_per_store` | Bytes of scratch page cache per active stats rebuild scan |
 
-```rust
-struct HealthResponse {
-    overall: HealthStatus,        // Healthy / Degraded / Unhealthy
-    checks: Vec<HealthCheck>,
-}
+## 14. Cache flush — not an operation
 
-struct HealthCheck {
-    name: String,
-    status: HealthStatus,
-    detail: Option<String>,
-}
-```
+**Not built.** No route drops the embedding cache or any other transient
+state, so a cold-cache measurement means restarting the process (or, for the
+durable LLM response cache, waiting out its TTL — see
+[15.06](../15_background_workers/06_typed_graph_workers.md)). Benchmarks in
+the tree construct their own caches rather than asking a running server to
+forget.
 
-Checks include:
-- Disk space.
-- WAL fsync latency.
-- HNSW recall estimate.
-- Embedder availability.
-- Per-shard liveness.
+## 15. Promotion to Consolidated — not an operation
 
-## 14. ADMIN_FLUSH_CACHES
-
-```
-ADMIN_FLUSH_CACHES(scope) → ()
-```
-
-Drops in-memory caches:
-
-- Embedding cache.
-- Other transient state.
-
-Used for benchmarking (cold-cache measurements) and testing.
-
-## 15. ADMIN_PROMOTE_TO_CONSOLIDATED
-
-```
-ADMIN_PROMOTE_TO_CONSOLIDATED(memory_id) → PromoteResponse
-```
-
-Manually promotes a Semantic memory to Consolidated. Sets `kind: Consolidated` and `consolidated_at`.
-
-Used to mark a memory as a "summary of others" for organizational purposes. Doesn't auto-create DERIVED_FROM edges; the operator manages those.
+To summarize existing memories, write an ordinary memory and link it to them.
 
 ## 16. Auth model
 
 Every credential (API key) binds a `(namespace, agent, permissions)` scope plus a non-authoritative `user` audit tag (see [`../04_wire_protocol/04_handshake.md`](../04_wire_protocol/04_handshake.md) §10). Namespace is the tenant boundary; agent is the application within it.
 
-- Agent credentials: scoped to one `(namespace, agent)`; can only act within that namespace and agent.
+- Agent credentials: scoped to one `(namespace, space)`; can only act within that namespace and agent.
 - Admin credentials: may act cross-**agent** *within their own namespace* (operational work). **No credential — admin or otherwise — can act across namespaces**; cross-namespace access is rejected at the boundary. Cross-tenant operations require separate provisioning, not a wider key.
 
 **Namespace-scoped operations.** Key-mint provisions a tenant: minting a key for a namespace interns that namespace (creating the tenant). `SCHEMA_UPLOAD` / `SCHEMA_REPLACE` may target only the caller's own namespace; the reserved `brain` namespace is immutable (read-only system vocabulary). `GET_CAPABILITIES.schema_namespaces` returns only the caller's namespace (plus `brain`).
 
-The wire protocol carries the scope + credential type in the connection's session state, derived from the key at AUTH (never client-supplied). Admin requests on a non-admin session return `Unauthorized`; a write that resolves to no provisioned namespace is rejected fail-closed (`NamespaceRequired` / `NamespaceUnknown`).
+The wire protocol carries the scope + credential type in the connection's session state, derived from the key at AUTH (never client-supplied). A wire op that needs the ADMIN permission bit — the four such data-plane ops are
+`ADMIN_LIST_MERGE_PROPOSALS`, `ADMIN_APPROVE_MERGE`, `ADMIN_REJECT_MERGE` and
+`ADMIN_LIST_PENDING_CONTRADICTIONS` — returns `PermissionDenied` (0x0030) to a
+caller without it (`enforce_permission`,
+`crates/brain-ops/src/dispatch.rs:1181-1196`).
+`AdminPermissionRequired` (0x0031) exists in `ErrorCodeWire` and nothing raises
+it: `enforce_permission` is the only gate on the bit, and it answers
+`PermissionDenied` instead.
+
+A write that resolves to no provisioned namespace is rejected fail-closed. The
+three namespace invariants — a missing namespace, an unknown one, and a write
+into the reserved `brain` namespace — are real and enforced, and **all three
+report `PermissionDenied` (0x0030)**. There is no `NamespaceRequired` code and no
+`NamespaceUnknown` code on the wire: a distinct code per cause would tell a
+prober which namespaces exist. A client switching on the wire code sees one
+denial; the reason is in the message.
 
 ### 16.1 Key provisioning is the bootstrap
 
@@ -293,46 +380,76 @@ The admin HTTP surface is itself gated by an **operator admin secret**, presente
 
 The data plane never creates identity: no opcode mints, names, or elevates a key, a namespace, or an agent. The full provisioning flow and the header-based admin-secret gate are specified in [`../17_observability/04_admin_ops.md`](../17_observability/04_admin_ops.md).
 
-## 17. Audit logging
+## 17. What `/v1/audit` actually holds
 
-All admin operations are logged with:
+**There is no admin-operation audit log.** No table records who called which
+admin route, when, with what parameters, or to what result. An admin call leaves
+whatever its own work left — a snapshot row, a key row, a tombstone — plus
+process logs, and nothing that joins them into a trail.
 
-- Admin identifier (who).
-- Operation and parameters (what).
-- Timestamp (when).
-- Result (success/failure).
+What `GET /v1/audit` and `GET /v1/audit/export` serve is the **extraction and
+resolution** audit: the per-memory record of what the extractor tiers produced
+and how the entity resolver decided, out of the extractor audit tables. That is
+a data-lineage trail, not an operator trail — useful for "why does this
+statement exist", not for "who deleted this space".
 
-This is in addition to the regular WAL records. The audit log is separate; queryable for compliance.
+A deployment that needs operator accountability puts it in front of the admin
+listener, where the authentication is: the listener itself holds one shared
+operator secret and cannot tell two operators apart.
 
 ## 18. Latency
 
-Admin operations vary widely:
+Admin routes vary widely. These are targets and rough shapes, not measurements:
 
-- ADMIN_STATS: < 10 ms.
-- ADMIN_SNAPSHOT_CREATE: 1-10 sec (depending on shard size).
-- ADMIN_SNAPSHOT_RESTORE: 1-30 sec (depending on shard size).
-- ADMIN_REBUILD_ANN: minutes (background; the call returns immediately).
-- ADMIN_AGENT_DELETE: minutes for large agents (background).
+- `GET /metrics`, `GET /readyz`: milliseconds.
+- `POST /v1/snapshots`: 1-10 sec, with shard size.
+- `POST /v1/snapshots/{id}/restore`: 1-30 sec, with shard size.
+- `POST /v1/rebuild-ann`: up to minutes on a large shard — and **the call
+  blocks for all of it**, returning the entry count and elapsed time it
+  measured. There is no rebuild id to poll.
 
-For long-running admin operations, Brain returns a job ID; the client polls for completion.
+**One route is asynchronous, and it is the only one.** `POST /v1/backfill`
+returns a run id, `GET /v1/backfill` reports progress, and
+`DELETE /v1/backfill/{id}` flags the run for cancellation. Every other admin
+route completes its work before it answers, so an operator budgets for the
+request duration rather than for a polling loop.
 
 ## 19. The "no admin in production" anti-pattern
 
-Some admin operations (e.g., FLUSH_CACHES, REBUILD_ANN) are useful in development but risky in production. Brain's deployment configuration can disable them:
+Some admin routes are useful in development and risky in production — a
+rebuild that blocks for minutes, a snapshot
+restore that discards the shard's current state.
 
-```
-[admin]
-allow_flush_caches = false
-allow_immediate_rebuild = false
-```
+**There is no per-operation switch.** `[admin]` carries exactly one field, the
+operator token, and nothing that disables individual routes, so there is no
+`OperationDisabled` to return. What the engine does instead is fail closed on
+the whole plane: `AdminConfig::has_token()` treats an unset *or whitespace-only*
+token as absent (`crates/brain-server/src/config/mod.rs:1473-1480`), and the
+boot gate refuses to start on `!has_token()` — because that listener mints
+data-plane API keys and a blank secret is no secret at all.
 
-Disabled operations return `OperationDisabled`.
+The split that does exist is by listener. `/healthz`, `/readyz` and
+`/metrics` are built into a public router that is safe to expose; everything
+under `/v1` lives on the token-gated admin listener, and a `/v1` path on the
+public listener 404s. Restricting admin in production is therefore a matter of
+who can reach that port, not of which routes are compiled in.
 
 ## 20. The future-extension question
 
-The admin set will grow over time as new operational needs emerge. The naming convention (`ADMIN_*` prefix) makes them clearly distinct from cognitive primitives.
+The admin set will grow as new operational needs emerge. The distinction from
+cognitive primitives is now carried by the **plane** rather than by a name
+prefix: admin is HTTP on the operator's port, cognition is the wire protocol
+on the data port. A new operational need is normally a new route under `/v1`,
+not a new opcode: the twelve substrate `ADMIN_*` numbers that remain in the wire
+table are kept for namespace stability and permanently rejected (§1). The
+standing exception is per-shard reconciliation, which has to run where the
+shard's rows are — that is what the four typed-graph `ADMIN_*` wire ops are,
+and §1 names them.
 
-Brain avoids putting agent-facing semantics in admin (e.g., Brain does not have `ADMIN_RECALL_FROM_OTHER_AGENT`). Admin is about substrate operation, not about cognition.
+Brain avoids putting agent-facing semantics in admin: there is deliberately no
+route that recalls from another space, because reading across the space wall is
+exactly what the wall is for. Admin is about substrate operation, not about
+cognition.
 
 ---
 

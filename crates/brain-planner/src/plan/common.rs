@@ -49,7 +49,7 @@ pub struct EdgeSpec {
 
 /// A sub-RECALL embedded inside a higher-level plan (PLAN, REASON).
 /// Named `RecallSubStep` to keep it distinct from the top-level
-/// `RecallPlan` (which is the shape returned by `plan_recall`).
+/// `RecallPlan`.
 ///
 /// Mirrors the recall plan's shape but flattened to one shard (the
 /// only shape v1 needs; cross-shard fan-out arrives later).
@@ -58,4 +58,30 @@ pub struct RecallSubStep {
     pub embedding: super::recall::EmbeddingStep,
     pub shard: super::recall::ShardSearchStep,
     pub merge: super::recall::MergeStep,
+}
+
+/// Sessions whose evidence a traversal may consider. Empty admits every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionScope(pub Vec<SessionId>);
+
+impl SessionScope {
+    #[must_use]
+    pub fn contains(&self, session: SessionId) -> bool {
+        self.0.is_empty() || self.0.contains(&session)
+    }
+}
+
+#[cfg(test)]
+mod session_scope_tests {
+    use super::*;
+
+    #[test]
+    fn session_membership_includes_zero_and_empty_is_unrestricted() {
+        let scope = SessionScope(vec![SessionId(0), SessionId(7)]);
+        assert!(scope.contains(SessionId(0)));
+        assert!(scope.contains(SessionId(7)));
+        assert!(!scope.contains(SessionId(8)));
+        assert!(SessionScope::default().contains(SessionId(0)));
+        assert!(SessionScope::default().contains(SessionId(8)));
+    }
 }

@@ -8,7 +8,9 @@
 //!   without restarting the shard. `start` resumes a paused worker
 //!   (and kicks the wake channel so the next cycle runs without
 //!   waiting out the current sleep). `run-now` triggers a single
-//!   immediate cycle.
+//!   immediate cycle. All three refuse the always-on C0 workers —
+//!   `extractor`, `forget_cascade` and `schema_migration` — with `403`,
+//!   and an unregistered name with `400`.
 
 mod control;
 mod list;
@@ -28,17 +30,12 @@ pub use list::list;
 /// derived from the scheduler's live registration snapshot, so no
 /// C2 worker is uncontrollable merely because a hand-list went stale,
 /// and no C0 worker becomes pausable by being added to a hand-list.
-pub(super) const C0_WORKERS: &[&str] = &[
-    "extractor",
-    "forget_cascade",
-    "schema_migration",
-    "statement_embed",
-];
+const C0_WORKERS: &[&str] = &["extractor", "forget_cascade", "schema_migration"];
 
 /// Outcome of validating a worker-control request against the C0 guard
 /// and the live registration snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ControlDecision {
+enum ControlDecision {
     /// Registered, non-C0 worker — the action may be applied.
     Allow,
     /// C0 always-on worker — control is forbidden.
@@ -52,7 +49,7 @@ pub(super) enum ControlDecision {
 /// happens not to be registered on the queried shards. Any other name
 /// is `Allow` iff it appears in the registration snapshot, else
 /// `Unknown`.
-pub(super) fn classify_control(name: &str, registered: &[&str]) -> ControlDecision {
+fn classify_control(name: &str, registered: &[&str]) -> ControlDecision {
     if C0_WORKERS.contains(&name) {
         ControlDecision::RejectC0
     } else if registered.contains(&name) {
@@ -62,8 +59,8 @@ pub(super) fn classify_control(name: &str, registered: &[&str]) -> ControlDecisi
     }
 }
 
-/// Control actions accepted on the deferred `POST /v1/workers/{name}/{action}`.
-pub(super) const KNOWN_ACTIONS: &[&str] = &["stop", "start", "run-now"];
+/// Control actions accepted on `POST /v1/workers/{name}/{action}`.
+const KNOWN_ACTIONS: &[&str] = &["stop", "start", "run-now"];
 
 #[cfg(test)]
 mod tests {
@@ -89,7 +86,7 @@ mod tests {
     fn c0_worker_is_rejected() {
         // Every C0 worker is rejected, even when it is registered (the
         // common case) — the C0 guard takes precedence.
-        let registered = ["extractor", "forget_cascade", "statement_embed", "decay"];
+        let registered = ["extractor", "forget_cascade", "schema_migration", "decay"];
         for name in C0_WORKERS {
             assert_eq!(
                 classify_control(name, &registered),
@@ -111,7 +108,7 @@ mod tests {
 
     #[test]
     fn unregistered_name_is_unknown() {
-        let registered = ["decay", "consolidation"];
+        let registered = ["decay", "hnsw_maintenance"];
         assert_eq!(
             classify_control("nonesuch", &registered),
             ControlDecision::Unknown

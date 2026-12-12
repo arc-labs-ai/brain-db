@@ -7,7 +7,7 @@
 //! How it works:
 //!
 //! - Each case constructs a fixed `RequestBody`, `ResponseBody`, or `Frame`
-//!   value (no clock, no randomness — fixed byte patterns only), encodes it,
+//!   value with fixed operation metadata where applicable, encodes it,
 //!   and compares the bytes against a committed golden file.
 //! - Run with `BRAIN_CONFORMANCE_BLESS=1` to (re)generate the corpus. Without
 //!   the env var (the CI default) a missing or mismatched fixture FAILS.
@@ -17,13 +17,13 @@
 //! Fixture layout under `tests/conformance/corpus/`:
 //!
 //! - `<name>.bin`  — the exact wire bytes (the contract).
-//! - `<name>.json` — a `serde_json` mirror of the payload struct so an
-//!   implementer can read the expected field-map without a CBOR decoder.
+//! - `<name>.json` — a JSON mirror of the envelope and body, or the frame header
+//!   and payload hex for full frames.
 //! - `index.json`  — manifest: every case's name, opcode (hex), kind, length.
 //!
 //! `RequestBody` / `ResponseBody` do not implement `Serialize` (they dispatch
-//! to CBOR via `encode()`), so the JSON mirror is produced from the inner
-//! payload struct, which does derive `Serialize`.
+//! to CBOR via `encode()`). The body portion of the JSON mirror comes from
+//! the serializable inner payload struct.
 //!
 //! Determinism: ciborium serializes a fixed value reproducibly. Each case is
 //! built and encoded twice and the bytes are compared, so any nondeterministic
@@ -40,60 +40,91 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::error::{ErrorDetails, ErrorResponse};
 use brain_protocol::envelope::response::{ErrorCategoryWire, ErrorCodeWire};
+use brain_protocol::envelope::{
+    carries_envelope, RequestEnvelope, ResponseEnvelope, ServerRequestId, TraceContext,
+};
 use brain_protocol::error::{ErrorCategory, ErrorCode};
+use brain_protocol::ops::admin::{
+    AdminApproveMergeRequest, AdminApproveMergeResponse, AdminListMergeProposalsRequest,
+    AdminListMergeProposalsResponse, AdminListPendingContradictionsRequest,
+    AdminListPendingContradictionsResponse, AdminRejectMergeRequest, AdminRejectMergeResponse,
+    ContradictionAuditView, MergeProposalView,
+};
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
+};
+use brain_protocol::ops::embed_credential::{
+    EmbedCredentialDeleteRequest, EmbedCredentialDeleteResponse, EmbedCredentialGetRequest,
+    EmbedCredentialGetResponse, EmbedCredentialPutRequest, EmbedCredentialPutResponse,
+    EmbedCredentialView,
 };
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
 };
+use brain_protocol::ops::receipt_lookup::{
+    ReceiptLookupBy, ReceiptLookupRequest, ReceiptLookupResponse,
+};
+use brain_protocol::ops::space_state::{
+    Known, SpaceCounts, SpaceStateRequest, SpaceStateResponse, StoreClassBytes, UnknownReason,
+};
+use brain_protocol::receipt::{Receipt, ReceiptOutcome};
 use brain_protocol::{
-    ActAs, AnswerKindWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
-    ClientPongRequest, EdgeDirectionWire, EdgeKindWire, EncodeGraphEdge, EncodeGraphNode,
-    EncodeRequest, EncodeResponse, EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField,
-    EncodeStageRecord, EncodeTrace, EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceEntity,
-    EncodeTraceIndex, EncodeTraceRelation, EncodeTraceStage, EncodeTraceStageStatus,
-    EncodeTraceStatement, EncodeVectorDirectRequest, EntityCreateRequest, EntityCreateResponse,
-    EntityGetRequest, EntityGetResponse, EntityListItem, EntityListRequest,
-    EntityListResponseFrame, EntityMergeRequest, EntityMergeResponse, EntityRenameRequest,
-    EntityRenameResponse, EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest,
-    EntityTombstoneResponse, EntityUnmergeRequest, EntityUnmergeResponse, EntityUpdateRequest,
-    EntityUpdateResponse, EntityView, EventType, EvidenceRefWire, ExtractorListItem,
-    ExtractorListRequest, ExtractorListResponseFrame, ForgetMode, ForgetRequest, ForgetResponse,
-    Frame, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode, InferenceKind,
-    InferenceStep, LinkRequest, LinkResponse, MaterializeProceduralRequest,
-    MaterializeProceduralResponse, MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse,
-    MemoryKindWire, MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
-    MemoryListSortWire, MemoryListTimeAxisWire, ObservationInput, Opcode, PingRequest, PlanBudget,
-    PlanRequest, PlanResponseFrame, PlanState, PlanStatus, PlanStep, PlanTrace, PlanTraceDirection,
-    PlanTraceMeetingPoint, PlanTraceNode, PongResponse, RankedItemKindWire, ReasonRequest,
-    ReasonResponseFrame, ReasonStatus, ReasonTrace, ReasonTraceBase, ReasonTraceCandidate,
-    ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceIdWithText,
-    ReasonTraceScoreBreakdown, ReasonTraceScoredId, ReasonTraceWalk, RecallRequest,
-    RecallResponseFrame, RecallTrace, RecallTraceDroppedId, RecallTraceFilterChain,
-    RecallTraceRerank, RecallTraceRetriever, RecallTraceRetrieverStatus, RelationCreateRequest,
-    RelationCreateResponse, RelationGetRequest, RelationGetResponse, RelationListFromRequest,
-    RelationListFromResponseFrame, RelationListToRequest, RelationListToResponseFrame,
-    RelationSupersedeRequest, RelationSupersedeResponse, RelationTombstoneRequest,
-    RelationTombstoneResponse, RelationTraverseRequest, RelationTraverseResponseFrame,
-    RelationView, RequestBody, ResolutionOutcomeWire, ResponseBody, RetrieverNameWire,
-    SchemaDropRequest, SchemaDropResponse, SchemaGetRequest, SchemaGetResponse, SchemaListItemWire,
-    SchemaListRequest, SchemaListResponseFrame, SchemaReplaceRequest, SchemaReplaceResponse,
+    ActAs, AnswerShapeWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
+    ClaimStateWire, ClaimView, ClientPongRequest, EdgeDirectionWire, EdgeKindWire, EmptyReasonWire,
+    EncodeGraphEdge, EncodeGraphNode, EncodeRequest, EncodeResponse, EncodeStageArtifact,
+    EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord, EncodeTrace,
+    EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceEntity, EncodeTraceIndex,
+    EncodeTraceRelation, EncodeTraceStage, EncodeTraceStageStatus, EncodeTraceStatement,
+    EncodeVectorDirectRequest, EntityCreateRequest, EntityCreateResponse, EntityGetRequest,
+    EntityGetResponse, EntityListItem, EntityListRequest, EntityListResponseFrame,
+    EntityMergeRequest, EntityMergeResponse, EntityRenameRequest, EntityRenameResponse,
+    EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest, EntityTombstoneResponse,
+    EntityTypeListItem, EntityTypeListRequest, EntityTypeListResponseFrame, EntityUnmergeRequest,
+    EntityUnmergeResponse, EntityUpdateRequest, EntityUpdateResponse, EntityView, EventType,
+    EvidenceRefWire, ExtractorListItem, ExtractorListRequest, ExtractorListResponseFrame,
+    ForgetMode, ForgetRequest, ForgetResponse, Frame, GraphEdge, GraphFetchRequest,
+    GraphFetchResponseFrame, GraphNode, InferenceKind, InferenceStep, LinkRequest, LinkResponse,
+    LlmCredentialDeleteRequest, LlmCredentialDeleteResponse, LlmCredentialGetRequest,
+    LlmCredentialGetResponse, LlmCredentialPutRequest, LlmCredentialPutResponse,
+    LlmCredentialVerifyRequest, LlmCredentialVerifyResponse, LlmCredentialView,
+    MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem,
+    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
+    ObservationInput, Opcode, PingRequest, PlanBudget, PlanRequest, PlanResponseFrame, PlanState,
+    PlanStatus, PlanStep, PlanTrace, PlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode,
+    PongResponse, RankedItemKindWire, ReasonRequest, ReasonResponseFrame, ReasonStatus,
+    ReasonTrace, ReasonTraceBase, ReasonTraceCandidate, ReasonTraceCentroid,
+    ReasonTraceEdgeCandidate, ReasonTraceIdWithText, ReasonTraceScoreBreakdown,
+    ReasonTraceScoredId, ReasonTraceWalk, RecallRequest, RecallResponseFrame, RecallTrace,
+    RecallTraceAssembly, RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed,
+    RecallTraceFilterChain, RecallTraceGap, RecallTraceProjectorDrop,
+    RecallTraceProjectorDropCause, RecallTraceRerank, RecallTraceResolution,
+    RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
+    RecallTraceStatementSource, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
+    RelationGetResponse, RelationListFromRequest, RelationListFromResponseFrame,
+    RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
+    RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse,
+    RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, RequestBody,
+    ResolutionOutcomeWire, ResolvedCell, ResponseBody, RetrieverNameWire, SchemaDropRequest,
+    SchemaDropResponse, SchemaGetRequest, SchemaGetResponse, SchemaListItemWire, SchemaListRequest,
+    SchemaListResponseFrame, SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope,
     SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse,
     SchemaValidationErrorWire, ServerPingResponse, SessionCreateRequest, SessionCreateResponse,
     SessionDeleteRequest, SessionDeleteResponse, SessionListRequest, SessionListResponse,
-    SessionView, SimilarityFilter, SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest,
-    SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, SpaceView, StageKind,
-    StatementCreateRequest, StatementCreateResponse, StatementGetRequest, StatementGetResponse,
-    StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
-    StatementListRequest, StatementListResponseFrame, StatementObjectWire, StatementRetractRequest,
-    StatementRetractResponse, StatementSupersedeRequest, StatementSupersedeResponse,
-    StatementTombstoneRequest, StatementTombstoneResponse, StatementValueWire, StatementView,
-    SubscribeRequest, SubscriptionEvent, SubscriptionFilter, TransitionKind, TraversalPathWire,
-    TraversalStepWire, TxnAbortRequest, TxnAbortResponse, TxnBeginRequest, TxnBeginResponse,
-    TxnCommitRequest, TxnCommitResponse, UnlinkRequest, UnlinkResponse, UnsubscribeRequest,
-    UnsubscribeResponse,
+    SessionView, ShapeDispositionWire, SimilarityFilter, SpaceCreateRequest, SpaceCreateResponse,
+    SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, SpaceView,
+    StageKind, StatementCreateRequest, StatementCreateResponse, StatementGetRequest,
+    StatementGetResponse, StatementHistoryRequest, StatementHistoryResponseFrame,
+    StatementKindWire, StatementListRequest, StatementListResponseFrame, StatementObjectWire,
+    StatementResolveConflictRequest, StatementResolveConflictResponse, StatementRetierRequest,
+    StatementRetierResponse, StatementRetractRequest, StatementRetractResponse,
+    StatementSupersedeRequest, StatementSupersedeResponse, StatementTombstoneRequest,
+    StatementTombstoneResponse, StatementValueWire, StatementView, StatementVoidRequest,
+    StatementVoidResponse, SubscribeRequest, SubscriptionEvent, SubscriptionFilter, TransitionKind,
+    TraversalPathWire, TraversalStepWire, TxnAbortRequest, TxnAbortResponse, TxnBeginRequest,
+    TxnBeginResponse, TxnCommitRequest, TxnCommitResponse, UnlinkRequest, UnlinkResponse,
+    UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome, WantWire,
 };
 
 // Fixed byte patterns. No clock, no randomness — fixtures are reproducible.
@@ -152,14 +183,102 @@ struct Case {
     reencode: ReencodeFn,
 }
 
-/// Build a request case. `json` is a serialized mirror of the inner payload
-/// struct (since `RequestBody` itself is not `Serialize`).
+fn request_envelope(opcode: Opcode) -> Option<RequestEnvelope> {
+    carries_envelope(opcode).then(|| {
+        if opcode == Opcode::EncodeReq {
+            RequestEnvelope {
+                trace_context: Some(TraceContext {
+                    traceparent: *b"00-11111111111111111111111111111111-2222222222222222-01",
+                    tracestate: Some("fixture=conformance".into()),
+                }),
+                idempotency_key: Some([0x33; 16]),
+            }
+        } else {
+            RequestEnvelope::default()
+        }
+    })
+}
+
+fn response_envelope(body: &ResponseBody) -> Option<ResponseEnvelope> {
+    let opcode = body.opcode();
+    // Subscription events follow a separate envelope-only opening frame.
+    if !carries_envelope(opcode) || opcode == Opcode::SubscribeEvent {
+        return None;
+    }
+    let (op, outcome) = match body {
+        ResponseBody::Error(error) => {
+            let outcome = if error.category == ErrorCategoryWire::Internal as u8
+                || error.category == ErrorCategoryWire::OperatorIntervention as u8
+            {
+                ReceiptOutcome::Failed { code: error.code }
+            } else {
+                ReceiptOutcome::Refused { code: error.code }
+            };
+            (Opcode::EncodeReq.as_u16(), outcome)
+        }
+        _ => (opcode.as_u16() & !0x80, ReceiptOutcome::Ok),
+    };
+    let server_request_id = ServerRequestId(u128::from_be_bytes(RID));
+    Some(ResponseEnvelope {
+        server_request_id,
+        receipt: Receipt::new(op, server_request_id, outcome),
+        trace_id: Some(RID),
+    })
+}
+
+fn encode_request(body: &RequestBody, envelope: Option<&RequestEnvelope>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(envelope) = envelope {
+        envelope
+            .encode_into(&mut bytes)
+            .expect("encode request envelope");
+    }
+    bytes.extend(body.encode());
+    bytes
+}
+
+fn encode_response(body: &ResponseBody, envelope: Option<&ResponseEnvelope>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(envelope) = envelope {
+        envelope.encode_into(&mut bytes);
+    }
+    bytes.extend(body.encode());
+    bytes
+}
+
+fn checked_body<'a, E: PartialEq + std::fmt::Debug>(
+    golden: &'a [u8],
+    expected: Option<&E>,
+    decode: impl FnOnce(&'a [u8]) -> Result<(E, &'a [u8]), brain_protocol::ProtocolError>,
+) -> Result<&'a [u8], String> {
+    let Some(expected) = expected else {
+        return Ok(golden);
+    };
+    let (got, body) = decode(golden).map_err(|error| format!("envelope decode failed: {error}"))?;
+    if &got != expected {
+        return Err(format!("envelope mismatch: {got:?} != {expected:?}"));
+    }
+    Ok(body)
+}
+
+fn payload_json<E: Serialize, P: Serialize>(envelope: Option<&E>, body: &P) -> String {
+    #[derive(Serialize)]
+    struct PayloadMirror<'a, E, P> {
+        envelope: &'a E,
+        body: &'a P,
+    }
+    match envelope {
+        Some(envelope) => json_of(&PayloadMirror { envelope, body }),
+        None => json_of(body),
+    }
+}
+
 fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror: &P) -> Case {
     let opcode = body.opcode();
-    let bytes = body.encode();
-    let json = json_of(payload_mirror);
+    let envelope = request_envelope(opcode);
+    let bytes = encode_request(&body, envelope.as_ref());
+    let json = payload_json(envelope.as_ref(), payload_mirror);
     let expected = body.clone();
-    let reenc = body.clone();
     Case {
         name,
         opcode,
@@ -167,25 +286,25 @@ fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror:
         bytes,
         json,
         roundtrip: Box::new(move |golden| {
+            let payload = checked_body(golden, envelope.as_ref(), RequestEnvelope::decode_prefix)?;
             let got =
-                RequestBody::decode(opcode, golden).map_err(|e| format!("decode failed: {e}"))?;
+                RequestBody::decode(opcode, payload).map_err(|e| format!("decode failed: {e}"))?;
             if got == expected {
                 Ok(())
             } else {
                 Err(format!("round-trip mismatch: {got:?} != {expected:?}"))
             }
         }),
-        reencode: Box::new(move || reenc.encode()),
+        reencode: Box::new(move || encode_request(&body, request_envelope(opcode).as_ref())),
     }
 }
 
-/// Build a response case. `json` is a serialized mirror of the inner payload.
 fn resp_case<P: Serialize>(name: &'static str, body: ResponseBody, payload_mirror: &P) -> Case {
     let opcode = body.opcode();
-    let bytes = body.encode();
-    let json = json_of(payload_mirror);
+    let envelope = response_envelope(&body);
+    let bytes = encode_response(&body, envelope.as_ref());
+    let json = payload_json(envelope.as_ref(), payload_mirror);
     let expected = body.clone();
-    let reenc = body.clone();
     Case {
         name,
         opcode,
@@ -193,15 +312,16 @@ fn resp_case<P: Serialize>(name: &'static str, body: ResponseBody, payload_mirro
         bytes,
         json,
         roundtrip: Box::new(move |golden| {
+            let payload = checked_body(golden, envelope.as_ref(), ResponseEnvelope::decode_prefix)?;
             let got =
-                ResponseBody::decode(opcode, golden).map_err(|e| format!("decode failed: {e}"))?;
+                ResponseBody::decode(opcode, payload).map_err(|e| format!("decode failed: {e}"))?;
             if got == expected {
                 Ok(())
             } else {
                 Err(format!("round-trip mismatch: {got:?} != {expected:?}"))
             }
         }),
-        reencode: Box::new(move || reenc.encode()),
+        reencode: Box::new(move || encode_response(&body, response_envelope(&body).as_ref())),
     }
 }
 
@@ -311,7 +431,6 @@ fn sample_encode() -> EncodeRequest {
     EncodeRequest {
         text: "the sky is blue".into(),
         session_id: 1,
-        request_id: RID,
         txn_id: None,
         occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
         act_as: None,
@@ -326,12 +445,12 @@ fn sample_encode_act_as() -> EncodeRequest {
     EncodeRequest {
         text: "on behalf of a tenant".into(),
         session_id: 1,
-        request_id: RID,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
         wait: brain_protocol::WaitMode::Ack,
@@ -348,9 +467,9 @@ fn sample_encode_vector_direct() -> EncodeVectorDirectRequest {
         kind: MemoryKindWire::Episodic,
         salience_hint: 0.25,
         edges: Vec::new(),
-        request_id: RID,
         txn_id: None,
         deduplicate: false,
+        act_as: None,
     }
 }
 
@@ -411,7 +530,7 @@ fn sample_encode_response_trace() -> EncodeResponse {
                 detail: "lsn=42".into(),
                 artifact: Some(EncodeStageArtifact {
                     record: Some(EncodeStageRecord {
-                        memory_id: mid().to_be_bytes(),
+                        memory_id: mid(),
                         kind: 0,
                         salience: 0.5,
                         created_at_unix_nanos: 1_700_000_000_000_000_000,
@@ -429,10 +548,6 @@ fn sample_encode_response_trace() -> EncodeResponse {
                 latency_us: 42_000,
                 detail: "entities=2 statements=1 relations=0 audit=Succeeded".into(),
                 artifact: Some(EncodeStageArtifact {
-                    hype_questions: vec![
-                        "Who works on brain?".into(),
-                        "What does niraj work on?".into(),
-                    ],
                     keyword_fields: vec![EncodeStageKeywordField {
                         field: "memory_text".into(),
                         terms: vec!["niraj".into(), "brain".into(), "works".into()],
@@ -441,13 +556,13 @@ fn sample_encode_response_trace() -> EncodeResponse {
                         nodes: vec![
                             EncodeGraphNode {
                                 id: EID,
-                                name: "niraj".into(),
+                                name: Some("niraj".into()),
                                 kind: "entity".into(),
                                 type_qname: "org:person".into(),
                             },
                             EncodeGraphNode {
                                 id: mid().to_be_bytes(),
-                                name: "brain".into(),
+                                name: Some("brain".into()),
                                 kind: "entity".into(),
                                 type_qname: "org:project".into(),
                             },
@@ -475,21 +590,21 @@ fn sample_encode_response_trace() -> EncodeResponse {
         artifacts: EncodeTraceArtifacts {
             entities: vec![EncodeTraceEntity {
                 id: EID,
-                name: "brain".into(),
+                name: Some("brain".into()),
                 type_qname: "org:project".into(),
             }],
             statements: vec![EncodeTraceStatement {
                 id: mid().to_be_bytes(),
-                subject_name: "niraj".into(),
+                subject_name: Some("niraj".into()),
                 predicate: "org:works_on".into(),
-                object_name: "brain".into(),
+                object_name: Some("brain".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: Some(EVENT_AT),
             }],
             relations: vec![EncodeTraceRelation {
-                source_name: "niraj".into(),
+                source_name: Some("niraj".into()),
                 predicate: "org:member_of".into(),
-                target_name: "arc-labs".into(),
+                target_name: Some("arc-labs".into()),
             }],
             indexes: vec![
                 EncodeTraceIndex {
@@ -529,7 +644,6 @@ fn sample_statement_create() -> StatementCreateRequest {
         event_at_unix_nanos: 0,
         schema_version: 1,
         session_id: 7,
-        request_id: RID,
         act_as: None,
     }
 }
@@ -546,7 +660,6 @@ fn sample_relation_create() -> RelationCreateRequest {
         valid_from_unix_nanos: 1_700_000_000_000_000_000,
         valid_to_unix_nanos: 0,
         session_id: 9,
-        request_id: RID,
         act_as: None,
     }
 }
@@ -555,13 +668,13 @@ fn sample_entity_view() -> EntityView {
     EntityView {
         entity_id: EID,
         entity_type_id: 1,
-        canonical_name: "Ada".into(),
-        normalized_name: "ada".into(),
+        canonical_name: Some("Ada".into()),
+        normalized_name: Some("ada".into()),
         aliases: vec!["Ada L.".into()],
         attributes_blob: b"role=engineer".to_vec(),
         mention_count: 3,
-        created_at_unix_nanos: 1_700_000_000_000_000_000,
-        updated_at_unix_nanos: 1_700_000_001_000_000_000,
+        created_at_unix_nanos: Some(1_700_000_000_000_000_000),
+        updated_at_unix_nanos: Some(1_700_000_001_000_000_000),
         merged_into: [0u8; 16],
         embedding_version: 1,
         flags: 0,
@@ -572,6 +685,7 @@ fn sample_entity_get() -> EntityGetResponse {
     EntityGetResponse {
         entity: sample_entity_view(),
         resolved_from: vec![[7u8; 16], [8u8; 16]],
+        duplicate_candidates: vec![[9u8; 16]],
     }
 }
 
@@ -622,6 +736,7 @@ fn sample_statement_view() -> StatementView {
         tombstone_reason: 0,
         flags: 0,
         is_stateful: false,
+        state: ClaimStateWire::Current,
     }
 }
 
@@ -758,6 +873,8 @@ fn sample_reason_trace() -> ReasonResponseFrame {
                 text: "the sky is blue".into(),
                 score: 0.9,
             }],
+            undetermined: vec![mid()],
+            unrelated: vec![mid(), mid()],
         },
         walk: ReasonTraceWalk {
             considered: vec![ReasonTraceEdgeCandidate {
@@ -827,6 +944,26 @@ fn sample_get_capabilities() -> GetCapabilitiesResponse {
     }
 }
 
+fn sample_entity_type_list() -> EntityTypeListResponseFrame {
+    EntityTypeListResponseFrame {
+        items: vec![
+            EntityTypeListItem {
+                entity_type_id: 1,
+                type_qname: "brain:Person".into(),
+                declared: true,
+                created_at_unix_nanos: 1_700_000_000_000_000_000,
+            },
+            EntityTypeListItem {
+                entity_type_id: 34,
+                type_qname: "org:Device".into(),
+                declared: false,
+                created_at_unix_nanos: 1_700_000_000_000_000_001,
+            },
+        ],
+        total: 2,
+    }
+}
+
 fn sample_extractor_list() -> ExtractorListResponseFrame {
     ExtractorListResponseFrame {
         items: vec![ExtractorListItem {
@@ -844,20 +981,19 @@ fn sample_extractor_list() -> ExtractorListResponseFrame {
 
 fn sample_memory_inspect_request() -> MemoryInspectRequest {
     MemoryInspectRequest {
-        memory_id: mid().to_be_bytes(),
+        memory_id: mid(),
         act_as: None,
     }
 }
 
 fn sample_memory_inspect_response() -> MemoryInspectResponse {
     MemoryInspectResponse {
-        found: true,
-        memory_id: mid().to_be_bytes(),
+        memory_id: mid(),
         text: "niraj works on brain".into(),
         artifact: EncodeStageArtifact {
             vector: vec![0.1, -0.2, 0.3, 0.4],
             record: Some(EncodeStageRecord {
-                memory_id: mid().to_be_bytes(),
+                memory_id: mid(),
                 kind: 0,
                 salience: 0.5,
                 created_at_unix_nanos: 1_700_000_000_000_000_000,
@@ -866,7 +1002,6 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 text_len: 20,
                 lsn: 42,
             }),
-            hype_questions: vec!["Who works on brain?".into()],
             keyword_fields: vec![EncodeStageKeywordField {
                 field: "memory_text".into(),
                 terms: vec!["niraj".into(), "brain".into(), "works".into()],
@@ -874,7 +1009,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
             graph: Some(EncodeStageGraph {
                 nodes: vec![EncodeGraphNode {
                     id: EID,
-                    name: "niraj".into(),
+                    name: Some("niraj".into()),
                     kind: "entity".into(),
                     type_qname: "org:person".into(),
                 }],
@@ -913,6 +1048,11 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 annotation: Some("manually asserted".into()),
             },
         ],
+        // The complete view: every anchored edge is present, so the count
+        // agrees with `edges.len()` and the flag is clear. The partial view is
+        // pinned separately by `resp_memory_inspect_truncated`.
+        edge_total_count: Some(2),
+        edges_truncated: false,
     }
 }
 
@@ -941,7 +1081,7 @@ fn sample_memory_list_request() -> MemoryListRequest {
 fn sample_memory_list_response() -> MemoryListResponseFrame {
     MemoryListResponseFrame {
         items: vec![MemoryListItem {
-            memory_id: EID,
+            memory_id: u128::from_be_bytes(EID),
             space_id: SPACE,
             session_id: 1,
             text: "the sky is blue".into(),
@@ -1049,6 +1189,45 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
     }
 }
 
+/// A `StageCompleted` event carrying the extractor's full detail.
+///
+/// The all-`None` event above covers a cognitive event, where the three stage
+/// fields are absent. This covers the populated form, so the extractor
+/// payload's own key order and value encoding are pinned across languages —
+/// otherwise each SDK's copy of `StageExtractorPayload` is checked only
+/// against itself.
+fn sample_subscribe_event_stage() -> SubscriptionEvent {
+    SubscriptionEvent {
+        event_type: EventType::StageCompleted,
+        memory_id: mid(),
+        session_id: 1,
+        text: String::new(),
+        kind: MemoryKindWire::Episodic,
+        salience: 0.0,
+        timestamp_unix_nanos: 1_700_000_000_000_000_000,
+        lsn: 43,
+        graph_payload: None,
+        edge_payload: None,
+        stage_kind: Some(brain_protocol::shared::enums::StageKind::Extractor),
+        stage_outcome: Some(brain_protocol::shared::enums::StageOutcome::Ok),
+        stage_payload: Some(brain_protocol::shared::enums::StagePayload::Extractor(
+            brain_protocol::shared::enums::StageExtractorPayload {
+                entity_count: 2,
+                statement_count: 3,
+                relation_count: 1,
+                // Non-zero so every count is pinned to a distinct value; a
+                // field pair swapped on the way out cannot look right.
+                dropped_count: 4,
+                contradiction_count: 1,
+                undeclared_entity_count: 2,
+                has_active_schema: true,
+                audit_status: brain_protocol::shared::enums::StageAuditStatus::Succeeded,
+                error_message: String::new(),
+            },
+        )),
+    }
+}
+
 fn sample_subscribe_event() -> SubscriptionEvent {
     SubscriptionEvent {
         event_type: EventType::Encoded,
@@ -1137,9 +1316,14 @@ fn corpus() -> Vec<Case> {
         include_edges: true,
         include_graph: false,
         include_text: true,
-        request_id: Some(RID),
         txn_id: None,
         act_as: None,
+        want: Some(WantWire::Singular),
+        resolved_cell: Some(ResolvedCell {
+            subject: EID,
+            predicate: "acme:sky_color".into(),
+        }),
+        claims_cursor: Vec::new(),
     };
     cases.push(req_case(
         "req_recall",
@@ -1161,13 +1345,16 @@ fn corpus() -> Vec<Case> {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(RID),
         txn_id: None,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     cases.push(req_case(
         "req_recall_act_as",
@@ -1177,7 +1364,6 @@ fn corpus() -> Vec<Case> {
     let forget = ForgetRequest {
         memory_id: mid(),
         mode: ForgetMode::Soft,
-        request_id: RID,
         txn_id: None,
         act_as: None,
     };
@@ -1189,11 +1375,11 @@ fn corpus() -> Vec<Case> {
     let forget_act_as = ForgetRequest {
         memory_id: mid(),
         mode: ForgetMode::Soft,
-        request_id: RID,
         txn_id: None,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1219,12 +1405,12 @@ fn corpus() -> Vec<Case> {
         },
         strategy_hint: None,
         session_filter: None,
-        request_id: Some(RID),
         txn_id: None,
         trace: true,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1241,12 +1427,12 @@ fn corpus() -> Vec<Case> {
         session_filter: None,
         max_inferences: 5,
         budget_wall_time_ms: 1_000,
-        request_id: Some(RID),
         txn_id: None,
         trace: true,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1263,7 +1449,6 @@ fn corpus() -> Vec<Case> {
         aliases: vec!["Ada L.".into()],
         attributes_blob: b"role=engineer".to_vec(),
         session_id: 0,
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -1279,10 +1464,10 @@ fn corpus() -> Vec<Case> {
         aliases: vec!["Ada L.".into()],
         attributes_blob: b"role=engineer".to_vec(),
         session_id: 0,
-        request_id: RID,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1305,8 +1490,8 @@ fn corpus() -> Vec<Case> {
         schema_document: "namespace org\ndefine entity_type Person { attributes {} }\n".into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: RID,
         act_as: None,
+        scope: SchemaScope::Namespace,
     };
     cases.push(req_case(
         "req_schema_upload",
@@ -1319,7 +1504,7 @@ fn corpus() -> Vec<Case> {
         top_k: 20,
         min_confidence: 0.5,
         categories: vec!["tone".into()],
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_materialize_procedural",
@@ -1366,10 +1551,10 @@ fn corpus() -> Vec<Case> {
             lexical_weight: 0.25,
             graph_weight: 0.25,
         }),
-        request_id: RID,
     };
     let query_explain = QueryExplainRequest {
         query: query.clone(),
+        act_as: None,
     };
     cases.push(req_case(
         "req_query_explain",
@@ -1378,6 +1563,7 @@ fn corpus() -> Vec<Case> {
     ));
     let query_trace = QueryTraceRequest {
         query: query.clone(),
+        act_as: None,
     };
     cases.push(req_case(
         "req_query_trace",
@@ -1412,8 +1598,11 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Welcome(sample_welcome()),
         &sample_welcome(),
     ));
+    // A key bound by name carries that name; the service principal below is
+    // minted by storage id, so its space has none and the field is null.
     let auth_ok = AuthOkPayload {
         space_id: SPACE,
+        space_name: Some("support".to_string()),
         bound_shard_id: 5,
         permissions: SpacePermissions {
             can_encode: true,
@@ -1423,6 +1612,7 @@ fn corpus() -> Vec<Case> {
             can_forget: true,
             can_admin: false,
             can_act_as: false,
+            can_resolve: false,
         },
         namespace: "acme".to_string(),
         server_time_unix_nanos: 1_700_000_000_000_000_000,
@@ -1436,6 +1626,7 @@ fn corpus() -> Vec<Case> {
     // the edge/gateway identity that fronts many tenants.
     let auth_ok_act_as = AuthOkPayload {
         space_id: SPACE,
+        space_name: None,
         bound_shard_id: 5,
         permissions: SpacePermissions {
             can_encode: true,
@@ -1445,6 +1636,7 @@ fn corpus() -> Vec<Case> {
             can_forget: true,
             can_admin: false,
             can_act_as: true,
+            can_resolve: true,
         },
         namespace: "acme".to_string(),
         server_time_unix_nanos: 1_700_000_000_000_000_000,
@@ -1468,9 +1660,19 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Encode(sample_encode_response_trace()),
         &sample_encode_response_trace(),
     ));
+    // A caller that declared no `want`: the shape is PASSAGES by the
+    // omission rule, reported as not-declared, and the empty memory list is
+    // a question the engine could not locate — NOT the explicit EMPTY below.
     let recall_resp = RecallResponseFrame {
         trace: None,
-        answer_kind: AnswerKindWire::None,
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
@@ -1481,15 +1683,97 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Recall(recall_resp.clone()),
         &recall_resp,
     ));
-    // Final frame of a `trace = true` recall: carries a populated
-    // `RecallTrace` mirroring the read pipeline's per-stage observability.
-    let recall_trace_resp = RecallResponseFrame {
-        answer_kind: AnswerKindWire::None,
+    // The explicit "nothing": a declared cell whose last current claim was
+    // superseded. Read from the cell index, so it is never a retrieval
+    // shortfall, and it does not encode as the empty PASSAGES above.
+    let recall_empty = RecallResponseFrame {
+        trace: None,
+        shape: AnswerShapeWire::Empty,
+        shape_disposition: ShapeDispositionWire::Honoured,
+        empty_reason: Some(EmptyReasonWire::NoCurrentClaim),
+        emptied_by_state: Some(ClaimStateWire::Superseded),
+        cell: Some(ResolvedCell {
+            subject: EID,
+            predicate: "acme:sky_color".into(),
+        }),
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
-        trace: Some(RecallTrace {
+    };
+    cases.push(resp_case(
+        "resp_recall_empty",
+        ResponseBody::Recall(recall_empty.clone()),
+        &recall_empty,
+    ));
+    // Asked SINGULAR, state CONTESTED: the truth state displaces the want,
+    // every contesting claim is returned marked contested, and each carries
+    // the statement id STATEMENT_RESOLVE_CONFLICT names.
+    let recall_contested = RecallResponseFrame {
+        trace: None,
+        shape: AnswerShapeWire::Contested,
+        shape_disposition: ShapeDispositionWire::Displaced,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: Some(ResolvedCell {
+            subject: EID,
+            predicate: "acme:sky_color".into(),
+        }),
+        claims: vec![
+            ClaimView {
+                statement_id: SID,
+                object_label: "blue".into(),
+                object_entity_id: None,
+                state: ClaimStateWire::Contested,
+                tier: 1,
+                confidence: 0.8,
+                valid_from_unix_nanos: 1_710_000_000_000_000_000,
+                valid_to_unix_nanos: 0,
+                evidence: vec![mid()],
+            },
+            ClaimView {
+                statement_id: FP,
+                object_label: "grey".into(),
+                object_entity_id: None,
+                state: ClaimStateWire::Contested,
+                tier: 3,
+                confidence: 0.6,
+                valid_from_unix_nanos: 1_710_000_000_000_000_000,
+                valid_to_unix_nanos: 0,
+                evidence: vec![mid()],
+            },
+        ],
+        claims_next_cursor: Vec::new(),
+        evidence_complete: false,
+        memories: Vec::new(),
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: Some(0),
+    };
+    cases.push(resp_case(
+        "resp_recall_contested",
+        ResponseBody::Recall(recall_contested.clone()),
+        &recall_contested,
+    ));
+    // Final frame of a `trace = true` recall: carries a populated
+    // `RecallTrace` mirroring the read pipeline's per-stage observability.
+    let recall_trace_resp = RecallResponseFrame {
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
+        memories: Vec::new(),
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: Some(0),
+        trace: Some(Box::new(RecallTrace {
             retrievers: vec![
                 RecallTraceRetriever {
                     name: RetrieverNameWire::Semantic,
@@ -1543,7 +1827,51 @@ fn corpus() -> Vec<Case> {
             }),
             total_latency_ms: 4.75,
             fusion: None,
-        }),
+            space_reads: Vec::new(),
+            assembly: RecallTraceAssembly {
+                graph_only_demoted: vec![mid()],
+                statement_sourced: vec![RecallTraceStatementSource {
+                    memory_id: mid(),
+                    statement_id: SID,
+                    fused_rank: 3,
+                    fused_score: 0.5,
+                }],
+                projector_dropped: vec![RecallTraceProjectorDrop {
+                    item: RecallTraceDroppedId {
+                        kind: RankedItemKindWire::Entity,
+                        id: mid(),
+                    },
+                    cause: RecallTraceProjectorDropCause::NotMemoryBacked,
+                }],
+                order_into_resolution: vec![mid()],
+            },
+            resolution: RecallTraceResolution {
+                outcome: RecallTraceResolutionOutcome::NotDeclared,
+                gaps: vec![
+                    RecallTraceGap {
+                        item: RecallTraceDroppedId {
+                            kind: RankedItemKindWire::Memory,
+                            id: mid(),
+                        },
+                        reason: Some(RecallTraceDropReason::Filter),
+                    },
+                    RecallTraceGap {
+                        item: RecallTraceDroppedId {
+                            kind: RankedItemKindWire::Memory,
+                            id: mid(),
+                        },
+                        reason: None,
+                    },
+                ],
+            },
+            embed: RecallTraceEmbed {
+                cue_latency_ms: 0.75,
+                query_latency_ms: 0.5,
+                query_reused_cue: false,
+                query_hedge_fired: false,
+                query_hedge_won: false,
+            },
+        })),
     };
     cases.push(resp_case(
         "resp_recall_trace",
@@ -1673,6 +2001,24 @@ fn corpus() -> Vec<Case> {
         ResponseBody::MemoryInspect(sample_memory_inspect_response()),
         &sample_memory_inspect_response(),
     ));
+    // The partial view. `edges` carries the same two edges while
+    // `edge_total_count` reports the whole anchored set, so the two disagree
+    // and `edges_truncated` is set. A client that treats `edges.len()` as the
+    // edge count, or that ignores the flag, is wrong against this vector and
+    // right against `resp_memory_inspect`: the pair pins both states of the
+    // bool and both the agreeing and disagreeing count. The vector is trimmed
+    // to two edges to keep the golden small — it pins the encoding of the
+    // truncated shape, not a realistic cut point.
+    let memory_inspect_truncated = MemoryInspectResponse {
+        edge_total_count: Some(517),
+        edges_truncated: true,
+        ..sample_memory_inspect_response()
+    };
+    cases.push(resp_case(
+        "resp_memory_inspect_truncated",
+        ResponseBody::MemoryInspect(memory_inspect_truncated.clone()),
+        &memory_inspect_truncated,
+    ));
 
     cases.push(resp_case(
         "resp_graph_fetch",
@@ -1740,11 +2086,24 @@ fn corpus() -> Vec<Case> {
         &txn_abort_resp,
     ));
 
+    // ---- Entity type introspection ----
+    let entity_type_list_req = EntityTypeListRequest { act_as: None };
+    cases.push(req_case(
+        "req_entity_type_list",
+        RequestBody::EntityTypeList(entity_type_list_req.clone()),
+        &entity_type_list_req,
+    ));
+    cases.push(resp_case(
+        "resp_entity_type_list",
+        ResponseBody::EntityTypeList(sample_entity_type_list()),
+        &sample_entity_type_list(),
+    ));
+
     // ---- Extractor introspection ----
-    let extractor_list_req = ExtractorListRequest {};
+    let extractor_list_req = ExtractorListRequest { act_as: None };
     cases.push(req_case(
         "req_extractor_list",
-        RequestBody::ExtractorList(extractor_list_req),
+        RequestBody::ExtractorList(extractor_list_req.clone()),
         &extractor_list_req,
     ));
     cases.push(resp_case(
@@ -1756,7 +2115,6 @@ fn corpus() -> Vec<Case> {
     // ---- Space & session registry ----
     let space_create_req = SpaceCreateRequest {
         metadata: Some(vec![0x01, 0x02, 0x03]),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -1765,7 +2123,7 @@ fn corpus() -> Vec<Case> {
         &space_create_req,
     ));
     let space_create_resp = SpaceCreateResponse {
-        space_id: SPACE_STR.into(),
+        space: SPACE_STR.into(),
         created: true,
         created_at_unix_nanos: 1_700_000_000_000_000_000,
         last_active_unix_nanos: 1_700_000_000_000_000_000,
@@ -1788,7 +2146,7 @@ fn corpus() -> Vec<Case> {
     ));
     let space_list_resp = SpaceListResponse {
         spaces: vec![SpaceView {
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             last_active_unix_nanos: 1_700_000_000_500_000_000,
             memory_count: 42,
@@ -1801,17 +2159,14 @@ fn corpus() -> Vec<Case> {
         ResponseBody::SpaceList(space_list_resp.clone()),
         &space_list_resp,
     ));
-    let space_delete_req = SpaceDeleteRequest {
-        request_id: RID,
-        act_as: None,
-    };
+    let space_delete_req = SpaceDeleteRequest { act_as: None };
     cases.push(req_case(
         "req_space_delete",
         RequestBody::SpaceDelete(space_delete_req.clone()),
         &space_delete_req,
     ));
     let space_delete_resp = SpaceDeleteResponse {
-        space_id: SPACE_STR.into(),
+        space: SPACE_STR.into(),
         existed: true,
         memories_forgotten: 42,
     };
@@ -1820,10 +2175,102 @@ fn corpus() -> Vec<Case> {
         ResponseBody::SpaceDelete(space_delete_resp.clone()),
         &space_delete_resp,
     ));
+    // SPACE_STATE pins both arms of `Known`: exact counts beside store sizes
+    // the engine cannot report while it rebuilds.
+    let space_state_req = SpaceStateRequest { act_as: None };
+    cases.push(req_case(
+        "req_space_state",
+        RequestBody::SpaceState(space_state_req.clone()),
+        &space_state_req,
+    ));
+    let space_state_resp = SpaceStateResponse {
+        counts: Known::Exact {
+            value: SpaceCounts {
+                memories: 42,
+                entities: 7,
+                relations: 3,
+                sessions: 2,
+            },
+        },
+        stored_bytes: Known::Unknown {
+            reason: UnknownReason::Rebuilding,
+        },
+        stats_epoch: 9,
+    };
+    cases.push(resp_case(
+        "resp_space_state",
+        ResponseBody::SpaceState(space_state_resp.clone()),
+        &space_state_resp,
+    ));
+    let space_state_bytes = SpaceStateResponse {
+        counts: Known::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
+        stored_bytes: Known::Exact {
+            value: StoreClassBytes {
+                records: 4096,
+                vectors: 8192,
+                lexical: 1024,
+                graph: 512,
+            },
+        },
+        stats_epoch: 10,
+    };
+    cases.push(resp_case(
+        "resp_space_state_bytes",
+        ResponseBody::SpaceState(space_state_bytes.clone()),
+        &space_state_bytes,
+    ));
+    // RECEIPT_LOOKUP pins both selectors and every answer.
+    let receipt_lookup_req = ReceiptLookupRequest {
+        by: ReceiptLookupBy::IdempotencyKey([0x33; 16]),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_receipt_lookup",
+        RequestBody::ReceiptLookup(receipt_lookup_req.clone()),
+        &receipt_lookup_req,
+    ));
+    let receipt_lookup_by_id = ReceiptLookupRequest {
+        by: ReceiptLookupBy::ServerRequestId(ServerRequestId(u128::from_be_bytes(RID))),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_receipt_lookup_by_request_id",
+        RequestBody::ReceiptLookup(receipt_lookup_by_id.clone()),
+        &receipt_lookup_by_id,
+    ));
+    let receipt_found = ReceiptLookupResponse::Found {
+        receipt: Box::new(Receipt::new(
+            Opcode::EncodeReq.as_u16(),
+            ServerRequestId(u128::from_be_bytes([0x44; 16])),
+            ReceiptOutcome::Ok,
+        )),
+    };
+    cases.push(resp_case(
+        "resp_receipt_lookup_found",
+        ResponseBody::ReceiptLookup(receipt_found.clone()),
+        &receipt_found,
+    ));
+    for (name, answer) in [
+        (
+            "resp_receipt_lookup_in_flight",
+            ReceiptLookupResponse::InFlight,
+        ),
+        (
+            "resp_receipt_lookup_not_found",
+            ReceiptLookupResponse::NotFound,
+        ),
+    ] {
+        cases.push(resp_case(
+            name,
+            ResponseBody::ReceiptLookup(answer.clone()),
+            &answer,
+        ));
+    }
     let session_create_req = SessionCreateRequest {
         session_id: 7,
         title: Some("project alpha".into()),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -1871,7 +2318,6 @@ fn corpus() -> Vec<Case> {
     let session_delete_req = SessionDeleteRequest {
         session_id: 7,
         hard: false,
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -1891,6 +2337,329 @@ fn corpus() -> Vec<Case> {
         &session_delete_resp,
     ));
 
+    // ---- Tenant LLM provider credentials (0x0076-0x0079) ----
+    //
+    // The PUT golden pins a plaintext `api_key` field, because that is the
+    // contract: a key crosses the wire exactly once, in this one frame. The
+    // value is obviously synthetic, and pinning the field is the point — it
+    // is the reason the op refuses a connection whose transport does not
+    // protect its contents.
+    let llm_credential_put_req = LlmCredentialPutRequest {
+        kind: "openai".into(),
+        provider: "acme-public".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        model: "gpt-4.1-mini".into(),
+        api_key: "sk-test-not-a-real-key".into(),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_llm_credential_put",
+        RequestBody::LlmCredentialPut(llm_credential_put_req.clone()),
+        &llm_credential_put_req,
+    ));
+    let llm_credential_put_resp = LlmCredentialPutResponse {
+        kind: "openai".into(),
+        provider: "acme-public".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        model: "gpt-4.1-mini".into(),
+        fingerprint: "\u{2026}-key".into(),
+        created_at_unix_nanos: 1_700_000_000_000_000_000,
+        replaced: false,
+    };
+    cases.push(resp_case(
+        "resp_llm_credential_put",
+        ResponseBody::LlmCredentialPut(llm_credential_put_resp.clone()),
+        &llm_credential_put_resp,
+    ));
+
+    let llm_credential_get_req = LlmCredentialGetRequest { act_as: None };
+    cases.push(req_case(
+        "req_llm_credential_get",
+        RequestBody::LlmCredentialGet(llm_credential_get_req.clone()),
+        &llm_credential_get_req,
+    ));
+    // The populated arm: a read answers with provider, model and a display
+    // fingerprint, and never with anything a key can be rebuilt from.
+    let llm_credential_get_resp = LlmCredentialGetResponse {
+        credential: Some(LlmCredentialView {
+            kind: "openai".into(),
+            provider: "acme-public".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4.1-mini".into(),
+            fingerprint: "\u{2026}-key".into(),
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            inherited: false,
+        }),
+    };
+    cases.push(resp_case(
+        "resp_llm_credential_get",
+        ResponseBody::LlmCredentialGet(llm_credential_get_resp.clone()),
+        &llm_credential_get_resp,
+    ));
+    // The empty arm pinned separately: `None` is the state a namespace sits
+    // in before it registers anything, so its encoding is part of the
+    // contract rather than an edge case.
+    let llm_credential_get_resp_empty = LlmCredentialGetResponse { credential: None };
+    cases.push(resp_case(
+        "resp_llm_credential_get_absent",
+        ResponseBody::LlmCredentialGet(llm_credential_get_resp_empty.clone()),
+        &llm_credential_get_resp_empty,
+    ));
+
+    let llm_credential_delete_req = LlmCredentialDeleteRequest { act_as: None };
+    cases.push(req_case(
+        "req_llm_credential_delete",
+        RequestBody::LlmCredentialDelete(llm_credential_delete_req.clone()),
+        &llm_credential_delete_req,
+    ));
+    let llm_credential_delete_resp = LlmCredentialDeleteResponse { existed: true };
+    cases.push(resp_case(
+        "resp_llm_credential_delete",
+        ResponseBody::LlmCredentialDelete(llm_credential_delete_resp.clone()),
+        &llm_credential_delete_resp,
+    ));
+
+    let llm_credential_verify_req = LlmCredentialVerifyRequest { act_as: None };
+    cases.push(req_case(
+        "req_llm_credential_verify",
+        RequestBody::LlmCredentialVerify(llm_credential_verify_req.clone()),
+        &llm_credential_verify_req,
+    ));
+    // The rejected-key arm: a verification that says the key is bad is a
+    // successful verification, so this outcome is pinned rather than Ok.
+    let llm_credential_verify_resp = LlmCredentialVerifyResponse {
+        outcome: VerifyOutcome::Unauthorized,
+        provider: Some("openai".into()),
+        model: Some("gpt-4.1-mini".into()),
+        detail: Some("provider `openai` rejected the key".into()),
+    };
+    cases.push(resp_case(
+        "resp_llm_credential_verify",
+        ResponseBody::LlmCredentialVerify(llm_credential_verify_resp.clone()),
+        &llm_credential_verify_resp,
+    ));
+
+    // ---- Tenant embedding credentials (0x007A-0x007C) ----
+    //
+    // Deliberately parallel to the LLM credential vectors above, field for
+    // field, so that a diff between the two families shows only what the
+    // contract actually differs on: an embedding credential carries no `kind`
+    // and no `base_url`, carries no `model` on the way *in*, and answers with
+    // a `vector_space` and a registration `probe`.
+    //
+    // The absent `model` on the request is the safety property. A shard's
+    // HNSW holds vectors from one embedding model and hosts many tenants, so
+    // a tenant names a provider registry entry and the operator's entry fixes
+    // the model, the width and the vector space.
+    //
+    // Like the LLM PUT, this golden pins a plaintext `api_key`: a key crosses
+    // the wire exactly once, in this one frame, which is why the op refuses a
+    // connection whose transport does not protect its contents. The value is
+    // obviously a fixture, and the response's `fingerprint` is its last four
+    // characters — that is the whole of what a read ever gives back.
+    let embed_credential_put_req = EmbedCredentialPutRequest {
+        provider: "house-openai".into(),
+        api_key: "not-a-real-key".into(),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_embed_credential_put",
+        RequestBody::EmbedCredentialPut(embed_credential_put_req.clone()),
+        &embed_credential_put_req,
+    ));
+    // `probe` is `Ok` because that is the only outcome a PUT *response* can
+    // carry. Registration measures the vector space from the rows the
+    // provider returns, so a probe that was refused or that reached nobody
+    // never produces a response at all: the first is condemned and the second
+    // measured no space. `vector_space` is the recorded `measured:` identity
+    // of the shard's index, and acceptance means the tenant's endpoint was
+    // measured into that same space.
+    let embed_credential_put_resp = EmbedCredentialPutResponse {
+        provider: "house-openai".into(),
+        model: "text-embedding-3-small".into(),
+        vector_space: "measured:00000000000000000000000000000001".into(),
+        fingerprint: "\u{2026}-key".into(),
+        created_at_unix_nanos: 1_700_000_000_000_000_000,
+        replaced: false,
+        probe: VerifyOutcome::Ok,
+    };
+    cases.push(resp_case(
+        "resp_embed_credential_put",
+        ResponseBody::EmbedCredentialPut(embed_credential_put_resp.clone()),
+        &embed_credential_put_resp,
+    ));
+
+    let embed_credential_get_req = EmbedCredentialGetRequest { act_as: None };
+    cases.push(req_case(
+        "req_embed_credential_get",
+        RequestBody::EmbedCredentialGet(embed_credential_get_req.clone()),
+        &embed_credential_get_req,
+    ));
+    // The populated arm. `inherited` is `true` because an embedding
+    // credential is only ever written at the namespace base, so a caller
+    // reading from a space resolves the namespace's key rather than one of
+    // its own — and must know that before revoking it, since the revocation
+    // takes the key away from every other space too.
+    let embed_credential_get_resp = EmbedCredentialGetResponse {
+        credential: Some(EmbedCredentialView {
+            provider: "house-openai".into(),
+            model: "text-embedding-3-small".into(),
+            vector_space: "measured:00000000000000000000000000000001".into(),
+            fingerprint: "\u{2026}-key".into(),
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            inherited: true,
+        }),
+    };
+    cases.push(resp_case(
+        "resp_embed_credential_get",
+        ResponseBody::EmbedCredentialGet(embed_credential_get_resp.clone()),
+        &embed_credential_get_resp,
+    ));
+    // The empty arm pinned separately: a namespace that has registered no
+    // embedding key is the state every namespace starts in, and the server's
+    // `credential` field is not `skip_serializing_if`, so the key is present
+    // and its value is an explicit CBOR null. A client that omits the key
+    // instead encodes different bytes.
+    let embed_credential_get_resp_empty = EmbedCredentialGetResponse { credential: None };
+    cases.push(resp_case(
+        "resp_embed_credential_get_absent",
+        ResponseBody::EmbedCredentialGet(embed_credential_get_resp_empty.clone()),
+        &embed_credential_get_resp_empty,
+    ));
+
+    let embed_credential_delete_req = EmbedCredentialDeleteRequest { act_as: None };
+    cases.push(req_case(
+        "req_embed_credential_delete",
+        RequestBody::EmbedCredentialDelete(embed_credential_delete_req.clone()),
+        &embed_credential_delete_req,
+    ));
+    let embed_credential_delete_resp = EmbedCredentialDeleteResponse { existed: true };
+    cases.push(resp_case(
+        "resp_embed_credential_delete",
+        ResponseBody::EmbedCredentialDelete(embed_credential_delete_resp.clone()),
+        &embed_credential_delete_resp,
+    ));
+
+    // ---- Admin reconciliation requests / responses ----
+    // Distinct ids pin every UUID position, especially source vs candidate.
+    const PROPOSAL_A: [u8; 16] = [0xa1; 16];
+    const PROPOSAL_B: [u8; 16] = [0xa2; 16];
+    const MERGE_AUDIT: [u8; 16] = [0xa3; 16];
+
+    let admin_list_merge_proposals_req = AdminListMergeProposalsRequest { limit: 37 };
+    cases.push(req_case(
+        "req_admin_list_merge_proposals",
+        RequestBody::AdminListMergeProposals(admin_list_merge_proposals_req),
+        &admin_list_merge_proposals_req,
+    ));
+    // Synthetic wire values: non-zero status / resolution stamps deliberately
+    // exercise every field, although the server's pending-only listing returns
+    // zero for those fields. Scores are distinct, exactly representable f32s.
+    let admin_list_merge_proposals_resp = AdminListMergeProposalsResponse {
+        proposals: vec![
+            MergeProposalView {
+                proposal_id: PROPOSAL_A,
+                source_entity: [0xb1; 16],
+                candidate_entity: [0xb2; 16],
+                confidence: 0.75,
+                tier_that_proposed: 2,
+                status: 1,
+                proposed_at_unix_nanos: EVENT_AT + 101,
+                last_recheck_confidence: 0.875,
+                last_recheck_unix_nanos: EVENT_AT + 202,
+                resolved_at_unix_nanos: EVENT_AT + 303,
+            },
+            MergeProposalView {
+                proposal_id: PROPOSAL_B,
+                source_entity: [0xb3; 16],
+                candidate_entity: [0xb4; 16],
+                confidence: 0.625,
+                tier_that_proposed: 3,
+                status: 2,
+                proposed_at_unix_nanos: EVENT_AT + 404,
+                last_recheck_confidence: 0.5,
+                last_recheck_unix_nanos: EVENT_AT + 505,
+                resolved_at_unix_nanos: EVENT_AT + 606,
+            },
+        ],
+    };
+    cases.push(resp_case(
+        "resp_admin_list_merge_proposals",
+        ResponseBody::AdminListMergeProposals(admin_list_merge_proposals_resp.clone()),
+        &admin_list_merge_proposals_resp,
+    ));
+
+    let admin_approve_merge_req = AdminApproveMergeRequest {
+        proposal_id: PROPOSAL_A,
+    };
+    cases.push(req_case(
+        "req_admin_approve_merge",
+        RequestBody::AdminApproveMerge(admin_approve_merge_req),
+        &admin_approve_merge_req,
+    ));
+    let admin_approve_merge_resp = AdminApproveMergeResponse {
+        proposal_id: PROPOSAL_A,
+        audit_id: MERGE_AUDIT,
+    };
+    cases.push(resp_case(
+        "resp_admin_approve_merge",
+        ResponseBody::AdminApproveMerge(admin_approve_merge_resp),
+        &admin_approve_merge_resp,
+    ));
+
+    let admin_reject_merge_req = AdminRejectMergeRequest {
+        proposal_id: PROPOSAL_B,
+    };
+    cases.push(req_case(
+        "req_admin_reject_merge",
+        RequestBody::AdminRejectMerge(admin_reject_merge_req),
+        &admin_reject_merge_req,
+    ));
+    let admin_reject_merge_resp = AdminRejectMergeResponse {
+        proposal_id: PROPOSAL_B,
+    };
+    cases.push(resp_case(
+        "resp_admin_reject_merge",
+        ResponseBody::AdminRejectMerge(admin_reject_merge_resp),
+        &admin_reject_merge_resp,
+    ));
+
+    let admin_list_pending_contradictions_req = AdminListPendingContradictionsRequest { limit: 19 };
+    cases.push(req_case(
+        "req_admin_list_pending_contradictions",
+        RequestBody::AdminListPendingContradictions(admin_list_pending_contradictions_req),
+        &admin_list_pending_contradictions_req,
+    ));
+    // As above, non-zero outcomes are synthetic codec coverage; live pending
+    // rows have outcome 0. Each nested UUID list also has two distinct entries.
+    let admin_list_pending_contradictions_resp = AdminListPendingContradictionsResponse {
+        contradictions: vec![
+            ContradictionAuditView {
+                audit_id: [0xc1; 16],
+                subject_id: [0xc2; 16],
+                predicate_id: 513,
+                contradicting_statement_ids: vec![[0xc3; 16], [0xc4; 16]],
+                detected_at_unix_nanos: EVENT_AT + 707,
+                outcome: 1,
+            },
+            ContradictionAuditView {
+                audit_id: [0xd1; 16],
+                subject_id: [0xd2; 16],
+                predicate_id: 1027,
+                contradicting_statement_ids: vec![[0xd3; 16], [0xd4; 16]],
+                detected_at_unix_nanos: EVENT_AT + 808,
+                outcome: 2,
+            },
+        ],
+    };
+    cases.push(resp_case(
+        "resp_admin_list_pending_contradictions",
+        ResponseBody::AdminListPendingContradictions(
+            admin_list_pending_contradictions_resp.clone(),
+        ),
+        &admin_list_pending_contradictions_resp,
+    ));
+
     // ---- Capabilities + subscription event ----
     cases.push(resp_case(
         "resp_get_capabilities",
@@ -1901,6 +2670,11 @@ fn corpus() -> Vec<Case> {
         "resp_subscribe_event",
         ResponseBody::SubscribeEvent(sample_subscribe_event()),
         &sample_subscribe_event(),
+    ));
+    cases.push(resp_case(
+        "resp_subscribe_event_stage",
+        ResponseBody::SubscribeEvent(sample_subscribe_event_stage()),
+        &sample_subscribe_event_stage(),
     ));
 
     // ---- Keepalive responses ----
@@ -1923,56 +2697,65 @@ fn corpus() -> Vec<Case> {
     ));
 
     // ---- ERROR responses: cover every category ----
-    for (name, code, category) in [
-        (
-            "resp_error_protocol",
-            ErrorCode::BadMagic,
-            ErrorCategory::Protocol,
-        ),
-        (
-            "resp_error_authentication",
-            ErrorCode::Unauthenticated,
-            ErrorCategory::Authentication,
-        ),
-        (
-            "resp_error_authorization",
-            ErrorCode::PermissionDenied,
-            ErrorCategory::Authorization,
-        ),
-        (
-            "resp_error_validation",
-            ErrorCode::InvalidArgument,
-            ErrorCategory::Validation,
-        ),
-        (
-            "resp_error_not_found",
-            ErrorCode::MemoryNotFound,
-            ErrorCategory::NotFound,
-        ),
-        (
-            "resp_error_conflict",
-            ErrorCode::IdempotencyConflict,
-            ErrorCategory::Conflict,
-        ),
-        (
-            "resp_error_resource_exhausted",
-            ErrorCode::OutOfSlots,
-            ErrorCategory::ResourceExhausted,
-        ),
-        (
-            "resp_error_internal",
-            ErrorCode::Internal,
-            ErrorCategory::Internal,
-        ),
-        (
-            "resp_error_unavailable",
-            ErrorCode::ShardUnavailable,
-            ErrorCategory::Unavailable,
-        ),
-    ] {
+    //
+    // The case list is walked out of `ErrorCategory` through two exhaustive
+    // `match`es rather than written out as an array. `ErrorCategory` is not
+    // `#[non_exhaustive]`, so a category added to the enum makes both matches
+    // below fail to compile until it is given a successor and a representative
+    // code: a missing category is a build error, not a corpus that quietly
+    // covers one fewer case than its name claims.
+    //
+    // What the matches cannot catch: a new variant wired in as an unreachable
+    // dead end (its own `return None` arm, with nothing naming it as a
+    // successor). The compiler forces the author to name it; it does not force
+    // them to put it in the chain.
+    fn next_error_category(category: ErrorCategory) -> Option<ErrorCategory> {
+        Some(match category {
+            ErrorCategory::Protocol => ErrorCategory::Authentication,
+            ErrorCategory::Authentication => ErrorCategory::Authorization,
+            ErrorCategory::Authorization => ErrorCategory::Validation,
+            ErrorCategory::Validation => ErrorCategory::NotFound,
+            ErrorCategory::NotFound => ErrorCategory::Conflict,
+            ErrorCategory::Conflict => ErrorCategory::ResourceExhausted,
+            ErrorCategory::ResourceExhausted => ErrorCategory::Internal,
+            ErrorCategory::Internal => ErrorCategory::Unavailable,
+            ErrorCategory::Unavailable => ErrorCategory::OperatorIntervention,
+            ErrorCategory::OperatorIntervention => return None,
+        })
+    }
+
+    // Fixture name and the representative code pinned for each category.
+    fn error_category_sample(category: ErrorCategory) -> (&'static str, ErrorCode) {
+        match category {
+            ErrorCategory::Protocol => ("resp_error_protocol", ErrorCode::BadMagic),
+            ErrorCategory::Authentication => {
+                ("resp_error_authentication", ErrorCode::Unauthenticated)
+            }
+            ErrorCategory::Authorization => {
+                ("resp_error_authorization", ErrorCode::PermissionDenied)
+            }
+            ErrorCategory::Validation => ("resp_error_validation", ErrorCode::InvalidArgument),
+            ErrorCategory::NotFound => ("resp_error_not_found", ErrorCode::MemoryNotFound),
+            ErrorCategory::Conflict => ("resp_error_conflict", ErrorCode::IdempotencyConflict),
+            ErrorCategory::ResourceExhausted => {
+                ("resp_error_resource_exhausted", ErrorCode::OutOfSlots)
+            }
+            ErrorCategory::Internal => ("resp_error_internal", ErrorCode::Internal),
+            ErrorCategory::Unavailable => ("resp_error_unavailable", ErrorCode::ShardUnavailable),
+            ErrorCategory::OperatorIntervention => (
+                "resp_error_operator_intervention",
+                ErrorCode::ShardStorageFaulted,
+            ),
+        }
+    }
+
+    for category in std::iter::successors(Some(ErrorCategory::Protocol), |category| {
+        next_error_category(*category)
+    }) {
+        let (name, code) = error_category_sample(category);
         let err = ErrorResponse {
-            code: ErrorCodeWire::from(code),
-            category: ErrorCategoryWire::from(category),
+            code: ErrorCodeWire::from(code) as u16,
+            category: ErrorCategoryWire::from(category) as u8,
             message: "fixed error message".into(),
             details: Some(ErrorDetails {
                 field: Some("top_k".into()),
@@ -1984,11 +2767,33 @@ fn corpus() -> Vec<Case> {
         cases.push(resp_case(name, ResponseBody::Error(err.clone()), &err));
     }
 
+    for (name, code, message) in [
+        (
+            "resp_error_space_required",
+            ErrorCode::SpaceRequired,
+            "request requires a space",
+        ),
+        (
+            "resp_error_exact_space_unsupported",
+            ErrorCode::ExactSpaceUnsupported,
+            "command not supported on an exact space",
+        ),
+    ] {
+        let err = ErrorResponse {
+            code: ErrorCodeWire::from(code) as u16,
+            category: ErrorCategoryWire::from(code.category()) as u8,
+            message: message.into(),
+            details: None,
+            retry_after_ms: None,
+        };
+        cases.push(resp_case(name, ResponseBody::Error(err.clone()), &err));
+    }
+
     // Dedicated ActAsDenied case: a per-request-identity denial, distinct
     // from the generic PermissionDenied authorization error above.
     let act_as_denied = ErrorResponse {
-        code: ErrorCodeWire::from(ErrorCode::ActAsDenied),
-        category: ErrorCategoryWire::from(ErrorCategory::Authorization),
+        code: ErrorCodeWire::from(ErrorCode::ActAsDenied) as u16,
+        category: ErrorCategoryWire::from(ErrorCategory::Authorization) as u8,
         message: "principal not entitled to act_as".into(),
         details: None,
         retry_after_ms: None,
@@ -2019,7 +2824,10 @@ fn corpus() -> Vec<Case> {
         Opcode::EncodeReq,
         0x00,
         2,
-        RequestBody::Encode(sample_encode()).encode(),
+        encode_request(
+            &RequestBody::Encode(sample_encode()),
+            request_envelope(Opcode::EncodeReq).as_ref(),
+        ),
     ));
     // ENCODE_VECTOR_DIRECT: the encoded payload is CBOR followed by a raw
     // little-endian f32 trailer (appended by RequestBody::encode). This is
@@ -2029,12 +2837,15 @@ fn corpus() -> Vec<Case> {
         Opcode::EncodeVectorDirectReq,
         0x00,
         3,
-        RequestBody::EncodeVectorDirect(sample_encode_vector_direct()).encode(),
+        encode_request(
+            &RequestBody::EncodeVectorDirect(sample_encode_vector_direct()),
+            request_envelope(Opcode::EncodeVectorDirectReq).as_ref(),
+        ),
     ));
     // Error frame on a per-op stream.
     let err_frame_body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(ErrorCode::MemoryNotFound),
-        category: ErrorCategoryWire::from(ErrorCategory::NotFound),
+        code: ErrorCodeWire::from(ErrorCode::MemoryNotFound) as u16,
+        category: ErrorCategoryWire::from(ErrorCategory::NotFound) as u8,
         message: "fixed error message".into(),
         details: None,
         retry_after_ms: None,
@@ -2044,23 +2855,30 @@ fn corpus() -> Vec<Case> {
         Opcode::Error,
         0x00,
         2,
-        err_frame_body.encode(),
+        encode_response(&err_frame_body, response_envelope(&err_frame_body).as_ref()),
     ));
     // Final streaming RECALL_RESP frame (EOS flag set in the header).
+    let recall_eos = ResponseBody::Recall(RecallResponseFrame {
+        trace: None,
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
+        memories: Vec::new(),
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: Some(0),
+    });
     cases.push(frame_case(
         "frame_recall_eos",
         Opcode::RecallResp,
         0x80,
         2,
-        ResponseBody::Recall(RecallResponseFrame {
-            trace: None,
-            answer_kind: AnswerKindWire::None,
-            memories: Vec::new(),
-            is_final: true,
-            cumulative_count: 0,
-            estimated_remaining: Some(0),
-        })
-        .encode(),
+        encode_response(&recall_eos, response_envelope(&recall_eos).as_ref()),
     ));
 
     const ENT_DUP: [u8; 16] = [0x66; 16];
@@ -2078,7 +2896,8 @@ fn corpus() -> Vec<Case> {
         entity_id: EID,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2094,7 +2913,6 @@ fn corpus() -> Vec<Case> {
     // and `attributes_blob` is a bare `Vec<u8>` with NO `serde_bytes` attribute —
     // it must encode as a CBOR *array of integers*, not a byte string. An SDK
     // that maps every blob field to bytes produces different bytes here.
-    // `entity_id` (EID) and `request_id` (RID) differ so a transposition shows.
     let entity_update = EntityUpdateRequest {
         entity_id: EID,
         canonical_name: "Ada Lovelace".into(),
@@ -2104,7 +2922,7 @@ fn corpus() -> Vec<Case> {
             "Countess of Lovelace".into(),
         ],
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_entity_update",
@@ -2122,7 +2940,7 @@ fn corpus() -> Vec<Case> {
         entity_id: EID,
         new_canonical_name: "Augusta Ada King".into(),
         move_to_alias: true,
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_entity_rename",
@@ -2130,17 +2948,15 @@ fn corpus() -> Vec<Case> {
         &entity_rename,
     ));
 
-    // ENTITY_MERGE (0x0134). Three distinct 16-byte ids in one payload
-    // (survivor / merged / request_id) — the only entity vector that can catch a
-    // survivor-vs-merged swap, which is a silent data-destroying bug on the
-    // server. `confidence` is f32: 0.87 is not representable in binary16, so the
+    // ENTITY_MERGE (0x0134) pins distinct survivor and merged ids.
+    // `confidence` is f32: 0.87 is not representable in binary16, so the
     // golden bytes pin a 4-byte CBOR float and an SDK widening to f64 fails.
     let entity_merge = EntityMergeRequest {
         survivor: EID,
         merged: ENT_DUP,
         confidence: 0.87,
         reason: "same github handle and work email domain".into(),
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_entity_merge",
@@ -2153,11 +2969,11 @@ fn corpus() -> Vec<Case> {
     // that names it after the survivor still round-trips against itself.
     let entity_unmerge = EntityUnmergeRequest {
         merged_entity: ENT_DUP,
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_entity_unmerge",
-        RequestBody::EntityUnmerge(entity_unmerge),
+        RequestBody::EntityUnmerge(entity_unmerge.clone()),
         &entity_unmerge,
     ));
 
@@ -2173,10 +2989,10 @@ fn corpus() -> Vec<Case> {
         resolution_context: "standup notes: mentioned alongside Charles Babbage".into(),
         entity_type_hint: 7,
         allow_create: true,
-        request_id: RID,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2197,10 +3013,10 @@ fn corpus() -> Vec<Case> {
     //     the only vector in the corpus that pins an opaque continuation token,
     //     and the only one that pins it as an array rather than a byte string.
     //   - `act_as` present: ENTITY_LIST enumerates a whole tenant keyspace.
-    // NOTE: the v1 handler currently rejects a non-empty cursor
-    // ("pagination lands in phase 16.7.6"). The corpus is a wire-encoding
-    // oracle and never runs the handler, and an empty cursor would pin nothing
-    // about the field's encoding, so it is populated here on purpose.
+    // NOTE: the v1 handler currently rejects a non-empty cursor. The corpus is
+    // a wire-encoding oracle and never runs the handler, and an empty cursor
+    // would pin nothing about the field's encoding, so it is populated here on
+    // purpose.
     let entity_list = EntityListRequest {
         entity_type_id: 4,
         name_prefix: "Ada".into(),
@@ -2211,7 +3027,8 @@ fn corpus() -> Vec<Case> {
         cursor: b"page:2:ada-lovelace".to_vec(),
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2229,7 +3046,7 @@ fn corpus() -> Vec<Case> {
     let entity_tombstone = EntityTombstoneRequest {
         entity_id: ENT_STALE,
         reason: "bad extraction: matched a product name, not a person".into(),
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_entity_tombstone",
@@ -2250,8 +3067,8 @@ fn corpus() -> Vec<Case> {
     let entity_after_update = EntityView {
         entity_id: EID,
         entity_type_id: 4,
-        canonical_name: "Ada Lovelace".into(),
-        normalized_name: "ada lovelace".into(),
+        canonical_name: Some("Ada Lovelace".into()),
+        normalized_name: Some("ada lovelace".into()),
         aliases: vec![
             "Ada L.".into(),
             "A. Lovelace".into(),
@@ -2259,8 +3076,8 @@ fn corpus() -> Vec<Case> {
         ],
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
         mention_count: 17,
-        created_at_unix_nanos: 1_759_000_000_000_000_000,
-        updated_at_unix_nanos: EVENT_AT,
+        created_at_unix_nanos: Some(1_759_000_000_000_000_000),
+        updated_at_unix_nanos: Some(EVENT_AT),
         merged_into: [0u8; 16],
         embedding_version: 5,
         flags: 0,
@@ -2283,8 +3100,8 @@ fn corpus() -> Vec<Case> {
     let entity_after_rename = EntityView {
         entity_id: EID,
         entity_type_id: 4,
-        canonical_name: "Augusta Ada King".into(),
-        normalized_name: "augusta ada king".into(),
+        canonical_name: Some("Augusta Ada King".into()),
+        normalized_name: Some("augusta ada king".into()),
         aliases: vec![
             "Ada L.".into(),
             "A. Lovelace".into(),
@@ -2294,8 +3111,8 @@ fn corpus() -> Vec<Case> {
         ],
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
         mention_count: 17,
-        created_at_unix_nanos: 1_759_000_000_000_000_000,
-        updated_at_unix_nanos: 1_767_312_000_000_000_000,
+        created_at_unix_nanos: Some(1_759_000_000_000_000_000),
+        updated_at_unix_nanos: Some(1_767_312_000_000_000_000),
         merged_into: [0u8; 16],
         embedding_version: 6,
         flags: 0,
@@ -2369,13 +3186,13 @@ fn corpus() -> Vec<Case> {
     let entity_merged_away = EntityView {
         entity_id: ENT_DUP,
         entity_type_id: 4,
-        canonical_name: "A. Lovelace".into(),
-        normalized_name: "a. lovelace".into(),
+        canonical_name: Some("A. Lovelace".into()),
+        normalized_name: Some("a. lovelace".into()),
         aliases: vec!["Lovelace, A.".into()],
         attributes_blob: b"role=mathematician".to_vec(),
         mention_count: 2,
-        created_at_unix_nanos: 1_759_500_000_000_000_000,
-        updated_at_unix_nanos: 1_767_312_000_000_000_000,
+        created_at_unix_nanos: Some(1_759_500_000_000_000_000),
+        updated_at_unix_nanos: Some(1_767_312_000_000_000_000),
         // Non-zero: this record redirects to EID.
         merged_into: EID,
         embedding_version: 3,
@@ -2388,6 +3205,7 @@ fn corpus() -> Vec<Case> {
         // the requested id, still carrying merged_into), so no redirect hop
         // was walked to reach it — the chain is empty.
         resolved_from: Vec::new(),
+        duplicate_candidates: Vec::new(),
     };
     cases.push(resp_case(
         "resp_entity_get_merged",
@@ -2402,7 +3220,6 @@ fn corpus() -> Vec<Case> {
     const REL_OLD_ID: [u8; 16] = [0x71; 16];
     const REL_NEW_ID: [u8; 16] = [0x72; 16];
     const REL_TO_EID: [u8; 16] = [0x73; 16];
-    const REL_EVIDENCE_OVERFLOW_ID: [u8; 16] = [0x74; 16];
     const STMT_ID: [u8; 16] = [
         0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e,
         0x8f,
@@ -2410,11 +3227,11 @@ fn corpus() -> Vec<Case> {
     const STMT_OLD_ID: [u8; 16] = [0x91; 16];
     const STMT_NEW_ID: [u8; 16] = [0x92; 16];
     const STMT_AUDIT_ID: [u8; 16] = [0x93; 16];
-    const STMT_EVIDENCE_OVERFLOW_ID: [u8; 16] = [0x94; 16];
     // Shared `act_as` for the relation/statement ops that route it.
     let graph_act_as = ActAs {
         namespace: "tenant-acme".into(),
-        space_id: SPACE_STR.into(),
+        space: SPACE_STR.into(),
+        subject: String::new(),
         grant: 0,
     };
 
@@ -2438,10 +3255,8 @@ fn corpus() -> Vec<Case> {
     ));
 
     // RELATION_SUPERSEDE (0x0152). The only case that pins a *nested*
-    // `RelationCreateRequest` inside another request map. The inner
-    // `request_id` differs from the outer one on purpose: an SDK that flattens
-    // the two, or reuses the outer id for the inner map, is caught. This is
-    // also the only relation case with a non-empty `properties_blob`, a
+    // `RelationCreateRequest` inside another request map. This is the only
+    // relation case with a non-empty `properties_blob`, a
     // non-zero `extractor_id`, and a non-zero `valid_to_unix_nanos` (the
     // existing `req_relation_create` leaves all three at their sentinels).
     // NOTE: `properties_blob` is a plain `Vec<u8>` with no `serde_bytes`
@@ -2459,10 +3274,9 @@ fn corpus() -> Vec<Case> {
             valid_from_unix_nanos: EVENT_AT,
             valid_to_unix_nanos: EVENT_AT + 86_400_000_000_000,
             session_id: 11,
-            request_id: REL_NEW_ID,
             act_as: Some(graph_act_as.clone()),
         },
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_relation_supersede",
@@ -2470,14 +3284,16 @@ fn corpus() -> Vec<Case> {
         &relation_supersede,
     ));
 
-    // RELATION_TOMBSTONE (0x0153). Pins that the relation tombstone reason is
-    // a free-text `String` — unlike STATEMENT_TOMBSTONE, which splits it into
-    // a `reason: u8` code plus a `reason_message: String`. The two families
-    // look alike enough that an SDK can easily model relation's as a code.
+    // RELATION_TOMBSTONE (0x0153). Pins that a retired relation is classified
+    // the same way a retired statement is: a `reason: u8` from the closed
+    // audit set plus a free-text `reason_message`. Letting the two families
+    // disagree — a bare `String` reason on one side — is a shape an SDK gets
+    // wrong in whichever direction it guesses.
     let relation_tombstone = RelationTombstoneRequest {
         relation_id: REL_ID,
-        reason: "superseded by a corrected extraction run".into(),
-        request_id: RID,
+        reason: 2,
+        reason_message: "superseded by a corrected extraction run".into(),
+        act_as: None,
     };
     cases.push(req_case(
         "req_relation_tombstone",
@@ -2543,7 +3359,6 @@ fn corpus() -> Vec<Case> {
         max_nodes: 500,
         time_at_unix_nanos: EVENT_AT,
         include_superseded: true,
-        request_id: RID,
         act_as: Some(graph_act_as.clone()),
     };
     cases.push(req_case(
@@ -2573,10 +3388,13 @@ fn corpus() -> Vec<Case> {
         from_entity: EID,
         to_entity: REL_TO_EID,
         properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
-        // Only place in the corpus that pins the second `EvidenceRefWire`
-        // variant. `Inline` is variant 0, so an SDK that hardcodes the tag
-        // round-trips the existing cases fine and fails here.
-        evidence: EvidenceRefWire::Overflow(REL_EVIDENCE_OVERFLOW_ID),
+        // Only place in the corpus that pins an EMPTY evidence list on a
+        // relation view. An SDK that treats the list as non-optional, or that
+        // elides an empty array, round-trips every populated case fine and
+        // fails here. `Inline` is the only variant: an overflow pointer is an
+        // engine id space with no wire form (**I1**), so there is no second
+        // tag for a client to encounter.
+        evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 3,
         extracted_at_unix_nanos: EVENT_AT,
         confidence: 0.72,
@@ -2748,9 +3566,6 @@ fn corpus() -> Vec<Case> {
     //     `StatementValueWire::Blob`, i.e. externally-tagged inside
     //     externally-tagged: `{"Value": {"Blob": [202,254,208,13]}}`.
     //   * non-zero `extractor_id`, non-zero `valid_to`, `schema_version` 4.
-    //
-    // The inner `request_id` differs from the outer one so a flattening SDK is
-    // caught.
     let statement_supersede = StatementSupersedeRequest {
         old_statement_id: STMT_OLD_ID,
         new_statement: StatementCreateRequest {
@@ -2768,10 +3583,9 @@ fn corpus() -> Vec<Case> {
             event_at_unix_nanos: EVENT_AT + 1_800_000_000_000,
             schema_version: 4,
             session_id: 11,
-            request_id: STMT_NEW_ID,
             act_as: Some(graph_act_as.clone()),
         },
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_statement_supersede",
@@ -2787,7 +3601,7 @@ fn corpus() -> Vec<Case> {
         statement_id: STMT_ID,
         reason: 3,
         reason_message: "predicate org:works_on removed in schema v4".into(),
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_statement_tombstone",
@@ -2805,7 +3619,7 @@ fn corpus() -> Vec<Case> {
         statement_id: STMT_OLD_ID,
         reason: 2,
         reason_message: "user asked to delete the dietary-preference statement".into(),
-        request_id: RID,
+        act_as: None,
     };
     cases.push(req_case(
         "req_statement_retract",
@@ -2813,15 +3627,55 @@ fn corpus() -> Vec<Case> {
         &statement_retract,
     ));
 
-    // STATEMENT_HISTORY (0x0145). The smallest request in the family — two
-    // fields, no `request_id` and no `act_as`. Pins exactly that: an SDK that
-    // assumes every typed-graph request carries a `request_id` emits a
-    // three-key map and fails. `include_tombstoned` is `true`, the non-default.
+    // The three currency-moving requests (0x0147-0x0149). All three carry a
+    // statement id plus an audit message, so the hazard is the same as the
+    // retract/tombstone pair: an SDK can route one opcode's payload through
+    // another's encoder. Every value differs between them, and RETIER's
+    // `new_tier` is the only field in the corpus that pins a `TrustTier`
+    // discriminant on the wire.
+    let statement_resolve_conflict = StatementResolveConflictRequest {
+        survivor_statement_id: STMT_NEW_ID,
+        reason_message: "the curated claim stands; the extraction was wrong".into(),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_statement_resolve_conflict",
+        RequestBody::StatementResolveConflict(statement_resolve_conflict.clone()),
+        &statement_resolve_conflict,
+    ));
+
+    let statement_void = StatementVoidRequest {
+        statement_id: STMT_OLD_ID,
+        reason_message: "the interval was never valid: the import double-counted".into(),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_statement_void",
+        RequestBody::StatementVoid(statement_void.clone()),
+        &statement_void,
+    ));
+
+    let statement_retier = StatementRetierRequest {
+        // `3` is `TrustTier::Curated` — the discriminant, not a bitmask.
+        new_tier: 3,
+        statement_id: STMT_NEW_ID,
+        reason_message: "a curator vouched for it after review".into(),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_statement_retier",
+        RequestBody::StatementRetier(statement_retier.clone()),
+        &statement_retier,
+    ));
+
+    // STATEMENT_HISTORY (0x0145) has two fields.
+    // `include_tombstoned` is `true`, the non-default.
     let statement_history_req = StatementHistoryRequest {
         anchor_id: STMT_OLD_ID,
         include_tombstoned: true,
         limit: 100,
         cursor: Vec::new(),
+        act_as: None,
     };
     cases.push(req_case(
         "req_statement_history",
@@ -2898,6 +3752,42 @@ fn corpus() -> Vec<Case> {
         &statement_retract_resp,
     ));
 
+    // The three currency-moving replies (0x01C7-0x01C9). Each pairs a u64
+    // nanos stamp with one count or tier byte, so a transposition of the two
+    // is visible in the bytes. `reverted_valid_to_count` is non-zero on
+    // purpose: the void's revert of the `valid_to` it caused is the half of
+    // the operation most likely to be dropped, and a corpus of zero would not
+    // notice.
+    let statement_resolve_conflict_resp = StatementResolveConflictResponse {
+        resolved_at_unix_nanos: EVENT_AT + 7_200_000_000_000,
+        superseded_count: 2,
+    };
+    cases.push(resp_case(
+        "resp_statement_resolve_conflict",
+        ResponseBody::StatementResolveConflict(statement_resolve_conflict_resp),
+        &statement_resolve_conflict_resp,
+    ));
+
+    let statement_void_resp = StatementVoidResponse {
+        voided_at_unix_nanos: EVENT_AT + 10_800_000_000_000,
+        reverted_valid_to_count: 1,
+    };
+    cases.push(resp_case(
+        "resp_statement_void",
+        ResponseBody::StatementVoid(statement_void_resp),
+        &statement_void_resp,
+    ));
+
+    let statement_retier_resp = StatementRetierResponse {
+        retiered_at_unix_nanos: EVENT_AT + 14_400_000_000_000,
+        previous_tier: 1,
+    };
+    cases.push(resp_case(
+        "resp_statement_retier",
+        ResponseBody::StatementRetier(statement_retier_resp),
+        &statement_retier_resp,
+    ));
+
     // Three `StatementView`s forming one supersession chain, used by the
     // STATEMENT_HISTORY frame below. The existing `sample_statement_view()`
     // pins only the "resolved entity subject / Fact / Value(Text) / not
@@ -2910,6 +3800,7 @@ fn corpus() -> Vec<Case> {
     //   object:         Value(UnixNanos)   |  StatementRef      |  MemoryRef
     //   evidence:       Overflow           |  Inline(2)         |  Inline(1)
     //   is_stateful:    true               |  false             |  true
+    //   state:          Superseded         |  Contested         |  Current
     //
     // v1 — chain root. Pending subject: `subject` is the `[0;16]` sentinel and
     // the audit id lives in `subject_pending_audit_id`, with `flags & 1` set.
@@ -2927,7 +3818,11 @@ fn corpus() -> Vec<Case> {
         // the two numeric variants is caught here and nowhere else.
         object: StatementObjectWire::Value(StatementValueWire::UnixNanos(EVENT_AT)),
         confidence: 0.55,
-        evidence: EvidenceRefWire::Overflow(STMT_EVIDENCE_OVERFLOW_ID),
+        // Only place in the corpus that pins an EMPTY evidence list on a
+        // statement view — what a claim cites when its evidence could not be
+        // resolved, which the read path reports as a degraded row rather than
+        // as a failure. `Inline` is the only variant (**I1**).
+        evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 5,
         extracted_at_unix_nanos: EVENT_AT - 86_400_000_000_000,
         schema_version: 3,
@@ -2945,6 +3840,7 @@ fn corpus() -> Vec<Case> {
         // bit 0 = pending subject.
         flags: 1,
         is_stateful: true,
+        state: ClaimStateWire::Superseded,
     };
     // v2 — middle of the chain. Memory subject (`flags & 2`), so the 16 bytes
     // in `subject` are a packed `MemoryId`, not an `EntityId`. Kind is `Event`
@@ -2976,6 +3872,11 @@ fn corpus() -> Vec<Case> {
         // bit 1 = memory subject.
         flags: 2,
         is_stateful: false,
+        // Contested alongside `flags: 2`: the subject discriminator and the
+        // claim's currency are different columns, and a reader that treats
+        // `flags` as a currency bitfield reports this memory subject as a
+        // contested claim.
+        state: ClaimStateWire::Contested,
     };
     // v3 — current tip. Resolved entity subject (`flags == 0`). Kind is
     // `Custom(9)`: the only NEWTYPE variant of `StatementKindWire`, which
@@ -3007,6 +3908,7 @@ fn corpus() -> Vec<Case> {
         tombstone_reason: 0,
         flags: 0,
         is_stateful: true,
+        state: ClaimStateWire::Current,
     };
 
     // STATEMENT_HISTORY reply (0x01C5). Pins the one response frame that
@@ -3035,8 +3937,7 @@ fn corpus() -> Vec<Case> {
     //
     // Distinct from RID / SPACE / EID / SID so a fixture that echoes the
     // wrong id field fails loudly rather than matching by coincidence.
-    /// Transaction handle. Distinct from RID so an SDK that confuses
-    /// `txn_id` with `request_id` produces different bytes.
+    /// Transaction handle.
     const TXN_ID: [u8; 16] = [0x88; 16];
     /// Second space id — pins the *list* shape of `SubscriptionFilter::spaces`
     /// (a one-element list and a scalar are easy to conflate).
@@ -3077,12 +3978,13 @@ fn corpus() -> Vec<Case> {
         RequestBody::SchemaList(schema_list_req.clone()),
         &schema_list_req,
     ));
-    // Single-field request. The document text differs from `req_schema_upload`'s
-    // so a fixture that cross-wires the two schema-document verbs is visible.
+    // The document text differs from `req_schema_upload`'s so a fixture that
+    // cross-wires the two schema-document verbs is visible.
     let schema_validate_req = SchemaValidateRequest {
         schema_document: "namespace org\ndefine relation_type mentors { from Person to Person }\n"
             .into(),
         act_as: None,
+        scope: Some(SchemaScope::Namespace),
     };
     cases.push(req_case(
         "req_schema_validate",
@@ -3098,8 +4000,8 @@ fn corpus() -> Vec<Case> {
             "namespace org\ndefine entity_type Person { attributes { joined_at: timestamp } }\n"
                 .into(),
         force_drop_existing: true,
-        request_id: RID,
         act_as: None,
+        scope: SchemaScope::Namespace,
     };
     cases.push(req_case(
         "req_schema_replace",
@@ -3115,8 +4017,8 @@ fn corpus() -> Vec<Case> {
         target_kind: 1,
         target_name: "mentors".into(),
         force: true,
-        request_id: RID,
         act_as: None,
+        scope: SchemaScope::Namespace,
     };
     cases.push(req_case(
         "req_schema_drop",
@@ -3130,12 +4032,15 @@ fn corpus() -> Vec<Case> {
     // last key of each map and is omitted when `None`, so the non-delegated
     // fixtures above are byte-identical to their pre-`act_as` form. `grant`
     // is the third, optional key of the `act_as` map (omitted when 0): the
-    // read-shaped verbs pin its absence, the mutating verbs pin the delegable
-    // bits — SCHEMA_UPLOAD (16) for UPLOAD, ADMIN (32) for REPLACE / DROP.
+    // read-shaped verbs pin its absence, the mutating verbs pin explicit
+    // bitfields: SCHEMA_UPLOAD (16) for UPLOAD, ADMIN (32) for REPLACE / DROP.
+    // Wire encoding accepts these bitfields; authorization rejects the
+    // non-delegable ADMIN grants. Authorized REPLACE / DROP need SCHEMA_ADMIN.
     let tenant = |grant: u32| {
         Some(ActAs {
             namespace: "org".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant,
         })
     };
@@ -3159,6 +4064,7 @@ fn corpus() -> Vec<Case> {
     ));
     let schema_validate_act_as = SchemaValidateRequest {
         act_as: tenant(0),
+        scope: Some(SchemaScope::Space),
         ..schema_validate_req.clone()
     };
     cases.push(req_case(
@@ -3170,16 +4076,32 @@ fn corpus() -> Vec<Case> {
         schema_document: "namespace org\ndefine entity_type Person\n".into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: RID,
         act_as: tenant(1 << 4),
+        scope: SchemaScope::Namespace,
     };
     cases.push(req_case(
         "req_schema_upload_act_as_grant",
         RequestBody::SchemaUpload(schema_upload_act_as.clone()),
         &schema_upload_act_as,
     ));
+    // The space-overlay scope, pinned on its own. `act_as` names a space on
+    // this fixture AND on `req_schema_upload_act_as_grant` above, but only
+    // this one declares at that space — the two differ by the `scope` key
+    // alone, which is the contract: a client that reads the scope off
+    // `act_as` instead of sending it would encode these two identically and
+    // silently make every namespace upload an overlay.
+    let schema_upload_space_scope = SchemaUploadRequest {
+        scope: SchemaScope::Space,
+        ..schema_upload_act_as.clone()
+    };
+    cases.push(req_case(
+        "req_schema_upload_space_scope",
+        RequestBody::SchemaUpload(schema_upload_space_scope.clone()),
+        &schema_upload_space_scope,
+    ));
     let schema_replace_act_as = SchemaReplaceRequest {
         act_as: tenant(1 << 5),
+        scope: SchemaScope::Space,
         ..schema_replace_req.clone()
     };
     cases.push(req_case(
@@ -3189,6 +4111,7 @@ fn corpus() -> Vec<Case> {
     ));
     let schema_drop_act_as = SchemaDropRequest {
         act_as: tenant(1 << 5),
+        scope: SchemaScope::Space,
         ..schema_drop_req.clone()
     };
     cases.push(req_case(
@@ -3199,16 +4122,13 @@ fn corpus() -> Vec<Case> {
 
     // ---- Schema responses ----
     //
-    // `source_blob` is the parsed-AST JSON and `schema_document` the verbatim
-    // DSL: two length-prefixed byte-ish fields adjacent in the map. They carry
-    // deliberately different content so an SDK that reads one into the other
-    // fails. `schema_version` (3) and `validator_version` (2) are distinct
-    // small u32s for the same reason.
+    // `schema_version` (3) and `validator_version` (2) are distinct small u32s
+    // so an SDK that reads one into the other fails against this vector
+    // instead of passing by coincidence.
     let schema_get_resp = SchemaGetResponse {
         namespace: "org".into(),
         schema_version: 3,
         schema_document: "namespace org\ndefine entity_type Person { attributes {} }\n".into(),
-        source_blob: br#"{"namespace":"org","entity_types":["Person"]}"#.to_vec(),
         uploaded_at_unix_nanos: EVENT_AT,
         validator_version: 2,
     };
@@ -3362,7 +4282,8 @@ fn corpus() -> Vec<Case> {
         max_inflight: 64,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -3447,13 +4368,14 @@ fn corpus() -> Vec<Case> {
         RequestBody::GetCapabilities(get_capabilities_req.clone()),
         &get_capabilities_req,
     ));
-    // Delegated capabilities: the formerly fieldless map now carries one
-    // optional key. `grant` is 0 and therefore omitted — the nested `act_as`
+    // Delegated capabilities: the request map carries one optional key.
+    // `grant` is 0 and therefore omitted — the nested `act_as`
     // map is the same two-key shape every other op carries.
     let get_capabilities_act_as = GetCapabilitiesRequest {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -3467,20 +4389,18 @@ fn corpus() -> Vec<Case> {
     //
     // `Contradicts` is the one edge kind whose weight range is [-1, 1]; the
     // negative weight pins the signed f32 path that every other weight field
-    // in the corpus (all non-negative) leaves untested. `txn_id` is `Some`
-    // and distinct from `request_id`, so the optional-uuid codec
-    // (`opt_byte_array16`) is exercised in its present form, and the two
-    // 16-byte ids can't be swapped unnoticed.
+    // in the corpus (all non-negative) leaves untested. A present `txn_id`
+    // exercises the optional UUID codec.
     let link_req = LinkRequest {
         source: LINK_SRC,
         target: LINK_DST,
         kind: EdgeKindWire::Contradicts,
         weight: -0.75,
-        request_id: RID,
         txn_id: Some(TXN_ID),
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -3496,11 +4416,11 @@ fn corpus() -> Vec<Case> {
         source: LINK_SRC,
         target: LINK_DST,
         kind: EdgeKindWire::PartOf,
-        request_id: RID,
         txn_id: Some(TXN_ID),
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
-            space_id: SPACE_STR.into(),
+            space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -3544,7 +4464,7 @@ fn corpus() -> Vec<Case> {
         created_at_unix_nanos: EVENT_AT,
         edges_out_count: 5,
         embedding_model_fp: FP,
-        pending_stages: vec![StageKind::Extractor, StageKind::Hype],
+        pending_stages: vec![StageKind::Extractor, StageKind::AutoEdge],
         has_active_schema: true,
         trace: None,
     };
@@ -3628,6 +4548,8 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         ("txn.commit_resp", Opcode::TxnCommitResp),
         ("txn.abort_resp", Opcode::TxnAbortResp),
         ("capabilities.get_resp", Opcode::GetCapabilitiesResp),
+        ("entity.type_list_req", Opcode::EntityTypeListReq),
+        ("entity.type_list_resp", Opcode::EntityTypeListResp),
         ("extractor.list_req", Opcode::ExtractorListReq),
         ("extractor.list_resp", Opcode::ExtractorListResp),
         ("registry.space_create", Opcode::SpaceCreateReq),
@@ -3642,6 +4564,35 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         ("registry.session_list_resp", Opcode::SessionListResp),
         ("registry.session_delete", Opcode::SessionDeleteReq),
         ("registry.session_delete_resp", Opcode::SessionDeleteResp),
+        ("credential.embed_put", Opcode::EmbedCredentialPutReq),
+        ("credential.embed_put_resp", Opcode::EmbedCredentialPutResp),
+        ("credential.embed_get", Opcode::EmbedCredentialGetReq),
+        ("credential.embed_get_resp", Opcode::EmbedCredentialGetResp),
+        ("credential.embed_delete", Opcode::EmbedCredentialDeleteReq),
+        (
+            "credential.embed_delete_resp",
+            Opcode::EmbedCredentialDeleteResp,
+        ),
+        (
+            "admin.list_merge_proposals",
+            Opcode::AdminListMergeProposalsReq,
+        ),
+        (
+            "admin.list_merge_proposals_resp",
+            Opcode::AdminListMergeProposalsResp,
+        ),
+        ("admin.approve_merge", Opcode::AdminApproveMergeReq),
+        ("admin.approve_merge_resp", Opcode::AdminApproveMergeResp),
+        ("admin.reject_merge", Opcode::AdminRejectMergeReq),
+        ("admin.reject_merge_resp", Opcode::AdminRejectMergeResp),
+        (
+            "admin.list_pending_contradictions",
+            Opcode::AdminListPendingContradictionsReq,
+        ),
+        (
+            "admin.list_pending_contradictions_resp",
+            Opcode::AdminListPendingContradictionsResp,
+        ),
         ("subscribe.event", Opcode::SubscribeEvent),
         ("keepalive.pong", Opcode::Pong),
         ("keepalive.server_ping", Opcode::ServerPing),
@@ -3670,6 +4621,39 @@ struct ManifestEntry {
     opcode: String,
     kind: String,
     payload_len: usize,
+}
+
+#[test]
+fn envelope_roundtrip() {
+    let request = RequestBody::EncodeVectorDirect(sample_encode_vector_direct());
+    let request_case = req_case("vector", request.clone(), &sample_encode_vector_direct());
+    (request_case.roundtrip)(&request_case.bytes).expect("round-trip envelope and vector tail");
+    let wrong_request = RequestEnvelope {
+        idempotency_key: Some(RID),
+        ..RequestEnvelope::default()
+    };
+    let wrong_request_bytes = encode_request(&request, Some(&wrong_request));
+    assert!((request_case.roundtrip)(&wrong_request_bytes)
+        .unwrap_err()
+        .starts_with("envelope mismatch:"));
+
+    let response = ResponseBody::Encode(sample_encode_response());
+    let response_case = resp_case("response", response.clone(), &sample_encode_response());
+    (response_case.roundtrip)(&response_case.bytes).expect("round-trip envelope and response");
+    let mut wrong_response = response_envelope(&response).expect("operation envelope");
+    wrong_response.receipt = Receipt::new(
+        Opcode::RecallReq.as_u16(),
+        wrong_response.server_request_id,
+        ReceiptOutcome::Ok,
+    );
+    let wrong_response_bytes = encode_response(&response, Some(&wrong_response));
+    assert!((response_case.roundtrip)(&wrong_response_bytes)
+        .unwrap_err()
+        .starts_with("envelope mismatch:"));
+    for malformed in [&[0xa1][..], &[0xff][..]] {
+        assert!(RequestEnvelope::decode_prefix(malformed).is_err());
+        assert!(ResponseEnvelope::decode_prefix(malformed).is_err());
+    }
 }
 
 #[test]
@@ -3713,6 +4697,11 @@ fn wire_encoding_matches_golden_corpus_bytes() {
                     case.name,
                     bin_path.display()
                 )),
+            }
+            match fs::read_to_string(&json_path) {
+                Ok(golden) if golden == format!("{}\n", case.json) => {}
+                Ok(_) => failures.push(format!("{}: JSON mirror differs from golden", case.name)),
+                Err(error) => failures.push(format!("{}: {error}", json_path.display())),
             }
         }
 

@@ -15,8 +15,9 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (worker) (rate(brain_worker_cycles_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "sum by (worker) (rate(brain_worker_cycles_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "suffix: runs/s" } }
     },
     {
       "id": 2,
@@ -25,7 +26,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (worker) (rate(brain_worker_processed_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (worker) (rate(brain_worker_processed_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -35,7 +36,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (worker) (rate(brain_worker_errors_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (worker) (rate(brain_worker_errors_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -45,7 +46,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "time() - max by (worker) (brain_worker_last_run_unixtime)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "time() - max by (worker) (brain_worker_last_run_unixtime)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -55,9 +56,9 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(rate(brain_auto_edge_edges_written_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "sum(rate(brain_temporal_edge_edges_written_total[5m]))", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "sum(rate(brain_causal_edge_edges_written_total[5m]))", "refId": "C", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(rate(brain_auto_edge_edges_written_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "sum(rate(brain_temporal_edge_edges_written_total[5m]))", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "sum(rate(brain_causal_edge_edges_written_total[5m]))", "refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -67,7 +68,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(rate(brain_extractor_items_written_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(rate(brain_extractor_items_written_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -77,17 +78,88 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "histogram_quantile(0.99, sum by (le) (rate(brain_auto_edge_cycle_duration_seconds_bucket[5m])))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(brain_auto_edge_cycle_duration_seconds_bucket[5m])))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
       "id": 8,
-      "title": "Statement Embed Rows Embedded Rate",
+      "title": "Extraction Worker Up",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 24,
+        "h": 8
+      },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
       "targets": [
-        { "expr": "sum(rate(brain_statement_embed_rows_embedded_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "brain_extraction_worker_up", "legendFormat": "{{instance}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Extraction Worker Cold Starts",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "suffix: starts/s" } },
+      "targets": [
+        { "expr": "sum by (instance) (rate(brain_extraction_worker_cold_starts_total[5m]))", "legendFormat": "{{instance}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Extraction Worker Batch Latency",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (instance, le) (rate(brain_extraction_worker_batch_ms_bucket[5m])))", "legendFormat": "{{instance}} · p50", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "histogram_quantile(0.99, sum by (instance, le) (rate(brain_extraction_worker_batch_ms_bucket[5m])))", "legendFormat": "{{instance}} · p99", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Extraction Worker Restarts",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "suffix: restarts/s" } },
+      "targets": [
+        { "expr": "sum by (instance) (rate(brain_extraction_worker_restarts_total[5m]))", "legendFormat": "{{instance}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Extraction Worker Model-load Failures",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "suffix: failures/s" } },
+      "targets": [
+        { "expr": "sum by (instance) (rate(brain_extraction_worker_model_load_failures_total[5m]))", "legendFormat": "{{instance}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     }
   ]

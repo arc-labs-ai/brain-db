@@ -1,6 +1,6 @@
 # 08.02 Write-Ahead Log
 
-The WAL: overview, byte-level record formats, and the durability mechanism (O_DIRECT, RWF_DSYNC, group commit). The WAL is Brain's durability mechanism — every state-mutating operation is appended to the WAL and fsync'd before the operation is acknowledged. After a crash, the WAL is replayed to reconstruct Brain's state.
+The WAL: overview, byte-level record formats, and the durability mechanism (buffered io_uring, `write_at` + `fdatasync`, group commit). The WAL is Brain's durability mechanism — every state-mutating operation is appended to the WAL and made durable before the operation is acknowledged. After a crash, the WAL is replayed to reconstruct Brain's state.
 
 ## Overview
 
@@ -40,7 +40,11 @@ LSNs persist across restarts. The recovery process determines the highest LSN se
 
 ### 4. Segments
 
-The WAL is split into fixed-size **segments**: 256 MiB by default. Each segment is a separate file:
+The WAL is split into **segments**. `[shard] wal_segment_size_bytes` controls their rollover size, is validated as non-zero at boot, and is passed into the shard's `WalConfig::max_segment_bytes`. The storage library's default segment size is the compiled constant `WAL_SEGMENT_SIZE_BYTES = 256 MiB`.
+
+The total-bytes checkpoint threshold is independently compiled as `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`: **1 GiB per shard**, with both factors hardcoded. It is not configurable today. Rollover above the threshold forces a checkpoint; this is not a strict disk ceiling. A failed checkpoint leaves the WAL over the threshold and the next rollover retries it. Retention deletes only non-active segments whose last LSN is below `durable_lsn`, with `retention_extra_lsns = 0` in every deployment. The highest-sequence active segment is never deleted and remains indefinitely without a rollover.
+
+Each segment is a separate file:
 
 ```
 wal/
@@ -51,7 +55,7 @@ wal/
 
 Segment names are 10-digit zero-padded sequence numbers. The `.wal` extension is for tools; Brain identifies segments by the name pattern.
 
-When the active segment fills (reaches ~256 MiB), a new segment is started. The previous segment is closed and made read-only (logically; Brain just stops appending).
+When the active segment plus the next record would exceed the configured segment size, a new segment is started. The previous segment is closed and made read-only (logically; Brain just stops appending).
 
 256 MiB is a balance:
 - Larger segments → fewer files, less overhead per fsync.
@@ -77,40 +81,48 @@ Each WAL record carries:
 [record_footer: 8 bytes (CRC32C of header + payload)]
 ```
 
-The record header includes:
-- LSN (8 bytes)
-- record_type (1 byte) — encode, forget, link, etc.
-- payload_length (4 bytes)
-- timestamp (8 bytes, unix nanoseconds)
-- agent_id (16 bytes; for routing-aware filtering during SUBSCRIBE)
-- ...
+The record header is exactly 32 bytes and holds:
+- `lsn` (8 bytes)
+- `record_type` (1 byte) — encode, forget, link, etc.
+- `flags` (1 byte)
+- 2 reserved bytes
+- `payload_length` (4 bytes)
+- `timestamp_ns` (8 bytes, unix nanoseconds)
+- `space_id_lo64` (8 bytes — the **low 64 bits** of the space UUID, for cheap filtering during a SUBSCRIBE scan; the full 16-byte id is in the payload where it is needed)
 
 Detailed format is in § Record formats below.
 
 ### 7. Synchronization
 
-A WAL append happens through the per-shard writer task. The writer:
+Appends reach the segment through one **group committer** task per shard, which owns the active `WalSegment`. Appenders enqueue records on a channel and await a per-call ack; the committer:
 
-1. Receives the record (from the request handler).
-2. Buffers it in the active segment's append buffer.
-3. Decides when to fsync (group commit window, see below).
-4. Submits a `pwritev2` with `RWF_DSYNC` via io_uring.
-5. Once the kernel signals completion, the record is durable.
-6. Acknowledges to the request handler.
+1. Awaits the first record of a batch.
+2. Accumulates further records into the active segment's append buffer.
+3. Decides when to flush (group commit window, see below).
+4. Submits a `write_at` for the whole buffer, then an `fdatasync` — both through io_uring on this shard's executor.
+5. Once the kernel signals the `fdatasync` complete, every record in the batch is durable.
+6. Signals every pending ack with its LSN.
 
-The single-writer-per-shard discipline means there's no lock contention; the writer task is the only producer of WAL records for that shard.
+Several appenders can be in flight at once on a shard, because the shard dispatches a bounded number of requests concurrently. They are not a contention problem: the committer owns the segment, and all of them live on the same single-threaded executor, so there is no cross-thread synchronization on the hot path.
+
+Two producers reach the committer:
+
+- The **WAL-drain task**, which carries writer batches across the bounded channel that bridges the `Send + Sync` writer handle to the `!Sync` `Wal`. The drain is sequential, so writer LSNs are assigned in a single well-defined order.
+- The **checkpoint path**, which appends `CHECKPOINT_BEGIN` and `CHECKPOINT_END` directly.
 
 ### 8. Group commit
 
-Instead of fsync-per-record (slow), the WAL uses **group commit**: many records share a single fsync.
+Instead of a sync per record (slow), the WAL uses **group commit**: many records share a single `write_at` + `fdatasync` pair.
 
-A group commit window is small (default: 100 µs). All records that arrive within the window are fsync'd together.
+The window is `GroupCommitConfig::commit_window`, **100 µs**, and the batch budget is `max_batch_bytes`, **60 KiB**, which flushes early when reached. Both are compiled-in defaults: `GroupCommitConfig` is not reachable from any config file, and a shard is spawned with `WalConfig::default()`.
 
 The trade-off:
 - Smaller window → lower latency per record, less batching, more fsync overhead.
 - Larger window → higher latency per record (waiting for window to close), but better fsync amortization.
 
-100 µs is short enough that p50 latency isn't dominated by waiting; long enough to gather meaningful batches under load.
+100 µs is meant to be short enough that a single record's latency is not dominated by waiting, and long enough to gather meaningful batches under load. Both are design intent: **no WAL percentile has been measured.**
+
+The batch budget does double duty: the shard's concurrent-dispatch bound is derived from it (`max_batch_bytes / 4 KiB`, floored at two — 15 at the default). That coupling is what makes the window reachable. A second appender has to be able to arrive while the first is waiting for durability, and the bound is set so the number that can arrive matches the number of records the batch has room for. Raising `max_batch_bytes` would widen both together — which requires a code change, since neither is configurable.
 
 Detailed group-commit protocol is in § Durability below.
 
@@ -162,28 +174,21 @@ Detailed recovery procedure in [`04_recovery.md`](04_recovery.md).
 
 ### 12. The fsync barrier and what it means
 
-When "fsync'd" is used, it means the kernel has confirmed the data is on stable storage. For NVMe SSDs:
+When this chapter says a record is durable, it means the `fdatasync` following its batch's `write_at` has completed. For NVMe SSDs:
 
-- A successful fsync (specifically `pwritev2` with `RWF_DSYNC`) means the data is in the device's write buffer or beyond (depending on device-level flush behavior).
-- For most NVMe devices configured with FUA (Force Unit Access), the data has reached non-volatile media.
-- For consumer-grade SSDs without FUA, a power loss may still lose buffered data; this is a property of the device, not of Brain.
+- A successful `fdatasync` means the data is in the device's write buffer or beyond, depending on device-level flush behaviour.
+- For devices honouring FUA (Force Unit Access), the data has reached non-volatile media.
+- For consumer-grade SSDs without it, a power loss may still lose buffered data; that is a property of the device, not of Brain.
 
-Brain trusts the kernel's fsync semantics. Operators are responsible for using storage that honors fsync correctly. Most enterprise storage does; cheap consumer hardware sometimes lies.
+Brain trusts the kernel's sync semantics. Operators are responsible for using storage that honours them. Most enterprise storage does; cheap consumer hardware sometimes lies.
 
 ### 13. WAL throughput
 
-A single WAL writer can sustain:
+**No WAL throughput figure has been measured.** What bounds it is one `write_at` plus one `fdatasync` per batch, amortised across up to 60 KiB of records, on one shard's executor — so the ceiling is the device's sync rate times the mean batch size, and both are the deployment's.
 
-- ~50K records/second on commodity NVMe (with group commit).
-- ~200K records/second on enterprise NVMe with high IOPS.
-- Higher on PMEM/Optane (close to a million).
+A tighter bound sits above the device: a shard admits at most 15 concurrent requests at the default batch budget (§8), so no more than that many writer batches can be inside one window regardless of offered load.
 
-These numbers assume:
-- Group commit window of 100 µs.
-- Records of typical size (1-2 KB for ENCODE).
-- Modern Linux kernel (5.8+) with io_uring.
-
-The write rate is per-shard. A node with 32 shards can sustain ~1.6M records/second aggregate.
+The write rate is per-shard, and shards are independent (§11 under Durability), so aggregate throughput scales with the shard count until the device saturates. Measure it on the deployment rather than quoting a figure.
 
 ### 14. The WAL's relationship with the metadata store
 
@@ -192,13 +197,12 @@ The metadata store (redb) has its own internal log/journal that ensures atomicit
 The interaction:
 
 1. Brain writes its own WAL record.
-2. Brain fsyncs the WAL.
-3. Brain begins a redb transaction.
-4. Brain modifies redb tables (with redb's internal journaling).
-5. Brain commits the redb transaction (which syncs internally).
-6. Brain may proceed to update the arena and HNSW.
+2. The record's batch is made durable (`write_at` + `fdatasync`).
+3. Brain inserts into the HNSW — before the transaction opens, so a failure abandons the write while the wtxn's lifetime stays minimal.
+4. Brain begins a redb transaction.
+5. Brain modifies redb tables (with redb's internal journaling) and commits, which syncs internally.
 
-If the system crashes after step 2 but before step 5, recovery replays the Brain WAL record, which redoes step 3-5.
+If the system crashes after step 2 but before step 5's commit, recovery replays the WAL record, which redoes steps 4–5. The arena is not in this sequence at all: nothing on the live path writes a slot ([`03_write_path.md`](03_write_path.md) §5).
 
 Detailed write-path protocol is in [`03_write_path.md`](03_write_path.md).
 
@@ -235,9 +239,9 @@ Each record starts with a 32-byte header:
 | 10 | 2 | reserved | zero |
 | 12 | 4 | payload_length | u32 LE |
 | 16 | 8 | timestamp | u64 LE, unix nanoseconds |
-| 24 | 8 | agent_id_lo64 | u64 LE (low 8 bytes of agent UUID) |
+| 24 | 8 | space_id_lo64 | u64 LE (low 8 bytes of the space UUID) |
 
-The full agent UUID is 16 bytes; only the low 64 bits are stored in the header for filtering. The full UUID is in the payload when needed.
+The full `space_id` is 16 bytes; only the low 64 bits sit in the header, for cheap filtering during a scan. The full id is in the payload where it is needed. The header deliberately carries no `namespace_id`: the namespace is implied by the shard's own scope, and a 16-byte key in a 32-byte header would leave no room for the LSN and length fields a scan needs first.
 
 After the record header comes the payload (variable length, exactly `payload_length` bytes), followed by an 8-byte footer:
 
@@ -263,127 +267,212 @@ The `record_type` byte:
 | 6 | RECLAIM | A tombstoned slot was reclaimed |
 | 7 | CONSOLIDATE | The consolidation worker created a Consolidated memory |
 | 8 | UPDATE_KIND | A memory's kind was changed |
-| 9 | UPDATE_CONTEXT | A memory's context was changed |
+| 9 | UPDATE_SESSION | A memory's session was changed |
 | 10 | CHECKPOINT_BEGIN | A checkpoint started |
 | 11 | CHECKPOINT_END | A checkpoint completed |
 | 12 | TXN_BEGIN | A transaction started |
 | 13 | TXN_COMMIT | A transaction committed |
 | 14 | TXN_ABORT | A transaction was aborted |
 | 15 | MIGRATE_EMBEDDING | A memory was re-embedded with a new model |
-| 16-127 | Reserved for future record types | |
+| 16-127 | Typed-graph, registry and lifecycle records (§21) | |
 | 128-255 | Reserved for future major version | |
 
 Each type's payload format is specified below.
 
 ### 4. Flags byte
 
-The `flags` byte:
+The `flags` byte carries **exactly one** defined bit:
 
-| Bit | Meaning |
-|---|---|
-| 0 | Part of a transaction (see TxnId in payload) |
-| 1 | Coalesced (this record represents multiple logical operations of the same type) |
-| 2 | Replayed (set during recovery; helps idempotency in re-recovery scenarios) |
-| 3-7 | Reserved |
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | `FLAG_SUBSCRIBE_EVENT` | This record is a subscribe-replay change-feed event, not a state mutation. Recovery skips it. |
+| 1-7 | — | Reserved; zero |
+
+That is the whole of the flags byte. There is no transaction-membership bit, no coalescing bit and no replayed bit:
+
+- **Transaction membership** is carried by the `txn_id` in the record's own payload and by the `TXN_BEGIN`/`TXN_COMMIT` bracketing, not by a flag. Recovery's state machine buffers records between a begin and its matching commit; it reads no flag to decide which ones belong (§14).
+- **Coalescing** needs no flag because `UPDATE_SALIENCE` is *always* encoded with a count prefix, even for one tuple (§9). One uniform encoder beats branching on a flag.
+- **A replayed marker** would have to be written back into an append-only log, which the format does not permit. Idempotency is achieved by checking current state instead (see [`04_recovery.md`](04_recovery.md) §5).
+
+`FLAG_SUBSCRIBE_EVENT` exists because a typed-graph mutation is WAL-logged **twice**: once as the durable write record that recovery replays, and once as a CBOR-encoded change-feed event so subscribe-replay can reconstruct the feed after a restart. Both carry the same `record_type`, so the kind byte alone cannot tell them apart. The event record sets the flag; recovery skips flagged records, and subscribe-replay does the inverse.
 
 ### 5. ENCODE record payload
 
 ```
-struct EncodeRecord {
-    memory_id: MemoryId,             // 16 bytes (slot_id + version assigned by allocator)
-    request_id: RequestId,           // 16 bytes (UUIDv7)
-    agent_id: AgentId,               // 16 bytes (full UUID; matches header low64)
-    context_id: ContextId,           // 8 bytes
-    kind: u8,                        // 1 byte (Episodic/Semantic/Consolidated)
-    salience_initial: f32,           // 4 bytes
-    embedding_model_fp: [u8; 16],    // 16 bytes
-    text_length: u32,                // 4 bytes
-    text: [u8; text_length],         // UTF-8
-    vector: [f32; 384],              // 1536 bytes (only if FLAG_INCLUDE_VECTOR)
-    // edges follow only if FLAG_INCLUDE_EDGES
-    edge_count: u16,
-    edges: [EdgeRecord; edge_count],
+struct EncodePayload {
+    memory_id: MemoryId,             // 16 bytes
+    request_id: RequestId,           // 16 bytes
+    space_id: SpaceId,               // 16 bytes (full UUID; matches the header's low64)
+    namespace_id: NamespaceId,       // the owning tenant
+    session_id: SessionId,
+    kind: MemoryKind,                // Episodic / Semantic / Consolidated
+    salience_initial: f32,
+    embedding_model_fp: [u8; 16],
+    sealed_text: Vec<u8>,            // u32 byte length + opaque sealed payload
+    text_len: u32,                   // plaintext length, without opening the seal
+    sealed_vector: Vec<u8>,          // u32 byte length + opaque sealed payload
+    vector_dims: u16,                // plaintext element count; zero when absent
+    edges: Vec<EdgePayload>,         // always count-prefixed
+    request_hash: [u8; 32],          // BLAKE3 of the canonical request body
+    response_payload: Vec<u8>,       // rkyv of the original EncodeResponse
+    deduplicate: bool,
+    occurred_at_unix_nanos: Option<u64>,
+    subject: Option<[u8; 16]>,
+    tier: u8,
+    content_hash: Option<[u8; 32]>,
 }
 ```
 
-The vector is included in ENCODE records by default. This makes the WAL self-sufficient: replay can reconstruct the arena without consulting the metadata store. The cost is ~1.5 KB per encode in the WAL.
+Four of those fields exist because recovery would otherwise silently lose something, and each is worth naming:
 
-For deployments that prefer smaller WAL records, a configuration option excludes the vector (the WAL just records "this memory was encoded"; the arena and metadata store the vector). Recovery is still correct as long as both the arena and WAL survive together.
+- **`namespace_id`.** Without it replay would re-persist every memory under the SYSTEM namespace, breaking tenant isolation across a restart.
+- **`request_hash` + `response_payload`.** Together they repopulate the idempotency cache, so a retry after a restart with the same `request_id` returns the *byte-identical* original response when the payload matches, and a conflict when it diverges.
+- **`deduplicate`.** Tells replay whether to reinsert the `fingerprints` row and stamp the memory's back-reference. False for an ordinary ENCODE, so the dedup index stays untouched.
+- **`occurred_at_unix_nanos`.** Client event time. Without it replay would rebuild the row with `None` and lose the caller's timeline.
 
-Default: include the vector.
+Text and embedding payloads are sealed before WAL append. Each travels as
+a `u32` byte length followed by opaque sealed bytes; replay copies them to
+redb without opening or re-sealing them. The embedding is a little-endian
+f32 run before sealing, with its plaintext element count carried separately
+as `vector_dims`. An absent vector has zero dimensions. Replay validates a
+present vector against `brain_core::VECTOR_DIM` (1024); slot width is always
+64 bytes and does not depend on that count.
+
+The source text length, subject, trust tier and optional dedup hash are pinned
+in the record because replay cannot infer them from ciphertext or current
+credentials. Consolidate and MigrateEmbedding use the same sealed-payload
+framing. No record kind may materialize its embedding in the arena.
 
 ### 6. FORGET record payload
 
 ```
-struct ForgetRecord {
+struct ForgetPayload {
     memory_id: MemoryId,             // 16 bytes
     request_id: RequestId,           // 16 bytes
-    mode: u8,                        // 0 = soft, 1 = hard
-    reason: u8,                      // 0 = client request, 1 = eviction, ...
+    space_id: SpaceId,               // 16 bytes
+    mode: ForgetMode,                // 0 = Soft, 1 = Hard
+    reason: ForgetReason,            // 0 = ClientRequest, 1 = Eviction
 }
 ```
 
-Total payload: 34 bytes. Plus header + footer = 74 bytes per FORGET record.
+`space_id` is carried so subscribe-replay can route a replayed `Forgotten` event through the same per-space allowlist that filters a live publish. Without it a multi-tenant subscriber filtering by `spaces` would silently drop every replayed forget.
+
+`ForgetReason::Eviction` is a **decodable value no producer writes.** It exists in the enum and in the decoder's match, and nothing in the engine constructs it, because there is no eviction ([`01_arena.md`](01_arena.md) §6 under Growth). Every forget on disk carries `ClientRequest`.
 
 ### 7. LINK record payload
 
 ```
-struct LinkRecord {
-    source: MemoryId,                // 16 bytes
-    target: MemoryId,                // 16 bytes
-    edge_kind: u8,                   // 1 byte (one of the 8 edge types)
-    weight: f32,                     // 4 bytes
-    origin: u8,                      // 0 = explicit, 1 = auto-derived
+struct LinkPayload {
+    source: NodeRef,                 // not a bare MemoryId
+    target: NodeRef,
+    edge_kind: EdgeKindRef,          // Builtin(EdgeKind) | Mentions | Typed(RelationTypeId)
+    weight: f32,
+    origin: EdgeOrigin,              // explicit vs auto-derived
 }
 ```
+
+The endpoints are `NodeRef` and the label is `EdgeKindRef` rather than a bare `MemoryId` and a single byte, so one WAL kind carries memory-to-memory edges, mention edges (`Memory →(mentions)→ Entity`) and typed-relation references through the same frame. `EdgeKindRef` has three forms — a builtin kind, `Mentions`, and a typed relation id — with tags 3..=255 reserved.
+
+`EdgePayload`, the inline edge form inside an `ENCODE` record (§5), has the same shape.
 
 ### 8. UNLINK record payload
 
 ```
-struct UnlinkRecord {
-    source: MemoryId,
-    target: MemoryId,
-    edge_kind: u8,
-    edge_seq: u32,                   // For multi-edges
+struct UnlinkPayload {
+    source: NodeRef,
+    target: NodeRef,
+    edge_kind: EdgeKindRef,
+    edge_seq: u32,                   // for multi-edges
 }
 ```
 
 ### 9. UPDATE_SALIENCE record payload
 
 ```
-struct UpdateSalienceRecord {
+struct UpdateSaliencePayload {
+    updates: Vec<SalienceUpdate>,    // u32 count prefix, then the tuples
+}
+
+struct SalienceUpdate {
     memory_id: MemoryId,
     new_salience: f32,
-    reason: u8,                      // 0 = access, 1 = decay, 2 = explicit
+    reason: SalienceReason,          // 0 = Access, 1 = Decay, 2 = Explicit
 }
 ```
 
-These records are common (every access boost generates one). They're typically coalesced — one UPDATE_SALIENCE record may cover multiple logical updates within a small time window. The `flags` bit 1 (coalesced) is set when this happens; the payload then carries multiple `(memory_id, new_salience, reason)` tuples.
+The count prefix is **always** emitted, `1` in the non-coalesced case. One uniform encoder is simpler than branching on a flag at this layer — which is also why there is no coalesced flag in the flags byte (§4).
 
-For typical workloads, salience updates are the most numerous WAL records. Coalescing brings them under control.
+These records are the most numerous kind in a typical workload: every access boost and every decay pass produces salience updates. Carrying several tuples in one record is what keeps them from dominating the log.
 
 ### 10. RECLAIM record payload
 
 ```
-struct ReclaimRecord {
-    slot_id: u64,                    // 6 effective bytes
+struct ReclaimPayload {
+    slot_id: u64,
     old_version: u32,
     new_version: u32,
+    memory_id: MemoryId,             // appended after the base three fields
 }
 ```
 
-A RECLAIM record indicates a slot was reused. It's the WAL signal that the old MemoryId becomes invalid.
+`memory_id` is carried so the metadata sink can delete the reclaimed memory's row by primary key in O(1) instead of scanning the `memories` table.
+
+The grace-expiry worker produces RECLAIM through the shard writer before
+teardown. The payload is exactly 32 bytes; framing adds a 32-byte header and
+8-byte footer, for a 72-byte logical record before batching or I/O overhead.
+
+The apply contract is:
+
+- `slot_id == memory_id.slot()` and `old_version == memory_id.version()`.
+- `old_version + 1` must be representable and `new_version` must be at least
+  that value. Live admission selects `max(stored_version, old_version) + 1`
+  before append; exhausted candidates are skipped without a record.
+- The full MemoryId supplies namespace routing and the exact primary key.
+  No vector, text, key or edge list is included. The accepted decision is
+  replayed without recalculating grace from recovery wall-clock time.
+- Primary row, scope membership, sealed payload, adjacent-edge, evidence and
+  undo cleanup commits atomically with `max(stored_version, new_version)` in
+  the owning namespace store. Repeating apply does not increment again.
+  An absent primary row still receives idempotent by-ID cleanup and monotonic
+  retirement; scoped cleanup uses the row when it exists.
+- Derived HyPE aids are deleted in their separate cache transaction after
+  primary commit, on live apply and replay. The writer marks the LSN committed
+  only after both phases succeed.
+- Arena replay MUST preserve an occupied slot above `old_version`, and any
+  slot above `new_version`. Otherwise it raises the version monotonically,
+  clears flags, stamps the record time and refreshes the metadata-only CRC.
+
+Restore and Forget contend with reclamation through a per-memory lifecycle
+reservation acquired before WAL append. Cached successful retries remain
+available before contention checks. Reclaim skips a busy memory; a new
+Restore/Forget submission for it returns Conflict without appending.
+
+Once reclaim starts its append, cancellation or failure conservatively keeps
+the memory reserved until restart, even when durability is uncertain. A
+WAL-durable but unapplied record remains outstanding in the committed
+watermark; the drain MUST NOT abandon it because the reply receiver vanished.
+Recovery completes the decision before the shard serves again. There is no
+in-process retry promise for an interrupted accepted reclaim.
+
+RECLAIM retires an occupant; it does not authorize slot recycling. The
+persistent shard-wide slot cursor and witness survive deletion. This
+contract assumes the primary teardown remains one transaction: splitting it
+would require storing scope independently of the deleted row.
 
 ### 11. CONSOLIDATE record payload
 
 ```
-struct ConsolidateRecord {
-    new_memory_id: MemoryId,         // The new Consolidated memory
-    source_memory_ids: Vec<MemoryId>, // The episodic memories consolidated
-    text_length: u32,
-    text: [u8; text_length],
-    vector: [f32; 384],
+struct ConsolidatePayload {
+    new_memory_id: MemoryId,
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    source_memory_ids: Vec<MemoryId>,
+    sealed_text: Vec<u8>,
+    text_len: u32,
+    sealed_vector: Vec<u8>,
+    vector_dims: u16,
     embedding_model_fp: [u8; 16],
+    tier: u8,
 }
 ```
 
@@ -398,12 +487,12 @@ struct UpdateKindRecord {
 }
 ```
 
-### 13. UPDATE_CONTEXT record payload
+### 13. UPDATE_SESSION record payload
 
 ```
-struct UpdateContextRecord {
+struct UpdateSessionRecord {
     memory_id: MemoryId,
-    new_context_id: ContextId,
+    new_session_id: SessionId,
 }
 ```
 
@@ -425,7 +514,7 @@ struct TxnAbortRecord {
 }
 ```
 
-Records within a transaction carry the `txn_id` in their payload (in addition to having `flags` bit 0 set).
+Records within a transaction carry the `txn_id` in their payload. They set **no flag** — the only defined flag bit means "subscribe event" (§4), and transaction membership is decided by the bracketing plus the payload's id.
 
 Recovery treats transactional records as a unit:
 - TXN_BEGIN seen, TXN_COMMIT seen: apply all records in between.
@@ -452,21 +541,25 @@ struct CheckpointEndRecord {
 ### 16. MIGRATE_EMBEDDING record payload
 
 ```
-struct MigrateEmbeddingRecord {
+struct MigrateEmbeddingPayload {
     memory_id: MemoryId,
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    subject: Option<[u8; 16]>,
     old_fingerprint: [u8; 16],
     new_fingerprint: [u8; 16],
-    new_vector: [f32; 384],
+    sealed_vector: Vec<u8>,
+    vector_dims: u16,
 }
 ```
 
-This is what the migration worker writes when it re-embeds a memory.
+The record kind, its payload type and its decoder all exist, and **no producer writes one.** There is no migration worker ([`../07_embedding/06_migration.md`](../07_embedding/06_migration.md)); recovery copies its sealed vector to redb, updates model provenance and clears the row's `STALE` flag. The arena helper `update_slot_embedding_fingerprint` changes only fingerprint, timestamp and CRC; it writes no vector. The frame is reserved capacity, not a path.
 
 ### 17. Record alignment
 
-Records are not padded to any alignment within a segment. They're packed back-to-back. The segment grows by appending records; the file's tail is the next free byte.
+Records are **not padded to any alignment** within a segment. They are packed back-to-back at byte offsets, and the file's tail is the next free byte.
 
-For O_DIRECT writes (see § Durability below), the writes themselves must be aligned to the device's block size (typically 4 KB). Brain buffers records in an aligned page-sized buffer until full, then writes the buffer.
+Nothing requires otherwise. The WAL is a buffered file, not `O_DIRECT` (see § Durability below), so neither the buffer's address nor a flush's length has to be a multiple of a block size, and no flush is padded up to a boundary. That is the main simplification buffered I/O buys here: the framing has no alignment rules to state.
 
 ### 18. CRC32C semantics
 
@@ -480,13 +573,15 @@ CRC mismatches during recovery indicate truncation (last record was being writte
 
 ### 19. Maximum record size
 
-A record's `payload_length` field is u32 — supports up to 4 GiB payloads. In practice:
+A record's `payload_length` field is u32, so the framing could carry up to 4 GiB. Brain caps it at `MAX_PAYLOAD = 16 MiB`, a **compiled-in constant with no configuration key**.
 
-- ENCODE records are typically 2-3 KiB (with the included vector).
-- CONSOLIDATE records may be 5-10 KiB (multiple source IDs, text, vector).
-- Other record types are much smaller.
+The cap is enforced as a fail-stop, not as a graceful rejection: `WalRecord::encode_into` asserts the payload fits and **panics** if it does not. Request-layer validation is what keeps an oversized payload from ever reaching the encoder, and the panic is the backstop for an internal invariant violation — consistent with the rule that Brain never silently writes corrupt bytes.
 
-Brain enforces a configurable max record size (default: 16 MiB) to prevent pathologically-large records from causing problems. Records larger than the limit are rejected at the request validation layer.
+In practice:
+
+- ENCODE records are a few KiB, including the sealed 4096-byte plaintext embedding plus the text and the stored response payload.
+- CONSOLIDATE records are larger: several source ids, the summary text, and a vector.
+- Other kinds are much smaller.
 
 ### 20. Record indexing
 
@@ -496,240 +591,201 @@ Within a segment, records are scanned linearly. There's no per-record index; for
 
 For random-access patterns (recovery only needs sequential), no index is needed.
 
-### 21. Record types added when a schema is declared
+### 21. Typed-graph record types
 
-A shard with a declared schema also persists entity / statement / relation / schema / audit mutations through the same WAL. These slot into the reserved range (16–127) of the `record_type` byte; the segment header, 32-byte record header, footer CRC, and transaction bracketing rules in §1–§4 and §10 are unchanged. The frame body selects its parser by `record_type`:
+Entity / statement / relation / schema / audit mutations go through the same WAL. These occupy the reserved range above `0x0F`; the segment header, 32-byte record header, footer CRC, and transaction bracketing rules in §1–§4 and §10 are unchanged. The frame body selects its parser by `record_type`:
 
-| Record type | Body |
-|---|---|
-| ENTITY_CREATE | entity record |
-| ENTITY_UPDATE | entity delta |
-| ENTITY_MERGE | merge record |
-| ENTITY_TOMBSTONE | tombstone mark |
-| STATEMENT_CREATE | statement record |
-| STATEMENT_SUPERSEDE | (old, new) supersession |
-| STATEMENT_TOMBSTONE | tombstone |
-| RELATION_CREATE | relation record |
-| RELATION_SUPERSEDE | supersession |
-| RELATION_TOMBSTONE | tombstone |
-| SCHEMA_UPDATE | schema document |
-| AUDIT | audit entry (for replay) |
+| Value | Record type | Body |
+|---|---|---|
+| 0x10 | ENTITY_CREATE | entity record |
+| 0x11 | ENTITY_UPDATE | entity attribute / alias delta |
+| 0x12 | ENTITY_MERGE | merge of one entity into another |
+| 0x13 | ENTITY_TOMBSTONE | tombstone mark |
+| 0x14 | ENTITY_RENAME | canonical-name rename (alias-trail policy) |
+| 0x15 | ENTITY_UNMERGE | reverse of a prior merge |
+| 0x20 | STATEMENT_CREATE | statement record |
+| 0x21 | STATEMENT_SUPERSEDE | (old, new) supersession |
+| 0x22 | STATEMENT_TOMBSTONE | tombstone |
+| 0x30 | RELATION_CREATE | relation record |
+| 0x31 | RELATION_SUPERSEDE | supersession |
+| 0x32 | RELATION_TOMBSTONE | tombstone |
+| 0x40 | SCHEMA_UPDATE | schema document |
+| 0x50 | AUDIT | extractor / resolution audit entry |
+| 0x51 | STAGE_COMPLETED | background-stage completion — **change feed only**, see below |
+| 0x60 | SPACE_CREATE | space registry row provisioned |
+| 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
+| 0x64 | RESTORE_MEMORY | un-tombstone a soft-forgotten memory |
+| 0x66 | SPACE_TRANSACTION | exact-generation transaction, including session create and delete members |
 
-Recovery: on startup, the WAL is replayed. Memory frames (§3) hydrate memory state; entity/statement/relation frames hydrate the schema-activated state. Derived indexes (tantivy, entity/statement HNSW) are rebuilt from the authoritative redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md) §14) if missing or corrupt.
+Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Three do not, and are first-class typed payloads instead — relation create / supersede / tombstone, so recovery can rebuild the unified edge row and its sidecar atomically, and `RESTORE_MEMORY`, which is the exact mirror of `FORGET` and re-activates the row, clears `tombstoned_at`, re-inserts the timeline entry and restores the dedup fingerprint, idempotently.
+
+**`STAGE_COMPLETED` (0x51) is not state.** It is a subscribe-replay change-feed record — the durable backing for a `StageCompleted` event — and there is no table it hydrates, unlike every typed-graph write which has a durable counterpart. It is always flagged `FLAG_SUBSCRIBE_EVENT` and **recovery skips it**, exactly like the flagged typed-graph event records. A replay that applied it would be replaying a notification.
+
+Recovery: on startup, the WAL is replayed. Memory frames (§3) hydrate memory state; entity / statement / relation / registry frames hydrate the rest. Derived indexes (tantivy, entity / statement HNSW) are rebuilt from the authoritative redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_layout.md) §14) if missing or corrupt.
+
+A replay failure caused by the **record's own illegality** — a create the API already refused — is a skip, not corruption; see [`04_recovery.md`](04_recovery.md) §5a. The distinction is what keeps one legitimately-refused request from making a shard permanently unbootable.
 
 ## Durability
 
-The WAL's durability mechanism: O_DIRECT, RWF_DSYNC, group commit. This is where Linux kernel primitives meet Brain's per-record guarantees.
+The WAL's durability mechanism: a buffered io_uring file, `write_at` + `fdatasync`, group commit. This is where Linux kernel primitives meet Brain's per-record guarantees.
 
 ### 1. The durability commitment
 
 When Brain acknowledges a state-mutating operation, it has guaranteed:
 
-1. The WAL record is on stable storage (fsync semantics).
+1. The WAL record is on stable storage.
 2. All earlier records are also on stable storage (no out-of-order durability).
 
-Properly speaking, the second guarantee is implied by the first (the WAL is sequential), but it's worth stating explicitly.
+The second guarantee is stronger than it has to be and is load-bearing for recovery: the committer owns the file, append offsets increase strictly, and `fdatasync` flushes the *whole* file's dirty data. So a record cannot be acknowledged while an earlier byte of its segment is still volatile — which is what lets recovery treat a durability hole in the active segment as a truncation point rather than as unrepairable corruption ([`04_recovery.md`](04_recovery.md) §10.3).
 
 After acknowledgment, Brain can crash and the operation will be recovered.
 
 ### 2. The kernel primitives
 
-Three kernel primitives form Brain's durability machinery:
+#### 2.1 No O_DIRECT
 
-#### 2.1 O_DIRECT
+A WAL's access pattern argues for `O_DIRECT` — sequential writes, nothing re-read except during recovery, no benefit from the page cache. Brain does **not** use it.
 
-When opening WAL segment files, Brain uses `O_DIRECT`:
+A segment is a `glommio::io::BufferedFile`. Every open, write and sync goes through io_uring on the shard's own executor, and through the page cache.
 
-```rust
-let fd = unsafe {
-    libc::open(
-        path.as_ptr(),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_DIRECT,
-        0o600,
-    )
-};
-```
+What that costs: double-buffering (Brain's append buffer plus the kernel's page cache) and page-cache pollution from bytes nothing re-reads.
 
-`O_DIRECT` semantics:
-- Writes go through the kernel directly to the device, bypassing the page cache.
-- Buffers must be aligned to the device's block size (typically 4 KB).
-- Buffer lengths must be multiples of the block size.
-- No double-buffering (kernel page cache + user buffer).
+What it buys: **no alignment constraints anywhere.** No buffer has to be block-aligned, no flush length has to be a multiple of a block size, and no flush is padded up to a boundary with filler bytes that recovery would have to recognise. Records sit back-to-back at byte offsets (§17 under Record Formats) and the framing has no alignment rules at all.
 
-For the WAL, this is appropriate: Brain never re-reads the bytes from the file (except during recovery, when the page cache being clean is fine). Avoiding the page cache means:
-- No memory used for caching pages Brain does not re-read.
-- More predictable latency (no page-cache writeback variance).
+#### 2.2 No RWF_DSYNC either — `write_at` then `fdatasync`
 
-Reference: `O_DIRECT` is defined in `<fcntl.h>` and the kernel UAPI header [`include/uapi/asm-generic/fcntl.h`](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h).
-
-#### 2.2 RWF_DSYNC
-
-When writing WAL records, Brain uses the `RWF_DSYNC` flag in `pwritev2`:
+`pwritev2` with `RWF_DSYNC` would perform the write and return only once the data is durable, in one syscall. Brain uses the two-call equivalent:
 
 ```rust
-const RWF_DSYNC: u32 = 0x00000002;
-
-unsafe {
-    libc::syscall(
-        libc::SYS_pwritev2,
-        fd,
-        iovecs.as_ptr(),
-        iovecs.len(),
-        offset,
-        RWF_DSYNC,
-    )
-}
+let got = self.file.write_at(buf, offset).await?;   // io_uring
+if got != wanted { return Err(ShortWrite { wanted, got }); }
+self.file.fdatasync().await?;                        // io_uring
 ```
 
-`RWF_DSYNC` semantics:
-- The write is performed.
-- The kernel ensures the data is on stable storage before returning.
-- Equivalent to `pwritev` followed by `fdatasync`, but in a single syscall.
+The reason is plain: Glommio's typed `BufferedFile` API does not expose `RWF_DSYNC`, so the equivalent is `write_at` followed by `fdatasync`. Same durability guarantee, one extra syscall — **per batch, not per record**, which is what group commit makes cheap.
 
-The numeric value `0x2` is from the Linux UAPI [`include/uapi/linux/fs.h`](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h).
+A short write is treated as a failure rather than retried from the partial offset: `ShortWrite` names what was wanted and what landed.
 
-`fdatasync` (as opposed to `fsync`) syncs only data, not metadata changes that don't affect data accessibility. For WAL appends to existing segments, this is appropriate — the file's size update is metadata that the recovery doesn't strictly need (CRC failures at the truncation boundary will detect the truncation).
+`fdatasync` rather than `fsync` syncs data but not metadata that does not affect data accessibility. For appends to an existing segment that is the right choice — the file's size update is metadata recovery does not need, because recovery trusts CRC-validated records rather than the file length (§10).
 
-For new segment files, Brain `fsync`s the parent directory after creating a new segment, ensuring the directory entry is durable.
+For a **new** segment file, Brain additionally `fsync`s the parent directory, so the directory entry is durable before any record goes into the file.
 
-#### 2.3 io_uring
+#### 2.3 io_uring, through Glommio
 
-Rather than calling `pwritev2` synchronously, Brain submits writes via io_uring:
+Both operations are io_uring submissions on the shard's own `LocalExecutor`; the committer task awaits each completion. Glommio owns the ring.
 
-```rust
-let mut sqe = ring.next_submission_entry();
-sqe.set_op(io_uring::opcode::Writev::CODE)
-   .set_fd(fd)
-   .set_addr(iovecs.as_ptr() as u64)
-   .set_len(iovecs.len() as u32)
-   .set_offset(offset)
-   .set_rw_flags(RWF_DSYNC);
-ring.submit();
-```
-
-The io_uring submission queues the write; a completion arrives later via the completion queue. The writer task awaits the completion before acknowledging.
-
-io_uring's value here:
-- Multiple writes can be in flight simultaneously (different shards' WALs).
-- The syscall overhead is amortized across submissions.
-- Modern kernels (5.8+) support `pwritev2` via io_uring with proper semantics.
-
-The [`liburing`](https://github.com/axboe/liburing) library provides the userspace abstraction. The Glommio runtime wraps it.
+What that buys:
+- The shard's reactor stays schedulable while a sync is outstanding.
+- Different shards' WALs are different files on different executors, so their syncs are independent (§11).
 
 ### 3. The buffer
 
-The WAL writer maintains an aligned buffer for accumulating records:
+A `WalSegment` holds a plain `Vec<u8>` append buffer plus the count of bytes already on disk:
 
 ```rust
-struct WalWriter {
-    fd: RawFd,
-    file_offset: u64,
-    buffer: AlignedBuffer,           // 4 KB aligned, 64 KB capacity
-    pending_records: Vec<PendingRecord>,
+pub struct WalSegment {
+    file: BufferedFile,
+    write_buf: Vec<u8>,          // no alignment, no fixed capacity
+    bytes_on_disk: usize,
+    // segment_seq, starting_lsn, shard_uuid, path
 }
 ```
 
-The buffer's size is configurable; default 64 KB. Larger buffers gather more records per flush but increase per-flush latency.
+The buffer has **no fixed capacity**; it grows as records are appended. What bounds it is the 60 KiB flush threshold (§4), not an allocation.
 
-When a record is appended:
-1. Serialize the record into the buffer at the current write offset.
-2. Track the record in `pending_records` (LSN, awakener channel).
-3. Schedule a group-commit flush (see § 4 below).
+`append_record` serializes a record into the buffer and returns the bytes it contributed. It is pure in-memory and touches no disk.
 
-When a flush happens:
-1. Round the buffer's used size up to the next 4 KB boundary (padding with zero bytes that recovery will interpret as a CRC-failed record and stop at).
-2. Submit a `pwritev2` with `RWF_DSYNC` for the buffer's content.
-3. Wait for completion.
-4. Notify all pending records' awakeners.
-5. Advance `file_offset` and reset the buffer for the next batch.
+A flush writes the whole buffer at offset `WAL_SEGMENT_HEADER_LEN + bytes_on_disk`, takes the buffer by value (io_uring keeps it for the operation's duration), then advances `bytes_on_disk`. There are two flush operations and the distinction matters:
+
+- **`flush`** — `write_at` only. The records are in the page cache, **not** on stable storage. Used where durability is not being claimed.
+- **`flush_durable`** — `write_at` then `fdatasync`. This is the one that backs an ack.
+
+Both are no-ops on an empty buffer.
 
 ### 4. Group commit timing
 
 Two triggers fire a group commit:
 
-1. **Time-based:** A 100 µs timer (the group-commit window). When the timer fires, flush whatever's in the buffer.
-2. **Size-based:** The buffer fills (reaches 60 KB out of 64 KB capacity). Flush immediately.
+1. **Time-based:** once the *first* record of a batch has arrived, the committer waits up to `commit_window` — 100 µs — for more.
+2. **Size-based:** the buffer reaches `max_batch_bytes` — 60 KiB — and flushes immediately.
 
-The 100 µs window:
-- Short enough that p50 latency for a single-record write is dominated by fsync, not waiting.
-- Long enough to gather meaningful batches under load (1000 records/sec → 1 record per 100 µs window typical; 10K rec/sec → 1-2 records per window).
+Note the shape of the first trigger: the window opens on arrival, not on a repeating timer. An idle shard holds nothing and waits on the submission channel; a lone record's wait is bounded by the window, and a busy shard's window closes early on size.
 
-For very low-rate workloads, every record fsyncs alone; group commit doesn't help, but the latency floor is fsync alone. For high-rate workloads, group commit amortizes fsync over many records.
+The ceiling on one shard is the dispatch bound: at most 15 requests can be in flight at the default batch budget (§8 under Overview), so a window can hold at most that many writer batches regardless of offered load.
 
-### 5. The fsync latency floor
+For very low-rate workloads every record syncs alone and group commit buys nothing, but the floor is one sync. For high-rate workloads it amortises one sync over many records.
 
-On modern NVMe, a single fsync (with FUA) takes ~50-200 µs. With group commit, each record's wait time is dominated by:
+Neither value is configurable (§8 under Overview).
 
-- Time waiting for the group-commit window to close: 0-100 µs (avg 50 µs).
-- Time for the actual fsync: 50-200 µs.
+### 5. The latency floor
 
-Per-record wait time: 50-300 µs typical, depending on load and storage. For Brain's overall p99 < 25 ms target, the WAL is a small fraction.
+Each record's wait is the window it sat in plus the device's sync time:
+
+- Waiting for the window to close: 0–100 µs, bounded by `commit_window`.
+- The `write_at` + `fdatasync` pair: the device's.
+
+**No WAL latency percentile has been measured**, here or anywhere. The window is a bound Brain controls; the sync is not.
 
 ### 6. Pre-allocation
 
-When a new segment is created, Brain uses `fallocate` to pre-allocate its full size (256 MiB):
+On creating a segment, Brain pre-allocates its full 256 MiB — **keeping the logical file length unchanged**:
 
 ```rust
-unsafe {
-    libc::fallocate(
-        fd,
-        0,           // mode 0 = allocate
-        0,           // offset
-        SEGMENT_SIZE as i64,  // 256 MiB
-    );
-}
+file.pre_allocate(WAL_SEGMENT_SIZE_BYTES as u64, /* keep_size */ true).await
 ```
 
-Pre-allocation:
-- Reduces filesystem metadata churn during the segment's life (extent already allocated).
-- Provides early warning of disk-full conditions (fails at segment creation, not mid-record).
-- Improves write performance (writes overwrite already-allocated blocks rather than triggering extent allocation).
+Two consequences of `keep_size = true`:
 
-The pre-allocated file appears full to `ls -l` but is mostly zeros (sparse if the FS allows; explicit zero blocks otherwise).
+- **Recovery keeps reading only record bytes.** The file's reported length still ends at the last written byte, so a reader does not have to distinguish reserved space from records.
+- **`ls -l` reports the logical size, not 256 MiB.** The reservation shows up in the block count, not the length.
+
+What the reservation buys is that later appends do not have to extend filesystem extents.
+
+It is **best-effort**. If `pre_allocate` fails — an unsupported filesystem, for instance — the failure is logged at warn ("continuing with extent growth") and segment creation proceeds. Pre-allocation is therefore not a disk-full early warning: a deployment where it silently no-ops still meets ENOSPC mid-record.
 
 ### 7. Segment rollover
 
-When the active segment fills (reaches ~256 MiB), a rollover occurs:
+`Wal` triggers a rollover when the active segment plus the next record would exceed `max_segment_bytes`. The sequence:
 
-1. The current group commit completes (flushing the last records into the old segment).
-2. A new segment file is created.
-3. The new segment's header is written and fsync'd.
-4. The directory containing segments is fsync'd (so the new file's directory entry is durable).
-5. Subsequent records go to the new segment.
+1. Drain the current group commit, flushing the last records into the old segment.
+2. Close the old segment.
+3. Create the new segment file, write its 4 KB header, and `fdatasync` it.
+4. `fsync` the WAL directory, so the new file's directory entry is durable.
+5. Install a fresh committer; subsequent records go to the new segment.
 
-The rollover briefly stalls writes (the writer task is busy with the new-segment setup). On NVMe, this is < 5 ms.
+A rollover is serialized by a dedicated permit. A second appender that also chose rollover blocks on that permit and, on acquiring it, observes the advanced segment sequence and retries against the fresh committer — rather than tearing down a committer twice.
+
+A write batch that straddles a rollover therefore costs one extra sync: the drain's, plus the new segment's header sync.
 
 ### 8. The durability protocol
 
-For a single record, the timeline:
+For a single record:
 
-```
-T=0 µs:   Record is appended to in-memory buffer.
-T=10 µs:  Group-commit window timer started (or extended).
-T=110 µs: Window closes; flush triggered.
-T=110 µs: pwritev2 with RWF_DSYNC submitted via io_uring.
-T=160 µs: Kernel begins write to NVMe.
-T=210 µs: NVMe acknowledges write.
-T=210 µs: Kernel returns completion to io_uring.
-T=215 µs: Brain notifies record's awaiter.
-```
+1. The record is enqueued on the committer's submission channel; the appender holds an `AppendHandle` backed by a one-shot ack channel.
+2. The committer, having taken the first record of a batch, waits up to 100 µs for more — or stops early at 60 KiB.
+3. `flush_durable`: one `write_at` for the whole batch, then one `fdatasync`.
+4. Every pending handle in the batch is signalled with its LSN.
 
-Plus or minus device variance. Typical p50 ~150 µs, p99 ~500 µs.
+The appender awaits `AppendHandle::wait()`, which is the point at which durability is observed. The handle is `#[must_use]`: dropping it without awaiting means durability was never observed.
 
 ### 9. Failure of the underlying device
 
-If `pwritev2` returns an error (device removed, OOM in the kernel, etc.), Brain:
+A failed flush is **terminal for the process**, not a transient to retry. There is no circuit breaker, no consecutive-failure window and no threshold:
 
-1. Logs the error.
-2. Marks the WAL as "broken"; no further records can be written.
-3. Existing in-flight records receive errors.
-4. Brain transitions to a degraded state where reads are still possible but writes fail with `WalUnavailable`.
+1. The failure latches the shard's `WalFault`, shared by every committer the shard will ever start — including one a rollover installs, so replacing the committer task cannot lose the refusal.
+2. Every in-flight handle receives `CommitError::WalBroken`.
+3. Every subsequent append receives the same.
+4. The latch is **never cleared**. Only restarting the shard process clears it, because that re-derives the WAL tail from the bytes actually on disk.
 
-Recovery from this state requires operator intervention (replace storage, check disk, restart Brain).
+Operations surface this to clients as `ShardStorageFaulted` (`0x00A0`, category `OperatorIntervention`) — terminal, and explicitly not to be retried.
 
-### 10. The fsync-on-data-only choice
+**No marker is written to disk.** Recovery derives `next_lsn` and the physical tail from the bytes themselves, so the dangerous divergence cannot survive a restart; if the underlying cause persists, the first flush after restart latches again immediately. A sticky on-disk marker would turn a transient device fault into a shard that refuses to boot until an operator deletes an undocumented file.
 
-Brain uses `fdatasync` semantics (via `RWF_DSYNC`) rather than full `fsync`. This means:
+Why terminal rather than retried: a durability failure means the shard can no longer prove that *any* write reached stable storage. Acking something it cannot log is the one thing it must never do.
+
+### 10. The data-only sync choice
+
+Brain syncs with `fdatasync` rather than `fsync`. This means:
 
 - Data writes are synchronized.
 - File metadata changes (file size, modification time) might not be synchronized.
@@ -750,11 +806,11 @@ Each shard has its own WAL. Different shards' fsyncs are independent:
 - Different io_uring submissions.
 - Different kernel-side queues.
 
-A slow disk write on shard A doesn't delay shard B's fsyncs. This matters for latency tail at scale: per-shard isolation prevents one slow shard from poisoning the cluster.
+A slow write on shard A does not delay shard B's. This matters for the latency tail: per-shard isolation keeps one slow shard from dragging down the rest of the process. Those shards are executors on cores of the same machine — Brain is a single-node server, so there is no cluster here to poison.
 
 ### 12. Battery-backed write caches and the SSD's role
 
-On enterprise SSDs with FUA (Force Unit Access), `RWF_DSYNC` semantics include flushing to non-volatile media. On consumer SSDs without FUA, the data may sit in a volatile DRAM cache that survives only as long as the device's super-capacitor allows.
+On enterprise SSDs honouring FUA (Force Unit Access), `fdatasync` reaches non-volatile media. On consumer SSDs without it, the data may sit in a volatile DRAM cache that survives only as long as the device's super-capacitor allows.
 
 For deployments using consumer SSDs, Brain's durability is "best effort" — the kernel reports the write as durable, but a power loss may still lose recently-written records.
 
@@ -762,18 +818,14 @@ Enterprise SSDs with FUA are recommended for production. For development or test
 
 ### 13. The reverse case: too-frequent fsync
 
-If the workload has many small writes and the group-commit window doesn't gather enough records to amortize, fsync overhead can dominate. Symptoms:
+If the workload has many small writes and the group-commit window does not gather enough records to amortize, sync overhead can dominate. Symptoms:
 
-- High WAL write latency (p99 > 1 ms).
-- Low write throughput (much less than the device's write IOPS suggest).
+- High WAL write latency.
+- Write throughput well below what the device's IOPS suggest.
 
-Mitigations:
+**There is nothing to tune.** The group-commit window and the batch budget are compiled-in defaults with no configuration path (§8 under Overview, §4 above), and the segment size key that does exist reaches nothing (§4 under Overview). Salience-update coalescing is already unconditional (§9 under Record Formats).
 
-- Increase the group-commit window (default 100 µs; up to ~500 µs).
-- Increase the buffer size (default 64 KB; up to a few MB).
-- Coalesce salience updates (already done).
-
-These knobs are exposed in configuration; operators tune as needed.
+What is left is structural: the shard's own dispatch bound caps how many writer batches a window can hold, so a shard that cannot fill its windows is a shard whose request concurrency is the limit, not its WAL. Add shards. Changing the window itself means changing `GroupCommitConfig::default()` and rebuilding.
 
 ---
 

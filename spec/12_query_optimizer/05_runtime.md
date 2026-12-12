@@ -8,79 +8,76 @@ How concurrent executions interact within a shard and across shards.
 
 ## 1. The Glommio executor model
 
-Each shard runs on a dedicated OS thread, pinned to a CPU core. On that thread, a Glommio executor schedules many async tasks.
+Each shard runs on a dedicated OS thread. The thread is **not pinned to a core**: placement is unbound, and no configuration key asks for a fixed one. On that thread, a Glommio executor schedules many async tasks.
 
 Tasks include:
 - Connection handlers.
-- Request executors (one per in-flight request).
-- The writer task.
+- Request executors (one per in-flight request, writes included).
 - Background workers (decay, consolidation).
 
-Glommio multiplexes them via cooperative async scheduling. No OS-level context switches; just future-state machine resumption.
+Glommio multiplexes them via cooperative async scheduling. No OS-level session switches; just future-state machine resumption.
 
 ## 2. The single-writer pattern
 
 Within a shard:
-- Many request executors run concurrently (reads in particular).
-- One writer task processes mutations sequentially.
+- Many request executors run concurrently, reads and writes alike.
+- One writer handle, which they all call, and at most one open redb write transaction.
 
 Read-only request executors (RECALL, PLAN, REASON) don't touch the writer. They open read transactions on storage and run independently.
 
-Write-bearing request executors (ENCODE, FORGET, LINK) send their write operations to the writer via a channel and await acks.
+Write-bearing request executors (ENCODE, FORGET, LINK) call the writer handle directly, on their own task. Several may be inside it at once at different stages; they do not overlap in the one region that matters — the redb transaction — because that region holds no await and so cannot be left mid-way on a single-threaded executor. The full model is specified in [14. Concurrency](../14_concurrency/02_writer_model.md).
 
-## 3. Channel-based writer communication
+## 3. Admission and backpressure
 
 ```rust
-// Executor side:
-let ack = self.send_to_writer(op).await?;
-
-// Writer side:
-loop {
-    let op = self.queue.recv().await;
-    let ack = self.process(op).await;
-    op.ack_tx.send(ack).await;
-}
+// Shard receive loop, per dispatch:
+let _ = permit_rx.recv_async().await;   // admit, or wait for a permit
+glommio::spawn_local(async move {
+    future_factory().await;             // the whole dispatch
+    let _ = permit_tx.send_async(()).await;
+}).detach();
 ```
 
-The channel is bounded (default 1024). If full, executors await until space opens. This provides backpressure naturally.
+A shard admits a bounded number of in-flight dispatches. The bound is derived
+from the WAL group-commit batch budget — `max_batch_bytes / WAL_RECORD_BUDGET_BYTES`,
+floored at 2, which is **15 at the shipped defaults** (60 KiB over a 4 KiB
+per-record budget) — so the number of requests allowed to overlap is the number
+whose records the committer can usefully fold into one `fdatasync`
+(`crates/brain-server/src/shard/mod.rs:4718,4725-4726`). Widening the commit window
+and its batch budget widens the concurrency with it.
+
+A permit is held until the dispatch has completely finished, so a saturated
+shard parks its receive loop and stops reading the request channel, which is
+where backpressure comes from. Admission is in arrival order: a saturated shard
+queues, it does not reorder.
 
 ## 4. Group commits
 
-The writer task batches operations:
+Batching happens in the WAL, not in a queue ahead of the writer. Each write appends its records and awaits durability; the committer folds whatever arrived in the window into one `fdatasync`:
 
 ```rust
-async fn writer_loop(&mut self) {
-    loop {
-        // Drain at least 1 op
-        let mut batch = vec![self.queue.recv().await];
-        
-        // Try to gather more, with a brief timeout
-        let timeout = sleep(Duration::from_micros(100));
-        loop {
-            select! {
-                op = self.queue.try_recv() => batch.push(op?),
-                _ = &mut timeout => break,
-                _ = (batch.len() >= 64) => break,
-            }
-        }
-
-        // Process the batch as one group commit
-        self.process_batch(batch).await;
-    }
+pub struct GroupCommitConfig {
+    /// Time the committer waits for more records once the first
+    /// record of a batch has arrived. Default: 100 µs.
+    pub commit_window: Duration,
+    /// Buffer-size threshold that triggers an early flush.
+    /// Default: 60 KiB.
+    pub max_batch_bytes: usize,
 }
 ```
 
-The 100 µs window plus 64-op cap balance latency vs throughput:
+This is the await that makes the in-flight bound of §3 worth having: the overlap is what gives the committer more than one record to fold.
+
+The 100 µs window plus 60 KiB budget balance latency vs throughput:
 - Light load: ~100 µs added latency per write.
-- Heavy load: 64 ops per commit, ~5 µs per write.
+- Heavy load: a batch's worth of records per fsync, amortizing it across all of them.
 
 ## 5. Cooperative yielding
 
 Within long-running steps, executors yield:
 
-- Every ~100 µs of CPU work.
 - At every I/O await point.
-- Explicitly via `tokio::task::yield_now()` (or Glommio equivalent).
+- Explicitly via `glommio::executor().yield_if_needed()`, which yields only when the executor says this task has had its turn — the batch loops in the workers and the shard's long scans call it per item.
 
 Yields let other tasks make progress. Without them, a single heavy request could starve others.
 
@@ -92,11 +89,11 @@ Readers (executors handling RECALL, etc.):
 - Don't block writers (MVCC).
 
 Writers:
-- Process operations sequentially.
-- Hold redb write transactions briefly.
+- Overlap in their awaiting stages; commit one at a time.
+- Hold redb write transactions briefly, and hold them across no await.
 - Don't block readers (MVCC).
 
-The single-writer-per-shard discipline means there's no writer-vs-writer contention.
+One writer handle per shard means there's no writer-vs-writer contention: writes order themselves by reaching the transaction region, and no lock is taken to arrange them.
 
 ## 7. Cross-shard concurrency
 
@@ -116,41 +113,32 @@ The merge runs on the originating executor (the one handling the request).
 
 ## 8. Cross-shard communication
 
-For an in-process deployment (single binary), cross-shard calls are direct method calls — no serialization, no network.
+Every shard lives in the same process. A cross-shard call is a direct in-process
+call — no serialization, no network — and the connection layer is what
+orchestrates a namespace-wide fan-out across them.
 
-For a clustered deployment, cross-shard calls go over the network. The wire protocol carries the requests and responses. Latency is higher (~1 ms typical intra-datacenter).
+**Brain does not cluster.** There is no multi-machine deployment, no
+network-transported cross-shard call and no replication or failover; see
+[01. Hardware and targets](../01_architecture/05_hardware_and_targets.md).
 
 ## 9. The orchestrator pattern
 
 For complex queries (PLAN, REASON), the orchestrator:
 
-```rust
-async fn orchestrate(&self, plan: PlanPlan) -> Result<...> {
-    // Step 1: parallel embeddings
-    let (start_emb, goal_emb) = futures::join!(
-        self.embedder.embed(&plan.starting_state),
-        self.embedder.embed(&plan.goal_text)
-    );
-
-    // Step 2: parallel RECALLs
-    let (start_recall, goal_recall) = futures::join!(
-        self.recall(start_emb),
-        self.recall(goal_emb)
-    );
-
-    // Step 3: traversal (sequential)
-    let traversal = self.traverse(start_recall, goal_recall, &plan).await?;
-
-    // Step 4: scoring
-    let scored = self.score_paths(traversal);
-
-    Ok(scored)
-}
+```text
+execute_path_stream(plan: PathPlan, ..)
+  1. for each endpoint that is `ByText`: embed it, then run its RecallSubStep.
+     An endpoint given `ByMemoryId` has no recall sub-step at all (its slot in
+     the plan is `None`).
+  2. traverse between the resolved endpoint sets.
+  3. score the paths.
+  4. stream frames as they are produced.
 ```
 
-Sequential steps are awaited in turn; parallel steps run concurrently.
+Sequential steps are awaited in turn; independent steps are joined rather than
+awaited one after another.
 
-## 10. The "fan out then gather" cost
+## 10. Fan out then gather
 
 Fan-out across N shards:
 
@@ -160,20 +148,20 @@ Latency = max(per_shard_latency) + merge_overhead
 
 The latency is dominated by the slowest shard. If one shard is overloaded, the whole query waits.
 
-Brain has timeouts per-shard (default 5 sec per shard call). If a shard times out, partial results are returned.
+There is no per-shard call timeout. A fan-out waits for every shard, so the
+slowest one sets the latency and a stalled shard stalls the query.
 
 ## 11. Background work scheduling
 
 Background workers (decay, consolidation, maintenance) also run on the same Glommio executors. They yield generously to keep request latency low.
 
-Brain prioritizes:
-- High: request executors.
-- Medium: writer task.
-- Low: background workers.
+Brain splits them into two Glommio task queues and lets shares decide:
+- The default queue (1000 shares) runs request executors, writes included.
+- A `brain-workers` queue (250 shares, `Latency::NotImportant`) runs the background workers.
 
-This is enforced through scheduling hints (Glommio supports task priorities).
+Shares only bind when both queues want to run, so under contention derivation gets roughly a fifth of the lane and an acked write keeps its promise, while on an idle request path the workers get all of it. A shard cannot be split across threads to solve this instead — its ops context is `!Send` by design, so a worker and the requests it competes with necessarily share one executor, and priority is the only lever there is.
 
-## 12. The "isolation" guarantee
+## 12. The isolation guarantee
 
 Each shard's state is isolated:
 
@@ -201,38 +189,32 @@ These events are rare and brief. They don't affect throughput meaningfully.
 
 ## 15. Measurement
 
-Brain measures concurrency:
+The per-shard metric families are in
+[17.01](../17_observability/01_signals.md). Concurrency is observed through
+them rather than through a dedicated queue-depth gauge; the number that bounds
+it is the in-flight permit count of §3, which is a function of the WAL
+configuration and not a runtime measurement.
 
-- Active executor task count per shard.
-- Writer queue depth.
-- Per-request waiting time (in queue, not yet executing).
+## 16. Concurrency is deliberately small
 
-These metrics help operators tune capacity.
+A shard is **one** core, and its in-flight request bound is 15 at the shipped
+defaults (§3) — not hundreds, and not thousands. That is what makes latency
+predictable: there is no thread pool to exhaust and no queue whose depth has to
+be guessed at.
 
-## 16. The "small concurrency" advantage
-
-Brain's per-shard concurrency is intentionally limited:
-
-- A handful of cores per shard.
-- A few hundred to a few thousand in-flight requests per shard.
-
-This gives:
-- Predictable latency (no thread pool exhaustion).
-- Easy resource accounting.
-- Simple debugging.
-
-For higher throughput, add more shards. Sharding is the scaling lever.
+For higher throughput, add shards. Sharding is the scaling lever, and it is
+bounded by the machine's cores.
 
 ## 17. The "no shared mutable state across shards" rule
 
-A core invariant: shards don't share mutable state. Each shard's:
-- Storage is independent.
-- HNSW is independent.
-- Writer task is independent.
+A core invariant: shards do not share mutable state. Each shard's storage, HNSW
+and writer task are its own.
 
-Cross-shard queries communicate via messages (function calls or RPC), never shared memory.
+Cross-shard work communicates by in-process call, never through shared mutable
+memory, and there are no cross-shard locks. Process-global statics do exist —
+the metric families are process-wide — but nothing on the data path is.
 
-This makes shards independent failure and scaling units. It also makes the codebase simpler — no cross-shard locks, no global state.
+This makes shards independent failure and scaling units.
 
 ---
 
@@ -242,23 +224,31 @@ What can go wrong at the planner/executor level and how Brain responds.
 
 ## 1. Plan-time error: invalid request
 
-**Failure mode.** The request specifies invalid parameters (K too large, max_depth out of range, etc.).
+**Failure mode.** The request carries a parameter outside its bounds — a depth
+or branch width over the planner's ceiling, a probability gate outside `[0, 1]`,
+an empty encode text, a nil `request_id` on a FORGET.
 
-**Detection.** Planner validates against per-request rules.
+**Detection.** The verb's planning function, or `normalize_recall_request` for
+a RECALL.
 
-**Response.** Error response with a specific error code (`InvalidRequest`).
+**Response.** `InvalidArgument` (`0x0040`).
 
 **Operator action.** None; this is client error.
 
-## 2. Plan-time error: agent quota exceeded
+## 2. Admission: too many in-flight requests
 
-**Failure mode.** Agent has too many memories, contexts, or in-flight requests.
+**Failure mode.** A client has more streams open than the connection allows, or
+a shard is at its in-flight bound.
 
-**Detection.** Planner checks quotas.
+**Detection.** The connection layer, not the planner — **the planner enforces
+no quota** ([01. Planner](01_planner.md) §4).
 
-**Response.** Error response (`QuotaExceeded`).
+**Response.** `StreamLimitExceeded` (`0x0074`) for the per-connection cap.
+A shard at its bound parks its receive loop instead of answering, so the
+request waits rather than failing (§3).
 
-**Operator action.** Adjust quotas if appropriate; otherwise the agent must reduce usage.
+**Operator action.** Raise `max_concurrent_streams`, or widen the shard's WAL
+commit budget, which widens its in-flight bound with it.
 
 ## 3. Embedder unavailable
 
@@ -266,7 +256,8 @@ What can go wrong at the planner/executor level and how Brain responds.
 
 **Detection.** Embedder calls return errors.
 
-**Response.** The executor returns `EmbedderUnavailable` to the client.
+**Response.** `EmbeddingError` (`0x0083`). There is no `EmbedderUnavailable`
+code.
 
 **Operator action.** Investigate the embedder process. It may be CPU-starved, OOM, or have crashed.
 
@@ -274,13 +265,14 @@ What can go wrong at the planner/executor level and how Brain responds.
 
 **Failure mode.** The embedder is responding but slowly (queue building up).
 
-**Detection.** Per-call latency metrics show p99 above thresholds.
+**Detection.** The embedder's own latency metrics.
 
-**Response.**
-- Backpressure: requests with embedder calls fail fast with `EmbedderOverloaded`.
-- Cache hits bypass the embedder; their requests still succeed.
+**Response.** Requests queue on the embedder; a shard whose in-flight bound
+fills then parks its receive loop (§3). Nothing fails fast on embedder latency
+alone, and there is no `EmbedderOverloaded` code. Cache hits bypass the
+embedder and are unaffected.
 
-**Operator action.** Scale up embedder capacity or shed load.
+**Operator action.** Scale embedder capacity, or reduce the offered load.
 
 ## 5. Storage unavailable
 
@@ -289,65 +281,74 @@ What can go wrong at the planner/executor level and how Brain responds.
 **Detection.** Storage calls return errors.
 
 **Response.**
-- Reads: error to client (`StorageUnavailable`).
-- Writes: error to client; the WAL itself may have been written successfully (durable but unacknowledged).
+- Reads: `StorageError` (`0x0081`), or `MetadataError` (`0x0084`) when it is
+  the metadata store.
+- Writes: an error to the client, and the WAL record may already be durable —
+  durable but unacknowledged.
+- A shard whose storage has faulted unrecoverably reports
+  `ShardStorageFaulted` (`0x00A0`) and stops serving rather than answering from
+  a store it cannot trust. There is no `StorageUnavailable` code.
 
-**Operator action.** Investigate. The shard may need to be marked offline until disk issues are resolved.
+**Operator action.** Investigate the disk. A faulted shard needs a restart,
+not a retry.
 
-## 6. Writer queue full
+## 6. The shard is saturated
 
-**Failure mode.** Too many writes pending; the writer's input channel is at capacity.
+**Failure mode.** More writes are in flight than the shard admits.
 
-**Detection.** `send_to_writer` returns `WriterOverloaded`.
+**Detection.** The in-flight permit channel (§3). There is no separate writer
+input queue with its own capacity, and no `WriterOverloaded` code.
 
-**Response.** Error to client; clients can retry with backoff.
+**Response.** The shard stops reading the request channel. Requests wait; they
+are not refused. What a client sees when overload does surface is `Overloaded`
+(`0x0091`).
 
-**Operator action.** Investigate why writes are slow (disk, fsync, batching). Add capacity if sustained.
+**Operator action.** Investigate why writes are slow — disk, `fdatasync`, batch
+sizing. Widening the WAL commit budget widens the in-flight bound.
 
-## 7. Shard not found
+## 7. Request routed to the wrong shard
 
-**Failure mode.** The router returns a shard ID, but the shard isn't running on the expected machine.
+**Failure mode.** A request reaches a shard that does not own the space.
 
-**Detection.** The cross-shard call returns `ShardNotFound`.
+**Detection.** The shard's own scope check.
 
-**Response.** The executor returns the error to the client. (For multi-shard queries, partial results may be returned.)
+**Response.** `WrongShard` (`0x0032`). A shard that exists but cannot serve
+reports `ShardUnavailable` (`0x0090`), `Restarting` (`0x0092`) or
+`Maintenance` (`0x0093`). There is no `ShardNotFound` code and no routing table
+to consult: every shard is in this process.
 
-**Operator action.** Check the cluster's routing table; the shard may have moved or failed.
+**Operator action.** None if the shard is restarting; otherwise this is a
+Brain bug.
 
-## 8. Cross-shard call timeout
+## 8. Plan exceeded budget
 
-**Failure mode.** A cross-shard call takes too long.
+**Failure mode.** The planner estimates a query above `cost_budget_ms`
+(1000.0).
 
-**Detection.** Per-call timeout (default 5 sec).
+**Detection.** `check_budget` in the planner.
 
-**Response.** The executor returns the timeout to the client; partial results from other shards are still returned.
+**Response.** `QueryOverBudget` (`0x0161`) on the wire;
+`PlanError::QueryTooExpensive` internally, carrying both the estimate and the
+budget.
 
-**Operator action.** Investigate the slow shard.
+**Operator action.** None; the caller asks for less — a shallower depth, a
+narrower branch width.
 
-## 9. Plan exceeded budget
-
-**Failure mode.** The planner estimates a query will take > 1 second.
-
-**Detection.** Cost estimation in the planner.
-
-**Response.** Error to client (`QueryTooExpensive`).
-
-**Operator action.** None; this is a client-side problem (perhaps query optimization or accepting smaller K).
-
-## 10. Executor task crashed (panic)
+## 9. Executor task crashed (panic)
 
 **Failure mode.** A panic during execution.
 
 **Detection.** Glommio catches panics; the task is terminated.
 
 **Response.**
-- Brain logs the panic with backtrace.
-- The client sees a generic `InternalError` response.
+- Brain logs the panic.
+- The client sees `Internal` (`0x0080`); a fault the shard cannot recover from
+  is `UnrecoverableInternal` (`0x00A1`). There is no `InternalError` code.
 - Other tasks continue.
 
 **Operator action.** Investigate the panic. This is a Brain bug.
 
-## 11. Idempotency table not found
+## 10. Idempotency table not found
 
 **Failure mode.** The idempotency table is corrupted or unreadable.
 
@@ -359,29 +360,22 @@ What can go wrong at the planner/executor level and how Brain responds.
 
 **Operator action.** Fix the idempotency table. Investigate the cause.
 
-This is an open issue: should Brain fail-closed (reject the request) or fail-open (proceed without idempotency)? Currently fail-open with warning. See [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md).
+Brain fails open here rather than fail-closed: an unreachable idempotency table does not reject the write.
 
-## 12. Read transaction held too long
+## 11. Read transaction held too long
 
-**Failure mode.** A SUBSCRIBE or maintenance read holds a redb read transaction beyond a sensible duration.
+**Failure mode.** A SUBSCRIBE or a maintenance read holds a redb read
+transaction open, which pins the pages its snapshot needs and grows the file.
 
-**Detection.** Per-transaction age.
+**Detection.** None automatic. **Nothing ages out a read transaction** — there
+is no maximum transaction age, no reaper and no configuration for one. A
+transaction lives as long as its holder does.
 
-**Response.** Brain kills transactions older than the configured max (default 1 hour).
+**Operator action.** Find the holder. A stuck worker or a client that never
+finished draining a subscription is what this looks like, and restarting the
+shard is what releases it.
 
-**Operator action.** Investigate why; may need to fix a stuck client or worker.
-
-## 13. The merge step fails
-
-**Failure mode.** Merging cross-shard results fails (memory issue, mismatched data).
-
-**Detection.** The merge code throws an error.
-
-**Response.** Error response.
-
-**Operator action.** Likely a Brain bug; report.
-
-## 14. Empty result acceptable vs error
+## 12. Empty result acceptable vs error
 
 For RECALL, empty results aren't an error — they indicate no matches. The response is a success with 0 results.
 
@@ -389,58 +383,49 @@ For ENCODE, success means the memory was created. There's no "empty success" —
 
 For PLAN/REASON, empty results may be expected. The response indicates success with 0 paths/evidence.
 
-## 15. Partial results
+## 13. Partial results
 
-For cross-shard queries where one shard fails:
+There is **no partial-response shape and no `partial_ok` request flag.** A
+namespace-scoped recall waits for every shard and merges what they return; a
+shard that errors fails the query rather than being reported as a failed member
+alongside successful ones.
 
-```rust
-struct PartialResponse {
-    successful_shards: Vec<ShardResult>,
-    failed_shards: Vec<(ShardId, Error)>,
-    partial: bool,
-}
-```
+## 14. The error code system
 
-The response is marked `partial: true`. Clients can decide whether to accept partial or retry the whole query.
+Error codes are 16-bit values grouped by the leading byte, and every code
+belongs to one of **ten** categories: `Protocol`, `Authentication`,
+`Authorization`, `Validation`, `NotFound`, `Conflict`, `ResourceExhausted`,
+`Internal`, `Unavailable`, `OperatorIntervention`. They are not an HTTP-style
+`1xx`/`2xx` scheme.
 
-For some clients, partial is fine; for others, they'd rather have a clear error. The client controls this via a request flag (`partial_ok=true`).
+The authoritative list of codes and categories is
+[04. Error handling](../04_wire_protocol/07_error_handling.md); a drift test
+holds that chapter to the engine, so names quoted anywhere else should match
+it.
 
-## 16. The error code system
+## 15. Retry guidance
 
-Errors are categorized:
+Retryability is carried by the error's **category**, not by a boolean on the
+response. There is no `Retryable` field. What the envelope does carry is an
+optional `retry_after_ms`, set when the server knows how long to wait.
 
-- `1xx`: Network / transport.
-- `2xx`: Validation.
-- `3xx`: Authorization / quota.
-- `4xx`: Resource not found.
-- `5xx`: Substrate internal error.
+The category split is what a client branches on, and the distinction matters
+most where two codes look alike: `LlmCredentialMissing` is in a non-retryable
+category — a namespace with no key will not acquire one by being asked again —
+while `LlmCredentialUnavailable` is retryable, because it means the store could
+not be read right now.
 
-Each specific error has a code and a human-readable message. Codes are stable; messages may evolve.
+## 16. Load shedding
 
-## 17. The retry policy guidance
+There is **no CPU-driven or memory-pressure-driven shed pathway**, and no
+threshold to configure. Nothing samples CPU and starts refusing requests.
 
-Brain's responses indicate retryability:
+Two real mechanisms stand in for it:
 
-- `Retryable: true` — transient error; client can retry.
-- `Retryable: false` — permanent error; retrying won't help.
+- **At accept time**, the connection admission gate sheds connections over the
+  global or per-IP cap (`brain_connections_rejected_total`).
+- **Per shard**, the in-flight permit bound parks the receive loop (§3), so
+  load is absorbed as queueing rather than shed.
 
-For example:
-- `EmbedderOverloaded` is retryable (with backoff).
-- `InvalidRequest` is not retryable (it'll fail again).
-
-Clients implementing retry should respect this signal.
-
-## 18. The "shed load" pathway
-
-When Brain is overloaded (high CPU, memory pressure, queue depths), it sheds load:
-
-- Reject incoming requests with `Overloaded` errors.
-- Maintain enough capacity for in-flight requests to complete.
-
-This prevents a death spiral. Better to fail fresh requests fast than to slow down all requests.
-
-The shed-load thresholds are configurable. Default: shed when CPU > 90% sustained for 5 sec.
-
----
-
-*Continue to [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md) for unresolved questions.*
+So an overloaded Brain slows down and stops accepting new connections; it does
+not fail fresh requests fast to protect in-flight ones.

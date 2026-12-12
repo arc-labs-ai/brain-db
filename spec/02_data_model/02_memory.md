@@ -1,6 +1,6 @@
 # 02.02 Memory
 
-> **TL;DR.** The Memory record (Brain's central entity), its identifier formats (MemoryId, AgentId, ContextId, RequestId, ShardId), its three kinds (Episodic / Semantic / Consolidated), and its lifecycle (Active → Tombstoned → Reclaimed). One consolidated chapter for everything about an individual Memory.
+> **TL;DR.** The Memory record (Brain's central entity), its identifier formats (MemoryId, SpaceId, SessionId, RequestId, ShardId), its three kinds (Episodic / Semantic / Consolidated), and its lifecycle (Active → Tombstoned → Reclaimed). One consolidated chapter for everything about an individual Memory.
 
 The **memory** is Brain's central entity. Every operation is in service of creating, recalling, modifying, or removing memories. This file specifies what a memory *is*, how it is identified, what kinds exist, and how it moves through its lifecycle.
 
@@ -8,7 +8,7 @@ The **memory** is Brain's central entity. Every operation is in service of creat
 
 A memory is a single piece of agent-observed or agent-derived content, stored with enough metadata to be retrievable by similarity, by reference, or by traversal of its relationships.
 
-The metaphor: a memory is what an agent would call to mind. Brain stores enough that recall is meaningful — not just the content, but its context, importance, time, relationships, and history.
+The metaphor: a memory is what an agent would call to mind. Brain stores enough that recall is meaningful — not just the content, but its session, importance, time, relationships, and history.
 
 ## 2. The Memory record
 
@@ -19,7 +19,7 @@ struct Memory {
     // Identity (owner scope)
     id: MemoryId,               // 16 bytes; opaque to clients
     namespace_id: NamespaceId,  // 4 bytes; owning tenant. 0 = reserved `brain` system namespace
-    agent_id: AgentId,          // 16 bytes; UUIDv7
+    space_id: SpaceId,          // 16 bytes; derived UUIDv5 (see §7.2)
 
     // Core content
     text: String,               // The raw text; persisted alongside
@@ -27,7 +27,7 @@ struct Memory {
 
     // Classification
     kind: MemoryKind,           // Episodic | Semantic | Consolidated
-    context_id: ContextId,      // 8 bytes; agent-scoped
+    session_id: SessionId,      // 8 bytes; space-scoped
 
     // Lifecycle
     state: LifecycleState,      // Active | Tombstoned | Reclaimed
@@ -52,7 +52,7 @@ struct Memory {
 
 The fields are detailed in subsequent sections of this spec. This file describes the entity as a whole and its core invariants.
 
-**Owner scope (`namespace_id` + `agent_id`).** Every memory is owned by exactly one `(namespace, agent)` tenant pair. `namespace_id` is the outer wall (the company-level tenant); `agent_id` is the inner wall (the app). Both are stamped by the writer from the authenticated connection's scope — a row can never be built without naming its owner. This owner namespace is **distinct** from the qname namespace of any *type* the memory's downstream typed-graph rows reference (a memory owned by `acme` may still drive statements against the shared `brain:Person` type). The reserved `brain` system namespace (`NamespaceId::SYSTEM`, id `0`) owns only seeded system rows; it is read-only to users and is **never** a valid owner of user-written data.
+**Owner scope (`namespace_id` + `space_id`).** Every memory is owned by exactly one `(namespace, space)` tenant pair. `namespace_id` is the outer wall (the company-level tenant); `space_id` is the inner wall (the app). Both are stamped by the writer from the authenticated connection's scope — a row can never be built without naming its owner. This owner namespace is **distinct** from the qname namespace of any *type* the memory's downstream typed-graph rows reference (a memory owned by `acme` may still drive statements against the shared `brain:Person` type). The reserved `brain` system namespace (`NamespaceId::SYSTEM`, id `0`) owns only seeded system rows; it is read-only to users and is **never** a valid owner of user-written data.
 
 **`created_at` vs `occurred_at`.** `created_at` is the *write time* — when the server durably committed the memory — and is always stamped. `occurred_at` is the optional *event time* — when the memory's content actually happened in the world — supplied by the client on `ENCODE` (`occurred_at_unix_nanos`). They are distinct axes: a memory written today about an event in 2020 has `created_at ≈ now` and `occurred_at ≈ 2020`. `occurred_at` is `None` when the client doesn't supply one; it is stored verbatim, carried durably through the WAL (survives recovery), and echoed back on `RECALL`. It lets time-aware clients keep the real timeline instead of cramming dates into the text. `ENCODE_VECTOR_DIRECT` carries no event-time field — those writes default the timeline to write time.
 
@@ -62,9 +62,9 @@ A typical memory's storage footprint:
 
 | Component | Size |
 |---|---|
-| `vector` (384 × `f32`) | 1536 bytes |
+| Sealed redb vector (1024 × `f32` before sealing) | 4096 bytes + sealing overhead |
 | `slot_metadata` (flags, version, padding) | 64 bytes |
-| **Arena slot total** | **1600 bytes** |
+| **Arena slot total (metadata only)** | **64 bytes** |
 | `text` | varies; typical 100–2000 bytes |
 | Metadata in redb (excl. text and edges) | ~150 bytes |
 | Edge entries (avg 5 edges × ~30 bytes) | ~150 bytes |
@@ -81,7 +81,7 @@ Every memory has exactly one vector. The vector is:
 - **Element type:** `f32`.
 - **Normalization:** unit L2 norm; cosine similarity reduces to dot product.
 - **Production:** by the embedding layer from the memory's text.
-- **Internal:** clients send text, not vectors. (Power users may send pre-computed vectors via `ENCODE_VECTOR_DIRECT`; see [01.10 OQ-5](../00_overview/04_open_questions_archive.md).)
+- **Internal:** clients send text, not vectors. A caller that has already embedded its content can hand Brain the vector directly via `ENCODE_VECTOR_DIRECT`, but that is the exception; the ordinary path is text in, vectors hidden.
 
 **INVARIANT:** Every memory's vector is the embedding of its text under the embedding model identified by the memory's `embedding_model_fp`. If the embedding model changes, the memory's vector becomes stale until re-embedded.
 
@@ -94,19 +94,19 @@ The text is the human-readable content the agent encoded. It is:
 - **Content:** opaque to Brain. Brain does not parse, validate, or rewrite the text.
 - **Persisted:** always. The text is stored verbatim; it is the input to embedding and the output of `RECALL`.
 
-The text is stored separately from the vector. The arena holds vectors; the text lives in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §3) for memories where it fits, or in a separate text blob store for very large memories.
+The text and the vector are separate rows. Both have their durable home in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §3): the text in the texts table, the vector in the memory-vectors table as a flat little-endian `f32` run. Very large texts spill to a separate text blob store. The arena holds 64-byte slot metadata only and has no plaintext or ciphertext vector copy — see §13.
 
 ## 6. Identity (overview)
 
 A memory has these identity fields:
 
 - **`id` (`MemoryId`)** — the opaque, public identifier. 16 bytes. Used in all client-facing operations. Encodes shard, slot, and version (§7 below).
-- **`namespace_id` (`NamespaceId`)** — the owning tenant. 4 bytes. The outer half of the `(namespace, agent)` owner scope; `0` is the reserved `brain` system namespace.
-- **`agent_id` (`AgentId`)** — the owning agent. 16 bytes (UUIDv7). The inner half of the owner scope; determines which shard the memory lives in.
+- **`namespace_id` (`NamespaceId`)** — the owning tenant. 4 bytes. The outer half of the `(namespace, space)` owner scope; `0` is the reserved `brain` system namespace.
+- **`space_id` (`SpaceId`)** — the owning agent. 16 bytes, a UUIDv5 derived from the caller's space string under its namespace (§7.2). The inner half of the owner scope; determines which shard the memory lives in.
 
-**INVARIANT:** A memory's `agent_id` is immutable for the memory's lifetime. To "move" a memory between agents, encode a new memory under the destination agent's id and forget the original.
+**INVARIANT:** A memory's `space_id` is immutable for the memory's lifetime. To "move" a memory between spaces, encode a new memory under the destination space's id and forget the original.
 
-**INVARIANT:** A memory's `id` is unique within the cluster — no two memories ever share an id, even if one has been forgotten and reclaimed. The version field in the id ensures this.
+**INVARIANT:** A memory's `id` is unique within the cluster — no two memories ever share an id, even if one has been forgotten and reclaimed. Slot ids come from a per-shard monotonic counter and are retired rather than recycled, and the version field in the id discriminates occupants independently of that.
 
 ## 7. Identifier formats
 
@@ -116,8 +116,8 @@ Brain uses several identifier types, each with specific format and stability pro
 |---|---|---|---|---|
 | `MemoryId` | 16 bytes | Encoded shard + slot + version + reserved | Cluster | Stable until forgotten + reclaimed |
 | `NamespaceId` | 4 bytes | Server-interned u32 | Cluster | Permanent (`0` = reserved `brain` system namespace) |
-| `AgentId` | 16 bytes | UUIDv7 | Cluster | Permanent |
-| `ContextId` | 8 bytes | Server-assigned u64 | Per-agent | Permanent within agent |
+| `SpaceId` | 16 bytes | UUIDv5 derived from `(namespace, space_string)` | Cluster | Permanent |
+| `SessionId` | 8 bytes | Client-chosen u64 | Per-space | Permanent within space |
 | `RequestId` | 16 bytes | Client-supplied UUIDv7 | Per-agent within idempotency horizon | Bounded TTL |
 | `ShardId` (storage) | 16 bytes | UUIDv7 | Cluster | Permanent |
 | `ShardId` (runtime) | 2 bytes | u16, mapping table → storage UUID | Cluster | Subject to remapping during cluster ops |
@@ -144,7 +144,7 @@ Total: 128 bits = 16 bytes.
 
 - `shard_id` (16 bits) — the runtime shard identifier (§7.6 below).
 - `slot_id` (48 bits) — the slot within the shard's arena.
-- `version` (32 bits) — incremented on each slot reuse.
+- `version` (32 bits) — distinguishes successive occupants of one slot id, so a stale handle mismatches rather than resolving to whatever sits there now.
 - `reserved` (32 bits) — must be zero in v1; reserved for future use.
 
 **Properties:**
@@ -154,43 +154,53 @@ Total: 128 bits = 16 bytes.
 - **Equality:** byte-for-byte equality.
 - **Ordering:** byte lexicographic ordering. (Note: this is *not* a meaningful ordering for memories — sorting by `MemoryId` produces an arbitrary order, not a temporal one.)
 
-**Stability:** a `MemoryId` is stable from creation until the memory is forgotten *and* its slot is reclaimed. After reclamation, the slot's version increments, so the same `MemoryId` would map to a different memory only if a subsequent reclamation cycle restored the old version — which Brain forbids.
+**Stability:** a `MemoryId` is stable from creation until the memory is forgotten *and* reclaimed. After that it resolves to nothing: reclamation deletes the row, and a slot id is never handed to a second memory, so no later occupant can inherit the handle.
 
-**INVARIANT:** A `MemoryId` that previously identified memory M never identifies a different memory. If M is forgotten and the slot is reused for memory M', M' has a `MemoryId` with the new (incremented) version. Old `MemoryId`s referencing the previous version detect the mismatch via the version field.
+**INVARIANT:** A `MemoryId` that previously identified memory M never identifies a different memory. Two mechanisms hold this, and either alone would suffice. Slot ids are minted from a per-shard monotonic counter that only ever advances, so no two memories are issued the same slot id. And the `version` field discriminates occupants of a slot id independently of that, so a handle carrying a stale version mismatches rather than resolving to whatever sits at the slot now.
 
-This is what the version field is *for*. Without versions, slot reuse would silently re-target stale references.
+That redundancy is deliberate. The monotonic counter is what makes stale handles harmless today; the version field is what keeps them harmless if slot ids ever become a reusable resource.
 
 **The zero MemoryId.** The all-zero `MemoryId` (16 bytes of zero) is reserved as the "null" value. It MUST NOT be returned by any operation; clients MAY use it as a sentinel for "no memory".
 
-### 7.2 AgentId
+### 7.2 SpaceId
 
-The identifier for an agent. [UUIDv7](https://datatracker.ietf.org/doc/rfc9562/), 16 bytes.
+The identifier for a space. 16 bytes, and **derived, not minted**:
 
-UUIDv7 encodes a 48-bit Unix-millisecond timestamp followed by random bits, with version and variant fields per the spec. This gives:
+```
+SpaceId = UUIDv5( UUIDv5(BRAIN_ROOT_NAMESPACE_UUID, namespace), space_string )
+```
 
-- Time-ordered: agents created later have lexicographically-greater UUIDs.
-- Unique: collision probability vanishingly small.
-- Sortable: indexes by `AgentId` cluster the most recently created agents at the end.
+A client names a space with a structured string; Brain folds the namespace into the seed and hashes the pair. Three consequences follow from the shape:
 
-**Properties:**
-
-- **Permanent.** An agent's `AgentId` never changes.
-- **Cluster-scoped.** Unique across the entire cluster.
-- **Client-generated.** The agent generates its own UUIDv7 at creation. Brain doesn't issue agent ids; an external identity system or the client does.
-
-**The zero AgentId.** The all-zero `AgentId` is reserved. Operations referencing the zero `AgentId` MUST be refused with `INVALID_ARGUMENT`.
-
-### 7.3 ContextId
-
-A logical scope within an agent's memory. A 64-bit unsigned integer.
+- **Namespace isolation holds at the id level**, not only at the row-scope prefix. The same space string under two namespaces resolves to two disjoint ids, so a request from a foreign namespace cannot reach another tenant's space even by naming it exactly.
+- **The derivation is frozen.** Changing the root seed or the folding scheme re-keys every space in every deployment, so it is pinned by a golden test.
+- **It is non-invertible.** The original space string survives only in the `spaces` registry row, which is why `SPACE_LIST` echoes the string rather than the derived id.
 
 **Properties:**
 
-- **Agent-scoped.** Two different agents can both have `context_id = 1`; they are unrelated.
-- **Server-assigned.** When an agent first references a context name (a string), the server assigns a `context_id` and persists the name → id mapping.
-- **Permanent within an agent.** Once a `context_id` is assigned, it never changes; if a context is "deleted" (out of scope for v1), the id is retired, not reused.
+- **Permanent.** A memory's `SpaceId` never changes.
+- **Deterministic.** The same `(namespace, space_string)` always yields the same id, so a client needs no round trip and keeps no handle.
+- **Not time-ordered.** A v5 UUID carries no timestamp, so `SpaceId` order is arbitrary. An index keyed on it clusters by hash, not by creation time.
 
-**The default context.** `context_id = 0` is reserved for the default context. Every agent automatically has a context with id 0 named "default". Memories encoded without an explicit context land in the default.
+**Do not confuse this with the control plane's space id.** The hosted control plane keys its own records on a UUIDv7 for the same space; that id is the control plane's and must never be used as, or compared against, Brain's derived id.
+
+**The zero SpaceId.** A write's scope is the pair `(namespace_id, space_id)`, and the all-zero space id is byte-identical in every namespace — so it can never be the half that separates tenants. It is therefore reserved rather than a client-reachable value: the admin key mint refuses it, no API key may be bound to it, and no authenticated write lands under it. What carries `SpaceId::NIL` is background work and an unauthenticated connection. Note that the reason is the mint's refusal, not the derivation: a space id alone does not distinguish a foreign namespace, which is why every ownership check compares both halves.
+
+### 7.3 SessionId
+
+A logical scope within a space's memory. A 64-bit unsigned integer.
+
+**Properties:**
+
+- **Space-scoped.** Two different spaces can both have `session_id = 1`; they are unrelated, and neither is resolved through any global table.
+- **Client-chosen and opaque.** Brain does not allocate it, does not intern it, maintains no name-to-id map, and never parses it for structure. `SESSION_CREATE` takes the id from the request rather than issuing one.
+- **Created by being written to.** `ENCODE` upserts a registry row for whatever id the write carries, in the memory's own transaction. There is no pre-registration step and no capacity limit: the id space is the full `u64`, with no counter to exhaust.
+
+A session has no server-side name at all. `title` is optional display metadata on the registry row, capped at 256 bytes, and nothing resolves through it.
+
+**The default session.** `session_id = 0` is the default session, present implicitly for every space — no row needs to exist for it to be writable. Memories encoded without an explicit session land there, and `SESSION_DELETE` on id `0` is refused, because the default is where un-sessioned writes go.
+
+The full contract, including deletion as a cascade, is in [`03_sessions.md`](03_sessions.md).
 
 ### 7.4 RequestId
 
@@ -198,8 +208,8 @@ The client-supplied idempotency token for `ENCODE` and `FORGET`. [UUIDv7](https:
 
 **Properties:**
 
-- **Agent-scoped.** Idempotency is checked within a single agent's namespace.
-- **Bounded TTL.** Stored in the idempotency table for a configurable window (default: 5 minutes). After the TTL, the same `RequestId` may be treated as a new operation.
+- **Agent-scoped.** Idempotency is checked within a single space's namespace.
+- **Bounded TTL.** Stored in the idempotency table for a configurable window (default: **24 hours**). After the TTL, the same `RequestId` may be treated as a new operation.
 - **Single-use semantically.** Within the TTL, a duplicate `RequestId` results in the original operation's response being replayed. Different operations submitted with the same `RequestId` is an error.
 
 **Why UUIDv7.** UUIDv7's time-ordering helps the idempotency table — old entries are toward the front of the time-ordered keyspace and easy to expire in batch. Other UUID versions or random tokens work but lose this property. The protocol accepts any 16 bytes; UUIDv7 is the recommendation.
@@ -215,6 +225,8 @@ The shard identifier has two senses depending on context. Confusing them is a fr
 - Cluster control plane records.
 
 Format: UUIDv7, 16 bytes. **Permanent.** A shard's storage UUID is set when the shard is created and never changes. Even when the shard is moved between nodes, its storage UUID stays the same.
+
+Brain ships single-node. A multi-shard cluster, and the control plane that would renumber shards across one, are **not shipped** — the runtime-to-storage mapping, the epoch generation and the historical-mapping resolution described in the rest of this section are the design for one, not behaviour a deployment exhibits. In a shipped deployment the mapping is fixed for the life of the data directory, and a `MemoryId`'s shard field resolves the same way forever.
 
 **Runtime shard ID.** The compact identifier of a shard, used in:
 
@@ -238,7 +250,7 @@ The `epoch` field tracks generation; a node sees the table as of some epoch and 
 
 **Why two senses.** The runtime id is small (16 bits) so MemoryIds fit in 16 bytes. The storage UUID is permanent so backups and disaster recovery aren't broken by cluster reorganization.
 
-Mapping between them is a control-plane concern. Clients see only `MemoryId` (which embeds the runtime id at the time the memory was created) and `AgentId` (from which routing computes the runtime id). They never see the storage UUID directly.
+Mapping between them is a control-plane concern. Clients see only `MemoryId` (which embeds the runtime id at the time the memory was created) and `SpaceId` (from which routing computes the runtime id). They never see the storage UUID directly.
 
 **Implication for stale MemoryIds.** A `MemoryId` was created when its memory's shard had runtime id S. If the shard is later renumbered (due to cluster reorganization), the `MemoryId` still encodes S in its high 16 bits — but S now maps to a different storage UUID.
 
@@ -248,9 +260,10 @@ This is rare in practice (cluster reorganization is infrequent), but the mechani
 
 ### 7.6 Identifier collisions
 
+
 By construction, no two memories share a `MemoryId`. The combination of (shard_id, slot_id, version) is unique within the shard, and shard_id is unique within the cluster.
 
-UUIDv7 collision probability (for `AgentId`, `RequestId`, storage UUID): ~1 in 2^62 within a millisecond, vanishingly small in practice. Even an organization creating a billion agents per day has effectively zero collision probability.
+`RequestId` and the storage shard UUID are UUIDv7: collision probability is ~1 in 2^62 within a millisecond, vanishingly small in practice. `SpaceId` is derived rather than random, so two spaces collide only if their `(namespace, space_string)` pairs collide under UUIDv5 — and two identical pairs are, by design, the same space.
 
 Runtime shard id is bounded at 65,535 shards per cluster. This is a soft cap; if you need more, add a separate cluster.
 
@@ -260,8 +273,8 @@ Runtime shard id is bounded at 65,535 shards per cluster. This is a soft cap; if
 |---|---|---|
 | `MemoryId` | 16, fixed | 16, fixed |
 | `NamespaceId` | 4, fixed | 4, fixed (host endianness) |
-| `AgentId` | 16, fixed | 16, fixed |
-| `ContextId` | 8, fixed | 8, fixed (host endianness) |
+| `SpaceId` | 16, fixed | 16, fixed |
+| `SessionId` | 8, fixed | 8, fixed (host endianness) |
 | `RequestId` | 16, fixed | 16, fixed |
 | `ShardId` (storage) | 16, fixed | 16, fixed |
 | `ShardId` (runtime) | 2, fixed | 2, fixed (host endianness) |
@@ -281,15 +294,15 @@ Two fields track where a memory came from:
 
 A single number in [0, 1]. The full model — initial computation, update on access, decay over time, normalization — is in [`04_salience.md`](04_salience.md).
 
-The high-level summary: high-salience memories are returned earlier in `RECALL` results and decay more slowly. Low-salience memories rank lower and decay faster. Salience updates happen on access (raise) and via the background decay worker (lower).
+The high-level summary: every memory starts at 0.5; a cycle in which it was read raises it by ten percent; age lowers it along a half-life curve set by its **kind**, not by its salience. It rests at a floor of 0.05 and is never removed by decay.
 
-## 10. Context
+## 10. Session
 
-Every memory belongs to exactly one context. The `context_id` field references a context defined in [`03_context.md`](03_context.md). Contexts are agent-scoped — `context_id` 1 in agent A is unrelated to `context_id` 1 in agent B.
+Every memory belongs to exactly one session. The `session_id` field names a session as defined in [`03_sessions.md`](03_sessions.md). Sessions are space-scoped — `session_id` 1 in space A is unrelated to `session_id` 1 in space B, and neither is resolved through any global table.
 
-The default context (`context_id = 0`) is automatically present in every agent. Memories without an explicit context belong to the default.
+The default session (`session_id = 0`) is implicitly present for every space. Memories without an explicit session belong to the default.
 
-**INVARIANT:** A memory's `context_id` is mutable via an admin operation, but not by the agent on the hot path. Once encoded into a context, the memory stays there unless explicitly migrated.
+**INVARIANT:** A memory's `session_id` is fixed at encode. To correct the session, re-encode under the right id and forget the original.
 
 ## 11. Memory kinds
 
@@ -324,11 +337,10 @@ Each is a single, time-bound observation.
 
 **Salience treatment:**
 
-- **Initial salience** — kind weight 0.5 (moderate).
-- **Decay** — half-life 30 days (faster). Episodic memories fade as they age.
-- **Eviction eligibility** — episodic memories are the primary candidates for eviction once salience falls below threshold.
+- **Initial salience** — 0.5, the same flat starting value every kind gets ([`04_salience.md`](04_salience.md) §3).
+- **Decay** — half-life 30 days, the shortest of the three. Episodic memories fade fastest as they age.
 
-**Consolidation candidate.** Episodic memories are the *input* to consolidation. The consolidation worker scans episodic memories and clusters related ones into `Consolidated` memories. After consolidation, the original episodic memories may be retained (their salience was high enough) or evicted (their salience was below threshold and consolidation captured the essence). The decision is salience-driven; consolidation doesn't automatically delete its sources.
+**Consolidation candidate.** Episodic memories are the *input* to consolidation: the worker clusters related ones and writes a `Consolidated` memory linked to each by a `DERIVED_FROM` edge. The sources are **never** removed. Consolidation reads source rows and skips those already tombstoned; it never reads their salience and never tombstones one. A memory leaves only by an explicit `FORGET`.
 
 ### 11.2 Semantic
 
@@ -342,18 +354,14 @@ Stable knowledge that's not tied to a specific event.
 
 Each is an abstract claim, not tied to a specific observation moment.
 
-**Creation.** Semantic memories are created in two ways:
+**Creation.** A semantic memory is created exactly one way: the agent encodes a memory with `kind = Semantic`, marking it as a stable claim.
 
-- **Explicit by the agent.** The agent encodes a memory with `kind = Semantic`, marking it as a stable claim.
-- **Promotion from Consolidated.** A consolidated memory may be promoted to semantic when its salience accumulates enough — i.e., Brain observes that the pattern is robust and durable.
-
-There is **no automatic episodic-to-semantic promotion** in v1. Promotion requires either the agent's explicit choice or the consolidation pipeline.
+There is **no promotion of any kind**. No worker reclassifies a memory, from episodic or from consolidated, on salience or on anything else. A memory's kind is what the writer declared.
 
 **Salience treatment:**
 
-- **Initial salience** — kind weight 0.7 (higher).
-- **Decay** — half-life 365 days (much slower). Semantic memories fade slowly.
-- **Eviction eligibility** — semantic memories are the *last* to be evicted. Brain is reluctant to let go of stable knowledge.
+- **Initial salience** — 0.5, as for every kind.
+- **Decay** — half-life 365 days, the longest of the three. Semantic memories fade slowly.
 
 Semantic memories are *not* consolidation candidates as input. They are the abstraction layer above what consolidation produces.
 
@@ -371,30 +379,26 @@ Each captures a pattern Brain noticed across multiple episodic memories.
 
 **Creation.** `Consolidated` memories are created exclusively by the consolidation worker. Agents do **not** explicitly create consolidated memories — the agent encoding a summary directly should mark it as `Semantic`, not `Consolidated`. The `Consolidated` kind is reserved for Brain's automated outputs.
 
+**The default deployment produces none.** The consolidation worker needs a summarizer backend, and the shipped image sets `[summarizer] backend = "disabled"`; a backend requires a build with the `summarizer-llm` or `summarizer-ollama` feature. A default deployment therefore holds no `Consolidated` memory, and the kind's decay profile and `DERIVED_FROM` provenance describe a path nothing walks until an operator builds for it.
+
 Each `Consolidated` memory has `DERIVED_FROM` edges pointing to its source episodic memories, providing provenance.
 
 **Salience treatment:**
 
-- **Initial salience** — kind weight 0.6 (between episodic and semantic).
-- **Decay** — half-life 90 days (between episodic and semantic).
-- **Eviction eligibility** — moderate. Consolidated memories age out slower than episodic but faster than semantic.
+- **Initial salience** — 0.5, as for every kind.
+- **Decay** — half-life 90 days, between episodic and semantic.
 
-**Promotion.** If a consolidated memory's salience climbs (e.g., it's frequently accessed and confirmed by additional observations), it becomes a candidate for promotion to `Semantic`. The promotion threshold is configurable (default: salience ≥ 0.85 sustained for ≥ 30 days). Promotion changes the kind, recomputes the decay, and clears most salience boost (resets to a baseline). The memory's content is unchanged.
+**No promotion.** A consolidated memory stays consolidated however often it is read. Nothing watches its salience for a reclassification threshold.
 
 ### 11.4 Kind transitions
 
-Allowed transitions:
+**A memory's kind does not change.** No transition is reachable.
 
-| From | To | Trigger |
-|---|---|---|
-| Episodic | Semantic | Agent explicit (via `ADMIN_RECLASSIFY` or similar) |
-| Episodic | (consolidated as DERIVED_FROM) | Consolidation worker; the episodic memory itself stays episodic; a new Consolidated memory is created |
-| Consolidated | Semantic | Promotion based on salience and confirmation |
-| Semantic | Episodic | Not allowed |
-| Semantic | Consolidated | Not allowed |
-| Consolidated | Episodic | Not allowed |
+A memory's kind cannot be reclassified through the wire protocol or the HTTP admin listener. There is no salience-driven promotion path, and no worker rewrites a `kind` byte.
 
-The disallowed transitions exist because they don't make sense — semantic knowledge degrading to a single episodic event is not a coherent operation; consolidated patterns becoming events is similarly nonsense.
+The one thing that happens across kinds is not a transition at all: the consolidation worker leaves each episodic memory episodic and writes a *new* `Consolidated` memory carrying a `DERIVED_FROM` edge to each source.
+
+If reclassification is ever exposed, the shapes that would make sense are episodic to semantic and consolidated to semantic. The reverse directions would not: semantic knowledge degrading to a single episodic event is not a coherent operation, and a consolidated pattern becoming an event is similarly nonsense.
 
 ### 11.5 Effect on operations
 
@@ -422,13 +426,13 @@ The set form lets the agent narrow to the kinds it expects (e.g., "tell me what'
 
 ### 11.6 Kind defaults summary
 
-| Kind | Initial salience weight | Decay half-life | Eviction priority | Created by |
-|---|---|---|---|---|
-| Episodic | 0.5 | 30 days | Highest (first) | Agent (default) |
-| Semantic | 0.7 | 365 days | Lowest (last) | Agent (explicit), promotion |
-| Consolidated | 0.6 | 90 days | Middle | Consolidation worker only |
+| Kind | Initial salience | Decay half-life | Created by |
+|---|---|---|---|
+| Episodic | 0.5 | 30 days | Agent (default) |
+| Semantic | 0.5 | 365 days | Agent (explicit) |
+| Consolidated | 0.5 | 90 days | Consolidation worker only; none in a default deployment |
 
-These constants are tunable. The relative ordering (episodic decays fastest, semantic decays slowest, consolidated in between) is the design choice; the specific numbers are calibrated against observed agent behavior on benchmark workloads.
+Kind affects the decay half-life and nothing else about salience. The half-lives are compiled-in constants, not configuration ([`04_salience.md`](04_salience.md) §5.1). The relative ordering — episodic decays fastest, semantic slowest, consolidated in between — is the design choice; the specific numbers are a judgement about how fast each class of memory should fade, not a figure measured against a benchmark.
 
 ### 11.7 Why three kinds, not more
 
@@ -436,13 +440,15 @@ Brain considered:
 
 - **One kind.** Lose the distinction; everything is treated equally. Salience alone wouldn't capture the differences in cognitive role.
 - **Two kinds (episodic, semantic).** Closer to classical cognitive science. Loses the explicit category for "things Brain noticed", which is what `Consolidated` represents.
-- **Many kinds** (working, autobiographical, procedural, declarative, etc.). Most of the additional categories don't have clear operational distinctions in Brain. Procedural memory is an interesting candidate (deferred to a future version; see [01.10 OQ-8](../00_overview/04_open_questions_archive.md)).
+- **Many kinds** (working, autobiographical, procedural, declarative, etc.). Most of the additional categories don't have clear operational distinctions in Brain.
 
-The chosen three are well-grounded: two from classical theory plus one operational category for Brain-derived patterns. They map onto distinct decay profiles, distinct salience baselines, and distinct creation paths.
+Procedural memory is the one candidate with a real operational distinction, and Brain expresses it without a memory kind: the five seeded `brain:behavior_*` predicates hold an agent's standing behaviour, and `MATERIALIZE_PROCEDURAL` renders them as a system-prompt block. It is a statement-level vocabulary, not a fourth memory kind.
+
+The chosen three are two from classical theory plus one operational category for Brain-derived patterns. They map onto distinct decay profiles and distinct creation paths.
 
 ### 11.8 Wire and storage representation
 
-| Context | Representation |
+| Surface | Representation |
 |---|---|
 | Wire (CBOR-encoded) | u8 (0=Episodic, 1=Semantic, 2=Consolidated) |
 | Storage (redb) | u8 |
@@ -457,7 +463,7 @@ A memory carries a list of outgoing edges. Each edge is a typed link to another 
 
 Edges may be:
 
-- **Explicit** — set by the agent at encode time or via a separate `LINK` operation (deferred to [01.10 OQ-10](../00_overview/04_open_questions_archive.md)).
+- **Explicit** — set by the agent at encode time or via a separate `LINK` operation.
 - **Auto-derived** — added by background workers based on similarity, temporal adjacency, or causal patterns.
 
 Incoming edges (other memories pointing at this one) are **not** stored on the memory itself; they are reconstructable from the metadata store's edge index.
@@ -469,159 +475,142 @@ A memory is born, lives, may be forgotten, and eventually has its slot reclaimed
 ### 13.1 The state machine
 
 ```
-              ┌─────────────────────────────────────────┐
-              │                                         │
-              ▼                                         │
-            None        ENCODE              FORGET      │   reclaim
-        (no memory)  ──────────►  Active  ─────────►  Tombstoned
-                                    ▲   ▲                │
-                                    │   │                │
-                                    │   │ promotion      │
-                                    │   │                │
-                                    │  Semantic ←──── Consolidated
-                                    │  /Cons.
-                                    │
-                            (kind transitions
-                             — same Active state,
-                             different kind)
-              ┌──────────────────────────────────────────┘
-              ▼
-          Reclaimed (slot now holds a new memory with incremented version)
+            None        ENCODE              FORGET          reclaim
+        (no memory)  ──────────►  Active  ─────────►  Tombstoned  ────►  Reclaimed
+                                                           │              (row deleted;
+                                                           │               the handle
+                                                    restore within        resolves to
+                                                    grace, soft only       nothing)
+                                                           │
+                                                           ▼
+                                                        Active
 ```
 
-Three states: `Active`, `Tombstoned`, `Reclaimed`. The kind transitions (§11.4) happen within the `Active` state.
+Three states: `Active`, `Tombstoned`, `Reclaimed`. A memory's kind never changes (§11.4), so there is no transition within `Active`. The only edge back out of `Tombstoned` is the admin restore path, which is refused for a hard forget and after the grace window.
 
 ### 13.2 State definitions
 
 **Active.** The memory is queryable. All `RECALL`, `PLAN`, `REASON` operations may match it.
 
-- The slot is occupied with the memory's vector.
-- Metadata in redb is current.
+- Its row, text and vector are present in redb and current.
 - HNSW index includes the memory.
 - Salience updates and decay apply.
 
-**Tombstoned.** The memory has been forgotten but the slot has not yet been reclaimed.
+**Tombstoned.** The memory has been forgotten but not yet reclaimed.
 
-- The slot is still occupied (vector and metadata unchanged from when it was forgotten).
-- The memory is hidden from queries — operations skip tombstoned slots.
-- HNSW index entries are removed.
-- Edges are tagged for cleanup but may still be present.
-- The slot is eligible for reuse on the next `ENCODE` allocation.
+- The row survives, with a tombstone timestamp stamped on it and its active flag cleared. For a soft forget the vector and text survive with it.
+- The memory is hidden from queries — operations skip tombstoned memories.
+- Its HNSW node is marked tombstoned, so the semantic lane already excludes it; the node itself leaves the graph at the next index rebuild.
+- Its lexical-index and hypothetical-question rows are dropped, its timeline-index entry is removed, and its deduplication fingerprint is evicted, so a re-encode of the same text does not fold into a dead memory.
+- Edges adjacent to it are tagged for cleanup but may still be present.
 
-The tombstone state is brief in normal operation — typically a few seconds to a few minutes between forget and reclaim. It is observable to integrity-checking tools but never to client queries.
+The tombstone state is **not** brief. It is a grace window, seven days by default, and it exists to be long: a soft forget stays reversible for its whole duration. Reversal is an admin-plane operation on the memory id, and it is refused in exactly two cases — the forget was hard, or the grace window has passed. The state is never observable to client queries. The HTTP admin listener provides no route for listing tombstoned memories.
 
-**Reclaimed.** The slot has been reused for a different memory. The previous memory's `MemoryId` is no longer valid for any active memory.
+**Reclaimed.** The grace window has passed and the reclamation worker has reaped the memory. Its `MemoryId` now resolves to nothing.
 
-- The slot is occupied with a new memory's data.
-- The new memory has an incremented `version` field.
-- The old `MemoryId` (with the previous version) doesn't match any current memory.
+- The memory's row, its text, and its write-artifact bundle (stored embedding plus derived graph) are deleted.
+- Its adjacent edge-index rows go with it; edges pointing at it from the other direction are left to the edge-scrub worker.
+- Its undo journal is deleted too, which is what makes the forget irreversible from this point on.
 
-`Reclaimed` is not a state of the *original* memory — it's a description of what happened to the slot. The original memory ceases to exist; the slot lives on, holding something new.
+The slot id itself is not recycled. Each `ENCODE` mints a fresh slot id from a monotonic counter, so a reclaimed slot id is simply retired — nothing is ever written there again. `Reclaimed` is therefore terminal for both the memory and its handle.
 
 ### 13.3 Lifecycle transitions
 
 **None → Active (creation).** Triggered by `ENCODE`. The transition involves:
 
-1. Allocate a slot in the arena (or reuse a tombstoned slot, incrementing version).
-2. Embed the text into a vector.
-3. Compute initial salience.
-4. Write a WAL record (the durability barrier).
-5. fsync the WAL.
-6. Write the vector to the arena slot.
-7. Update metadata in redb.
-8. Insert into HNSW.
-9. Publish the new `MemoryId` to clients (epoch advance).
+1. Embed the text into a vector.
+2. Compute initial salience.
+3. Reserve a fresh `MemoryId` from the shard's monotonic slot counter. Nothing is written; an id whose write never commits is skipped and the counter moves on.
+4. Write a WAL record and group-commit it — the recoverability barrier.
+5. Insert the vector into the HNSW index. This happens before the metadata transaction opens, so a failed insert abandons the encode before anything commits.
+6. In one redb transaction: write the memory row, its text, its vector, and the idempotency stamp. Commit.
+7. Publish the new `MemoryId` and advance the shard's committed watermark.
 
-The memory is `Active` once step 9 completes. The full sequence is detailed in [08. Storage: Arena & WAL](../08_storage/00_purpose.md) §4.
+The memory is `Active` once step 6 commits — that commit, not the WAL fsync, is the barrier the client's acknowledgement waits on. The full sequence is detailed in [08. Storage: Arena & WAL](../08_storage/00_purpose.md) §4.
 
 **Active → Tombstoned (FORGET).** Triggered by `FORGET`. The transition involves:
 
-1. Validate that the `MemoryId` references an active memory owned by the requesting agent.
-2. Write a `FORGET` record to the WAL.
-3. fsync the WAL.
-4. Mark the slot as tombstoned in metadata.
-5. Remove the entry from the HNSW index.
-6. Hide the memory from queries (epoch advance).
-7. Set `forgot_at` timestamp.
+1. Validate that the `MemoryId` references an active memory the caller owns. The check is made against the stored row's own owner scope, inside the write transaction — a row owned by someone else reads as absent.
+2. Write a `FORGET` record to the WAL and group-commit it.
+3. Tombstone the memory's HNSW node, and drop its lexical-index and hypothetical-question rows.
+4. In one redb transaction: stamp the tombstone timestamp on the row, clear its active flag, remove its timeline-index entry, and evict its deduplication fingerprint. Commit.
+5. Publish the forget and advance the committed watermark.
 
-For **soft forget**, the slot's data (vector and text) is preserved. The slot is eligible for reuse but the data is recoverable until reuse happens.
+For **soft forget**, the vector and the text are preserved and the cascade writes an undo journal as it strips the memory from dependent statements and relations — which is what lets the whole forget be replayed backwards within grace.
 
-For **hard forget**, additional steps:
+For **hard forget**, the same transaction additionally:
 
-8. Overwrite the vector with zeros.
-9. Clear the text.
-10. Schedule the slot for immediate reclamation.
+- Sets a hard-forgotten flag on the row. This is what makes the state irreversible and self-describing: the restore path reads this bit and refuses.
+- Deletes the text, the stored embedding, and the derived-graph artifacts.
 
-Hard forget makes the memory's content unrecoverable even via filesystem-level inspection. It's the right choice for compliance-driven removals (GDPR right-to-erasure, accidental encoding of secrets).
+Hard forget writes no undo journal. After commit, a matching occupied arena
+slot is marked hard-forgotten under a version check; replay applies the same
+metadata flags. No arena vector exists to erase. Sealed payload removal and
+encryption-key erasure have separate contracts; deleting a row MUST NOT be
+described as guaranteed physical erasure of every historical file copy.
 
-**Tombstoned → Reclaimed (slot reuse).** Triggered when the next `ENCODE` allocates from the free list and picks this slot.
+**Tombstoned → Reclaimed (grace expiry).** Triggered by the reclamation worker, not by a new write.
 
-1. The new `ENCODE` operation finds the tombstoned slot in the per-shard free list.
-2. The slot's `version` field is incremented (a 32-bit counter; at saturation the slot is permanently retired).
-3. The slot is written with the new memory's vector and metadata.
-4. The old memory's edges are cleaned up (incoming edges pointing at the old memory's ID are now stale; they're filtered out lazily during traversal).
-5. The new memory is published.
+1. The worker finds memories whose tombstone timestamp plus the grace window is in the past.
+2. For each eligible memory, reserve its lifecycle, recheck grace and version
+   exhaustion, append Reclaim and await WAL durability.
+3. In one primary transaction, delete the memory row, scope membership, text,
+   write-artifact/vector bundle, adjacent edge-index rows, evidence entries
+   and undo journal while recording monotonic slot retirement. Then delete
+   its aids in the separate derived-cache transaction. Publish the applied
+   watermark only after both phases succeed; interrupted accepted decisions
+   complete through restart/replay. See [slot reclamation](../15_background_workers/03_substrate_sweepers.md) §20.
+4. The slot id is retired rather than freed — nothing is pushed back for reuse.
 
-After this, the original memory is gone; the slot holds the new memory.
+After this, the memory is gone and its `MemoryId` resolves to `MemoryNotFound`. Nothing later occupies the slot, so there is no window in which a stale handle could resolve to a different memory.
 
-The version increment ensures stale `MemoryId`s referencing the old memory cleanly mismatch — the lookup `MemoryId.version != slot.version` returns `MemoryNotFound` rather than silently returning the new memory.
-
-**Active → Active (kind transitions).** Several kind changes happen within the `Active` state:
-
-- Episodic → Semantic (via `ADMIN_RECLASSIFY` or agent operation).
-- Consolidated → Semantic (via promotion).
-
-These are not lifecycle transitions in the sense of changing visibility or storage; they're metadata updates while the memory remains active and queryable. The mechanics are documented in §11.4.
+**Active → Active.** There is no such transition. A memory's kind is fixed at encode and no reachable surface rewrites it (§11.4). What does change while a memory is `Active` is its salience, its access count and its last-accessed time — field updates, not state changes.
 
 ### 13.4 Background-driven transitions
 
-**Eviction (Active → Tombstoned).** The decay/consolidation worker may *evict* a memory whose salience has fallen below the eviction threshold. Eviction is functionally a `FORGET`:
+**No background path tombstones a memory.** `Active → Tombstoned` has exactly one trigger: a client `FORGET`, or the `SESSION_DELETE` / `SPACE_DELETE` cascades that issue forgets on the client's behalf. No worker removes a memory on its own.
 
-- WAL record (with origin = "eviction").
-- HNSW removal.
-- Tombstone mark.
+In particular there is **no eviction**. No worker reads a memory's salience to decide whether it should go. Decay clamps at a floor of 0.05 and erases nothing ([`04_salience.md`](04_salience.md) §5.3). A `ForgetReason::Eviction` byte is allocated in the WAL payload's reason enum and is decodable, but nothing produces it.
 
-The eviction runs in soft-forget mode by default. The slot's data is preserved until reclaimed; this lets `ADMIN_RESTORE_RECENT` recover unintended evictions within a short window.
+**Consolidation (creation only).** The consolidation worker does not change any memory's lifecycle. It creates new `Consolidated` memories from existing episodic ones and links each with a `DERIVED_FROM` edge; the sources remain `Active`. It reads source rows only to skip ones already tombstoned, and never tombstones one itself. (In a default deployment it produces nothing at all — §11.3.)
 
-**Consolidation (Active → Active, with creation).** The consolidation worker doesn't change a single memory's lifecycle; it creates new `Consolidated` memories from existing episodic ones. The original episodic memories remain `Active` (and may be evicted later based on salience).
-
-Note: an aggressive consolidation policy could choose to evict the source episodic memories after consolidating them, freeing space. Brain's default policy is non-aggressive — episodic memories are kept unless their own salience falls below the eviction threshold.
+**Reclamation** is the one worker-driven transition, and it acts on state the client already set: the reclamation worker reaps memories whose tombstone timestamp plus the grace window has passed.
 
 ### 13.5 State observability
 
 What state is observable from outside:
 
 - **`Active`** — fully visible. All fields readable, all queries return it.
-- **`Tombstoned`** — invisible to client queries; visible to admin tools (`ADMIN_LIST_TOMBSTONED`).
-- **`Reclaimed`** — the original memory is gone. The slot now holds a different memory; querying with the old `MemoryId` returns `MemoryNotFound`.
+- **`Tombstoned`** — invisible to client queries. No surface enumerates them in v1: `MEMORY_LIST`'s `include_tombstoned` flag is honoured at the row level, but the timeline index drops a memory's row when it is tombstoned, so there are no rows there to return.
+- **`Reclaimed`** — the memory is gone and nothing replaces it; querying with its `MemoryId` returns `MemoryNotFound`.
 
-Clients should not rely on observing tombstoned state. The contract is "after `FORGET` returns, the memory is no longer queryable"; whether it's still on disk briefly is an implementation detail.
+Clients should not rely on observing tombstoned state. The contract is "after `FORGET` returns, the memory is no longer queryable"; how long it stays on disk is an operator-visible retention policy, not a client-visible one.
 
 ### 13.6 Slot version counter
 
-The slot's `version` field is critical for lifecycle correctness.
+The `version` field discriminates occupants of a slot id.
 
-**Format.** A 32-bit unsigned integer. Initial value: 1. Incremented each time the slot is reclaimed.
+**Format.** A 32-bit unsigned integer. Initial value: 1. It advances only when a slot id takes a new occupant.
 
-**Saturation.** When the version reaches `u32::MAX` (2^32 - 1, ≈ 4 billion), the slot is **permanently retired**. The next reclamation would wrap to 0, which Brain forbids (it would silently re-validate stale `MemoryId`s).
+Because slot ids come from a monotonic counter and are retired rather than recycled, no slot id has a second occupant, and so in practice every live memory carries version 1. The field is nonetheless part of the identifier and is checked on every lookup: a handle whose version does not match the stored one resolves to `MemoryNotFound` rather than to the row. That check is what keeps stale handles harmless without depending on the allocation policy that happens to be in force.
 
-In practice, no real workload reaches this. A workload that reclaims a single slot 4 billion times is doing something pathological; Brain treats the saturation as a signal that something is wrong.
+**Saturation.** The value `u32::MAX` marks a slot id as **permanently retired**. Advancing past it would wrap to 0, which Brain forbids — it would silently re-validate stale `MemoryId`s.
 
-**Why 32 bits.** Brain uses 32 bits over 16 (which would saturate too quickly under churn) or 64 (which would expand `MemoryId` beyond 16 bytes). 32 bits gives ~4 billion reclamations per slot, which is more than enough.
+**Why 32 bits.** Brain uses 32 bits over 16 (which would saturate too quickly under churn) or 64 (which would expand `MemoryId` beyond 16 bytes).
 
 ### 13.7 Boundary cases
 
 **FORGET on a tombstoned memory.** The original `MemoryId` references the tombstoned (or already-reclaimed) memory. Behavior:
 
 - If tombstoned: idempotent. The `FORGET` returns success with `was_already_forgotten = true`.
-- If reclaimed: the `MemoryId` is stale (version mismatch). Returns `MemoryNotFound`.
+- If reclaimed: there is no row to find. Returns `MemoryNotFound`.
 
 **RECALL race with FORGET.** A `RECALL` is in flight when `FORGET` arrives for one of the candidate memories. Behavior depends on timing:
 
 - If the `RECALL` already returned the memory: the result is sent; the next `RECALL` won't include this memory (it's tombstoned).
 - If the `RECALL` is still scoring candidates: the tombstoned memory is filtered out.
 
-This is the epoch-based reclamation model; details are in [14. Concurrency + Epoch Model](../14_concurrency/00_purpose.md).
+Both outcomes are consistent, and neither needs the two operations to coordinate: the `RECALL` searches one published generation of the index to completion, and the tombstone the `FORGET` sets is applied as a search-time filter. Details are in [14. Concurrency + Publication Model](../14_concurrency/00_purpose.md).
 
 **Crash during ENCODE.** If the server crashes between WAL fsync and full publication of the memory:
 
@@ -637,15 +626,16 @@ The client, in either case, retries with the same `request_id`. If the encode su
 A typical memory's timeline:
 
 ```
-Time:  0s     0.01s    1s        100s        1d        90d         180d        365d
-       │        │      │           │           │          │            │           │
-       │        │      │           │           │          │            │           │
-       │   ENCODE     RECALL    RECALL      decay      consolidation  forgotten?  evicted?
-       │   begins  →  hits      hits         starts     creates new   if low      if no
-       │              salience  salience     to bite    Consolidated  salience    activity
-       │              boost     boost                    memory
+Time:  0s     0.01s    10s       1h          1d         7d          30d       365d
+       │        │        │         │           │          │            │          │
+       │        │        │         │           │          │            │          │
+       │   ENCODE     RECALL   first decay   decay     salience     salience   salience
+       │   acked   →  hits,    cycle visits  visible   boosted or    at half   at ~1/2048
+       │              boost    the row       in        decayed per    of its   of initial
+       │              queued                 ranking   read activity  initial  (episodic)
        │
-       (None state)
+       (None state)                              a FORGET may arrive at any point;
+                                                 nothing removes the memory without one
         Active state ──────────────────────────────────────────────────────►
                                                                                   Tombstoned ────►
                                                                                                   Reclaimed
@@ -658,14 +648,14 @@ The timeline above is illustrative — actual durations depend on the workload, 
 When a memory transitions to `Tombstoned`:
 
 - **Outgoing edges** (owned by the memory) are removed from the by-source index.
-- **Incoming edges** (where this memory is the target) are tagged for lazy cleanup. They remain in the by-target index until the slot is reclaimed.
+- **Incoming edges** (where this memory is the target) are left in place and filtered during traversal.
 
-When the slot is `Reclaimed`:
+When the memory is `Reclaimed`:
 
-- The by-target index entries pointing to this slot's `MemoryId` (with the old version) are scheduled for deletion in the next index-maintenance pass.
-- The new memory's edges are added fresh.
+- Its adjacent edge-index rows are deleted with it — its outgoing entries, and the by-target entries that name it.
+- Rows elsewhere that name it from the other direction survive the reclamation and are cleaned up by the edge-scrub worker.
 
-The lazy-cleanup of incoming edges is a deliberate trade-off. Eager cleanup would require scanning every other memory's outgoing edges to find references — expensive. Lazy cleanup defers the cost until the slot is reused, when Brain has to rewrite the index anyway.
+The lazy cleanup is a deliberate trade-off. Removing every reference eagerly would mean scanning every other memory's outgoing edges — expensive, and paid inside a forget. Traversal filtering makes a surviving stale row unobservable, so the scan can be a sweeper's problem instead of a write's.
 
 ## 14. Mutability
 
@@ -673,10 +663,10 @@ A memory's fields are mutable in different degrees:
 
 | Field | Mutability | When |
 |---|---|---|
-| `id`, `agent_id` | Immutable | Set at encode |
+| `id`, `space_id` | Immutable | Set at encode |
 | `text`, `vector` | Immutable | Set at encode (re-embedded only on model migration) |
-| `kind` | Mutable | By agent operation; consolidation may also change it |
-| `context_id` | Mutable | By admin operation |
+| `kind` | Immutable | Set at encode; no reachable surface rewrites it (§11.4) |
+| `session_id` | Immutable | Set at encode; the move opcode is unreachable (§10) |
 | `state` | Mutable | By forget, by reclamation |
 | `salience` | Mutable | By access, by background decay |
 | `last_accessed_at`, `access_count` | Mutable | On every access |
@@ -691,9 +681,9 @@ Most mutations happen via specific operations (`ENCODE` updates several fields a
 
 ## 15. Equality
 
-Two memories are equal iff they have the same `MemoryId`. Other fields can differ — for instance, after consolidation, a memory may have updated `kind` and `salience`, but it's still the same memory.
+Two memories are equal iff they have the same `MemoryId`. Other fields can differ — salience, access count and last-accessed time all move over a memory's life — but it is still the same memory.
 
-There is **no** "content equality" notion in the data model. Two memories with identical text but different ids are different memories. (They might have been encoded by different agents, in different contexts, or at different times.)
+There is **no** "content equality" notion in the data model. Two memories with identical text but different ids are different memories. (They might have been encoded by different agents, in different sessions, or at different times.)
 
 Deduplication of identical content is handled at encode time, not by data-model equality. See [05. Operations](../05_operations/00_purpose.md) §ENCODE.
 
@@ -703,17 +693,17 @@ What makes a memory record valid:
 
 - `id` non-zero, with valid shard/slot/version components.
 - `namespace_id` references a registered namespace; user-written memories are never owned by the `brain` system namespace (`0`).
-- `agent_id` non-zero, valid UUIDv7.
+- `space_id` non-zero, and the UUIDv5 derivation of the caller's `(namespace, space_string)` pair (§7.2).
 - `text` valid UTF-8, length within configured cap.
-- `vector` exactly 384 elements; L2 norm in `[1.0 - epsilon, 1.0 + epsilon]` (epsilon = 1e-4).
+- `vector` exactly 384 elements, L2-normalized by the embedding layer. Brain does not re-check the norm on read; see [`10_failure_modes.md`](10_failure_modes.md) §5.
 - `kind` is one of the three valid values.
-- `context_id` references an existing context for `agent_id`.
+- `session_id` is any `u64`; a session comes into existence by being written to, so no value is invalid ([`10_failure_modes.md`](10_failure_modes.md) §4).
 - `state` is one of the three valid values.
 - `created_at` ≤ `updated_at`.
 - If `state == Tombstoned`, `forgot_at` is `Some` and ≤ current time.
 - `salience` in [0, 1].
-- `embedding_model_fp` matches a known model.
-- All `EdgeId` references resolve to valid edges.
+- `embedding_model_fp` matches the running model's fingerprint, or the memory is unreachable by query ([`10_failure_modes.md`](10_failure_modes.md) §10).
+- Edges naming the memory resolve, or are filtered during traversal and swept later (§13.9).
 
 A record violating any of these is corrupted; recovery procedures are in [18. Failure Modes + Recovery](../18_failure_recovery/00_purpose.md) §Data Integrity.
 

@@ -13,47 +13,54 @@ Client --[ENCODE]--> Connection layer
                    Embedding layer (text → vector)
                           |
                           v
-                   Routing layer (agent_id → shard)
+                   Routing layer (space_id → shard)
                           |
                           v
-                   Per-shard writer task
+                   Per-shard writer handle
                           |
                           v
-                   1. Allocate slot
+                   1. Reserve slot index
                    2. Write WAL record
-                   3. fsync WAL (durability barrier)
-                   4. Write vector to arena
-                   5. Update metadata in redb
-                   6. Insert into HNSW
-                   7. Publish (epoch advance)
+                   3. write_at + fdatasync (durability barrier)
+                   4. Insert into HNSW
+                   5. Commit metadata in redb
+                   6. Resolve the durable watermark
+                   7. Publish events; enqueue derivation
                           |
                           v
                    Response back to client
 ```
 
-Steps 1–7 happen in a strict order. The fsync at step 3 is the durability barrier: after it, the operation is durable; before it, the operation is treated as never having happened.
+Steps 1–7 happen in a strict order *for one request*. Step 3 is the durability barrier: after it, the operation is durable; before it, the operation is treated as never having happened.
+
+The arena appears nowhere in this list. It is written by replay, not by a client write (§5).
+
+Requests do not take these steps one at a time. A shard dispatches a bounded number of them concurrently onto its executor, so one request's step 3 overlaps another's step 2. Step 5 is the exception: the block that opens the redb transaction, applies every phase and commits holds no await point, so on a single-threaded executor only one request can be inside it. See [14.02 Writer Model](../14_concurrency/02_writer_model.md).
 
 ## 2. Slot allocation
 
-The slot allocator is a per-shard structure. It maintains:
+There are two slot structures, used by different phases.
 
-- A free-list of slot IDs that are free (after FORGET reclamation).
-- A "next new slot ID" counter for never-used slots.
+**On the live path**, `RealWriterHandle` reserves a run of 1024 slot indices
+from the shard-level `ARENA_SLOT_CURSOR_TABLE`. The transaction advances the
+cursor to the end of the run and creates its persistent witness before any
+index is handed out. Restart skips unused run tails. A cursor missing under
+a surviving witness is refused; surviving memory rows are not used to lower
+or reseed the cursor. Reclamation never deletes this allocation authority.
 
-When allocation is requested:
-
-1. If free-list is non-empty: pop the head; check the slot's flags to confirm it's still free; if so, use it.
-2. Otherwise: take the next new slot ID. If this exceeds the arena's capacity, trigger arena growth (see [`01_arena.md`](01_arena.md)).
-
-The allocated slot is marked as "pending-write" (flags bit 2) before any data is written. This bit is transient — cleared once the slot is fully populated.
-
-The MemoryId is constructed:
+The version is read from the namespace-local `SLOT_VERSIONS_TABLE`; a fresh
+slot mints version 1, and an occupied slot is refused. Reclamation commits a
+monotonic retirement version with deletion in that same namespace store.
 
 ```
-MemoryId = pack(shard_id_runtime, slot_id, slot_version_new, reserved=0)
+MemoryId = pack(namespace_id, slot_id, slot_version)
 ```
 
-`slot_version_new` is `current_version + 1` for reclaimed slots, or 1 for never-used slots.
+**The arena's `SlotAllocator`** — the free list plus next-fresh counter, whose `alloc` stamps `PENDING_WRITE` and bumps the slot version, and whose `free` clears flags and pushes the index back — is rebuilt from the post-replay arena at the end of recovery and then **consulted by nothing**. Replay does not allocate from it either: a WAL record names the slot index it belongs to, so replay writes that index directly. The only path that calls `alloc` is a shard request whose sole callers are tests.
+
+This is consistent with §5: the live path writes nothing into the arena at all, so it needs no slot from it.
+
+Arena growth is likewise a recovery-time and capacity concern rather than a step in a client write; see [`01_arena.md`](01_arena.md).
 
 ## 3. WAL record construction
 
@@ -61,89 +68,70 @@ Brain constructs an ENCODE record:
 
 ```rust
 WalRecord {
-    header: WalRecordHeader {
-        lsn: next_lsn,
-        record_type: ENCODE,
-        flags: 0,
-        payload_length: ...,
-        timestamp: now(),
-        agent_id_lo64: agent_id.low64(),
-    },
-    payload: EncodeRecord {
-        memory_id: allocated_id,
+    lsn: next_lsn,
+    kind: WalRecordKind::Encode,
+    flags: 0,                            // FLAG_SUBSCRIBE_EVENT is the only bit
+    timestamp_ns: now(),
+    space_id_lo64: space_id.low64(),     // low 64 bits only; full id in the payload
+    payload: EncodePayload {
+        memory_id: reserved_id,
         request_id: request.request_id,
-        agent_id: request.agent_id,
-        context_id: resolved_context_id,
+        space_id: request.space_id,
+        namespace_id: caller_namespace,
+        session_id: resolved_session_id,
         kind: request.kind,
         salience_initial: computed_initial_salience,
         embedding_model_fp: current_fingerprint,
-        text_length: request.text.len() as u32,
-        text: request.text,
-        vector: embedded_vector,
-        // edges if any
+        sealed_text: sealed.text,
+        text_len: request.text.len() as u32,
+        sealed_vector: sealed.vector,
+        vector_dims: sealed.vector_dims,
+        edges: inline_edges,
+        request_hash,                    // repopulates the idempotency cache on replay
+        response_payload,                // replayed verbatim on an idempotency hit
+        deduplicate,
+        occurred_at_unix_nanos,
     },
-    footer: WalRecordFooter {
-        payload_crc32c: compute_crc(...),
-    }
 }
 ```
 
-The full record is serialized into the WAL's append buffer.
+The footer's `payload_crc32c` is computed by the framing layer at encode time, over the header and payload together. [`02_wal.md`](02_wal.md) §5 under Record Formats explains why the last four payload fields exist.
 
-## 4. Group commit and fsync
+The full record is serialized into the active segment's append buffer.
+
+## 4. Group commit and durability
 
 The append:
 
-1. The record is copied into the WAL writer's aligned buffer.
-2. The writer joins the current group-commit window (or starts a new one).
-3. When the window closes (100 µs default) or the buffer fills, the writer issues `pwritev2` with `RWF_DSYNC`.
-4. The kernel performs the write and signals completion.
-5. The writer's coroutine is awakened.
+1. The record is enqueued on the committer's channel; the appender holds an `AppendHandle`.
+2. The committer, on taking the first record of a batch, waits up to 100 µs for more — or stops early when the buffer reaches 60 KiB.
+3. It issues one `write_at` for the whole batch, then one `fdatasync` — both via io_uring. There is no `O_DIRECT` and no `pwritev2(RWF_DSYNC)`; [`02_wal.md`](02_wal.md) §2 under Durability says why.
+4. On the `fdatasync` completion, every record in the batch is durable.
+5. Every pending handle is signalled with its LSN; the appender's `wait()` returns.
 
-Up to step 5, the operation is **not durable**. Only after step 5 has the write reached stable storage.
+Up to step 4, the operation is **not durable**. The buffer is a plain `Vec<u8>` with no alignment and no fixed capacity.
 
-If Brain crashes between record append and step 5, the operation is lost. The client retry (with the same `request_id`) will succeed normally as a new operation; idempotency only kicks in if the original made it past step 5.
+If Brain crashes between the append and step 4, the operation is lost. A client retry with the same `request_id` succeeds as a new operation; idempotency only engages if the original got past step 4 *and* its redb commit landed, since the idempotency row is stamped inside that transaction (§6).
 
-## 5. Arena write
+## 5. The arena on the live path
 
-After WAL fsync confirms durability, Brain writes the vector to the arena slot:
+**Live ENCODE does not materialize arena metadata.** It reserves a slot ID
+from the persisted cursor, writes sealed text and vector payloads to redb,
+and updates the derived indexes through the writer. It does not stamp an
+arena slot, set PENDING_WRITE or refresh a slot CRC.
 
-```rust
-let slot_offset = HEADER_SIZE + slot_id * SLOT_SIZE;
-let vector_ptr = arena_base.add(slot_offset);
+Replay materializes slot metadata only: `write_encoded_slot` sets OCCUPIED,
+version, fingerprint and timestamps, then refreshes the CRC over the first
+40 bytes. The 64-byte slot has no plaintext or ciphertext embedding region.
+Boot and runtime HNSW rebuilds resolve vectors from redb.
 
-// Write vector
-unsafe {
-    std::ptr::copy_nonoverlapping(
-        vector.as_ptr() as *const u8,
-        vector_ptr,
-        VECTOR_BYTE_SIZE,
-    );
-}
-
-// Write metadata
-let metadata_offset = slot_offset + VECTOR_BYTE_SIZE;
-write_slot_metadata(arena_base.add(metadata_offset), &metadata);
-
-// Set occupied bit (and clear pending-write bit)
-let flags_offset = metadata_offset + 4;
-let flags_ptr = arena_base.add(flags_offset) as *mut u32;
-unsafe {
-    std::ptr::write_volatile(flags_ptr, OCCUPIED_FLAG);
-}
-```
-
-The arena writes are not fsync'd. They go to the page cache; the kernel writes them back lazily. If Brain crashes after WAL fsync but before the arena write completes:
-
-- WAL is durable (record is fsync'd).
-- Arena write may be partial.
-- Recovery replays the WAL record, re-writing the vector to the arena. The arena ends up correct.
-
-This is the "log is truth" invariant in action.
+A live hard FORGET marks a matching occupied arena slot TOMBSTONED and
+HARD_FORGOTTEN, refreshing its CRC. It skips absent/free/stale slots; sealed
+payload deletion is performed in redb. See [`01_arena.md`](01_arena.md) §8a.
 
 ## 6. Metadata update
 
-After the arena write, Brain updates the metadata store:
+Brain then updates the metadata store:
 
 ```rust
 let txn = metadata_db.begin_write()?;
@@ -152,11 +140,10 @@ let txn = metadata_db.begin_write()?;
     memories.insert(
         memory_id,
         MemoryMetadata {
-            agent_id: ...,
-            context_id: ...,
+            space_id: ...,
+            session_id: ...,
             kind: ...,
-            text_offset: ...,
-            text_length: ...,
+            text_size: ...,
             salience: ...,
             embedding_model_fp: ...,
             created_at: ...,
@@ -177,64 +164,51 @@ let txn = metadata_db.begin_write()?;
 txn.commit()?;
 ```
 
-redb handles its own atomicity: the entire transaction either commits or aborts. If redb's commit fails (e.g., disk full), Brain logs and proceeds to step 7 with a degraded state — the WAL record is still durable, but the metadata didn't update.
+redb handles its own atomicity: the entire transaction either commits or aborts, and every phase plus the idempotency stamp share one write transaction — so a crash between "phases applied" and "idempotency stamped" is impossible.
 
-A subsequent recovery would replay the WAL record, retry the metadata update, and complete it. Until then, the memory's existence in the WAL is the authoritative source.
+If the commit fails (disk full, device error), **the write fails and the client is told so.** It does not proceed to step 7 in a degraded state. The reserved LSN range is abandoned, which lets a later real commit close the contiguous prefix across it, so recovery skips those records rather than applying an operation the client was told had failed (§10).
 
-In practice, redb commit failures are rare. The metadata store is sized to accommodate normal growth; out-of-space at the metadata layer is detected before this point.
+The exception is a crash: if the failed commit was the last thing to happen, no later commit closed the prefix, so recovery *does* replay the record — and the apply re-derives the same refusal. See [`04_recovery.md`](04_recovery.md) §5a.
 
 ## 7. HNSW insertion
 
-After metadata commits, Brain inserts the vector into the HNSW index:
+HNSW insertion runs **before** the redb transaction opens — not after it commits. The order is deliberate: the transaction's lifetime stays minimal, and an HNSW failure abandons the write before any metadata commits rather than leaving a committed row with no index point.
 
-```rust
-hnsw_index.insert(memory_id, &vector, &options)?;
-```
+The insert is synchronous and lands before the ack, so a fresh memory is in the HNSW by the time the client sees success.
 
-HNSW insertion is in-memory and does not have its own persistence. The HNSW index is reconstructible from the arena and metadata; on restart, it's rebuilt.
+HNSW insertion is in-memory and has no persistence of its own.
 
-The HNSW index is rebuilt at startup from a checkpoint plus replay of post-checkpoint changes. See [09. Indexing](../09_indexing/00_purpose.md) §Recovery.
+The HNSW index is rebuilt at startup from a snapshot plus replay of post-snapshot changes, falling back to a full rebuild. See [09. Indexing](../09_indexing/00_purpose.md) §Recovery and [`04_recovery.md`](04_recovery.md) §8.
 
-## 8. Publication
+## 8. Resolving the durable watermark
 
-After all the above, the new memory is "published":
+Immediately after `commit()` returns, the write resolves the LSN range the WAL drain reserved for it. The shard publishes the highest *contiguous* prefix of committed LSNs; see [14.02 §13a](../14_concurrency/02_writer_model.md).
 
-- The slot's `pending-write` flag is cleared (the slot is fully written).
-- The shard's epoch is advanced (or scheduled to advance), so reads can see the new memory.
-- Any clients waiting for `request_id` notification are notified.
+This matters here because concurrent requests do not commit in LSN order. A write that appended earlier may commit later, and until it does, the frontier stays below its first LSN no matter how many later writes have committed.
 
-Publication is the moment the new memory becomes visible to other operations. A `RECALL` issued just before publication sees the previous state; a `RECALL` issued after sees the new memory.
+## 9. Publication and the acknowledgment
 
-## 9. The acknowledgment
+After the commit, the write publishes one event per phase that has a wire surface and enqueues its post-commit derivation stages (auto-edge, temporal-edge, extractors). Then the response goes back to the client, carrying the memory id, the durable LSN, and the list of pending background stages.
 
-The response is sent back to the client:
+A new memory's redb row and HNSW point are both in place before the ack. Publication of the ANN pending buffer into the main graph is a structure-and-cost concern, not a visibility gate — a search merges the pending buffer with the published main graph, so a freshly-inserted vector is found before any publication happens. See [14.02 §17](../14_concurrency/02_writer_model.md) under Atomic Publication.
 
-```rust
-SendResponse {
-    request_id: request.request_id,
-    memory_id: allocated_id,
-    salience: computed_initial_salience,
-    // ...
-}
-```
+**The measured first-call visibility guarantee is 47 of 57**, not "immediately visible". A fresh memory is in the semantic lane at ack time, but its lexical entry lands on a Tantivy group commit of roughly a second, and the arrival of that entry shifts RRF fusion — so whether the memory ranks into a recall's result window on the *first* call depends on which lanes have it. State the visibility guarantee as that figure; "visible as soon as the row commits" is true of the row and not of the ranking.
 
-The acknowledgment can be sent any time after step 4 (WAL fsync). Brain optimizes for low latency by acknowledging as soon as durability is confirmed; steps 5–8 happen in the background after the ack.
-
-This is a deliberate design choice. The client knows the operation is durable; what's left is bookkeeping that the client doesn't need to wait for.
+The ack is sent after the redb commit, not after the WAL fsync. The client's success response therefore means all of: the record is fsync'd, the memory row is committed, and the HNSW point is live. Only the derivation stages are left, and the response names them so a client that wants to wait can.
 
 ## 10. Failure handling per step
 
 | Step | Failure modes | Response |
 |---|---|---|
-| 1. Slot allocation | Out of free slots, growth fails | Return `OutOfStorage` to client |
-| 2. WAL append | Buffer full, transient failure | Wait briefly; if persistent, return `WalUnavailable` |
-| 3. WAL fsync | Disk error | Mark WAL broken; return `WalUnavailable` |
-| 4. Arena write | Should not fail (memory write) | If page-cache OOM, log and continue (write will succeed eventually) |
-| 5. Metadata update | redb commit fails | Log; ack to client (WAL is durable); recovery will fix |
-| 6. HNSW insertion | OOM | Log; mark for HNSW rebuild on next checkpoint cycle |
-| 7. Publication | Should not fail | (Atomic operation) |
+| 1. Slot reservation | Cursor transaction, missing witnessed cursor, occupied slot, storage error or slot-space exhaustion | Refuse without handing out the ID |
+| 2. WAL append | Channel full, transient failure | Await channel capacity; if persistent, return a WAL-sink error |
+| 3. WAL durability | Disk error | Latch the shard's `WalFault` (terminal for the process); the write fails non-retryably with `ShardStorageFaulted` |
+| 4. HNSW insertion | OOM | Abandon the write before the transaction opens; the reserved LSN range is abandoned by its `Drop` guard |
+| 5. Metadata commit | redb commit fails | Fail the write; the reserved LSN range is abandoned, so the frontier closes across it on a later commit |
+| 6. Watermark resolve | Cannot fail | (Atomic publish under a short mutex) |
+| 7. Publish / enqueue | Channel full | Best-effort: the stage is dropped and counted; the write still succeeded |
 
-Note that steps 4–7 happen after the durability barrier. If they fail, the operation is still durable from the client's perspective; recovery (or background workers) will reconcile.
+Note that only step 7 happens after the client's ack. A failure at step 4 or 5 is reported to the client as a failure even though the write's WAL records are already durable, and that is consistent: abandoning the reserved range lets a later real commit close the contiguous prefix across it, so recovery skips those records rather than applying an operation the client was told had failed. If the failure was the last thing to happen before a crash, no later commit closed the prefix, so recovery does replay the record — and the apply re-derives the same refusal. See [`04_recovery.md`](04_recovery.md) §5a: the log records attempts, not only outcomes.
 
 ## 11. The FORGET write path
 
@@ -242,23 +216,29 @@ Analogous to ENCODE:
 
 1. Validate the MemoryId belongs to the agent.
 2. Construct a FORGET WAL record.
-3. fsync the WAL.
-4. Update the slot's flags (set tombstone bit).
-5. Update metadata (mark memory as tombstoned, set forgot_at).
-6. Remove from HNSW.
-7. Publish.
-8. For hard mode: zero the slot's vector and text.
+3. Make its batch durable.
+4. Mark the memory tombstoned in HNSW.
+5. Commit metadata (mark memory as tombstoned, set forgot_at).
+6. Publish.
+7. For hard mode on a memory that has an arena slot: mark an occupied matching-version slot `TOMBSTONED | HARD_FORGOTTEN` and refresh its metadata CRC.
 
-For soft mode, steps 4–6 are sufficient; the slot's data is preserved until reclamation. For hard mode, an additional WAL record (HARD_FORGET) is written and step 8 happens, ensuring the data is unrecoverable.
+For soft mode, steps 4–5 are sufficient; the data is preserved until reclamation.
+
+Hard mode promises the plaintext-derived embedding is no longer recoverable from the file. Step 7 runs at the shard boundary rather than inside the apply, because the apply layer holds only the redb transaction while the arena lives on the shard. It is guarded on occupancy and slot version: a memory encoded in the current run has no arena slot to zero (its at-rest homes are redb and the lexical index, purged in step 5), and if a newer memory has reclaimed the slot index, the version mismatch leaves that memory's vector alone.
+
+A hard FORGET inside a transaction is buffered until `COMMIT_TXN`; rollback
+must not publish its marker. Recovery applies the hard-forgotten metadata
+flags after replaying a committed record. Payload removal is in the sealed
+row store; no arena vector exists to zero.
 
 ## 12. The LINK write path
 
 For adding edges to existing memories:
 
-1. Validate source and target MemoryIds belong to the agent.
-2. Construct a LINK WAL record.
-3. fsync.
-4. Update the metadata's edge table.
+1. Validate source and target endpoints belong to the agent.
+2. Construct a LINK WAL record. Its endpoints are `NodeRef` and its label an `EdgeKindRef`, so the same kind carries memory-to-memory, mention and typed-relation edges ([`02_wal.md`](02_wal.md) §7 under Record Formats).
+3. Make its batch durable.
+4. Commit the metadata's edge table.
 5. (No arena change.)
 6. Publish.
 
@@ -270,9 +250,9 @@ For multi-record transactions (e.g., a batch of edges in a single ENCODE):
 
 1. Allocate a TxnId.
 2. Write a TXN_BEGIN WAL record.
-3. Write each operation's WAL record (with `flags` bit 0 set, carrying the txn_id).
+3. Write each operation's WAL record, carrying the `txn_id` in its payload. **No flag is set** — the only defined flag bit means "subscribe event", and membership is decided by the bracketing ([`02_wal.md`](02_wal.md) §4 under Record Formats).
 4. Write a TXN_COMMIT WAL record.
-5. fsync (single fsync covers all the records in the transaction).
+5. One `write_at` + `fdatasync` can cover every record in the transaction, if they fit one batch.
 
 Recovery treats the records atomically: all-or-nothing. If TXN_COMMIT is missing (due to a crash mid-transaction), all the records since TXN_BEGIN are discarded.
 
@@ -280,35 +260,65 @@ Application-side: this is exposed via TXN_BEGIN / TXN_COMMIT opcodes ([04. Wire 
 
 ## 14. End-to-end latency
 
-For a typical ENCODE on commodity NVMe:
+Per-step **design targets** for an ENCODE on commodity NVMe. None of these is a measurement:
 
-| Step | Time |
+| Step | Target |
 |---|---|
-| Embedding (cache hit) | <0.001 ms |
-| Embedding (cache miss; CPU inference) | 5-10 ms |
-| Slot allocation | <0.001 ms |
-| WAL append | <0.01 ms |
-| Group-commit wait + fsync | 0.1-0.3 ms |
-| Arena write | <0.001 ms |
-| Metadata commit (redb) | 0.1-0.5 ms |
+| Embedding (cache miss; CPU inference) | CPU- and model-dependent; see the reference measurement below |
+| Slot reservation | one `fetch_add` |
+| WAL append | buffer copy only |
+| Group-commit wait + durability | up to 100 µs of window plus the device's sync |
 | HNSW insert | 0.5-2 ms |
-| Publication | <0.001 ms |
-| **Total (cache hit)** | **~1 ms** |
-| **Total (cache miss)** | **6-13 ms** |
+| Metadata commit (redb) | 0.1-0.5 ms |
+| Watermark resolve | atomic publish under a short mutex |
+| Publish + stage enqueue | channel sends |
+| **Total** | **measure on the deployment** |
 
-The bottleneck is embedding. The storage layer's contribution is minor.
+The cue cache does not appear in this table on purpose: `ENCODE` goes through the shard's batch window, which is an uncached pass-through, so a passage embed never gets a cache hit ([`../07_embedding/03_caching.md`](../07_embedding/03_caching.md) §11). What the window gives instead is that an ENCODE arriving while a forward pass is running rides that pass's successor rather than opening its own.
+
+These are per-request step costs, not a serial budget. Concurrent requests overlap everything except the metadata commit, so a shard's *throughput* is not the reciprocal of the column's sum; the commit row is the only one that every request must have to itself.
+
+The embedding row and the total are not latency contracts. As a reference
+measurement, `bge-small-en-v1.5` (BERT, 33M parameters, f32, 127 MB, 384
+dimensions) took 16.8 ms for a 9-word text at an intra-op width of one, and
+about 51 ms for the same text at a width of 10, on aarch64 Linux in the
+devcontainer with 10 CPUs exposed. A roughly 500-token text took about 652 ms.
+
+The forward pass does not run on the shard's reactor. The embed helper leaves
+the reactor through `glommio::executor().spawn_blocking`, and that executor's
+blocking pool is a single thread whose CPU set holds the shard's own pinned
+CPU. The reactor becomes schedulable again while the model runs, but the two
+share one core: going off-reactor buys a thread, not a core.
+
+Widening the intra-op split therefore costs throughput rather than buying it —
+the extra pieces run on cores other shards own. Measured in isolation on a
+10-CPU box, 4 shards sustained 266, 258, 235 and 203 embeds per second at
+intra-op widths of 1, 2, 4 and 8; 9 shards sustained 586, 573 and 551 at widths
+of 1, 2 and 4. The width is derived from the machine; it is not an operator
+knob.
+
+Shard-side latency is unaffected by a concurrent embed. The same harness
+measured a probe p95 inflation of 1.00-1.02 across every arm, which is what the
+offload exists to deliver.
+
+Measure on the deployment hardware when sizing the write path.
 
 ## 15. Concurrent ENCODEs
 
-Multiple ENCODE operations from different agents (different shards) run independently. Within a shard, the writer task serializes them — single-writer-per-shard.
+Multiple ENCODE operations from different agents (different shards) run independently.
 
-For high-throughput single-shard workloads, the writer task's throughput is bounded by:
+Within a shard they overlap. The shard admits up to 15 concurrent dispatches at the default WAL batch budget, so while one ENCODE waits on its group-commit fsync, others are embedding, appending, or inserting into HNSW. What does *not* overlap is the redb transaction: its body holds no await, so on the shard's single-threaded executor the commits run one after another with nothing interleaved. Concurrency between requests, serialization of the transaction.
 
-- WAL fsync throughput (with group commit, ~50K-200K records/sec).
-- redb commit throughput (~10K-50K commits/sec for small transactions).
-- HNSW insertion throughput (~5K-20K inserts/sec).
+The ordering consequence is worth stating plainly: two concurrent ENCODEs on one shard may be assigned LSNs in one order and commit in the other. Nothing downstream may assume LSN order implies commit order — which is why the shard's durable watermark tracks a contiguous committed prefix instead of a maximum ([14.02 §13a](../14_concurrency/02_writer_model.md)).
 
-The HNSW insertion is typically the bottleneck. For workloads that exceed HNSW's per-shard insertion rate, Brain batches HNSW inserts (multiple memories from a recent window are inserted together; see [09. Indexing](../09_indexing/00_purpose.md) §Batching).
+For high-throughput single-shard workloads, throughput is bounded by, in rough order of expected tightness:
+
+- The **embedding forward pass**, which on CPU is the largest single cost and is what the batch window exists to amortise ([`../07_embedding/02_inference_pipeline.md`](../07_embedding/02_inference_pipeline.md) §19).
+- The **redb commit**, which is the one step every request must have to itself.
+- **HNSW insertion**, in-memory but not free.
+- **WAL durability**, amortised across up to 60 KiB per sync.
+
+No per-stage throughput figure has been measured on any deployment, so the ordering above is reasoning from the structure rather than from numbers. Measure before sizing.
 
 ---
 

@@ -25,12 +25,12 @@ use thiserror::Error;
 /// on one Glommio executor — no cross-thread sharing — so `Send + Sync` on
 /// the trait would be misleading + over-constraining for concrete impls.
 pub trait WriterHandle {
-    /// Reserve a fresh `MemoryId` without writing anything. The
-    /// returned id may be used by the caller (e.g., a transaction's
-    /// pending buffer); if the caller never commits, the slot is
-    /// silently skipped — `next_slot` keeps advancing.
+    /// Reserve a fresh `MemoryId` for its owning tenant and arena slot.
+    /// The caller must pass the namespace that owns the memory because the
+    /// tenant is part of the identifier and cannot be corrected later.
     fn reserve_memory_id<'a>(
         &'a self,
+        namespace: brain_core::NamespaceId,
     ) -> Pin<Box<dyn Future<Output = Result<MemoryId, WriterError>> + 'a>>;
 
     /// Space the writer stamps on every memory it creates. Surfaced
@@ -125,23 +125,75 @@ pub enum EdgeOutcome {
     TargetMissing,
 }
 
+/// A write refused by a domain rule. Details are safe to return to callers
+/// and must omit key IDs.
+#[derive(Debug, Error)]
+pub enum WriteRefusal {
+    /// The requested merge or unmerge conflicts with entity merge state.
+    #[error("{0}")]
+    EntityMergeConflict(String),
+    /// The entity's type does not satisfy the operation.
+    #[error("{0}")]
+    EntityTypeMismatch(String),
+    /// An entity of the same type already holds the name.
+    #[error("{0}")]
+    NameTaken(String),
+    /// The statement object does not satisfy the predicate's object type.
+    #[error("{0}")]
+    StatementObjectTypeMismatch(String),
+    /// The statement contradicts an existing assertion.
+    #[error("{0}")]
+    StatementContradictsExisting(String),
+    /// The requested change is incompatible with committed state.
+    #[error("{0}")]
+    StateConflict(String),
+}
+
 #[derive(Debug, Error)]
 pub enum WriterError {
-    /// queue over its max length → reject + retry.
-    #[error("writer queue overloaded")]
-    Overloaded,
-    /// The request conflicts with committed state and cannot succeed on a
-    /// retry. Two causes reach here: a duplicate `request_id` carrying a
-    /// different `request_hash` (client bug or RequestId reuse), and a write
-    /// refused by a uniqueness invariant such as a duplicate canonical name.
-    ///
-    /// The display is deliberately neutral — it used to hard-code
-    /// "idempotency conflict", which labelled every canonical-name collision
-    /// as an idempotency problem. Each call site names its own cause.
+    /// The write referenced a row that does not exist. `what` names the
+    /// kind of row — `"memory"`, `"entity"`, `"subject entity"`,
+    /// `"statement"`, `"predicate"` — and the wire layer routes on it to
+    /// pick the precise not-found error code.
+    #[error("{what} not found: {detail}")]
+    NotFound { what: &'static str, detail: String },
+    /// The request ID was already used with a different request hash.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// The write was rejected by a domain rule.
+    #[error(transparent)]
+    Refused(WriteRefusal),
+    /// The write asks for something the engine refuses on its own terms: a
+    /// relation type the active schema does not declare, an endpoint whose
+    /// entity type the relation type forbids, or a supersede whose type or
+    /// endpoints do not match the row it replaces. The caller fixes it by
+    /// changing the request; the identical bytes are refused every time, so
+    /// the wire layer must mark it non-retryable rather than as a fault of
+    /// ours.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("memory index pending capacity: requested {requested}, available {available}")]
+    PendingIndexFull { requested: usize, available: usize },
+    #[error(transparent)]
+    StoreAdmission(brain_metadata::db::StoreAdmission),
+    #[error("namespace metadata store could not be opened")]
+    MetadataOpen(#[source] Box<brain_metadata::MetadataDbError>),
     #[error("writer internal error: {0}")]
     Internal(String),
+    #[error("metadata transaction could not be committed")]
+    MetadataCommit(#[source] redb::CommitError),
+    #[error("write idempotency state could not be read")]
+    IdempotencyLookup(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("namespace metadata storage requires an operator to reopen the database")]
+    MetadataReopenRequired(#[source] brain_metadata::db::MetadataReopenCause),
+    /// The shard's write-ahead log is in its terminal broken state: a
+    /// durability failure has latched for the life of the process, so this
+    /// write and every later one fails until an operator restarts the shard.
+    /// Separate from `Internal` because the wire marks this one non-retryable.
+    /// `detail` carries the underlying failure for the server log and is
+    /// deliberately kept out of the `Display` the client sees.
+    #[error("shard storage is terminally faulted: this shard's write-ahead log can no longer be written, so every write will fail until an operator restarts the shard process; retrying will not help")]
+    StorageFaulted { detail: String },
 }
 
 /// Forget operation payload.

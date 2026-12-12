@@ -19,9 +19,10 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::request::{
     ByeRequest, EncodeRequest, ForgetMode, ForgetRequest, PingRequest, RecallRequest, RequestBody,
+    SpaceCreateRequest, TxnAbortRequest, TxnBeginRequest,
 };
 use brain_protocol::envelope::response::{
-    EncodeResponse, ErrorResponse, ForgetResponse, PongResponse, ResponseBody,
+    EncodeResponse, ErrorCodeWire, ErrorResponse, PongResponse, ResponseBody,
 };
 use brain_protocol::Frame;
 use tempfile::TempDir;
@@ -30,43 +31,31 @@ use tokio::net::TcpStream;
 
 // Pull every brain-server source the connection layer reaches into the
 // test binary so `crate::` resolves the same as in main.rs.
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+mod support_harness;
+
+use brain_server::metrics;
+use brain_server::network::auth;
+use brain_server::network::connection;
+use brain_server::network::routing;
+use brain_server::shard;
+
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use connection::{ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology};
 use routing::RoutingTable;
 use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
 
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -112,6 +101,27 @@ impl Server {
             )
             .expect("mint test key")
             .secret_bytes
+            .to_vec()
+    }
+
+    fn mint_act_as_wildcard(&self, space_id: [u8; 16]) -> Vec<u8> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        self.auth_store
+            .mint(
+                [0u8; 16],
+                [0u8; 16],
+                "test".to_string(),
+                space_id,
+                brain_metadata::api_keys::bits::FULL | brain_metadata::api_keys::bits::ACT_AS,
+                vec!["*".to_string()],
+                now,
+            )
+            .expect("mint wildcard ACT_AS key")
+            .secret_bytes
+            .to_vec()
     }
 }
 
@@ -131,10 +141,22 @@ impl Server {
 
 async fn start_with_shards(n_shards: usize, limits: ConnectionLimits) -> Server {
     let data_dir = TempDir::new().expect("tmp");
+    seed_test_namespace(data_dir.path());
+    let keystore_cfg = brain_server::config::KeystoreConfig {
+        dir: Some(data_dir.path().join("keystore")),
+        replica_dir: Some(data_dir.path().join("destruction-log")),
+        signing_seed: None,
+    };
+    let sources = Arc::new(
+        brain_server::shard::keys::open(&keystore_cfg, data_dir.path(), None)
+            .expect("open isolated keystore and destruction log"),
+    );
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher())
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources.clone()));
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -148,6 +170,8 @@ async fn start_with_shards(n_shards: usize, limits: ConnectionLimits) -> Server 
         std::sync::Arc::new(crate::auth::AuthStore::open(&p).expect("open auth store"))
     };
     let topology = Topology {
+        boot_nonce: brain_server::shard::BootNonce::from_clock(),
+        connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: Arc::new(handles.clone()),
         routing,
         server_caps: Arc::new(ServerCapabilities::v1_default(
@@ -180,6 +204,25 @@ async fn start_with_shards(n_shards: usize, limits: ConnectionLimits) -> Server 
         auth_store,
         _data_dir: data_dir,
     }
+}
+
+fn seed_test_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("create isolated shard directories");
+    let db = brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+        .expect("open isolated namespace registry");
+    let namespace = {
+        let wtxn = db.write_txn().expect("begin namespace seed");
+        let namespace = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "test", 0)
+            .expect("intern test namespace");
+        wtxn.commit().expect("commit namespace seed");
+        namespace
+    };
+    brain_storage::NamespaceCatalog::reconcile(
+        &shard_root,
+        &[(namespace.raw(), "test".to_owned())],
+    )
+    .expect("publish namespace storage address");
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +258,7 @@ where
 }
 
 async fn send_frame(client: &mut TcpStream, frame: Frame) {
+    let frame = support_harness::with_request_envelope(frame);
     client.write_all(&frame.encode()).await.expect("send");
     client.flush().await.expect("flush");
 }
@@ -245,8 +289,11 @@ async fn complete_handshake(
     .await;
     let welcome_frame = read_one_frame(client).await.expect("read WELCOME");
     assert_eq!(welcome_frame.header.opcode_u16(), Opcode::Welcome.as_u16());
-    let welcome = match ResponseBody::decode(Opcode::Welcome, &welcome_frame.payload)
-        .expect("decode welcome")
+    let welcome = match ResponseBody::decode(
+        Opcode::Welcome,
+        support_harness::operation_frame_body(&welcome_frame),
+    )
+    .expect("decode welcome")
     {
         ResponseBody::Welcome(w) => w,
         other => panic!("expected Welcome, got {other:?}"),
@@ -268,8 +315,11 @@ async fn complete_handshake(
     .await;
     let auth_ok_frame = read_one_frame(client).await.expect("read AUTH_OK");
     assert_eq!(auth_ok_frame.header.opcode_u16(), Opcode::AuthOk.as_u16());
-    let auth_ok = match ResponseBody::decode(Opcode::AuthOk, &auth_ok_frame.payload)
-        .expect("decode auth_ok")
+    let auth_ok = match ResponseBody::decode(
+        Opcode::AuthOk,
+        support_harness::operation_frame_body(&auth_ok_frame),
+    )
+    .expect("decode auth_ok")
     {
         ResponseBody::AuthOk(a) => a,
         other => panic!("expected AuthOk, got {other:?}"),
@@ -289,6 +339,187 @@ async fn handshake_binds_client_to_shard_and_echoes_space_id() {
     let (_welcome, auth_ok) = complete_handshake(&mut client, &server.mint(space_id)).await;
     assert_eq!(auth_ok.space_id, space_id);
     assert_eq!(auth_ok.bound_shard_id, 0, "only 1 shard → bound shard 0");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_txn_quota_refusals_release_connection_routes() {
+    // Maximum open transactions per namespace.
+    const NAMESPACE_QUOTA: u32 = 512;
+    // Maximum active transaction routes per connection. Refused BEGINs release their routes.
+    const ACTIVE_ROUTE_CAP: u32 = 1024;
+
+    async fn exchange(client: &mut TcpStream, stream_id: u32, request: RequestBody) -> Frame {
+        send_frame(
+            client,
+            Frame::new(
+                request.opcode().as_u16(),
+                FLAG_EOS,
+                stream_id,
+                request.encode(),
+            ),
+        )
+        .await;
+        let reply = read_one_frame(client)
+            .await
+            .expect("read transaction reply");
+        assert_eq!(reply.header.stream_id_u32(), stream_id);
+        reply
+    }
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let space_name = "quota";
+    let space_id: [u8; 16] = brain_core::SpaceId::derive_from_string("test", space_name).into();
+    let now_unix_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let key = server
+        .auth_store
+        .mint_with_space_name(
+            [0u8; 16],
+            [0u8; 16],
+            "test".to_owned(),
+            space_id,
+            Some(space_name.to_owned()),
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            now_unix_nanos,
+        )
+        .expect("mint named quota-space key");
+    complete_handshake(&mut client, key.secret_bytes.as_ref()).await;
+
+    // Client operations travel on odd stream ids.
+    let stream = |n: u32| 2 * n - 1;
+    let begin = |id: u32| {
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id: u128::from(id).to_be_bytes(),
+            timeout_seconds: 300,
+            act_as: None,
+        })
+    };
+    let last_refusal = NAMESPACE_QUOTA + ACTIVE_ROUTE_CAP + 1;
+    let create_space_stream = stream(last_refusal + 3);
+    let create_reply = exchange(
+        &mut client,
+        create_space_stream,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+        }),
+    )
+    .await;
+    if create_reply.header.opcode_u16() == Opcode::Error.as_u16() {
+        let error = ResponseBody::decode(
+            Opcode::Error,
+            support_harness::operation_frame_body(&create_reply),
+        )
+        .expect("decode SPACE_CREATE refusal");
+        panic!("SPACE_CREATE refusal before quota test: {error:?}");
+    }
+    assert_eq!(
+        create_reply.header.opcode_u16(),
+        Opcode::SpaceCreateResp.as_u16()
+    );
+    let ResponseBody::SpaceCreate(created) = ResponseBody::decode(
+        Opcode::SpaceCreateResp,
+        support_harness::operation_frame_body(&create_reply),
+    )
+    .expect("decode exact-space creation") else {
+        panic!("expected exact-space creation response");
+    };
+    assert!(
+        created.created,
+        "the authenticated space is provisioned first"
+    );
+
+    for id in 1..=NAMESPACE_QUOTA {
+        let reply = exchange(&mut client, stream(id), begin(id)).await;
+        assert_eq!(reply.header.opcode_u16(), Opcode::TxnBeginResp.as_u16());
+    }
+    for id in NAMESPACE_QUOTA + 1..=last_refusal {
+        let reply = exchange(&mut client, stream(id), begin(id)).await;
+        assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&reply))
+                .expect("decode quota refusal")
+        else {
+            panic!("expected quota refusal");
+        };
+        assert_eq!(error.code, ErrorCodeWire::Overloaded as u16, "BEGIN {id}");
+        assert_eq!(
+            error.message,
+            "overloaded: namespace open-transaction quota (512) reached"
+        );
+    }
+
+    let abort = RequestBody::TxnAbort(TxnAbortRequest {
+        txn_id: 1u128.to_be_bytes(),
+    });
+    let reply = exchange(&mut client, stream(last_refusal + 1), abort).await;
+    assert_eq!(reply.header.opcode_u16(), Opcode::TxnAbortResp.as_u16());
+    let fresh_id = last_refusal + 2;
+    let reply = exchange(&mut client, stream(fresh_id), begin(fresh_id)).await;
+    assert_eq!(reply.header.opcode_u16(), Opcode::TxnBeginResp.as_u16());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn act_as_namespace_rejects_invalid_name_under_wildcard_before_space_create() {
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let space_id = *uuid::Uuid::now_v7().as_bytes();
+    complete_handshake(&mut client, &server.mint_act_as_wildcard(space_id)).await;
+
+    let invalid_names = [
+        String::new(),
+        "InvalidTenant".to_owned(),
+        "tenant/../escape".to_owned(),
+        "a".repeat(65),
+    ];
+    for (index, namespace) in invalid_names.iter().enumerate() {
+        let request = RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: Some(brain_protocol::ActAs {
+                namespace: namespace.clone(),
+                space: "must-not-be-created".to_owned(),
+                subject: String::new(),
+                grant: 0,
+            }),
+        });
+        let stream_id = 2 * index as u32 + 1;
+        send_frame(
+            &mut client,
+            Frame::new(
+                request.opcode().as_u16(),
+                FLAG_EOS,
+                stream_id,
+                request.encode(),
+            ),
+        )
+        .await;
+        let reply = read_one_frame(&mut client)
+            .await
+            .expect("read invalid namespace response");
+        assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&reply))
+                .expect("decode error")
+        else {
+            panic!("expected invalid namespace error");
+        };
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument as u16);
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.field.as_deref()),
+            Some("act_as.namespace")
+        );
+    }
+
     server.stop().await;
 }
 
@@ -359,7 +590,6 @@ async fn ops_before_auth_are_rejected() {
     let encode = EncodeRequest {
         text: "hello".into(),
         session_id: 0,
-        request_id: [0u8; 16],
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -405,10 +635,13 @@ async fn ping_pong_with_timestamp() {
     .await;
     let resp = read_one_frame(&mut client).await.expect("read PONG");
     assert_eq!(resp.header.opcode_u16(), Opcode::Pong.as_u16());
-    let pong = match ResponseBody::decode(Opcode::Pong, &resp.payload).expect("decode pong") {
-        ResponseBody::Pong(p) => p,
-        other => panic!("expected Pong, got {other:?}"),
-    };
+    let pong =
+        match ResponseBody::decode(Opcode::Pong, support_harness::operation_frame_body(&resp))
+            .expect("decode pong")
+        {
+            ResponseBody::Pong(p) => p,
+            other => panic!("expected Pong, got {other:?}"),
+        };
     let _: PongResponse = pong;
     assert_eq!(pong.client_timestamp_unix_nanos, ts, "ts echoed");
     assert!(
@@ -493,7 +726,6 @@ async fn encode_round_trips_through_shard() {
     let encode = EncodeRequest {
         text: "hello world".into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -517,15 +749,20 @@ async fn encode_round_trips_through_shard() {
     // boundary; assert one of the two.
     let opcode = resp.header.opcode_u16();
     if opcode == Opcode::EncodeResp.as_u16() {
-        let body =
-            ResponseBody::decode(Opcode::EncodeResp, &resp.payload).expect("decode encode resp");
+        let body = ResponseBody::decode(
+            Opcode::EncodeResp,
+            support_harness::operation_frame_body(&resp),
+        )
+        .expect("decode encode resp");
         let r: EncodeResponse = match body {
             ResponseBody::Encode(r) => r,
             other => panic!("expected EncodeResponse, got {other:?}"),
         };
         let _ = r; // memory_id may be NULL on the stub path; that's fine
     } else if opcode == Opcode::Error.as_u16() {
-        let body = ResponseBody::decode(Opcode::Error, &resp.payload).expect("decode error");
+        let body =
+            ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&resp))
+                .expect("decode error");
         let _err: ErrorResponse = match body {
             ResponseBody::Error(e) => e,
             other => panic!("expected ErrorResponse, got {other:?}"),
@@ -538,10 +775,11 @@ async fn encode_round_trips_through_shard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forget_routes_by_memory_id() {
-    // Two shards. Forge a memory_id whose top-16-bit shard == 1; the
-    // dispatcher should route to shard 1, not the space's bound shard
-    // (which could be either, depending on the space_id hash).
+async fn forget_without_a_served_space_is_refused_not_reported_forgotten() {
+    // A FORGET outside a transaction commits in the caller's exact space
+    // generation. This shard holds no generation custody and the space was
+    // never created, so it is refused rather than reported as already
+    // forgotten. The id is forged; the refusal comes before any lookup.
     let server = start_with_shards(2, ConnectionLimits::default()).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -551,7 +789,6 @@ async fn forget_routes_by_memory_id() {
     let forget = ForgetRequest {
         memory_id,
         mode: ForgetMode::Soft,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         act_as: None,
     };
@@ -566,22 +803,11 @@ async fn forget_routes_by_memory_id() {
     )
     .await;
     let resp = read_one_frame(&mut client).await.expect("read forget resp");
-    // Either FORGET_RESP (most likely) or ERROR — both validate that the
-    // request reached *some* shard. The point of the test is to
-    // exercise memory-id routing without timing out. The test fails if
-    // the dispatcher panics or hangs.
-    let opcode = resp.header.opcode_u16();
-    assert!(
-        opcode == Opcode::ForgetResp.as_u16() || opcode == Opcode::Error.as_u16(),
-        "expected ForgetResp or Error, got 0x{opcode:02x}"
-    );
-    if opcode == Opcode::ForgetResp.as_u16() {
-        let _: ForgetResponse =
-            match ResponseBody::decode(Opcode::ForgetResp, &resp.payload).unwrap() {
-                ResponseBody::Forget(r) => r,
-                other => panic!("expected Forget, got {other:?}"),
-            };
-    }
+    assert_eq!(resp.header.opcode_u16(), Opcode::Error.as_u16());
+    assert!(matches!(
+        ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&resp)).unwrap(),
+        ResponseBody::Error(_)
+    ));
 
     server.stop().await;
 }
@@ -608,9 +834,14 @@ async fn recall_returns_single_frame_eos_in_v1() {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     send_frame(
         &mut client,

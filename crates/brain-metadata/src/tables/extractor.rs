@@ -13,14 +13,46 @@ use redb::TableDefinition;
 pub const EXTRACTORS_TABLE: TableDefinition<'static, u32, ExtractorDefinition> =
     TableDefinition::new("extractors");
 
-/// `extractors_by_qname` — secondary index for `"namespace:name"
-/// → ExtractorId`. Mirrors `predicates_by_qname`.
-pub const EXTRACTORS_BY_QNAME_TABLE: TableDefinition<'static, &str, u32> =
-    TableDefinition::new("extractors_by_qname");
+/// `extractor_id_high_water` — singleton `() -> u32` holding the highest
+/// `ExtractorId` ever issued in this store.
+///
+/// Singleton convention: `()` key with `t.get(&())` / `t.insert(&(), &value)`,
+/// matching [`crate::tables::next_lsn::NEXT_LSN_TABLE`].
+///
+/// Extractor ids are allocated from this mark rather than from the highest
+/// key present in [`EXTRACTORS_TABLE`]. A schema replace drops every
+/// extractor the scope declared, so a scan of live rows would hand a freed
+/// id to the next extractor registered, and every audit row still carrying
+/// that number would start crediting its extractions to a different
+/// extractor. The mark only ever rises, so a freed id stays retired.
+///
+/// The mark is a singleton because [`EXTRACTORS_TABLE`] is keyed on the bare
+/// id: one id space is shared by every namespace and space in the store.
+///
+/// A store written before the mark existed has no row. The allocator then
+/// seeds the mark from the highest live id, so numbering continues above the
+/// extractors already on disk.
+pub const EXTRACTOR_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
+    TableDefinition::new("extractor_id_high_water");
+
+/// `extractors_by_scope` — secondary index for `(space, "namespace:name")
+/// → ExtractorId`.
+///
+/// An extractor is a rule about how text becomes structure, and two
+/// applications inside one tenant can want different rules under the same
+/// name: a support product's `person_mentions` is not a billing product's.
+/// `space` is the dimension that lets each declare its own; the all-zero
+/// [`crate::tables::scope::SPACE_BASE`] is the tenant-wide declaration every
+/// space falls back to.
+///
+/// Keyed by space first so one space's declarations are a contiguous range
+/// a space erase removes without traversing another space's.
+pub const EXTRACTORS_BY_SCOPE_TABLE: TableDefinition<'static, ([u8; 16], &str), u32> =
+    TableDefinition::new("extractors_by_scope");
 
 /// A registered extractor. `(namespace, name)` is unique within a
 /// deployment; uniqueness is enforced by
-/// [`EXTRACTORS_BY_QNAME_TABLE`] writes inside `extractor_intern`.
+/// [`EXTRACTORS_BY_SCOPE_TABLE`] writes inside `extractor_intern`.
 ///
 /// `kind`: `0` pattern, `1` classifier, `2` llm — matches
 /// [`brain_core::ExtractorKind::as_u8`].
@@ -87,6 +119,7 @@ mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn extractor_definition_round_trips_through_redb_preserving_fields() {
@@ -108,8 +141,12 @@ mod tests {
             t.insert(&ex.extractor_id, &ex).unwrap();
         }
         {
-            let mut t = wtxn.open_table(EXTRACTORS_BY_QNAME_TABLE).unwrap();
-            t.insert(&ex.qname().as_str(), &ex.extractor_id).unwrap();
+            let mut t = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
+            t.insert(
+                &(crate::tables::scope::SPACE_BASE, ex.qname().as_str()),
+                &ex.extractor_id,
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
 
@@ -120,8 +157,12 @@ mod tests {
         assert_eq!(got.kind(), Some(ExtractorKind::Pattern));
         assert_eq!(got.qname(), "acme:person_mentions");
 
-        let idx = rtxn.open_table(EXTRACTORS_BY_QNAME_TABLE).unwrap();
-        let id_from_idx = idx.get(&"acme:person_mentions").unwrap().unwrap().value();
+        let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
+        let id_from_idx = idx
+            .get(&(crate::tables::scope::SPACE_BASE, "acme:person_mentions"))
+            .unwrap()
+            .unwrap()
+            .value();
         assert_eq!(id_from_idx, ex.extractor_id);
     }
 }

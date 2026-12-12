@@ -2,50 +2,9 @@
 //! these into the wire `ResponseBody` variants; for now they're the
 //! integration-test assertion targets.
 
-use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId};
+use brain_core::{EdgeKind, MemoryId};
 
 use super::writer::{EdgeOutcome, ForgetOutcome};
-
-#[derive(Debug, Clone)]
-pub struct RecallResult {
-    pub hits: Vec<RecallHit>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RecallHit {
-    pub memory_id: MemoryId,
-    /// Similarity score (higher = better). For unit-norm vectors this
-    /// equals the dot product / cosine similarity.
-    pub score: f32,
-    pub kind: MemoryKind,
-    pub session_id: SessionId,
-    pub salience: f32,
-    pub created_at_unix_nanos: u64,
-    /// `None` until a wire-level `include_text` flag lands and the
-    /// planner builds a `TextFetchStep`.
-    pub text: Option<String>,
-    // ── Provenance + decay signals (v1 expansion) ──
-    /// Salience the row was first written with.
-    pub salience_initial: f32,
-    /// RECALL hit + explicit-get accumulator.
-    pub access_count: u32,
-    /// MemoryMetadata flags (ACTIVE / DEDUP_BACKREF / etc.).
-    pub flags: u32,
-    /// `Some(t)` for consolidation-worker-produced rows.
-    pub consolidated_at_unix_nanos: Option<u64>,
-    /// Denormalised outgoing edge count from the source row.
-    pub edges_out_count: u32,
-    /// Denormalised incoming edge count.
-    pub edges_in_count: u32,
-    /// Last-access timestamp (separate from `created_at`).
-    pub last_accessed_at_unix_nanos: u64,
-    /// WAL LSN this memory was encoded at — copied from
-    /// `MemoryMetadata.encoded_at_lsn`. `0` when unknown (test
-    /// fixtures, no-schema deployments without a WAL sink).
-    /// Surfaced as `MemoryResult.lsn` so clients can chain
-    /// `recall → subscribe --start-lsn lsn+1`.
-    pub encoded_at_lsn: u64,
-}
 
 #[derive(Debug, Clone)]
 pub struct EncodeResult {
@@ -351,10 +310,29 @@ pub struct ReasonTrace {
     pub centroid: ReasonTraceCentroid,
 }
 
-/// The full `resolve_base` candidate set.
+/// The full `resolve_base` candidate set, and how the base-set stance
+/// pass classified the hits that count towards neither side of the
+/// aggregate.
 #[derive(Debug, Clone, Default)]
 pub struct ReasonTraceBase {
     pub candidates: Vec<ReasonTraceCandidate>,
+    /// Base hits on the observation's topic whose agreement with it could
+    /// not be established, in ANN-rank order. Evidence about the topic
+    /// exists and a caller may conclude only that; an aggregate
+    /// confidence of `0.0` alongside a non-empty list means the stance
+    /// could not be read, not that the topic is unknown here.
+    ///
+    /// Every id is one of `candidates`, which carries its text and score.
+    /// Empty for a `ByMemoryId` observation: a resolved seed is the
+    /// observation, so no stance is classified against it.
+    pub undetermined: Vec<MemoryId>,
+    /// Base hits that are not about the observation's topic, in ANN-rank
+    /// order. They bear on nothing the observation claims, so a base set
+    /// that is entirely off-topic means the space holds no evidence on
+    /// the topic either way.
+    ///
+    /// Shares `undetermined`'s id and `ByMemoryId` rules.
+    pub unrelated: Vec<MemoryId>,
 }
 
 /// One `resolve_base` candidate: the memory id, its stored text (when

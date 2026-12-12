@@ -1,7 +1,7 @@
 //! Unit tests for the post-fusion filter chain.
 
 use brain_core::{
-    Cardinality, Entity, EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, PredicateId,
+    Cardinality, EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, PredicateId,
     RelationId, SessionId, SpaceId, StatementId,
 };
 use brain_core::{
@@ -16,7 +16,9 @@ use brain_metadata::relation::types::relation_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_tombstone};
 use brain_metadata::tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
+use brain_metadata::RelationAttribution;
 use tempfile::TempDir;
 
 use super::{apply_filter_chain, FilterChain};
@@ -31,7 +33,11 @@ const PERSON_TYPE: &str = "brain:Person";
 
 fn fresh() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+    let mut metadata = MetadataDb::open(dir.path().join("metadata.redb"))
+        .expect("open")
+        .with_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
     let _ = ensure_person_type(&mut metadata);
     (dir, metadata)
 }
@@ -40,7 +46,7 @@ fn ensure_person_type(metadata: &mut MetadataDb) -> EntityTypeId {
     let wtxn = metadata.write_txn().expect("wtxn");
     let id = entity_type_intern(
         &wtxn,
-        brain_core::NamespaceId::SYSTEM.raw(),
+        brain_metadata::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
         PERSON_TYPE,
         Vec::new(),
         0,
@@ -52,9 +58,22 @@ fn ensure_person_type(metadata: &mut MetadataDb) -> EntityTypeId {
 
 fn put_entity(metadata: &mut MetadataDb, name: &str, type_id: EntityTypeId) -> EntityId {
     let id = EntityId::new();
-    let entity = Entity::new_active(id, type_id, name.into(), name.to_lowercase(), 0);
     let wtxn = metadata.write_txn().expect("wtxn");
-    entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &entity).expect("entity_put");
+    entity_put(
+        &wtxn,
+        metadata.entity_keys().expect("entity keys"),
+        __ts(),
+        id,
+        type_id,
+        &brain_metadata::entity::ops::MentionWrite::named(
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+            name,
+        ),
+    )
+    .expect("entity_put");
     wtxn.commit().expect("commit");
     id
 }
@@ -63,7 +82,8 @@ fn intern_predicate(metadata: &mut MetadataDb, namespace: &str, name: &str) -> P
     // Use intern_or_get so tests tolerate predicates already seeded by the
     // default brain: schema (e.g. brain:lives_in, brain:works_at).
     let wtxn = metadata.write_txn().expect("wtxn");
-    let id = predicate_intern_or_get(&wtxn, namespace, name, 0, 0).expect("predicate");
+    let id =
+        predicate_intern_or_get(&wtxn, DeclScope::base(namespace), name, 0, 0).expect("predicate");
     wtxn.commit().expect("commit");
     id
 }
@@ -82,13 +102,16 @@ fn create_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text(object_text.into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         confidence,
         EvidenceRef::default(),
         ExtractorId::from(0),
         0,
         1,
     );
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     let id =
         statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, 0).expect("create");
     wtxn.commit().expect("commit");
@@ -107,6 +130,9 @@ fn create_event_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("x".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -114,7 +140,7 @@ fn create_event_statement(
         1,
     );
     stmt.event_at_unix_nanos = Some(event_at_ms.saturating_mul(1_000_000));
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     let id =
         statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, 0).expect("create");
     wtxn.commit().expect("commit");
@@ -122,7 +148,7 @@ fn create_event_statement(
 }
 
 fn tombstone(metadata: &mut MetadataDb, id: StatementId) {
-    let wtxn = metadata.write_txn().expect("wtxn");
+    let wtxn = metadata.statement_write_txn().expect("wtxn");
     statement_tombstone(&wtxn, id, TombstoneReason::UserRequest, 0).expect("tombstone");
     wtxn.commit().expect("commit");
 }
@@ -142,6 +168,8 @@ fn put_memory_row(
         SessionId::from(0),
         id.slot(),
         id.version(),
+        None,
+        brain_core::TrustTier::Observed,
         kind,
         [0u8; 16],
         salience,
@@ -172,7 +200,7 @@ fn create_relation(
         let wtxn = metadata.write_txn().expect("wtxn");
         let id = relation_type_intern(
             &wtxn,
-            "brain",
+            DeclScope::base("brain"),
             rt_name,
             None,
             None,
@@ -198,8 +226,15 @@ fn create_relation(
         false,
     );
     let wtxn = metadata.write_txn().expect("wtxn");
-    let id = relation_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &r, 0)
-        .expect("relation_create");
+    let id = relation_create(
+        &wtxn,
+        __ts(),
+        &RelationAttribution::Unattributed,
+        brain_core::SessionId::DEFAULT,
+        &r,
+        0,
+    )
+    .expect("relation_create");
     wtxn.commit().expect("commit");
     id
 }
@@ -240,8 +275,10 @@ fn empty_chain_passes_all() {
     assert_eq!(stats.after_limit, 2);
 }
 
+/// Kind and predicate are statement axes: a memory in the fused set
+/// survives the type step whatever kind it was encoded as.
 #[test]
-fn memory_kind_filter_narrows() {
+fn type_filter_passes_memories_untouched() {
     let (_dir, mut metadata) = fresh();
     let id1 = MemoryId::pack(0, 1, 0);
     let id2 = MemoryId::pack(0, 2, 0);
@@ -253,12 +290,12 @@ fn memory_kind_filter_narrows() {
         fused(RankedItemId::Memory(id2), 2),
     ];
     let chain = FilterChain {
-        memory_kind_filter: vec![MemoryKind::Episodic],
+        kind_filter: vec![StatementKind::Fact],
         ..Default::default()
     };
-    let (out, _) = apply_filter_chain(items, &chain, &metadata, 0, false).expect("ok");
-    assert_eq!(out.len(), 1);
-    assert!(matches!(out[0].id, RankedItemId::Memory(m) if m == id1));
+    let (out, stats) = apply_filter_chain(items, &chain, &metadata, 0, false).expect("ok");
+    assert_eq!(out.len(), 2);
+    assert_eq!(stats.after_type, 2);
 }
 
 #[test]
@@ -656,6 +693,9 @@ fn stmt_with_record_time(extracted: u64, invalidated: Option<u64>) -> Statement 
         SubjectRef::Entity(EntityId::new()),
         PredicateId::from(1),
         StatementObject::Value(StatementValue::Text("x".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -712,6 +752,9 @@ fn as_of_filter_in_chain_drops_invalidated_statement() {
         SubjectRef::Entity(alice),
         pred,
         StatementObject::Value(StatementValue::Text("Paris".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -719,7 +762,7 @@ fn as_of_filter_in_chain_drops_invalidated_statement() {
         1,
     );
     p1.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let p1_id = brain_metadata::statement::statement_create(
         &wtxn,
         __ts(),
@@ -737,6 +780,9 @@ fn as_of_filter_in_chain_drops_invalidated_statement() {
         SubjectRef::Entity(alice),
         pred,
         StatementObject::Value(StatementValue::Text("Berlin".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -744,7 +790,7 @@ fn as_of_filter_in_chain_drops_invalidated_statement() {
         1,
     );
     p2.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let p2_id = brain_metadata::statement::statement_supersede(
         &wtxn,
         __ts(),
@@ -794,6 +840,9 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         SubjectRef::Entity(priya),
         pred,
         StatementObject::Value(StatementValue::Text("Engineer".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -801,7 +850,7 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         1,
     );
     engineer.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let engineer_id = brain_metadata::statement::statement_create(
         &wtxn,
         __ts(),
@@ -818,6 +867,9 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         SubjectRef::Entity(priya),
         pred,
         StatementObject::Value(StatementValue::Text("Manager".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -825,7 +877,7 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         1,
     );
     manager.is_stateful = true;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let manager_id = brain_metadata::statement::statement_supersede(
         &wtxn,
         __ts(),
@@ -892,6 +944,9 @@ fn fact_unset_valid_from_defaults_to_extracted_at_not_epoch() {
         SubjectRef::Entity(alice),
         pred,
         StatementObject::Value(StatementValue::Text("Paris".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -900,7 +955,7 @@ fn fact_unset_valid_from_defaults_to_extracted_at_not_epoch() {
     );
     fact.valid_from_unix_nanos = None;
     fact.valid_to_unix_nanos = None;
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
     let fact_id = brain_metadata::statement::statement_create(
         &wtxn,
         __ts(),

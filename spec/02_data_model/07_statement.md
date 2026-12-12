@@ -1,51 +1,96 @@
 # 02.07 Statement
 
-A **Statement** is a typed claim about an entity, carrying its own kind (Fact, Preference, Event), provenance, confidence, evidence list, and validity period. This file collects the statement record shape together with the supersession, contradiction, confidence-aggregation, and evidence-handling mechanics that drive its full lifecycle.
+A **Statement** is a typed claim about an entity, carrying its own kind, provenance, confidence, evidence list, and validity period. This file collects the statement record shape together with the supersession, contradiction, confidence-aggregation, and evidence-handling mechanics that drive its full lifecycle.
 
-## Why three statement kinds
+## Statement kinds
 
-### Fact, Preference, Event
+### Six built-ins, and an open set
 
-The typed graph distinguishes three statement kinds in its API. Internally they share a common storage schema; the distinction lives in mutation rules, default validity semantics, and query intent.
+A statement's **kind** is the *shape* of a claim, not its topic. The topic is the predicate — an open, unbounded vocabulary coined at write time — and storage and read-shape semantics derive from the kind, never from the predicate.
 
-| Kind | What it captures | Mutation policy | Time default |
-|---|---|---|---|
-| **Fact** | Stable claims about the world. "Priya is the engineering manager." | Append-only, contradictable by higher-confidence newer Facts. | Valid-from extraction time, no valid-to until contradicted. |
-| **Preference** | Revisable beliefs/choices. "Priya prefers async meetings." | Versioned via supersession. New preference supersedes old. | Valid-from extraction time, valid-to = `superseded_by.extracted_at`. |
-| **Event** | Discrete occurrences at a moment. "Priya scheduled a planning session on Tuesday." | Immutable. Corrections add a new Event, never modify. | `event_at` is the moment; no valid range. |
+There are **six built-in kinds**, carried as a single byte in redb composite keys and WAL frame bodies (`crates/brain-core/src/nodes/kinds.rs:26-49`):
 
-### Why distinguish them
+| Kind | Byte | What it captures |
+|---|---|---|
+| **Fact** | 0 | Generic subject–predicate–object with no special cardinality or temporal semantics. The universal fallback: anything the classifier cannot place lands here, so ingestion never fails for lack of a kind. |
+| **Preference** | 1 | An entity ±wants a thing. Carries polarity. |
+| **Event** | 2 | An entity did something at a time. |
+| **Attribute** | 3 | An entity has a property with a value — "where do they live *now*". |
+| **Relation** | 4 | An entity is linked to another entity. |
+| **Directive** | 5 | How the space should behave for or about a subject. |
 
-The three kinds are not three storage schemas. They are three *contracts* on top of one storage schema.
+**The set is open.** Bytes `6..=255` are `StatementKind::Custom` ids resolved against the per-shard kind registry, so a workspace may declare up to **250 kinds of its own**, each supplying its own behaviour through the schema. `FIRST_CUSTOM_BYTE` is 6.
+
+Do not confuse this with `MemoryKind`, which **is** a closed set of three — Episodic, Semantic, Consolidated.
+
+### Behaviour comes from three axes, not from the kind name
+
+Every built-in kind resolves to a `KindBehavior` of three fields (`crates/brain-core/src/nodes/kinds.rs:90-103,186-214`). A user-declared kind supplies the same three in its schema declaration.
+
+- **Cardinality** — `Single` (at most one current value per `(subject, predicate)`; a new assertion supersedes the prior one) or `Set` (values accumulate; a read returns the whole current set).
+- **Temporal model** — `State` (a standing condition with bi-temporal validity, supersedable), `Event` (a point-in-time happening; `event_at` is required and the row is append-only), or `Atemporal` (no temporal dimension).
+- **Polarity** — whether the kind carries a ± sign. Only Preference does.
+
+| Kind | Cardinality | Temporal | Polarity | Supersedes by kind |
+|---|---|---|---|---|
+| Fact | Set | Atemporal | no | no |
+| Preference | Set | State | **yes** | no |
+| Event | Set | Event | no | no — never |
+| Attribute | **Single** | State | no | **yes** |
+| Relation | Set | State | no | no |
+| Directive | **Single** | State | no | **yes** |
+
+### What actually triggers supersession
+
+A write supersedes the prior current row when **either** the kind is single-valued **or** the predicate is declared `stateful: true` in the schema — and the kind is not Event (`crates/brain-metadata/src/statement/crud.rs:131-144`):
+
+```text
+(kind_supersedes || predicate.is_stateful) && kind != Event
+```
+
+Two consequences a caller must know:
+
+- **`stateful` is an override on any non-Event kind.** A `Fact` predicate declared `stateful: true` — `works_at`, say — supersedes exactly as an `Attribute` does. **The gate is the flag, not the kind.** This is how a Preference comes to supersede: the seeded `behavior_*` predicates are all declared `stateful: true`, so a fresh observation of the agent's tone displaces the prior one. A Preference on a predicate that is *not* stateful accumulates as a set.
+- **Event is never superseded.** Each event is its own row by design. A correction adds a row; it does not displace one.
+
+What falls through the supersession branch — Fact, Preference, Event and the other cumulative kinds — is deduplicated instead: a byte-identical active `(subject, predicate, object, event_at)` returns the existing id rather than writing a second row, so a re-run of the extractor pipeline cannot double a row it already committed. Distinct objects and distinct event times never match, so legitimate accumulation is kept.
+
+### Why kinds at all
+
+The kinds are not six storage schemas. They are behavioural contracts on top of one storage schema.
 
 #### Mutation contracts differ
 
-When new evidence arrives, what happens to existing data depends on the kind:
+When new evidence arrives, what happens to existing data depends on cardinality and the `stateful` flag:
 
-- **Fact + new contradicting Fact**: both stored. The planner returns the higher-confidence (or more recent at equal confidence) one. The contradicted Fact stays in the audit trail.
-- **Preference + new Preference (same subject, predicate)**: the new one supersedes. The old one's `superseded_by` points to the new one. Queries for "current preference" return only the new one. History queries return the chain.
-- **Event + similar Event**: stored as a second, independent Event. Events do not supersede each other — that's their whole point. If the user got the date wrong on the first Event, they record a corrective Fact ("the meeting was Wednesday, not Tuesday"), or insert a new Event with provenance noting the correction.
+- **Set kind, non-stateful predicate**: both rows stored. A contradiction is surfaced rather than resolved — see §"Contradiction handling".
+- **Single kind, or a stateful predicate**: the new row supersedes. The old row's `superseded_by` points to the new one, queries for the current value return only the new one, and history queries return the chain.
+- **Event**: stored as a second, independent row.
 
 #### Query intent differs
 
-Users ask different questions about each kind:
+Users ask different questions of different shapes:
 
 | Query pattern | Kind |
 |---|---|
 | "Who is X?" / "What is the role of X?" | Fact |
 | "What does X prefer?" / "How does X like things done?" | Preference |
 | "What did X do?" / "What happened on date D?" / "Show me the timeline." | Event |
+| "Where does X live now?" / "What is X's email?" | Attribute |
+| "Who does X report to?" | Relation |
+| "How should the agent behave for X?" | Directive |
 
-If the user asks "what does Priya prefer," they almost certainly don't want a Fact about Priya's job title even if it has higher confidence. The kind filter resolves this without requiring elaborate query syntax.
+If the user asks "what does Priya prefer," they almost certainly don't want a Fact about Priya's job title even if it has higher confidence. The kind filter resolves this without elaborate query syntax.
 
 #### Storage is unified
 
-Internally, all three are rows in a single `statements` table:
+Internally, every kind is a row in a single `statements` table:
 
 ```rust
 struct StatementRow {
     id: StatementId,
-    kind: StatementKind,      // Fact | Preference | Event
+    kind: StatementKind,      // Fact | Preference | Event | Attribute
+                              // | Relation | Directive | Custom(u8)
     subject: EntityId,
     predicate: PredicateId,
     object: StatementObject,
@@ -53,59 +98,52 @@ struct StatementRow {
     evidence: Vec<MemoryId>,
     extractor_id: ExtractorId,
     extracted_at: u64,
-    
+
     // Time fields (kind-dependent meaning)
-    valid_from: Option<u64>,      // Fact, Preference: when this becomes true
-    valid_to: Option<u64>,        // Fact, Preference: when it stops being true
-    event_at: Option<u64>,        // Event: when it occurred
-    
-    // Versioning (Preference only typically)
+    valid_from: Option<u64>,      // State kinds: when this becomes true
+    valid_to: Option<u64>,        // State kinds: when it stops being true
+    event_at: Option<u64>,        // Event: when it occurred, and required
+
+    // Versioning — populated on any row that supersedes or is superseded
     version: u32,
     superseded_by: Option<StatementId>,
 }
 ```
 
-`kind` is the first column of compound indexes: queries that filter by kind don't pay for scanning other kinds' rows. Cross-kind queries still work; per-kind queries are fast.
+`kind` is the first column of compound indexes: queries that filter by kind don't pay for scanning other kinds' rows. Cross-kind queries still work; per-kind queries are fast. Keeping the kind column a single byte is what leaves room for the 250 user-declared kinds.
 
-### Why not just one statement type with a "mutability" flag?
+### Why kinds rather than one type with a "mutability" flag
 
-Brain considered this. The argument for one type: simpler schema, fewer concepts to teach.
+The flag exists — `stateful` on a predicate — and it is exactly the escape hatch for the cases a kind gets wrong. What the kind adds on top of it:
 
-The argument against (and why three kinds won):
+1. **Users mentally categorize.** "Fact vs preference vs event vs attribute" maps to how people think about knowledge. A single type with flags gives a schema author nothing to attach meaning to.
 
-1. **Users mentally categorize**. "Fact vs preference vs event" maps to how people think about knowledge. A single type with flags doesn't help them at the schema level.
+2. **Extractor output shapes differ.** A pattern extractor producing Events ("met with X on T") has a different output shape from one producing Preferences ("X likes Y"). A typed kind prevents extractor misuse.
 
-2. **Extractor schemas differ**. A pattern extractor producing Events ("met with X on T") has a different output shape from one producing Preferences ("X likes Y"). Strong typing prevents extractor misuse.
+3. **Default read behaviour differs.** A single-valued kind reads as one current answer; a Set kind reads as a set; an Event kind reads as a range. Defaults need something to hang off.
 
-3. **Default query behavior differs**. By default, "Preference" queries return current versions only; "Event" queries return all events in a range; "Fact" queries return highest-confidence non-superseded. Defaults need a type to attach to.
+4. **Validation differs.** An Event must have an `event_at`. A Set kind has no current-value invariant to enforce. The validator keys off the kind's behaviour triple.
 
-4. **Validation differs**. An Event must have an `event_at`. A Preference can be superseded; a Fact's `superseded_by` field is unused. The validator's life is easier with three kinds.
+One storage schema, many contracts. The API surface carries the distinction; the implementation shares everything.
 
-Three kinds, one storage. The API surface carries the distinction; the implementation shares everything.
+### Adding a kind
 
-### Why not more kinds (e.g., Observation, Goal, Rule)?
+A workspace that needs a seventh shape **declares one** rather than overloading a built-in: a `Custom` kind supplies its own cardinality, temporal model and polarity through the schema, and the registry resolves its behaviour on every write. The byte space allows 250.
 
-Each kind adds:
-- API surface (a new constructor, a new query filter)
-- Validation logic
-- Documentation burden
-- Test surface
+The test for a candidate shape is therefore whether it needs its own behaviour triple, not whether a built-in can be bent to carry it. A few worked examples:
 
-The benefit of a new kind is that users would otherwise abuse one of the existing three to express it. So the test is: can existing kinds express it cleanly with minor schema work?
-
-| Candidate | Can existing kinds express it? |
+| Candidate | Needs its own kind? |
 |---|---|
-| **Observation** ("I observed X") | Yes — an Event with predicate=observed. |
-| **Goal** ("I want X") | Yes — a Preference with predicate=wants, or a Fact with predicate=goal. |
-| **Rule** ("If X then Y") | No — but Rules are not facts about entities; they're programs. Belongs in the extractor / planner layer, not as statements. |
-| **Hypothesis** ("X might be true") | Yes — a Fact with low confidence. |
-| **Contradiction-marker** ("X and Y disagree") | Yes — a Fact with predicate=contradicts, subject=X, object=Y. |
-
-Three kinds are enough. Brain resists the temptation to add more. If a user has a genuine sixth-kind use case, they encode it in `predicate` and tag with `kind=Fact` or whichever has the right mutation contract.
+| **Observation** ("I observed X") | No — an Event with `predicate=observed`. Same behaviour triple. |
+| **Goal** ("I want X") | No — a Preference with `predicate=wants`. Same triple, and polarity is what distinguishes it. |
+| **Hypothesis** ("X might be true") | No — a Fact with low confidence. Confidence is the axis, not the kind. |
+| **Contradiction-marker** ("X and Y disagree") | No — a Fact with `predicate=contradicts`. |
+| **Rule** ("If X then Y") | No, and not as a statement at all — rules are programs, not claims about entities. They belong in the extractor or planner layer. |
+| A shape needing, say, Single cardinality with Event time | **Yes** — no built-in carries that triple, and `stateful` cannot produce it because Event is never superseded. |
 
 ### Special case: contradicting Facts
 
-Two Facts with the same `(subject, predicate)` but different `object` are *contradictions*, not supersessions. Both are stored. The planner exposes the conflict:
+Two Facts with the same `(subject, predicate)` but different `object` are *contradictions*, not supersessions — Fact is a Set kind, so neither displaces the other, unless the predicate is declared `stateful: true`, in which case the second supersedes the first and no contradiction arises. Both are stored. The planner exposes the conflict:
 
 ```rust
 struct ContradictionView {
@@ -117,24 +155,24 @@ struct ContradictionView {
 
 This is one of the things a memory database *should* surface, not hide. The user (or an upstream agent) decides how to resolve it. Surfacing contradictions is a feature, not a bug.
 
-### Special case: deleting a Preference
+### Special case: retiring a Preference
 
-You don't. You record a new Preference that *supersedes* it, with the new object being a sentinel (`null` or `"none"` or whatever the schema permits). The supersession chain stays intact. If someone wants to know what Priya used to prefer and stopped preferring, the history is there.
+You don't delete it. You record a new Preference on the same `(subject, predicate)` with a sentinel object (`null`, `"none"`, or whatever the schema permits). On a `stateful: true` predicate that supersedes the prior row and the chain stays intact; on a non-stateful one the sentinel joins the set, so a reader sees it alongside what it retires. If someone wants to know what Priya used to prefer and stopped preferring, the history is there.
 
 If the user genuinely wants the Preference gone forever (e.g., they encoded it by accident, or for privacy reasons), they invoke `FORGET_STATEMENT` (hard, with the same grace-period semantics as Brain's hard FORGET on memories). This is rare and audited.
 
 ## Full statement row
 
-The unified row carries every field needed across all three kinds. Kind-specific contracts decide which fields are populated and how mutations behave.
+The unified row carries every field needed across every kind. The kind's behaviour triple decides which fields are populated and how mutations behave.
 
 ```rust
 struct Statement {
     id: StatementId,                 // UUIDv7
-    kind: StatementKind,             // Fact | Preference | Event
+    kind: StatementKind,             // one byte: six built-ins, or Custom(u8)
 
-    // Owner scope — stamped from the caller's authenticated (namespace, agent)
+    // Owner scope — stamped from the caller's authenticated (namespace, space)
     namespace_id: NamespaceId,       // owning tenant; 0 = reserved `brain` system namespace
-    agent_id: AgentId,               // owning agent
+    space_id: SpaceId,               // owning agent
 
     // Subject + predicate are required for all kinds
     subject: SubjectRef,             // EntityId or Pending(AuditId)
@@ -193,39 +231,75 @@ enum TombstoneReason {
 
 The unified row averages ~256 bytes (fixed fields ~160, object tagged union typically 16–64, inline evidence 0–128). For deployments with very large evidence lists, the `evidence_overflow` table absorbs the size.
 
-**Owner scope (`namespace_id` + `agent_id`).** Every statement is owned by exactly one `(namespace, agent)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of the statement's `predicate` — a statement owned by `acme` may use the shared `brain:role` predicate. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written statements. The scope is the leading prefix of every statement secondary index, so a range scan for one tenant can never traverse another's rows.
+**Owner scope (`namespace_id` + `space_id`).** Every statement is owned by exactly one `(namespace, space)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of the statement's `predicate` — a statement owned by `acme` may use the shared `brain:role` predicate. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written statements. The scope is the leading prefix of every statement secondary index, so a range scan for one tenant can never traverse another's rows.
 
 ## Kind-specific contracts
 
 ### Fact
 
 - **Object**: typically `Entity` (predicate=role, predicate=manages) or `Value` (predicate=email, predicate=birth_year).
-- **`valid_from`**: optional; if not provided, defaults to `extracted_at`.
+- **`valid_from`**: optional; defaults to `extracted_at`.
 - **`valid_to`**: optional; remains `None` until contradicted or explicitly retracted.
 - **`event_at`**: must be `None`.
-- **Contradiction handling**: another Fact with same `(subject, predicate)` but different `object`, where the timestamps suggest concurrency (overlapping valid intervals), is a *contradiction*. Both are stored. Queries by default return the higher-confidence one and indicate the contradiction.
-- **Supersession**: rare; only when an explicit "this was wrong" Fact retracts.
+- **Cardinality**: Set, Atemporal. A second Fact on the same `(subject, predicate)` with a different object is a *contradiction*, not a supersession — both are stored, and a query returns the higher-confidence one while indicating the conflict.
+- **Supersession**: only when the predicate is declared `stateful: true`. A stateful Fact predicate — `works_at`, `lives_in` — displaces its prior current row exactly as an Attribute does.
 
 ### Preference
 
 - **Object**: typically `Value` (predicate=prefers with object="async_meetings") or `Entity`.
 - **`valid_from`**: defaults to `extracted_at`.
-- **`valid_to`**: defaults to `superseded_by.extracted_at` when superseded.
+- **`valid_to`**: set to the superseding row's time when superseded.
 - **`event_at`**: must be `None`.
-- **Supersession**: new Preference with same `(subject, predicate)` *supersedes* the previous one. The previous one's `superseded_by` is set; new one's `supersedes` points back. Chain is queryable.
-- **Default query**: only return current (non-superseded) Preferences.
+- **Cardinality**: Set, State, **with polarity** — Preference is the one kind carrying a ± sign, so "wants X" and "does not want X" are distinguishable claims rather than a contradiction.
+- **Supersession**: **not by kind.** A Preference supersedes only on a predicate declared `stateful: true`, which is how every seeded `behavior_*` predicate behaves: a fresh observation of the agent's tone displaces the prior one. On a non-stateful predicate, preferences accumulate and a read returns the whole set.
+- **Default query**: current (non-superseded) rows.
 
 ### Event
 
 - **Object**: typically `Entity` (predicate=scheduled, predicate=met_with) or `Value` (predicate=said, with the said-thing as value).
-- **`event_at`**: required.
-- **`valid_from`, `valid_to`**: must be `None` (Events are point-in-time, not validity ranges).
-- **Supersession**: not allowed. Corrections are new Events with provenance noting the correction.
+- **`event_at`**: **required.**
+- **`valid_from`, `valid_to`**: must be `None` — events are point-in-time, not validity ranges.
+- **Supersession**: **never**, under any flag. `stateful: true` on an Event predicate does nothing, and `statement_supersede` refuses an Event outright. Corrections are new Events with provenance noting the correction.
 - **Default query**: events in a time range, sorted by `event_at`.
+
+### Attribute
+
+- **Object**: typically `Value` — the property's value.
+- **Cardinality**: **Single**, State. This is the kind whose whole purpose is "what is X's Y *now*".
+- **Supersession**: **by kind**, with no flag required. A new value displaces the prior current one, sets its `valid_to`, and stamps `record_invalidated_at`.
+- **Default query**: the one current value.
+
+### Relation
+
+- **Object**: an `Entity` — this kind links one entity to another.
+- **Cardinality**: Set, State. Relations accumulate; a person has many colleagues.
+- **Supersession**: only on a `stateful: true` predicate.
+
+### Directive
+
+- **Object**: typically `Value` — a prompt fragment, since procedural memory is consumed by an LLM rather than by the typed-graph retriever.
+- **Cardinality**: **Single**, State. One directive per `(subject, predicate)` key.
+- **Supersession**: **by kind.**
+- **Read path**: `MATERIALIZE_PROCEDURAL` walks the `behavior_*` predicates and renders them as a system block. It resolves them **by qname**, which is why those five predicates are the only ones the system schema seeds.
+
+### Custom
+
+- **Object, cardinality, temporal model and polarity**: all declared by the workspace's schema and stored in the per-shard kind registry. The registry is consulted on every write, so a custom kind's behaviour is resolved the same way a built-in's const behaviour is.
+- **Supersession**: whatever its declared cardinality and temporal model imply — `Single` and non-Event supersedes, anything else accumulates.
+- **Byte space**: `6..=255`.
 
 ## Predicate vocabulary
 
-Predicates are namespaced strings interned into a `predicates` table:
+Predicates are namespaced strings interned into a `predicates` table and
+resolved through a **space-scoped** index, `predicates_by_scope`, keyed
+`(qname, space)`. `SPACE_BASE` (all-zero) holds the tenant's namespace-wide
+declarations, which every space in it sees; a non-zero space is an overlay only
+that space sees, shadowing the base for the same qname. A lookup consults the
+caller's space first and falls back to the base, so a tenant that never uploads
+a space overlay is keyed exactly as it was before overlays existed. Entity
+types, relation types and extractors are scoped the same way, and schema
+versions count **per scope** — a space's first upload is version 1 even when the
+namespace base is already at 7:
 
 ```rust
 struct Predicate {
@@ -260,8 +334,8 @@ enum SchemaOrigin {
 }
 ```
 
-- `SchemaDeclared`: the predicate was introduced by a `SCHEMA_UPLOAD` at the given version. Its `kind_constraint`, `object_type_constraint`, and supersession contract are enforced; unknown qnames sent in this namespace are rejected with `PredicateNotInSchema` (0x004B).
-- `ImplicitFromWrite`: the predicate was interned the first time a `STATEMENT_CREATE` named it in a namespace without an active schema. Implicit predicates have no kind or object-type constraint and never enforce supersession on writes. Statements written against an implicit predicate carry the `IMPLICIT_PREDICATE` flag for tooling visibility.
+- `SchemaDeclared`: the predicate was introduced by a `SCHEMA_UPLOAD` at the given version. Its `kind_constraint`, `object_type_constraint`, and supersession contract are enforced; unknown qnames sent in this declaration scope — the caller's space if it has declared one, otherwise the namespace base — are rejected with `PredicateNotInSchema` (0x004B).
+- `ImplicitFromWrite`: the predicate was interned the first time a `STATEMENT_CREATE` named it in a scope with no active schema. Implicit predicates have no kind or object-type constraint and never enforce supersession on writes. Statements written against an implicit predicate carry the `IMPLICIT_PREDICATE` flag for tooling visibility.
 
 When a `SCHEMA_UPLOAD` declares a predicate whose qname already exists with `ImplicitFromWrite`, the existing `PredicateId` is preserved and the origin flips to `SchemaDeclared{version}`. Previously written statements keep their stored ids; the post-upload flagging sweep marks rows whose predicate is not in the new active schema with `OUTSIDE_ACTIVE_SCHEMA`.
 
@@ -276,7 +350,7 @@ define predicate manages {
 
 ## Statement supersession
 
-How a statement is replaced by a new version while preserving the audit chain. The mechanism backs `STATEMENT_SUPERSEDE` (`0x0142`) wire op + the auto-supersession that fires on `STATEMENT_CREATE` for Preferences.
+How a statement is replaced by a new version while preserving the audit chain. The mechanism backs the `STATEMENT_SUPERSEDE` (`0x0142`) wire op and the auto-supersession that fires on `STATEMENT_CREATE` for a single-valued kind or a `stateful: true` predicate.
 
 Cross-references:
 - §"Kind-specific contracts" above — which kinds allow supersession.
@@ -308,39 +382,55 @@ The second form is what `STATEMENT_HISTORY` exposes.
 
 ### Which kinds support supersession
 
-| Kind | Supersession allowed | Trigger |
-|---|---|---|
-| Fact | Explicit only (rare; "this Fact was wrong") | `STATEMENT_SUPERSEDE` opcode |
-| Preference | Yes (the common case) | Auto-fires on `STATEMENT_CREATE` of a Preference with same `(subject, predicate)` |
-| Event | **No** — Events are point-in-time; corrections are new Events with provenance notes | (would be rejected) |
+Auto-supersession fires when **either** the kind is single-valued **or** the predicate is declared `stateful: true` — and the kind is not Event (`crates/brain-metadata/src/statement/crud.rs:131-144`):
 
-The kind-specific rule lives at the validation layer in `statement_ops::statement_create` and `::statement_supersede`. Wire shape ([`../04_wire_protocol/08_typed_graph_frames.md`](../04_wire_protocol/08_typed_graph_frames.md) §5) doesn't enforce this; the handler does.
+```text
+(kind_supersedes || predicate.is_stateful) && kind != Event
+```
 
-#### Why Preferences auto-supersede
+`kind_supersedes` is the kind's behaviour triple: `Single` cardinality and a non-Event temporal model.
 
-A Preference like `(Priya, prefers, async_meetings)` represents a **current belief**. When a new Preference with the same `(subject, predicate)` arrives, the previous one is no longer current — it's history. Brain's job is to **keep the chain intact**, not pick winners.
+| Kind | Supersedes by kind | Supersedes on a `stateful` predicate | Explicit `STATEMENT_SUPERSEDE` |
+|---|---|---|---|
+| Attribute | **yes** | yes | yes |
+| Directive | **yes** | yes | yes |
+| Fact | no | **yes** | yes |
+| Preference | no | **yes** | yes |
+| Relation | no | **yes** | yes |
+| Event | **never** | **never** | refused |
+| `Custom` | iff declared `Single` and non-Event | yes, unless Event | yes, unless Event |
 
-So on `STATEMENT_CREATE` for kind=Preference:
+**The gate is the flag, not the kind** for every Set kind. A schema author makes any non-Event kind single-valued on a given predicate by declaring that predicate `stateful: true`; nothing makes an Event supersedable.
 
-1. Look up the current Preference with same `(subject, predicate)` via `statements_by_subject` (filter: `kind=Preference, superseded_by IS NULL, tombstoned=false, valid_to_in_range(now)`).
-2. If one exists: supersede it atomically inside the same redb txn that creates the new one.
+The rule lives in `statement_create`, with `statement_supersede` as the primitive it calls. Wire shape ([`../04_wire_protocol/08_typed_graph_frames.md`](../04_wire_protocol/08_typed_graph_frames.md) §5) doesn't enforce it; the handler does.
+
+#### Why single-valued kinds auto-supersede
+
+An Attribute like `(Priya, lives_in, Berlin)` is a **current value**: when a new one arrives the previous is no longer current, it is history. Brain's job is to keep the chain intact, not to pick winners.
+
+So on a create whose kind or predicate makes it single-valued:
+
+1. Look up the current row with the same `(subject, predicate, kind)` via `statements_by_subject`.
+2. If one exists: supersede it atomically inside the same redb txn that creates the new row.
 3. If none: just create.
 
-This auto-step keeps callers from having to issue two opcodes for the common case.
+That keeps callers from issuing two opcodes for the common case.
 
-#### Why Facts don't auto-supersede
+The seeded `behavior_*` predicates ride this path from the Set side: they are Preference predicates declared `stateful: true`, so a fresh observation of the agent's tone displaces the prior one and `MATERIALIZE_PROCEDURAL` renders one current directive per key rather than an accumulated pile.
 
-A new Fact with same `(subject, predicate)` but **different object** is a **contradiction**, not a supersession — both are stored. See §"Contradiction handling" below. The resolver / human decides which is right.
+#### Why Set kinds don't, by default
 
-A new Fact with same `(subject, predicate)` and **same object** is a duplicate. The wire-side `request_id` idempotency layer typically dedupes; if it falls through, the handler returns `Conflict` rather than auto-superseding (no signal that the new is "better" than the old).
+A new Fact with the same `(subject, predicate)` but a **different object** is a **contradiction**, not a supersession — both are stored. See §"Contradiction handling" below. The resolver or the human decides which is right. Most Facts are genuinely multi-valued: a person has many colleagues and many skills, and collapsing those to one current value would lose data.
 
-Explicit `STATEMENT_SUPERSEDE` on a Fact says "I'm replacing this; here's the new statement" — caller takes responsibility.
+A new row with the same `(subject, predicate)` and the **same object** is a duplicate, and duplicates are absorbed rather than rejected. The wire-side `request_id` idempotency layer dedupes a replayed request; what falls through it is caught by content dedup in `statement_create` — an active row identical on `(subject, predicate, object, event_at)` makes the create a no-op that returns the **existing** id, so the caller sees an ordinary success naming the row that was already there. No second row is written and nothing is superseded: there is no signal the new is "better" than the old. Distinct objects and distinct event times never match, so genuine accumulation is preserved. See [`../11_extractors/05_idempotency.md`](../11_extractors/05_idempotency.md).
+
+Explicit `STATEMENT_SUPERSEDE` on a Set-kind row says "I'm replacing this; here's the new statement" — the caller takes responsibility.
 
 #### Why Events never supersede
 
-Events are point-in-time records. "Priya scheduled the planning meeting at 14:00" is a fact about a moment; if it was wrong, you don't *replace* it, you author a new Event ("correction: scheduled at 15:00, prior record was wrong") and the original stays as a record of what was thought at that time.
+Events are point-in-time records. "Priya scheduled the planning meeting at 14:00" is a claim about a moment; if it was wrong you don't *replace* it, you author a new Event ("correction: scheduled at 15:00, prior record was wrong") and the original stays as a record of what was thought at that time.
 
-`STATEMENT_SUPERSEDE` on an Event returns `INVALID_ARGUMENT`.
+`statement_supersede` refuses an Event with `EventCannotSupersede`, and the auto-supersession branch excludes Event regardless of the predicate's `stateful` flag.
 
 ### Mechanics — `statement_supersede(old_id, new_statement, now)`
 
@@ -448,9 +538,9 @@ For any chain:
 - Versions are dense `1..=N` (no gaps).
 - Exactly one statement per chain has `superseded_by.is_none() && !tombstoned` (the "current" entry). This is the one returned by `is_current=1` index lookups.
 - After tombstoning the current entry, *no* statement in the chain has `is_current=1`. Queries by `(subject, predicate)` return empty.
-- After unretiring (a hypothetical future op — not in v1.0): re-flips `is_current=1`. Tracked in [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md).
+- There is no unretire op in v1.0. If one is added, it re-flips `is_current=1` on the entry it unretires, and the one-current-entry invariant above is what it has to re-establish.
 
-These invariants are enforced by `statement_ops` and verified by unit tests in the statement-ops module.
+These invariants are enforced in `brain-metadata::statement::crud` and `::supersede`, and verified by unit tests alongside them.
 
 ### Cross-shard supersession
 
@@ -458,28 +548,20 @@ Statements are sharded by `subject` EntityId. Supersession typically stays withi
 
 Edge case: `statement_supersede` is called with `old_id` whose subject differs from `new_statement.subject` — rejected per Mechanics step 2 ("`new_statement.subject` must equal `old.subject`"). Cross-shard chains are not possible by construction.
 
-### The five-tier supersession ladder
+### The similarity-and-judge ladder — **built, not wired**
 
-For Preferences arriving via `STATEMENT_CREATE`, the auto-supersession step needs to decide whether the new statement **supersedes** the existing current row, **coexists** with it (different surface form, same intent — both legitimate), or **contradicts** it (signalling a conflict to the operator).
+**Nothing on the write path consults a similarity ladder today.** The supersession decision a write actually makes is the one above: `(kind_supersedes || predicate.is_stateful) && kind != Event`, resolved from the kind registry and the predicate row inside the write txn. There is no cosine threshold, no second opinion, and no LLM call on that path.
 
-The decision runs a five-tier ladder. Each tier is consulted in order; the first tier that resolves the case wins.
+What exists is the **surfaces** a ladder would need, and only the surfaces:
 
-| Tier | Trigger | Outcome |
-|---|---|---|
-| **0** | Exact match on `(subject, predicate_id)` | Force supersession (stateful kinds) or `Conflict` (idempotent kinds) |
-| **1** | Statement-HNSW cosine ≥ 0.92 between the new statement and the current row's embedding | Auto-supersede |
-| **2** | Statement-HNSW cosine in `[0.82, 0.92)` | LLM judge call returning `SUPERSEDES` / `COEXISTS` / `CONTRADICTS` |
-| **3** | Statement-HNSW cosine < 0.82 | Coexist — keep both rows current |
+- `StatementSimilaritySource::nearest` — a trait over the per-shard statement HNSW, so a decider could ask for the top-k nearest existing statements to a candidate without the metadata crate depending on `brain-index`. `StatementHnswSource` implements it.
+- `StatementJudge::judge_supersedes` — a trait returning one of three verdicts, `Supersedes` / `Contradicts` / `Coexists`, for a pair of statements. `LlmExtractor` implements it, and the judgement is billed to the tenant whose statements are being judged, which is why the namespace is a required argument rather than a derived one. Its only two failure modes are `Transport` (the call did not complete) and `Parse` (the answer did not parse).
 
-Tier 0 is the deterministic fast path: identical `(subject, predicate_id)` with the same kind is the canonical "this is the new value" case the auto-supersession path was designed for.
+Neither trait has a caller in `brain-ops`, `brain-workers` or `brain-server`. The implementations are reachable only from their own tests.
 
-Tier 1 catches near-synonym Preferences where the surface form drifted but the meaning didn't ("prefers async meetings" vs "prefers asynchronous meetings"). The cosine threshold reflects the statement-HNSW's typical noise floor.
+So a reader must not plan around any of the following: that a near-synonym restatement ("prefers async meetings" / "prefers asynchronous meetings") will be recognised and collapsed — it will not, it accumulates as a second row on a non-stateful predicate; that an ambiguous pair will be sent to a judge — it will not; or that any cosine band governs supersession — none does.
 
-Tier 2 is the **LLM-judge band**. Cosines this close are ambiguous on similarity alone; the judge sees both statements + the subject's recent context and returns a typed verdict. The judge prompt is documented in [`../11_extractors/01_extractor_tiers.md`](../11_extractors/01_extractor_tiers.md) §"Supersession judge". A `SUPERSEDES` verdict drives the normal supersession path; `COEXISTS` keeps both rows; `CONTRADICTS` writes a contradiction record per §"Contradiction handling" below and surfaces it on the audit channel.
-
-Tier 3 is the "clearly different" fast path: low cosine means the two statements are about different enough things that no decision is warranted — both stay current, the audit record carries the cosine for future tuning.
-
-Cost discipline: only Tier 2 invokes the LLM. The HNSW NN lookup the ladder relies on is the same statement HNSW populated by the `statement_embed` worker — Tiers 1-3 are cheap rank-ordering on a vector already in the index.
+**Were the ladder wired**, its shape would be: the deterministic `(subject, predicate, kind)` lookup first; a high-cosine band auto-superseding; an ambiguous band asking the judge; and everything below coexisting, with only the ambiguous band costing an LLM call. The thresholds for those bands are not set anywhere in the engine, so this document does not name any — a number here would be invented.
 
 ### Supersession audit trail
 
@@ -526,7 +608,7 @@ The trade-off: query consumers must be aware that contradictions exist. The defa
 
 ### The surface op
 
-`statements_contradicting(rtxn, subject, predicate) -> Vec<Statement>` (in `brain-metadata::statement_ops`):
+`statements_contradicting(rtxn, subject, predicate) -> Vec<Statement>` (`crates/brain-metadata/src/statement/list.rs:234`):
 
 ```text
 results = STATEMENTS_BY_SUBJECT_TABLE.range(
@@ -549,7 +631,7 @@ Returns:
 
 #### Wire surface
 
-In v1.0 contradiction inspection is internal to Brain (used by query routing here) and by the admin op `ADMIN_LIST_PENDING_RESOLUTIONS` ([`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §4). There is **no** `STATEMENT_LIST_CONTRADICTIONS` wire opcode in v1.
+In v1.0 contradiction inspection is internal to Brain (used by query routing here) and surfaced by one admin op, `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178` / `0x01F8`, see [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §4). That op is served on the wire, admin-gated. There is **no** `STATEMENT_LIST_CONTRADICTIONS` wire opcode in v1.
 
 Clients that want contradictions:
 
@@ -604,7 +686,7 @@ At step "validate" in statement_create (after subject/predicate check):
 
 The post-commit event is **still** `STATEMENT_CREATED` (not a special "contradicting" event). Consumers that subscribe to statement events get the create event and can run their own contradiction check if they care.
 
-A future phase may add `STATEMENT_CONTRADICTED` as a discrete event; v1.0 keeps the surface minimal. Tracked in [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md).
+There is no discrete `STATEMENT_CONTRADICTED` event; v1.0 keeps the event surface minimal.
 
 ### Time-bounded contradictions
 
@@ -631,10 +713,10 @@ The confidence is **not** updated by the contradiction. Each Fact's confidence r
 - `statements_contradicting()` returns both; ordering by confidence.
 - Tombstone one: contradiction set returns just the remaining one (no contradiction now).
 - Supersede one with a new Fact: chain intact; new Fact contradicts the other if object still differs.
-- Preference with same `(subject, predicate)` but different `object`: auto-supersedes the prior, **no** contradiction recorded.
+- Preference with same `(subject, predicate)` but different `object`: on a `stateful: true` predicate the prior is superseded and **no** contradiction is recorded; on a non-stateful one both stay current.
 - Event with same `(subject, predicate)` repeated: both stored, **no** contradiction (Events don't contradict).
 
-Test file: `crates/brain-server/tests/knowledge_statement_contradiction.rs` (lands 17.10).
+Test module: `crates/brain-metadata/src/statement/contradiction.rs::tests`.
 
 ## Confidence aggregation
 
@@ -681,39 +763,43 @@ After dedup, the noisy-OR holds. Cross-source overlap (different extractors conf
 
 ### Decay functions
 
-Per-statement-kind decay reflects the different epistemic profiles:
+Per-statement-kind decay reflects different epistemic profiles. The functional form is the same for every decaying kind; only the time constant changes.
 
-#### Fact — slow decay
+> **τ is a characteristic time, not a half-life.** The function is `exp(−age / τ)`, which returns `1/e ≈ 0.368` at `age = τ` — not `0.5`. A true half-life would need `exp(−ln 2 · age / τ)`. The configuration fields are *named* `*_half_life_seconds`, and that name is a misnomer; read them as τ. Anyone sizing a threshold against "half the weight after a year" will be wrong by a third.
+
+#### Fact and the other State / Atemporal kinds — slow decay
 
 ```
-decay_fact(age) = exp(-age / FACT_HALF_LIFE)
+decay(age) = exp(-age / fact_half_life_seconds)
 ```
 
-Default `FACT_HALF_LIFE = 365 days` (~1 year). After a year, a single piece of evidence contributes half its original weight. After 2 years, a quarter. After 5 years, ~5%.
+Default τ = **365 days**. At one year a single piece of evidence contributes ~36.8% of its original weight; at two years ~13.5%; at five years ~0.7%.
 
-Facts are stable claims; old facts are still mostly true.
+This τ applies to **Fact, Attribute, Relation, Directive and every `Custom` kind** — the fallback arm of the per-kind match.
 
 #### Preference — faster decay
 
 ```
-decay_pref(age) = exp(-age / PREF_HALF_LIFE)
+decay(age) = exp(-age / pref_half_life_seconds)
 ```
 
-Default `PREF_HALF_LIFE = 60 days` (~2 months). Preferences change; old preferences should fade quickly so a stale extraction doesn't keep ranking high.
+Default τ = **60 days**. A shorter τ decays *faster*, so a preference loses evidential weight about six times as quickly as a fact: a stale extraction stops ranking high rather than persisting.
 
 #### Event — no decay
 
 ```
-decay_event(age) = 1.0
+decay(age) = 1.0
 ```
 
 Events are point-in-time. Their evidence doesn't get less reliable with age — the moment happened and the records exist. The confidence reflects how confident Brain is that the event happened, which doesn't change.
 
-(But: the event's *relevance* to current state may fade. That's a query-time concern, not a confidence-storage concern.)
+This holds while `event_decay_disabled` is `true`, which is the default. Turn it off and Event decays on the **fact** τ, not a τ of its own.
+
+(The event's *relevance* to current state may still fade. That is a query-time concern, not a confidence-storage one.)
 
 #### Override knobs
 
-`ConfidenceConfig` (constructed per deployment, defaults match the above):
+`ConfidenceConfig`, per deployment:
 
 ```rust
 pub struct ConfidenceConfig {
@@ -723,7 +809,7 @@ pub struct ConfidenceConfig {
 }
 ```
 
-The schema DSL allows per-predicate overrides (some predicates decay faster than their kind's default). Brain ships the kind-level defaults only.
+Three knobs, and only three. **There is no per-predicate decay override** — the schema DSL declares no decay field, so a predicate cannot decay faster than its kind. The kind-level τ is the whole surface.
 
 ### Recomputation triggers
 
@@ -733,7 +819,7 @@ The schema DSL allows per-predicate overrides (some predicates decay faster than
 |---|---|
 | `statement_create` | yes — sets initial confidence based on evidence + 0 age |
 | `statement_supersede` | yes — new statement gets fresh confidence; old's stays frozen at supersession time |
-| Evidence added (post-creation) | yes — via `statement_add_evidence` op (deferred; tracked in [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md)) |
+| Evidence added (post-creation) | yes — via a `statement_add_evidence` op, which v1.0 does not ship |
 | Memory forget cascading evidence removal | yes — confidence recomputed without the removed entry |
 | **Time-only** (age increases) | **no** — confidence is **not** lazily recomputed at read time |
 
@@ -753,7 +839,7 @@ See [`../15_background_workers/06_typed_graph_workers.md`](../15_background_work
 
 ### The formula in code
 
-`brain-core::knowledge::confidence`:
+`brain_core::resolution::confidence` (`crates/brain-core/src/resolution/confidence.rs:74-126`):
 
 ```rust
 pub fn aggregate_confidence(
@@ -767,26 +853,39 @@ pub fn aggregate_confidence(
     }
     let mut product = 1.0f32;
     for e in evidence {
-        let age_secs = ((now_unix_nanos.saturating_sub(e.timestamp_unix_nanos)) / 1_000_000_000) as f32;
-        let decay = match kind {
-            StatementKind::Event => 1.0,
-            StatementKind::Fact => (-age_secs / config.fact_half_life_seconds as f32).exp(),
-            StatementKind::Preference => (-age_secs / config.pref_half_life_seconds as f32).exp(),
-        };
-        let weighted = (e.confidence * decay).clamp(0.0, 1.0);
+        let age_secs =
+            (now_unix_nanos.saturating_sub(e.timestamp_unix_nanos) / 1_000_000_000) as f32;
+        let decay = decay_for(kind, age_secs, config);
+        let weighted = (e.confidence() * decay).clamp(0.0, 1.0);
         product *= 1.0 - weighted;
     }
-    1.0 - product
+    (1.0 - product).clamp(0.0, 1.0)
+}
+
+pub fn decay_for(kind: StatementKind, age_secs: f32, config: &ConfidenceConfig) -> f32 {
+    match kind {
+        StatementKind::Event if config.event_decay_disabled => 1.0,
+        StatementKind::Event => exp_decay(age_secs, config.fact_half_life_seconds),
+        StatementKind::Preference => exp_decay(age_secs, config.pref_half_life_seconds),
+        // Fact, Attribute, Relation, Directive and every user-declared
+        // Custom kind share the fact time constant.
+        _ => exp_decay(age_secs, config.fact_half_life_seconds),
+    }
 }
 
 pub struct EvidenceEntry {
     pub memory_id: MemoryId,
-    pub confidence: f32,                // [0, 1]
-    pub timestamp_unix_nanos: u64,      // when the evidence was first observed
+    /// Per-source confidence, stored as `u16` thousandths so the value
+    /// type stays `Copy + Hash`. `c_i` is `confidence_milli / 1000`.
+    pub confidence_milli: u16,
+    pub timestamp_unix_nanos: u64,
+    pub extractor_id: ExtractorId,
 }
 ```
 
-Pure function — no I/O, no state, no async. Called by `statement_ops::statement_create` (and supersede / evidence_change paths).
+Pure function — no I/O, no state, no async.
+
+**It runs only when the evidence carries per-entry metadata.** `statement_create` (and the supersede path) aggregate iff inline evidence reports `confidence_milli > 0`. A wire caller that supplies no per-evidence metadata keeps its **caller-supplied statement-level confidence** untouched; nothing recomputes it down to `0.0` from an evidence list of zeroes. The `ConfidenceSweepWorker` and the FORGET cascade apply the same `confidence_milli > 0` guard, so neither re-derives a wire-written statement's confidence either.
 
 #### Edge cases
 
@@ -809,13 +908,13 @@ Pure function — no I/O, no state, no async. Called by `statement_ops::statemen
 | 0.90 - 1.00 | 9 |
 | 1.00 (boundary) | 10 |
 
-When confidence is recomputed and the bucket changes, the index entry must be removed-from-old-bucket and inserted-to-new. `statement_ops` handles this whenever confidence changes by more than 0.05 (avoids index churn on tiny adjustments).
+When confidence is recomputed and the bucket changes, the index entry must be removed from the old bucket and inserted into the new one. `brain-metadata::statement::crud` handles this, gated on a drift above 0.05 so a tiny adjustment that stays inside one bucket does not churn the index.
 
 ### Confidence in queries
 
 The default `STATEMENT_LIST` order is by confidence descending — high-confidence facts surface first. The query router uses confidence as one input to RRF fusion alongside semantic similarity, lexical relevance, and graph proximity.
 
-`min_confidence` filter on `STATEMENT_LIST` (and, for operators, the `QUERY_TRACE` introspection op) lets callers gate on a threshold. Default threshold per-deployment, configurable via `brain.query.min_confidence`.
+`min_confidence` on `STATEMENT_LIST` (and, for operators, the `QUERY_TRACE` introspection op) lets a caller gate on a threshold. It is a **per-request filter field and nothing else** — there is no configuration key for a deployment-wide default, and omitting it admits every confidence.
 
 ### Confidence tests
 
@@ -824,15 +923,15 @@ The implementation test cases:
 - Empty evidence → 0.0.
 - Single evidence c=1.0 age=0 kind=Fact → 1.0.
 - Two evidence c=0.9 each, no decay → exactly `1 - (0.1)² = 0.99`.
-- Fact at 1-year age (half-life=1y), c=0.9 → `0.9 · 0.5 = 0.45`, single-evidence confidence `0.45`.
-- Preference at 60-day age (half-life=60d), c=0.9 → `0.45` similar.
+- Fact at one τ of age (τ = 365 d), c=0.9 → `0.9 · e⁻¹ ≈ 0.331`. **Not** 0.45 — τ is a characteristic time, so one τ leaves 1/e of the weight, not half.
+- Preference at one τ of age (τ = 60 d), c=0.9 → `≈ 0.331` likewise.
 - Event at 5-year age, c=0.9 → `0.9` (no decay).
 - 100 evidence each 0.1 no decay → ≥ 0.99.
 - Future timestamp clock skew → saturates to 0 age, full confidence.
 - Property: confidence is monotonic in number of evidence (more evidence never decreases confidence assuming all have c ≥ 0).
 - Property: confidence stays in `[0, 1]` for any input.
 
-Test file: `crates/brain-core/src/knowledge/confidence.rs::tests` (~10 unit tests).
+Test module: `crates/brain-core/src/resolution/confidence.rs::tests`.
 
 ## Evidence
 
@@ -850,24 +949,27 @@ A statement's `evidence` is a list of pointers to the memories (and metadata) th
 
 ```rust
 pub enum EvidenceRef {
-    Inline(SmallVec<EvidenceEntry, 8>),    // up to 8 entries
+    Inline(Box<SmallVec<[EvidenceEntry; INLINE_EVIDENCE_CAP]>>),  // cap 8
     Overflow(EvidenceOverflowId),          // pointer to evidence_overflow row
 }
 
 pub struct EvidenceEntry {
     pub memory_id: MemoryId,
-    pub confidence: f32,                   // [0, 1] — source-supplied
-    pub timestamp_unix_nanos: u64,         // when observed
-    pub extractor_id: u32,                 // 0 for user-authored
+    /// Source-supplied confidence as `u16` thousandths; `confidence()`
+    /// returns `confidence_milli / 1000`. Stored this way so the value
+    /// type is `Copy + Hash`, which `f32` is not.
+    pub confidence_milli: u16,
+    pub timestamp_unix_nanos: u64,         // when observed; drives decay
+    pub extractor_id: ExtractorId,         // 0 for user-authored
 }
 ```
 
-- **Inline** for the common case (most statements derive from 1-5 memories).
-- **Overflow** when > 8 evidence entries — pointer indirection to a separate row.
+- **Inline** for the common case (most statements derive from 1-5 memories), up to `INLINE_EVIDENCE_CAP` = **8**.
+- **Overflow** above that cap — pointer indirection to a separate row, which then holds the entire list.
 
 ### Why 8
 
-Cap is small enough to fit in one cache line (8 × 24 bytes ≈ 192 bytes) and covers the long tail of common cases. Brain's pattern extractor typically produces 1-3 evidence per statement; LLM extractor typically 2-5. Operator-authored statements typically reference 1.
+Eight covers the long tail of common cases while keeping the inline list a small, fixed, stack-friendly array rather than a heap vector per statement. Brain's pattern extractor typically produces 1-3 evidence per statement; LLM extractor typically 2-5. Operator-authored statements typically reference 1.
 
 Statements with > 8 evidence are usually:
 
@@ -888,7 +990,7 @@ Subsequent reads dereference the pointer transparently — the client / handler 
 
 #### Add-evidence promotion
 
-A future `STATEMENT_ADD_EVIDENCE` op (not in v1.0) appends new evidence to an existing statement. When the post-append count crosses 8, promote inline → overflow inside the same redb txn. Tracked in [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md).
+A `STATEMENT_ADD_EVIDENCE` op, which v1.0 does not ship, would append new evidence to an existing statement. When the post-append count crosses 8, it promotes inline → overflow inside the same redb txn.
 
 For v1.0: evidence is set at create / supersede time only.
 
@@ -905,9 +1007,7 @@ pub struct EvidenceOverflow {
 
 4 parallel vectors of the same length (one entry across all = one `EvidenceEntry`). Stored as a single redb value; rkyv-archived; `check_bytes` validates on read.
 
-Cap per overflow row: 1000 evidence entries (~32 KB). Above that, statements use **multiple chained overflow rows** — implementation detail in `brain-metadata::statement_ops` (only the first overflow id is stored on the statement; subsequent rows are chained via `next_chunk_id`).
-
-V1.0 supports a single overflow row per statement (up to 1000 entries). Multi-chunk evidence is a phase-22 extension (when bulk extractor backfills create high-evidence claims).
+**One overflow row per statement, and no chaining.** There is no per-row entry cap and no chunk-successor field: the row holds the whole list. Inline and overflow are also **mutually exclusive** — when the representation is overflow the inline list on the storage row is empty, and a mixed half-inline/half-overflow statement is not representable. A caller extending an existing overflow reads it, drops it with `reclaim_evidence_overflow`, and writes a fresh one.
 
 ### Reverse index — `STATEMENTS_BY_EVIDENCE`
 
@@ -939,7 +1039,7 @@ When `FORGET memory_id` (opcode `0x0024`) is called:
 
 2. **Soft mode** (the memory is tombstoned but not yet reclaimed): same as hard for confidence-recomputation purposes, but the reverse-index row stays so Brain can replay if the memory is restored within grace.
 
-The cascade runs **inside** the FORGET op's redb txn for atomicity. For memories with > 1000 dependent statements, the cascade batches into multiple txns (rare; tracked in [`.../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md)).
+The cascade runs **inside** the FORGET op's redb txn for atomicity. For memories with > 1000 dependent statements, the cascade batches into multiple txns — rare, and the batching gives up single-txn atomicity for the tail of the cascade.
 
 ### Evidence integrity
 
@@ -981,8 +1081,8 @@ Brain uses `extractor_id` for:
 
 Test files:
 
-- Unit: `crates/brain-metadata/src/statement_ops.rs::tests` for inline / overflow path.
-- Cascade: `crates/brain-server/tests/knowledge_forget_cascade.rs` (Linux-only; needs in-process server for cross-shard).
+- Unit: `crates/brain-metadata/src/statement/evidence.rs` and `crates/brain-metadata/src/statement/crud.rs` test modules, for the inline / overflow path.
+- Cascade: `crates/brain-server/tests/forget_cascade.rs` (Linux-only; needs an in-process server), and `crates/brain-metadata/tests/cascade_wire_evidence.rs` for the wire-written-evidence guard.
 
 ### Evidence sizing
 

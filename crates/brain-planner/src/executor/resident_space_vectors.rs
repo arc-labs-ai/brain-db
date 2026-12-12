@@ -1,0 +1,1727 @@
+//! Warm in-memory vector indexes of one resident space generation.
+//!
+//! A [`ResidentSpaceVectors`] belongs to exactly one space generation and is
+//! shared by `Arc` among that generation's readers. It holds two exact
+//! (flat) cosine indexes: the generation's memory vectors, for similarity
+//! linking, and its entity vectors, for entity resolution by embedding.
+//! Every operation takes a [`SpaceVectorSnapshot`] of the same generation and
+//! refuses any other, so no space or generation reaches another's vectors.
+//!
+//! An index starts cold and warms in steps of [`WARM_ROWS_PER_STEP`] rows
+//! read and decrypted from one snapshot outside the index lock; the lock is
+//! held only to insert or query in memory. An index holds at most
+//! [`SlotStoreBounds::warm_vector_rows`] rows; a generation with more is
+//! `OverCapacity` and its index is dropped. Plaintext vectors live only in
+//! memory and are never persisted.
+//!
+//! Memory index mutations require the revision captured before the planning
+//! snapshot. The lane removes retired vectors before publishing its next
+//! revision. Callers re-check hits against their snapshot.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use brain_core::bounds::SlotStoreBounds;
+use brain_core::{EntityId, MemoryId, NamespaceId, SubjectId, VECTOR_DIM};
+use brain_index::{FlatVectorIndex, SpaceVectorIndex, VectorTag};
+use brain_metadata::memory_frames::GenerationFrameReader;
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::{
+    entity_vector_rows, MemoryPayloadError, RowScope, SpaceEntityVectorsError, SpaceLinkInvalid,
+    SubjectDataKeys,
+};
+use brain_storage::layout::SpacePaths;
+use brain_storage::SpaceIdentity;
+use parking_lot::Mutex;
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
+
+use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
+
+/// Rows one warming step reads and decrypts.
+pub const WARM_ROWS_PER_STEP: usize = 512;
+
+/// Bytes of decoded frame rows one snapshot's memory frame reader retains:
+/// one warming step's worth, so each frame of a step decodes once.
+const WARM_FRAME_CACHE_BYTES: usize =
+    WARM_ROWS_PER_STEP * std::mem::size_of::<(u128, [f32; VECTOR_DIM])>();
+
+/// The subject partition of a vector sealed under the space key.
+const SPACE_PARTITION: VectorTag = [0; 16];
+
+/// Why a warm vector operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceVectorsError {
+    /// The snapshot belongs to another space or generation than the index.
+    #[error("snapshot belongs to another space generation than the warm vectors")]
+    ForeignGeneration,
+    /// The snapshot's memory revision is no longer current.
+    #[error("the memory index changed while planning links")]
+    MemoryRevisionChanged,
+    /// A memory row of the snapshot names another namespace or space.
+    #[error("memory row owner differs from the snapshot's space")]
+    MemoryOwnerMismatch,
+    #[error(transparent)]
+    Records(#[from] ResidentSpaceRecordsError),
+    #[error(transparent)]
+    Payload(#[from] MemoryPayloadError),
+    #[error(transparent)]
+    EntityVectors(#[from] SpaceEntityVectorsError),
+    #[error(transparent)]
+    Link(#[from] SpaceLinkInvalid),
+    #[error("memory table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("memory storage: {0}")]
+    Storage(#[from] redb::StorageError),
+}
+
+/// One read snapshot of a space generation, its memory frame reader, its
+/// entity frame directory and the keys that open them.
+pub struct SpaceVectorSnapshot<'s, 'a, 'h> {
+    identity: SpaceIdentity,
+    scope: RowScope,
+    txn: &'s ReadTransaction,
+    memory_frames: &'s mut GenerationFrameReader<'a, 'h>,
+    entity_frames: &'s SpacePaths,
+    keys: &'s dyn SubjectDataKeys,
+    #[cfg(test)]
+    before_memory_publish: Option<Box<dyn FnOnce()>>,
+}
+
+impl<'s, 'a, 'h> SpaceVectorSnapshot<'s, 'a, 'h> {
+    /// A snapshot of generation `identity` in local namespace `namespace`.
+    /// `txn`, `memory_frames` and `entity_frames` must all be that
+    /// generation's; [`with_vector_snapshot`] builds them from a resident
+    /// read.
+    pub fn new(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        txn: &'s ReadTransaction,
+        memory_frames: &'s mut GenerationFrameReader<'a, 'h>,
+        entity_frames: &'s SpacePaths,
+        keys: &'s dyn SubjectDataKeys,
+    ) -> Self {
+        Self {
+            identity,
+            scope: RowScope::new(namespace, identity.space()),
+            txn,
+            memory_frames,
+            entity_frames,
+            keys,
+            #[cfg(test)]
+            before_memory_publish: None,
+        }
+    }
+
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    pub fn scope(&self) -> RowScope {
+        self.scope
+    }
+
+    pub fn txn(&self) -> &ReadTransaction {
+        self.txn
+    }
+
+    pub fn keys(&self) -> &dyn SubjectDataKeys {
+        self.keys
+    }
+
+    /// The memory row `id` of this snapshot, `None` when absent.
+    ///
+    /// # Errors
+    /// [`SpaceVectorsError::MemoryOwnerMismatch`] for a row stored under
+    /// another key or owned by another namespace or space.
+    pub fn memory(&self, id: MemoryId) -> Result<Option<MemoryMetadata>, SpaceVectorsError> {
+        if id.namespace() != self.scope.namespace() {
+            return Ok(None);
+        }
+        let table = self.txn.open_table(MEMORIES_TABLE)?;
+        let Some(row) = table.get(id.to_be_bytes())? else {
+            return Ok(None);
+        };
+        let row = row.value();
+        self.check_owner(id, &row)?;
+        Ok(Some(row))
+    }
+
+    fn check_owner(&self, id: MemoryId, row: &MemoryMetadata) -> Result<(), SpaceVectorsError> {
+        if row.memory_id() != id
+            || row.namespace_id != self.scope.namespace_id
+            || row.space_id_bytes != self.scope.space_id_bytes
+        {
+            return Err(SpaceVectorsError::MemoryOwnerMismatch);
+        }
+        Ok(())
+    }
+
+    /// The memory's vector when it has one that can be scored. A vector
+    /// whose sealing key was destroyed, a zero vector and an absent vector
+    /// are all `None`.
+    ///
+    /// # Errors
+    /// A frame that cannot be read for any other reason.
+    pub fn memory_vector(
+        &mut self,
+        row: &MemoryMetadata,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, SpaceVectorsError> {
+        match self.memory_frames.read(row, self.keys) {
+            Ok(Some(vector)) if brain_index::cosine(&vector, &vector).is_some() => Ok(Some(vector)),
+            Ok(_) | Err(MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey) => {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn require(&self, identity: SpaceIdentity) -> Result<(), SpaceVectorsError> {
+        if self.identity == identity {
+            Ok(())
+        } else {
+            Err(SpaceVectorsError::ForeignGeneration)
+        }
+    }
+}
+
+/// Run `body` over one snapshot of `read`'s generation, opened with `keys`.
+/// The generation's segment handles are held for the call; warm index locks
+/// are taken only inside it, never around it.
+///
+/// # Errors
+/// The snapshot or frame directory cannot be opened, or `body` fails.
+pub fn with_vector_snapshot<T, E: From<SpaceVectorsError>>(
+    read: &ResidentSpaceRead,
+    keys: &dyn SubjectDataKeys,
+    body: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let identity = read.identity();
+    let paths = read.frame_paths().map_err(|error| E::from(error.into()))?;
+    read.with_scoped_snapshot(
+        |error| E::from(error.into()),
+        |txn, scope| {
+            let (result, _work) = read.with_frame_reader(txn, WARM_FRAME_CACHE_BYTES, |frames| {
+                body(&mut SpaceVectorSnapshot::new(
+                    identity,
+                    scope.namespace(),
+                    txn,
+                    frames,
+                    &paths,
+                    keys,
+                ))
+            });
+            result
+        },
+    )
+}
+
+/// Where one warm index stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmState {
+    Cold,
+    Warming { rows: usize },
+    Warm { rows: usize },
+    OverCapacity,
+}
+
+/// What one warming step left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmStep {
+    /// More rows remain; this step visited `rows` stored rows.
+    Warming { rows: u32 },
+    /// Every stored row was visited.
+    Warm,
+    /// The generation holds more vectors than the index admits.
+    OverCapacity,
+}
+
+/// The nearest entity vectors of one embedding model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EntityHits {
+    /// `(entity, cosine)`, highest first, ties by entity.
+    Hits(Vec<(EntityId, f32)>),
+    /// The index did not finish warming within the call's steps.
+    Warming,
+    /// The generation holds more entity vectors than the index admits.
+    OverCapacity,
+}
+
+enum WarmIndex<K> {
+    Cold,
+    Warming {
+        after: Option<K>,
+        index: FlatVectorIndex<K>,
+    },
+    Warm(FlatVectorIndex<K>),
+    OverCapacity,
+}
+
+impl<K: Copy + Ord> WarmIndex<K> {
+    fn state(&self) -> WarmState {
+        match self {
+            Self::Cold => WarmState::Cold,
+            Self::Warming { index, .. } => WarmState::Warming { rows: index.len() },
+            Self::Warm(index) => WarmState::Warm { rows: index.len() },
+            Self::OverCapacity => WarmState::OverCapacity,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Warming { index, .. } | Self::Warm(index) => index.bytes(),
+            Self::Cold | Self::OverCapacity => 0,
+        }
+    }
+
+    fn index_mut(&mut self) -> Option<&mut FlatVectorIndex<K>> {
+        match self {
+            Self::Warming { index, .. } | Self::Warm(index) => Some(index),
+            Self::Cold | Self::OverCapacity => None,
+        }
+    }
+
+    /// The cursor a step starts from, or the step's answer when the index
+    /// needs none.
+    fn cursor(&self) -> Result<Option<K>, WarmStep> {
+        match self {
+            Self::Cold => Ok(None),
+            Self::Warming { after, .. } => Ok(*after),
+            Self::Warm(_) => Err(WarmStep::Warm),
+            Self::OverCapacity => Err(WarmStep::OverCapacity),
+        }
+    }
+
+    /// Insert one step's `rows`, read from the cursor the step started at
+    /// through `last`, and advance the cursor; `done` when the step reached
+    /// the end. Every row before that starting cursor was inserted by an
+    /// earlier step, so a step that reached the end leaves the index warm. A
+    /// step that overlaps a concurrent one only re-inserts rows it holds.
+    fn absorb(
+        &mut self,
+        capacity: NonZeroUsize,
+        last: Option<K>,
+        done: bool,
+        rows: &[WarmVector<K>],
+    ) -> WarmStep {
+        let (after, mut index) = match std::mem::replace(self, Self::OverCapacity) {
+            Self::Cold => (None, new_index(capacity)),
+            Self::Warming { after, index } => (after, index),
+            Self::Warm(index) => {
+                *self = Self::Warm(index);
+                return WarmStep::Warm;
+            }
+            Self::OverCapacity => return WarmStep::OverCapacity,
+        };
+        for row in rows {
+            let partition = subject_partition(row.subject);
+            if index
+                .insert(row.key, partition, row.model, &row.vector)
+                .is_err()
+            {
+                return WarmStep::OverCapacity;
+            }
+        }
+        if done {
+            *self = Self::Warm(index);
+            return WarmStep::Warm;
+        }
+        *self = Self::Warming {
+            after: after.max(last),
+            index,
+        };
+        WarmStep::Warming {
+            rows: u32::try_from(rows.len()).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Insert rows written after the index started warming. A cold index
+    /// starts warming with them; the full read still follows.
+    fn admit(&mut self, capacity: NonZeroUsize, rows: &[WarmVector<K>]) -> bool {
+        if matches!(self, Self::Cold) {
+            *self = Self::Warming {
+                after: None,
+                index: new_index(capacity),
+            };
+        }
+        let Some(index) = self.index_mut() else {
+            return false;
+        };
+        for row in rows {
+            let partition = subject_partition(row.subject);
+            if index
+                .insert(row.key, partition, row.model, &row.vector)
+                .is_err()
+            {
+                *self = Self::OverCapacity;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn new_index<K: Copy + Ord>(capacity: NonZeroUsize) -> FlatVectorIndex<K> {
+    FlatVectorIndex::with_capacity(capacity.get())
+        .unwrap_or_else(|_| unreachable!("warm vector rows never exceed the flat index maximum"))
+}
+
+/// One vector a warm index holds: its key, the subject whose key seals it
+/// (`None` for the space key) and the embedding model that produced it.
+#[derive(Clone, Copy)]
+pub struct WarmVector<K> {
+    key: K,
+    subject: Option<SubjectId>,
+    model: [u8; 16],
+    vector: [f32; VECTOR_DIM],
+}
+
+impl<K> WarmVector<K> {
+    pub fn new(
+        key: K,
+        subject: Option<SubjectId>,
+        model: [u8; 16],
+        vector: [f32; VECTOR_DIM],
+    ) -> Self {
+        Self {
+            key,
+            subject,
+            model,
+            vector,
+        }
+    }
+}
+
+impl<K: std::fmt::Debug> std::fmt::Debug for WarmVector<K> {
+    /// Prints shape only; a vector reconstructs the text it embeds.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmVector")
+            .field("key", &self.key)
+            .field("subject", &self.subject)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The partition a vector sealed under `subject` is filed under.
+pub fn subject_partition(subject: Option<SubjectId>) -> VectorTag {
+    subject.map_or(SPACE_PARTITION, SubjectId::to_bytes)
+}
+
+/// The revision of one resident memory index.
+#[derive(Clone, Debug)]
+pub struct MemoryRevision {
+    resident: Arc<()>,
+    revision: u64,
+}
+
+impl PartialEq for MemoryRevision {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.resident, &other.resident) && self.revision == other.revision
+    }
+}
+
+impl Eq for MemoryRevision {}
+
+struct ResidentMemoryIndex {
+    index: WarmIndex<MemoryId>,
+    revision: u64,
+    changing: bool,
+}
+
+impl ResidentMemoryIndex {
+    fn advance(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("memory revision exhausted");
+    }
+}
+
+/// A lane apply that can change the set of active memory vectors.
+#[must_use]
+pub struct MemoryChange<'a> {
+    vectors: &'a ResidentSpaceVectors,
+    completed: bool,
+}
+
+impl MemoryChange<'_> {
+    /// Reconcile the applied write and publish its memory revision.
+    pub fn finish(mut self, mut retired: impl Iterator<Item = MemoryId>, invalidate: bool) {
+        let first = retired.next();
+        {
+            let mut memories = self.vectors.memories.lock();
+            if invalidate || first.is_some() {
+                if let Some(index) = memories.index.index_mut() {
+                    for id in first.into_iter().chain(retired) {
+                        index.remove(id);
+                    }
+                }
+                memories.advance();
+            }
+            memories.changing = false;
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for MemoryChange<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let discarded = {
+                let mut memories = self.vectors.memories.lock();
+                let discarded = std::mem::replace(&mut memories.index, WarmIndex::Cold);
+                memories.advance();
+                memories.changing = false;
+                discarded
+            };
+            drop(discarded);
+        }
+    }
+}
+
+/// The warm memory and entity vector indexes of one space generation.
+pub struct ResidentSpaceVectors {
+    identity: SpaceIdentity,
+    capacity: NonZeroUsize,
+    memory_resident: Arc<()>,
+    memories: Mutex<ResidentMemoryIndex>,
+    entities: Mutex<WarmIndex<EntityId>>,
+}
+
+impl ResidentSpaceVectors {
+    /// Cold indexes for generation `identity`, each holding at most the
+    /// slot's [`SlotStoreBounds::warm_vector_rows`].
+    #[must_use]
+    pub fn new(identity: SpaceIdentity, store: SlotStoreBounds) -> Arc<Self> {
+        Arc::new(Self {
+            identity,
+            capacity: store.warm_vector_rows(),
+            memory_resident: Arc::new(()),
+            memories: Mutex::new(ResidentMemoryIndex {
+                index: WarmIndex::Cold,
+                revision: 0,
+                changing: false,
+            }),
+            entities: Mutex::new(WarmIndex::Cold),
+        })
+    }
+
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    /// Rows each index holds at most.
+    pub fn capacity(&self) -> NonZeroUsize {
+        self.capacity
+    }
+
+    /// Heap bytes both indexes hold now.
+    pub fn bytes(&self) -> usize {
+        self.memories.lock().index.bytes() + self.entities.lock().bytes()
+    }
+
+    pub fn memory_state(&self) -> WarmState {
+        self.memories.lock().index.state()
+    }
+
+    pub fn entity_state(&self) -> WarmState {
+        self.entities.lock().state()
+    }
+
+    /// Capture the memory revision before opening a storage snapshot.
+    pub fn memory_revision(&self) -> Option<MemoryRevision> {
+        let memories = self.memories.lock();
+        (!memories.changing).then(|| MemoryRevision {
+            resident: Arc::clone(&self.memory_resident),
+            revision: memories.revision,
+        })
+    }
+
+    pub fn memory_revision_is_current(&self, revision: &MemoryRevision) -> bool {
+        self.lock_memory_revision(revision).is_ok()
+    }
+
+    fn lock_memory_revision(
+        &self,
+        revision: &MemoryRevision,
+    ) -> Result<parking_lot::MutexGuard<'_, ResidentMemoryIndex>, SpaceVectorsError> {
+        let memories = self.memories.lock();
+        if memories.changing
+            || memories.revision != revision.revision
+            || !Arc::ptr_eq(&self.memory_resident, &revision.resident)
+        {
+            return Err(SpaceVectorsError::MemoryRevisionChanged);
+        }
+        Ok(memories)
+    }
+
+    /// Reserve the memory transition before a serialized lane apply.
+    pub fn begin_memory_change(&self) -> MemoryChange<'_> {
+        let mut memories = self.memories.lock();
+        assert!(!memories.changing, "overlapping memory lane applies");
+        memories.changing = true;
+        MemoryChange {
+            vectors: self,
+            completed: false,
+        }
+    }
+
+    /// Read and insert the next [`WARM_ROWS_PER_STEP`] memory rows of
+    /// `snapshot`. Inactive rows and rows without a usable vector are
+    /// skipped. A generation with more memory rows than the index admits is
+    /// `OverCapacity` without reading any.
+    ///
+    /// # Errors
+    /// A foreign snapshot or a superseded revision, or a row or frame that cannot be read.
+    pub fn warm_memories(
+        &self,
+        snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+        revision: &MemoryRevision,
+    ) -> Result<WarmStep, SpaceVectorsError> {
+        snapshot.require(self.identity)?;
+        let from = match self.lock_memory_revision(revision)?.index.cursor() {
+            Ok(from) => from,
+            Err(step) => return Ok(step),
+        };
+        let table = snapshot.txn.open_table(MEMORIES_TABLE)?;
+        if table.len()? > self.capacity.get() as u64 {
+            self.lock_memory_revision(revision)?.index = WarmIndex::OverCapacity;
+            return Ok(WarmStep::OverCapacity);
+        }
+        let lower = from.map_or(std::ops::Bound::Unbounded, |id| {
+            std::ops::Bound::Excluded(id.to_be_bytes())
+        });
+        let mut rows = Vec::new();
+        let mut last = from;
+        let mut visited = 0;
+        let mut done = true;
+        let upper: std::ops::Bound<[u8; 16]> = std::ops::Bound::Unbounded;
+        for entry in table.range((lower, upper))? {
+            if visited == WARM_ROWS_PER_STEP {
+                done = false;
+                break;
+            }
+            let (key, row) = entry?;
+            let id = MemoryId::from_be_bytes(key.value());
+            let row = row.value();
+            snapshot.check_owner(id, &row)?;
+            visited += 1;
+            last = Some(id);
+            if !row.is_active() {
+                continue;
+            }
+            if let Some(vector) = snapshot.memory_vector(&row)? {
+                rows.push(WarmVector::new(
+                    id,
+                    row.subject(),
+                    row.embedding_model_fp,
+                    vector,
+                ));
+            }
+        }
+        drop(table);
+        #[cfg(test)]
+        if let Some(before_publish) = snapshot.before_memory_publish.take() {
+            before_publish();
+        }
+        let step =
+            self.lock_memory_revision(revision)?
+                .index
+                .absorb(self.capacity, last, done, &rows);
+        Ok(match step {
+            WarmStep::Warming { .. } => WarmStep::Warming {
+                rows: u32::try_from(visited).unwrap_or(u32::MAX),
+            },
+            other => other,
+        })
+    }
+
+    /// Insert memories read from `snapshot` into a warm or warming index.
+    /// Returns `false` when the index is cold or over capacity, or became
+    /// over capacity on this insert.
+    ///
+    /// # Errors
+    /// A foreign snapshot or a superseded revision.
+    pub fn admit_memories(
+        &self,
+        snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        revision: &MemoryRevision,
+        rows: &[WarmVector<MemoryId>],
+    ) -> Result<bool, SpaceVectorsError> {
+        snapshot.require(self.identity)?;
+        let mut memories = self.lock_memory_revision(revision)?;
+        if matches!(memories.index, WarmIndex::Cold) {
+            return Ok(false);
+        }
+        Ok(memories.index.admit(self.capacity, rows))
+    }
+
+    /// The `k` nearest memories to `query` filed under `partition` and
+    /// embedded by `model`, from a warm index; `None` unless warm.
+    ///
+    /// # Errors
+    /// A foreign snapshot.
+    pub fn memory_neighbours(
+        &self,
+        snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        query: &[f32; VECTOR_DIM],
+        partition: VectorTag,
+        model: [u8; 16],
+        k: usize,
+    ) -> Result<Option<Vec<(MemoryId, f32)>>, SpaceVectorsError> {
+        snapshot.require(self.identity)?;
+        let index = self.memories.lock();
+        let WarmIndex::Warm(index) = &index.index else {
+            return Ok(None);
+        };
+        Ok(Some(
+            index.top_k(query, k, |p, m| *p == partition && *m == model),
+        ))
+    }
+
+    /// Drop memories `snapshot` shows retired.
+    ///
+    /// # Errors
+    /// A foreign snapshot or a superseded revision.
+    pub fn forget_memories(
+        &self,
+        snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        revision: &MemoryRevision,
+        ids: &[MemoryId],
+    ) -> Result<(), SpaceVectorsError> {
+        snapshot.require(self.identity)?;
+        let mut memories = self.lock_memory_revision(revision)?;
+        if let Some(index) = memories.index.index_mut() {
+            for id in ids {
+                index.remove(*id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read and insert the next page of the generation's stored entity
+    /// vectors. Vectors of retired entities and vectors whose sealing key was
+    /// destroyed are skipped.
+    ///
+    /// # Errors
+    /// A foreign snapshot, or a pointer row or frame that cannot be read.
+    pub fn warm_entities(
+        &self,
+        snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    ) -> Result<WarmStep, SpaceVectorsError> {
+        snapshot.require(self.identity)?;
+        let from = match self.entities.lock().cursor() {
+            Ok(from) => from,
+            Err(step) => return Ok(step),
+        };
+        let page = entity_vector_rows(
+            snapshot.txn,
+            snapshot.entity_frames,
+            snapshot.scope,
+            snapshot.keys,
+            from,
+            WARM_ROWS_PER_STEP,
+        )?;
+        let visited = page.rows.len();
+        let last = page.resume_after;
+        let done = last.is_none();
+        let rows: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| WarmVector::new(row.entity, row.sealed_under, row.model_fp, row.vector))
+            .collect();
+        drop(page);
+        let step = self
+            .entities
+            .lock()
+            .absorb(self.capacity, last, done, &rows);
+        Ok(match step {
+            WarmStep::Warming { .. } => WarmStep::Warming {
+                rows: u32::try_from(visited).unwrap_or(u32::MAX),
+            },
+            other => other,
+        })
+    }
+
+    /// Insert entity vectors a write lane committed after the index started
+    /// warming, replacing any row of the same entity.
+    ///
+    /// # Errors
+    /// [`SpaceVectorsError::ForeignGeneration`] for another generation's
+    /// vectors.
+    pub fn admit_entities(
+        &self,
+        identity: SpaceIdentity,
+        rows: &[WarmVector<EntityId>],
+    ) -> Result<bool, SpaceVectorsError> {
+        if identity != self.identity {
+            return Err(SpaceVectorsError::ForeignGeneration);
+        }
+        Ok(self.entities.lock().admit(self.capacity, rows))
+    }
+
+    /// Drop entity vectors whose stored rows generation `identity` dropped.
+    /// A warming read that began before the drop may insert a dropped row
+    /// again; callers re-check every hit.
+    ///
+    /// # Errors
+    /// [`SpaceVectorsError::ForeignGeneration`] for another generation's
+    /// entities.
+    pub fn forget_entities(
+        &self,
+        identity: SpaceIdentity,
+        ids: &[EntityId],
+    ) -> Result<(), SpaceVectorsError> {
+        if identity != self.identity {
+            return Err(SpaceVectorsError::ForeignGeneration);
+        }
+        if let Some(index) = self.entities.lock().index_mut() {
+            for id in ids {
+                index.remove(*id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The `k` nearest entity vectors to `query` among vectors of embedding
+    /// model `model` alone, warming the index first for at most as many
+    /// steps as a full index takes.
+    ///
+    /// # Errors
+    /// A foreign snapshot, or a warming read that fails.
+    pub fn entity_hits(
+        &self,
+        snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+        model: [u8; 16],
+        query: &[f32; VECTOR_DIM],
+        k: usize,
+    ) -> Result<EntityHits, SpaceVectorsError> {
+        let steps = self.capacity.get().div_ceil(WARM_ROWS_PER_STEP) + 1;
+        let mut step = self.warm_entities(snapshot)?;
+        for _ in 1..steps {
+            if !matches!(step, WarmStep::Warming { .. }) {
+                break;
+            }
+            step = self.warm_entities(snapshot)?;
+        }
+        match step {
+            WarmStep::Warming { .. } => return Ok(EntityHits::Warming),
+            WarmStep::OverCapacity => return Ok(EntityHits::OverCapacity),
+            WarmStep::Warm => {}
+        }
+        let index = self.entities.lock();
+        let WarmIndex::Warm(index) = &*index else {
+            return Ok(match index.state() {
+                WarmState::OverCapacity => EntityHits::OverCapacity,
+                _ => EntityHits::Warming,
+            });
+        };
+        Ok(EntityHits::Hits(index.top_k(query, k, |_, m| *m == model)))
+    }
+}
+
+/// One space generation on disk with memories, their timeline rows and
+/// sealed vector frames, and entity vectors, for warm-index tests.
+#[cfg(test)]
+pub mod fixture {
+    use brain_core::bounds::SlotStoreBounds;
+    use brain_core::{
+        EntityId, MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, SubjectId, TrustTier,
+        VECTOR_DIM,
+    };
+    use brain_metadata::memory_frames::GenerationFrameReader;
+    use brain_metadata::tables::memory::{
+        flags, space_timeline_key, MemoryMetadata, MemorySubject, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+        MEMORIES_TABLE,
+    };
+    use brain_metadata::{
+        commit_space_derivation, commit_space_entity_vectors, entity_embed_queue,
+        memory_vector_pointer_put, DerivationOrigin, DerivationSettlement, DerivedEntity,
+        DerivedGraph, EmbedCandidate, FrameCrypto, InMemoryEntityKeys, MetadataDb, QualifiedName,
+        RowScope, SealedUnder, SpaceDerivation, SpaceEntityVectors, SubjectDataKeys, VectorPointer,
+    };
+    use brain_storage::frames::pipeline::FrameAppender;
+    use brain_storage::frames::writer::FrameKey;
+    use brain_storage::frames::SegmentHandles;
+    use brain_storage::layout::SpacePaths;
+    use brain_storage::wal::Lsn;
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use parking_lot::Mutex;
+    use redb::ReadableTable;
+
+    use super::SpaceVectorSnapshot;
+
+    pub const NAMESPACE: NamespaceId = NamespaceId(7);
+    pub const MODEL: [u8; 16] = [0x4D; 16];
+    pub const OTHER_MODEL: [u8; 16] = [0x4E; 16];
+    pub const ALICE: SubjectId = SubjectId::from_bytes([0x22; 16]);
+    pub const BOB: SubjectId = SubjectId::from_bytes([0x23; 16]);
+    pub const AT: u64 = 1_700_000_000_000_000_000;
+    pub const SECOND: u64 = 1_000_000_000;
+
+    pub fn space() -> SpaceId {
+        SpaceId::from([8; 16])
+    }
+
+    /// Generation `generation` of the one test space.
+    pub fn identity(generation: u8) -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            space(),
+            uuid::Uuid::from_bytes([generation; 16]),
+        )
+        .unwrap()
+    }
+
+    pub fn keys() -> InMemoryEntityKeys {
+        let mut keys = InMemoryEntityKeys::new([0x5A; 32]);
+        keys.admit_subject(ALICE, [0x33; 32]);
+        keys.admit_subject(BOB, [0x34; 32]);
+        keys
+    }
+
+    pub fn id(slot: u64) -> MemoryId {
+        MemoryId::pack(NAMESPACE.raw(), slot, 1)
+    }
+
+    pub fn entity(id: u8) -> EntityId {
+        EntityId::from_bytes([id; 16])
+    }
+
+    /// A unit vector along `lane`.
+    pub fn axis(lane: usize) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0; VECTOR_DIM];
+        v[lane] = 1.0;
+        v
+    }
+
+    /// `cos` of the angle to `axis(a)`, the rest along `axis(b)`.
+    pub fn toward(a: usize, b: usize, cos: f32) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0; VECTOR_DIM];
+        v[a] = cos;
+        v[b] = (1.0 - cos * cos).sqrt();
+        v
+    }
+
+    /// Deterministic pseudo-random vector, lanes in [-1, 1).
+    pub fn random(seed: u64) -> [f32; VECTOR_DIM] {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut v = [0.0f32; VECTOR_DIM];
+        for lane in &mut v {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *lane = f32::from(u16::try_from(state >> 48).unwrap()) / 32768.0 - 1.0;
+        }
+        v
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Memory {
+        pub slot: u64,
+        pub subject: Option<SubjectId>,
+        pub session: u64,
+        pub at: u64,
+        pub model: [u8; 16],
+        pub vector: Option<[f32; VECTOR_DIM]>,
+    }
+
+    impl Memory {
+        /// Session 1, no subject, `slot` seconds after [`AT`], [`MODEL`].
+        pub fn new(slot: u64, vector: [f32; VECTOR_DIM]) -> Self {
+            Self {
+                slot,
+                subject: None,
+                session: 1,
+                at: AT + slot * SECOND,
+                model: MODEL,
+                vector: Some(vector),
+            }
+        }
+    }
+
+    pub struct Generation {
+        _dir: tempfile::TempDir,
+        pub identity: SpaceIdentity,
+        pub db: MetadataDb,
+        pub frames: SpacePaths,
+        next_lsn: Mutex<u64>,
+    }
+
+    impl Generation {
+        pub fn new(generation: u8) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+            let frames = SpacePaths::at(dir.path().join("ns"), space());
+            std::fs::create_dir_all(frames.vectors()).unwrap();
+            Self {
+                _dir: dir,
+                identity: identity(generation),
+                db,
+                frames,
+                next_lsn: Mutex::new(2),
+            }
+        }
+
+        fn scope(&self) -> RowScope {
+            RowScope::new(NAMESPACE, space())
+        }
+
+        /// Store `memories` as active rows with timeline rows and, for those
+        /// with a vector, sealed frames under their subject's key.
+        pub fn add(&self, memories: &[Memory]) {
+            let keys = keys();
+            let crypto = FrameCrypto::new(self.scope(), &keys);
+            let mut appender =
+                FrameAppender::open(self.frames.clone(), space(), "memory_embedding").unwrap();
+            let mut placements = Vec::new();
+            for m in memories {
+                if let Some(vector) = m.vector {
+                    let key = FrameKey {
+                        space: space(),
+                        subject: m.subject,
+                    };
+                    placements.extend(
+                        appender
+                            .push(&crypto, key, id(m.slot).raw(), vector)
+                            .unwrap(),
+                    );
+                }
+            }
+            placements.extend(appender.flush(&crypto).unwrap());
+            let txn = self.db.write_txn().unwrap();
+            {
+                let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+                for m in memories {
+                    let row = MemoryMetadata::new_active(
+                        id(m.slot),
+                        NAMESPACE,
+                        space(),
+                        SessionId(m.session),
+                        m.slot,
+                        1,
+                        m.subject.map(|s| MemorySubject::new(s).unwrap()),
+                        TrustTier::Observed,
+                        MemoryKind::Episodic,
+                        m.model,
+                        0.5,
+                        0,
+                        m.at,
+                    );
+                    rows.insert(id(m.slot).to_be_bytes(), &row).unwrap();
+                    let key = space_timeline_key(
+                        NAMESPACE.raw(),
+                        space().into(),
+                        m.at,
+                        m.session,
+                        id(m.slot).to_be_bytes(),
+                    );
+                    timeline.insert(key.as_slice(), ()).unwrap();
+                }
+            }
+            for placement in placements {
+                let subject = memories
+                    .iter()
+                    .find(|m| id(m.slot).raw() == placement.row_id)
+                    .and_then(|m| m.subject);
+                let pointer = VectorPointer::new(
+                    placement.segment,
+                    placement.frame_offset,
+                    placement.row_index,
+                    if subject.is_some() {
+                        SealedUnder::Subject
+                    } else {
+                        SealedUnder::Space
+                    },
+                )
+                .unwrap();
+                memory_vector_pointer_put(&txn, MemoryId::from_raw(placement.row_id), pointer)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        /// Mark memory `slot` forgotten, leaving its row and timeline entry.
+        pub fn forget(&self, slot: u64) {
+            self.set_active(slot, false);
+        }
+
+        pub fn restore(&self, slot: u64) {
+            self.set_active(slot, true);
+        }
+
+        fn set_active(&self, slot: u64, active: bool) {
+            let txn = self.db.write_txn().unwrap();
+            {
+                let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut row = rows.get(id(slot).to_be_bytes()).unwrap().unwrap().value();
+                if active {
+                    row.flags |= flags::ACTIVE;
+                } else {
+                    row.flags &= !flags::ACTIVE;
+                }
+                rows.insert(id(slot).to_be_bytes(), &row).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        fn lsn(&self) -> u64 {
+            let mut next = self.next_lsn.lock();
+            *next += 1;
+            *next
+        }
+
+        /// Create entities `(id, name, subject)` and store each one's vector
+        /// of `model`.
+        pub fn add_entities(
+            &self,
+            model: [u8; 16],
+            entities: &[(u8, &str, Option<SubjectId>, [f32; VECTOR_DIM])],
+        ) {
+            let keys = keys();
+            for (id, name, subject, _) in entities {
+                let lsn = self.lsn();
+                let graph = DerivedGraph::new(
+                    vec![DerivedEntity::new(
+                        entity(*id),
+                        QualifiedName::parse("acme:Organization").unwrap(),
+                        (*name).into(),
+                        Vec::new(),
+                        0.9,
+                    )
+                    .unwrap()],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+                let derivation = SpaceDerivation::new(
+                    self.identity,
+                    NAMESPACE,
+                    DerivationOrigin::Request {
+                        request_id: brain_core::RequestId(uuid::Uuid::from_bytes([lsn as u8; 16])),
+                        request_digest: [lsn as u8; 32],
+                    },
+                    *subject,
+                    SessionId(4),
+                    AT + lsn,
+                    DerivationSettlement::Graph(graph),
+                )
+                .unwrap();
+                commit_space_derivation(
+                    self.db.statement_write_txn().unwrap(),
+                    &derivation,
+                    &keys,
+                    Lsn(lsn),
+                )
+                .unwrap();
+            }
+            let queued =
+                entity_embed_queue(&self.db.read_txn().unwrap(), &keys, usize::MAX).unwrap();
+            for chunk in queued.chunks(brain_metadata::MAX_ENTITY_VECTORS_PER_RECORD) {
+                let entries: Vec<_> = chunk
+                    .iter()
+                    .map(|candidate| {
+                        let EmbedCandidate::Embed(request) = candidate.clone() else {
+                            panic!("every test entity is named");
+                        };
+                        let vector = entities
+                            .iter()
+                            .find(|(id, ..)| entity(*id) == request.entity())
+                            .map(|(.., v)| *v)
+                            .unwrap();
+                        request.into_entry(model, &vector).unwrap()
+                    })
+                    .collect();
+                let lsn = self.lsn();
+                let record = SpaceEntityVectors::new(
+                    self.identity,
+                    NAMESPACE,
+                    [lsn as u8; 16],
+                    AT + lsn,
+                    entries,
+                )
+                .unwrap()
+                .seal(&keys)
+                .unwrap();
+                commit_space_entity_vectors(
+                    self.db.write_txn().unwrap(),
+                    &record,
+                    &keys,
+                    &self.frames,
+                    Lsn(lsn),
+                )
+                .unwrap();
+            }
+        }
+
+        /// Run `body` over one snapshot of this generation read as
+        /// `as_generation`.
+        pub fn snapshot_as<T>(
+            &self,
+            as_generation: SpaceIdentity,
+            keys: &dyn SubjectDataKeys,
+            body: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> T,
+        ) -> T {
+            let txn = self.db.read_txn().unwrap();
+            let store = SlotStoreBounds::default();
+            let mut handles = SegmentHandles::new(
+                self.frames.clone(),
+                space(),
+                store.segment_handles().get(),
+                store.segment_index_bytes().get(),
+            );
+            let mut scan = handles.scan();
+            let mut reader = GenerationFrameReader::new(
+                &mut scan,
+                &txn,
+                self.scope(),
+                super::WARM_FRAME_CACHE_BYTES,
+            );
+            body(&mut SpaceVectorSnapshot::new(
+                as_generation,
+                NAMESPACE,
+                &txn,
+                &mut reader,
+                &self.frames,
+                keys,
+            ))
+        }
+
+        pub fn snapshot<T>(
+            &self,
+            body: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> T,
+        ) -> T {
+            self.snapshot_as(self.identity, &keys(), body)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use brain_core::bounds::{
+        SlotStoreBounds, MAX_WARM_VECTOR_ROWS, MIN_WARM_VECTOR_ROWS, WARM_VECTOR_ROW_BYTES,
+    };
+    use brain_core::{EntityId, MemoryId};
+    use brain_index::{FlatVectorIndex, FLAT_INDEX_MAX_ROWS};
+
+    use super::fixture::*;
+    use super::*;
+
+    /// The bounds of a slot whose page cache pays for full-size indexes.
+    fn large_slot() -> SlotStoreBounds {
+        SlotStoreBounds::for_machine(&brain_core::bounds::MachineBounds {
+            space_records_cache_share_bytes: 1 << 40,
+            ..brain_core::bounds::MachineBounds::default()
+        })
+    }
+
+    fn vectors(generation: &Generation) -> Arc<ResidentSpaceVectors> {
+        ResidentSpaceVectors::new(generation.identity, large_slot())
+    }
+
+    /// Indexes of the smallest slot: one warming step's rows.
+    fn small_vectors(generation: &Generation) -> Arc<ResidentSpaceVectors> {
+        ResidentSpaceVectors::new(generation.identity, SlotStoreBounds::default())
+    }
+
+    fn warm_memories_fully(g: &Generation, v: &ResidentSpaceVectors) -> Vec<WarmStep> {
+        let mut steps = Vec::new();
+        loop {
+            let revision = v.memory_revision().unwrap();
+            let step = g.snapshot(|s| v.warm_memories(s, &revision)).unwrap();
+            steps.push(step);
+            if !matches!(step, WarmStep::Warming { .. }) {
+                return steps;
+            }
+        }
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_a_page_retired_after_its_scan() {
+        use super::super::{plan_space_links, SpaceLinkPlan};
+        use brain_metadata::{AutoEdgePolicy, SpaceLinkPolicy};
+
+        let g = Arc::new(Generation::new(1));
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let revision = v.memory_revision().unwrap();
+
+        let stale = g.snapshot(|snapshot| {
+            let generation = Arc::clone(&g);
+            let vectors = Arc::clone(&v);
+            snapshot.before_memory_publish = Some(Box::new(move || {
+                let change = vectors.begin_memory_change();
+                assert!(vectors.memory_revision().is_none());
+                generation.forget(1);
+                change.finish(std::iter::once(id(1)), false);
+            }));
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(2)], [1; 16], AT).unwrap()
+        });
+        assert_eq!(stale, SpaceLinkPlan::Warming { rows: 0 });
+        assert_eq!(v.memory_state(), WarmState::Cold);
+
+        let revision = v.memory_revision().unwrap();
+        let fresh = g.snapshot(|snapshot| {
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(2)], [2; 16], AT).unwrap()
+        });
+        assert!(matches!(fresh, SpaceLinkPlan::Planned(_)));
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_admission_after_retirement() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+        let revision = v.memory_revision().unwrap();
+
+        g.snapshot(|snapshot| {
+            let row = snapshot.memory(id(1)).unwrap().unwrap();
+            assert!(row.is_active());
+            let vector = snapshot.memory_vector(&row).unwrap().unwrap();
+            let model = row.embedding_model_fp;
+            let partition = subject_partition(row.subject());
+            let source = WarmVector::new(id(1), row.subject(), model, vector);
+
+            let change = v.begin_memory_change();
+            g.forget(1);
+            change.finish(std::iter::once(id(1)), false);
+
+            let result = v.admit_memories(snapshot, &revision, &[source]);
+            let hits = v
+                .memory_neighbours(snapshot, &vector, partition, model, 2)
+                .unwrap()
+                .unwrap();
+            let resident: Vec<_> = hits.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(resident, [id(2)]);
+            assert!(matches!(
+                result,
+                Err(SpaceVectorsError::MemoryRevisionChanged)
+            ));
+        });
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_a_snapshot_between_forget_and_restore() {
+        use super::super::{plan_space_links, SpaceLinkPlan};
+        use brain_metadata::{AutoEdgePolicy, SpaceLinkPolicy};
+
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+
+        let change = v.begin_memory_change();
+        g.forget(1);
+        change.finish(std::iter::once(id(1)), false);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+
+        let old_revision = v.memory_revision().unwrap();
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        g.snapshot(|stale| {
+            assert!(!stale.memory(id(1)).unwrap().unwrap().is_active());
+            let change = v.begin_memory_change();
+            g.restore(1);
+            change.finish(std::iter::empty(), true);
+
+            let current = v.memory_revision().unwrap();
+            let fresh = g.snapshot(|snapshot| {
+                plan_space_links(snapshot, &v, &current, &policy, &[id(1)], [2; 16], AT).unwrap()
+            });
+            let SpaceLinkPlan::Planned(fresh) = fresh else {
+                panic!("restored source should be admitted");
+            };
+            assert_eq!(fresh.batch().sources()[0].similar()[0].peer(), id(2));
+
+            assert!(matches!(
+                v.forget_memories(stale, &old_revision, &[id(1)]),
+                Err(SpaceVectorsError::MemoryRevisionChanged)
+            ));
+            assert_eq!(
+                plan_space_links(stale, &v, &old_revision, &policy, &[id(2)], [3; 16], AT).unwrap(),
+                SpaceLinkPlan::Warming { rows: 0 }
+            );
+            assert_eq!(v.memory_state(), WarmState::Warm { rows: 2 });
+        });
+    }
+
+    #[test]
+    fn warm_index_revision_cannot_match_a_reopened_instance() {
+        let g = Generation::new(1);
+        let revision = vectors(&g).memory_revision().unwrap();
+        assert!(!vectors(&g).memory_revision_is_current(&revision));
+    }
+
+    #[test]
+    fn warm_index_revision_discards_an_incomplete_transition() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0))]);
+        let v = vectors(&g);
+        warm_memories_fully(&g, &v);
+        let original = v.memory_revision().unwrap();
+
+        v.begin_memory_change().finish(std::iter::empty(), false);
+        assert!(v.memory_revision_is_current(&original));
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+
+        drop(v.begin_memory_change());
+        assert!(!v.memory_revision_is_current(&original));
+        assert!(v.memory_revision().is_some());
+        assert_eq!(v.memory_state(), WarmState::Cold);
+    }
+
+    #[test]
+    fn resident_space_vectors_bounds_match_the_flat_index() {
+        assert_eq!(
+            WARM_VECTOR_ROW_BYTES as usize,
+            FlatVectorIndex::<MemoryId>::ROW_BYTES
+        );
+        assert_eq!(
+            WARM_VECTOR_ROW_BYTES as usize,
+            FlatVectorIndex::<EntityId>::ROW_BYTES
+        );
+        assert_eq!(MAX_WARM_VECTOR_ROWS, FLAT_INDEX_MAX_ROWS);
+        assert_eq!(MAX_WARM_VECTOR_ROWS as u64, crate::recall_limits::SCAN_ROWS);
+        assert_eq!(MIN_WARM_VECTOR_ROWS, WARM_ROWS_PER_STEP);
+    }
+
+    #[test]
+    fn resident_space_vectors_warm_in_steps_of_512_rows() {
+        let g = Generation::new(1);
+        let memories: Vec<_> = (1..=1100).map(|s| Memory::new(s, random(s))).collect();
+        g.add(&memories);
+        let v = vectors(&g);
+        assert_eq!(v.memory_state(), WarmState::Cold);
+        let steps = warm_memories_fully(&g, &v);
+        assert_eq!(
+            steps,
+            [
+                WarmStep::Warming { rows: 512 },
+                WarmStep::Warming { rows: 512 },
+                WarmStep::Warm
+            ]
+        );
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1100 });
+        assert!(v.bytes() >= 1100 * FlatVectorIndex::<MemoryId>::ROW_BYTES);
+        let hits = g
+            .snapshot(|s| v.memory_neighbours(s, &random(77), [0; 16], MODEL, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits[0].0, id(77));
+    }
+
+    #[test]
+    fn resident_space_vectors_warming_skips_retired_and_vectorless_rows() {
+        let g = Generation::new(1);
+        let mut no_vector = Memory::new(3, axis(3));
+        no_vector.vector = None;
+        g.add(&[Memory::new(1, axis(1)), Memory::new(2, axis(2)), no_vector]);
+        g.forget(2);
+        let v = vectors(&g);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+    }
+
+    #[test]
+    fn resident_space_vectors_retirement_leaves_absent_rows_alone() {
+        let g = Generation::new(1);
+        let v = vectors(&g);
+        let resident = id(1);
+        let absent = id(2);
+        assert_eq!(v.memory_state(), WarmState::Cold);
+        v.begin_memory_change()
+            .finish(std::iter::once(absent), false);
+        assert_eq!(v.memory_state(), WarmState::Cold);
+
+        g.add(&[Memory::new(1, axis(1))]);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+        v.begin_memory_change()
+            .finish(std::iter::once(absent), false);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+
+        v.begin_memory_change()
+            .finish(std::iter::once(resident), false);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 0 });
+        v.begin_memory_change()
+            .finish(std::iter::once(resident), false);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 0 });
+    }
+
+    #[test]
+    fn resident_space_vectors_over_capacity_drops_the_index() {
+        let g = Generation::new(1);
+        let rows = SlotStoreBounds::default().warm_vector_rows().get() as u64;
+        let memories: Vec<_> = (1..=rows + 1).map(|s| Memory::new(s, axis(0))).collect();
+        g.add(&memories);
+        let v = small_vectors(&g);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::OverCapacity]);
+        assert_eq!(v.memory_state(), WarmState::OverCapacity);
+        assert_eq!(v.bytes(), 0);
+        assert_eq!(
+            g.snapshot(|s| v.memory_neighbours(s, &axis(0), [0; 16], MODEL, 1))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resident_space_vectors_admit_past_capacity_is_over_capacity() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(1))]);
+        let v = small_vectors(&g);
+        warm_memories_fully(&g, &v);
+        let capacity = v.capacity().get() as u64;
+        let extra: Vec<_> = (2..=capacity + 1)
+            .map(|s| WarmVector::new(id(s), None, MODEL, random(s)))
+            .collect();
+        let revision = v.memory_revision().unwrap();
+        assert!(!g
+            .snapshot(|s| v.admit_memories(s, &revision, &extra))
+            .unwrap());
+        assert_eq!(v.memory_state(), WarmState::OverCapacity);
+    }
+
+    #[test]
+    fn resident_space_vectors_neighbours_keep_to_partition_and_model() {
+        let g = Generation::new(1);
+        let mut alice = Memory::new(2, toward(0, 1, 0.99));
+        alice.subject = Some(ALICE);
+        let mut other_model = Memory::new(3, toward(0, 1, 0.98));
+        other_model.model = OTHER_MODEL;
+        g.add(&[
+            Memory::new(1, axis(0)),
+            alice,
+            other_model,
+            Memory::new(4, toward(0, 1, 0.5)),
+        ]);
+        let v = vectors(&g);
+        warm_memories_fully(&g, &v);
+        let near = |partition, model| {
+            g.snapshot(|s| v.memory_neighbours(s, &axis(0), partition, model, 8))
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(near([0; 16], MODEL), [id(1), id(4)]);
+        assert_eq!(near(ALICE.to_bytes(), MODEL), [id(2)]);
+        assert_eq!(near([0; 16], OTHER_MODEL), [id(3)]);
+    }
+
+    #[test]
+    fn resident_space_vectors_refuse_a_sibling_generation() {
+        let g = Generation::new(1);
+        let sibling = Generation::new(2);
+        g.add(&[Memory::new(1, axis(0))]);
+        sibling.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        let revision = v.memory_revision().unwrap();
+        assert!(matches!(
+            sibling.snapshot(|s| v.warm_memories(s, &revision)),
+            Err(SpaceVectorsError::ForeignGeneration)
+        ));
+        assert!(matches!(
+            sibling.snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5)),
+            Err(SpaceVectorsError::ForeignGeneration)
+        ));
+        assert!(matches!(
+            v.admit_entities(
+                sibling.identity,
+                &[WarmVector::new(entity(1), None, MODEL, axis(0))]
+            ),
+            Err(SpaceVectorsError::ForeignGeneration)
+        ));
+        assert_eq!(v.memory_state(), WarmState::Cold);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+    }
+
+    #[test]
+    fn resident_space_vectors_entity_hits_are_of_the_query_model_only() {
+        let g = Generation::new(1);
+        g.add_entities(
+            MODEL,
+            &[
+                (0x41, "Acme Corporation", None, axis(0)),
+                (0x42, "Alice Johnson", Some(ALICE), toward(0, 1, 0.9)),
+            ],
+        );
+        g.add_entities(OTHER_MODEL, &[(0x43, "Initech", None, axis(0))]);
+        let v = vectors(&g);
+        let hits = g
+            .snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5))
+            .unwrap();
+        let EntityHits::Hits(hits) = hits else {
+            panic!("expected hits, got {hits:?}");
+        };
+        assert_eq!(
+            hits.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            [entity(0x41), entity(0x42)]
+        );
+        assert!((hits[0].1 - 1.0).abs() < 1e-6);
+        assert_eq!(v.entity_state(), WarmState::Warm { rows: 3 });
+        let other = g
+            .snapshot(|s| v.entity_hits(s, OTHER_MODEL, &axis(0), 5))
+            .unwrap();
+        assert_eq!(other, EntityHits::Hits(vec![(entity(0x43), 1.0)]));
+    }
+
+    #[test]
+    fn resident_space_vectors_entity_hits_skip_destroyed_keys_and_admit_later_rows() {
+        let g = Generation::new(1);
+        g.add_entities(
+            MODEL,
+            &[
+                (0x41, "Acme Corporation", None, axis(0)),
+                (0x42, "Alice Johnson", Some(ALICE), axis(0)),
+            ],
+        );
+        let v = vectors(&g);
+        let mut erased = keys();
+        erased.destroy_subject(ALICE);
+        let hits = g
+            .snapshot_as(g.identity, &erased, |s| {
+                v.entity_hits(s, MODEL, &axis(0), 5)
+            })
+            .unwrap();
+        assert_eq!(hits, EntityHits::Hits(vec![(entity(0x41), 1.0)]));
+        assert!(v
+            .admit_entities(
+                g.identity,
+                &[WarmVector::new(
+                    entity(0x44),
+                    None,
+                    MODEL,
+                    toward(0, 1, 0.8)
+                )]
+            )
+            .unwrap());
+        let EntityHits::Hits(hits) = g
+            .snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5))
+            .unwrap()
+        else {
+            panic!("expected hits");
+        };
+        assert_eq!(
+            hits.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            [entity(0x41), entity(0x44)]
+        );
+    }
+
+    #[test]
+    fn resident_space_vectors_forget_entities_drops_them_from_the_warm_index() {
+        let g = Generation::new(1);
+        g.add_entities(
+            MODEL,
+            &[
+                (0x41, "Acme Corporation", None, axis(0)),
+                (0x42, "Alice Johnson", Some(ALICE), toward(0, 1, 0.9)),
+            ],
+        );
+        let v = vectors(&g);
+        assert!(matches!(
+            g.snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5)).unwrap(),
+            EntityHits::Hits(hits) if hits.len() == 2
+        ));
+        assert!(matches!(
+            v.forget_entities(identity(2), &[entity(0x42)]),
+            Err(SpaceVectorsError::ForeignGeneration)
+        ));
+        v.forget_entities(g.identity, &[entity(0x42)]).unwrap();
+        assert_eq!(v.entity_state(), WarmState::Warm { rows: 1 });
+        let hits = g
+            .snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5))
+            .unwrap();
+        assert_eq!(hits, EntityHits::Hits(vec![(entity(0x41), 1.0)]));
+
+        let cold = vectors(&g);
+        cold.forget_entities(g.identity, &[entity(0x42)]).unwrap();
+        assert_eq!(cold.entity_state(), WarmState::Cold);
+    }
+
+    #[test]
+    fn resident_space_vectors_cold_entity_admission_still_warms_stored_rows() {
+        let g = Generation::new(1);
+        g.add_entities(MODEL, &[(0x41, "Acme Corporation", None, axis(0))]);
+        let v = vectors(&g);
+        assert!(v
+            .admit_entities(
+                g.identity,
+                &[WarmVector::new(entity(0x44), None, MODEL, axis(1))]
+            )
+            .unwrap());
+        assert_eq!(v.entity_state(), WarmState::Warming { rows: 1 });
+        let EntityHits::Hits(hits) = g
+            .snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 1))
+            .unwrap()
+        else {
+            panic!("expected hits");
+        };
+        assert_eq!(hits, [(entity(0x41), 1.0)]);
+    }
+
+    #[test]
+    fn resident_space_vectors_capacity_comes_from_the_slot_bounds() {
+        let g = Generation::new(1);
+        let small = small_vectors(&g);
+        assert_eq!(
+            small.capacity(),
+            SlotStoreBounds::default().warm_vector_rows()
+        );
+        assert_eq!(
+            small.capacity(),
+            NonZeroUsize::new(WARM_ROWS_PER_STEP).unwrap()
+        );
+        assert_eq!(vectors(&g).capacity().get(), MAX_WARM_VECTOR_ROWS);
+    }
+
+    /// Build time and resident bytes for 10 000 stored memory vectors: the
+    /// index warms to its cap and refuses the rest. Run with `--ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "measurement"]
+    fn resident_space_vectors_measure_10k() {
+        fn rss_kib() -> u64 {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+        for count in [4096u64, 10_000] {
+            let g = Generation::new(1);
+            let memories: Vec<_> = (1..=count).map(|s| Memory::new(s, random(s))).collect();
+            g.add(&memories);
+            drop(memories);
+            let v = ResidentSpaceVectors::new(g.identity, large_slot());
+            let before = rss_kib();
+            let started = std::time::Instant::now();
+            let steps = warm_memories_fully(&g, &v);
+            let elapsed = started.elapsed();
+            let after = rss_kib();
+            let query = std::time::Instant::now();
+            let _ = g.snapshot(|s| v.memory_neighbours(s, &random(5), [0; 16], MODEL, 9));
+            println!(
+                "count={count} cap={} steps={} state={:?} build_ms={} query_us={} index_bytes={} rss_before_kib={before} rss_after_kib={after} rss_delta_kib={}",
+                v.capacity(),
+                steps.len(),
+                v.memory_state(),
+                elapsed.as_millis(),
+                query.elapsed().as_micros(),
+                v.bytes(),
+                after.saturating_sub(before),
+            );
+        }
+    }
+}

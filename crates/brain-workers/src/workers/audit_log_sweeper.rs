@@ -63,27 +63,30 @@ impl AuditLogSweeper {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("audit sweeper wtxn: {e}")))?;
-        let summary: SweepSummary = sweep_audit_log(
-            &wtxn,
-            self.retention_seconds,
-            now_ns,
-            self.config.batch_size,
-            self.dry_run,
-        )
-        .map_err(|e| WorkerError::Internal(format!("audit sweeper: {e}")))?;
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("audit sweeper commit: {e}")))?;
-        tracing::debug!(
-            target: "brain_workers::audit_log_sweeper",
-            scanned = summary.scanned,
-            deleted = summary.deleted,
-            "audit log sweep complete",
-        );
-        Ok(summary.deleted as usize)
+        let mut deleted = 0usize;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let wtxn = metadata
+                .write_txn()
+                .map_err(|e| WorkerError::Internal(format!("audit sweeper wtxn: {e}")))?;
+            let summary: SweepSummary = sweep_audit_log(
+                &wtxn,
+                self.retention_seconds,
+                now_ns,
+                self.config.batch_size,
+                self.dry_run,
+            )
+            .map_err(|e| WorkerError::Internal(format!("audit sweeper: {e}")))?;
+            wtxn.commit()
+                .map_err(|e| WorkerError::Internal(format!("audit sweeper commit: {e}")))?;
+            deleted = deleted.saturating_add(summary.deleted as usize);
+            tracing::debug!(
+                target: "brain_workers::audit_log_sweeper",
+                scanned = summary.scanned,
+                deleted = summary.deleted,
+                "audit log sweep complete",
+            );
+        }
+        Ok(deleted)
     }
 }
 

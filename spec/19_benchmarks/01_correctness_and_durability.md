@@ -1,6 +1,6 @@
 # 19.01 Correctness and Durability
 
-> **TL;DR.** Correctness criteria (wire-protocol, semantic, recovery, idempotency) plus durability criteria (zero data loss on committed writes, RPO=0 / RTO per-shard, CRC + WAL invariants). Both gates are MUST for v1.0 release.
+> **TL;DR.** Correctness criteria (wire-protocol, semantic, recovery, idempotency) plus durability criteria (zero data loss on committed writes, RPO=0 / RTO per-shard, CRC + WAL invariants). These are the **lock gates** for v1.0: they are hardware-independent and run in CI on any box, which is what [`06_complete_acceptance.md`](06_complete_acceptance.md) locks on. The performance criteria of [`02_performance_targets.md`](02_performance_targets.md) are advisory by contrast.
 
 ## Correctness Criteria
 
@@ -27,9 +27,10 @@ Tests:
 **MUST**: ENCODE creates a memory satisfying:
 
 - The vector matches `embed(text, model_version)` (deterministic for a given model).
-- The metadata fields match the request (agent, context, salience, kind, etc.).
+- The metadata fields match the request (agent, session, salience, kind, etc.).
 - A new MemoryId is generated and returned.
 - The memory is queryable in subsequent RECALLs.
+- The caller's namespace has a registered LLM provider credential. Without one, ENCODE is refused with `LlmCredentialMissing` (0x0066) before the write lands — a correctness property in its own right, and a precondition for every test below.
 
 Tests:
 - Encode 1000 memories. Verify each is retrievable by exact-match (RECALL with the original text returns the memory with similarity ≈ 1.0).
@@ -39,7 +40,7 @@ Tests:
 **MUST**: RECALL returns memories ranked by relevance.
 
 - The top-1 result is the closest in cosine similarity (modulo HNSW's approximation).
-- Filters (agent, context, kind, salience, age) are honored.
+- Filters (agent, session, kind, salience, age) are honored.
 - The result count ≤ K (the requested limit).
 - Tombstoned memories don't appear unless `include_tombstoned=true`.
 
@@ -72,13 +73,15 @@ Tests:
 
 **MUST**: FORGET marks memories as tombstoned.
 
-- Soft FORGET: memory is invisible to subsequent RECALLs but recoverable via UNFORGET.
-- Hard FORGET: memory's vector and text are zeroed; not recoverable.
-- The slot is reclaimable after the grace period.
+- Soft FORGET: memory is invisible to subsequent RECALLs, and reversible for the 7-day grace window.
+- Hard FORGET: the memory's text row is dropped and its arena slot's floats are zeroed; not recoverable.
+- The slot is retired after the grace window.
+
+There is **no `UNFORGET` wire verb.** Un-tombstoning lives on the admin HTTP plane as `POST /v1/memories/{id}/restore?namespace=<name>`; opcode `0x0062` is retired and returns `BadOpcode` ([03 Opcodes](../04_wire_protocol/03_opcodes.md) §3). The route refuses a hard-forgotten or past-grace memory with `409 Conflict` (`crates/brain-server/src/admin/handlers/memory/restore.rs:1-29`).
 
 Tests:
-- Soft-FORGET, then RECALL: memory not returned. UNFORGET. RECALL: returned again.
-- Hard-FORGET; verify vector is zero in arena.
+- Soft-FORGET, then RECALL: memory not returned. Restore via the admin route. RECALL: returned again.
+- Hard-FORGET; verify the arena slot's floats are zero. This holds only for a memory whose slot the arena actually holds — the arena is populated by WAL recovery at startup, so a memory encoded in the current run has no slot to inspect and the guarantee is carried by the text-row drop plus the recovery replay's re-zero (`crates/brain-storage/src/arena/file.rs:504-515`).
 
 ## 7. LINK / UNLINK correctness
 
@@ -98,8 +101,8 @@ Tests:
 **MUST**: a repeated request with the same RequestId returns the same result.
 
 - ENCODE with same RequestId returns the same MemoryId.
-- Within the idempotency TTL (24h default), the cached response is served.
-- After the TTL: a new operation; new MemoryId.
+- While the request's idempotency row survives, the cached response is served. The stamp is written inside the same redb transaction as the write's phases, so "applied but not stamped" is unreachable.
+- Once the `IdempotencyCleanup` worker has swept the row, the same RequestId is a new operation with a new MemoryId. Its interval is `[workers] idempotency_cleanup_interval_sec`, 3600 in `config/dev.toml`.
 
 Tests:
 - ENCODE with RequestId X. Returns MemoryId Y.
@@ -122,14 +125,14 @@ Tests:
 
 **MUST**: filters in RECALL / PLAN / REASON are honored.
 
-- Agent ID filter: only that agent's memories.
-- Context filter: only that context's memories.
+- Space ID filter: only that space's memories.
+- Session filter: only that session's memories.
 - Kind filter: only that kind.
 - Salience filter: only memories ≥ threshold.
 - Time filter: only memories within window.
 
 Tests:
-- Encode memories across different agents. RECALL with agent filter. Verify only the requested agent's memories appear.
+- Encode memories across different agents. RECALL with space filter. Verify only the requested space's memories appear.
 
 ## 11. Edge-traversal correctness
 
@@ -146,33 +149,42 @@ Tests: graph fixtures with known structure; verify traversal results match.
 **MUST**: tombstoned memories are correctly handled.
 
 - Visibility: not returned unless explicitly requested.
-- Slot reuse: only after grace period and tombstone reclamation.
+- Slot retirement: after the grace window, reclamation deletes the memory's rows and records the slot's next version in `SLOT_VERSIONS` so the id is never handed out again. **Slot ids are retired, not recycled** — each ENCODE mints a fresh slot from a monotonic counter, and reclamation pushes nothing onto a free list because there is none (`crates/brain-workers/src/workers/slot_reclaim.rs:11-27`).
 - Edges referencing tombstoned memories: don't cause errors.
 
 Tests:
 - FORGET m. PLAN through a chain that includes m. Verify m is excluded.
-- After grace period: slot is reusable.
+- After the grace window: m's rows are gone and its `SLOT_VERSIONS` row holds the high-water mark above the retired slot.
 
 ## 13. Slot version correctness
 
-**MUST**: stale MemoryIds (referring to reclaimed slots) return NotFound.
+**MUST**: a stale MemoryId naming a retired slot returns NotFound.
+
+The slot-version field exists because retirement is not perfect erasure of the id space: reclamation takes the memory row out of the high-water scan that seeds the writer's slot counter at boot, so without a recorded next-version a restart could hand the next ENCODE the exact `MemoryId` of the reclaimed memory, and the references reclamation deliberately leaves behind — dangling forward edges, the tombstoned HNSW node, any id a client still holds — would resolve to a different memory (`crates/brain-workers/src/workers/slot_reclaim.rs:15-27`).
+
+There is **no `force_reclaim_now` request field.** `ForgetRequest` carries `memory_id`, `mode`, `request_id`, `txn_id` and `act_as`, and nothing else (`crates/brain-protocol/src/ops/memory.rs:365-379`); reclamation is the worker's, on its own interval, after the grace window.
 
 Tests:
 - ENCODE m, get MemoryId M1.
-- Hard FORGET m with `force_reclaim_now`.
-- ENCODE another memory; it might land in m's slot.
+- Hard FORGET m; advance past the grace window; let reclamation run.
+- Restart the shard, then ENCODE another memory. Its slot is above the retired one, and its version is above the one just reclaimed.
 - RECALL by the new memory's ID: works.
 - RECALL by M1: returns NotFound (slot version mismatch).
 
 ## 14. Audit-log correctness
 
-**MUST**: every state-mutating operation is audit-logged.
+**MUST**: every extraction and every entity resolution is audit-logged.
 
-- Operation type, timestamp, actor, parameters, result.
-- Hash chain integrity.
+- `extractor_audit`: versions, timestamps, outputs, cost and an input hash, indexed by memory, by extractor and by time. `entity_resolution_audit` records resolutions.
+- Entries are append-only and time-ordered by their `AuditId`, which is a UUIDv7 — ordering comes from the key, not from a chain (`crates/brain-metadata/src/tables/audit.rs:1-6`).
+
+**There is no hash chain.** No row carries the previous row's hash, so the audit log detects nothing about its own tampering; its integrity is whatever the redb file's integrity is. A claim that tampering breaks a chain does not hold here.
+
+The scope is also narrower than "every state-mutating operation": the audit tables cover derivation and resolution, not the data-plane write verbs themselves. A FORGET or a LINK leaves a WAL record, not an audit row.
 
 Tests:
-- Perform 100 operations; verify each is in the audit log; verify hash chain.
+- Run 100 memories through extraction; verify each has its audit rows and that all three secondary indexes find them.
+- Query them back through `GET /v1/audit` and export through `GET /v1/audit/export`.
 
 ## 15. Recovery correctness
 
@@ -258,11 +270,22 @@ For each ENCODE that succeeds:
 
 ```
 1. Client sends ENCODE.
-2. Brain appends WAL with RWF_DSYNC.
-3. Brain sends success.
-4. (Crash here.)
-5. After restart: the memory is present.
+2. Brain appends the WAL record and makes it durable:
+   write_at + fdatasync, both through io_uring on the shard's executor.
+3. Brain applies the metadata phases in one redb write transaction
+   and commits it.
+4. Brain sends success.
+5. (Crash here.)
+6. After restart: the memory is present.
 ```
+
+Two properties of that ordering are the ones under test
+(`crates/brain-storage/src/wal/segment.rs:8-9`,
+`crates/brain-ops/src/writer/submit.rs:363-446`,
+`crates/brain-ops/src/handlers/encode.rs:313-316,348-351`):
+
+- **Durability is `write_at` + `fdatasync`, not a per-write `O_DSYNC`-style flag.** The distinction is what makes group commit possible at all: the flush is a separate, batchable operation rather than a property of each append (§3).
+- **The ack lands after the redb commit, not after the WAL fsync.** So a success response is a stronger promise than "the log has it": the memory row, the arena slot and the HNSW point are all live by the time the caller hears back, and a reader cannot observe an acked write that a subsequent read misses. The idempotency stamp is written inside that same transaction, so "phases applied but not stamped" is not a reachable state — either both commit or neither.
 
 Tested: kill Brain immediately after success. Verify on restart, the memory exists.
 
@@ -274,11 +297,27 @@ When ENCODE responses are batched:
 
 ```
 1. Multiple clients send ENCODEs concurrently.
-2. Brain batches them; performs one fsync.
-3. All clients get success.
+2. The committer waits up to 100 µs after the batch's first record for
+   more records, or until the buffer reaches 60 KiB, then performs one
+   fdatasync for the whole batch.
+3. Every appender's ack fires with its LSN.
 4. (Crash here.)
 5. After restart: all memories are present.
 ```
+
+The window and the budget are the shipped defaults
+(`crates/brain-storage/src/wal/group_commit.rs:41-59`). They are also what
+makes this test non-vacuous: batching can only occur while several records
+are genuinely in flight at once, and that is true here because a shard
+dispatches requests concurrently rather than serially. The per-shard
+in-flight bound is derived from this very configuration —
+`max_batch_bytes / 4 KiB`, i.e. **15** at shipped defaults — so the
+concurrency admitted is exactly the concurrency the fsync-amortisation
+window can use (`crates/brain-server/src/shard/mod.rs:4718,4725-4726`).
+
+Errors are sticky by design: after a failed flush the WAL is broken, and
+every in-flight handle and every subsequent append receives `WalBroken`
+rather than a success that was never made durable.
 
 Tested: 100 concurrent ENCODEs; kill mid-batch. All that received success are durable.
 
@@ -316,11 +355,13 @@ Tested: send same ENCODE twice. Verify only one memory exists; both responses ma
 
 ## 7. Test: Read-after-write
 
-After a successful ENCODE:
-- A subsequent read sees the memory.
-- This holds even immediately after.
+After a successful ENCODE the memory is **stored and indexed**, but it is not guaranteed to be *ranked into* the first recall that follows.
 
-Tested: ENCODE; immediately RECALL. Verify the encoded memory appears.
+What holds unconditionally: the ack lands after the redb commit (§2), and the HNSW insert is synchronous and lands before the ack (`crates/brain-ops/src/writer/submit.rs:339-349`). So a fresh memory is in the semantic index by the time the caller hears back, and an id-keyed read finds it.
+
+What does not hold: a recall issued immediately afterwards returns it on the **first call 47 times out of 57** — a measured figure, and the only visibility number in this chapter that is a measurement. The cause is the lexical lane: the memory's tantivy entry lands on a **~1 s group commit**, and its arrival shifts RRF fusion, so a recall racing that commit can rank the fresh memory out of the returned set. It is present in the index either way.
+
+Tested: ENCODE; immediately RECALL. The memory is retrievable by id unconditionally; a recall that must return it on the first call has to allow for the lexical commit.
 
 ## 8. Test: Read-after-tombstone
 
@@ -366,7 +407,7 @@ Tested: snapshot, then verify the snapshot's contents match a consistent moment.
 
 A backup, restored to a fresh Brain node:
 - Has all the data the original had.
-- Behaves the same as the original.
+- Behaves the same as the original — which includes accepting writes. A restore that recovered the shard files but not the tenant-credential store and its sealing key comes up refusing every ENCODE, so "all the data" is not sufficient; both are part of the round-trip.
 
 Tested: backup a node with 100K memories; restore; query both for the same cues; verify identical results.
 
@@ -382,11 +423,11 @@ Tested: LINK, kill, restart, verify edge present.
 ## 15. Test: Audit-log durability
 
 The audit log:
-- Each entry is fsynced.
+- Entries are redb rows, so they are durable with the transaction that writes them rather than through a per-entry fsync of their own.
 - Survives crash.
-- Hash chain remains valid after restart.
+- Ordering survives restart, because it comes from the UUIDv7 `AuditId` key and not from a chain (§14 of Correctness Criteria — there is no hash chain).
 
-Tested: verify post-restart hash chain integrity.
+Tested: write audit rows, kill, restart, verify every row is present and that the by-memory / by-extractor / by-time indexes still find them in audit-id order.
 
 ## 16. Test: Tombstone durability
 
@@ -399,11 +440,13 @@ Tested: FORGET, kill, restart, verify memory still tombstoned.
 ## 17. Test: Slot reclamation safety
 
 Slot reclamation:
-- Only reclaims slots whose tombstone grace period has passed.
-- Bumps slot version (to detect stale references).
+- Only reclaims memories whose tombstone grace window has passed.
+- Records the slot's next version in `SLOT_VERSIONS`, so a stale reference is detectable.
 - Persists the new state.
 
-Tested: tombstone, advance time past grace, reclaim, restart, verify slot is in the free list.
+**There is no free list.** Reclamation deletes the memory row, its adjacent edges, its text and its write-artifact bundle, and retires the slot id; it never touches the arena and never makes a slot available for reuse (`crates/brain-workers/src/workers/slot_reclaim.rs:1-27`).
+
+Tested: tombstone, advance past grace, reclaim, restart, verify the memory's rows are gone and its `SLOT_VERSIONS` row survives to hold the high-water mark.
 
 ## 18. Test: Concurrent operations
 

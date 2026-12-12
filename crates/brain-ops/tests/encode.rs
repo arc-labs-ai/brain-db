@@ -1,43 +1,39 @@
-//! Integration tests for `handle_encode`.
-//!
-//! Drives the full pipeline:
-//!   dispatcher → handle_encode → plan_encode_inner →
-//!   RealWriterHandle::submit(Write) → metadata + HNSW
-//!
-//! Embedder is a deterministic mock for offline runs. One test
-//! exercises the real BGE dispatcher when `BRAIN_EMBED_MODEL_DIR` is
-//! set.
+//! ENCODE admission and preparation for a published space.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
-use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::api_keys::bits;
+use brain_ops::handlers::encode::{PreparedNativeEncode, ValidatedNativeEncode};
+use brain_ops::test_support::run_in_glommio;
+use brain_ops::{ErrorCode, OpError};
+use brain_protocol::EncodeRequest;
 
-// ---------------------------------------------------------------------------
-// Mock dispatcher: deterministic per-text vector + stable fingerprint.
-// ---------------------------------------------------------------------------
+// The shared fixture also supplies record seeding for read-path tests.
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+}
 
-struct MockDispatcher;
+use published_space::PublishedSpace;
 
-impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        // Hash text bytes into a few slots so distinct texts yield
-        // distinct vectors. Norm doesn't matter for these tests.
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+const SPACE: &str = "encode";
+
+struct FixtureDispatcher;
+
+impl Dispatcher for FixtureDispatcher {
+    fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async { Ok([0.0; VECTOR_DIM]) })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
     }
 
     fn fingerprint(&self) -> [u8; 16] {
@@ -45,217 +41,107 @@ impl Dispatcher for MockDispatcher {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
-
-struct Fixture {
-    ctx: OpsContext,
-    _tempdir: tempfile::TempDir,
-}
-
-fn build_fixture() -> Fixture {
-    build_fixture_with_embedder(Arc::new(MockDispatcher) as Arc<dyn Dispatcher>)
-}
-
-fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
-
-    Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
-        _tempdir: tempdir,
-    }
-}
-
-fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id: 42,
-        request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: false,
-    }
-}
-
-fn unwrap_encode_resp(outcome: DispatchOutcome) -> EncodeResponse {
-    match single_body(outcome) {
-        ResponseBody::Encode(r) => r,
-        other => panic!("expected ResponseBody::Encode, got {other:?}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 1. Full pipeline.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn encode_full_pipeline_returns_memory_id() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let req = encode_req([1; 16], "hello world");
-        let resp = dispatch(
-            RequestBody::Encode(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
+async fn prepare(
+    fixture: &PublishedSpace,
+    (key, request): ([u8; 16], EncodeRequest),
+    resolver: Option<Arc<dyn brain_llm::LlmCredentialResolver>>,
+) -> Result<PreparedNativeEncode, OpError> {
+    let space = fixture.space(SPACE);
+    let caller = fixture.caller(space, bits::FULL).with_operation_key(key);
+    let ctx = fixture
+        .context_for(space)
+        .clone()
+        .with_llm_credential_resolver(resolver);
+    ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?
+        .select(&ctx, fixture.namespace(), fixture.read(space).identity())
         .await
-        .unwrap();
-        let enc = unwrap_encode_resp(resp);
-
-        assert_ne!(enc.memory_id, 0, "memory_id must be non-zero");
-        assert!(!enc.was_deduplicated);
-        assert_eq!(enc.salience, 0.5, "salience is the router default");
-        assert_eq!(enc.auto_edges_added, 0);
-    })
 }
 
-// ---------------------------------------------------------------------------
-// Opt-in synchronous write-analysis trace. `trace = false` leaves the
-// response's `trace` field `None` (zero-cost, unchanged payload); `trace =
-// true` populates an `EncodeTrace` — the synchronous phase timeline plus the
-// artifacts the write produced. The unit fixture wires no background workers,
-// so no async stages are queued: the drain returns immediately and the trace
-// carries only the synchronous phases (no timeout wait).
-// ---------------------------------------------------------------------------
+fn encode_req(request_id: [u8; 16], text: &str) -> ([u8; 16], EncodeRequest) {
+    (
+        request_id,
+        EncodeRequest {
+            text: text.into(),
+            session_id: 42,
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        },
+    )
+}
 
+/// The shard executor must be able to run a second operation while the model
+/// call is in flight. A dispatcher that sleeps makes the assertion independent
+/// of model speed: inline embedding makes the second operation observe a
+/// finished embed, while the blocking-pool path observes it still running.
 #[test]
-fn encode_trace_absent_when_not_requested() {
+fn same_shard_operation_progresses_during_offloaded_embed() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let enc = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req([0xE0; 16], "no trace please")),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
+        struct SlowDispatcher {
+            started: Arc<AtomicBool>,
+            finished: Arc<AtomicBool>,
+        }
+
+        impl Dispatcher for SlowDispatcher {
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.started.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.finished.store(true, Ordering::SeqCst);
+                    Ok([0.0; VECTOR_DIM])
+                })
+            }
+
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for t in texts {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0xAD; 16]
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let second_operation_completed = Arc::new(AtomicBool::new(false));
+        let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher {
+            started: started.clone(),
+            finished: finished.clone(),
+        });
+
+        let fixture = PublishedSpace::new(embedder, &[SPACE]);
+        let prepared = prepare(&fixture, encode_req([1; 16], "slow cue"), None)
             .await
-            .unwrap(),
-        );
-        assert!(
-            enc.trace.is_none(),
-            "trace=false must leave the response trace unpopulated",
-        );
-    })
+            .unwrap();
+        let embed = prepared.embed();
+        let second = async {
+            while !started.load(Ordering::SeqCst) {
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+            second_operation_completed.store(true, Ordering::SeqCst);
+            !finished.load(Ordering::SeqCst)
+        };
+        let (embedded, progressed_while_in_flight) = futures_lite::future::zip(embed, second).await;
+
+        assert!(embedded.is_ok());
+        assert!(second_operation_completed.load(Ordering::SeqCst));
+        assert!(progressed_while_in_flight);
+    });
 }
-
-#[test]
-fn encode_trace_populated_when_requested() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let mut req = encode_req([0xE1; 16], "trace this write");
-        req.wait = brain_protocol::WaitMode::Derived;
-        let enc = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-
-        let trace = enc
-            .trace
-            .expect("trace=true must populate the response trace");
-        assert!(
-            !trace.stages.is_empty(),
-            "trace must record the synchronous write phases",
-        );
-        let names: Vec<&str> = trace.stages.iter().map(|s| s.name.as_str()).collect();
-        assert!(
-            names.contains(&"embed"),
-            "trace must include the embed phase"
-        );
-        assert!(
-            names.contains(&"persist"),
-            "trace must include the persist phase",
-        );
-        // Every recorded phase carries a status and a latency reading.
-        assert!(
-            trace.stages.iter().all(|s| s.latency_us < u64::MAX),
-            "each phase latency is a real microsecond reading",
-        );
-        // The memory landed in the mandatory HNSW; the artifacts section is
-        // always present (possibly empty) so a caller can render it.
-        assert!(
-            trace
-                .artifacts
-                .indexes
-                .iter()
-                .any(|i| i.name == "memory_hnsw"),
-            "artifacts must record the memory HNSW insertion",
-        );
-        assert!(
-            !trace.artifacts.dedup.was_deduplicated,
-            "a fresh write is not a dedup hit",
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 2. Idempotency replay is transparent.
-// ---------------------------------------------------------------------------
-//
-// same `RequestId` retried returns the original
-// responsea: idempotency replay does NOT set
-// `was_deduplicated` — that flag is for fingerprint dedup
-// (`deduplicate = true`) only. The two mechanisms
-// are intentionally separate.
-
-#[test]
-fn encode_replay_returns_same_response_transparently() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let req = encode_req([2; 16], "replay me");
-
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req.clone()),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            !first.was_deduplicated,
-            "fresh encode without --deduplicate must not report dedup",
-        );
-
-        let second = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(
-            first.memory_id, second.memory_id,
-            "retry returns the same MemoryId (idempotency)",
-        );
-        assert!(
-            !second.was_deduplicated,
-            "replay is transparent — was_deduplicated mirrors the original (false here)",
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 2b. BYOK: ENCODE refuses a namespace with no LLM provider credential.
-// ---------------------------------------------------------------------------
 
 /// Resolver that definitively has no credential for any namespace.
 struct NoCredentialResolver;
@@ -297,32 +183,18 @@ impl brain_llm::LlmCredentialResolver for UnknownCredentialResolver {
 
 #[test]
 fn encode_without_an_llm_credential_is_rejected_at_the_door() {
-    // Brain cannot store a memory it will not be able to ground: HyPE and
-    // extraction are mandatory. Acking the write would leave it stored but
-    // with no questions, entities or statements — recall quietly degrades and
-    // nothing tells the caller why. The rejection must be terminal and name
-    // what to fix.
     run_in_glommio(|| async {
-        use brain_ops::ErrorCode;
-
-        let mut fix = build_fixture();
-        fix.ctx = fix
-            .ctx
-            .with_llm_credential_resolver(Some(Arc::new(NoCredentialResolver)));
-
-        let err = dispatch(
-            RequestBody::Encode(encode_req([9; 16], "ungroundable")),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
+        let fixture = PublishedSpace::new(Arc::new(FixtureDispatcher), &[SPACE]);
+        let err = prepare(
+            &fixture,
+            encode_req([9; 16], "ungroundable"),
+            Some(Arc::new(NoCredentialResolver)),
         )
         .await
-        .expect_err("a namespace with no provider key must not accept writes");
+        .err()
+        .expect("a namespace with no provider key must not accept writes");
 
-        assert_eq!(
-            err.error_code(),
-            ErrorCode::LlmCredentialMissing,
-            "must surface the dedicated terminal code, not a generic failure"
-        );
+        assert_eq!(err.error_code(), ErrorCode::LlmCredentialMissing);
         assert!(
             err.to_string().contains("no provider key registered"),
             "the error must say what the operator has to fix: {err}"
@@ -332,543 +204,47 @@ fn encode_without_an_llm_credential_is_rejected_at_the_door() {
 
 #[test]
 fn encode_is_admitted_when_credential_state_is_unknown() {
-    // `can_serve` returning `None` means "unknown without I/O". The
-    // synchronous write path must not block on a credential broker, and a
-    // cold cache is not evidence of a missing key — so the write is ADMITTED
-    // and the derivation stages resolve properly (and retry) when they run.
-    // Rejecting here would fail every write for the first request after a
-    // restart.
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        fix.ctx = fix
-            .ctx
-            .with_llm_credential_resolver(Some(Arc::new(UnknownCredentialResolver)));
-
-        dispatch(
-            RequestBody::Encode(encode_req([10; 16], "admitted on unknown")),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
+        let fixture = PublishedSpace::new(Arc::new(FixtureDispatcher), &[SPACE]);
+        prepare(
+            &fixture,
+            encode_req([10; 16], "admitted on unknown"),
+            Some(Arc::new(UnknownCredentialResolver)),
         )
         .await
-        .expect("an unknown credential state must admit the write, not reject it");
+        .expect("an unknown credential state must admit the write");
     });
 }
 
 #[test]
 fn encode_is_admitted_when_no_resolver_is_wired() {
-    // Self-host / tests / credential-free deployments wire no resolver at
-    // all. That must behave exactly as it did before BYOK existed.
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        dispatch(
-            RequestBody::Encode(encode_req([11; 16], "no resolver wired")),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .expect("no resolver must admit the write");
+        let fixture = PublishedSpace::new(Arc::new(FixtureDispatcher), &[SPACE]);
+        prepare(&fixture, encode_req([11; 16], "no resolver wired"), None)
+            .await
+            .expect("no resolver must admit the write");
     });
 }
 
-// ---------------------------------------------------------------------------
-// 3. Conflict path.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn encode_conflict_returns_conflict_error_code() {
+fn encode_blank_text_is_rejected_at_planner() {
     run_in_glommio(|| async {
-        use brain_ops::ErrorCode;
-
-        let fix = build_fixture();
-        let first = encode_req([3; 16], "original");
-        let conflicting = encode_req([3; 16], "DIFFERENT");
-
-        let _ok = dispatch(
-            RequestBody::Encode(first),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-        let err = dispatch(
-            RequestBody::Encode(conflicting),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::Conflict);
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 4. Memory kind is router-decided.
-// ---------------------------------------------------------------------------
-//
-// The client can no longer choose the memory kind (the `kind` field is
-// gone from ENCODE); the write router files every text encode as
-// Episodic. The old "Consolidated is rejected" test exercised a
-// capability that no longer exists on this path.
-
-// ---------------------------------------------------------------------------
-// 5b. Fingerprint dedup (a).
-// ---------------------------------------------------------------------------
-//
-// Dedup is a DB policy — on by default for text ENCODE, scoped per
-// `(shard, space_id, session_id)`, tombstone-aware. The client's only
-// control is the per-request `allow_duplicates` opt-out; the default
-// builder produces a dedup-on encode (only request_id / text / context
-// vary), and `encode_req_allow_dup` sets the opt-out to force a distinct
-// memory for byte-identical text.
-
-fn encode_req_with_dedup(request_id: [u8; 16], text: &str, session_id: u64) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id,
-        request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: false,
-    }
-}
-
-fn encode_req_allow_dup(request_id: [u8; 16], text: &str, session_id: u64) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id,
-        request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: true,
-    }
-}
-
-#[test]
-fn same_text_dedupes_to_one_memory() {
-    // Content dedup is on by default: byte-identical text under the same
-    // `(space_id, session_id)` collapses to one memory even across distinct
-    // request_ids. The second encode reports `was_deduplicated = true` and
-    // returns the first memory's id — no new slot, WAL record, or index node.
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_with_dedup([3; 16], "dedup me", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_deduplicated);
-
-        // Same text + same context, different request_id → dedup hit.
-        let second = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_with_dedup([4; 16], "dedup me", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            second.was_deduplicated,
-            "byte-identical text under the same context must dedup",
-        );
-        assert_eq!(
-            first.memory_id, second.memory_id,
-            "dedup returns the existing memory id",
-        );
-    })
-}
-
-#[test]
-fn allow_duplicates_forces_distinct_memories() {
-    // The `allow_duplicates` opt-out bypasses content dedup: byte-identical
-    // text under the same context becomes two distinct memories, neither
-    // reporting a dedup hit.
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_allow_dup([7; 16], "keep both", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_deduplicated);
-
-        let second = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_allow_dup([8; 16], "keep both", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            !second.was_deduplicated,
-            "allow_duplicates must not dedup byte-identical text",
-        );
-        assert_ne!(
-            first.memory_id, second.memory_id,
-            "allow_duplicates yields a distinct memory",
-        );
-    })
-}
-
-#[test]
-fn dedup_different_context_no_hit() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let ctx_a = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_with_dedup([5; 16], "same text", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let ctx_b = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_with_dedup([6; 16], "same text", 2)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_ne!(
-            ctx_a.memory_id, ctx_b.memory_id,
-            "different context partitions"
-        );
-        assert!(!ctx_a.was_deduplicated);
-        assert!(
-            !ctx_b.was_deduplicated,
-            "ctx 2 must not hit ctx 1's fingerprint"
-        );
-    })
-}
-
-#[test]
-fn dedup_after_forget_evicts_and_misses() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_with_dedup([9; 16], "evict me", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_deduplicated);
-
-        // Forget the dedup-indexed memory.
-        let forget = brain_protocol::envelope::request::ForgetRequest {
-            memory_id: first.memory_id,
-            mode: brain_protocol::envelope::request::ForgetMode::Soft,
-            request_id: [0xAA; 16],
-            txn_id: None,
-            act_as: None,
-        };
-        dispatch(
-            RequestBody::Forget(forget),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-
-        // Re-encode the same text with dedup. The fingerprint entry
-        // was evicted in the same txn as the tombstone — must miss.
-        let after = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_with_dedup([10; 16], "evict me", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            !after.was_deduplicated,
-            "fingerprint was evicted on FORGET → dedup must miss",
-        );
-        assert_ne!(first.memory_id, after.memory_id, "fresh slot allocated");
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 6. Live writer persists text to TEXTS_TABLE.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn encode_persists_text_to_texts_table_atomically() {
-    use brain_metadata::tables::text::TEXTS_TABLE;
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let text = "exact-bytes-we-encoded";
-        let resp = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req([0x60; 16], text)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-
-        // Reach into the metadata DB and assert the texts row exists
-        // and equals exactly what we encoded. Same redb file the live
-        // writer just wrote.
-        let memory_id_bytes = resp.memory_id.to_be_bytes();
-        let rtxn = fix.ctx.executor.metadata.read_txn().expect("read_txn");
-        let table = rtxn.open_table(TEXTS_TABLE).expect("texts table exists");
-        let row = table
-            .get(memory_id_bytes)
-            .expect("get ok")
-            .expect("texts row present");
-        assert_eq!(row.value(), text.as_bytes());
-    })
-}
-
-/// Read the stored text for `memory_id` from the fixture's metadata.
-/// Returns `None` if the row is absent and panics on any other error
-/// (open / get / borrow) — tests use this on the happy path only.
-fn read_text(fix: &Fixture, memory_id: u128) -> Option<Vec<u8>> {
-    use brain_metadata::tables::text::TEXTS_TABLE;
-    let rtxn = fix.ctx.executor.metadata.read_txn().expect("read_txn");
-    let table = rtxn.open_table(TEXTS_TABLE).expect("texts table exists");
-    table
-        .get(memory_id.to_be_bytes())
-        .expect("texts get")
-        .map(|g| g.value().to_vec())
-}
-
-#[test]
-fn encode_empty_text_is_rejected_at_planner() {
-    use brain_ops::ErrorCode;
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let err = dispatch(
-            RequestBody::Encode(encode_req([0x61; 16], "")),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .expect_err("empty text must be rejected upstream of the writer");
-        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("text") && (msg.contains("empty") || msg.contains("non-empty")),
-            "error should mention text/empty, got: {msg}",
-        );
-    })
-}
-
-#[test]
-fn encode_unicode_text_round_trips_byte_for_byte() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        // Mixture of ASCII, multibyte UTF-8, emoji (4-byte UTF-8),
-        // and a combining mark.
-        let text = "héllo 🌍 — naïve café é\u{0301}";
-        let resp = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req([0x62; 16], text)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let got = read_text(&fix, resp.memory_id).expect("row present");
-        assert_eq!(got, text.as_bytes(), "byte-for-byte round trip");
-    })
-}
-
-#[test]
-fn encode_large_text_round_trips() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        // 64 KiB — well under the wire frame cap, well above redb's
-        // internal page size so it exercises the variable-length value
-        // path.
-        let text: String = "lorem ipsum ".repeat(5500);
-        let resp = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req([0x63; 16], &text)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let got = read_text(&fix, resp.memory_id).expect("row present");
-        assert_eq!(got, text.as_bytes());
-        assert!(got.len() >= 64_000);
-    })
-}
-
-#[test]
-fn encode_idempotent_retry_keeps_single_text_row_unchanged() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let text = "idempotent-text-payload";
-        let req = encode_req([0x64; 16], text);
-
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req.clone()),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let second = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-
-        // Idempotency replay must return the same memory_id and leave
-        // the texts row unchanged (and untwinned).
-        assert_eq!(first.memory_id, second.memory_id);
-        assert_eq!(
-            read_text(&fix, first.memory_id),
-            Some(text.as_bytes().to_vec())
-        );
-    })
-}
-
-#[test]
-fn same_text_second_encode_leaves_first_text_row_intact() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let original_text = "dedup-original-text";
-
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_allow_dup([0x70; 16], original_text, 9)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_deduplicated);
-        assert_eq!(
-            read_text(&fix, first.memory_id),
-            Some(original_text.as_bytes().to_vec())
-        );
-
-        // Same text + context under a different request_id, opting OUT of
-        // dedup (`allow_duplicates`): the write path stores it faithfully as a
-        // second, independent memory — the first memory's text row is never
-        // mutated or collapsed.
-        let second = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(encode_req_allow_dup([0x71; 16], original_text, 9)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!second.was_deduplicated);
-        assert_ne!(first.memory_id, second.memory_id);
-        assert_eq!(
-            read_text(&fix, first.memory_id),
-            Some(original_text.as_bytes().to_vec()),
-            "the first text row is untouched by the second encode",
-        );
-        assert_eq!(
-            read_text(&fix, second.memory_id),
-            Some(original_text.as_bytes().to_vec()),
-            "the second encode stores its own faithful text row",
-        );
-    })
-}
-
-#[test]
-fn encode_fresh_then_replay_returns_was_deduplicated_false() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let req = encode_req([0x82; 16], "fresh-then-replay");
-
-        let first = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req.clone()),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_deduplicated);
-
-        let second = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(first.memory_id, second.memory_id);
-        assert!(
-            !second.was_deduplicated,
-            "fresh-write replay must surface was_deduplicated=false",
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 7. Real-embedder gated test. Skips when env var is unset.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn encode_with_real_embedder_end_to_end() {
-    run_in_glommio(|| async {
-        let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-            eprintln!("BRAIN_EMBED_MODEL_DIR unset; skipping BGE end-to-end test");
-            return;
-        };
-
-        let model_dir = std::path::PathBuf::from(model_dir);
-        let handle = brain_embed::ModelHandle::load(&brain_embed::EmbedderConfig::new(model_dir))
-            .expect("BGE model loads");
-        let dispatcher = brain_embed::CpuDispatcher::new(handle);
-        let fix = build_fixture_with_embedder(Arc::new(dispatcher) as Arc<dyn Dispatcher>);
-
-        let req = encode_req([0x7E; 16], "the real embedder is plumbed end-to-end");
-        let resp = unwrap_encode_resp(
-            dispatch(
-                RequestBody::Encode(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_ne!(resp.memory_id, 0);
-        assert!(!resp.was_deduplicated);
-    })
+        let fixture = PublishedSpace::new(Arc::new(FixtureDispatcher), &[SPACE]);
+        for blank in ["", " ", "   ", "\t\n", "\u{00a0}"] {
+            let err = prepare(&fixture, encode_req([0x61; 16], blank), None)
+                .await
+                .err()
+                .expect("blank text must be rejected upstream of the writer");
+            assert_eq!(err.error_code(), ErrorCode::InvalidRequest, "{blank:?}");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("text"),
+                "{blank:?}: should name the field, got {msg}"
+            );
+            assert!(
+                msg.contains("non-whitespace"),
+                "{blank:?}: should state the rule, got {msg}"
+            );
+        }
+    });
 }

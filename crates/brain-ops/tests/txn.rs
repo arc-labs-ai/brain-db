@@ -1,104 +1,260 @@
-//! Integration tests for transactions.
-//!
-//! Covers:
-//! - Lifecycle (begin / commit / abort + replay + sweep)
-//! - Buffering & rollback (operations buffered, atomic apply, true rollback)
-//! - Read-your-writes (RECALL / PLAN / REASON within a txn see pending writes)
-//! - Validation + replay error paths
+//! Exact-space transaction admission, lifecycle and buffered mutation previews.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
+use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::api_keys::bits::FULL;
+use brain_ops::clock::TxnClock;
+use brain_ops::handlers::encode::ValidatedNativeEncode;
+use brain_ops::handlers::txn::{begin_scoped, ScopedCommitClaim, TxnAuthority, TxnFinalCommit};
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, RequestCaller, TxnStore};
 use brain_protocol::envelope::request::{
-    EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, ObservationInput,
-    PlanBudget, PlanRequest, PlanState, ReasonRequest, RecallRequest, RequestBody, TxnAbortRequest,
-    TxnBeginRequest, TxnCommitRequest, UnlinkRequest,
+    EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, RequestBody,
+    TxnBeginRequest, UnlinkRequest,
 };
 use brain_protocol::envelope::response::{
-    EncodeResponse, ForgetResponse, LinkResponse, PlanResponseFrame, PlanStatus as WirePlanStatus,
-    ReasonResponseFrame, RecallResponseFrame, ResponseBody, TxnAbortResponse, TxnBeginResponse,
-    TxnCommitResponse, UnlinkResponse,
+    ForgetResponse, ResponseBody, TxnAbortResponse, TxnBeginResponse, TxnCommitResponse,
 };
 
-// ---------------------------------------------------------------------------
-// Mock dispatcher: deterministic per-text vector.
-// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+}
+
+use published_space::PublishedSpace;
+
+const CONN_A: [u8; 16] = [0xAA; 16];
+const CONN_B: [u8; 16] = [0xBB; 16];
+
+struct TestClock {
+    now: std::sync::Mutex<Instant>,
+    unix: std::sync::atomic::AtomicU64,
+}
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: std::sync::Mutex::new(Instant::now()),
+            unix: std::sync::atomic::AtomicU64::new(1_000_000_000_000),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.now.lock().unwrap() += by;
+    }
+
+    fn set_unix(&self, unix: u64) {
+        self.unix.store(unix, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl TxnClock for TestClock {
+    fn monotonic_now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+    fn unix_nanos(&self) -> u64 {
+        self.unix.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
-
 struct Fixture {
-    ctx: OpsContext,
-    tempdir: tempfile::TempDir,
-    metadata: SharedMetadataDb,
+    published: PublishedSpace,
+    space: SpaceId,
+    store: Arc<TxnStore>,
+    clock: Arc<TestClock>,
 }
 
 impl Fixture {
-    /// Rebuild the lexical lane from redb so a *committed*, non-txn recall
-    /// sees a fully-indexed corpus (no text-indexer worker runs in a unit
-    /// test). Call after the writes are committed and before the recall.
-    /// In-txn pending writes are not in redb, so this does not affect them.
-    fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.metadata,
-        );
+    fn new() -> Self {
+        let clock = TestClock::new();
+        let published = PublishedSpace::new(Arc::new(MockDispatcher), &["txn"]);
+        let space = published.space("txn");
+        let store = Arc::new(TxnStore::with_clock(clock.clone()));
+        Self {
+            published,
+            space,
+            store,
+            clock,
+        }
+    }
+
+    fn caller(&self, connection: [u8; 16]) -> RequestCaller {
+        self.published
+            .caller(self.space, FULL)
+            .with_session_id(connection)
+    }
+
+    fn authority(&self, caller: &RequestCaller) -> TxnAuthority {
+        TxnAuthority::new(
+            self.published.read(self.space).identity(),
+            self.published.namespace(),
+            self.space,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            caller.connection_id,
+        )
+        .unwrap()
+    }
+
+    fn begin(&self, txn: [u8; 16], timeout: u32, connection: [u8; 16]) -> TxnBeginResponse {
+        begin_scoped(
+            TxnBeginRequest {
+                txn_id: txn,
+                timeout_seconds: timeout,
+                act_as: None,
+            },
+            self.authority(&self.caller(connection)),
+            &self.store,
+        )
+        .unwrap()
+    }
+
+    fn claim(&self, txn: [u8; 16], connection: [u8; 16]) -> Result<ScopedCommitClaim, OpError> {
+        self.store
+            .claim_scoped_for_commit(txn, &self.authority(&self.caller(connection)))
+    }
+
+    fn finish(&self, txn: [u8; 16], connection: [u8; 16]) -> TxnCommitResponse {
+        match self.claim(txn, connection).unwrap() {
+            ScopedCommitClaim::Replay(response) => response,
+            ScopedCommitClaim::Claimed { buffer, authority } => {
+                let operations_applied =
+                    u32::try_from(buffer.ordered_operations().unwrap().len()).unwrap();
+                let committed_at_unix_nanos = self.clock.unix_nanos();
+                self.store
+                    .mark_scoped_committed(
+                        txn,
+                        &authority,
+                        TxnFinalCommit {
+                            operations_applied,
+                            committed_at_unix_nanos,
+                        },
+                    )
+                    .unwrap();
+                TxnCommitResponse {
+                    txn_id: txn,
+                    operations_applied,
+                    committed_at_unix_nanos,
+                }
+            }
+        }
+    }
+
+    fn abort(&self, txn: [u8; 16], connection: [u8; 16]) -> Result<TxnAbortResponse, OpError> {
+        self.store
+            .abort_scoped(txn, &self.authority(&self.caller(connection)))
+    }
+
+    fn seed(&self, text: &str) -> u128 {
+        self.published
+            .seed_memory(
+                self.space,
+                text,
+                MemoryKind::Episodic,
+                SessionId::from(42),
+                &[0.0; VECTOR_DIM],
+            )
+            .into()
+    }
+
+    fn prepare_encode(
+        &self,
+        txn: [u8; 16],
+        request_id: [u8; 16],
+        text: &str,
+        caller: &RequestCaller,
+        authority: &TxnAuthority,
+    ) -> Result<brain_ops::handlers::encode::PreparedNativeEncode, OpError> {
+        ValidatedNativeEncode::new(
+            encode_req(text, Some(txn)),
+            &caller.clone().with_operation_key(request_id),
+            &self.published.context().planner_ctx,
+        )?
+        .prepare(
+            self.published.namespace(),
+            authority.identity(),
+            Arc::new(MockDispatcher),
+        )
+    }
+
+    async fn encode(
+        &self,
+        txn: [u8; 16],
+        request_id: [u8; 16],
+        text: &str,
+        slot: u64,
+        connection: [u8; 16],
+    ) -> Result<u128, OpError> {
+        let caller = self.caller(connection);
+        let authority = self.authority(&caller);
+        let prepared = self.prepare_encode(txn, request_id, text, &caller, &authority)?;
+        if let Some(id) = self.store.scoped_encode_replay(
+            txn,
+            &authority,
+            request_id,
+            *prepared.request_digest(),
+        )? {
+            return Ok(id.into());
+        }
+        let vector = prepared.embed().await?;
+        let id = MemoryId::pack(self.published.namespace().raw(), slot, 1);
+        let buffered = prepared.into_buffered_encode(id, vector, self.clock.unix_nanos())?;
+        self.store
+            .admit_scoped_encode(txn, &authority, buffered)
+            .map(Into::into)
+    }
+
+    async fn send(&self, (key, body): ([u8; 16], RequestBody)) -> Result<DispatchOutcome, OpError> {
+        let caller = self.caller(CONN_A);
+        let context = self
+            .published
+            .context()
+            .clone()
+            .with_txn_store(self.store.clone())
+            .with_caller_connection_id(CONN_A)
+            .with_transaction_authority(self.authority(&caller))
+            .with_transaction_space_reader(self.published.read(self.space).clone())?;
+        dispatch(body, caller.with_operation_key(key), &context).await
     }
 }
 
-fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
-    Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
-        tempdir,
-        metadata,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Convenience builders.
-// ---------------------------------------------------------------------------
-
-fn encode_req(request_id: [u8; 16], text: &str, txn: Option<[u8; 16]>) -> EncodeRequest {
+fn encode_req(text: &str, txn: Option<[u8; 16]>) -> EncodeRequest {
     EncodeRequest {
         text: text.into(),
         session_id: 42,
-        request_id,
         txn_id: txn,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -114,16 +270,18 @@ fn link_req(
     weight: f32,
     request_id: [u8; 16],
     txn: Option<[u8; 16]>,
-) -> LinkRequest {
-    LinkRequest {
-        source: src,
-        target: tgt,
-        kind,
-        weight,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        txn_id: txn,
-        act_as: None,
-    }
+        RequestBody::Link(LinkRequest {
+            source: src,
+            target: tgt,
+            kind,
+            weight,
+            txn_id: txn,
+            act_as: None,
+        }),
+    )
 }
 
 fn unlink_req(
@@ -132,262 +290,76 @@ fn unlink_req(
     kind: EdgeKindWire,
     request_id: [u8; 16],
     txn: Option<[u8; 16]>,
-) -> UnlinkRequest {
-    UnlinkRequest {
-        source: src,
-        target: tgt,
-        kind,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        txn_id: txn,
-        act_as: None,
-    }
+        RequestBody::Unlink(UnlinkRequest {
+            source: src,
+            target: tgt,
+            kind,
+            txn_id: txn,
+            act_as: None,
+        }),
+    )
 }
 
-fn forget_req(memory_id: u128, request_id: [u8; 16], txn: Option<[u8; 16]>) -> ForgetRequest {
-    ForgetRequest {
-        memory_id,
-        mode: ForgetMode::Soft,
+fn forget_req(
+    memory_id: u128,
+    request_id: [u8; 16],
+    txn: Option<[u8; 16]>,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        txn_id: txn,
-        act_as: None,
-    }
-}
-
-fn recall_req(cue: &str, max_results: u32, txn: Option<[u8; 16]>) -> RecallRequest {
-    RecallRequest {
-        scope: Default::default(),
-        trace: false,
-        cue_text: cue.into(),
-        subject_name: String::new(),
-        max_results,
-        confidence_threshold: 0.0,
-        session_filter: None,
-        age_bound_unix_nanos: None,
-        as_of_record_time_unix_nanos: None,
-        kind_filter: None,
-        salience_floor: 0.0,
-        include_edges: false,
-        include_graph: false,
-        include_text: false,
-        request_id: None,
-        txn_id: txn,
-        act_as: None,
-    }
-}
-
-fn plan_req(start: u128, goal: u128, max_depth: u32, txn: Option<[u8; 16]>) -> PlanRequest {
-    PlanRequest {
-        start: PlanState::ByMemoryId(start),
-        goal: PlanState::ByMemoryId(goal),
-        budget: PlanBudget {
-            max_steps: max_depth,
-            max_wall_time_ms: 1000,
-            max_branches_explored: 256,
-        },
-        strategy_hint: None,
-        session_filter: None,
-        request_id: None,
-        txn_id: txn,
-        trace: false,
-        act_as: None,
-    }
-}
-
-fn reason_req(base: u128, depth: u32, txn: Option<[u8; 16]>) -> ReasonRequest {
-    ReasonRequest {
-        observation: ObservationInput::ByMemoryId(base),
-        depth,
-        confidence_threshold: 0.0,
-        session_filter: None,
-        max_inferences: 10,
-        budget_wall_time_ms: 1000,
-        request_id: None,
-        txn_id: txn,
-        trace: false,
-        act_as: None,
-    }
-}
-
-async fn encode(fix: &Fixture, rid: [u8; 16], text: &str, txn: Option<[u8; 16]>) -> u128 {
-    match single_body(
-        dispatch(
-            RequestBody::Encode(encode_req(rid, text, txn)),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap(),
-    ) {
-        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-        other => panic!("expected Encode, got {other:?}"),
-    }
-}
-
-/// Unwrap a non-streaming dispatch outcome. Streaming ops (PLAN /
-/// REASON) collect via `unwrap_plan` / `unwrap_reason`, which drain
-/// the per-frame projections.
-fn single_body(outcome: DispatchOutcome) -> ResponseBody {
-    match outcome {
-        DispatchOutcome::Single(b) => b,
-        DispatchOutcome::Stream(_) => panic!("expected DispatchOutcome::Single, got Stream"),
-    }
-}
-
-fn unwrap_begin(r: DispatchOutcome) -> TxnBeginResponse {
-    match single_body(r) {
-        ResponseBody::TxnBegin(b) => b,
-        other => panic!("expected TxnBegin, got {other:?}"),
-    }
-}
-fn unwrap_commit(r: DispatchOutcome) -> TxnCommitResponse {
-    match single_body(r) {
-        ResponseBody::TxnCommit(c) => c,
-        other => panic!("expected TxnCommit, got {other:?}"),
-    }
-}
-fn unwrap_abort(r: DispatchOutcome) -> TxnAbortResponse {
-    match single_body(r) {
-        ResponseBody::TxnAbort(a) => a,
-        other => panic!("expected TxnAbort, got {other:?}"),
-    }
-}
-fn unwrap_link(r: DispatchOutcome) -> LinkResponse {
-    match single_body(r) {
-        ResponseBody::Link(l) => l,
-        other => panic!("expected Link, got {other:?}"),
-    }
-}
-fn unwrap_unlink(r: DispatchOutcome) -> UnlinkResponse {
-    match single_body(r) {
-        ResponseBody::Unlink(u) => u,
-        other => panic!("expected Unlink, got {other:?}"),
-    }
-}
-#[allow(dead_code)]
-fn unwrap_forget(r: DispatchOutcome) -> ForgetResponse {
-    match single_body(r) {
-        ResponseBody::Forget(f) => f,
-        other => panic!("expected Forget, got {other:?}"),
-    }
-}
-fn unwrap_recall(r: DispatchOutcome) -> RecallResponseFrame {
-    match single_body(r) {
-        ResponseBody::Recall(r) => r,
-        other => panic!("expected Recall, got {other:?}"),
-    }
-}
-
-/// Collapse the streamed PLAN frames into the v1 single-frame shape
-/// the tests assert against.
-fn unwrap_plan(outcome: DispatchOutcome) -> PlanResponseFrame {
-    let mut steps = Vec::new();
-    let mut terminal: Option<PlanResponseFrame> = None;
-    match outcome {
-        DispatchOutcome::Stream(bodies) => {
-            for b in bodies {
-                match b {
-                    ResponseBody::Plan(f) if f.is_final => terminal = Some(f),
-                    ResponseBody::Plan(f) => steps.extend(f.steps),
-                    other => panic!("expected Plan frame, got {other:?}"),
-                }
-            }
-        }
-        DispatchOutcome::Single(other) => {
-            panic!("expected Stream of Plan, got Single({other:?})")
-        }
-    }
-    let t = terminal.expect("PLAN stream must end with a terminal frame");
-    PlanResponseFrame {
-        steps,
-        is_final: t.is_final,
-        plan_status: t.plan_status,
-        trace: t.trace,
-    }
-}
-
-/// Collapse the streamed REASON frames into the v1 single-frame shape.
-fn unwrap_reason(outcome: DispatchOutcome) -> ReasonResponseFrame {
-    let mut inferences = Vec::new();
-    let mut terminal: Option<ReasonResponseFrame> = None;
-    match outcome {
-        DispatchOutcome::Stream(bodies) => {
-            for b in bodies {
-                match b {
-                    ResponseBody::Reason(f) if f.is_final => terminal = Some(f),
-                    ResponseBody::Reason(f) => inferences.extend(f.inferences),
-                    other => panic!("expected Reason frame, got {other:?}"),
-                }
-            }
-        }
-        DispatchOutcome::Single(other) => {
-            panic!("expected Stream of Reason, got Single({other:?})")
-        }
-    }
-    let t = terminal.expect("REASON stream must end with a terminal frame");
-    ReasonResponseFrame {
-        inferences,
-        is_final: t.is_final,
-        reason_status: t.reason_status,
-        trace: t.trace,
-    }
-}
-
-async fn begin(fix: &Fixture, txn_id: [u8; 16], timeout_seconds: u32) -> TxnBeginResponse {
-    unwrap_begin(
-        dispatch(
-            RequestBody::TxnBegin(TxnBeginRequest {
-                txn_id,
-                timeout_seconds,
-                act_as: None,
-            }),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap(),
+        RequestBody::Forget(ForgetRequest {
+            memory_id,
+            mode: ForgetMode::Soft,
+            txn_id: txn,
+            act_as: None,
+        }),
     )
 }
 
-async fn commit(fix: &Fixture, txn_id: [u8; 16]) -> TxnCommitResponse {
-    unwrap_commit(
-        dispatch(
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap(),
-    )
+fn rid(prefix: u8, i: u32) -> [u8; 16] {
+    let mut id = [prefix; 16];
+    id[12..16].copy_from_slice(&i.to_be_bytes());
+    id
 }
 
-async fn abort(fix: &Fixture, txn_id: [u8; 16]) -> TxnAbortResponse {
-    unwrap_abort(
-        dispatch(
-            RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
+async fn buffer_encode(fix: &Fixture, txn: [u8; 16], i: u32) -> Result<u128, OpError> {
+    let text = format!("cap-fill-{i}");
+    fix.encode(txn, rid(0xE0, i), &text, u64::from(i) + 10, CONN_A)
         .await
-        .unwrap(),
-    )
 }
 
-// =============================================================================
-// Lifecycle (3 tests)
-// =============================================================================
+fn unwrap_unlink(outcome: DispatchOutcome) -> brain_protocol::envelope::response::UnlinkResponse {
+    let DispatchOutcome::Single(ResponseBody::Unlink(response)) = outcome else {
+        panic!("expected UNLINK response");
+    };
+    response
+}
+
+async fn dispatch_forget(
+    fix: &Fixture,
+    req: ([u8; 16], RequestBody),
+) -> Result<ForgetResponse, OpError> {
+    match fix.send(req).await? {
+        DispatchOutcome::Single(ResponseBody::Forget(response)) => Ok(response),
+        _ => panic!("expected FORGET response"),
+    }
+}
 
 #[test]
 fn txn_begin_clamps_timeout_to_bounds() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         // Default (0) → 30 sec.
-        let b1 = begin(&fix, [1; 16], 0).await;
+        let b1 = fix.begin([1; 16], 0, CONN_A);
         assert_eq!(b1.timeout_seconds, 30);
         // Above max (500) → clamped to 300.
-        let b2 = begin(&fix, [2; 16], 500).await;
+        let b2 = fix.begin([2; 16], 500, CONN_A);
         assert_eq!(b2.timeout_seconds, 300);
         // Below min (0 was tested above; 1 is fine).
-        let b3 = begin(&fix, [3; 16], 1).await;
+        let b3 = fix.begin([3; 16], 1, CONN_A);
         assert_eq!(b3.timeout_seconds, 1);
     })
 }
@@ -395,9 +367,10 @@ fn txn_begin_clamps_timeout_to_bounds() {
 #[test]
 fn txn_begin_replays_on_same_id() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let b1 = begin(&fix, [4; 16], 60).await;
-        let b2 = begin(&fix, [4; 16], 60).await;
+        let fix = Fixture::new();
+        let b1 = fix.begin([4; 16], 60, CONN_A);
+        fix.clock.set_unix(b1.started_at_unix_nanos + 1);
+        let b2 = fix.begin([4; 16], 60, CONN_A);
         assert_eq!(b1.started_at_unix_nanos, b2.started_at_unix_nanos);
         assert_eq!(b1.timeout_seconds, b2.timeout_seconds);
     })
@@ -406,406 +379,26 @@ fn txn_begin_replays_on_same_id() {
 #[test]
 fn expired_txn_swept_on_next_op() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [5; 16];
-        let _ = begin(&fix, txn, 1).await; // 1-sec timeout.
-        std::thread::sleep(Duration::from_millis(1100));
+        fix.begin(txn, 1, CONN_A); // 1-sec timeout.
+        fix.clock.advance(Duration::from_secs(1));
         // Now an in-txn encode must fail with TxnExpired.
-        let err = dispatch(
-            RequestBody::Encode(encode_req([99; 16], "x", Some(txn))),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = fix.encode(txn, [99; 16], "x", 1, CONN_A).await.unwrap_err();
         assert!(matches!(err, OpError::TxnExpired));
     })
 }
-
-// =============================================================================
-// Buffering & rollback (4 tests)
-// =============================================================================
-
-#[test]
-fn encode_in_txn_not_visible_outside() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let txn = [10; 16];
-        let _ = begin(&fix, txn, 60).await;
-
-        let mid = encode(&fix, [11; 16], "secret", Some(txn)).await;
-        assert_ne!(mid, 0);
-
-        // Non-txn RECALL must NOT see the pending memory.
-        let frame = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("secret", 10, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            !frame.memories.iter().any(|r| r.memory_id == mid),
-            "pending memory must be invisible to non-txn RECALL"
-        );
-    })
-}
-
-#[test]
-fn commit_makes_buffered_writes_visible() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        let txn = [20; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let mid = encode(&fix, [21; 16], "committed", Some(txn)).await;
-
-        let c = commit(&fix, txn).await;
-        assert_eq!(c.operations_applied, 1);
-        // The committed row is now in redb; index it lexically so the
-        // post-commit retrieval recall sees a fully-indexed corpus.
-        fix.reindex_lexical();
-
-        let frame = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("committed", 10, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(frame.memories.iter().any(|r| r.memory_id == mid));
-    })
-}
-
-#[test]
-fn abort_discards_buffered_writes() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let txn = [30; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let mid = encode(&fix, [31; 16], "aborted", Some(txn)).await;
-
-        let a = abort(&fix, txn).await;
-        assert_eq!(a.operations_discarded, 1);
-
-        // Memory must NOT be in non-txn RECALL after abort.
-        let frame = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("aborted", 10, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!frame.memories.iter().any(|r| r.memory_id == mid));
-    })
-}
-
-#[test]
-fn commit_is_atomic_link_to_phantom_fails_whole_txn() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let txn = [40; 16];
-        let _ = begin(&fix, txn, 60).await;
-
-        // Successful in-txn encode.
-        let mid = encode(&fix, [41; 16], "alpha", Some(txn)).await;
-
-        // LINK in-txn from `mid` to a phantom id. The buffer path
-        // validates endpoint existence at preview time → NotFound error.
-        let phantom: u128 = 0xDEAD_BEEF_DEAD_BEEF_0000_0000_0000_0000;
-        let err = dispatch(
-            RequestBody::Link(link_req(
-                mid,
-                phantom,
-                EdgeKindWire::Caused,
-                1.0,
-                [42; 16],
-                Some(txn),
-            )),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, OpError::NotFound { .. }));
-
-        // The original encode is still buffered; commit applies it fine.
-        let c = commit(&fix, txn).await;
-        assert_eq!(c.operations_applied, 1);
-    })
-}
-
-// =============================================================================
-// Read-your-writes (5 tests)
-// =============================================================================
-
-#[test]
-fn recall_in_txn_sees_pending_encode() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let txn = [50; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let mid = encode(&fix, [51; 16], "in-flight", Some(txn)).await;
-
-        let frame = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("in-flight", 10, Some(txn))),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            frame.memories.iter().any(|r| r.memory_id == mid),
-            "in-txn RECALL must see pending memory; got {:?}",
-            frame.memories
-        );
-    })
-}
-
-#[test]
-fn recall_in_txn_drops_pending_tombstone() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        // First commit a memory.
-        let committed_mid = encode(&fix, [60; 16], "doomed", None).await;
-        // It's committed to redb — index it lexically so the committed
-        // retrieval lane surfaces it (the in-txn overlay then drops it as
-        // tombstoned; the non-txn recall still sees it).
-        fix.reindex_lexical();
-
-        // Now open a txn and FORGET it.
-        let txn = [61; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let _ = dispatch(
-            RequestBody::Forget(forget_req(committed_mid, [62; 16], Some(txn))),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-
-        // In-txn RECALL must NOT see the tombstoned memory.
-        let in_txn = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("doomed", 10, Some(txn))),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!in_txn.memories.iter().any(|r| r.memory_id == committed_mid));
-
-        // Non-txn RECALL still sees it (uncommitted abort below).
-        let outside = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("doomed", 10, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(outside
-            .memories
-            .iter()
-            .any(|r| r.memory_id == committed_mid));
-
-        // Abort the txn — the tombstone goes away.
-        let _ = abort(&fix, txn).await;
-    })
-}
-
-#[test]
-fn plan_in_txn_traverses_pending_link() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [70; 16], "alpha", None).await;
-        let b = encode(&fix, [71; 16], "beta", None).await;
-
-        let txn = [72; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let _ = dispatch(
-            RequestBody::Link(link_req(
-                a,
-                b,
-                EdgeKindWire::Caused,
-                1.0,
-                [73; 16],
-                Some(txn),
-            )),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-
-        // In-txn PLAN sees the pending link.
-        let in_txn = unwrap_plan(
-            dispatch(
-                RequestBody::Plan(plan_req(a, b, 3, Some(txn))),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(in_txn.plan_status, Some(WirePlanStatus::GoalReached));
-        assert_eq!(in_txn.steps.len(), 2);
-
-        // Non-txn PLAN doesn't.
-        let outside = unwrap_plan(
-            dispatch(
-                RequestBody::Plan(plan_req(a, b, 3, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(outside.plan_status, Some(WirePlanStatus::NoPathFound));
-
-        let _ = abort(&fix, txn).await;
-    })
-}
-
-#[test]
-fn reason_in_txn_picks_up_pending_supports_edge() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [80; 16], "claim", None).await;
-        let b = encode(&fix, [81; 16], "evidence", None).await;
-
-        let txn = [82; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let _ = dispatch(
-            RequestBody::Link(link_req(
-                a,
-                b,
-                EdgeKindWire::Supports,
-                1.0,
-                [83; 16],
-                Some(txn),
-            )),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-
-        let frame = unwrap_reason(
-            dispatch(
-                RequestBody::Reason(reason_req(a, 2, Some(txn))),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let inf = &frame.inferences[0];
-        assert!(
-            inf.supporting_memories.contains(&b),
-            "REASON in-txn must include the pending-link target as supporting; got {:?}",
-            inf.supporting_memories
-        );
-
-        let _ = abort(&fix, txn).await;
-    })
-}
-
-#[test]
-fn unlink_in_txn_hides_committed_edge() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [90; 16], "a", None).await;
-        let b = encode(&fix, [91; 16], "b", None).await;
-        // Commit a LINK outside the txn.
-        let _ = unwrap_link(
-            dispatch(
-                RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 1.0, [92; 16], None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-
-        // Non-txn PLAN finds it.
-        let outside = unwrap_plan(
-            dispatch(
-                RequestBody::Plan(plan_req(a, b, 3, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(outside.plan_status, Some(WirePlanStatus::GoalReached));
-
-        // In a txn, UNLINK; PLAN in-txn should not find the path.
-        let txn = [93; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let u = unwrap_unlink(
-            dispatch(
-                RequestBody::Unlink(unlink_req(a, b, EdgeKindWire::Caused, [94; 16], Some(txn))),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(u.removed);
-
-        let in_txn = unwrap_plan(
-            dispatch(
-                RequestBody::Plan(plan_req(a, b, 3, Some(txn))),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(in_txn.plan_status, Some(WirePlanStatus::NoPathFound));
-
-        // Abort restores the edge.
-        let _ = abort(&fix, txn).await;
-        let restored = unwrap_plan(
-            dispatch(
-                RequestBody::Plan(plan_req(a, b, 3, None)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(restored.plan_status, Some(WirePlanStatus::GoalReached));
-    })
-}
-
-// =============================================================================
-// Validation + replay (3 tests)
-// =============================================================================
 
 #[test]
 fn op_with_unknown_txn_id_returns_txn_not_found() {
     // The id has never been created — distinct from "was active and
     // expired". Used by the shell to tell a typo from a stale txn.
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let err = dispatch(
-            RequestBody::Encode(encode_req([100; 16], "x", Some([99; 16]))),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let fix = Fixture::new();
+        let err = fix
+            .encode([99; 16], [100; 16], "x", 1, CONN_A)
+            .await
+            .unwrap_err();
         assert!(matches!(err, OpError::TxnNotFound), "got {err:?}");
         assert_eq!(err.error_code(), ErrorCode::TxnNotFound);
     })
@@ -817,19 +410,18 @@ fn op_against_committed_txn_returns_txn_expired() {
     // ops against it must surface as `TxnExpired` (not `TxnNotFound`)
     // so the shell shows a different message than the typo case.
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [110; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let _ = encode(&fix, [111; 16], "first", Some(txn)).await;
-        let _ = commit(&fix, txn).await;
+        fix.begin(txn, 60, CONN_A);
+        fix.encode(txn, [111; 16], "first", 111, CONN_A)
+            .await
+            .unwrap();
+        fix.finish(txn, CONN_A);
 
-        let err = dispatch(
-            RequestBody::Encode(encode_req([112; 16], "after", Some(txn))),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = fix
+            .encode(txn, [112; 16], "after", 1, CONN_A)
+            .await
+            .unwrap_err();
         assert!(matches!(err, OpError::TxnExpired), "got {err:?}");
         assert_eq!(err.error_code(), ErrorCode::TxnExpired);
     })
@@ -838,45 +430,35 @@ fn op_against_committed_txn_returns_txn_expired() {
 #[test]
 fn commit_replay_returns_cached_response() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [120; 16];
-        let _ = begin(&fix, txn, 60).await;
-        let _ = encode(&fix, [121; 16], "once", Some(txn)).await;
+        fix.begin(txn, 60, CONN_A);
+        fix.encode(txn, [121; 16], "once", 121, CONN_A)
+            .await
+            .unwrap();
 
-        let c1 = commit(&fix, txn).await;
-        let c2 = commit(&fix, txn).await;
+        let c1 = fix.finish(txn, CONN_A);
+        let c2 = fix.finish(txn, CONN_A);
         assert_eq!(c1.committed_at_unix_nanos, c2.committed_at_unix_nanos);
         assert_eq!(c1.operations_applied, c2.operations_applied);
     })
 }
 
-// =============================================================================
-// Activity-based timeout extension
-// =============================================================================
-//
-// An interactive REPL session spans seconds of typing. A pure
-// wall-clock timeout would expire txns mid-session even when the
-// user is actively making progress. Every in-txn op resets the
-// deadline; the timeout is an *idle* bound, not a hard wall clock.
-
 #[test]
 fn txn_extends_on_each_op_inside_window() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [140; 16];
-        // 1 s window. Without activity extension, two encodes spaced
-        // ~600 ms apart would push the second past the original
-        // deadline. With extension, every encode resets the clock.
-        let _ = begin(&fix, txn, 1).await;
-        let _ = encode(&fix, [141; 16], "a", Some(txn)).await;
-        glommio::timer::sleep(std::time::Duration::from_millis(600)).await;
-        let _ = encode(&fix, [142; 16], "b", Some(txn)).await;
-        glommio::timer::sleep(std::time::Duration::from_millis(600)).await;
-        let _ = encode(&fix, [143; 16], "c", Some(txn)).await;
-        glommio::timer::sleep(std::time::Duration::from_millis(600)).await;
-        // ~1.8 s total wall-clock since begin, but the last reset
-        // was ~600 ms ago — commit must still succeed.
-        let resp = commit(&fix, txn).await;
+        // Each encode refreshes the one-second idle window.
+        fix.begin(txn, 1, CONN_A);
+        fix.encode(txn, [141; 16], "a", 141, CONN_A).await.unwrap();
+        fix.clock.advance(Duration::from_millis(600));
+        fix.encode(txn, [142; 16], "b", 142, CONN_A).await.unwrap();
+        fix.clock.advance(Duration::from_millis(600));
+        fix.encode(txn, [143; 16], "c", 143, CONN_A).await.unwrap();
+        fix.clock.advance(Duration::from_millis(600));
+        // The last activity was 600 ms ago, within the refreshed deadline.
+        let resp = fix.finish(txn, CONN_A);
         assert_eq!(resp.operations_applied, 3);
     })
 }
@@ -884,292 +466,20 @@ fn txn_extends_on_each_op_inside_window() {
 #[test]
 fn txn_expires_after_idle_window() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [150; 16];
-        let _ = begin(&fix, txn, 1).await;
-        let _ = encode(&fix, [151; 16], "alive", Some(txn)).await;
-        // Sleep past the idle window with no activity.
-        glommio::timer::sleep(std::time::Duration::from_millis(1500)).await;
+        fix.begin(txn, 1, CONN_A);
+        fix.encode(txn, [151; 16], "alive", 151, CONN_A)
+            .await
+            .unwrap();
+        // Advance to the exact idle cutoff with no activity.
+        fix.clock.advance(Duration::from_secs(1));
         // Commit must report expired.
-        let err = dispatch(
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = fix
+            .claim(txn, CONN_A)
+            .err()
+            .expect("commit must be refused");
         assert!(matches!(err, OpError::TxnExpired), "got {err:?}");
-    })
-}
-
-// =============================================================================
-// Connection-drop auto-abort
-//
-// A client whose TCP/TLS connection dies before TXN_COMMIT must see
-// none of its buffered operations applied. The connection layer fans
-// `TxnStore::abort_orphaned_for_connection` across every shard the
-// moment it observes the disconnect; these tests exercise that sweep
-// directly against `TxnStore`.
-// =============================================================================
-
-/// Open a txn that's linked to the given wire `connection_id`. Mirrors
-/// `begin` but carries a non-anonymous caller so the entry inherits
-/// the session linkage the connection layer would stamp in production.
-async fn begin_with_connection(
-    fix: &Fixture,
-    txn_id: [u8; 16],
-    timeout_seconds: u32,
-    connection_id: [u8; 16],
-) -> TxnBeginResponse {
-    let caller = brain_ops::RequestCaller::for_tests().with_session_id(connection_id);
-    unwrap_begin(
-        dispatch(
-            RequestBody::TxnBegin(TxnBeginRequest {
-                txn_id,
-                timeout_seconds,
-                act_as: None,
-            }),
-            caller,
-            &fix.ctx,
-        )
-        .await
-        .unwrap(),
-    )
-}
-
-/// Buffer one ENCODE inside `txn` as the connection that opened it.
-/// The connection-ownership check rejects an in-txn op issued by any
-/// other connection, so a session-bound txn's writes must ride the same
-/// session id.
-async fn encode_on(
-    fix: &Fixture,
-    rid: [u8; 16],
-    text: &str,
-    txn: [u8; 16],
-    connection_id: [u8; 16],
-) -> u128 {
-    match single_body(
-        dispatch(
-            RequestBody::Encode(encode_req(rid, text, Some(txn))),
-            brain_ops::RequestCaller::for_tests().with_session_id(connection_id),
-            &fix.ctx,
-        )
-        .await
-        .unwrap(),
-    ) {
-        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-        other => panic!("expected Encode, got {other:?}"),
-    }
-}
-
-/// Commit `txn` as the connection that opened it.
-async fn commit_on(fix: &Fixture, txn: [u8; 16], connection_id: [u8; 16]) -> TxnCommitResponse {
-    unwrap_commit(
-        dispatch(
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
-            brain_ops::RequestCaller::for_tests().with_session_id(connection_id),
-            &fix.ctx,
-        )
-        .await
-        .unwrap(),
-    )
-}
-
-#[test]
-fn session_drop_aborts_open_txns() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let session = [0xAA; 16];
-        let txn = [200; 16];
-        let _ = begin_with_connection(&fix, txn, 30, session).await;
-        // Buffer some work — these must NOT land after the sweep.
-        let _ = encode_on(&fix, [201; 16], "draft-1", txn, session).await;
-        let _ = encode_on(&fix, [202; 16], "draft-2", txn, session).await;
-
-        // Simulate the connection drop hook: connection layer fans
-        // `abort_orphaned_for_connection` to every shard. Here we hit
-        // the single shard directly.
-        let aborted = fix.ctx.txn_store.abort_orphaned_for_connection(session);
-        assert_eq!(aborted, vec![txn], "exactly the dropped session's txn");
-
-        // Subsequent ops on the txn (from the owning session) must see
-        // it as Expired (the post-sweep state is Aborted, validate_active
-        // returns TxnExpired for any non-Active state).
-        let err = dispatch(
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
-            brain_ops::RequestCaller::for_tests().with_session_id(session),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, OpError::TxnExpired), "got {err:?}");
-
-        // And the buffered drafts are gone — a fresh recall over
-        // committed state finds nothing.
-        let mut req = recall_req("draft", 5, None);
-        req.include_text = true;
-        let recall = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            recall.memories.is_empty(),
-            "buffered encodes leaked into committed state: {:?}",
-            recall.memories
-        );
-    })
-}
-
-#[test]
-fn session_drop_does_not_affect_other_sessions() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        let session_a = [0xAA; 16];
-        let session_b = [0xBB; 16];
-        let txn_a = [210; 16];
-        let txn_b = [211; 16];
-        let _ = begin_with_connection(&fix, txn_a, 30, session_a).await;
-        let _ = begin_with_connection(&fix, txn_b, 30, session_b).await;
-        let _ = encode_on(&fix, [212; 16], "from-b", txn_b, session_b).await;
-
-        // Drop session A. Session B's txn must keep working.
-        let aborted = fix.ctx.txn_store.abort_orphaned_for_connection(session_a);
-        assert_eq!(aborted, vec![txn_a]);
-
-        // Session B can commit. Its encode must land.
-        let resp = commit_on(&fix, txn_b, session_b).await;
-        assert_eq!(resp.operations_applied, 1);
-        // Committed to redb — index it lexically so the non-txn recall
-        // surfaces it.
-        fix.reindex_lexical();
-
-        let mut req = recall_req("from-b", 5, None);
-        req.include_text = true;
-        let recall = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(
-            recall.memories.len(),
-            1,
-            "session B's committed encode should be visible"
-        );
-    })
-}
-
-#[test]
-fn reconnect_after_drop_sees_clean_state() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let session_1 = [0xAA; 16];
-        let session_2 = [0xCC; 16];
-        let old_txn = [220; 16];
-        let _ = begin_with_connection(&fix, old_txn, 30, session_1).await;
-        let _ = encode_on(&fix, [221; 16], "lost-draft", old_txn, session_1).await;
-
-        // Original connection dies.
-        let aborted = fix.ctx.txn_store.abort_orphaned_for_connection(session_1);
-        assert_eq!(aborted, vec![old_txn]);
-
-        // Client reconnects with a brand-new session + a brand-new
-        // txn id. The fresh begin must succeed and operate on a
-        // clean buffer — the previous draft must not leak through.
-        let new_txn = [222; 16];
-        let _ = begin_with_connection(&fix, new_txn, 30, session_2).await;
-        let _ = encode_on(&fix, [223; 16], "fresh-draft", new_txn, session_2).await;
-
-        // Recall inside the new txn sees only its own pending encode,
-        // not the dropped one.
-        let mut req = recall_req("draft", 5, Some(new_txn));
-        req.include_text = true;
-        let recall = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests().with_session_id(session_2),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let texts: Vec<&str> = recall.memories.iter().map(|h| h.text.as_str()).collect();
-        assert!(
-            texts.iter().any(|t| t.contains("fresh-draft")),
-            "new-session recall must see its own pending encode: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|t| t.contains("lost-draft")),
-            "dropped-session buffer must NOT leak into new session: {texts:?}"
-        );
-
-        // Commit the new session's txn — the encode lands cleanly.
-        let resp = commit_on(&fix, new_txn, session_2).await;
-        assert_eq!(resp.operations_applied, 1);
-    })
-}
-
-#[test]
-fn auto_abort_sweep_is_noop_for_zero_session_id() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let txn = [230; 16];
-        // Default begin() uses the anonymous caller, which carries
-        // connection_id == [0; 16]. The sweep must not touch such entries
-        // — otherwise in-process embedded callers (tests, harnesses)
-        // would wipe their own txns by accident.
-        let _ = begin(&fix, txn, 30).await;
-        let _ = encode(&fix, [231; 16], "still-here", Some(txn)).await;
-
-        let aborted = fix.ctx.txn_store.abort_orphaned_for_connection([0u8; 16]);
-        assert!(aborted.is_empty(), "zero connection_id must be a no-op");
-
-        // Txn is still committable.
-        let resp = commit(&fix, txn).await;
-        assert_eq!(resp.operations_applied, 1);
-    })
-}
-
-// =============================================================================
-// Per-transaction op cap (MAX_TXN_OPS = 1000)
-// =============================================================================
-//
-// The cap is enforced two ways: append-time (so the 1001st buffered op
-// fails fast) and commit-time (defense-in-depth for buffer mutations
-// that slip past the append guard). The append-time check sits AFTER
-// the intra-txn replay cache so an idempotent re-submit at the cap
-// boundary still replays.
-
-/// `i`-th request_id within these tests. Disambiguates the per-op
-/// idempotency hash so each buffered op hits a fresh buffer slot.
-fn rid(prefix: u8, i: u32) -> [u8; 16] {
-    let mut id = [prefix; 16];
-    id[12..16].copy_from_slice(&i.to_be_bytes());
-    id
-}
-
-/// Buffer one ENCODE inside `txn`, returning the dispatch result so
-/// callers can assert on success/failure. Each call grows the buffer
-/// by exactly one (the encoder mints a fresh `MemoryId` per call).
-async fn buffer_encode(fix: &Fixture, txn: [u8; 16], i: u32) -> Result<EncodeResponse, OpError> {
-    let text = format!("cap-fill-{i}");
-    dispatch(
-        RequestBody::Encode(encode_req(rid(0xE0, i), &text, Some(txn))),
-        brain_ops::RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .map(|r| match single_body(r) {
-        ResponseBody::Encode(e) => e,
-        other => panic!("expected Encode, got {other:?}"),
     })
 }
 
@@ -1178,15 +488,15 @@ fn txn_at_exactly_1000_commits_fine() {
     // Boundary test: a buffer filled to exactly MAX_TXN_OPS must still
     // commit. The 1001st op is what fails — not the 1000th.
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [160; 16];
-        let _ = begin(&fix, txn, 300).await; // generous timeout
+        fix.begin(txn, 300, CONN_A); // generous timeout
         for i in 0..1000u32 {
             buffer_encode(&fix, txn, i)
                 .await
                 .unwrap_or_else(|e| panic!("encode #{i} failed: {e:?}"));
         }
-        let c = commit(&fix, txn).await;
+        let c = fix.finish(txn, CONN_A);
         assert_eq!(
             c.operations_applied, 1000,
             "exactly-MAX_TXN_OPS commit must apply all ops"
@@ -1201,9 +511,9 @@ fn txn_rejects_op_beyond_1000_cap() {
     // rather than burning thousands of doomed ops only to be rejected
     // at TXN_COMMIT.
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [161; 16];
-        let _ = begin(&fix, txn, 300).await;
+        fix.begin(txn, 300, CONN_A);
         for i in 0..1000u32 {
             buffer_encode(&fix, txn, i)
                 .await
@@ -1226,9 +536,14 @@ fn txn_rejects_op_beyond_1000_cap() {
         let err = buffer_encode(&fix, txn, 1001).await.unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::TransactionTooLarge);
 
+        let err = dispatch_forget(&fix, forget_req(u128::MAX, [222; 16], Some(txn)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TransactionTooLarge);
+
         // The buffer is intact at exactly 1000 — commit must succeed.
         // (Append-time rejection MUST NOT corrupt the buffer.)
-        let c = commit(&fix, txn).await;
+        let c = fix.finish(txn, CONN_A);
         assert_eq!(c.operations_applied, 1000);
     })
 }
@@ -1241,16 +556,16 @@ fn txn_replay_still_works_when_buffer_is_full() {
     // apply. Otherwise an space's automatic retry on a flaky
     // connection would fail the moment it hit the cap.
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [162; 16];
-        let _ = begin(&fix, txn, 300).await;
+        fix.begin(txn, 300, CONN_A);
         let mut first_id: u128 = 0;
         for i in 0..1000u32 {
             let resp = buffer_encode(&fix, txn, i)
                 .await
                 .unwrap_or_else(|e| panic!("encode #{i} failed: {e:?}"));
             if i == 500 {
-                first_id = resp.memory_id;
+                first_id = resp;
             }
         }
         // Re-submit op #500 — same request_id, same params — should
@@ -1260,136 +575,226 @@ fn txn_replay_still_works_when_buffer_is_full() {
             .await
             .expect("idempotent replay at-cap must succeed");
         assert_eq!(
-            replay.memory_id, first_id,
+            replay, first_id,
             "replayed encode must return the cached memory id"
         );
         // Commit still works.
-        let c = commit(&fix, txn).await;
+        let c = fix.finish(txn, CONN_A);
         assert_eq!(c.operations_applied, 1000);
     })
 }
 
-// =============================================================================
-// Connection ownership (isolation between distinct wire connections)
-// =============================================================================
-//
-// A txn is owned by the connection that opened it. Only that connection
-// may read its pending writes, buffer into it, or commit/abort it. A
-// different connection that knows (or guesses) the `txn_id` must be
-// turned away as `TxnNotFound` — never served the uncommitted writes,
-// never allowed to mutate or finalize the txn.
-
-/// A test caller bound to a specific wire-level session id.
-fn caller_on(connection_id: [u8; 16]) -> brain_ops::RequestCaller {
-    brain_ops::RequestCaller::for_tests().with_session_id(connection_id)
+#[test]
+fn txn_idle_cutoff_is_independent_of_wall_clock() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn = [203; 16];
+        fix.begin(txn, 1, CONN_A);
+        fix.clock.set_unix(u64::MAX);
+        fix.clock.advance(Duration::from_nanos(999_999_999));
+        fix.encode(txn, [204; 16], "refresh", 204, CONN_A)
+            .await
+            .unwrap();
+        fix.clock.set_unix(0);
+        fix.clock.advance(Duration::from_nanos(999_999_999));
+        fix.encode(txn, [205; 16], "refresh again", 205, CONN_A)
+            .await
+            .unwrap();
+        fix.clock.set_unix(u64::MAX);
+        fix.clock.advance(Duration::from_secs(1));
+        let err = fix
+            .claim(txn, CONN_A)
+            .err()
+            .expect("commit must be refused");
+        assert!(matches!(err, OpError::TxnExpired));
+        fix.clock.advance(Duration::from_nanos(29_999_999_999));
+        assert!(matches!(fix.claim(txn, CONN_A), Err(OpError::TxnExpired)));
+        fix.clock.advance(Duration::from_nanos(1));
+        assert!(matches!(fix.claim(txn, CONN_A), Err(OpError::TxnNotFound)));
+    })
 }
 
-const CONN_A: [u8; 16] = [0xAA; 16];
-const CONN_B: [u8; 16] = [0xBB; 16];
-
 #[test]
-fn foreign_connection_cannot_read_pending_writes() {
+fn txn_noop_forget_shares_phase_capacity() {
+    use brain_ops::handlers::txn::MAX_TXN_OPS;
+
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let txn = [170; 16];
+        let fix = Fixture::new();
+        let txn = [204; 16];
+        fix.begin(txn, 60, CONN_A);
+        buffer_encode(&fix, txn, 0).await.unwrap();
 
-        // Connection A opens the txn and buffers a pending encode.
-        let _ = unwrap_begin(
-            dispatch(
-                RequestBody::TxnBegin(TxnBeginRequest {
-                    txn_id: txn,
-                    timeout_seconds: 60,
-                    act_as: None,
-                }),
-                caller_on(CONN_A),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let mid = match single_body(
-            dispatch(
-                RequestBody::Encode(encode_req([171; 16], "a-secret", Some(txn))),
-                caller_on(CONN_A),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        ) {
-            ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-            other => panic!("expected Encode, got {other:?}"),
-        };
-
-        // Connection B, knowing the txn_id, tries an in-txn RECALL.
-        // It must be rejected as TxnNotFound and see none of A's writes.
-        let err = dispatch(
-            RequestBody::Recall(recall_req("a-secret", 10, Some(txn))),
-            caller_on(CONN_B),
-            &fix.ctx,
+        for i in 1..MAX_TXN_OPS {
+            let response = dispatch_forget(&fix, forget_req(u128::MAX, rid(205, i), Some(txn)))
+                .await
+                .unwrap();
+            assert!(response.was_already_forgotten);
+        }
+        let err = dispatch_forget(
+            &fix,
+            forget_req(u128::MAX, rid(205, MAX_TXN_OPS), Some(txn)),
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, OpError::TxnNotFound), "got {err:?}");
-        assert_eq!(err.error_code(), ErrorCode::TxnNotFound);
-
-        // A's own in-txn RECALL still sees its pending write (RYOW).
-        let frame = unwrap_recall(
-            dispatch(
-                RequestBody::Recall(recall_req("a-secret", 10, Some(txn))),
-                caller_on(CONN_A),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        assert!(matches!(
+            err,
+            OpError::TransactionTooLarge {
+                ops: MAX_TXN_OPS,
+                cap: MAX_TXN_OPS
+            }
+        ));
         assert!(
-            frame.memories.iter().any(|r| r.memory_id == mid),
-            "owning connection must still see its pending write; got {:?}",
-            frame.memories
+            dispatch_forget(&fix, forget_req(u128::MAX, rid(205, 1), Some(txn)))
+                .await
+                .unwrap()
+                .was_already_forgotten
         );
+        assert_eq!(fix.finish(txn, CONN_A).operations_applied, 1);
+    })
+}
+
+#[test]
+fn txn_forget_replays_reply_with_buffered_link_count() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let source = fix.seed("edge source");
+        let target = fix.seed("edge target");
+        let txn = [223; 16];
+        fix.begin(txn, 60, CONN_A);
+        fix.send(link_req(
+            source,
+            target,
+            EdgeKindWire::Caused,
+            1.0,
+            [224; 16],
+            Some(txn),
+        ))
+        .await
+        .unwrap();
+
+        let request_id = [225; 16];
+        let first = dispatch_forget(&fix, forget_req(target, request_id, Some(txn)))
+            .await
+            .unwrap();
+        assert_eq!(first.memory_id, target);
+        assert!(!first.was_already_forgotten);
+        assert_eq!(first.edges_removed, 1);
+
+        let replay = dispatch_forget(&fix, forget_req(target, request_id, Some(txn)))
+            .await
+            .unwrap();
+        assert_eq!(
+            ResponseBody::Forget(first).encode(),
+            ResponseBody::Forget(replay).encode()
+        );
+
+        let mut changed = forget_req(target, request_id, Some(txn));
+        let RequestBody::Forget(body) = &mut changed.1 else {
+            unreachable!("forget_req builds FORGET");
+        };
+        body.mode = ForgetMode::Hard;
+        let err = dispatch_forget(&fix, changed).await.unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::Conflict);
+        assert_eq!(fix.abort(txn, CONN_A).unwrap().operations_discarded, 2);
+    })
+}
+
+#[test]
+fn txn_dispatch_replay_retention_uses_monotonic_cutoff() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let committed_id = [201; 16];
+        let aborted_id = [202; 16];
+        let begun = fix.begin(committed_id, 1, CONN_A);
+        assert_eq!(begun.started_at_unix_nanos, fix.clock.unix_nanos());
+        fix.clock.set_unix(0);
+        fix.clock.advance(Duration::from_nanos(999_999_999));
+        let committed = fix.finish(committed_id, CONN_A);
+        assert_eq!(committed.committed_at_unix_nanos, 0);
+        fix.begin(aborted_id, 1, CONN_A);
+        let aborted = fix.abort(aborted_id, CONN_A).unwrap();
+        fix.clock.set_unix(u64::MAX);
+        fix.clock.advance(Duration::from_nanos(29_999_999_999));
+        let replay = fix.finish(committed_id, CONN_A);
+        assert_eq!(
+            replay.committed_at_unix_nanos,
+            committed.committed_at_unix_nanos
+        );
+        assert_eq!(replay.operations_applied, committed.operations_applied);
+        assert_eq!(
+            fix.abort(aborted_id, CONN_A).unwrap().operations_discarded,
+            aborted.operations_discarded
+        );
+        fix.clock.set_unix(1);
+        fix.clock.advance(Duration::from_nanos(1));
+        assert!(matches!(
+            fix.claim(committed_id, CONN_A),
+            Err(OpError::TxnNotFound)
+        ));
+        assert!(matches!(
+            fix.abort(aborted_id, CONN_A),
+            Err(OpError::TxnNotFound)
+        ));
+    })
+}
+
+#[test]
+fn txn_forget_counts_buffered_links_and_excludes_unlinks() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let a = fix.seed("edge source");
+        let b = fix.seed("edge target");
+        fix.published
+            .seed_link(fix.space, a.into(), b.into(), brain_core::EdgeKind::Caused);
+
+        let txn = [209; 16];
+        fix.begin(txn, 60, CONN_A);
+        let outcome = fix
+            .send(unlink_req(a, b, EdgeKindWire::Caused, [210; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(unwrap_unlink(outcome).removed);
+        let response = dispatch_forget(&fix, forget_req(b, [211; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 0);
+        fix.abort(txn, CONN_A).unwrap();
+
+        let txn = [212; 16];
+        fix.begin(txn, 60, CONN_A);
+        for (request_id, kind) in [
+            ([213; 16], EdgeKindWire::Caused),
+            ([214; 16], EdgeKindWire::Supports),
+            ([215; 16], EdgeKindWire::Supports),
+        ] {
+            fix.send(link_req(a, b, kind, 1.0, request_id, Some(txn)))
+                .await
+                .unwrap();
+        }
+        let response = dispatch_forget(&fix, forget_req(b, [216; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 2);
     })
 }
 
 #[test]
 fn foreign_connection_cannot_write_into_txn() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [172; 16];
-        let _ = dispatch(
-            RequestBody::TxnBegin(TxnBeginRequest {
-                txn_id: txn,
-                timeout_seconds: 60,
-                act_as: None,
-            }),
-            caller_on(CONN_A),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
+        fix.begin(txn, 60, CONN_A);
 
-        // B tries to inject a write into A's txn.
-        let err = dispatch(
-            RequestBody::Encode(encode_req([173; 16], "b-injected", Some(txn))),
-            caller_on(CONN_B),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, OpError::TxnNotFound), "got {err:?}");
-
-        // A commits — the buffer must be empty (B's injection never
-        // landed).
-        let c = unwrap_commit(
-            dispatch(
-                RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
-                caller_on(CONN_A),
-                &fix.ctx,
-            )
+        let err = fix
+            .encode(txn, [173; 16], "b-injected", 1, CONN_B)
             .await
-            .unwrap(),
-        );
+            .unwrap_err();
+        assert!(matches!(err, OpError::TxnNotFound), "got {err:?}");
         assert_eq!(
-            c.operations_applied, 0,
+            fix.finish(txn, CONN_A).operations_applied,
+            0,
             "foreign write must not enter the txn buffer"
         );
     })
@@ -1398,63 +803,381 @@ fn foreign_connection_cannot_write_into_txn() {
 #[test]
 fn foreign_connection_cannot_commit_or_abort_txn() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
+        let fix = Fixture::new();
         let txn = [174; 16];
-        let _ = dispatch(
-            RequestBody::TxnBegin(TxnBeginRequest {
-                txn_id: txn,
-                timeout_seconds: 60,
-                act_as: None,
-            }),
-            caller_on(CONN_A),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-        let _ = dispatch(
-            RequestBody::Encode(encode_req([175; 16], "a-pending", Some(txn))),
-            caller_on(CONN_A),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
+        fix.begin(txn, 60, CONN_A);
+        fix.encode(txn, [175; 16], "a-pending", 1, CONN_A)
+            .await
+            .unwrap();
 
-        // B cannot commit A's txn.
-        let commit_err = dispatch(
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
-            caller_on(CONN_B),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let commit_err = fix
+            .claim(txn, CONN_B)
+            .err()
+            .expect("commit must be refused");
         assert!(
             matches!(commit_err, OpError::TxnNotFound),
             "got {commit_err:?}"
         );
-
-        // B cannot abort A's txn.
-        let abort_err = dispatch(
-            RequestBody::TxnAbort(TxnAbortRequest { txn_id: txn }),
-            caller_on(CONN_B),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let abort_err = fix.abort(txn, CONN_B).unwrap_err();
         assert!(
             matches!(abort_err, OpError::TxnNotFound),
             "got {abort_err:?}"
         );
+        assert_eq!(fix.finish(txn, CONN_A).operations_applied, 1);
+    })
+}
 
-        // A's own commit still works and applies its buffered op.
-        let c = unwrap_commit(
-            dispatch(
-                RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }),
-                caller_on(CONN_A),
-                &fix.ctx,
-            )
+#[test]
+fn auto_abort_sweep_is_noop_for_zero_session_id() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn = [230; 16];
+        let no_session = [0; 16];
+        fix.begin(txn, 30, no_session);
+        fix.encode(txn, [231; 16], "still-here", 1, no_session)
             .await
-            .unwrap(),
+            .unwrap();
+        let aborted = fix.store.abort_orphaned_for_connection(no_session);
+        assert!(aborted.is_empty(), "zero connection_id must be a no-op");
+        assert_eq!(fix.finish(txn, no_session).operations_applied, 1);
+    })
+}
+
+#[test]
+fn phantom_link_refusal_preserves_buffered_encode() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn = [40; 16];
+        fix.begin(txn, 60, CONN_A);
+        let mid = fix.encode(txn, [41; 16], "alpha", 1, CONN_A).await.unwrap();
+        let phantom = MemoryId::pack(fix.published.namespace().raw(), 999, 1);
+        let err = fix
+            .send(link_req(
+                mid,
+                phantom.into(),
+                EdgeKindWire::Caused,
+                1.0,
+                [42; 16],
+                Some(txn),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpError::NotFound { .. }));
+        assert_eq!(fix.finish(txn, CONN_A).operations_applied, 1);
+    })
+}
+
+#[test]
+fn session_drop_aborts_open_txns() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn = [200; 16];
+        fix.begin(txn, 30, CONN_A);
+        let first = fix
+            .encode(txn, [201; 16], "draft-1", 1, CONN_A)
+            .await
+            .unwrap();
+        let second = fix
+            .encode(txn, [202; 16], "draft-2", 2, CONN_A)
+            .await
+            .unwrap();
+        assert_eq!(fix.store.abort_orphaned_for_connection(CONN_A), vec![txn]);
+        let err = fix
+            .claim(txn, CONN_A)
+            .err()
+            .expect("dropped session cannot commit");
+        assert!(matches!(err, OpError::TxnExpired), "got {err:?}");
+        for id in [first, second] {
+            assert!(fix
+                .published
+                .read(fix.space)
+                .memory_get(id.into())
+                .unwrap()
+                .is_none());
+        }
+    })
+}
+
+#[test]
+fn session_drop_does_not_affect_other_sessions() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn_a = [210; 16];
+        let txn_b = [211; 16];
+        fix.begin(txn_a, 30, CONN_A);
+        fix.begin(txn_b, 30, CONN_B);
+        fix.encode(txn_b, [212; 16], "from-b", 1, CONN_B)
+            .await
+            .unwrap();
+        assert_eq!(fix.store.abort_orphaned_for_connection(CONN_A), vec![txn_a]);
+        assert_eq!(fix.finish(txn_b, CONN_B).operations_applied, 1);
+    })
+}
+
+#[test]
+fn reconnect_after_drop_sees_clean_state() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let old_txn = [220; 16];
+        fix.begin(old_txn, 30, CONN_A);
+        fix.encode(old_txn, [221; 16], "lost-draft", 1, CONN_A)
+            .await
+            .unwrap();
+        assert_eq!(
+            fix.store.abort_orphaned_for_connection(CONN_A),
+            vec![old_txn]
         );
-        assert_eq!(c.operations_applied, 1);
+        let new_txn = [222; 16];
+        fix.begin(new_txn, 30, CONN_B);
+        fix.encode(new_txn, [223; 16], "fresh-draft", 2, CONN_B)
+            .await
+            .unwrap();
+        let authority = fix.authority(&fix.caller(CONN_B));
+        fix.store
+            .with_scoped_buffer(new_txn, &authority, |buffer| {
+                let operations = buffer.ordered_operations()?;
+                let texts: Vec<_> = operations
+                    .iter()
+                    .filter_map(|operation| match operation {
+                        brain_ops::handlers::txn::TxnBufferOperation::Encode(encode) => {
+                            Some(encode.text.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(texts.contains(&"fresh-draft"));
+                assert!(!texts.contains(&"lost-draft"));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fix.finish(new_txn, CONN_B).operations_applied, 1);
+    })
+}
+
+#[test]
+fn txn_forget_edge_count_follows_buffer_order() {
+    run_in_glommio(|| async {
+        // A symmetric edge is two directed rows; the last LINK or UNLINK of an edge decides it.
+        for (case, kind, seed, expect_forget, expect_edge) in [
+            (
+                "reverse unlink",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(0),
+                false,
+            ),
+            (
+                "reverse relink",
+                EdgeKindWire::SimilarTo,
+                true,
+                Some(2),
+                true,
+            ),
+            (
+                "reverse relink without forget",
+                EdgeKindWire::SimilarTo,
+                true,
+                None,
+                true,
+            ),
+            ("directed relink", EdgeKindWire::Caused, true, Some(1), true),
+            (
+                "link without unlink",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(2),
+                true,
+            ),
+            (
+                "unlink before first link",
+                EdgeKindWire::SimilarTo,
+                false,
+                Some(2),
+                true,
+            ),
+        ] {
+            let fix = Fixture::new();
+            let a = fix.seed("edge source");
+            let b = fix.seed("edge target");
+            let txn = [3; 16];
+            let send = |body| fix.send(body);
+            let link = |from, to, id, txn| link_req(from, to, kind, 1.0, [id; 16], txn);
+            let unlink = |from, to, id| unlink_req(from, to, kind, [id; 16], Some(txn));
+
+            if seed {
+                fix.published
+                    .seed_link(fix.space, a.into(), b.into(), kind.into());
+            }
+            fix.begin(txn, 60, CONN_A);
+            match case {
+                "reverse unlink" => {
+                    send(link(a, b, 5, Some(txn))).await.unwrap();
+                    assert!(unwrap_unlink(send(unlink(b, a, 6)).await.unwrap()).removed);
+                }
+                "link without unlink" => {
+                    send(link(a, b, 5, Some(txn))).await.unwrap();
+                }
+                _ => {
+                    assert_eq!(
+                        unwrap_unlink(send(unlink(a, b, 6)).await.unwrap()).removed,
+                        seed,
+                        "{case}"
+                    );
+                    let (from, to) = if brain_core::EdgeKind::from(kind).is_symmetric() {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    send(link(from, to, 5, Some(txn))).await.unwrap();
+                }
+            }
+
+            if let Some(count) = expect_forget {
+                let first = dispatch_forget(&fix, forget_req(a, [7; 16], Some(txn)))
+                    .await
+                    .unwrap();
+                assert!(!first.was_already_forgotten, "{case}");
+                assert_eq!(first.edges_removed, count, "{case}");
+                let retry = dispatch_forget(&fix, forget_req(a, [7; 16], Some(txn)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ResponseBody::Forget(first).encode(),
+                    ResponseBody::Forget(retry).encode(),
+                    "{case}"
+                );
+            }
+            let authority = fix.authority(&fix.caller(CONN_A));
+            fix.store
+                .with_scoped_buffer(txn, &authority, |buffer| {
+                    let symmetric = brain_core::EdgeKind::from(kind).is_symmetric();
+                    let links = buffer.linked_edges_at(a.into());
+                    for (from, to) in [(a, b), (b, a)] {
+                        assert_eq!(
+                            links.contains(&(from.into(), kind.into(), to.into())),
+                            expect_edge && (symmetric || (from, to) == (a, b)),
+                            "{case}: {from} -> {to}"
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    })
+}
+
+#[test]
+fn txn_forget_counts_buffered_inline_edges() {
+    use brain_ops::handlers::txn::{BufferedEdgeSpec, BufferedEncode};
+
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let target = fix.seed("inline edge target");
+        let txn = [218; 16];
+        fix.begin(txn, 60, CONN_A);
+        let caller = fix.caller(CONN_A);
+        let authority = fix.authority(&caller);
+        let prepared = fix
+            .prepare_encode(txn, [219; 16], "inline edge source", &caller, &authority)
+            .unwrap();
+        let vector = prepared.embed().await.unwrap();
+        let source = MemoryId::pack(fix.published.namespace().raw(), 2, 1);
+        let buffered = prepared
+            .into_buffered_encode(source, vector, fix.clock.unix_nanos())
+            .unwrap();
+        fix.store
+            .admit_scoped_encode(
+                txn,
+                &authority,
+                BufferedEncode {
+                    edges: vec![BufferedEdgeSpec {
+                        target: target.into(),
+                        kind: brain_core::EdgeKind::Caused,
+                        weight: 1.0,
+                    }],
+                    ..buffered
+                },
+            )
+            .unwrap();
+
+        let response = dispatch_forget(&fix, forget_req(source.into(), [220; 16], Some(txn)))
+            .await
+            .unwrap();
+        assert!(!response.was_already_forgotten);
+        assert_eq!(response.edges_removed, 1);
+    })
+}
+
+#[test]
+fn txn_noop_forget_replays_and_conflicts() {
+    use brain_metadata::{MetadataDb, SpaceMemoryState, SpacePlacements};
+    use brain_storage::{wal::payload, SpaceGenerationPaths};
+    use std::num::NonZeroU64;
+
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let forgotten = fix.seed("forgotten");
+        {
+            let namespace = fix.published.namespace();
+            let stores = &fix.published.context().executor.stores;
+            let locator = stores.catalog().lookup(namespace).unwrap();
+            let tenant = stores.get(namespace).unwrap();
+            let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+                .unwrap()
+                .lookup(fix.space)
+                .unwrap()
+                .unwrap();
+            let root = stores.shared().path().parent().unwrap();
+            let paths =
+                SpaceGenerationPaths::new(root, &locator, placement.intent().identity()).unwrap();
+            let records = MetadataDb::open(paths.records()).unwrap();
+            let write = records.write_txn().unwrap();
+            let previous = records
+                .forget_memory_in_txn(
+                    &write,
+                    1,
+                    fix.clock.unix_nanos(),
+                    &payload::ForgetPayload {
+                        memory_id: forgotten.into(),
+                        request_id: brain_core::RequestId::from([201; 16]),
+                        space_id: fix.space,
+                        namespace_id: namespace,
+                        mode: payload::ForgetMode::Soft,
+                        reason: payload::ForgetReason::ClientRequest,
+                    },
+                )
+                .unwrap();
+            assert_eq!(previous, SpaceMemoryState::Active);
+            write.commit().unwrap();
+        }
+        let txn = [202; 16];
+        fix.begin(txn, 60, CONN_A);
+
+        for (i, memory_id) in [forgotten, u128::MAX].into_iter().enumerate() {
+            let request_id = rid(203, i as u32);
+            let first = dispatch_forget(&fix, forget_req(memory_id, request_id, Some(txn)))
+                .await
+                .unwrap();
+            assert_eq!(first.memory_id, memory_id);
+            assert!(first.was_already_forgotten);
+            assert_eq!(first.edges_removed, 0);
+            let replay = dispatch_forget(&fix, forget_req(memory_id, request_id, Some(txn)))
+                .await
+                .unwrap();
+            assert_eq!(
+                ResponseBody::Forget(first).encode(),
+                ResponseBody::Forget(replay).encode()
+            );
+            let mut changed = forget_req(memory_id, request_id, Some(txn));
+            let RequestBody::Forget(body) = &mut changed.1 else {
+                unreachable!("forget_req builds FORGET");
+            };
+            body.mode = ForgetMode::Hard;
+            let err = dispatch_forget(&fix, changed).await.unwrap_err();
+            // Network dispatch maps this conflict to IdempotencyConflict.
+            assert_eq!(err.error_code(), ErrorCode::Conflict);
+        }
+
+        assert_eq!(fix.abort(txn, CONN_A).unwrap().operations_discarded, 0);
     })
 }

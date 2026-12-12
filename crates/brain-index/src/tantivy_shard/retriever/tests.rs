@@ -11,31 +11,117 @@ use super::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
     RankedItemId, TantivyLexicalRetriever,
 };
-use crate::tantivy_shard::{LexicalScope, TantivyShard};
+use crate::tantivy_shard::{LexicalDirs, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical};
 
-/// Build a fresh TantivyShard + retriever pair backed by a tempdir.
-fn fresh() -> (TempDir, Arc<TantivyShard>, TantivyLexicalRetriever) {
-    let dir = TempDir::new().expect("tempdir");
-    let startup = TantivyShard::open(dir.path()).expect("open");
-    let shard = startup.shard;
-    let retriever = TantivyLexicalRetriever::new(shard.clone()).expect("retriever");
-    (dir, shard, retriever)
+/// Resolves each space's index directories under one root.
+///
+/// The leaf names are this resolver's own choice: the engine's directory names
+/// belong to the storage layout, which sits below this crate, and no test here
+/// may spell them.
+#[derive(Debug)]
+struct TestDirs {
+    root: std::path::PathBuf,
 }
 
+impl LexicalDirs for TestDirs {
+    fn dir(
+        &self,
+        space: SpaceAddress,
+        scope: LexicalScope,
+    ) -> Result<std::path::PathBuf, crate::tantivy_shard::LexicalOpenError> {
+        let leaf = match scope {
+            LexicalScope::MemoryText => "memory-text",
+            LexicalScope::StatementText => "statement-text",
+        };
+        Ok(self
+            .root
+            .join(space.namespace().raw().to_string())
+            .join(space.space().0.to_string())
+            .join(leaf))
+    }
+}
+
+/// The namespace these tests read and write.
+const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
+fn ns(raw: u32) -> brain_core::NamespaceId {
+    brain_core::NamespaceId::from(raw)
+}
+
+/// The space most tests read and write.
+fn home() -> SpaceId {
+    SpaceId::from([1u8; 16])
+}
+
+fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
+    Arc::new(LexicalIndexes::new(
+        Arc::new(TestDirs {
+            root: root.to_path_buf(),
+        }),
+        crate::tantivy_shard::DEFAULT_RESIDENT_SPACES,
+        crate::tantivy_shard::WriterPermits::new(crate::tantivy_shard::DEFAULT_WRITER_PERMITS),
+    ))
+}
+
+/// Build the home space's open indexes plus a retriever over the registry that
+/// holds them. The retriever resolves `(NS, home())` through the same
+/// registry, so a document written through the returned handles is the
+/// document the retriever reads.
+fn fresh() -> (TempDir, Arc<SpaceLexical>, TantivyLexicalRetriever) {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = registry(dir.path());
+    let lexical = indexes
+        .get(SpaceAddress::new(NS, home()))
+        .expect("open space indexes");
+    let retriever = TantivyLexicalRetriever::new(indexes);
+    (dir, lexical, retriever)
+}
+
+/// A registry and a retriever over it, for tests that write several spaces.
+fn fresh_registry() -> (TempDir, Arc<LexicalIndexes>, TantivyLexicalRetriever) {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = registry(dir.path());
+    let retriever = TantivyLexicalRetriever::new(indexes.clone());
+    (dir, indexes, retriever)
+}
+
+/// One space of `NS`, opened through `indexes`.
+fn space_of(indexes: &LexicalIndexes, space: SpaceId) -> Arc<SpaceLexical> {
+    indexes
+        .get(SpaceAddress::new(NS, space))
+        .expect("open space indexes")
+}
+
+/// Index a memory carrying no session — session `0`, which is what the write
+/// path stamps when the caller named none.
 fn write_memory(
-    shard: &TantivyShard,
+    shard: &SpaceLexical,
     id: MemoryId,
     text: &str,
-    space: SpaceId,
     kind: MemoryKind,
     created_at_ms: u64,
+) {
+    write_memory_in_session(shard, id, text, kind, created_at_ms, 0);
+}
+
+/// Index a memory into one session. The production indexer stamps `session` on
+/// every memory document, so the filter's term lookup finds the default
+/// session's documents under session `0` and not under "field absent".
+#[allow(clippy::too_many_arguments)]
+fn write_memory_in_session(
+    shard: &SpaceLexical,
+    id: MemoryId,
+    text: &str,
+    kind: MemoryKind,
+    created_at_ms: u64,
+    session: u64,
 ) {
     let schema = shard.memory_text.index.schema();
     let id_field = schema.get_field("memory_id").unwrap();
     let text_field = schema.get_field("text").unwrap();
-    let space_field = schema.get_field("space_id").unwrap();
     let kind_field = schema.get_field("kind").unwrap();
     let created_field = schema.get_field("created_at").unwrap();
+    let session_field = schema.get_field("session").unwrap();
 
     let mut writer = shard
         .memory_text
@@ -45,8 +131,6 @@ fn write_memory(
     let mut doc = TantivyDocument::default();
     doc.add_bytes(id_field, &id.raw().to_be_bytes());
     doc.add_text(text_field, text);
-    let a: [u8; 16] = space.into();
-    doc.add_bytes(space_field, &a);
     doc.add_u64(
         kind_field,
         match kind {
@@ -56,6 +140,7 @@ fn write_memory(
         },
     );
     doc.add_u64(created_field, created_at_ms);
+    doc.add_u64(session_field, session);
     writer.add_document(doc).expect("add doc");
     writer.commit().expect("commit");
     // Mirror the production indexer: a commit advances the handle's commit
@@ -69,7 +154,7 @@ fn write_memory(
 // the test sites.
 #[allow(clippy::too_many_arguments)]
 fn write_statement(
-    shard: &TantivyShard,
+    shard: &SpaceLexical,
     id: StatementId,
     subject_name: &str,
     predicate_name: &str,
@@ -79,9 +164,8 @@ fn write_statement(
     confidence: f32,
     extracted_at_ms: u64,
 ) {
-    write_statement_in(
+    write_statement_in_session(
         shard,
-        [0u8; 16],
         id,
         subject_name,
         predicate_name,
@@ -90,13 +174,13 @@ fn write_statement(
         kind,
         confidence,
         extracted_at_ms,
+        0,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_statement_in(
-    shard: &TantivyShard,
-    space: [u8; 16],
+fn write_statement_in_session(
+    shard: &SpaceLexical,
     id: StatementId,
     subject_name: &str,
     predicate_name: &str,
@@ -105,6 +189,7 @@ fn write_statement_in(
     kind: StatementKind,
     confidence: f32,
     extracted_at_ms: u64,
+    session: u64,
 ) {
     let schema = shard.statements.index.schema();
     let id_field = schema.get_field("statement_id").unwrap();
@@ -115,7 +200,7 @@ fn write_statement_in(
     let kind_field = schema.get_field("kind").unwrap();
     let bucket_field = schema.get_field("confidence_bucket").unwrap();
     let extracted_field = schema.get_field("extracted_at").unwrap();
-    let space_field = schema.get_field("space_id").unwrap();
+    let session_field = schema.get_field("session").unwrap();
 
     // Mirrors the canonical bucket formula (floor(c*10).clamp(0,10),
     // 0..=10) used by brain-metadata + the brain-ops tantivy writer.
@@ -135,7 +220,7 @@ fn write_statement_in(
     doc.add_u64(kind_field, u64::from(kind.as_u8()));
     doc.add_u64(bucket_field, bucket);
     doc.add_u64(extracted_field, extracted_at_ms);
-    doc.add_bytes(space_field, &space);
+    doc.add_u64(session_field, session);
     writer.add_document(doc).expect("add doc");
     writer.commit().expect("commit");
     // Mirror the production indexer: advance the commit generation so the
@@ -161,13 +246,14 @@ fn terms_query_returns_hits_in_memory_scope() {
         &shard,
         MemoryId::pack(0, 1, 0),
         "the quick brown fox",
-        SpaceId::new(),
         MemoryKind::Episodic,
         0,
     );
 
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("quick"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -186,6 +272,8 @@ fn empty_result_is_ok_not_error() {
     let (_dir, _shard, retriever) = fresh();
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("nonexistent"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -194,10 +282,78 @@ fn empty_result_is_ok_not_error() {
     assert!(result.is_empty());
 }
 
+/// Both scopes of a space that was never written answer empty, and the read
+/// leaves no directory behind for the space.
+#[test]
+fn a_read_of_a_never_written_space_answers_empty_and_creates_nothing() {
+    let (dir, indexes, retriever) = fresh_registry();
+    let unwritten = SpaceId::from([0xC3; 16]);
+    for scope in [LexicalScope::MemoryText, LexicalScope::StatementText] {
+        let result = retriever
+            .retrieve(
+                NS,
+                &[unwritten],
+                &term_query("anything"),
+                scope,
+                &LexicalRetrieverConfig::default(),
+            )
+            .expect("a space with no index answers empty");
+        assert!(result.is_empty());
+    }
+    assert!(!indexes.is_resident(SpaceAddress::new(NS, unwritten)));
+    assert!(
+        !dir.path()
+            .join(NS.raw().to_string())
+            .join(unwritten.0.to_string())
+            .exists(),
+        "a read must not create the space's index directories",
+    );
+}
+
+/// A read of a space whose index directories were erased answers empty and
+/// does not recreate them.
+#[test]
+fn a_read_of_an_erased_space_answers_empty_and_creates_nothing() {
+    let (dir, indexes, retriever) = fresh_registry();
+    let erased = SpaceId::from([0xD4; 16]);
+    write_memory(
+        &space_of(&indexes, erased),
+        MemoryId::pack(0, 1, 0),
+        "erased space text",
+        MemoryKind::Episodic,
+        0,
+    );
+    let read = |retriever: &TantivyLexicalRetriever| {
+        retriever
+            .retrieve(
+                NS,
+                &[erased],
+                &term_query("erased"),
+                LexicalScope::MemoryText,
+                &LexicalRetrieverConfig::default(),
+            )
+            .expect("retrieve")
+    };
+    assert_eq!(read(&retriever).len(), 1);
+
+    let space_dir = dir
+        .path()
+        .join(NS.raw().to_string())
+        .join(erased.0.to_string());
+    indexes.release(SpaceAddress::new(NS, erased));
+    std::fs::remove_dir_all(&space_dir).expect("erase the space's index directories");
+
+    assert!(read(&retriever).is_empty());
+    assert!(!indexes.is_resident(SpaceAddress::new(NS, erased)));
+    assert!(
+        !space_dir.exists(),
+        "a read of an erased space must not recreate its index directories",
+    );
+}
+
 #[test]
 fn ranks_are_dense_and_one_based() {
     let (_dir, shard, retriever) = fresh();
-    let space = SpaceId::new();
     for (slot, text) in [
         (1u64, "alpha alpha alpha alpha"),
         (2u64, "alpha beta gamma"),
@@ -207,7 +363,6 @@ fn ranks_are_dense_and_one_based() {
             &shard,
             MemoryId::pack(0, slot, 0),
             text,
-            space,
             MemoryKind::Episodic,
             slot * 1000,
         );
@@ -215,6 +370,8 @@ fn ranks_are_dense_and_one_based() {
 
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("alpha"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig {
@@ -233,94 +390,73 @@ fn ranks_are_dense_and_one_based() {
     assert!(result[1].score >= result[2].score);
 }
 
+/// A read names its spaces, and only those spaces' indexes are probed: a
+/// sibling space's document is not filtered out of the result, it was never on
+/// the read's path.
 #[test]
-fn space_id_filter_includes_matches() {
-    let (_dir, shard, retriever) = fresh();
-    let a = SpaceId::new();
-    let b = SpaceId::new();
+fn a_read_reaches_only_the_spaces_it_names() {
+    let (_dir, indexes, retriever) = fresh_registry();
+    let a = SpaceId::from([0xA1; 16]);
+    let b = SpaceId::from([0xB2; 16]);
     write_memory(
-        &shard,
+        &space_of(&indexes, a),
         MemoryId::pack(0, 1, 0),
         "common term in a",
-        a,
         MemoryKind::Episodic,
         0,
     );
     write_memory(
-        &shard,
+        &space_of(&indexes, b),
         MemoryId::pack(0, 2, 0),
         "common term in b",
-        b,
         MemoryKind::Episodic,
         0,
     );
 
     let result = retriever
         .retrieve(
-            &LexicalQuery {
-                terms: vec!["common".into()],
-                filters: LexicalFilters {
-                    space_ids: vec![a],
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            NS,
+            &[a],
+            &term_query("common"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
         )
         .expect("retrieve");
 
     assert_eq!(result.len(), 1);
-    if let RankedItemId::Memory(id) = result[0].id {
-        // Subject slot is the only way to disambiguate — we wrote
-        // a → slot 1; assert that.
-        assert_eq!(id.slot(), 1);
-    } else {
-        panic!("expected Memory id");
-    }
+    assert!(matches!(result[0].id, RankedItemId::Memory(id) if id.slot() == 1));
+    assert_eq!(
+        num_docs(&space_of(&indexes, a).memory_text.index),
+        1,
+        "space a's index holds only space a's document",
+    );
 }
 
+/// A read across several spaces merges their hits into one ranked list, and a
+/// space it does not name contributes nothing.
 #[test]
-fn space_ids_filter_or_groups_match_any() {
-    let (_dir, shard, retriever) = fresh();
-    let a1 = SpaceId::new();
-    let a2 = SpaceId::new();
-    let a3 = SpaceId::new();
-    write_memory(
-        &shard,
-        MemoryId::pack(0, 1, 0),
-        "common term one",
-        a1,
-        MemoryKind::Episodic,
-        0,
-    );
-    write_memory(
-        &shard,
-        MemoryId::pack(0, 2, 0),
-        "common term two",
-        a2,
-        MemoryKind::Episodic,
-        0,
-    );
-    write_memory(
-        &shard,
-        MemoryId::pack(0, 3, 0),
-        "common term three",
-        a3,
-        MemoryKind::Episodic,
-        0,
-    );
+fn a_read_across_several_spaces_merges_their_hits() {
+    let (_dir, indexes, retriever) = fresh_registry();
+    let spaces = [
+        SpaceId::from([0xA1; 16]),
+        SpaceId::from([0xA2; 16]),
+        SpaceId::from([0xA3; 16]),
+    ];
+    for (slot, space) in (1u64..).zip(spaces) {
+        write_memory(
+            &space_of(&indexes, space),
+            MemoryId::pack(0, slot, 0),
+            "common term",
+            MemoryKind::Episodic,
+            0,
+        );
+    }
 
     let result = retriever
         .retrieve(
-            &LexicalQuery {
-                terms: vec!["common".into()],
-                filters: LexicalFilters {
-                    space_ids: vec![a1, a2],
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            NS,
+            &spaces[..2],
+            &term_query("common"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig {
                 top_k: 10,
@@ -329,7 +465,6 @@ fn space_ids_filter_or_groups_match_any() {
         )
         .expect("retrieve");
 
-    assert_eq!(result.len(), 2, "OR-group must match a1 or a2 but not a3");
     let slots: std::collections::HashSet<u64> = result
         .iter()
         .map(|item| match item.id {
@@ -337,20 +472,75 @@ fn space_ids_filter_or_groups_match_any() {
             _ => panic!("expected Memory id"),
         })
         .collect();
-    assert!(slots.contains(&1));
-    assert!(slots.contains(&2));
-    assert!(!slots.contains(&3));
+    assert_eq!(slots, [1, 2].into_iter().collect());
+    let ranks: Vec<u32> = result.iter().map(|item| item.rank).collect();
+    assert_eq!(
+        ranks,
+        vec![1, 2],
+        "the merged list is ranked densely from one"
+    );
+}
+
+/// The merged list is cut to `top_k` across every space, not per space, and an
+/// empty space list reads nothing.
+#[test]
+fn a_merged_read_keeps_the_best_top_k_overall() {
+    let (_dir, indexes, retriever) = fresh_registry();
+    let strong = SpaceId::from([0xC1; 16]);
+    let weak = SpaceId::from([0xC2; 16]);
+    write_memory(
+        &space_of(&indexes, strong),
+        MemoryId::pack(0, 1, 0),
+        "ledger ledger ledger",
+        MemoryKind::Episodic,
+        0,
+    );
+    write_memory(
+        &space_of(&indexes, weak),
+        MemoryId::pack(0, 2, 0),
+        "ledger and a great deal of unrelated padding text",
+        MemoryKind::Episodic,
+        0,
+    );
+    let config = LexicalRetrieverConfig {
+        top_k: 1,
+        ..Default::default()
+    };
+    let result = retriever
+        .retrieve(
+            NS,
+            &[weak, strong],
+            &term_query("ledger"),
+            LexicalScope::MemoryText,
+            &config,
+        )
+        .expect("retrieve");
+    assert_eq!(result.len(), 1);
+    assert!(matches!(result[0].id, RankedItemId::Memory(id) if id.slot() == 1));
+
+    let nothing = retriever
+        .retrieve(
+            NS,
+            &[],
+            &term_query("ledger"),
+            LexicalScope::MemoryText,
+            &config,
+        )
+        .expect("retrieve");
+    assert!(nothing.is_empty());
+}
+
+fn num_docs(index: &tantivy::Index) -> u64 {
+    index.reader().expect("reader").searcher().num_docs()
 }
 
 #[test]
 fn created_at_range_filter_narrows() {
     let (_dir, shard, retriever) = fresh();
-    let space = SpaceId::new();
     write_memory(
         &shard,
         MemoryId::pack(0, 1, 0),
         "hello",
-        space,
         MemoryKind::Episodic,
         100,
     );
@@ -358,7 +548,6 @@ fn created_at_range_filter_narrows() {
         &shard,
         MemoryId::pack(0, 2, 0),
         "hello",
-        space,
         MemoryKind::Episodic,
         500,
     );
@@ -366,13 +555,14 @@ fn created_at_range_filter_narrows() {
         &shard,
         MemoryId::pack(0, 3, 0),
         "hello",
-        space,
         MemoryKind::Episodic,
         900,
     );
 
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &LexicalQuery {
                 terms: vec!["hello".into()],
                 filters: LexicalFilters {
@@ -389,11 +579,158 @@ fn created_at_range_filter_narrows() {
     assert_eq!(result.len(), 1, "exactly the middle doc should match");
 }
 
+// ---------------------------------------------------------------------------
+// Memory session scope.
+//
+// `session_ids` names the conversations a read may draw from, inside one
+// `(namespace, space)` tenant. The contract these pin is enforcement, not
+// forwarding: a named session narrows the result set, session `0` is the
+// ordinary selectable value "the memory carries no session" rather than a
+// wildcard, and a session holding no documents yields nothing instead of
+// everything.
+// ---------------------------------------------------------------------------
+
+/// Three memories with identical text in one space, in sessions 7, 9 and the
+/// default (0). Slot number identifies each: slot 7 → session 7, slot 9 →
+/// session 9, slot 1 → session 0.
+fn three_sessions() -> (TempDir, Arc<SpaceLexical>, TantivyLexicalRetriever) {
+    let (dir, shard, retriever) = fresh();
+    for (slot, session) in [(7u64, 7u64), (9, 9), (1, 0)] {
+        write_memory_in_session(
+            &shard,
+            MemoryId::pack(0, slot, 0),
+            "standup notes",
+            MemoryKind::Episodic,
+            0,
+            session,
+        );
+    }
+    (dir, shard, retriever)
+}
+
+fn session_hit_slots(retriever: &TantivyLexicalRetriever, session_ids: Vec<u64>) -> Vec<u64> {
+    let mut slots: Vec<u64> = retriever
+        .retrieve(
+            NS,
+            &[home()],
+            &LexicalQuery {
+                terms: vec!["standup".into()],
+                filters: LexicalFilters {
+                    session_ids,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig {
+                top_k: 10,
+                ..Default::default()
+            },
+        )
+        .expect("retrieve")
+        .into_iter()
+        .map(|r| match r.id {
+            RankedItemId::Memory(id) => id.slot(),
+            other => panic!("memory scope returned {other:?}"),
+        })
+        .collect();
+    slots.sort_unstable();
+    slots
+}
+
+#[test]
+fn session_filter_narrows_to_the_named_session() {
+    let (_dir, _shard, retriever) = three_sessions();
+    assert_eq!(
+        session_hit_slots(&retriever, vec![7]),
+        vec![7],
+        "only the named session's memory is returned"
+    );
+    assert_eq!(session_hit_slots(&retriever, vec![9]), vec![9]);
+    assert_eq!(
+        session_hit_slots(&retriever, vec![7, 9]),
+        vec![7, 9],
+        "two sessions named admits both and nothing else"
+    );
+    assert_eq!(
+        session_hit_slots(&retriever, Vec::new()),
+        vec![1, 7, 9],
+        "an empty session filter admits every session"
+    );
+}
+
+#[test]
+fn session_filter_default_session_is_selectable_not_a_wildcard() {
+    let (_dir, _shard, retriever) = three_sessions();
+    assert_eq!(
+        session_hit_slots(&retriever, vec![0]),
+        vec![1],
+        "naming session 0 selects only the memory carrying no session"
+    );
+    assert_eq!(
+        session_hit_slots(&retriever, vec![0, 7]),
+        vec![1, 7],
+        "session 0 unions with a named session like any other value"
+    );
+}
+
+#[test]
+fn session_filter_with_no_documents_returns_nothing() {
+    let (_dir, _shard, retriever) = three_sessions();
+    assert!(
+        session_hit_slots(&retriever, vec![999]).is_empty(),
+        "a session holding no documents narrows to nothing, it does not widen"
+    );
+}
+
+#[test]
+fn session_filter_never_widens_the_space_set() {
+    // Session narrows WITHIN the named spaces. Naming a session present in
+    // another space never reaches that space's index.
+    let (_dir, indexes, retriever) = fresh_registry();
+    let mine = SpaceId::from([0xD1; 16]);
+    let theirs = SpaceId::from([0xD2; 16]);
+    for (slot, space) in [(1u64, mine), (2, theirs)] {
+        write_memory_in_session(
+            &space_of(&indexes, space),
+            MemoryId::pack(0, slot, 0),
+            "standup notes",
+            MemoryKind::Episodic,
+            0,
+            7,
+        );
+    }
+
+    let result = retriever
+        .retrieve(
+            NS,
+            &[mine],
+            &LexicalQuery {
+                terms: vec!["standup".into()],
+                filters: LexicalFilters {
+                    session_ids: vec![7],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig {
+                top_k: 10,
+                ..Default::default()
+            },
+        )
+        .expect("retrieve");
+    assert_eq!(result.len(), 1);
+    assert!(matches!(result[0].id, RankedItemId::Memory(id) if id.slot() == 1));
+}
+
 #[test]
 fn predicate_id_filter_on_memory_scope_errors() {
     let (_dir, _shard, retriever) = fresh();
     let err = retriever
         .retrieve(
+            NS,
+            &[home()],
             &LexicalQuery {
                 terms: vec!["x".into()],
                 filters: LexicalFilters {
@@ -416,7 +753,6 @@ fn min_score_filter_drops_low_hits() {
         &shard,
         MemoryId::pack(0, 1, 0),
         "rare match here",
-        SpaceId::new(),
         MemoryKind::Episodic,
         0,
     );
@@ -424,13 +760,14 @@ fn min_score_filter_drops_low_hits() {
         &shard,
         MemoryId::pack(0, 2, 0),
         "rare rare rare rare",
-        SpaceId::new(),
         MemoryKind::Episodic,
         0,
     );
 
     let unfiltered = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("rare"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -441,6 +778,8 @@ fn min_score_filter_drops_low_hits() {
 
     let filtered = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("rare"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig {
@@ -476,6 +815,8 @@ fn statement_terms_query_returns_hits() {
 
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("paris"),
             LexicalScope::StatementText,
             &LexicalRetrieverConfig::default(),
@@ -484,6 +825,48 @@ fn statement_terms_query_returns_hits() {
 
     assert_eq!(result.len(), 1);
     assert!(matches!(result[0].id, RankedItemId::Statement(_)));
+}
+
+#[test]
+fn statement_session_filter_excludes_other_and_unscoped_sessions() {
+    let (_dir, shard, retriever) = fresh();
+    for (id, session) in [([7u8; 16], 7), ([9u8; 16], 9), ([0u8; 16], 0)] {
+        write_statement_in_session(
+            &shard,
+            StatementId::from(id),
+            "Alice",
+            "notes",
+            1,
+            "standup notes",
+            StatementKind::Fact,
+            0.8,
+            0,
+            session,
+        );
+    }
+
+    let result = retriever
+        .retrieve(
+            NS,
+            &[home()],
+            &LexicalQuery {
+                terms: vec!["standup".into()],
+                filters: LexicalFilters {
+                    session_ids: vec![7],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            LexicalScope::StatementText,
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("retrieve");
+
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0].id,
+        RankedItemId::Statement(StatementId::from([7u8; 16]))
+    );
 }
 
 #[test]
@@ -525,6 +908,8 @@ fn confidence_bucket_range_filter() {
 
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &LexicalQuery {
                 terms: vec!["bike".into()],
                 filters: LexicalFilters {
@@ -542,14 +927,13 @@ fn confidence_bucket_range_filter() {
 }
 
 #[test]
-fn space_id_filter_walls_statement_hits() {
-    let (_dir, shard, retriever) = fresh();
-    let mine = SpaceId::new();
-    let theirs = SpaceId::new();
+fn a_statement_read_reaches_only_the_spaces_it_names() {
+    let (_dir, indexes, retriever) = fresh_registry();
+    let mine = SpaceId::from([0xE1; 16]);
+    let theirs = SpaceId::from([0xE2; 16]);
     for (space, id) in [(mine, 1u8), (theirs, 2u8)] {
-        write_statement_in(
-            &shard,
-            space.into(),
+        write_statement(
+            &space_of(&indexes, space),
             StatementId::from([id; 16]),
             "Diego",
             "joined",
@@ -562,19 +946,18 @@ fn space_id_filter_walls_statement_hits() {
     }
     let result = retriever
         .retrieve(
-            &LexicalQuery {
-                terms: vec!["billing".into()],
-                filters: LexicalFilters {
-                    space_ids: vec![mine],
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            NS,
+            &[mine],
+            &term_query("billing"),
             LexicalScope::StatementText,
             &LexicalRetrieverConfig::default(),
         )
         .expect("retrieve");
-    assert_eq!(result.len(), 1, "the other space's statement is walled off");
+    assert_eq!(
+        result.len(),
+        1,
+        "the other space's statement is not on the path"
+    );
     assert_eq!(
         result[0].id,
         RankedItemId::Statement(StatementId::from([1u8; 16]))
@@ -609,6 +992,8 @@ fn predicate_id_filter_narrows_statement_hits() {
 
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &LexicalQuery {
                 terms: vec!["trees".into()],
                 filters: LexicalFilters {
@@ -632,12 +1017,13 @@ fn empty_query_returns_empty_result() {
         &shard,
         MemoryId::pack(0, 1, 0),
         "anything",
-        SpaceId::new(),
         MemoryKind::Episodic,
         0,
     );
     let result = retriever
         .retrieve(
+            NS,
+            &[home()],
             &LexicalQuery::default(),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -647,27 +1033,33 @@ fn empty_query_returns_empty_result() {
 }
 
 // ---------------------------------------------------------------------------
-// Hot swap (swap_shard) — the read side of the live tantivy rebuild.
+// Space republication — the read side of the live tantivy rebuild.
 // ---------------------------------------------------------------------------
 
-/// After `swap_shard`, `retrieve` serves the new index's content and no
-/// longer the old — the atomic publish flips the whole bundle (shard +
-/// both readers) without ever exposing a mixed view.
+/// A space republished into the registry is what the retriever serves
+/// next, with no stale-mixed view in between (invariant #7).
+///
+/// There is no second directory and no second shard: the republished index is
+/// the SAME space reopened, which is what a rebuild produces. A reader
+/// bound to the pre-rebuild `Index` would keep serving its unlinked segments,
+/// so the retriever must notice the replacement rather than reload.
 #[test]
-fn swap_shard_flips_reads_to_the_new_index() {
-    // Old index: one memory "alpha".
-    let (_dir_a, shard_a, retriever) = fresh();
+fn a_republished_space_is_what_the_retriever_serves_next() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs {
+        root: dir.path().to_path_buf(),
+    };
+    let indexes = registry(dir.path());
+    let shard_a = indexes
+        .get(SpaceAddress::new(NS, home()))
+        .expect("open space indexes");
+    let retriever = TantivyLexicalRetriever::new(Arc::clone(&indexes));
     let alpha = MemoryId::pack(0, 1, 0);
-    write_memory(
-        &shard_a,
-        alpha,
-        "alpha",
-        SpaceId::new(),
-        MemoryKind::Episodic,
-        0,
-    );
+    write_memory(&shard_a, alpha, "alpha", MemoryKind::Episodic, 0);
     let hits = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("alpha"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -676,25 +1068,21 @@ fn swap_shard_flips_reads_to_the_new_index() {
     assert_eq!(hits.len(), 1, "old index serves alpha before swap");
     assert_eq!(hits[0].id, RankedItemId::Memory(alpha));
 
-    // New index in a separate directory: one memory "beta".
-    let dir_b = TempDir::new().expect("tempdir b");
-    let shard_b = TantivyShard::open(dir_b.path()).expect("open b").shard;
+    let memory_dir = dirs
+        .dir(SpaceAddress::new(NS, home()), LexicalScope::MemoryText)
+        .expect("a lexical directory");
+    std::fs::remove_dir_all(memory_dir).expect("remove old memory index");
+    indexes.release(SpaceAddress::new(NS, home()));
+    let shard_b = indexes
+        .get(SpaceAddress::new(NS, home()))
+        .expect("reopen space indexes");
     let beta = MemoryId::pack(1, 2, 0);
-    write_memory(
-        &shard_b,
-        beta,
-        "beta",
-        SpaceId::new(),
-        MemoryKind::Episodic,
-        0,
-    );
+    write_memory(&shard_b, beta, "beta", MemoryKind::Episodic, 0);
 
-    retriever.swap_shard(shard_b).expect("swap");
-
-    // Post-swap: beta is visible, alpha is gone. Never an error, never a
-    // stale-mixed result (invariant #7).
     let after_beta = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("beta"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -705,6 +1093,8 @@ fn swap_shard_flips_reads_to_the_new_index() {
 
     let after_alpha = retriever
         .retrieve(
+            NS,
+            &[home()],
             &term_query("alpha"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -716,34 +1106,47 @@ fn swap_shard_flips_reads_to_the_new_index() {
     );
 }
 
-/// A second swap composes: reads always reflect the most recently
-/// published bundle.
+/// A space can be republished repeatedly, and reads always reflect the
+/// most recently published index.
 #[test]
-fn swap_shard_is_repeatable() {
-    let (_dir_a, shard_a, retriever) = fresh();
+fn repeated_republication_always_serves_the_latest_index() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs {
+        root: dir.path().to_path_buf(),
+    };
+    let indexes = registry(dir.path());
+    let shard_a = indexes
+        .get(SpaceAddress::new(NS, home()))
+        .expect("open space indexes");
+    let retriever = TantivyLexicalRetriever::new(Arc::clone(&indexes));
     write_memory(
         &shard_a,
         MemoryId::pack(0, 1, 0),
         "first",
-        SpaceId::new(),
         MemoryKind::Episodic,
         0,
     );
 
     for (i, term) in ["second", "third"].iter().enumerate() {
-        let dir = TempDir::new().expect("tempdir");
-        let shard = TantivyShard::open(dir.path()).expect("open").shard;
+        let memory_dir = dirs
+            .dir(SpaceAddress::new(NS, home()), LexicalScope::MemoryText)
+            .expect("a lexical directory");
+        std::fs::remove_dir_all(memory_dir).expect("remove old memory index");
+        indexes.release(SpaceAddress::new(NS, home()));
+        let shard = indexes
+            .get(SpaceAddress::new(NS, home()))
+            .expect("reopen space indexes");
         write_memory(
             &shard,
             MemoryId::pack(0, i as u64 + 2, 0),
             term,
-            SpaceId::new(),
             MemoryKind::Episodic,
             0,
         );
-        retriever.swap_shard(shard).expect("swap");
         let hits = retriever
             .retrieve(
+                NS,
+                &[home()],
                 &term_query(term),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -751,6 +1154,92 @@ fn swap_shard_is_repeatable() {
             .expect("retrieve");
         assert_eq!(hits.len(), 1, "reads reflect the latest swap for {term}");
     }
+}
+
+/// A read in one namespace never sees another namespace's documents, and the
+/// query carries no filter that could be removing them.
+#[test]
+fn a_read_in_one_namespace_cannot_reach_another_namespaces_documents() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = registry(dir.path());
+    let retriever = TantivyLexicalRetriever::new(Arc::clone(&indexes));
+    let neighbour = indexes
+        .get(SpaceAddress::new(ns(2), home()))
+        .expect("open neighbour namespace");
+    let victim = indexes
+        .get(SpaceAddress::new(ns(1), home()))
+        .expect("open victim namespace");
+    write_memory(
+        &neighbour,
+        MemoryId::pack(0, 2, 0),
+        "neighbour",
+        MemoryKind::Episodic,
+        0,
+    );
+    write_memory(
+        &victim,
+        MemoryId::pack(0, 1, 0),
+        "victim",
+        MemoryKind::Episodic,
+        0,
+    );
+
+    let victim_hits = retriever
+        .retrieve(
+            ns(1),
+            &[home()],
+            &LexicalQuery {
+                terms: vec!["victim".into()],
+                filters: LexicalFilters::default(),
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("retrieve victim");
+    assert_eq!(victim_hits.len(), 1);
+    let victim_neighbour_hits = retriever
+        .retrieve(
+            ns(1),
+            &[home()],
+            &LexicalQuery {
+                terms: vec!["neighbour".into()],
+                filters: LexicalFilters::default(),
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("retrieve neighbour from victim namespace");
+    assert!(victim_neighbour_hits.is_empty());
+    let neighbour_hits = retriever
+        .retrieve(
+            ns(2),
+            &[home()],
+            &LexicalQuery {
+                terms: vec!["neighbour".into()],
+                filters: LexicalFilters::default(),
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("retrieve neighbour");
+    assert_eq!(neighbour_hits.len(), 1);
+    let neighbour_victim_hits = retriever
+        .retrieve(
+            ns(2),
+            &[home()],
+            &LexicalQuery {
+                terms: vec!["victim".into()],
+                filters: LexicalFilters::default(),
+                ..Default::default()
+            },
+            LexicalScope::MemoryText,
+            &LexicalRetrieverConfig::default(),
+        )
+        .expect("retrieve victim from neighbour namespace");
+    assert!(neighbour_victim_hits.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -770,17 +1259,12 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     // later query must reload again because the generation advanced — a gate
     // that reloaded only once would miss beta and gamma.
     let alpha = MemoryId::pack(0, 1, 0);
-    write_memory(
-        &shard,
-        alpha,
-        "alpha",
-        SpaceId::new(),
-        MemoryKind::Episodic,
-        0,
-    );
+    write_memory(&shard, alpha, "alpha", MemoryKind::Episodic, 0);
     assert_eq!(
         retriever
             .retrieve(
+                NS,
+                &[home()],
                 &term_query("alpha"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -792,17 +1276,12 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     );
 
     let beta = MemoryId::pack(0, 2, 0);
-    write_memory(
-        &shard,
-        beta,
-        "beta",
-        SpaceId::new(),
-        MemoryKind::Episodic,
-        0,
-    );
+    write_memory(&shard, beta, "beta", MemoryKind::Episodic, 0);
     assert_eq!(
         retriever
             .retrieve(
+                NS,
+                &[home()],
                 &term_query("beta"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -814,17 +1293,12 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     );
 
     let gamma = MemoryId::pack(0, 3, 0);
-    write_memory(
-        &shard,
-        gamma,
-        "gamma",
-        SpaceId::new(),
-        MemoryKind::Episodic,
-        0,
-    );
+    write_memory(&shard, gamma, "gamma", MemoryKind::Episodic, 0);
     assert_eq!(
         retriever
             .retrieve(
+                NS,
+                &[home()],
                 &term_query("gamma"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -840,6 +1314,8 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     assert_eq!(
         retriever
             .retrieve(
+                NS,
+                &[home()],
                 &term_query("alpha"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -858,18 +1334,13 @@ fn retrieve_is_stable_across_repeated_queries_without_new_commits() {
     // contract the reload used to guarantee by reloading unconditionally).
     let (_dir, shard, retriever) = fresh();
     let id = MemoryId::pack(0, 1, 0);
-    write_memory(
-        &shard,
-        id,
-        "stable",
-        SpaceId::new(),
-        MemoryKind::Episodic,
-        0,
-    );
+    write_memory(&shard, id, "stable", MemoryKind::Episodic, 0);
 
     for _ in 0..3 {
         let hits = retriever
             .retrieve(
+                NS,
+                &[home()],
                 &term_query("stable"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),

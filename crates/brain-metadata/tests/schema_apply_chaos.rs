@@ -20,15 +20,56 @@
 //! (no `MetadataDb::open` seeding) so id allocation observations stay
 //! deterministic.
 
+use brain_core::{
+    Entity, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, SessionId,
+    Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+};
+use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::schema::store::{schema_active, schema_get, schema_upload};
+use brain_metadata::statement::{statement_create, statement_get};
 use brain_metadata::tables::materialize_all_tables;
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
 use brain_metadata::tables::schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE};
+use brain_metadata::DeclScope;
+use brain_metadata::{PredicateQnames, RowScope};
 use brain_protocol::schema::{parse_schema, validate, ValidatedSchema};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 const T0: u64 = 1_700_000_000_000_000_000;
+
+/// A resident source memory and its membership in the statement's scope.
+fn seed_memory(wtxn: &redb::WriteTransaction, scope: RowScope) -> MemoryId {
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
+    memory
+}
 
 /// A raw `redb::Database` with every table materialized but **no**
 /// `MetadataDb::open` seeding — so schema/predicate id allocation stays
@@ -61,11 +102,11 @@ fn acme_v1() -> ValidatedSchema {
 }
 
 fn acme_v2_extends_v1() -> ValidatedSchema {
-    // v2 keeps every v1 definition unchanged AND adds a new one.
-    // Re-applying an unchanged predicate at the new schema_version
-    // fails on constraint mismatch (schema_version field differs),
-    // so this schema is structured the same way as the existing
-    // `schema_store::tests::acme_schema_v2` — additive only.
+    // v2 keeps every v1 definition unchanged and adds a new one.
+    // Matching constraints preserve each declaration's id while its
+    // schema version advances, so statements written against it remain
+    // valid. This schema is additive-only and mirrors
+    // `schema_store::tests::acme_schema_v2`.
     validated_schema(
         "
         namespace acme
@@ -85,10 +126,20 @@ fn dropped_txn_leaves_no_version_row_and_no_active_pointer() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
 
+    // An open-vocabulary `acme:prefers` row exists before the upload. The
+    // upload would adopt that predicate; the abort must leave the row naming
+    // it exactly as written.
+    let sid = seed_open_vocab_statement(&db, "prefers");
     // Step 1: run schema_upload inside a wtxn, then drop without commit.
     {
         let wtxn = db.begin_write().unwrap();
-        let v = schema_upload(&wtxn, &acme_v1(), T0).expect("upload runs");
+        let v = schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .expect("upload runs");
         assert_eq!(v, 1, "first upload allocates v1 in-txn");
         // Intentional: no commit. `wtxn` drops here.
     }
@@ -97,12 +148,14 @@ fn dropped_txn_leaves_no_version_row_and_no_active_pointer() {
     // active pointer.
     let rtxn = db.begin_read().unwrap();
     assert_eq!(
-        schema_active(&rtxn, "acme").unwrap(),
+        schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
         None,
         "active pointer must not be observable post-drop",
     );
     assert!(
-        schema_get(&rtxn, "acme", 1).unwrap().is_none(),
+        schema_get(&rtxn, DeclScope::base("acme"), 1)
+            .unwrap()
+            .is_none(),
         "version row must not be observable post-drop",
     );
 
@@ -114,20 +167,27 @@ fn dropped_txn_leaves_no_version_row_and_no_active_pointer() {
     if let Ok(t) = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE) {
         assert_eq!(t.iter().unwrap().count(), 0, "no active pointer persisted");
     }
+    assert_statement_survives(&db, sid, "acme:prefers");
 }
 
 #[test]
 fn dropped_txn_leaves_no_interned_predicates() {
-    // `apply_schema_definitions` is the third of four phases inside
-    // schema_upload — it interns each predicate / relation-type the
-    // schema declares. If we abort post-fan-out (before commit), the
-    // interns must vanish too.
+    // `apply_schema_definitions` is the third of the three phases
+    // inside schema_upload's write transaction — it interns each
+    // predicate / relation-type the schema declares. If we abort
+    // post-fan-out (before commit), the interns must vanish too.
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
 
     {
         let wtxn = db.begin_write().unwrap();
-        let v = schema_upload(&wtxn, &acme_v1(), T0).unwrap();
+        let v = schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         assert_eq!(v, 1);
         // Drop without commit.
     }
@@ -137,7 +197,7 @@ fn dropped_txn_leaves_no_interned_predicates() {
     // open-vocabulary call on a fresh raw DB: id allocation starts
     // at 1.
     let wtxn = db.begin_write().unwrap();
-    let id = predicate_intern_or_get(&wtxn, "acme", "prefers", 0, 0).unwrap();
+    let id = predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "prefers", 0, 0).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(
         id.raw(),
@@ -169,34 +229,64 @@ fn replay_after_abort_lands_at_v1_not_v2() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
 
+    // An open-vocabulary `acme:prefers` row exists before any upload attempt.
+    let sid = seed_open_vocab_statement(&db, "prefers");
     // Aborted attempt 1.
     {
         let wtxn = db.begin_write().unwrap();
-        let _ = schema_upload(&wtxn, &acme_v1(), T0).unwrap();
+        let _ = schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         // Drop.
     }
     // Aborted attempt 2.
     {
         let wtxn = db.begin_write().unwrap();
-        let _ = schema_upload(&wtxn, &acme_v1(), T0 + 1).unwrap();
+        let _ = schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0 + 1,
+        )
+        .unwrap();
         // Drop.
     }
 
     // Successful third attempt.
     {
         let wtxn = db.begin_write().unwrap();
-        let v = schema_upload(&wtxn, &acme_v1(), T0 + 2).unwrap();
+        let v = schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0 + 2,
+        )
+        .unwrap();
         assert_eq!(v, 1, "first *committed* upload must be v1");
         wtxn.commit().unwrap();
     }
 
     let rtxn = db.begin_read().unwrap();
-    assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(1));
-    assert!(schema_get(&rtxn, "acme", 1).unwrap().is_some());
+    assert_eq!(
+        schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+        Some(1)
+    );
+    assert!(schema_get(&rtxn, DeclScope::base("acme"), 1)
+        .unwrap()
+        .is_some());
     assert!(
-        schema_get(&rtxn, "acme", 2).unwrap().is_none(),
+        schema_get(&rtxn, DeclScope::base("acme"), 2)
+            .unwrap()
+            .is_none(),
         "no ghost v2 row from aborted attempts",
     );
+    // Two aborted adoptions and one committed one: the pre-existing row still
+    // names the predicate it was written with.
+    assert_statement_survives(&db, sid, "acme:prefers");
 }
 
 #[test]
@@ -206,9 +296,65 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
 
     {
         let wtxn = db.begin_write().unwrap();
-        schema_upload(&wtxn, &acme_v1(), T0).unwrap();
+        schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
+
+    let sid = {
+        let wtxn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
+        let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let subject = EntityId::new();
+        entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &Entity::new_active(
+                subject,
+                EntityTypeId(1),
+                "anchor".into(),
+                "anchor".into(),
+                T0,
+            ),
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::from_raw(1),
+            T0,
+        )
+        .unwrap();
+        let pid =
+            predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "prefers", 0, T0).unwrap();
+        let memory = seed_memory(&wtxn, scope);
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Preference,
+            SubjectRef::Entity(subject),
+            pid,
+            StatementObject::Value(StatementValue::Text("hello".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                memory,
+                brain_core::SourceGroup::from_group_id(1),
+                1.0,
+                0,
+                ExtractorId::default(),
+            )]),
+            ExtractorId::default(),
+            T0,
+            0,
+        );
+        let sid = statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap();
+        wtxn.commit().unwrap();
+        sid
+    };
 
     // Aborted v2 upload (additive: keeps v1's definitions, adds
     // `dislikes` — same shape as the existing `acme_schema_v2`
@@ -218,14 +364,24 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
     // before commit — atomicity must ensure nothing persists.
     {
         let wtxn = db.begin_write().unwrap();
-        let _ = schema_upload(&wtxn, &acme_v2_extends_v1(), T0 + 1);
+        let _ = schema_upload(
+            &wtxn,
+            &acme_v2_extends_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0 + 1,
+        );
         // Drop without commit.
     }
 
     // Active pointer must still be v1; v2 row must not exist.
     let rtxn = db.begin_read().unwrap();
-    assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(1));
-    assert!(schema_get(&rtxn, "acme", 2).unwrap().is_none());
+    assert_eq!(
+        schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+        Some(1)
+    );
+    assert!(schema_get(&rtxn, DeclScope::base("acme"), 2)
+        .unwrap()
+        .is_none());
 
     // The new predicate (`dislikes`) declared only in the aborted v2
     // must not be visible in the predicate registry.
@@ -242,6 +398,18 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
         !seen_dislikes,
         "aborted v2 upload must not have left a `dislikes` row",
     );
+
+    // The v1 statement survives the aborted upload with its original predicate qname.
+    let rtxn = db.begin_read().unwrap();
+    let statement = statement_get(&rtxn, sid)
+        .unwrap()
+        .expect("v1 statement must survive the aborted v2 upload");
+    let mut qnames = PredicateQnames::new();
+    assert_eq!(
+        qnames.resolve(&rtxn, statement.predicate),
+        "acme:prefers",
+        "v1 statement predicate must still resolve after the aborted v2 upload",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -256,32 +424,50 @@ fn caller_writes_share_atomicity_with_schema_upload() {
     // commit or roll back together with the schema upload.
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
+    // An open-vocabulary `acme:prefers` row exists before the upload.
+    let sid = seed_open_vocab_statement(&db, "prefers");
 
     {
         let wtxn = db.begin_write().unwrap();
-        schema_upload(&wtxn, &acme_v1(), T0).unwrap();
+        schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         // Caller writes an unrelated predicate in the same txn.
-        predicate_intern_or_get(&wtxn, "other", "noted", 0, T0).unwrap();
+        predicate_intern_or_get(&wtxn, DeclScope::base("other"), "noted", 0, T0).unwrap();
         // Drop without commit.
     }
 
-    // Neither side-effect persists.
+    // Neither side-effect persists. The only surviving `acme` predicate is the
+    // open-vocabulary row the seeded statement was written with, still
+    // implicit — the upload's adoption of it rolled back with the rest.
     let rtxn = db.begin_read().unwrap();
-    assert_eq!(schema_active(&rtxn, "acme").unwrap(), None);
+    assert_eq!(schema_active(&rtxn, DeclScope::base("acme")).unwrap(), None);
     if let Ok(t) = rtxn.open_table(PREDICATES_TABLE) {
         for entry in t.iter().unwrap() {
             let (_, v) = entry.unwrap();
             let row = v.value();
-            assert_ne!(
-                row.namespace, "acme",
-                "no `acme` predicates may remain post-drop",
-            );
+            if row.namespace == "acme" {
+                assert_eq!(
+                    row.name, "prefers",
+                    "only the pre-existing `acme` predicate may remain post-drop",
+                );
+                assert!(
+                    !row.origin().is_schema_declared(),
+                    "the aborted upload must not have adopted `acme:prefers`",
+                );
+                continue;
+            }
             assert_ne!(
                 row.namespace, "other",
                 "no `other` predicates may remain post-drop",
             );
         }
     }
+    assert_statement_survives(&db, sid, "acme:prefers");
 }
 
 // ---------------------------------------------------------------------------
@@ -294,15 +480,29 @@ fn caller_writes_share_atomicity_with_schema_upload() {
 fn committed_upload_is_fully_observable() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
+    // An open-vocabulary `acme:prefers` row exists before the upload adopts
+    // that predicate. Adoption keeps the predicate id stable.
+    let sid = seed_open_vocab_statement(&db, "prefers");
     {
         let wtxn = db.begin_write().unwrap();
-        let v = schema_upload(&wtxn, &acme_v1(), T0).unwrap();
+        let v = schema_upload(
+            &wtxn,
+            &acme_v1(),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         assert_eq!(v, 1);
         wtxn.commit().unwrap();
     }
     let rtxn = db.begin_read().unwrap();
-    assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(1));
-    let row = schema_get(&rtxn, "acme", 1).unwrap().expect("row exists");
+    assert_eq!(
+        schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+        Some(1)
+    );
+    let row = schema_get(&rtxn, DeclScope::base("acme"), 1)
+        .unwrap()
+        .expect("row exists");
     assert_eq!(row.namespace, "acme");
     assert_eq!(row.version, 1);
 
@@ -321,4 +521,64 @@ fn committed_upload_is_fully_observable() {
         }
     }
     assert!(found, "committed `prefers` predicate must be observable");
+    assert_statement_survives(&db, sid, "acme:prefers");
+}
+// ---------------------------------------------------------------------------
+// Statement fixtures.
+//
+// These tests run on a raw redb database with no system schema seeded, so no
+// entity type is registered and an entity subject cannot be written: an
+// entity carries a declared type and the write is refused without one. The
+// subject is the source memory instead — the shape the temporal-expressions
+// extractor writes, and the one `statement_create` admits with no entity to
+// check.
+// ---------------------------------------------------------------------------
+/// A committed statement under the open-vocabulary predicate `acme:<name>`,
+/// interned at schema version 0 — the schemaless row an upload adopts, and
+/// must leave readable and correctly named whether it commits or aborts.
+fn seed_open_vocab_statement(db: &Database, name: &str) -> StatementId {
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
+    let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+    let pid = predicate_intern_or_get(&wtxn, DeclScope::base("acme"), name, 0, T0).unwrap();
+    let memory = seed_memory(&wtxn, scope);
+    let statement = Statement::new_root(
+        StatementId::new(),
+        StatementKind::Preference,
+        SubjectRef::Memory(memory),
+        pid,
+        StatementObject::Value(StatementValue::Text("hello".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
+        0.9,
+        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            memory,
+            brain_core::SourceGroup::from_group_id(1),
+            1.0,
+            0,
+            ExtractorId::default(),
+        )]),
+        ExtractorId::default(),
+        T0,
+        0,
+    );
+    let sid = statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap();
+    wtxn.commit().unwrap();
+    sid
+}
+/// A statement outlives a schema operation only if its row is still readable
+/// AND its predicate still names the qname the row was written with. A row
+/// left citing a predicate whose interning did not survive is corruption that
+/// a presence check cannot see.
+fn assert_statement_survives(db: &Database, sid: StatementId, qname: &str) {
+    let rtxn = db.begin_read().unwrap();
+    let row = statement_get(&rtxn, sid)
+        .unwrap()
+        .expect("statement survives the schema operation");
+    let mut predicates = PredicateQnames::new();
+    assert_eq!(
+        predicates.resolve(&rtxn, row.predicate),
+        qname,
+        "statement predicate must still resolve to the qname it was written with",
+    );
 }

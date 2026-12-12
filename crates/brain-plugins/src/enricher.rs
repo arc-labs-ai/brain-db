@@ -1,10 +1,11 @@
 //! Enricher plugins — mutate candidate items between extraction and
 //! persistence.
 //!
-//! The pipeline runs every registered enricher in registration order
-//! after the pattern + classifier + LLM tiers complete and before the
-//! resolver / persistence stages. Enrichers may add, mutate, or drop
-//! items; downstream stages see the union of the modifications.
+//! The registry runs every registered enricher in registration order,
+//! the point in a write being after the pattern + classifier + LLM tiers
+//! and before the resolver / persistence stages. Enrichers may add,
+//! mutate, or drop items. No write reaches them today — see the crate
+//! docs.
 //!
 //! Enrichers are sync — they MUST NOT block on tokio tasks, spawn
 //! threads, or perform synchronous IO that exceeds a few microseconds.
@@ -66,10 +67,10 @@ impl EnricherOutput {
 pub trait EnricherPlugin: RecallPlugin {
     /// Mutate, add, or drop items in the candidate batch.
     ///
-    /// Errors are caught by the host registry and the failing plugin is
-    /// skipped for this batch (fail-open). The pipeline continues with
-    /// whatever the plugin had managed to write into `items` before
-    /// returning — there is no rollback. Plugins that need
-    /// transactional semantics should snapshot and restore themselves.
+    /// Errors are caught by the registry and the failing plugin is
+    /// skipped for this batch (fail-open). Whatever the plugin managed to
+    /// write into `items` before returning stands — there is no
+    /// rollback. A plugin that needs transactional semantics must
+    /// snapshot and restore itself.
     fn enrich(&self, input: EnricherInput<'_>) -> PluginResult<EnricherOutput>;
 }

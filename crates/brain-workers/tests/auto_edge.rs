@@ -1,21 +1,18 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
-
 //! AutoEdgeWorker integration tests — exercise the unified
 //! `submit(Write)` path. Each cycle should emit a Phase::Link per
 //! derived edge, WAL each one, commit the redb rows, and publish
 //! EdgeAdded envelopes on the subscribe bus.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::edge::{origin as edge_origin, EDGES_TABLE};
-use brain_metadata::MetadataDb;
 use brain_ops::writer::wal_sink::RecordingWalSink;
 use brain_ops::{EventBus, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_workers::{
     AutoEdgeKnobs, AutoEdgeWorker, Worker, WorkerConfig, WorkerContext, WorkerScheduler,
@@ -28,11 +25,14 @@ use redb::ReadableTable;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -40,7 +40,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     writer: Arc<RealWriterHandle>,
     metadata: SharedMetadataDb,
     sink: Arc<RecordingWalSink>,
@@ -52,24 +52,28 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+
     let bus = Arc::new(EventBus::default());
     let sink = Arc::new(RecordingWalSink::new());
     let (tx, rx) = flume::bounded(64);
+
     let writer = Arc::new(
-        RealWriterHandle::new(metadata.clone(), hnsw_writer)
+        RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer)
             .with_event_bus(bus.clone())
             .with_wal_sink(sink.clone()),
     );
-    let executor = ExecutorContext::new(
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
         writer.clone() as Arc<dyn WriterHandle>,
     );
-    let ctx = Arc::new(
+    // The store the sweep reaches, not the shard store.
+    let metadata = brain_workers::test_support::tenant_store(&executor);
+
+    let ctx = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_event_bus(bus.clone()),
     );
@@ -131,6 +135,8 @@ async fn seed_memory_with_vec_space(
         embedding_model_fp: [0; 16],
         content_hash: None,
         deduplicate: false,
+        subject: None,
+        tier: brain_core::TrustTier::Observed,
     };
     let write = Write::single(WriteId::new(), space_id, phase);
     fixture.writer.submit(write).await.expect("seed submit");
@@ -174,20 +180,28 @@ fn cycle_writes_link_phase_through_unified_path() {
 
         // Trigger the worker by enqueueing m1's vector. It will knn-search
         // and find m2 above threshold.
-        fix.sender.try_send((m1, v)).expect("enqueue");
-
         let worker = AutoEdgeWorker::new(fix.receiver.clone()).with_knobs(AutoEdgeKnobs {
             top_k: 5,
             similarity_threshold: 0.5,
             ef_search: Some(64),
         });
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wctx = WorkerContext {
-            ops: fix.ctx.clone(),
-            shutdown,
-        };
-        let processed = worker.run_cycle(&wctx).await.unwrap();
-        assert!(processed > 0, "worker drained at least one enqueue");
+        let mut scheduler = brain_workers::WorkerScheduler::new();
+        let name = worker.name();
+        scheduler
+            .register(std::rc::Rc::new(worker), fix.ctx.clone())
+            .expect("register worker");
+        let metrics = scheduler.metrics(name).expect("worker metrics");
+        glommio::executor().yield_now().await;
+        fix.sender.try_send((m1, v)).expect("enqueue");
+        glommio::timer::timeout(std::time::Duration::from_millis(100), async {
+            while metrics.snapshot().processed_total == 0 {
+                glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            Ok(())
+        })
+        .await
+        .expect("worker drains its input within the cycle interval");
+        assert!(scheduler.shutdown().await.expect("stop worker"));
 
         // 1. WAL sink saw a Link record beyond the seed Encode records.
         let appended = fix.sink.appended();
@@ -231,6 +245,54 @@ fn cycle_writes_link_phase_through_unified_path() {
             found >= 2,
             "symmetric SimilarTo writes two forward rows, got {found}"
         );
+    });
+}
+
+#[test]
+fn cycle_clamps_similarity_above_one_before_writing_link() {
+    use brain_core::{EdgeKindRef, NodeRef};
+    use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey};
+
+    glommio_run(|| async {
+        let fix = build_fixture();
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[..2].fill(std::f32::consts::FRAC_1_SQRT_2.next_up());
+        let source = seed_memory_with_vec(&fix, 1, vector).await;
+        let target = seed_memory_with_vec(&fix, 2, vector).await;
+        assert!(
+            fix.ctx
+                .executor
+                .index
+                .search_active(&vector, 2, Some(64))
+                .iter()
+                .any(|&(id, score)| id == target && score > 1.0),
+            "fixture must produce an above-one similarity for the target"
+        );
+        fix.sender.try_send((source, vector)).unwrap();
+
+        let worker = AutoEdgeWorker::new(fix.receiver.clone()).with_knobs(AutoEdgeKnobs {
+            top_k: 5,
+            similarity_threshold: 0.5,
+            ef_search: Some(64),
+        });
+        let ctx = WorkerContext {
+            ops: fix.ctx.clone(),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+
+        let key = EdgeKey {
+            from: NodeRef::Memory(source),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            to: NodeRef::Memory(target),
+            disambiguator: zero_disambiguator(),
+        }
+        .encode();
+        let txn = fix.metadata.read_txn().unwrap();
+        let table = txn.open_table(EDGES_TABLE).unwrap();
+        let edge = table.get(key.as_slice()).unwrap().unwrap().value();
+        assert_eq!(edge.origin, edge_origin::AUTO_DERIVED);
+        assert_eq!(edge.weight, 1.0);
     });
 }
 
@@ -378,7 +440,7 @@ fn worker_drains_within_100ms_despite_5s_interval() {
             });
 
         let mut sched = WorkerScheduler::new();
-        sched.register(Arc::new(worker), fix.ctx.clone()).unwrap();
+        sched.register(Rc::new(worker), fix.ctx.clone()).unwrap();
 
         // Enqueue AFTER the scheduler is running. The fix means the
         // worker is currently parked inside `recv_async`; the send
@@ -442,9 +504,16 @@ fn cycle_merges_real_target_and_weight_into_artifact_bundle() {
         let processed = worker.run_cycle(&wctx).await.unwrap();
         assert!(processed > 0);
 
-        let bundle = brain_ops::memory_artifact::read_memory_artifact(&fix.metadata, m1)
-            .unwrap()
-            .expect("artifact read must succeed");
+        let bundle = brain_ops::memory_artifact::read_memory_artifact(
+            &fix.metadata,
+            brain_metadata::RowScope::new(
+                fix.ctx.executor.caller_namespace,
+                fix.ctx.executor.caller_space,
+            ),
+            m1,
+        )
+        .unwrap()
+        .expect("artifact read must succeed");
         let graph = bundle
             .graph
             .expect("auto_edge must merge a graph fragment into m1's bundle");

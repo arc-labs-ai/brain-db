@@ -18,13 +18,15 @@
 //! so the check never assumes a particular canonicalisation or
 //! dedup outcome — it compares traversal against the graph as stored.
 
+use brain_metadata::DeclScope;
+use brain_metadata::RelationAttribution;
 use std::collections::{HashMap, HashSet};
 
 use brain_core::{
     canonical_pair, Cardinality, Entity, EntityId, EntityType, ExtractorId, Relation, RelationId,
     RelationTypeId, SessionId,
 };
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::relation::types::relation_type_intern;
 use brain_metadata::{
     relation_create, relation_get, relation_list_from, relation_list_to, traverse, MetadataDb,
@@ -55,7 +57,17 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
         T0,
     );
     let wtxn = db.write_txn().unwrap();
-    entity_put(&wtxn, scope(), SessionId::DEFAULT, &e).unwrap();
+    entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        scope(),
+        &e,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        T0,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -72,7 +84,7 @@ fn intern_type(
     let wtxn = db.write_txn().unwrap();
     let id = relation_type_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         None,
         None,
@@ -107,7 +119,14 @@ fn fresh_rel(t: RelationTypeId, from: EntityId, to: EntityId, symmetric: bool) -
 /// panics.
 fn try_create(db: &MetadataDb, r: &Relation) {
     let wtxn = db.write_txn().unwrap();
-    match relation_create(&wtxn, scope(), SessionId::DEFAULT, r, T0) {
+    match relation_create(
+        &wtxn,
+        scope(),
+        &RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        r,
+        T0,
+    ) {
         Ok(_) => {
             wtxn.commit().unwrap();
         }
@@ -295,7 +314,7 @@ proptest! {
         let r = fresh_rel(sym, a, b, true);
         let sym_id = {
             let wtxn = db.write_txn().unwrap();
-            let id = relation_create(&wtxn, scope(), SessionId::DEFAULT, &r, T0).unwrap();
+            let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::DEFAULT, &r, T0).unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -321,7 +340,7 @@ proptest! {
         {
             let wtxn = db.write_txn().unwrap();
             let mirror_id =
-                relation_create(&wtxn, scope(), SessionId::DEFAULT, &mirror, T0).unwrap();
+                relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::DEFAULT, &mirror, T0).unwrap();
             wtxn.commit().unwrap();
             prop_assert_eq!(mirror_id, sym_id, "(B,A) did not dedup onto (A,B)");
         }
@@ -334,7 +353,7 @@ proptest! {
         let ar = fresh_rel(asym, a, b, false);
         let asym_id = {
             let wtxn = db.write_txn().unwrap();
-            let id = relation_create(&wtxn, scope(), SessionId::DEFAULT, &ar, T0).unwrap();
+            let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::DEFAULT, &ar, T0).unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -505,7 +524,15 @@ fn symmetric_bookend_visible_from_both_sides() {
     let r = fresh_rel(t, a, b, true);
     let id = {
         let wtxn = db.write_txn().unwrap();
-        let id = relation_create(&wtxn, scope(), SessionId::DEFAULT, &r, T0).unwrap();
+        let id = relation_create(
+            &wtxn,
+            scope(),
+            &RelationAttribution::Unattributed,
+            SessionId::DEFAULT,
+            &r,
+            T0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     };
@@ -519,3 +546,11 @@ fn symmetric_bookend_visible_from_both_sides() {
         .iter()
         .any(|x| x.id == id));
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

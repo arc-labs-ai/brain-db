@@ -13,9 +13,10 @@ use pest::Parser as _;
 use crate::schema::ast::{
     AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
     ConditionValue, CostExpr, CostUnit, DurationAst, DurationUnit, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, KindCardinalityAst, KindDef, LiteralValue,
-    ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef, ResolverConfig, Schema,
-    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst, TriggerExpr,
+    ExtractorField, ExtractorKindAst, ExtractorTarget, HierarchyTierAst, KindCardinalityAst,
+    KindDef, LiteralValue, ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef,
+    ResolverConfig, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    TriggerExpr,
 };
 use crate::schema::parse_error::ParseError;
 
@@ -49,18 +50,8 @@ const MAX_NESTING_DEPTH: usize = 64;
 /// Reject documents whose bracket nesting exceeds [`MAX_NESTING_DEPTH`]
 /// before they reach the recursive-descent pest parser.
 ///
-/// A cheap single-pass byte scan that tracks the current `(`/`[`/`{`
-/// nesting depth. Brackets inside string literals, triple-quoted
-/// heredocs, and line comments do not count — they are opaque to the
-/// recursive grammar rules, so counting them would falsely reject
-/// legitimate documents (e.g. a prompt heredoc containing many unbalanced
-/// parens). Brackets inside a *closed* regex literal (`/.../` on a single
-/// line) are likewise skipped, because pest parses the literal as one
-/// atomic token. A lone `/` that does not close before the line ends is
-/// treated as an ordinary byte so that JSON-body brackets following it
-/// are still counted — see the `b'/'` arm. Byte scanning is sound because
-/// every relevant delimiter is ASCII and UTF-8 continuation bytes never
-/// collide with ASCII.
+/// DSL comments, regexes and heredocs are opaque. Inside the JSON
+/// captures (grammar.pest:243-244,370-389), only strings are opaque.
 fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -68,22 +59,52 @@ fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
     let mut line = 1usize;
     let mut col = 1usize;
     let mut depth = 0usize;
+    let mut json_depth = None;
+    let mut json_opener = None;
+    let mut significant_end = 0;
+    let mut failed_regex_end = 0;
 
     while i < len {
-        match bytes[i] {
+        let byte = bytes[i];
+        match byte {
             b'\n' => {
                 line += 1;
                 col = 1;
                 i += 1;
+                continue;
             }
-            b'#' => {
-                // Line comment: skip to (but not past) the newline.
+            b' ' | b'\t' | b'\r' => {
+                col += 1;
+                i += 1;
+                continue;
+            }
+            b'#' if json_depth.is_none() => {
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
+                continue;
+            }
+            _ => {}
+        }
+
+        let opens_json = json_opener.take() == Some(byte);
+        match byte {
+            b':' if json_depth.is_none() => {
+                // Extractor fields can follow keyword values without whitespace
+                // (grammar.pest:213-250), so recognize the suffix at the colon.
+                let preceding = &bytes[..significant_end];
+                json_opener = if preceding.ends_with(b"schema") {
+                    Some(b'{')
+                } else if preceding.ends_with(b"examples") {
+                    Some(b'[')
+                } else {
+                    None
+                };
+                col += 1;
+                i += 1;
             }
             b'"' => {
-                if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                if json_depth.is_none() && bytes[i..].starts_with(b"\"\"\"") {
                     // Triple-quoted heredoc: opaque until the next `"""`.
                     i += 3;
                     col += 3;
@@ -133,52 +154,48 @@ fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
                     }
                 }
             }
-            b'/' => {
-                // A `/` may open a regex literal (`/.../`) in a trigger/where
-                // clause, where pest parses the whole literal as one atomic
-                // token and never recurses into its brackets — so its
-                // contents are legitimately opaque to the depth cap. But `/`
-                // is also an ordinary byte inside a JSON `schema:`/`examples:`
-                // body, where the grammar *does* recurse once per `{`/`[`. We
-                // may only leave a span uncounted when pest treats it
-                // atomically — i.e. a genuine regex that closes with a
-                // matching `/` before the line ends. If no closing `/` appears
-                // before the next newline or EOF, this `/` is not a regex; the
-                // brackets that follow are real nesting and must be counted, or
-                // a payload like `schema: {/{{{...` would hide unbounded `{`
-                // from the cap and overflow pest's recursive descent.
-                //
-                // The look-ahead never re-scans a span it consumes (a closed
-                // regex is skipped whole; a non-regex `/` advances a single
-                // byte and the main loop counts the rest), so the scan stays
-                // linear overall.
+            b'/' if json_depth.is_none() && i >= failed_regex_end => {
                 let mut j = i + 1;
-                let mut closed = false;
+                let mut regex_line = line;
+                let mut regex_col = col + 1;
                 while j < len {
                     match bytes[j] {
-                        b'\\' => j += 2,
-                        b'/' => {
-                            closed = true;
-                            break;
+                        b'\\' if bytes.get(j + 1) == Some(&b'\n') => {
+                            j += 2;
+                            regex_line += 1;
+                            regex_col = 1;
                         }
-                        b'\n' => break,
-                        _ => j += 1,
+                        b'\\' => {
+                            j += 2;
+                            regex_col += 2;
+                        }
+                        b'/' | b'\n' => break,
+                        _ => {
+                            j += 1;
+                            regex_col += 1;
+                        }
                     }
                 }
-                if closed {
-                    // Genuine regex literal — atomic to pest. Skip it whole;
-                    // `j` indexes the closing `/`, and a closed regex cannot
-                    // contain a newline, so column advance is the byte count.
-                    col += j - i + 1;
+                if bytes.get(j) == Some(&b'/') {
+                    line = regex_line;
+                    col = regex_col + 1;
                     i = j + 1;
                 } else {
-                    // Not a regex — treat `/` as an ordinary byte and let the
-                    // main loop count any brackets that follow.
+                    // Each slash passed by this search is escaped and has
+                    // the same closing-delimiter search suffix.
+                    failed_regex_end = j;
                     col += 1;
                     i += 1;
                 }
             }
+            b'(' | b')' if json_depth.is_some() => {
+                col += 1;
+                i += 1;
+            }
             b'(' | b'[' | b'{' => {
+                if opens_json {
+                    json_depth = Some(depth);
+                }
                 depth += 1;
                 if depth > MAX_NESTING_DEPTH {
                     return Err(ParseError::Syntax {
@@ -194,6 +211,9 @@ fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
             }
             b')' | b']' | b'}' => {
                 depth = depth.saturating_sub(1);
+                if json_depth == Some(depth) {
+                    json_depth = None;
+                }
                 col += 1;
                 i += 1;
             }
@@ -202,6 +222,7 @@ fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
                 i += 1;
             }
         }
+        significant_end = i.min(len);
     }
 
     Ok(())
@@ -272,11 +293,11 @@ pub fn parse_schema(input: &str) -> Result<Schema, ParseError> {
 // ---------------------------------------------------------------------------
 
 fn parse_namespace_decl(pair: Pair<'_, Rule>) -> String {
-    let ident = pair
+    let name = pair
         .into_inner()
         .next()
-        .expect("namespace_decl always has an identifier child");
-    ident.as_str().to_string()
+        .expect("namespace_decl always has a namespace_name child");
+    name.as_str().to_string()
 }
 
 fn parse_entity_type_def(pair: Pair<'_, Rule>) -> Result<EntityTypeDef, ParseError> {
@@ -422,6 +443,7 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
     let mut subject: Option<SubjectTypeDecl> = None;
     let mut object: Option<ObjectTypeDecl> = None;
     let mut stateful: Option<bool> = None;
+    let mut volatile = false;
     let mut description: Option<String> = None;
     let mut retention: Option<DurationAst> = None;
 
@@ -455,6 +477,13 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("stateful field always has bool_literal child");
                 stateful = Some(b.as_str() == "true");
+            }
+            Rule::predicate_volatile_field => {
+                let b = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::bool_literal)
+                    .expect("volatile field always has bool_literal child");
+                volatile = b.as_str() == "true";
             }
             Rule::predicate_description_field => {
                 let s = child
@@ -491,6 +520,7 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
         subject,
         object,
         stateful,
+        volatile,
         description,
         retention,
     })
@@ -667,6 +697,7 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
         to_type: String::new(),
         cardinality: CardinalityAst::ManyToMany,
         symmetric: false,
+        hierarchy: None,
         properties: Vec::new(),
         description: None,
     };
@@ -707,6 +738,13 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("symmetric field has bool_literal");
                 def.symmetric = b.as_str() == "true";
+            }
+            Rule::relation_hierarchy_field => {
+                let d = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::hierarchy_decl)
+                    .expect("hierarchy field has hierarchy_decl");
+                def.hierarchy = parse_hierarchy_decl(d.as_str());
             }
             Rule::relation_properties_block => {
                 for attr in child.into_inner() {
@@ -753,6 +791,20 @@ fn parse_cardinality(s: &str) -> CardinalityAst {
         "many-to-one" => CardinalityAst::ManyToOne,
         "many-to-many" => CardinalityAst::ManyToMany,
         other => unreachable!("cardinality produced {other:?}"),
+    }
+}
+
+/// `hierarchy: false` is the explicit spelling of "not a hierarchy" and
+/// yields `None`. The two tiers the architecture forbids parse to `Some` so
+/// the validator refuses them by name.
+fn parse_hierarchy_decl(s: &str) -> Option<HierarchyTierAst> {
+    match s {
+        "false" => None,
+        "reported" => Some(HierarchyTierAst::Reported),
+        "observed" => Some(HierarchyTierAst::Observed),
+        "asserted" => Some(HierarchyTierAst::Asserted),
+        "curated" => Some(HierarchyTierAst::Curated),
+        other => unreachable!("hierarchy_decl produced {other:?}"),
     }
 }
 
@@ -1626,7 +1678,7 @@ mod tests {
 
     #[test]
     fn syntax_error_carries_line_col() {
-        let err = parse_schema("namespace 123\n").unwrap_err();
+        let err = parse_schema("namespace -x\n").unwrap_err();
         match err {
             ParseError::Syntax { line, col, .. } => {
                 assert!(line >= 1);

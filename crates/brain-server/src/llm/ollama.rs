@@ -14,10 +14,10 @@ use brain_workers::{Summarizer, SummarizerError};
 use serde::Serialize;
 use tracing::warn;
 
+use crate::consolidation_prompt::combined_prompt;
 use crate::llm::bridge::{BridgePayload, SummarizerBridge};
-use crate::llm::prompt::combined_prompt;
 
-pub(crate) struct OllamaSummarizer {
+pub struct OllamaSummarizer {
     base_url: String,
     model: String,
     temperature: f32,
@@ -25,7 +25,7 @@ pub(crate) struct OllamaSummarizer {
 }
 
 impl OllamaSummarizer {
-    pub(crate) fn new(
+    pub fn new(
         base_url: String,
         model: String,
         temperature: f32,
@@ -41,8 +41,16 @@ impl OllamaSummarizer {
 }
 
 impl Summarizer for OllamaSummarizer {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    /// `namespace` is accepted and ignored: a locally-hosted model has no
+    /// credential to resolve and bills no one, so there is nothing to
+    /// attribute the call to.
     fn summarize<'a>(
         &'a self,
+        _namespace: &'a str,
         memories: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = Result<String, SummarizerError>> + 'a>> {
         let bridge = self.bridge.clone();
@@ -70,13 +78,13 @@ impl Summarizer for OllamaSummarizer {
     }
 }
 
-pub(crate) struct OllamaRequest {
+pub struct OllamaRequest {
     pub url: String,
     pub body: OllamaBody,
 }
 
 #[derive(Serialize)]
-pub(crate) struct OllamaBody {
+pub struct OllamaBody {
     pub model: String,
     pub prompt: String,
     pub stream: bool,
@@ -84,16 +92,19 @@ pub(crate) struct OllamaBody {
 }
 
 #[derive(Serialize)]
-pub(crate) struct OllamaOptions {
+pub struct OllamaOptions {
     pub temperature: f32,
 }
 
-pub(crate) async fn execute(
+/// Abandons the whole round trip past `timeout`; the client bounds only how
+/// long a connection may take to establish.
+pub async fn execute(
     client: &reqwest::Client,
     req: OllamaRequest,
+    timeout: std::time::Duration,
 ) -> Result<String, SummarizerError> {
     let OllamaRequest { url, body } = req;
-    let resp = match client.post(&url).json(&body).send().await {
+    let resp = match client.post(&url).timeout(timeout).json(&body).send().await {
         Ok(r) => r,
         Err(e) => {
             return Err(SummarizerError::Failed(format!("ollama POST {url}: {e}")));

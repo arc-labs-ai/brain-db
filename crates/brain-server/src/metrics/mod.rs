@@ -22,8 +22,16 @@
 //! - `brain_wal_size_bytes` / `brain_wal_segments` /
 //!   `brain_metadata_size_bytes` / `brain_arena_*` (per-shard storage
 //!   gauges).
-//! - request / connection-extended / HNSW / embedder / memory / process
-//!   families.
+//! - `brain_extraction_queue_depth` /
+//!   `brain_extraction_queue_oldest_age_seconds` (per-shard derivation
+//!   backlog gauges, read from the durable queue table).
+//! - request (`brain_request_*`), extended connection / frame, HNSW,
+//!   query / retriever, writer, extractor, derivation-admission, LLM
+//!   in-flight, auto- / temporal- / causal-edge, statement-embed,
+//!   trace-pipeline and `process_*` families.
+//! - `brain_embed_cue_cache_{hits,misses,evictions}_total` /
+//!   `brain_embed_cue_cache_entries` (the process's cue cache, one series
+//!   per `billing="operator"|"byo"`, never per namespace).
 //!
 //! ## Deferred metric families
 //!
@@ -41,7 +49,6 @@
 // unused by current emit sites (process gauges are scalars; request
 // gauges use `inc`/`dec`). Connection-extended metrics
 // (`brain_connections_closed_total{reason=...}` etc.) light them up.
-#![allow(dead_code)]
 
 pub mod counter;
 pub mod exposition;

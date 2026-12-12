@@ -3,467 +3,635 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/arc-labs-ai/brain-db/actions/workflows/ci.yml"><img src="https://github.com/arc-labs-ai/brain-db/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
-  <a href="#status"><img src="https://img.shields.io/badge/status-pre--release%20v0.1.0-orange.svg" alt="Status"></a>
-  <a href="#tech-stack"><img src="https://img.shields.io/badge/language-Rust-orange.svg" alt="Rust"></a>
-  <a href="#platform-support"><img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Linux"></a>
-  <a href="spec/"><img src="https://img.shields.io/badge/spec-149%20files-blue.svg" alt="Spec"></a>
+  <a href="#platform"><img src="https://img.shields.io/badge/platform-Linux%20only-lightgrey.svg" alt="Linux only"></a>
+  <a href="#building-from-source"><img src="https://img.shields.io/badge/rust-1.95%2B-orange.svg" alt="Rust 1.95+"></a>
+  <a href="#current-state"><img src="https://img.shields.io/badge/status-pre--release-orange.svg" alt="Pre-release"></a>
 </p>
 
 # Brain
 
-> **A memory database for AI agents.** Stores four record types — Memory, Entity, Statement, Relation — with explicit provenance, confidence, and bi-temporal validity. Fused retrieval (semantic + lexical + entity-graph + temporal) combined with weighted rank fusion. One Rust core, one wire protocol, one schema. Apache 2.0.
+**A memory engine for AI agents.** Your agent writes what it learns in natural
+language and reads it back by meaning rather than by key. Brain owns its
+storage, its wire protocol and its index, so there is one process to run
+instead of a vector store, a graph store, a full-text index, an extraction
+pipeline, and the glue that tries to keep the four consistent.
 
-```text
-$ brain-server --config config/dev.toml
-─────────────────────────────────────────────────────────────────────────────
-  ◉ brain-server  v0.1.0  ·  listening 127.0.0.1:9090 (wire) · :9092 (admin)
-  ◉ p99 recall 4.2ms  ·  WAL synced  ·  HNSW warm
-  ◉ schema: brain:core + acme:sales (2 namespaces, 14 types)
-─────────────────────────────────────────────────────────────────────────────
+It is built for applications that hold memory **on behalf of many end users**.
+Three properties follow from that and shape everything else:
 
-# Brain ships no client. Any language speaks the binary wire protocol (§04)
-# directly — CBOR payloads, documented per-opcode field schemas. Conceptually:
+- **Multi-tenant by construction.** Every row belongs to a `(namespace, space)`
+  pair, and the scope comes from the API key the connection presented — never
+  from the request. A caller cannot name the space it writes to.
+- **Encrypted per end user.** A row names the *subject* it belongs to, and that
+  subject's data key is what its text, its embedding and its write artifact are
+  sealed under. Erasure is implemented by destroying the key, and it produces a
+  signed receipt that states its limits as well as its guarantee.
+- **Thread-per-core.** The shard runtime is [glommio](https://github.com/DataDog/glommio)
+  over `io_uring`, one shard pinned per core, one writer per shard.
 
-ENCODE  "Had a difficult conversation with Alex about the project"
-  → ENCODED                                          LSN 1 · s1/m1/v1 ·  9 ms
+> ### Brain is Linux-only
+>
+> `io_uring`, `mmap`/`mremap`, `fallocate` and `FICLONE` have no sane
+> cross-platform substitute, so `brain-storage` **fails to compile** on macOS,
+> Windows and BSD rather than falling back silently. Kernel ≥ 5.15. On a Mac,
+> run the container or use the supplied dev container — see
+> [Platform](#platform).
 
-RECALL  "conflicts with Alex"  top_k=5
-  # → ranked by semantic similarity, edge proximity, recency, and salience
-  #   — not just vector distance.
+---
 
-# RECALL always fuses semantic + lexical + entity-graph via RRF — one
-# read path. The typed graph is always live; declaring your own entity
-# and relation types extends entity-anchored traversal to your vocabulary.
-RECALL  "what's Priya working on?"
+## Writing and reading back
+
+Brain ships the database, not a client. The clients live in
+[`brain-sdk`](https://github.com/arc-labs-ai/brain-sdk) (Rust, Python,
+TypeScript). In Python:
+
+```python
+from brain_db_sdk import Auth, BrainClient, EncodeBuilder, RecallBuilder
+
+# Auth is mandatory. There is no anonymous mode and no config knob to disable it.
+with BrainClient.connect("127.0.0.1", 8080, Auth.token(b"brain_...")) as client:
+    client.encode(EncodeBuilder("Priya pushed the Helios launch to next Friday").build())
+    client.encode(EncodeBuilder("Alex said the staging cluster keeps OOMing").build())
+
+    # The cue shares no words with either memory. It is matched by meaning.
+    answer = client.recall(RecallBuilder("what slipped on the schedule?").limit(5).build())
+
+    for memory in answer.memories:
+        print(memory.text)
 ```
 
----
+A recall answer carries two channels. `answer.memories` is the evidence.
+`answer.claims` is the answer itself, when the caller declared one — a
+`(subject, predicate)` cell that Brain resolves out of its cell index rather
+than out of a similarity ranking. `answer.shape` says which you got:
+`PASSAGES` has no claim and its memories *are* the answer, `SINGULAR` / `SET` /
+`CONTESTED` carry claims, and `EMPTY` is an explicit *nothing I hold answers
+this* — never a nearest match returned out of politeness. Declaring a shape is
+optional; asking for neither gives you `PASSAGES`, reported as not-declared
+rather than as something Brain inferred.
 
-## Table of contents
-
-- [Why Brain](#why-brain)
-- [What Brain stores](#what-brain-stores)
-- [Schema is always on](#schema-is-always-on)
-- [Quickstart](#quickstart)
-- [Cognitive operations](#cognitive-operations)
-- [Architecture in 30 seconds](#architecture-in-30-seconds)
-- [Performance targets](#performance-targets)
-- [Status](#status)
-- [Future scope](#future-scope)
-- [Documentation](#documentation)
-- [Repository layout](#repository-layout)
-- [Tech stack](#tech-stack)
-- [Platform support](#platform-support)
-- [Contributing](#contributing)
-- [License](#license)
+The same surface is available over HTTP/JSON through
+[`brain-edge`](https://github.com/arc-labs-ai/brain-edge), which defines the
+JSON contract and is open source.
 
 ---
 
-## Why Brain
+## Running it
 
-Today's agent stacks duct-tape four or five storage systems: a vector database for similarity, a graph database for relationships, a full-text store for keyword matching, an LLM extraction pipeline, plus an orchestration layer that pretends to keep them consistent. Half of that orchestration is reinventing transaction semantics across systems that don't agree on what "committed" means.
+From the `brain-db` checkout, use Docker Compose 2.24 or later:
 
-Brain collapses the stack into one Rust core with one wire protocol and one schema:
-
-- **Cognitive verbs, not CRUD.** `encode` / `recall` / `plan` / `reason` / `forget` are the primitive operations.
-- **Fused retrieval out of the box.** Three retrievers (semantic / lexical / graph) combined via weighted RRF — not "top-k by cosine."
-- **Provenance is first-class.** Every typed claim carries an evidence list back to source memories, plus four bi-temporal timestamps.
-- **Predictable tail latency.** Thread-per-core (Glommio + `io_uring`), single-writer-per-shard, lock-free reads, group-commit WAL.
-- **Apache 2.0, end to end.** No premium edition, no SaaS lock-in. The typed graph, the extractor pipeline, the reranker, and the schema DSL are all in the open repo.
-
-The architectural justification, the five design wedges, and the comparison with adjacent systems (Pinecone, Qdrant, Neo4j, Mem0, Letta, Zep) are in [`spec/01_architecture/`](spec/01_architecture/00_purpose.md).
-
----
-
-## What Brain stores
-
-Four record types, one database:
-
-| Record | What it is | Example |
-|---|---|---|
-| **Memory** | Raw experience — text + 384-dim embedding + salience + edges + provenance | `"Alex pushed the deadline to next Friday"` |
-| **Entity** | Canonical noun with a stable UUIDv7 identity, alias list, and typed attributes | `Person(canonical_name="Alex Chen", aliases=["Alex"])` |
-| **Statement** | Typed claim about entities — `Fact` / `Preference` / `Event` — with confidence and bi-temporal validity | `Event(subject=alex, predicate=pushed, object="deadline to Friday", valid_from=t0, confidence=0.92)` |
-| **Relation** | Typed binary edge between entities, with cardinality and evidence | `reports_to(alex, priya)` |
-
-Entities, Statements, and Relations are derived from Memories by a three-tier extractor pipeline (pattern → GLiNER classifier → LLM with prompt cache). The pipeline runs on every shard; a candidate persists only if its type is declared in an active schema. The seeded `brain:` system schema is always present, and declaring your own types (below) widens what gets admitted.
-
-The full data model is in [`spec/02_data_model/`](spec/02_data_model/00_purpose.md).
-
----
-
-## Schema is always on
-
-Schema is not a mode you switch into — it is active from byte zero. Every shard seeds the reserved `brain:` system namespace, so the full pipeline (typed extraction, entity/statement/relation writes, entity-anchored retrieval) runs on every deployment. There is no memory-only mode to opt out of and no runtime gate that turns the typed graph on.
-
-What a schema controls is **admission**, not activation. A write — explicit or extractor-driven — persists a typed row only if its entity type, predicate, or relation type is declared in some active schema; the seeded system namespace is always one of them. Declaring your **own** types is optional and purely additive: `SCHEMA_UPLOAD` merges your declarations into the active set, widening what gets admitted and enabling typed queries over your vocabulary. It never gates any retrieval, extraction, or index path.
-
-| Posture | What persists | Use it when |
-|---|---|---|
-| **System schema only** (default) | Extraction runs, but only candidates matching the seeded `brain:` types are admitted; everything is recallable as memory + whatever the system types cover. | Prototyping; semantic memory without a domain vocabulary; small agents. |
-| **Your types declared** | All of the above + your entity/statement/relation types admitted, so extraction persists domain rows and entity-anchored queries range over your graph. | Production agents that need provenance, temporal reasoning, supersession, or entity-anchored queries over your own vocabulary. |
-
-You can declare types at any time; a declaration after months of use kicks off a backfill over already-stored memories. Declaring your own vocabulary is first-class, not a heavier "mode."
-
-The DSL is documented in [`spec/03_schema/`](spec/03_schema/00_purpose.md). Example:
-
-```text
-namespace acme
-
-define entity_type Person {
-    attributes {
-        email:    text optional unique
-        team:     text optional
-        timezone: text optional
-    }
-}
-
-define predicate prefers {
-    kind:   Preference
-    object: Value<text>
-}
-
-define relation_type reports_to {
-    from:        Person
-    to:          Person
-    cardinality: many-to-one
-}
-
-define extractor preferences {
-    kind:                 llm
-    target:               statement Preference
-    trigger:              on encode where memory.kind = episodic
-    model:                "gpt-4o-mini"
-    confidence_threshold: 0.7
-    cache:                enabled
-}
+```bash
+cp .env.example .env     # then fill in the two required values below
+docker compose up -d --build brain
 ```
 
+Compose passes the full `.env` to Brain. For a published image and the
+configuration load order, see [Deploying Brain](DEPLOY.md).
+
+```bash
+curl -fsS http://127.0.0.1:9091/healthz   # liveness
+curl -fsS http://127.0.0.1:9091/readyz    # 200 once every shard serves
+```
+
+### Required settings at startup
+
+The stock Compose launch requires `BRAIN__ADMIN__TOKEN` and
+`BRAIN_EMBED_OPENAI_KEY` in `.env`. The server checks the following settings
+before any startup side effects and reports every missing setting in one error.
+
+| Setting | How to supply it |
+|---|---|
+| `[admin] token` | Set a nonblank token in TOML or through `BRAIN__ADMIN__TOKEN`. Every `/v1/*` admin route requires it as a bearer token. |
+| Embedding API key | Set the nonblank variable named by `[embedder] key_env` (typically `BRAIN_EMBED_OPENAI_KEY`), or configure a readable, nonempty file with `[embedder] key_file`. |
+
+On first boot, Brain embeds three frozen probe inputs and binds the data set
+to the vector space they measure. Startup fails if the probe is throttled or
+otherwise unsuccessful.
+
+Compiled defaults have the lowest priority, followed by the selected TOML
+and then nonblank `BRAIN__` overrides. The TOML path comes from `--config`,
+then `BRAIN_CONFIG`, then `config/dev.toml`. Empty and whitespace-only
+`BRAIN__` values count as unset. Unknown `BRAIN__` keys cause an error
+naming the variable. Launchers pass `.env` values into the process
+environment. The server never reads `.env` directly.
+
+The embedding endpoint itself is declared in `[embedder]` — the vendor, a proxy
+or gateway, or a local vLLM or Ollama. Whatever answers there must answer the
+OpenAI embeddings shape. `dimensions` must equal the width the build was
+compiled for.
+
+### Ports
+
+| Port | Surface | Expose? |
+|---|---|---|
+| **8080** | Data plane — the binary wire protocol, CBOR over TCP. SDKs connect here. | yes |
+| **9091** | Public HTTP — `/healthz`, `/readyz`, `/metrics`. Nothing else. | yes |
+| **9092** | Admin HTTP — `/v1/*`: key mint and revoke, snapshots, backfill, audit, erasure, legal holds. | **no** — loopback inside the container; reach it with `docker compose exec` |
+
+`curl` reaches only the metrics listener. The data port speaks a binary
+protocol, not HTTP.
+
+### Docker needs two concessions
+
+`--security-opt seccomp=unconfined`, because the default profile blocks the
+`io_uring` syscalls, and `--ulimit memlock=-1`, because each shard's reactor
+pins its submission and completion rings. Without the raised memlock limit no
+shard comes up at all. Both are set in the shipped `docker-compose.yml`.
+
+### Before a namespace can write
+
+A deployment holds **no LLM provider credential of its own** — there is no
+`[llm] api_key` and no `OPENAI_API_KEY` gate. A namespace registers its own key
+over the wire (`LLM_CREDENTIAL_PUT`), Brain seals it, and the model-backed
+stages bill the tenant that owns the memory being processed. Extraction and
+HyPE both need it, so until a namespace registers one its writes are refused
+rather than stored ungrounded.
+
+There is a second credential, not one: `EMBED_CREDENTIAL_PUT` registers a
+tenant's own embedding key, because every write Brain accepts and every
+semantic read it serves costs an embedding call. Registering one does not cover
+the other. A tenant brings a key, never a model — the shard's indexes hold
+vectors from exactly one model, so registration is refused unless the named
+provider's vector space is the one the arena is already bound to.
+
+The full operator guide — sizing, upgrade and rollback, backup, minting the
+first API key — is [`DEPLOY.md`](DEPLOY.md).
+
 ---
 
-## Quickstart
+## The concepts
 
-**Requires:** Docker, [`@devcontainers/cli`](https://github.com/devcontainers/cli) (`npm install -g @devcontainers/cli`).
+**Namespace** — the tenant. It owns schemas, credentials and spaces, and it is
+the routing unit: `BLAKE3(namespace) % shard_count` (with per-namespace
+overrides) picks the shard, and every space of that namespace lives on it. Its
+lexical indexes are its own, so no read walks another namespace's postings.
+
+**Space** — one of a tenant's applications, and the isolation unit a key is
+bound to. The id is derived, not assigned:
+
+```text
+space_id = UUIDv5( UUIDv5(BRAIN_ROOT_NAMESPACE_UUID, namespace), space_string )
+```
+
+Folding the namespace into the seed means the same space string under two
+namespaces lands on two disjoint ids. The derivation is pinned by a golden
+test, because changing it would re-key every space in every deployment.
+
+**Subject** — the end user, agent or service account a row belongs to. The
+application supplies the id; the engine never mints one. This is the identity a
+data key is derived for and the identity an erasure destroys. A row that carries
+no subject carries no erasable content. The all-zero id is the reserved
+**knowledge base**: curated content with no contributing end user, readable by
+every key in the namespace, which no erasure reaches.
+
+**Session** — a soft grouping inside a space: a conversation, a run, a thread.
+A filter and a grouping key. **Not a boundary.**
+
+**Memory** — what you wrote, plus its embedding and the write-artifact bundle
+the pipeline produced. All three are sealed; none has a plaintext form.
+
+**Entity** — a canonical noun with a stable UUID identity, an alias list and
+typed attributes. Each spelling of its name lives on a *mention* sealed under
+the subject who named it, which is why an entity survives an erasure while its
+readable name may not.
+
+**Statement** — a typed claim: a subject, a predicate, an object, a confidence
+and a validity window, with evidence back to the memories it came from. Claims
+land in a **cell**, one `(subject, predicate)` pair, which is what lets a read
+ask *what is the current value here* instead of *what looks similar*.
+
+**Relation** — a typed binary edge between two entities, with cardinality and
+evidence.
+
+> **One word, two meanings.** A statement's *subject* is the S of its triple —
+> the entity the claim is about. A row's *subject* is the end user it belongs
+> to. The repo uses both; they are unrelated, and only context separates them.
+
+Entities, statements and relations are derived from memories by a three-tier
+extractor pipeline — pattern, then a classifier, then an LLM, in that
+order, so the LLM tier sees the cheap tiers' output. A candidate persists only
+if its type is declared in an active schema; the seeded `brain:` system schema
+is always one of them, so extraction runs on every deployment with no mode to
+switch on. Declaring your own types is additive: it widens what is admitted and
+lets typed queries range over your vocabulary.
+
+---
+
+## Architecture
+
+Two runtimes on one host. The connection layer is Tokio — accept TCP, optional
+TLS, validate the 32-byte `BRN0` frame header, dispatch. The shard layer is
+glommio: thread-per-core, `io_uring`, one writer per shard. They talk over
+channels; per-shard data never crosses the boundary.
+
+A shard serves requests concurrently on its one core. Writes serialize
+structurally rather than by a lock — a redb write transaction contains no
+`await`, so it is atomic on a single-threaded executor.
+
+### What one shard holds
+
+| Structure | Role |
+|---|---|
+| Arena | mmap'd file of 64-byte slots: occupancy, slot version, embedding-model fingerprint, timestamps. **No embedding** — the vector lives sealed in redb. Populated by WAL recovery and read once per restart to rebuild the index. |
+| WAL | Per-shard, segmented, over `glommio::io::BufferedFile` (`io_uring`, buffered — *not* `O_DIRECT`). Group commit via `write_at` + `fdatasync`. Every record carries CRC32C and an LSN. |
+| redb | Embedded ACID B-tree: memory metadata, edges, the typed-graph tables, the cell index, idempotency, the durable LSN checkpoint. |
+| HNSW × 5 | Memory, entity, statement, HyPE question, and the statement↔question bridge. Full precision, exact cosine. |
+| tantivy × 2 | BM25 over memory text and over statement text, per namespace. |
+| LLM cache | A separate redb for extractor and HyPE responses, with TTL. Each response is sealed under its memory's subject key, so erasing the subject makes it unreadable and unaddressable. |
+
+### The write path
+
+The shard writer reserves pending-index capacity for the whole memory write
+batch before appending to the WAL. `hnsw.pending_capacity` defaults to 1,024
+slots per shard and has a minimum of 1,000 slots per shard.
+
+- If the batch needs more slots than the shard's total pending-index capacity,
+  the writer returns `InvalidRequest`. Split the batch into smaller batches.
+- If the batch fits within total capacity but the pending tier has too few
+  free slots, the writer returns `Overloaded` (`0x0091`). Retry later.
+
+Both refusals occur before WAL append and leave no changes from the rejected
+write batch. For an admitted batch, the lexical hand-off enqueues work and can
+apply backpressure before the acknowledgement.
+
+```mermaid
+flowchart TB
+    C["client — ENCODE text"] --> W["shard writer"]
+    W --> R["reserve pending-index capacity"]
+    R -->|needs more than total capacity| I["InvalidRequest — split the batch"]
+    R -->|fits total capacity but too few free slots| O["Overloaded 0x0091 — retry later"]
+    I --> C
+    O --> C
+
+    subgraph ACK["inside the ack"]
+        direction TB
+        S1["WAL append — group-commit fdatasync"]
+        S2["redb apply — every phase + idempotency stamp"]
+        S3["redb commit"]
+        S4["install searchable pending overlay entries"]
+        S5["lexical hand-off — enqueue, backpressures"]
+        S1 --> S2 --> S3 --> S4 --> S5
+    end
+
+    R -->|capacity reserved| S1
+    ACK -->|durable ack| C
+
+    ACK -.->|queued| BG["per-shard background workers"]
+    BG --> B1["auto-edge · temporal-edge · causal-edge"]
+    BG --> B2["extractors · HyPE questions · statement-embed"]
+    BG --> B3["lexical index commit"]
+    S4 -.-> P["background HNSW publication"]
+    P --> G["published HNSW graph"]
+    B1 & B2 & B3 -.->|StageCompleted events| C
+```
+
+After the durable commit, the vector becomes searchable through the pending
+overlay before the acknowledgement. Background publication folds pending
+vectors into the HNSW graph. Edges, extraction, HyPE questions, and the lexical
+commit can lag an acknowledged write. Callers can wait for the
+`StageCompleted` event for the derived stage they depend on.
+
+Every mutation in Brain — encode, forget, link, entity create, statement
+supersede, extractor outcome, slot reclaim — is one `Write` composed of phases,
+applied against one redb transaction, in one WAL envelope, with one event
+burst. There is no separate "typed-graph write" path.
+
+### The read path
+
+A recall fans out across lanes — semantic over HNSW, lexical over BM25, and the
+entity graph — and fuses them by reciprocal rank fusion:
+
+```text
+RRF_score(d) = Σ_i  w_i / (k + rank_i(d))
+```
+
+RRF ranks by agreement across lanes rather than by any one lane's score scale,
+which is why a lexical hit and a semantic hit can be compared at all. A cross-
+encoder reranker exists and would re-sort on
+`normalize(fused_score) + 0.5 · normalize(logit)` — but it **ships disabled**
+and the image carries no weights. See [Limitations](#limitations).
+
+A declared cell is a different read entirely: it resolves out of the cell index
+by key, which is why `EMPTY` can mean *nothing was ever written here* rather
+than *retrieval came up short*.
+
+### Encryption and erasure
+
+Keys form a tree. Destroying a node makes every ciphertext beneath it
+unrecoverable wherever that ciphertext exists — the live store, a snapshot, a
+backup — and the read then refuses rather than returning less.
+
+```text
+deployment key ring (KEK)
+└── space key                      one per (namespace, space); a space purge destroys it
+    ├── name-tag MAC key           entity name tags, comparable across subjects in the space
+    ├── space-level payload key    rows naming no subject: cover, but NOT erasure
+    └── subject data key           one per subject — this is what an erasure destroys
+        └── row payloads           memory text · write artifact · embedding · mentions · audit
+```
+
+A memory's text, its artifact bundle and its embedding are sealed together and
+by the same key, because sealing any one alone would be cosmetic: the artifact
+bundle holds the analyzed term list for the very text beside it, and a stored
+embedding reconstructs an approximation of its source text. There is no
+unsealed form for a reader to fall back to.
+
+**Erasure has exactly one way to fail**: a keystore backup taken before a
+destruction carries the wrapped key live again. So a destruction is a *record*
+before it is an absence — signed, hash-chained, and replicated to write-once
+storage under separate custody before the key is destroyed — and a keystore
+opens only at or ahead of that log. `POST /v1/erasure` is an operator action on
+the admin plane, deliberately not a wire request; a legal hold refuses the whole
+request and nothing is applied.
+
+The receipt a tenant receives contains **nothing erasable** — identifiers,
+counts, timestamps and log positions, never content — which is why it never
+itself needs erasing. It carries a not-reached register alongside the
+guarantee, because a receipt naming only what was destroyed would be a narrower
+truth presented as a complete one. Read the register digest narrowly: it is
+tamper-evidence over this build's disclosure, not evidence that the disclosure
+is whole.
+
+### Security
+
+- **Authentication is mandatory and fail-closed.** Every data-plane connection
+  presents an API key at handshake. The server stores only `BLAKE3(secret)`;
+  the plaintext never touches disk.
+- **Scope comes from the key record**, not the request: `(namespace, space,
+  permissions)` is read out of the key the connection authenticated with.
+- **Permissions are a bitfield** of twelve capabilities: `ENCODE`, `RECALL`,
+  `FORGET`, `LINK`, `SCHEMA_UPLOAD`, `ADMIN`, `ACT_AS`, `LLM_CREDENTIAL`,
+  `RESOLVE`, `INTROSPECT`, `SCHEMA_ADMIN`, `MAINTENANCE`. `INTROSPECT` reads
+  namespace configuration; `SCHEMA_ADMIN` replaces and drops declared types;
+  `MAINTENANCE` controls backfill cancellation. These three are delegable;
+  schema administration and maintenance are excluded from `READ_WRITE`.
+  `LLM_CREDENTIAL` is separate from both `ADMIN` and the write
+  bundle on purpose — a key that can store a memory must not also be able to
+  replace the credential that pays to process it. `RESOLVE` is in no bundle,
+  and needs a trust tier at least as high as the contest it is used on.
+- **Delegation is bounded.** A trusted service principal — an edge or gateway
+  fronting many tenants — may hold `ACT_AS` and set a per-request
+  `act_as { namespace, space }`. Honored only when the target is in that key's
+  allowlist and the delegated grant is bounded by what the delegator holds.
+  `ADMIN`, `ACT_AS` and `LLM_CREDENTIAL` never survive a delegation hop, so a
+  delegated operation can never itself delegate.
+- **Wire TLS is opt-in, and TLS 1.3 only when on.** rustls with `aws-lc-rs`;
+  TLS 1.2 is compiled out, so there is no downgrade to negotiate. `enabled =
+  true` without both PEM paths is refused at boot rather than serving
+  plaintext.
+- **The admin plane stays on loopback.** Front it with your own proxy rather
+  than publishing 9092.
+
+Threat model and hardening: [`SECURITY.md`](SECURITY.md). **Report
+vulnerabilities privately**, never as a public issue.
+
+---
+
+## Limitations
+
+Listed so they are not mistaken for bugs. Each one is the current state of this
+tree, not a roadmap summary.
+
+- **Single-node. No replication.** Node loss means restore-from-snapshot.
+  Clustering and replication are both unstarted.
+- **Linux only.** `io_uring` and friends. The build fails loudly elsewhere.
+- **Cross-encoder rerank ships off, with no weights.** `[rerank] enabled =
+  false`, and the published image carries no cross-encoder model. Setting
+  `enabled = true` without weights is **not** a graceful degradation to
+  RRF-only: the shard fails to spawn with `CrossEncoderInitFailed`. Left
+  disabled, every recall orders by RRF alone, nothing is refused, and
+  `GET_CAPABILITIES` reports `rerank: false` so a client knows what it holds.
+- **Consolidation produces nothing by default.** The worker runs, but
+  `[summarizer] backend = "disabled"` makes it a no-op. A real backend needs
+  the `summarizer-llm` or `summarizer-ollama` build feature, and the published
+  image is built with neither.
+- **One embedding model per data set, bound at first boot.** There is no
+  in-place migration. Changing models means a fresh data directory and a full
+  re-ingest.
+  Retrieval quality and language coverage are properties of the endpoint you
+  pointed `[embedder]` at, not of Brain.
+- **A delegated write names no subject.** `act_as` selects a namespace and a
+  space, never a subject, and nothing on the wire carries an end user's subject
+  id. So a delegated write's payloads are sealed under the space-level key —
+  cover against a space purge, but **outside the reach of any subject
+  erasure** — and an entity-mention write is refused outright rather than
+  attributed to the delegating credential. This is the hosted path, so it is
+  the gap that matters most.
+- **The destruction log's head is not anchored by the engine.** The chain is
+  tamper-evident against an outsider; making it evidence against the *operator*
+  needs the head anchored to write-once storage under separate custody, and
+  nothing here publishes that anchor today. Stated, not assumed.
+- **The plugin surface is unwired.** `brain-plugins` compiles, and nothing in
+  the workspace depends on it: no shard builds a registry, no plugin ships, and
+  the enricher seam is invoked only from its own tests. `brain-extractors`'
+  `enricher_hook` and `supersede_source` likewise have no production call site.
+- **Several workers are off by default**, and the operator opts in:
+  `EntityGc`, `StatementReclaim`, `PredicateGc`. `Residency` is disabled
+  deliberately — the only residency source that exists is the inert one.
+- **No index quantization.** `brain-index` implements and exports the PQ
+  primitives, but no index path builds or reads a quantized store and
+  `IndexParams` carries no PQ settings. Nothing in a running deployment is
+  quantized; HNSW is RAM-heavy at scale.
+- **Slot reuse is not on the live write path.** The free-list allocator is
+  implemented and exercised by recovery, but the writer still mints from a
+  `next_slot` atomic. Slot *versioning* is enforced regardless, via the
+  `MemoryId` encoding, so a stale reference resolves to `NotFound` and never to
+  someone else's data.
+- **`SUBSCRIBE`'s similarity filter has no initial snapshot.** A `similar_to`
+  subscription gates live events; `include_history` applies the other filters
+  only.
+- **Recall ranks; it does not adjudicate.** Memories are ranked by relevance,
+  so a superseded claim's source memory can still outrank the one that replaced
+  it. Supersession is modelled on statements, which is what the cell index is
+  for.
+- **No query language.** The wire protocol is typed RPC. A SQL-like text
+  language would be a separate, much larger effort.
+- **Fine-grained access control is out of scope.** Authentication and
+  space-level authorization exist; per-memory ACLs, field-level security and
+  time-bounded permissions do not.
+
+### On performance numbers
+
+This README publishes none, and that is deliberate. The engineering targets in
+[`spec/19_benchmarks/`](spec/19_benchmarks/02_performance_targets.md) have not
+been captured on reference hardware, and retrieval-quality figures from the
+evaluation rig are not reproducible run to run at the precision a headline
+number would imply. Measure on your own corpus. The `brain_*` metrics on
+`:9091` and the per-stage write and retriever histograms are there to make that
+straightforward.
+
+---
+
+## Current state
+
+**Pre-release, v0.4.3.** The wire protocol, the redb table layouts and the
+schema model are still in flux. Breaking changes happen **in place**: no
+back-compat shims, no aliases, no migration paths. Pin an exact image tag or a
+digest, and read [`CHANGELOG.md`](CHANGELOG.md) before upgrading.
+
+**The spec is the contract.** [`spec/`](spec/) is 148 normative documents
+across 21 sections; where the code and the spec disagree, the code is wrong.
+Drift tests in `crates/brain-protocol/tests/` fail CI if the opcode and error
+tables in the spec stop matching the enums in the code.
+
+Planned work is in [`ROADMAP.md`](ROADMAP.md). Nothing there is a commitment or
+a date.
+
+---
+
+## Clients
+
+Brain's public interface is the wire protocol. Clients ship separately.
+
+| | |
+|---|---|
+| [`brain-sdk`](https://github.com/arc-labs-ai/brain-sdk) | Rust, Python and TypeScript. Native wire *and* an HTTP tier; the three share no code and are held to one conformance corpus. |
+| [`brain-edge`](https://github.com/arc-labs-ai/brain-edge) | The open-source HTTP/JSON front door. Defines the `/v1/*` JSON contract that the hosted gateway also serves. |
+| [`brain-mcp`](https://github.com/arc-labs-ai/brain-mcp) | A managed MCP server over remote Streamable HTTP, fronting the same `/v1/*` surface. |
+| [`brain-shell`](https://github.com/arc-labs-ai/brain-shell) | Interactive REPL. |
+| [`brain-eval`](https://github.com/arc-labs-ai/brain-eval) | Evaluation, perf and soak harness. |
+
+---
+
+## Platform
+
+**Linux, kernel ≥ 5.15** — the LTS series with a stable `io_uring` surface.
+Kernel 6.x is preferred. x86_64 with SSE 4.2, or ARM64 with the CRC32
+extension.
+
+Brain vectorises exactly one kernel — the L2-norm and cosine used by the
+brute-force semantic lane — through the portable `wide` crate. There are no
+hand-written AVX2 or NEON intrinsics and no runtime CPU-feature detection, so
+no machine gets a faster code path than another.
+
+---
+
+## Building from source
+
+For working *on* Brain. Rust **1.95+**, edition 2021. On macOS or Windows the
+dev container is the only supported path.
+
+**Requires:** Docker and [`@devcontainers/cli`](https://github.com/devcontainers/cli).
 
 ```bash
 git clone https://github.com/arc-labs-ai/brain-db
 cd brain-db
-just docker-up            # builds image, starts container, runs post-create
-just docker-shell         # bash inside the dev container
+just docker-up            # builds the image, starts the container, runs post-create
+just docker-shell         # bash inside it
 ```
 
-Inside the container:
+Inside the container, export `BRAIN__ADMIN__TOKEN` and
+`BRAIN_EMBED_OPENAI_KEY` before starting the server.
 
 ```bash
-just verify                                            # fmt + build + clippy + nextest + doctests
-export BRAIN__LLM__API_KEY=sk-...                      # REQUIRED — live-validated at boot; the server refuses to start if it's missing OR invalid
-cargo run --bin brain-server -- --config config/dev.toml   # the database (dev.toml sets the ports + the [admin] token)
-curl -s http://127.0.0.1:9091/healthz                  # liveness (public, no auth)
-curl -s http://127.0.0.1:9091/readyz                   # readiness — 200 when all shards serve, 503 otherwise
-curl -s http://127.0.0.1:9091/metrics | grep '^brain_' # metrics = the stats surface (public, no auth)
-# the admin listener (:9092, loopback) needs the bearer token from `[admin] token` in config/dev.toml:
-curl -s -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:9092/v1/shards   # per-shard status
+just verify                                               # fmt-check + build + clippy -D warnings + test + check-skills
+cargo run --bin brain-server -- --config config/dev.toml
+
+curl -s http://127.0.0.1:9091/readyz                      # 200 when all shards serve
+curl -s http://127.0.0.1:9091/metrics | grep '^brain_'
+curl -s -H "Authorization: Bearer ${BRAIN__ADMIN__TOKEN}" \
+     http://127.0.0.1:9092/v1/shards                      # admin plane
 ```
 
-**An LLM provider key is mandatory.** Write-time HyPE (hypothetical-question generation) is always-on and the write path (entity / statement / relation extraction) is built on it — there is no substrate-only mode. The server hard-fails at startup if `[llm] api_key` is empty; set `BRAIN__LLM__API_KEY` and point `[llm] model` at a provider you hold a key for. This is independent of the `[extractors.llm] enabled` tier flag: disabling that tier skips LLM-based extraction but does not remove the boot requirement.
+`just test` runs [`cargo-nextest`](https://nexte.st) plus doctests. Some tests
+are `#[ignore]`-gated — they need a real model, a live provider key, or are
+long-running — and run with `cargo nextest run --run-ignored all`.
 
-Tests run under [`cargo-nextest`](https://nexte.st) (`just test`); doctests stay on `cargo test --doc`. Some tests are `#[ignore]`-gated (need a real model, a live API key, or are long/perf gates) — run them with `cargo nextest run --run-ignored all`.
+`just prod-verify` is the closest local match to CI: it adds the lockfile
+check, `--all-features` clippy, a warning-free doc build and a release-binary
+smoke. The release binary cannot build natively on macOS.
 
-One binary:
+### What CI actually gates
 
-- **`brain-server`** — the database. Binary wire protocol on the data port; a loopback HTTP admin listener (stats, snapshots, audit, worker control) reachable with `curl`. Brain ships no client/SDK/CLI — speak the wire protocol from any language; a `brainctl` migration tool is future work.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is authoritative:
+`cargo fmt --check`; a `cargo metadata --locked` check that the lockfile agrees
+with the manifest; a workspace build of all targets; the test suite (sequential
+link and `--test-threads=1`, because the release-shaped link graph and the
+per-test shard startup each OOM the runner otherwise); doctests; `clippy
+--all-features -D warnings`; `cargo doc` with `RUSTDOCFLAGS=-D warnings`; and a
+release build of `brain-server`. Separate jobs run Miri over `brain-storage`'s
+unsafe byte-logic units and `cargo audit`. `fuzz/` holds cargo-fuzz targets.
 
-Authentication is mandatory. A connection presents an API key at handshake; the server resolves it to a `(namespace, agent, permissions)` scope from the key's own record. Identity is never client-claimed — the `agent_id` a request operates under comes entirely from the authenticated key, not from a field the client sets.
-
-**Memory is strictly isolated per agent.** `RECALL` returns only the calling agent's own memories — there is no wire field, flag, or shared view that widens a read to another agent. One tenant can never see another's data. Each hit still carries its owning `agent_id` so provenance stays legible.
-
----
-
-## Cognitive operations
-
-The verbs that drive Brain. Full semantics are in [`spec/05_operations/`](spec/05_operations/00_purpose.md).
-
-| Verb | What it does |
-|---|---|
-| **ENCODE** | Store an experience. Embeds the text, picks a slot, writes the WAL record, updates metadata, inserts into HNSW. With a schema declared, queues extractors. |
-| **RECALL** | Find memories relevant to a cue. Fans out to the semantic, lexical, and graph retrievers and fuses them by RRF — one read path. A declared schema adds entity-anchored typed-graph enrichment. |
-| **PLAN** | Construct a path from one cognitive state to another. Pull-based executor with budgets (steps, wall time, branches). |
-| **REASON** | Multi-hop traversal explaining why X is connected to Y. Returns the path, evidence memories, and confidence. |
-| **FORGET** | Soft (mark + grace period) or hard (zero the slot) tombstoning. Cascades to derived typed-graph records when a schema is active. |
-| **LINK** / **UNLINK** | Manually assert / retract a typed edge between two memories. |
-| **SUBSCRIBE** | Stream events: memory created, statement created, extractor failed, schema updated, etc. |
-| **TXN_BEGIN** / **TXN_COMMIT** / **TXN_ABORT** | Group multiple operations into one atomic unit. |
-
-> The `brain` CLI below is the interactive client from the sibling [`brain-shell`](https://github.com/arc-labs-ai/brain-shell) repo — **this repo ships no client**. The examples illustrate the verbs; against `brain-server` directly you speak the §04 wire protocol (or use `brain-shell` / an SDK). They are not runnable from a checkout of this repo alone.
-
-One-shot mode (each invocation runs a single verb and exits):
-
-```bash
-brain encode "Alex pushed the deadline to next Friday"
-brain recall "when did Alex change the deadline?" --top-k 5 --include-text
-brain plan "current sprint state" "feature shipped" --max-steps 8
-brain forget s1/m18/v1 --mode soft
-```
-
-Or the same inside the REPL — no `brain` prefix:
-
-```text
-brain> encode "Alex pushed the deadline to next Friday"
-brain> recall "when did Alex change the deadline?" --top-k 5
-brain> reason "Alex changed the deadline" --depth 3
-brain> subscribe --kind episodic --collect 10
-```
-
-Encoding the same content twice is a no-op by default — pass `--allow-duplicate` to write a fresh copy.
-
----
-
-## Architecture in 30 seconds
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│            CLIENTS (any language — speak the wire protocol directly)         │
-└────────────────────────────────────┬────────────────────────────────────────┘
-                                     │ custom binary protocol over TCP
-                                     │ CBOR structured payloads + raw LE-f32 vectors
-┌────────────────────────────────────▼────────────────────────────────────────┐
-│  CONNECTION LAYER · Tokio · accept · TLS · frame validate · shard dispatch  │
-└────────────────────────────────────┬────────────────────────────────────────┘
-                                     │ message channels, one per shard
-                ┌────────────────────┼────────────────────┐
-                ▼                    ▼                    ▼
-        ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-        │  Shard 0     │     │  Shard 1     │     │  Shard N     │
-        │  Glommio +   │     │  Glommio +   │     │  Glommio +   │
-        │  io_uring    │     │  io_uring    │     │  io_uring    │
-        │              │     │              │     │              │
-        │  ┌────────┐  │     │  ┌────────┐  │     │  ┌────────┐  │
-        │  │ arena  │  │     │  │ arena  │  │     │  │ arena  │  │
-        │  │ WAL    │  │     │  │ WAL    │  │     │  │ WAL    │  │
-        │  │ redb   │  │     │  │ redb   │  │     │  │ redb   │  │
-        │  │ HNSW×3 │  │     │  │ HNSW×3 │  │     │  │ HNSW×3 │  │
-        │  │ tantvy │  │     │  │ tantvy │  │     │  │ tantvy │  │
-        │  └────────┘  │     │  └────────┘  │     │  └────────┘  │
-        │              │     │              │     │              │
-        │ Single writer per shard. Lock-free reads via ArcSwap + crossbeam.   │
-        └──────┬───────┘     └──────┬───────┘     └──────┬───────┘
-               │                    │                    │
-               └────────────────────┼────────────────────┘
-                                    ▼
-                    BACKGROUND WORKERS (per-shard, dedicated cores)
-                    decay · consolidation · HNSW maintenance · GC
-                    extractors · text indexer · sweepers (always on)
-```
-
-**Two runtimes, one host.** Connection layer on Tokio (many tasks, accept TCP, decode 32-byte frame, dispatch). Shard layer on Glommio (thread-per-core, `io_uring`, single writer per shard). The two communicate via channels carrying messages — per-shard data never crosses the boundary.
-
-**Six data structures per shard:**
-
-| Structure | Role | Spec |
-|---|---|---|
-| Arena | mmap'd file of 1600-byte slots (1536 vector + 64 metadata/padding) | [`spec/08_storage/01_arena.md`](spec/08_storage/01_arena.md) |
-| WAL | Per-shard append-only log; O_DIRECT + `pwritev2(RWF_DSYNC)` group commit | [`spec/08_storage/02_wal.md`](spec/08_storage/02_wal.md) |
-| redb | Embedded ACID B-tree for metadata + typed-graph tables | [`spec/10_metadata/02_table_layout.md`](spec/10_metadata/02_table_layout.md) |
-| HNSW × 3 | Memory `M=16, ef_c=200, ef_s=64`; Entity `M=16, ef_c=100, ef_s=64`; Statement `M=32, ef_c=200, ef_s=128` | [`spec/09_indexing/01_hnsw_basics.md`](spec/09_indexing/01_hnsw_basics.md) |
-| tantivy × 2 | BM25 over memory text + statement text | [`spec/10_metadata/06_tantivy_layout.md`](spec/10_metadata/06_tantivy_layout.md) |
-| LLM cache | Separate redb for extractor responses with TTL | [`spec/11_extractors/06_prompt_caching.md`](spec/11_extractors/06_prompt_caching.md) |
-
-**Seven non-negotiable invariants** (from [`spec/08_storage/00_purpose.md`](spec/08_storage/00_purpose.md)):
-
-1. **WAL-before-acknowledge** — no operation returns success until its WAL record is fsynced.
-2. **Single writer per shard** — no locks needed; the discipline enforces it.
-3. **CRC everywhere** — every WAL record, every arena slot. Reads verify; mismatches halt.
-4. **Slot version on `MemoryId`** — encoded in the ID; stale references → `NotFound`.
-5. **Idempotency by `RequestId`** — same params → cached response; different params → `Conflict`.
-6. **Tombstone grace before reclamation** — default 7 days. Hard FORGET zeroes immediately.
-7. **No silent corruption** — fail-stop and alert. Never return wrong data.
-
-Tested per [`spec/19_benchmarks/01_correctness_and_durability.md`](spec/19_benchmarks/01_correctness_and_durability.md).
-
-For the layered architecture diagram (seven internal layers from L1 connection through L7 sharding) and the full design wedges, see [`spec/01_architecture/04_layers.md`](spec/01_architecture/04_layers.md) and [`spec/01_architecture/07_wedges_and_roadmap.md`](spec/01_architecture/07_wedges_and_roadmap.md).
-
----
-
-## Performance targets
-
-Hard targets from [`spec/01_architecture/05_hardware_and_targets.md`](spec/01_architecture/05_hardware_and_targets.md) §7 and [`spec/19_benchmarks/02_performance_targets.md`](spec/19_benchmarks/02_performance_targets.md). Single shard, warm, reference hardware (16-core x86_64 / 64 GB RAM / NVMe SSD):
-
-| Operation | p50 | p99 |
-|---|---|---|
-| `ENCODE` (text, CPU embedding) | ≤ 12 ms | ≤ 25 ms |
-| `ENCODE` (text, GPU embedding) | ≤ 3 ms | ≤ 8 ms |
-| `ENCODE_VECTOR_DIRECT` (pre-supplied vector) | ≤ 1 ms | ≤ 5 ms |
-| `RECALL` (top-k = 10, no text payload) | ≤ 5 ms | ≤ 20 ms |
-| `RECALL` (top-k = 10, with text payload) | ≤ 7 ms | ≤ 30 ms |
-| `FORGET` | ≤ 3 ms | ≤ 10 ms |
-| `PLAN` (simple) | ≤ 50 ms | ≤ 200 ms |
-| `REASON` | ≤ 100 ms | ≤ 500 ms |
-
-Brain optimizes for predictable tails, not minimum averages. The combined acceptance suite at [`spec/19_benchmarks/06_complete_acceptance.md`](spec/19_benchmarks/06_complete_acceptance.md) is the v1.0 release gate.
-
----
-
-## Status
-
-**Pre-release (v0.1.0).** No external users. The wire protocol, redb tables, and schema model are still in flux. Until v1.0 ships, breaking changes happen in place without back-compat shims.
-
-The v1.0 release ships when the combined acceptance suite passes — functional, performance, storage, operational, and durability tests, end-to-end.
-
-The per-phase landing record is in the git history (`git log --oneline`); what's still outstanding is tracked below, flat and unversioned, in [Future scope](#future-scope).
-
----
-
-## Future scope
-
-Work that isn't done yet. Kept flat on purpose — no milestone tags, no version gates. Items get promoted out of this list as they land; nothing here is a commitment or a scheduled date.
-
-### Outstanding work
-
-**Reference-hardware performance verification is OPTIONAL / off the grid for v1.0** (owner decision, 2026-09-07). v1.0 locks on functional + operational correctness — hardware-independent, in CI — not on measured latency/throughput/storage numbers. The performance items below stay as engineering targets to capture *after* the lock; a miss is a tuning follow-up, never a v1.0 blocker. See [`spec/19_benchmarks/06_complete_acceptance.md`](spec/19_benchmarks/06_complete_acceptance.md).
-
-- **(post-v1, optional) Acceptance suite on reference hardware.** The end-to-end harness lives in the `brain-eval` rig (`brain-eval acceptance --scale 1m` / `soak`) — latency, throughput, recall@K, system scenarios, restart-recovery. It runs; what's deferred is a quiet run on reference hardware (16-core x86_64, 64 GiB RAM, NVMe SSD) with the wall-time numbers captured against [`spec/19_benchmarks/02_performance_targets.md`](spec/19_benchmarks/02_performance_targets.md).
-- **(post-v1, optional) Classifier inference latency on reference hardware.** The GLiNER forward pass (DeBERTa-v3 backbone → projection → label MLP → BiLSTM → markerV0 span head → einsum scoring → sigmoid decode) is implemented, validated against real weights, and dispatched live. On the dev box (aarch64, opt-level=2) it runs ~60–80 ms per short memory against a §11/01 p99 budget of 15 ms; because classification is enqueued off the ENCODE hot path this isn't a blocker, and the reference-hardware number (x86_64, opt-level=3 + LTO, optionally the `mkl` candle feature) is deferred.
-- **(post-v1, optional) Production-scale benches.** In-crate criterion benches run at 10K corpus scale in CI; the 1M-per-shard mixed-workload run is driven by `brain-eval` on reference hardware.
-- **Live LLM provider validation.** Anthropic and OpenAI clients are wired through a mock-client integration suite; a pass with real API keys and real cost accounting is still needed. (Independent of reference hardware — runs on any box with a valid key.)
-- **Spec consistency pass.** One more sweep to confirm every cross-reference resolves, numerical claims agree (latency targets, HNSW parameters, slot sizes, grace periods), and any remaining stub sections in §17–§19 are filled.
-- **Tutorial polish.** The end-to-end tutorial (blank deployment → working query) needs one "follow it on a fresh laptop" pass.
-
-### Planned improvements
-
-- **Streaming retrieval query results.** `limit > 100` would stream across multiple `QueryResponse` frames — today's response is single-frame.
-- **Retrieval + transactional read-your-writes, richer lensing.** RECALL inside a transaction already overlays pending writes on committed data; deeper lens layering across statements + relations is planned.
-- **Schema migration plan computation.** The `keep` / `re-extract` / `tombstone` action vocabulary is specified in [`spec/03_schema/05_versioning.md`](spec/03_schema/05_versioning.md); the worker sweeps and flags schema-version-behind rows today, but computing and executing the full per-row action plan is planned.
-- **Partial WAL replay on tantivy recovery.** Today's rebuild on `NeedsRebuild` starts from scratch; partial replay via indexer cursors is planned.
-
-### Larger architectural changes
-
-Capability changes that would touch the wire protocol, on-disk formats, or cluster architecture — each a multi-month design in its own right, and each gated on a demonstrated operator need the current single-node architecture can't satisfy:
-
-- **Multi-node clustering.** Distributed coordination, range-based sharding, cross-node query fan-out.
-- **Replication.** Today, node loss means restore-from-snapshot. Synchronous WAL streaming and asynchronous follower replication are both candidates, with different trade-offs.
-- **Tenant offloading / lazy loading.** Cold tenants serialized to object storage, lazy-loaded on first query.
-- **Storage-compute separation with a freshness layer.** Blob storage as source of truth plus an in-memory freshness layer for recent writes — a Pinecone-serverless-style architecture.
-- **IVF + PQ on top of HNSW.** For billion-vector scale; today's HNSW is RAM-heavy past ~10⁷ vectors per shard.
-- **Range-based sharding with Raft replication.** CockroachDB-style auto-split/auto-merge ranges; today's `hash(agent_id) % shard_count` caps tenant scale at single-shard throughput.
-- **Decoupled roles.** FoundationDB-style coordinator / proxy / log / resolver / storage as separate processes.
-- **Multi-region active-active.** Cross-region writes with replication.
-- **Federated knowledge graphs.** Cross-node entity/statement queries — a different system from Brain's local-first design.
-
-These directions (offloading, storage-compute split, IVF+PQ, range sharding, decoupled roles) are documented in more depth as future-direction candidates in [`spec/01_architecture/07_wedges_and_roadmap.md`](spec/01_architecture/07_wedges_and_roadmap.md) §Roadmap. None are commitments.
-
-### Known limitations today
-
-- **Single-node only, no replication.** Snapshots (full backup/restore over HTTP, `/v1/snapshots`) are the backup story; the periodic background snapshot worker captures the HNSW graph only, not a full bundle.
-- **No first-party SDK.** Brain is a standalone database; the public interface is the §04 wire protocol (CBOR payloads). [`brain-sdk`](https://github.com/arc-labs-ai/brain-sdk) and [`brain-shell`](https://github.com/arc-labs-ai/brain-shell) are separate, actively maintained repos, not part of this one.
-- **Linux only.** Glommio + `io_uring` don't run elsewhere.
-- **English text only.** `bge-small-en-v1.5` is English; multilingual support needs a different embedding model and re-embedding.
-- **Single embedding model per deployment, pinned at creation.** There's no in-place model migration — changing the model means standing up a fresh deployment and re-ingesting against it. An offline `ADMIN_MIGRATE_EMBEDDINGS` re-embed path is a reserved-but-unimplemented opcode; there's no register-model / retire-fingerprint admin surface yet.
-- **No query language.** The wire protocol is typed RPC; a SQL-like text language would be a separate, larger effort.
-- **Auth is mandatory and fail-closed, but loopback is still trust-boundary-dependent.** Every data-plane connection must present a valid, resolvable, non-revoked API key — there's no permissive/anonymous mode and no config knob to disable it. The admin HTTP listener requires its own bootstrap secret (`[admin] token` / `BRAIN__ADMIN__TOKEN`); if it's unset the server refuses to start rather than come up unauthenticated, and every admin call must present it as `Authorization: Bearer <token>`. What's still on the operator: both listeners default to loopback-only, and exposing either beyond `localhost`/a trusted LAN needs the hardening runbook in [`SECURITY.md`](SECURITY.md#production-deployment-hardening) (wire TLS, reverse-proxied admin, resource bounds).
-- **Fine-grained access control is out of scope today.** Brain has authentication and shard-level authorization; per-memory ACLs, field-level security, and time-bounded permissions aren't built.
-- **Entity garbage collection tombstones but doesn't hard-reclaim.** `EntityGc` is a real per-shard worker, **off by default** (operator opt-in, daily, 30-day grace). Enabled, it computes the full inbound-reference count (active statements-by-subject + relations from/to + entity mentions), collects past-grace orphans under a read txn, re-checks each under the write txn, and tombstones the truly-orphaned with an audit row. Hard reclamation of the tombstoned rows rides the existing tombstone-grace flow; tombstone-reversal on a new inbound reference is the entity-ops layer's contract.
-- **Subscribe by similarity's initial snapshot is out of scope.** A `SUBSCRIBE` with a `similar_to` vector filter delivers live events whose memory is cosine-similar (≥ threshold) to a reference memory; the reference vector is resolved once at registration by re-embedding the reference's stored text, and the per-event cosine gate runs network-side. The `include_history` snapshot ignores `similar_to` (it applies the other filters only); a bad/tombstoned/out-of-space reference is rejected with `InvalidArgument`.
-- **Statement-level semantic retrieval is scoped to typed-graph reads.** The `StatementEmbed`-populated statement HNSW is searched (`SemanticScope::Both`) for typed-graph `QUERY` and entity-anchored `RECALL`, but plain (non-anchored) `RECALL` stays memory-only by design — its projector surfaces only memory hits, so statement candidates there would be pure overhead.
-- **Consolidation clusters by vector cosine over live redb vectors.** The consolidation worker clusters each recency bucket by vector cosine (`cluster_by_similarity`), resolving each candidate's write-time vector by id from the live redb artifact store (`get_artifact_vector`) — not the recovery-only mmap arena. A candidate whose stored vector can't be read (forgotten / never produced) is dropped fail-soft, never mis-clustered.
-- **Slot-version free-list reclamation isn't on the live path.** The `SlotAllocator` (free-list + version-bump-on-realloc) is implemented and exercised by recovery, but the writer mints slots via a `next_slot` atomic and live occupancy is read from redb — so the allocator's free-list reclamation isn't wired into the write path (its unit tests are `#[ignore]`'d). The slot version itself is still enforced via the `MemoryId` encoding; only physical slot *reuse* is deferred.
-
-None of the above are bugs — they're scope boundaries, listed so they're not mistaken for gaps.
-
----
-
-## Documentation
-
-| Topic | Location |
-|---|---|
-| **Specification** (149 files, 21 sections, normative) | [`spec/`](spec/) |
-| Spec entry point + glossary + doc map | [`spec/00_overview/`](spec/00_overview/00_index.md) |
-| System architecture + design wedges | [`spec/01_architecture/`](spec/01_architecture/00_purpose.md) |
-| Data model (Memory / Entity / Statement / Relation) | [`spec/02_data_model/`](spec/02_data_model/00_purpose.md) |
-| Wire protocol (frames + opcodes + handshake) | [`spec/04_wire_protocol/`](spec/04_wire_protocol/00_purpose.md) |
-| Schema DSL grammar | [`spec/03_schema/`](spec/03_schema/00_purpose.md) |
-| Acceptance gate for v1.0 | [`spec/19_benchmarks/06_complete_acceptance.md`](spec/19_benchmarks/06_complete_acceptance.md) |
-| Outstanding work, planned improvements, known limitations | [Future scope](#future-scope) (this file) |
-| Client SDKs (Rust / Python / TS) + interactive shell | [`brain-sdk`](https://github.com/arc-labs-ai/brain-sdk), [`brain-shell`](https://github.com/arc-labs-ai/brain-shell) — separate repos |
-| Evaluation, perf/scale-run, soak & acceptance harness | [`brain-eval`](https://github.com/arc-labs-ai/brain-eval) — separate repo |
+Note that CI does **not** run the criterion benches. They stay compile-checked
+and are operator-run tools, not gates.
 
 ---
 
 ## Repository layout
 
+Sixteen crates. `brain-storage` is the only one permitted `unsafe`, and only
+for memory mapping.
+
 ```
-brain/
-├── crates/
-│   ├── brain-core/         Shared types: MemoryId, EdgeKind, Error, EntityId, ...
-│   ├── brain-protocol/     Wire protocol: frame, opcodes, codec, schema DSL parser
-│   ├── brain-storage/      Arena + WAL + recovery
-│   ├── brain-metadata/     redb wrapper: memory + entity + statement + relation tables
-│   ├── brain-index/        HNSW × 3 + tantivy
-│   ├── brain-embed/        BGE embedding service
-│   ├── brain-rerank/       Cross-encoder reranker (bge-reranker-base)
-│   ├── brain-planner/      Query planner + executor
-│   ├── brain-ops/          One write path + retrievers + extractor writes
-│   ├── brain-workers/      Background workers (decay, consolidation, extractors, …)
-│   ├── brain-extractors/   Pattern + classifier extractors
-│   ├── brain-llm/          LLM client + cache + budget
-│   ├── brain-plugins/      Plugin surface (enricher + connector)
-│   ├── brain-http/         HTTP transport for the admin listener
-│   └── brain-server/       Server binary
-└── spec/                   The 149-file specification (authoritative)
+crates/
+├── brain-core/         Shared value types: ids, kinds, bounds. No I/O, no async.
+├── brain-crypto/       The key tree, sealing, and the signed destruction log
+├── brain-protocol/     Wire protocol: frames, opcodes, codec, schema DSL
+├── brain-storage/      Arena + WAL + recovery          (Linux-only; the unsafe crate)
+├── brain-metadata/     redb tables: memory, entity, statement, relation, cell index
+├── brain-index/        HNSW × 5 + tantivy × 2 + retrievers
+├── brain-embed/        Embedding surface: dispatcher trait, cue cache, fingerprint
+├── brain-rerank/       Cross-encoder reranker          (ships disabled, no weights)
+├── brain-planner/      Plan tree + cost model + executor + RRF fusion
+├── brain-extractors/   Pattern → classifier → LLM, and the resolver gauntlet
+├── brain-plugins/      Plugin surface                  (nothing depends on it yet)
+├── brain-llm/          Provider clients, credential resolver, router, pricing, egress
+├── brain-ops/          Every data-plane verb's handler; the one write model
+├── brain-workers/      Background workers, one scheduler per shard
+├── brain-http/         HTTP/1.1, WebSocket and SSE transport
+└── brain-server/       Server library + the `brain-server` binary
 ```
 
 ---
 
-## Tech stack
+## Documentation
 
-Pinned in the workspace `Cargo.toml`. New dependencies require commit-message justification.
-
-| Component | Crate |
+| | |
 |---|---|
-| Async runtime (shards) | [`glommio`](https://github.com/DataDog/glommio) — thread-per-core, `io_uring` |
-| Async runtime (connection layer) | [`tokio`](https://tokio.rs) |
-| Wire encoding | [`ciborium`](https://github.com/enarx/ciborium) (CBOR) + raw little-endian `f32` vectors |
-| Internal storage encoding | [`rkyv`](https://github.com/rkyv/rkyv) + [`bytemuck`](https://github.com/Lokathor/bytemuck) |
-| Metadata store | [`redb`](https://github.com/cberner/redb) |
-| ANN index | [`hnsw_rs`](https://github.com/jean-pierreBoth/hnswlib-rs) |
-| Lexical index | [`tantivy`](https://github.com/quickwit-oss/tantivy) |
-| Embedding inference | [`candle`](https://github.com/huggingface/candle) + [`tokenizers`](https://github.com/huggingface/tokenizers) |
-| SIMD math | [`matrixmultiply`](https://github.com/bluss/matrixmultiply) + [`wide`](https://github.com/Lokathor/wide) |
-| Lock-free swap | [`arc-swap`](https://github.com/vorner/arc-swap) |
-| Epoch GC | [`crossbeam-epoch`](https://docs.rs/crossbeam-epoch) |
-| CRC | [`crc32c`](https://docs.rs/crc32c) |
-| UUIDs (v7) | [`uuid`](https://docs.rs/uuid) |
-| Errors | [`thiserror`](https://docs.rs/thiserror) + [`anyhow`](https://docs.rs/anyhow) |
-| Telemetry | [`tracing`](https://docs.rs/tracing) + [`opentelemetry`](https://opentelemetry.io) |
+| Guides and SDK reference | [docs.arc-labs.ai](https://docs.arc-labs.ai) |
+| Try it in the browser | [playground.arc-labs.ai](https://playground.arc-labs.ai) |
+| Deploying and operating | [`DEPLOY.md`](DEPLOY.md) |
+| Security policy and threat model | [`SECURITY.md`](SECURITY.md) |
+| Release history | [`CHANGELOG.md`](CHANGELOG.md) |
+| Planned work | [`ROADMAP.md`](ROADMAP.md) |
+| Contributing | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) |
+| **Specification** (normative) | [`spec/`](spec/) — entry point and glossary at [`spec/00_overview/`](spec/00_overview/00_index.md) |
 
----
-
-## Platform support
-
-**Linux only.** Kernel ≥ 5.15 (for stable `io_uring`). macOS and Windows are not supported; use the supplied dev container for local development on those platforms.
-
-Brain depends on Linux-specific I/O facilities: `io_uring`, `O_DIRECT`, `madvise(MADV_RANDOM | MADV_DONTDUMP)`, `fallocate(FALLOC_FL_KEEP_SIZE)`. Abstracting these would either leak platform differences in tail latency or bloat the codebase with multiple backends. For a system whose value proposition is latency, one optimized backend wins.
-
-CPU: x86_64 with SSE 4.2 **or** ARM64 with the CRC32 extension. AVX2 / NEON used opportunistically. Full hardware envelope in [`spec/01_architecture/05_hardware_and_targets.md`](spec/01_architecture/05_hardware_and_targets.md).
+Design plans do not live in `spec/`. Keep a plan in the PR or issue that closes
+it; a stale plan keeps people working on the wrong side of a migration that
+already happened.
 
 ---
 
 ## Contributing
 
-Brain is pre-release. The wire protocol, on-disk formats, and schema model still change without back-compat shims. Until v1.0:
+Start with [`CONTRIBUTING.md`](CONTRIBUTING.md). A few rules are stricter than
+usual because Brain is pre-release:
 
-- Spec changes go through the project owner. Code disagreements with the spec are fixed by changing the code.
-- The seven invariants in [`spec/08_storage/00_purpose.md`](spec/08_storage/00_purpose.md) are non-negotiable.
-- New dependencies require commit-message justification; the approved set is in [`Cargo.toml`](Cargo.toml).
+- **The spec leads the code.** Where they disagree, the code gets fixed.
+- **The storage invariants are non-negotiable** — WAL-before-acknowledge,
+  single writer per shard, CRC on every record and slot, slot version in the
+  `MemoryId`, idempotency by `RequestId`, tombstone grace before reclamation,
+  and fail-stop rather than silent corruption.
+- **No back-compat shims before v1.0.** Rename everywhere and delete the old
+  form.
+- **New dependencies require justification** in the commit message.
 
-CI (`.github/workflows/ci.yml`) is the authoritative test gate. Run `just verify` locally before pushing — it does `fmt + build + clippy -D warnings + test`.
+Run `just verify` as you work and `just prod-verify` before you push.
+Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md). By
+submitting a pull request you agree your contribution is licensed under the
+Apache-2.0 terms (per Apache-2.0 §5).
 
-By submitting a pull request, you agree your contribution is licensed under the Apache-2.0 terms (per Apache-2.0 §5).
+A good bug report names the version or image digest, the platform and kernel,
+the config that reproduces it, and the relevant `brain_*` metrics or log lines.
 
 ---
 
 ## License
 
-[Apache-2.0](LICENSE). Source code, spec, and documentation are all under the same license.
+[Apache-2.0](LICENSE). Source, specification and documentation are under the
+same license.
 
 Repository: <https://github.com/arc-labs-ai/brain-db>

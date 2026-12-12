@@ -1,20 +1,23 @@
-//! Listing, history walk, contradiction surface.
+//! Listing, history walk, the contested-cell surface.
 //!
-//! Anchors a supersession chain from any member; surfaces Fact
-//! contradictions without resolving them; dispatches to the narrowest
-//! index for each query shape.
+//! Anchors a supersession chain from any member; answers a contested cell
+//! with the claims that contest it; dispatches to the narrowest index for
+//! each query shape.
 
 use brain_core::Statement;
-use brain_core::{EntityId, MemoryId, PredicateId, StatementId, StatementKind};
+use brain_core::{EntityId, MemoryId, PredicateId, SessionId, StatementId, StatementKind};
 use redb::{ReadTransaction, ReadableTable};
 
+use crate::tables::contradiction::{
+    contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
+};
 use crate::tables::statement::{
-    statement_from_metadata, StatementMetadata, STATEMENTS_BY_PREDICATE_ID_TABLE,
-    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
+    cell_index_bounds, statement_from_metadata, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 
-use super::crud::statement_get;
 use super::StatementOpError;
 use crate::tables::scope::RowScope;
 
@@ -34,6 +37,15 @@ pub struct StatementListFilter {
     pub subject: Option<EntityId>,
     pub predicate: Option<PredicateId>,
     pub kind: Option<StatementKind>,
+    /// Keep only claims the substrate still believes: stored state
+    /// `Current`, not tombstoned, not superseded.
+    ///
+    /// A **pre-filter and not an answer.** Time eligibility is never stored
+    /// (**I7**), so a lapsed lease and a future plan both survive this flag;
+    /// `Statement::is_current(now)` is the authority and this filter carries
+    /// no `now` to consult. A caller resolving a declared cell asks
+    /// [`statement_cell_read`] and applies
+    /// [`CellReadout::current`] instead.
     pub current_only: bool,
     pub min_confidence: Option<f32>,
     /// Hard cap on returned rows. `0` defaults to [`DEFAULT_LIST_LIMIT`].
@@ -50,6 +62,9 @@ pub const DEFAULT_LIST_LIMIT: usize = 1_000;
 
 /// Walk a supersession chain in version ascending order. Anchor may
 /// be the chain root id or any member of the chain.
+///
+/// No production call site: the wire handler pages the chain with
+/// [`statement_history_page`].
 pub fn statement_history(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -67,7 +82,7 @@ pub fn statement_history(
         anchor_bytes
     } else {
         // Load anchor and follow `chain_root`.
-        let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+        let s_table = rtxn.open_statement_rows()?;
         let row: Option<StatementMetadata> = s_table.get(&anchor_bytes)?.map(|g| g.value());
         let Some(m) = row else {
             return Err(StatementOpError::NotFound(anchor));
@@ -87,7 +102,7 @@ pub fn statement_history(
         chain_root_bytes,
         u32::MAX,
     );
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
     let mut out = Vec::new();
     for entry in chain_table.range(lo..=hi)? {
         let (_, v) = entry?;
@@ -148,7 +163,7 @@ pub fn statement_history_page(
     let chain_root_bytes = if is_chain_root {
         anchor_bytes
     } else {
-        let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+        let s_table = rtxn.open_statement_rows()?;
         let row: Option<StatementMetadata> = s_table.get(&anchor_bytes)?.map(|g| g.value());
         let Some(m) = row else {
             return Err(StatementOpError::NotFound(anchor));
@@ -156,7 +171,7 @@ pub fn statement_history_page(
         m.chain_root_bytes
     };
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
 
     // Full chain length: count present entries across every version. Cheap for
     // a typical short chain; independent of the page window.
@@ -228,27 +243,74 @@ pub fn statement_history_page(
     })
 }
 
-/// Surface contradicting active Facts for `(subject, predicate)`.
-/// Returns `Vec::new()` when no contradiction (zero or one distinct
-/// object value).
-pub fn statements_contradicting(
+/// The claims contesting `(subject, predicate)`, or an empty vector when the
+/// cell is not contested.
+///
+/// A contested cell has no current claim: the ladder voided every contesting
+/// row's currency, so the cell index can no longer enumerate them under its
+/// current prefix. The contest index names them, which is what lets a read
+/// return "these disagree" in the ordinary result shape instead of
+/// confidently reporting whichever ranked higher.
+///
+/// The contest row is addressed under the caller's scope, so a cell
+/// contested in another space is not this cell and answers nothing here.
+pub fn statements_contesting(
     rtxn: &ReadTransaction,
     scope: RowScope,
     subject: EntityId,
     predicate: PredicateId,
 ) -> Result<Vec<Statement>, StatementOpError> {
-    let candidates = load_active_facts_for_subject_predicate(rtxn, scope, subject, predicate)?;
-    if candidates.len() < 2 {
-        return Ok(Vec::new());
+    let ids = {
+        let t = rtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+        let Some(row) = t
+            .get(&contest_index_key(scope, subject, predicate))?
+            .map(|g| g.value())
+        else {
+            return Ok(Vec::new());
+        };
+        if row.outcome != contradiction_outcome::PENDING {
+            return Ok(Vec::new());
+        }
+        row.contradicting_statement_ids
+    };
+    let st = rtxn.open_statement_rows()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
+            continue;
+        };
+        out.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
     }
-    let mut iter = candidates.iter();
-    let first = iter.next().expect("len >= 2").object.clone();
-    let any_disagree = iter.any(|s| s.object != first);
-    if any_disagree {
-        Ok(candidates)
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(out)
+}
+
+/// Which index served a listing, and how many of its rows the range walked.
+///
+/// Published so a caller can prove the shape of the read it got rather than
+/// infer it from the answer: the same rows come back from a cell lookup and
+/// from a per-subject walk, and the difference between them is the whole cost
+/// argument of §5b.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListAccess {
+    pub index: ListIndex,
+    /// Index rows the range visited, before any row-level filter. For
+    /// [`ListIndex::Cell`] this is the cell's own membership and nothing
+    /// else.
+    pub index_rows_visited: usize,
+}
+
+/// The index a listing was anchored on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListIndex {
+    /// `statements_by_cell` — exactly one `(subject, predicate)` cell. A
+    /// declared cell lands here whether or not the caller named a kind.
+    Cell,
+    /// `statements_by_subject` — one subject's whole prefix, every predicate.
+    Subject,
+    /// `statements_by_predicate` — one predicate across every subject.
+    Predicate,
+    /// No anchoring column: the primary table, scope-filtered on the row.
+    PrimaryScan,
 }
 
 /// List statements matching `filter`. Dispatches to the narrowest
@@ -258,6 +320,23 @@ pub fn statement_list(
     scope: RowScope,
     filter: &StatementListFilter,
 ) -> Result<Vec<Statement>, StatementOpError> {
+    statement_list_accessed(rtxn, scope, filter).map(|(rows, _)| rows)
+}
+
+/// [`statement_list`], reporting which index served it and how deep the range
+/// went.
+///
+/// A `(subject, predicate)` filter is served by the cell index — a bounded
+/// range over one cell — **with or without a kind**. The kinds are not
+/// enumerable (`StatementKind::Custom` is open), so a kind above the
+/// predicate in a key would make the commonest read of all, a caller naming
+/// the subject and the predicate it is asking about, a walk over that
+/// subject's every other predicate.
+pub fn statement_list_accessed(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    filter: &StatementListFilter,
+) -> Result<(Vec<Statement>, ListAccess), StatementOpError> {
     let cap = if filter.limit == 0 {
         DEFAULT_LIST_LIMIT
     } else {
@@ -266,34 +345,24 @@ pub fn statement_list(
     let ns = scope.namespace_id;
     let ag = scope.space_id_bytes;
 
-    let ids: Vec<[u8; 16]> = match (filter.subject, filter.predicate, filter.kind) {
-        (Some(subject), Some(predicate), Some(kind)) => {
-            let by_subject = rtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
-            let lo = (
-                ns,
-                ag,
-                subject.to_bytes(),
-                kind.as_u8(),
-                predicate.raw(),
-                0u8,
-                [0u8; 16],
-            );
-            let hi = (
-                ns,
-                ag,
-                subject.to_bytes(),
-                kind.as_u8(),
-                predicate.raw(),
-                1u8,
-                [0xffu8; 16],
-            );
+    let mut visited = 0usize;
+    let mut index = ListIndex::PrimaryScan;
+
+    let ids: Vec<[u8; 16]> = match (filter.subject, filter.predicate) {
+        (Some(subject), Some(predicate)) => {
+            index = ListIndex::Cell;
+            let by_cell = rtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+            let (lo, hi) = cell_index_bounds(scope, subject.to_bytes(), predicate.raw());
             let mut ids = Vec::new();
-            for entry in by_subject.range(lo..=hi)? {
-                let (k, v) = entry?;
-                let (_, _, _, _, _, is_current_bit, _) = k.value();
-                if filter.current_only && is_current_bit == 0 {
-                    continue;
-                }
+            // Both `is_current` halves, every kind. Nothing is filtered off
+            // the key here: currency is decided from the primary row, where
+            // the validity window lives, and a declared kind is decided
+            // there too — a cell holds one claim 77.7% of the time, so
+            // narrowing it in the key would buy nothing and cost
+            // addressability.
+            for entry in by_cell.range(lo..=hi)? {
+                let (_, v) = entry?;
+                visited += 1;
                 ids.push(v.value());
                 if ids.len() >= cap {
                     break;
@@ -301,7 +370,8 @@ pub fn statement_list(
             }
             ids
         }
-        (Some(subject), _, _) => {
+        (Some(subject), None) => {
+            index = ListIndex::Subject;
             let by_subject = rtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
             let lo = (ns, ag, subject.to_bytes(), 0u8, 0u32, 0u8, [0u8; 16]);
             let hi = (
@@ -310,23 +380,16 @@ pub fn statement_list(
                 subject.to_bytes(),
                 u8::MAX,
                 u32::MAX,
-                1u8,
+                u8::MAX,
                 [0xffu8; 16],
             );
             let mut ids = Vec::new();
             for entry in by_subject.range(lo..=hi)? {
                 let (k, v) = entry?;
-                let (_, _, _, k_kind, k_pred, is_current_bit, _) = k.value();
-                if filter.current_only && is_current_bit == 0 {
-                    continue;
-                }
+                visited += 1;
+                let (_, _, _, k_kind, _, _, _) = k.value();
                 if let Some(want_kind) = filter.kind {
                     if k_kind != want_kind.as_u8() {
-                        continue;
-                    }
-                }
-                if let Some(want_pred) = filter.predicate {
-                    if k_pred != want_pred.raw() {
                         continue;
                     }
                 }
@@ -337,13 +400,15 @@ pub fn statement_list(
             }
             ids
         }
-        (None, Some(predicate), _) => {
+        (None, Some(predicate)) => {
+            index = ListIndex::Predicate;
             let by_predicate = rtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?;
             let lo = (ns, ag, predicate.raw(), 0u8, 0u8, [0u8; 16]);
             let hi = (ns, ag, predicate.raw(), u8::MAX, u8::MAX, [0xffu8; 16]);
             let mut ids = Vec::new();
             for entry in by_predicate.range(lo..=hi)? {
                 let (k, v) = entry?;
+                visited += 1;
                 let (_, _, _, k_kind, _, _) = k.value();
                 if let Some(want_kind) = filter.kind {
                     if k_kind != want_kind.as_u8() {
@@ -357,14 +422,15 @@ pub fn statement_list(
             }
             ids
         }
-        (None, None, _) => {
+        (None, None) => {
             // No anchoring index — full scan of the primary table,
             // filtered to the caller's scope on the row itself (the
             // primary key is scope-agnostic).
-            let t = rtxn.open_table(STATEMENTS_TABLE)?;
+            let t = rtxn.open_statement_rows()?;
             let mut ids = Vec::new();
             for entry in t.iter()? {
                 let (k, v) = entry?;
+                visited += 1;
                 let m: StatementMetadata = v.value();
                 if m.namespace_id != ns || m.space_id_bytes != ag {
                     continue;
@@ -378,7 +444,7 @@ pub fn statement_list(
         }
     };
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
     let mut out = Vec::with_capacity(ids.len());
     for sid in ids {
         let row: Option<StatementMetadata> = s_table.get(&sid)?.map(|g| g.value());
@@ -388,6 +454,9 @@ pub fn statement_list(
             if m.namespace_id != ns || m.space_id_bytes != ag {
                 continue;
             }
+            // Decided from the row, never from an index key: an index bit
+            // records what the substrate believed when the bit was last
+            // written, and the row is what it believes now.
             if filter.current_only && (m.is_current == 0 || m.is_tombstoned()) {
                 continue;
             }
@@ -406,6 +475,173 @@ pub fn statement_list(
             // get above). Fail-stop rather than silently drop it (invariant #7).
             let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
             out.push(s);
+        }
+    }
+    Ok((
+        out,
+        ListAccess {
+            index,
+            index_rows_visited: visited,
+        },
+    ))
+}
+
+/// Every claim one `(subject, predicate)` cell holds, read out of the cell
+/// index.
+///
+/// This is §5b's resolution step. The cell's membership is a bounded range
+/// over one index prefix — the write-time ladder (§6c) already decided which
+/// of its claims is current, so nothing here scans, ranks or intersects with
+/// a candidate set.
+///
+/// Returns **every** row in the cell, current and displaced alike, because
+/// the two are the only things that tell a cell which was emptied apart from
+/// a cell that never existed. [`CellReadout::exists`] answers the first
+/// question and [`CellReadout::current`] the second — the latter against
+/// `Statement::is_current(now)`, which folds the validity window the stored
+/// bit cannot carry (**I7**).
+pub struct CellReadout {
+    /// Every claim the cell holds, current and displaced.
+    pub claims: Vec<Statement>,
+    /// Cell-index rows the range visited. Equal to the cell's membership:
+    /// the read touches no other predicate of the subject.
+    pub index_rows_visited: usize,
+    /// `true` when the read hit `limit` and the cell may hold more.
+    pub truncated: bool,
+}
+
+impl CellReadout {
+    /// Whether the index holds this cell at all.
+    ///
+    /// A cell holding only displaced claims **exists** — it was emptied, and
+    /// §5b answers `EMPTY` naming the state that emptied it. A cell holding
+    /// nothing does not exist, and §5b answers `EMPTY` naming no state. The
+    /// two are different answers and this is what distinguishes them.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        !self.claims.is_empty()
+    }
+
+    /// The claims a read may report a value from at `now`.
+    ///
+    /// `Statement::is_current(now)` is the authority: it conjoins the stored
+    /// state with `[valid_from, valid_to)`, so a lapsed lease and a future
+    /// plan are both excluded here although both are stored `Current` and
+    /// both carry the index's `is_current` bit set.
+    pub fn current(&self, now_unix_nanos: u64) -> impl Iterator<Item = &Statement> {
+        self.claims
+            .iter()
+            .filter(move |s| s.is_current(now_unix_nanos))
+    }
+}
+
+/// Read one cell out of the cell index.
+///
+/// `limit` of `0` means [`DEFAULT_LIST_LIMIT`].
+pub fn statement_cell_read(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: PredicateId,
+    limit: usize,
+) -> Result<CellReadout, StatementOpError> {
+    let cap = if limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        limit.min(DEFAULT_LIST_LIMIT)
+    };
+    let (lo, hi) = cell_index_bounds(scope, subject.to_bytes(), predicate.raw());
+    let mut ids: Vec<[u8; 16]> = Vec::new();
+    let mut visited = 0usize;
+    {
+        let by_cell = rtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+        for entry in by_cell.range(lo..=hi)? {
+            let (_, v) = entry?;
+            visited += 1;
+            ids.push(v.value());
+            if ids.len() >= cap {
+                break;
+            }
+        }
+    }
+    let truncated = ids.len() >= cap;
+
+    let s_table = rtxn.open_statement_rows()?;
+    let mut claims = Vec::with_capacity(ids.len());
+    for sid in ids {
+        let Some(m): Option<StatementMetadata> = s_table.get(&sid)?.map(|g| g.value()) else {
+            continue;
+        };
+        // Unconditional scope wall, as on every index path.
+        if m.namespace_id != scope.namespace_id || m.space_id_bytes != scope.space_id_bytes {
+            continue;
+        }
+        // The cell is addressed by subject and predicate, so a row whose own
+        // columns name a different pair is an index row the write that moved
+        // it failed to carry along. It is not this cell's claim and is not
+        // reported as one.
+        if m.subject_entity_bytes != subject.to_bytes() || m.predicate_id != predicate.raw() {
+            continue;
+        }
+        claims.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
+    }
+    Ok(CellReadout {
+        claims,
+        index_rows_visited: visited,
+        truncated,
+    })
+}
+
+/// List the statements extracted within one session, narrowed by
+/// `filter`'s row predicates and `extra`.
+///
+/// `session` names exactly one session. [`SessionId::DEFAULT`] selects the
+/// statements carrying no session and nothing else; every other value
+/// selects that session and nothing else. No value means "every session" —
+/// a caller wanting the whole space calls [`statement_list`] instead.
+///
+/// Anchored on [`STATEMENTS_BY_SESSION_TABLE`], so the walk visits one
+/// session's rows rather than the space's. `filter.subject` is a row
+/// predicate here, not an index anchor: a caller holding a subject more
+/// selective than the session should anchor on the subject via
+/// [`statement_list`] and narrow by session itself.
+pub fn statement_list_in_session(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    session: SessionId,
+    filter: &StatementListFilter,
+    extra: &StatementPageExtra,
+) -> Result<Vec<Statement>, StatementOpError> {
+    let cap = if filter.limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        filter.limit.min(DEFAULT_LIST_LIMIT)
+    };
+    let ns = scope.namespace_id;
+    let ag = scope.space_id_bytes;
+    let want = session.raw();
+    let by_session = rtxn.open_table(STATEMENTS_BY_SESSION_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
+    let lo = (ns, ag, want, [0u8; 16]);
+    let hi = (ns, ag, want, [0xffu8; 16]);
+    let mut out = Vec::new();
+    for entry in by_session.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (_, _, _, id) = k.value();
+        let Some(m) = s_table.get(&id)?.map(|g| g.value()) else {
+            continue;
+        };
+        if m.session_id != want || !statement_row_admits(&m, ns, ag, filter, extra) {
+            continue;
+        }
+        if let Some(subject) = filter.subject {
+            if m.subject_entity_bytes != subject.to_bytes() {
+                continue;
+            }
+        }
+        out.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
+        if out.len() >= cap {
+            break;
         }
     }
     Ok(out)
@@ -571,7 +807,7 @@ pub fn statement_list_page(
         });
     }
 
-    let s_table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let s_table = rtxn.open_statement_rows()?;
 
     // Push one admitted row; evaluates to `Ok(true)` when the page is now
     // full and a further admitted row was seen (so the caller should stop).
@@ -661,7 +897,7 @@ pub fn statement_list_page(
                 Some(c) => Bound::Excluded(c.id),
                 None => Bound::Unbounded,
             };
-            for entry in s_table.range::<[u8; 16]>((lo_bound, Bound::Unbounded))? {
+            for entry in s_table.range((lo_bound, Bound::Unbounded))? {
                 let (_, v) = entry?;
                 if try_push!(v.value())? {
                     break;
@@ -682,25 +918,26 @@ pub fn statement_list_page(
 // ---------------------------------------------------------------------------
 
 /// Find every active statement that cites `memory_id` in its
-/// `evidence_inline` list. Used by the FORGET cascade worker to count
-/// or audit dependents before re-derivation; the cascade engine itself
-/// scans + mutates in a single pass via `cascade_forget_to_statements`.
+/// `evidence_inline` list.
 ///
 /// Statements whose `evidence_inline` is empty (or which never carried
 /// inline evidence) are skipped — they have nothing to cascade off.
-/// Overflow-only evidence is also skipped in v1; widening that requires
-/// the planned `STATEMENT_EVIDENCE_INDEX` table.
+/// Overflow-only evidence is skipped too, so the result is not the full
+/// set of dependents.
 ///
-/// Performance: full table scan. For ≤100K rows this completes in ~ms.
-/// Above `STATEMENTS_CITING_MEMORY_SLOW_SCAN_THRESHOLD` the call
-/// emits a `tracing::warn` so the operator sees the cost growing and
-/// can plan the secondary-index migration.
+/// Full table scan. Above
+/// `STATEMENTS_CITING_MEMORY_SLOW_SCAN_THRESHOLD` rows the call emits a
+/// `tracing::warn`.
+///
+/// No production call site: the FORGET cascade scans and mutates in one
+/// pass via `cascade_forget_to_statements`, driven off
+/// `STATEMENTS_BY_EVIDENCE_TABLE`.
 pub fn statements_citing_memory(
     rtxn: &ReadTransaction,
     memory_id: MemoryId,
 ) -> Result<Vec<StatementId>, StatementOpError> {
     let memory_bytes = memory_id.to_be_bytes();
-    let table = rtxn.open_table(STATEMENTS_TABLE)?;
+    let table = rtxn.open_statement_rows()?;
     let mut out = Vec::new();
     let mut scanned: usize = 0;
     for entry in table.iter()? {
@@ -731,49 +968,6 @@ pub fn statements_citing_memory(
     Ok(out)
 }
 
-/// Load the active Facts for (subject, predicate) via a read txn.
-fn load_active_facts_for_subject_predicate(
-    rtxn: &ReadTransaction,
-    scope: RowScope,
-    subject: EntityId,
-    predicate: PredicateId,
-) -> Result<Vec<Statement>, StatementOpError> {
-    let bys = rtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
-    // Cumulative Facts can have many current rows; collect them all via a
-    // range scan over the is_current=1 prefix (the trailing statement id
-    // is part of the key now, so an exact get can't address one row).
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        subject.to_bytes(),
-        StatementKind::Fact.as_u8(),
-        predicate.raw(),
-        1u8,
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        subject.to_bytes(),
-        StatementKind::Fact.as_u8(),
-        predicate.raw(),
-        1u8,
-        [0xffu8; 16],
-    );
-    let mut ids: Vec<[u8; 16]> = Vec::new();
-    for entry in bys.range(lo..=hi)? {
-        let (_, v) = entry?;
-        ids.push(v.value());
-    }
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(s) = statement_get(rtxn, StatementId::from(id))? {
-            out.push(s);
-        }
-    }
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------
 // Tests — keyset pagination under mid-page mutation.
 //
@@ -789,7 +983,7 @@ mod tests {
     use super::super::supersede::statement_supersede;
     use super::*;
     use crate::schema::predicate::predicate_intern;
-    use crate::tables::statement::STATEMENTS_TABLE;
+    use crate::tables::statement::OpenStatementRows;
     use brain_core::{
         Entity, EntityType, EvidenceRef, ExtractorId, SessionId, StatementObject, SubjectRef,
     };
@@ -811,7 +1005,17 @@ mod tests {
         let normalized = crate::entity::ops::normalize_name(name);
         let e = Entity::new_active(id, EntityType::PERSON_ID, name.to_string(), normalized, T0);
         let wtxn = db.write_txn().unwrap();
-        crate::entity::ops::entity_put(&wtxn, test_scope(), SessionId::DEFAULT, &e).unwrap();
+        crate::entity::ops::entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            T0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -822,7 +1026,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let id = predicate_intern(
             &wtxn,
-            "test",
+            crate::tables::scope::DeclScope::base("test"),
             name,
             Some(StatementKind::Fact),
             /* object: Entity */ 1,
@@ -848,6 +1052,9 @@ mod tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Entity(object),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             confidence,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -857,8 +1064,15 @@ mod tests {
     }
 
     fn create(db: &crate::MetadataDb, s: &Statement) -> StatementId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, T0).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn create_in_session(db: &crate::MetadataDb, session: SessionId, s: &Statement) -> StatementId {
+        let wtxn = db.statement_write_txn().unwrap();
+        let id = statement_create(&wtxn, test_scope(), session, s, T0).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -928,7 +1142,7 @@ mod tests {
         let mut latest = root;
         for i in 1..5u64 {
             let next = fact(subj, pred, make_entity(&db, &format!("obj{i}")), 0.9);
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             latest = statement_supersede(
                 &wtxn,
                 test_scope(),
@@ -1033,7 +1247,7 @@ mod tests {
         let replacement_obj = make_entity(&db, "replacement");
         let replacement = fact(subj, pred, replacement_obj, 0.9);
         let replacement_id = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let id = statement_supersede(
                 &wtxn,
                 test_scope(),
@@ -1107,13 +1321,13 @@ mod tests {
         // as the confidence sweep does (primary row + predicate index).
         let victim = page1.rows[0].id;
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let old_conf = {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut m = t.get(&victim.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
                 let old = m.confidence;
                 m.confidence = 0.99;
-                t.insert(&victim.to_bytes(), &m).unwrap();
+                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
                 old
             };
             rekey_predicate_index(
@@ -1157,12 +1371,12 @@ mod tests {
         // `None` on a present row.
         let victim = created[1];
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut m = t.get(&victim.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
                 m.object_blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
-                t.insert(&victim.to_bytes(), &m).unwrap();
+                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -1203,10 +1417,10 @@ mod tests {
         // Remove one primary row, leaving its id-index entries dangling.
         let absent = created[1];
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                t.remove(&absent.to_bytes()).unwrap();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                t.remove_graph_row(&absent.to_bytes()).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -1248,12 +1462,12 @@ mod tests {
         // `statement_from_metadata` returns `None` on a present row.
         let victim = created[1];
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(STATEMENTS_TABLE).unwrap();
-                let mut m = t.get(&victim.to_bytes()).unwrap().unwrap().value();
+                let mut t = wtxn.open_statement_rows_mut().unwrap();
+                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
                 m.object_blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
-                t.insert(&victim.to_bytes(), &m).unwrap();
+                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -1266,4 +1480,125 @@ mod tests {
             Ok(_) => panic!("undecodable present row must fail-stop, not skip"),
         }
     }
+
+    #[test]
+    fn statement_session_round_trips_with_and_without_a_session() {
+        let (_dir, db) = open_db();
+        let subject = make_entity(&db, "session-round-trip-subject");
+        let predicate = intern_cumulative_pred(&db, "session-round-trip-predicate");
+        let session_id = create_in_session(
+            &db,
+            SessionId(7),
+            &fact(
+                subject,
+                predicate,
+                make_entity(&db, "session-seven-object"),
+                0.9,
+            ),
+        );
+        let default_id = create_in_session(
+            &db,
+            SessionId::DEFAULT,
+            &fact(
+                subject,
+                predicate,
+                make_entity(&db, "session-default-object"),
+                0.9,
+            ),
+        );
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_statement_rows().unwrap();
+        assert_eq!(
+            table
+                .get(&session_id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .session_id,
+            7
+        );
+        assert_eq!(
+            table
+                .get(&default_id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .session_id,
+            0
+        );
+    }
+
+    #[test]
+    fn statement_session_filter_excludes_other_sessions_and_sessionless_rows() {
+        let (_dir, db) = open_db();
+        let subject = make_entity(&db, "session-filter-subject");
+        let predicate = intern_cumulative_pred(&db, "session-filter-predicate");
+        let seven = create_in_session(
+            &db,
+            SessionId(7),
+            &fact(subject, predicate, make_entity(&db, "seven"), 0.9),
+        );
+        let _nine = create_in_session(
+            &db,
+            SessionId(9),
+            &fact(subject, predicate, make_entity(&db, "nine"), 0.9),
+        );
+        let _none = create_in_session(
+            &db,
+            SessionId::DEFAULT,
+            &fact(subject, predicate, make_entity(&db, "none"), 0.9),
+        );
+        let rtxn = db.read_txn().unwrap();
+        let rows = statement_list_in_session(
+            &rtxn,
+            test_scope(),
+            SessionId(7),
+            &history_filter(None, None),
+            &StatementPageExtra::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|s| s.id.to_bytes()).collect::<Vec<_>>(),
+            vec![seven.to_bytes()]
+        );
+    }
+
+    #[test]
+    fn statement_sessionless_filter_excludes_session_tagged_rows() {
+        let (_dir, db) = open_db();
+        let subject = make_entity(&db, "sessionless-filter-subject");
+        let predicate = intern_cumulative_pred(&db, "sessionless-filter-predicate");
+        let _seven = create_in_session(
+            &db,
+            SessionId(7),
+            &fact(subject, predicate, make_entity(&db, "tagged"), 0.9),
+        );
+        let none = create_in_session(
+            &db,
+            SessionId::DEFAULT,
+            &fact(subject, predicate, make_entity(&db, "untagged"), 0.9),
+        );
+        let rtxn = db.read_txn().unwrap();
+        let rows = statement_list_in_session(
+            &rtxn,
+            test_scope(),
+            SessionId::DEFAULT,
+            &history_filter(None, None),
+            &StatementPageExtra::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|s| s.id.to_bytes()).collect::<Vec<_>>(),
+            vec![none.to_bytes()]
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

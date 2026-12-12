@@ -1,6 +1,10 @@
 //! Cross-runtime bridge between the per-shard Glommio executor and a
 //! Tokio runtime where `reqwest` lives.
 //!
+//! Only the Ollama backend needs this. Every other model-backed stage goes
+//! through a `brain-llm` provider client, which arrives already bridged
+//! from the credential resolver.
+//!
 //! ## Why this exists
 //!
 //! Every per-shard task runs on a Glommio
@@ -18,27 +22,29 @@
 //! back over the request's per-call reply channel. flume's
 //! `send_async` / `recv_async` are runtime-agnostic, so both ends
 //! `.await` cleanly under whichever runtime owns them.
+//!
+//! The HTTP client is `brain_llm::egress::client()`, so the summarizer reaches
+//! only an address the deployment's egress policy permits and never a proxy or
+//! a redirect target.
 
-#![cfg(any(feature = "summarizer-openai", feature = "summarizer-ollama"))]
+#![cfg(feature = "summarizer-ollama")]
 
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use brain_workers::SummarizerError;
-use tracing::{debug, warn};
+use tracing::debug;
 
 #[cfg(feature = "summarizer-ollama")]
 use crate::llm::ollama::OllamaRequest;
-#[cfg(feature = "summarizer-openai")]
-use crate::llm::openai::OpenAiRequest;
 
 /// The cross-runtime bridge handle. Cloneable (the inner state is
-/// `Arc`-wrapped). One bridge per server — the consolidation worker
-/// runs at a slow cadence (10 min default), so a single concurrent
-/// in-flight LLM call is plenty.
+/// `Arc`-wrapped). One bridge per server — the consolidation worker's
+/// built-in cadence is 300 s, so a single concurrent in-flight LLM
+/// call is plenty.
 #[derive(Clone)]
-pub(crate) struct SummarizerBridge {
+pub struct SummarizerBridge {
     inner: Arc<Inner>,
 }
 
@@ -50,20 +56,18 @@ struct Inner {
     _runtime: tokio::runtime::Runtime,
 }
 
-pub(crate) enum BridgePayload {
-    #[cfg(feature = "summarizer-openai")]
-    OpenAi(OpenAiRequest),
+pub enum BridgePayload {
     #[cfg(feature = "summarizer-ollama")]
     Ollama(OllamaRequest),
 }
 
-pub(crate) struct BridgeRequest {
+pub struct BridgeRequest {
     pub payload: BridgePayload,
     pub reply: flume::Sender<Result<String, SummarizerError>>,
 }
 
 impl SummarizerBridge {
-    pub(crate) fn new(timeout: Duration) -> io::Result<Self> {
+    pub fn new(timeout: Duration) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("brain-llm")
@@ -81,7 +85,7 @@ impl SummarizerBridge {
 
     /// Post a request through the bridge. Returns the response body
     /// (the parsed completion text) or a `SummarizerError`.
-    pub(crate) async fn request(&self, payload: BridgePayload) -> Result<String, SummarizerError> {
+    pub async fn request(&self, payload: BridgePayload) -> Result<String, SummarizerError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
@@ -99,19 +103,19 @@ impl SummarizerBridge {
 }
 
 async fn worker_loop(rx: flume::Receiver<BridgeRequest>, timeout: Duration) {
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(error = %e, "summarizer bridge reqwest client init failed");
-            return;
-        }
-    };
+    // The summarizer's prompt is a tenant's memory text, so it leaves this
+    // process on the same client every credential-bearing request does: each
+    // address is judged as the connection is made, no proxy environment
+    // variable is read, and no redirect is followed. The loopback an operator
+    // runs Ollama on is permitted by default; any other address the operator
+    // dials is declared in `[egress]`.
+    let client = brain_llm::egress::client();
     while let Ok(req) = rx.recv_async().await {
         let result = match req.payload {
-            #[cfg(feature = "summarizer-openai")]
-            BridgePayload::OpenAi(call) => crate::llm::openai::execute(&client, call).await,
             #[cfg(feature = "summarizer-ollama")]
-            BridgePayload::Ollama(call) => crate::llm::ollama::execute(&client, call).await,
+            BridgePayload::Ollama(call) => {
+                crate::llm::ollama::execute(&client, call, timeout).await
+            }
         };
         if req.reply.send_async(result).await.is_err() {
             debug!("summarizer bridge reply receiver dropped before result");

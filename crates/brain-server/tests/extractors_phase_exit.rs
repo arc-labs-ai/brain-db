@@ -1,71 +1,49 @@
 //! Extractor lifecycle exit integration test.
 //!
-//! Exercises the extractor lifecycle end-to-end:
-//! - System schema seeds `brain.entity_mentions`, `brain.gliner`,
+//! Exercises the extractor lifecycle end-to-end on a created space:
+//! - System schema seeds `brain.entity_mentions`, `brain.classifier`,
 //!   `brain.llm_predicate`.
 //! - ENCODE a memory whose text matches the pattern extractor's
-//!   English-name regex.
-//! - Extraction is async (the per-shard worker drains the queue), so the
-//!   test settles before reading the audit table.
-//! - Verify the worker wrote a pipeline audit row whose pattern tier RAN and
-//!   produced at least one entity.
-//! - ENCODE a second memory and confirm it also gets a pipeline audit row.
-//!
-//! Storage note: the worker records ONE [`ExtractorPipelineAuditEntry`] per
-//! memory (via `record_extracted`), aggregating all tiers into per-tier
-//! status bytes + a combined item count. It does NOT write the legacy
-//! per-extractor `ExtractionAudit` rows (`audit_write` is test/bench-only).
+//!   initials regex (`A. Cooper`), the one form that tier still carries.
+//! - Extraction is async: the per-shard worker drains the space's queue
+//!   through the space owner, so the test polls the space's own reads until
+//!   both memories are derived, and only then shuts down.
+//! - Verify each memory's derivation attributes at least one entity to it and
+//!   the pattern tier's names are the space's entities.
+//! - After shutdown, verify the WAL carries exactly one extraction derivation
+//!   record per memory: the space derivation is the durable record that an
+//!   extraction committed.
 
 #![cfg(target_os = "linux")]
 
-use brain_metadata::{
-    pipeline_audit_entry, pipeline_status, tier_status, ExtractorPipelineAuditEntry, MetadataDb,
-};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::Frame;
-use brain_storage::ShardPaths;
+use brain_protocol::{
+    EntityListRequest, EntityTypeListRequest, Frame, MemoryListDirWire, MemoryListItem,
+    MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, StageKind,
+};
+use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start_in;
+use support_harness::start_with_real_keystore;
 use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
+const POLL_DEADLINE: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------
 // Wire helpers.
@@ -146,13 +124,13 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -162,7 +140,6 @@ fn encode_request(text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -171,107 +148,224 @@ fn encode_request(text: &str) -> RequestBody {
     })
 }
 
-/// Read a memory's pipeline audit row from the shard's metadata.redb.
-/// MUST be called after `Server::stop()` — redb serialises opens and the
-/// shard holds the lock while running.
-fn read_pipeline_audit_after_stop(
-    metadata_path: &std::path::Path,
-    memory_id: brain_core::MemoryId,
-) -> Option<ExtractorPipelineAuditEntry> {
-    let db = MetadataDb::open(metadata_path).expect("open metadata after stop");
-    let rtxn = db.read_txn().expect("read_txn");
-    pipeline_audit_entry(&rtxn, memory_id).expect("pipeline_audit_entry")
+/// A connection that numbers its own streams and retries a request the space
+/// owner answers with "busy, retry after" (it is committing a derivation).
+/// Every request here is a read or carries a request id.
+struct Client {
+    stream: TcpStream,
+    next_stream: u32,
+}
+
+impl Client {
+    async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        let started = Instant::now();
+        loop {
+            let stream_id = self.next_stream;
+            self.next_stream += 2;
+            let (opcode, body) = round_trip(&mut self.stream, stream_id, req.clone()).await;
+            let retry_after = match &body {
+                ResponseBody::Error(error) => error.retry_after_ms,
+                _ => None,
+            };
+            match retry_after {
+                Some(wait_ms) if started.elapsed() < POLL_DEADLINE => {
+                    tokio::time::sleep(Duration::from_millis(u64::from(wait_ms).min(1000))).await;
+                }
+                _ => return (opcode, body),
+            }
+        }
+    }
+
+    async fn create_space(&mut self) {
+        let request = RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+        });
+        match self.call(request).await {
+            (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),
+            (opcode, other) => panic!("SPACE_CREATE failed: opcode={opcode} {other:?}"),
+        }
+    }
+
+    async fn encode(&mut self, text: &str) -> u128 {
+        match self.call(encode_request(text)).await {
+            (opcode, ResponseBody::Encode(response)) => {
+                assert_eq!(opcode, Opcode::EncodeResp.as_u16());
+                assert!(!response.was_deduplicated);
+                assert_eq!(
+                    response.pending_stages,
+                    [
+                        StageKind::AutoEdge,
+                        StageKind::TemporalEdge,
+                        StageKind::Extractor
+                    ],
+                    "a space memory promises its derivation stages"
+                );
+                response.memory_id
+            }
+            (opcode, other) => panic!("ENCODE failed: opcode={opcode} {other:?}"),
+        }
+    }
+
+    async fn memories(&mut self) -> Vec<MemoryListItem> {
+        let request = RequestBody::MemoryList(MemoryListRequest {
+            sort: MemoryListSortWire::Created,
+            dir: MemoryListDirWire::Desc,
+            limit: 50,
+            cursor: Vec::new(),
+            kinds: Vec::new(),
+            include_tombstoned: false,
+            time_axis: MemoryListTimeAxisWire::Created,
+            from_unix_nanos: 0,
+            to_unix_nanos: 0,
+            salience_min: 0.0,
+            salience_max: 1.0,
+            text_contains: String::new(),
+            act_as: None,
+        });
+        match self.call(request).await {
+            (_, ResponseBody::MemoryList(page)) => page.items,
+            (opcode, other) => panic!("MEMORY_LIST failed: opcode={opcode} {other:?}"),
+        }
+    }
+
+    /// Every entity name the space lists, across every entity type.
+    async fn entity_names(&mut self) -> Vec<String> {
+        let types = match self
+            .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+                act_as: None,
+            }))
+            .await
+        {
+            (_, ResponseBody::EntityTypeList(frame)) => frame.items,
+            (opcode, other) => panic!("ENTITY_TYPE_LIST failed: opcode={opcode} {other:?}"),
+        };
+        let mut names = Vec::new();
+        for entity_type in types {
+            let request = RequestBody::EntityList(EntityListRequest {
+                entity_type_id: entity_type.entity_type_id,
+                name_prefix: String::new(),
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            });
+            match self.call(request).await {
+                (_, ResponseBody::EntityList(frame)) => names.extend(
+                    frame
+                        .items
+                        .into_iter()
+                        .filter_map(|item| item.entity.canonical_name),
+                ),
+                (opcode, other) => panic!("ENTITY_LIST failed: opcode={opcode} {other:?}"),
+            }
+        }
+        names
+    }
+
+    /// Block until every memory's derivation attributes at least one entity to
+    /// it, or the deadline passes. Returns the entity count per memory.
+    async fn wait_for_derivations(&mut self, memories: &[u128]) -> BTreeMap<u128, u32> {
+        let started = Instant::now();
+        loop {
+            let counts: BTreeMap<u128, u32> = self
+                .memories()
+                .await
+                .into_iter()
+                .filter(|item| memories.contains(&item.memory_id))
+                .map(|item| (item.memory_id, item.entity_count))
+                .collect();
+            if counts.len() == memories.len() && counts.values().all(|count| *count > 0) {
+                return counts;
+            }
+            assert!(
+                started.elapsed() < POLL_DEADLINE,
+                "the extractor never derived every memory: {counts:?}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+}
+
+/// Extraction-origin derivation records in the shard's WAL, by memory.
+///
+/// MUST be called after `Server::stop()`, once the shard released its WAL.
+fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
+    let shard = data_dir.join("0");
+    let shard_uuid = std::fs::read(shard.join("shard.uuid"))
+        .expect("read shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    let mut counts = BTreeMap::new();
+    for record in brain_storage::wal::WalReader::open(shard.join("wal"), shard_uuid)
+        .expect("open WAL")
+        .map(|record| record.expect("decode WAL record"))
+        .filter(|record| record.kind == brain_storage::wal::WalRecordKind::SpaceDerivation)
+    {
+        let payload =
+            SpaceDerivationPayload::decode(&record.payload).expect("decode derivation payload");
+        for entry in payload.entries() {
+            if let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() {
+                *counts.entry(memory_id.raw()).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
 }
 
 // ---------------------------------------------------------------------------
 // Phase exit lifecycle test.
 // ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "current_thread")]
-async fn encode_dispatches_builtin_extractors_and_writes_audit_rows() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encode_dispatches_builtin_extractors_and_derives_the_space_graph() {
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut stream = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    complete_handshake(&mut stream, &server.token).await;
+    let mut client = Client {
+        stream,
+        next_stream: 1,
+    };
+    client.create_space().await;
 
     // 1. ENCODE a memory whose text matches the pattern extractor's
-    //    "First Last" regex.
-    let (opcode, body) = round_trip(
-        &mut client,
-        1,
-        encode_request("Alice Cooper attended the planning session"),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EncodeResp.as_u16());
-    let memory_id_bytes = match body {
-        ResponseBody::Encode(r) => {
-            assert!(!r.was_deduplicated);
-            r.memory_id
-        }
-        other => panic!("expected EncodeResp, got {other:?}"),
-    };
-    let memory_id = brain_core::MemoryId::from(memory_id_bytes);
+    //    initials regex, then a second one.
+    let memory1 = client
+        .encode("A. Cooper attended the planning session")
+        .await;
+    let memory2 = client.encode("B. Smith showed up to the meeting").await;
 
-    // 2. ENCODE a second memory.
-    let (_, body) = round_trip(
-        &mut client,
-        3,
-        encode_request("Bob Smith showed up to the meeting"),
-    )
-    .await;
-    let memory2_bytes = match body {
-        ResponseBody::Encode(r) => r.memory_id,
-        _ => unreachable!(),
-    };
-    let memory2 = brain_core::MemoryId::from(memory2_bytes);
+    // 2. Extraction is asynchronous: ENCODE queues each memory in the space,
+    //    and the extractor worker derives it through the space owner. Wait on
+    //    the space's own answer that both derivations attribute an entity to
+    //    their memory.
+    let counts = client.wait_for_derivations(&[memory1, memory2]).await;
+    assert!(
+        counts.values().all(|count| *count >= 1),
+        "the pattern tier surfaces at least one entity per memory: {counts:?}"
+    );
 
-    // 3. Extraction is asynchronous: ENCODE enqueues the memory, and the
-    //    per-shard extractor worker drains the queue on its interval (~1s),
-    //    writing the pipeline audit row. Give it time to run before stopping
-    //    the server and reading the audit table — redb serialises opens, so
-    //    the table can only be read once the shard releases its lock at
-    //    shutdown, which is why we settle here rather than poll.
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // 3. The pattern tier's names are the space's entities.
+    let names = client.entity_names().await;
+    for expected in ["A. Cooper", "B. Smith"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} must be a space entity: {names:?}"
+        );
+    }
+
+    drop(client);
     server.stop().await;
-    let paths = ShardPaths::at(data_dir.path().join("0"));
-    let metadata_path = paths.metadata_db();
 
-    // 4a. Memory 1 — the worker ran every enabled tier and committed one
-    //     pipeline audit row. The pattern tier RAN and the deterministic
-    //     entity_mentions regex matched "Alice Cooper", so the combined item
-    //     count carries at least one entity. The classifier / llm tiers may
-    //     or may not add items depending on which models are present, so we
-    //     assert only the deterministic pattern outcome.
-    let entry = read_pipeline_audit_after_stop(&metadata_path, memory_id)
-        .expect("extractor worker must write a pipeline audit row for memory 1");
-    assert!(
-        matches!(
-            entry.status,
-            pipeline_status::SUCCESS | pipeline_status::PARTIAL_FAILURE
-        ),
-        "memory 1 pipeline must reach a committed outcome, got status {} reason {:?}",
-        entry.status,
-        entry.status_reason,
-    );
+    // 4. Each memory's extraction committed exactly one derivation record.
     assert_eq!(
-        entry.tier_pattern,
-        tier_status::RAN,
-        "pattern tier must have run for memory 1",
+        wal_extractions(data_dir.path()),
+        BTreeMap::from([(memory1, 1), (memory2, 1)]),
+        "one extraction derivation record per memory"
     );
-    assert!(
-        entry.item_counts.entities >= 1,
-        "pattern extractor must surface at least one entity for memory 1, got {:?}",
-        entry.item_counts,
-    );
-    assert_eq!(entry.memory_id(), memory_id);
-
-    // Memory 2 — the worker ran for the second encode too, so a pipeline
-    //     audit row exists.
-    let entry2 = read_pipeline_audit_after_stop(&metadata_path, memory2)
-        .expect("extractor worker must write a pipeline audit row for memory 2");
-    assert_eq!(entry2.memory_id(), memory2);
-
-    drop(data_dir);
 }

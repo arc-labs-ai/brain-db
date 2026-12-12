@@ -28,11 +28,12 @@
 //! superseded statement (record axis still active then); a query "what
 //! was true on April 1?" does not (object axis already closed).
 
+use crate::truth::claim::{Currency, Polarity, SourceGroup, TrustTier, WriterChannel};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::ids::AuditId;
-use crate::ids::{EntityId, EvidenceOverflowId, ExtractorId, PredicateId, StatementId};
+use crate::ids::{EntityId, EvidenceOverflowId, ExtractorId, PredicateId, StatementId, SubjectId};
 use crate::nodes::kinds::StatementKind;
 use crate::MemoryId;
 
@@ -185,15 +186,23 @@ impl StatementObject {
 // ---------------------------------------------------------------------------
 
 /// One piece of evidence backing a statement.
+///
+/// Evidence is keyed on `(source_group, memory_id)`: the credential that
+/// contributed it and the memory cited. Independent credentials citing one
+/// memory corroborate it; one credential citing it for multiple end users or
+/// through multiple extractors contributes only once.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceEntry {
     pub memory_id: MemoryId,
+    /// The credential that cited `memory_id`, without its delegated subject.
+    pub source_group: SourceGroup,
     /// Per-source confidence in `[0, 1]`. Aggregated into the
     /// statement's `confidence` via noisy-OR.
     pub confidence_milli: u16,
     /// When the evidence was first observed. Drives confidence decay.
     pub timestamp_unix_nanos: u64,
-    /// Which extractor (`0` = user-authored).
+    /// Which extractor (`0` = user-authored). Descriptive, not part of the
+    /// key: two extractors under one credential corroborate nothing.
     pub extractor_id: ExtractorId,
 }
 
@@ -208,11 +217,14 @@ impl EvidenceEntry {
 
     /// Build from a float `[0, 1]` confidence.
     ///
+    /// `source_group` names the credential citing `memory_id` and has no default.
+    ///
     /// # Panics
     /// Panics if `confidence` is not in `[0, 1]` or is NaN.
     #[must_use]
     pub fn from_parts(
         memory_id: MemoryId,
+        source_group: SourceGroup,
         confidence: f32,
         timestamp_unix_nanos: u64,
         extractor_id: ExtractorId,
@@ -224,10 +236,20 @@ impl EvidenceEntry {
         let confidence_milli = (confidence * 1000.0).round() as u16;
         Self {
             memory_id,
+            source_group,
             confidence_milli: confidence_milli.min(1000),
             timestamp_unix_nanos,
             extractor_id,
         }
+    }
+
+    /// The `(source_group, memory_id)` pair distinguishing corroboration from
+    /// repetition. The group excludes the delegated subject, so one credential
+    /// cannot corroborate itself by naming another end user. Extractor,
+    /// confidence and timestamp do not distinguish independent evidence.
+    #[must_use]
+    pub const fn key(&self) -> (SourceGroup, MemoryId) {
+        (self.source_group, self.memory_id)
     }
 }
 
@@ -342,6 +364,41 @@ impl TombstoneReason {
     pub const fn is_retract(self) -> bool {
         matches!(self, Self::Retract)
     }
+
+    /// True iff a caller may name this reason on a tombstone request.
+    ///
+    /// The four audit reasons describe WHY a row was retired and leave it
+    /// readable. [`Retract`](Self::Retract) and
+    /// [`RetentionExpired`](Self::RetentionExpired) mean something else
+    /// entirely — they are the markers the reclamation pass selects on to
+    /// physically remove a row once the grace period is up — and the server
+    /// stamps them itself, on the retract path and the retention sweep.
+    #[must_use]
+    pub const fn is_caller_supplied(self) -> bool {
+        matches!(
+            self,
+            Self::SourceMemoryForgotten
+                | Self::UserRequest
+                | Self::SchemaInvalidation
+                | Self::ExtractorRetraction
+        )
+    }
+
+    /// Decode a reason byte that arrived from a caller.
+    ///
+    /// Narrower than [`from_u8`](Self::from_u8) on purpose: that one decodes
+    /// any stored byte, including the two the server stamps, which is what a
+    /// read of an existing row needs. A request is not a read. Accepting a
+    /// server-stamped byte here would let a caller ask for a soft,
+    /// audit-preserving tombstone and have the row classified as a hard
+    /// delete, which the reclamation pass then removes for good.
+    #[must_use]
+    pub const fn from_caller_byte(b: u8) -> Option<Self> {
+        match Self::from_u8(b) {
+            Some(r) if r.is_caller_supplied() => Some(r),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,9 +406,9 @@ impl TombstoneReason {
 // ---------------------------------------------------------------------------
 
 /// Which slot of a reified fact a bridge question leaves unbound (and thus
-/// answers). `Object` = "what is S's P" (today's only case); `Subject` = "who
-/// P'd O"; `Time` = "when did S P" (needs the statement's `event_at`).
-/// Extensible.
+/// answers). `Object` = "what is S's P"; `Subject` = "who P'd O"; `Time` =
+/// "when did S P" (needs the statement's `event_at`). The statement-embed
+/// worker generates and indexes questions for all three.
 ///
 /// A statement is a slotted record (subject / predicate / object / time / …).
 /// A bridge question is generated by omitting exactly one slot, so the omitted
@@ -401,6 +458,22 @@ pub struct Statement {
     pub predicate: PredicateId,
     pub object: StatementObject,
 
+    /// Whether this claim affirms its object or denies it. Stored, never
+    /// inferred from the text.
+    pub polarity: Polarity,
+    /// Provenance. A higher tier wins outright in a single-valued cell and
+    /// between two claims naming one object; claims naming different objects
+    /// of a multi-valued cell coexist whatever their tiers. A writer may lower
+    /// its own tier, never raise it.
+    pub tier: TrustTier,
+    /// The channel that wrote this claim. A claim from a subject's own
+    /// delegated channel is never defeated silently by a tier comparison.
+    pub writer: WriterChannel,
+    /// The end user whose memory asserted this claim — not the claim's own
+    /// `subject`, which is the S of its triple. `None` is a permitted state: a
+    /// claim with no contributing end user is still a claim.
+    pub asserted_by: Option<SubjectId>,
+
     pub confidence: f32,
     pub evidence: EvidenceRef,
     pub extractor_id: ExtractorId,
@@ -441,6 +514,16 @@ pub struct Statement {
     /// date X" without resurrecting tombstones.
     pub record_invalidated_at_unix_nanos: Option<u64>,
 
+    /// The one stored state this claim is in. Time eligibility is not a state
+    /// and is not stored here: a lapsed lease and a future plan are both
+    /// `Current` rows that a read declines to report, which
+    /// [`Statement::in_force`] computes from the validity window.
+    pub currency: Currency,
+    /// The record-time instant this claim entered `currency`. Without it a
+    /// present-tense state flag would rewrite the record axis, and a read at an
+    /// earlier record time would report a state the claim was not yet in.
+    pub state_since_unix_nanos: u64,
+
     /// Per-statement statefulness flag. Copied from
     /// `PredicateDefinition.is_stateful` at write time for schema-
     /// declared predicates.
@@ -462,6 +545,9 @@ impl Statement {
         subject: SubjectRef,
         predicate: PredicateId,
         object: StatementObject,
+        polarity: Polarity,
+        tier: TrustTier,
+        writer: WriterChannel,
         confidence: f32,
         evidence: EvidenceRef,
         extractor_id: ExtractorId,
@@ -474,6 +560,10 @@ impl Statement {
             subject,
             predicate,
             object,
+            polarity,
+            tier,
+            writer,
+            asserted_by: None,
             confidence,
             evidence,
             extractor_id,
@@ -490,18 +580,20 @@ impl Statement {
             tombstoned_at_unix_nanos: None,
             tombstone_reason: None,
             record_invalidated_at_unix_nanos: None,
+            currency: Currency::Current,
+            state_since_unix_nanos: extracted_at_unix_nanos,
             is_stateful: false,
         }
     }
 
-    /// `true` iff the statement is the current entry in its chain:
-    /// not superseded, not tombstoned, and (if validity-bounded) the
-    /// `now` value falls within `[valid_from, valid_to)`.
+    /// `true` iff `now` falls inside `[valid_from, valid_to)`.
+    ///
+    /// Time eligibility only, and it says nothing about what the substrate
+    /// believes. A lapsed lease and a future plan are both stored as `Current`
+    /// and are excluded here, which is why the expiry sweep only materialises
+    /// what a read already decided.
     #[must_use]
-    pub fn is_current(&self, now_unix_nanos: u64) -> bool {
-        if self.tombstoned || self.superseded_by.is_some() {
-            return false;
-        }
+    pub fn in_force(&self, now_unix_nanos: u64) -> bool {
         if let Some(start) = self.valid_from_unix_nanos {
             if now_unix_nanos < start {
                 return false;
@@ -513,6 +605,19 @@ impl Statement {
             }
         }
         true
+    }
+
+    /// `true` iff a read may report a value from this statement: the stored
+    /// state is `Current` and `now` falls inside the validity window.
+    ///
+    /// Every reason a claim might not be reportable is conjoined here, so no
+    /// single source can make a displaced claim read as current.
+    #[must_use]
+    pub fn is_current(&self, now_unix_nanos: u64) -> bool {
+        self.currency.reportable()
+            && !self.tombstoned
+            && self.superseded_by.is_none()
+            && self.in_force(now_unix_nanos)
     }
 
     /// `true` iff this statement is the chain root (was never
@@ -556,14 +661,9 @@ pub struct Predicate {
     /// `Entity`).
     pub object_entity_type_id: u32,
     /// The `EntityTypeId` this predicate's SUBJECT must have, from a
-    /// declared `subject: Entity<SomeType>`. `0` = any subject (the
-    /// default, and what every schema written before the `subject` field
-    /// existed means).
-    ///
-    /// The object side could always be narrowed; the subject side could
-    /// not. So a schema could say "prefers_fidelity carries a text value"
-    /// but not "…and it belongs to a Builder", and nothing stopped the
-    /// predicate landing on whatever entity the extractor guessed.
+    /// declared `subject: Entity<SomeType>`. `0` = any subject, which is
+    /// what a schema that omits `subject` means: the predicate then lands
+    /// on whatever entity the extractor resolved.
     pub subject_entity_type_id: u32,
     pub schema_version: u32,
     pub description: String,
@@ -572,6 +672,14 @@ pub struct Predicate {
     /// accumulate. Resolved from the schema's `stateful` keyword or
     /// the kind-derived default at intern time.
     pub is_stateful: bool,
+    /// The predicate's value legitimately changes over time, so §6c's world-time
+    /// rung may supersede on a later `valid_from` instead of contesting.
+    ///
+    /// Declared, never derived. A `stateful` predicate is not volatile by
+    /// implication: `stateful` says a later observation replaces the prior one,
+    /// while `volatile` says the value itself moves in the world. Deriving one
+    /// from the other would supersede facts that cannot change.
+    pub volatile: bool,
 }
 
 impl Predicate {
@@ -598,6 +706,7 @@ mod tests {
     fn sample_evidence() -> EvidenceRef {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            SourceGroup::from_group_id(1),
             0.9,
             1_700_000_000_000_000_000,
             ExtractorId::default(),
@@ -616,6 +725,9 @@ mod tests {
             sample_subject(),
             PredicateId::default(),
             StatementObject::Value(StatementValue::Text("test".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
             0.9,
             sample_evidence(),
             ExtractorId::default(),
@@ -624,12 +736,85 @@ mod tests {
         )
     }
 
+    // ---- stored state versus time eligibility (I7) ----
+
+    /// A lapsed lease is stored `Current` and is simply not reported. The
+    /// state is not rewritten by the passage of time.
+    #[test]
+    fn a_lapsed_lease_stays_current_and_stops_being_reported() {
+        let mut st = sample_statement(StatementKind::Fact);
+        st.valid_from_unix_nanos = Some(100);
+        st.valid_to_unix_nanos = Some(200);
+        assert!(st.is_current(150), "inside the window it is reportable");
+        assert!(
+            !st.is_current(250),
+            "past valid_to a read must not report it"
+        );
+        assert!(!st.in_force(250));
+        assert_eq!(
+            st.currency,
+            Currency::Current,
+            "expiry is a property of the read, never a stored state"
+        );
+    }
+
+    /// A plan is stored `Current` too, and is not reported until its time.
+    #[test]
+    fn a_future_plan_stays_current_and_is_not_yet_reported() {
+        let mut st = sample_statement(StatementKind::Fact);
+        st.valid_from_unix_nanos = Some(1_000);
+        assert!(!st.is_current(500));
+        assert!(!st.in_force(500));
+        assert!(st.is_current(1_500));
+        assert_eq!(st.currency, Currency::Current);
+    }
+
+    /// Every reason a claim is unreportable is conjoined, so no single source
+    /// can make a displaced claim read as current.
+    #[test]
+    fn a_displaced_claim_is_never_reported_whichever_source_says_so() {
+        let base = sample_statement(StatementKind::Fact);
+        let now = base.extracted_at_unix_nanos;
+        assert!(base.is_current(now));
+
+        let mut by_state = base.clone();
+        by_state.currency = Currency::Contested;
+        assert!(!by_state.is_current(now));
+
+        let mut by_tombstone = base.clone();
+        by_tombstone.tombstoned = true;
+        assert!(!by_tombstone.is_current(now));
+
+        let mut by_pointer = base.clone();
+        by_pointer.superseded_by = Some(StatementId::new());
+        assert!(!by_pointer.is_current(now));
+    }
+
+    /// A new claim enters `Current` at the instant it was recorded, so the
+    /// record axis can answer what state it was in at an earlier read.
+    #[test]
+    fn a_new_claim_is_stamped_when_it_enters_its_state() {
+        let st = sample_statement(StatementKind::Fact);
+        assert_eq!(st.currency, Currency::Current);
+        assert_eq!(st.state_since_unix_nanos, st.extracted_at_unix_nanos);
+    }
+
+    /// Polarity is carried by the claim rather than inferred at read time.
+    #[test]
+    fn polarity_is_stored_on_the_claim() {
+        let mut st = sample_statement(StatementKind::Fact);
+        assert_eq!(st.polarity, Polarity::Affirmed);
+        st.polarity = Polarity::Denied;
+        assert!(st.polarity.is_denied());
+    }
+
     // ---- EvidenceEntry / EvidenceRef ----
 
     #[test]
     fn evidence_entry_round_trips_confidence() {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, 0, 0),
+            SourceGroup::from_group_id(1),
             0.873,
             1_700_000_000_000_000_000,
             ExtractorId::default(),
@@ -641,8 +826,13 @@ mod tests {
 
     #[test]
     fn evidence_entry_clamps_at_one() {
-        let entry =
-            EvidenceEntry::from_parts(MemoryId::pack(1, 0, 0), 1.0, 0, ExtractorId::default());
+        let entry = EvidenceEntry::from_parts(
+            MemoryId::pack(1, 0, 0),
+            SourceGroup::from_group_id(1),
+            1.0,
+            0,
+            ExtractorId::default(),
+        );
         assert_eq!(entry.confidence_milli, 1000);
         assert!((entry.confidence() - 1.0).abs() < 1e-6);
     }
@@ -650,7 +840,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "invariant: confidence must be in [0, 1]")]
     fn evidence_entry_rejects_out_of_range() {
-        let _ = EvidenceEntry::from_parts(MemoryId::pack(1, 0, 0), 1.5, 0, ExtractorId::default());
+        let _ = EvidenceEntry::from_parts(
+            MemoryId::pack(1, 0, 0),
+            SourceGroup::from_group_id(1),
+            1.5,
+            0,
+            ExtractorId::default(),
+        );
     }
 
     #[test]
@@ -665,6 +861,59 @@ mod tests {
         let r = EvidenceRef::Overflow(EvidenceOverflowId::new());
         assert!(!r.is_empty());
         assert_eq!(r.inline_len(), None);
+    }
+
+    // ---- the (source_group, memory_id) key ----
+
+    fn entry_by(source_group_id: u64, memory: u64, extractor: u32) -> EvidenceEntry {
+        EvidenceEntry::from_parts(
+            MemoryId::pack(1, SessionId::DEFAULT.into(), memory as u32),
+            SourceGroup::from_group_id(source_group_id),
+            0.9,
+            1_700_000_000_000_000_000,
+            ExtractorId::from(extractor),
+        )
+    }
+
+    /// Independent source groups citing one memory are two keys.
+    #[test]
+    fn two_source_groups_citing_one_memory_are_two_keys() {
+        assert_ne!(entry_by(1, 7, 0).key(), entry_by(2, 7, 0).key());
+    }
+
+    /// One credential reaching one memory through two extractors is one key.
+    #[test]
+    fn one_source_group_through_two_extractors_is_one_key() {
+        assert_eq!(entry_by(1, 7, 0).key(), entry_by(1, 7, 9).key());
+    }
+
+    /// One source group citing two memories contributes evidence from two places.
+    #[test]
+    fn one_source_group_citing_two_memories_are_two_keys() {
+        assert_ne!(entry_by(1, 7, 0).key(), entry_by(1, 8, 0).key());
+    }
+
+    /// Per-entry confidence and timestamp describe a citation; they do not
+    /// identify one. Two entries differing only there are the same piece of
+    /// evidence recorded twice, so re-submission cannot split one key in two
+    /// by varying them.
+    #[test]
+    fn confidence_and_timestamp_are_not_part_of_the_key() {
+        let a = EvidenceEntry::from_parts(
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
+            SourceGroup::from_group_id(1),
+            0.1,
+            1,
+            ExtractorId::from(0),
+        );
+        let b = EvidenceEntry::from_parts(
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
+            SourceGroup::from_group_id(1),
+            0.99,
+            999_999,
+            ExtractorId::from(0),
+        );
+        assert_eq!(a.key(), b.key());
     }
 
     // ---- Statement ----
@@ -753,7 +1002,52 @@ mod tests {
             schema_version: 1,
             description: "entity type assertion".into(),
             is_stateful: false,
+            volatile: false,
         };
         assert_eq!(p.canonical(), "brain:is_a");
+    }
+
+    // -----------------------------------------------------------------------
+    // TombstoneReason: which bytes a caller may name.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_four_audit_reasons_are_caller_supplied() {
+        for b in 1..=4u8 {
+            let r = TombstoneReason::from_caller_byte(b)
+                .unwrap_or_else(|| panic!("byte {b} is an audit reason"));
+            assert_eq!(r.as_u8(), b);
+            assert!(r.is_caller_supplied());
+        }
+    }
+
+    #[test]
+    fn the_server_stamped_reasons_are_refused_from_a_caller() {
+        // Retract and RetentionExpired are what the reclamation pass selects
+        // on to physically remove a row. Decoding either from a request would
+        // let a caller ask for a soft, audit-preserving tombstone and have the
+        // row deleted for good once the grace period expired.
+        for b in [
+            TombstoneReason::Retract.as_u8(),
+            TombstoneReason::RetentionExpired.as_u8(),
+        ] {
+            assert!(
+                TombstoneReason::from_u8(b).is_some(),
+                "byte {b} is still a valid STORED reason",
+            );
+            assert!(
+                TombstoneReason::from_caller_byte(b).is_none(),
+                "byte {b} must not be decodable from a request",
+            );
+            assert!(!TombstoneReason::from_u8(b).unwrap().is_caller_supplied());
+        }
+    }
+
+    #[test]
+    fn an_unknown_reason_byte_decodes_to_nothing() {
+        for b in [0u8, 7, 255] {
+            assert!(TombstoneReason::from_u8(b).is_none());
+            assert!(TombstoneReason::from_caller_byte(b).is_none());
+        }
     }
 }

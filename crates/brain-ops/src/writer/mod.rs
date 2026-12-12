@@ -6,9 +6,10 @@
 //! **same redb txn** as the memory row, so a replay can never observe
 //! a committed row without its cached response.
 //!
-//! **No WAL yet** — the group-commit channel-fed writer lands later.
-//! The trait surface doesn't change; production swaps the
-//! implementation.
+//! Every write appends to the per-shard WAL through the writer's
+//! [`WalSink`] before it mutates redb. A writer built without a sink
+//! (unit tests, no shard) commits to redb with no WAL append and lets
+//! the EventBus mint the LSN.
 //!
 //! Concurrency: every interior mutable piece is `Mutex`-wrapped.
 //! Concurrent submits serialise on the metadata mutex; throughput is
@@ -29,41 +30,192 @@
 //!   (`removed=false`), not an error. Successful unlink decrements
 //!   both counts.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use brain_core::{MemoryId, ShardId, SpaceId};
+use brain_core::{EntityId, MemoryId, NamespaceId, SlotIndex, SpaceId};
+use brain_index::entity_hnsw::EntityHnswIndex;
+use brain_index::hype_hnsw::HypeHnswIndex;
+use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::Writer as HnswWriter;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
-use parking_lot::Mutex;
+use brain_storage::frames::pipeline::FrameAppender;
+use parking_lot::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::subscribe::EventBus;
 
-/// Real per-shard writer backed by `MetadataDb` + `HnswWriter`. No
-/// WAL yet — a WAL-backed implementation swaps in later
-/// without changing `WriterHandle`'s public surface.
+/// The gate state one space's writes and reclamation passes share.
+type SpaceGate = Arc<Mutex<FrameGateState>>;
+
+/// Per-space exclusion between concurrent frame writes and exclusive reclamation.
+#[derive(Default)]
+struct FrameLifecycleGate {
+    spaces: Mutex<HashMap<(NamespaceId, SpaceId), SpaceGate>>,
+}
+
+#[derive(Default)]
+struct FrameGateState {
+    writes: usize,
+    waiting_passes: usize,
+    passing: bool,
+    waiters: Vec<std::task::Waker>,
+}
+
+impl FrameGateState {
+    fn wait(&mut self, waker: &std::task::Waker) {
+        if !self.waiters.iter().any(|old| old.will_wake(waker)) {
+            self.waiters.push(waker.clone());
+        }
+    }
+}
+
+fn wake_frame_waiters(waiters: Vec<std::task::Waker>) {
+    for waiter in waiters {
+        waiter.wake();
+    }
+}
+
+impl FrameLifecycleGate {
+    fn space(&self, namespace: NamespaceId, space: SpaceId) -> Arc<Mutex<FrameGateState>> {
+        self.spaces
+            .lock()
+            .entry((namespace, space))
+            .or_default()
+            .clone()
+    }
+
+    async fn write(&self, namespace: NamespaceId, space: SpaceId) -> Arc<FrameWriteGuard> {
+        let state = self.space(namespace, space);
+        std::future::poll_fn(|cx| {
+            let mut state = state.lock();
+            if !state.passing && state.waiting_passes == 0 {
+                state.writes += 1;
+                std::task::Poll::Ready(())
+            } else {
+                state.wait(cx.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        Arc::new(FrameWriteGuard(state))
+    }
+
+    async fn pass(&self, namespace: NamespaceId, space: SpaceId) -> FramePassGuard {
+        let state = self.space(namespace, space);
+        state.lock().waiting_passes += 1;
+        let mut guard = FramePassGuard {
+            state,
+            acquired: false,
+        };
+        std::future::poll_fn(|cx| {
+            let mut state = guard.state.lock();
+            if state.writes == 0 && !state.passing {
+                state.waiting_passes -= 1;
+                state.passing = true;
+                std::task::Poll::Ready(())
+            } else {
+                state.wait(cx.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        guard.acquired = true;
+        guard
+    }
+}
+
+/// The last owner releases the write, including an outstanding blocking append.
+struct FrameWriteGuard(Arc<Mutex<FrameGateState>>);
+
+impl Drop for FrameWriteGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut state = self.0.lock();
+            state.writes -= 1;
+            std::mem::take(&mut state.waiters)
+        };
+        wake_frame_waiters(waiters);
+    }
+}
+
+/// Exclusive ownership of a space's frame lifecycle until dropped.
+/// Readers and subject-key destruction are outside this gate.
+pub struct FramePassGuard {
+    state: Arc<Mutex<FrameGateState>>,
+    acquired: bool,
+}
+
+impl Drop for FramePassGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut state = self.state.lock();
+            if self.acquired {
+                state.passing = false;
+            } else {
+                state.waiting_passes -= 1;
+            }
+            std::mem::take(&mut state.waiters)
+        };
+        wake_frame_waiters(waiters);
+    }
+}
+
+/// Real per-shard writer backed by `MetadataDb` + `HnswWriter`. A
+/// production writer additionally carries the WAL sink, the event bus
+/// and the derivation-worker channels; each of those is optional so a
+/// unit-test writer can run without a shard around it.
 pub struct RealWriterHandle {
-    metadata: SharedMetadataDb,
+    /// Namespace→store resolver. A write is applied to the store its own
+    /// [`Write::namespace`] names, so a batch can never land in another
+    /// tenant's database.
+    stores: brain_planner::executor::context::NamespaceStores,
+    /// One exclusive memory-frame appender per namespace and space, opened through
+    /// `stores.namespace_paths(namespace)?.space(space)`. Successful writes retain
+    /// their appender until a reclamation pass closes it or this writer is dropped.
+    /// Failed frame stages evict their appender so staged rows cannot enter another
+    /// write. Appender mutation and I/O run only on blocking workers.
+    frame_appenders: Arc<Mutex<HashMap<(NamespaceId, SpaceId), FrameAppender>>>,
+    frame_io: frame_io::FrameIo,
+    frame_lifecycle: FrameLifecycleGate,
+    #[cfg(test)]
+    frame_commit_pause: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    next_metadata_commit_failure: Mutex<Option<redb::CommitError>>,
     hnsw_writer: Mutex<HnswWriter>,
-    /// In-process slot counter. Replaced later with the
-    /// arena allocator. Starts at 1.
-    next_slot: AtomicU64,
-    /// Space id stamped on every memory metadata row. Eventually
-    /// derived from the authenticated connection; for now it's
-    /// nil. Carried as a field so tests + the future server can pin
-    /// it without re-creating the writer.
+    erasure_indexes: Option<ErasureIndexes>,
+    /// Per-memory lifecycle exclusion. The short mutex protects the set only;
+    /// an owned reservation spans WAL awaits without holding a mutex guard.
+    memory_lifecycle: Arc<Mutex<HashSet<MemoryId>>>,
+    /// hype cleanup
+    hype_cleanup: Arc<crate::handlers::HypeCleanup>,
+    /// The run of arena slots this writer may still hand out, as a half-open
+    /// `[next, end)` of slot indices reserved from the store's persisted cursor.
+    /// A slot is never handed out before the cursor has already moved past it, so
+    /// a crash loses the rest of the run instead of re-issuing a live slot.
+    slots: Mutex<SlotRun>,
+    /// The embedding model this shard's vectors were produced by,
+    /// read from the arena header at boot by
+    /// [`RealWriterHandle::seed_embedding_model`]. Every vector-bearing
+    /// write must carry this fingerprint; one that does not is refused
+    /// before the WAL append. `None` on a writer with no arena behind
+    /// it — the unit-test writers — which enforce nothing.
+    embedding_model_fp_active: Option<[u8; 16]>,
+    /// The space this writer reports through
+    /// [`WriterHandle::space_id`], which the typed-graph event
+    /// emitter stamps on every envelope it publishes. Memory and
+    /// typed-graph rows take their scope from the submitted `Write`,
+    /// not from here. No production caller sets it, so on a running
+    /// shard it stays nil and only tests pin it.
     space_id: SpaceId,
-    /// Shard id stamped into every `MemoryId` this writer issues.
-    /// Routing back to the owning shard (LINK / UNLINK / FORGET in
-    /// `brain-server::network::dispatch::shard_for_memory`) reads
-    /// the shard prefix from the `MemoryId`, so stamping the wrong
-    /// shard here silently steers follow-up ops to the wrong shard
-    /// and surfaces as `NotFound`. Defaults to `0`; production
-    /// callers must override via [`Self::with_shard_id`].
-    shard_id: ShardId,
     /// Change-feed publisher. Single-op encode/forget
     /// commits and TXN_COMMIT batches publish here *after* the redb
     /// commit() succeeds. Optional so existing callers don't break
@@ -74,9 +226,9 @@ pub struct RealWriterHandle {
     /// record to the WAL **before** mutating redb — establishing the
     /// durability barrier. The returned LSN is stamped
     /// onto the published event so subscribe-replay finds the right
-    /// position. When `None`, the writer falls back to the legacy
-    /// "redb-first, EventBus mints LSN" path used by unit tests that
-    /// don't spin up a shard.
+    /// position. When `None`, the write commits to redb with no WAL
+    /// append and the EventBus mints the LSN — the shape unit tests
+    /// that don't spin up a shard run in.
     wal_sink: Option<Arc<dyn wal_sink::WalSink>>,
     /// Optional non-blocking sender feeding the per-shard
     /// AutoEdgeWorker. Each successful ENCODE enqueues
@@ -156,14 +308,17 @@ pub struct RealWriterHandle {
     /// SchemaMigrationWorker. Writer bumps `drops_total` on `Full`;
     /// the worker publishes per-sweep counts.
     schema_flag_sweep_metrics: Option<Arc<crate::metrics::SchemaMigrationMetrics>>,
-    /// Optional memory tantivy dispatcher. Wired by the shard's
-    /// spawn path when the deployment has a tantivy handle. After
-    /// each successful ENCODE (single op or TXN batch) the writer
-    /// dispatches a `MemoryTextOp::Upsert` so lexical search sees
-    /// the new memory in the same coordinate system as HNSW + redb.
-    /// Lives on the writer (not the outer handler) so the batch
-    /// path doesn't have to know about lexical indexing.
-    memory_text_dispatcher: Option<Arc<crate::index::text_indexer::MemoryTextDispatcher>>,
+    /// The shard's lexical indexers. Every committed phase that changes a
+    /// space's lexical documents is published to them after its write
+    /// commits, so a single-op write and a transaction batch index alike.
+    lexical: crate::index::text_indexer::LexicalUpdates,
+    /// Per-shard question-bridge pool, shared with the retriever and
+    /// rebuild path. A committed
+    /// `Phase::Tombstone(Statement)` tombstones every question point the
+    /// statement owns, so the pool stops spending probe slots on a
+    /// retired statement before the next rebuild. `None` on a writer
+    /// with no shard behind it, where the phase has no index effect.
+    statement_question_index: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     /// Per-writer idempotency cache for the universal `submit(Write)`
     /// path. Distinct from the redb-backed substrate cache (which keys
     /// by `RequestId` and lives in `IDEMPOTENCY_TABLE`). The two will
@@ -175,40 +330,51 @@ pub struct RealWriterHandle {
     /// present — defaults to a fresh `Arc<WriterMetrics>` on construction;
     /// the server's exposition layer reads the shared snapshot.
     writer_metrics: Arc<crate::metrics::WriterMetrics>,
-    /// Per-shard "last redb-committed LSN" watermark. Advanced by
-    /// [`Self::submit`] to a write's highest WAL LSN **after** that
-    /// write's `wtxn.commit()` succeeds — never at WAL-append time. The
-    /// checkpoint path reads it (via the shared handle) as the
-    /// `CHECKPOINT_END.durable_lsn`, so a snapshot can never promise a
-    /// durable LSN that redb has not committed. Defaults to a fresh
-    /// (zero) handle; the shard shares its own handle in via
+    /// Per-shard contiguous redb-committed LSN watermark. The WAL drain
+    /// reserves each writer range when its LSNs are assigned, and
+    /// [`Self::submit`] commits or abandons that range after the redb
+    /// transaction resolves. The checkpoint path reads the published
+    /// frontier (via the shared handle) as `CHECKPOINT_END.durable_lsn`,
+    /// so a snapshot can promise only a contiguous prefix whose state is
+    /// durable in redb. Defaults to a fresh (zero) handle; the shard shares
+    /// its own handle in via
     /// [`Self::with_redb_committed_watermark`].
     redb_committed_watermark: RedbCommittedWatermark,
 }
 
-/// Per-shard "last redb-committed LSN" watermark.
+/// Per-shard highest contiguous prefix of WAL LSNs whose writer ranges have
+/// resolved successfully in redb, with unresolved ranges tracked between
+/// assignment and their commit or abandonment. Checkpoint and subscribe
+/// event records are never reserved because they do not mutate redb; a
+/// failed write abandons its reserved range so a later real commit can close
+/// the prefix across it, matching recovery's treatment of the failed write.
+/// Every WAL record at or below [`Self::load`] either reached a successful
+/// redb commit, was never reserved because it is a checkpoint or subscribe
+/// event record, or belongs to a failed write abandoned beneath a later real
+/// commit.
 ///
-/// The writer advances this to a write's highest WAL LSN **after** the
-/// redb `wtxn.commit()` for that write succeeds. It therefore tracks the
-/// LSN up to which every WAL-durable record's redb effect is *also*
-/// durable — strictly at or behind the WAL-appended tail
-/// (`Wal::next_lsn() - 1`), which advances at enqueue time, before the
-/// group-commit fsync and before the later redb commit.
-///
-/// The snapshot / checkpoint path reads this as the checkpoint's
-/// `durable_lsn`: the checkpoint contract promises the LSN is durable in
-/// the arena *and* metadata (= redb), so stamping the WAL tail there
-/// would let recovery skip a record that is WAL-durable but whose redb
-/// commit had not yet run at power loss — silently dropping it.
-///
-/// Lock-free (`Arc<AtomicU64>`): the writer (advance) and the snapshot
-/// source (read) both live on the same shard executor, so there is no
-/// cross-thread contention; the atomic keeps `RealWriterHandle`
-/// `Send + Sync` for the existing trait-object plumbing. Monotonic —
-/// [`Self::advance_to`] uses `fetch_max`, so an out-of-order commit can
-/// never regress it.
+/// The frontier is atomic because snapshot code reads it between awaits while
+/// the writer and WAL drain update the range state. The mutex protects the
+/// reservation queue and the atomic publishes the resulting frontier without
+/// making snapshot reads wait for in-flight writes.
 #[derive(Clone, Debug)]
-pub struct RedbCommittedWatermark(Arc<AtomicU64>);
+pub struct RedbCommittedWatermark(Arc<WatermarkInner>);
+
+#[derive(Debug)]
+struct WatermarkInner {
+    /// Published highest contiguous committed prefix.
+    frontier: AtomicU64,
+    pending: Mutex<PendingLsns>,
+}
+
+#[derive(Debug)]
+struct PendingLsns {
+    /// Reserved-but-unresolved inclusive LSN ranges, in ascending LSN
+    /// order (reservations always arrive in assignment order).
+    outstanding: VecDeque<(u64, u64)>,
+    /// Highest `last` over ranges that reached a successful redb commit.
+    highest_committed: u64,
+}
 
 impl Default for RedbCommittedWatermark {
     fn default() -> Self {
@@ -217,25 +383,250 @@ impl Default for RedbCommittedWatermark {
 }
 
 impl RedbCommittedWatermark {
+    /// Seed a watermark whose contiguous committed prefix ends at `lsn`.
+    #[must_use]
+    pub fn sealed_through(lsn: u64) -> Self {
+        Self(Arc::new(WatermarkInner {
+            frontier: AtomicU64::new(lsn),
+            pending: Mutex::new(PendingLsns {
+                outstanding: VecDeque::new(),
+                highest_committed: lsn,
+            }),
+        }))
+    }
+
     /// Fresh watermark at LSN 0 (nothing committed yet).
     #[must_use]
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(0)))
+        Self::sealed_through(0)
     }
 
-    /// Advance the watermark to `lsn` if it is higher (monotonic).
-    /// Called after a successful `wtxn.commit()`. `Release` so the
-    /// snapshot source's `Acquire` load observes a fully-committed
-    /// value.
-    pub fn advance_to(&self, lsn: u64) {
-        self.0.fetch_max(lsn, Ordering::Release);
+    /// Reserve an inclusive writer LSN range assigned by the WAL drain.
+    ///
+    /// The queue stays in ascending LSN order because the WAL drain is
+    /// sequential, and `publish_frontier` relies on that ordering to read the
+    /// minimum outstanding LSN from the front.
+    pub fn reserve(&self, first: u64, last: u64) {
+        debug_assert!(first <= last);
+        let mut pending = self.0.pending.lock();
+        if let Some(&(_, previous_last)) = pending.outstanding.back() {
+            debug_assert!(
+                previous_last < first,
+                "reservations must arrive in LSN-assignment order"
+            );
+        } else {
+            debug_assert!(first > self.0.frontier.load(Ordering::Acquire));
+        }
+        pending.outstanding.push_back((first, last));
     }
 
-    /// Current committed watermark. `Acquire` pairs with
-    /// [`Self::advance_to`]'s `Release`.
+    /// Resolve an inclusive writer LSN range after a successful redb commit.
+    pub fn commit(&self, first: u64, last: u64) {
+        let mut pending = self.0.pending.lock();
+        if let Some(index) = pending
+            .outstanding
+            .iter()
+            .position(|&range| range == (first, last))
+        {
+            pending.outstanding.remove(index);
+        }
+        pending.highest_committed = pending.highest_committed.max(last);
+        Self::publish_frontier(&self.0, &pending);
+    }
+
+    /// Resolve an inclusive writer LSN range whose redb transaction failed.
+    pub fn abandon(&self, first: u64, last: u64) {
+        let mut pending = self.0.pending.lock();
+        if let Some(index) = pending
+            .outstanding
+            .iter()
+            .position(|&range| range == (first, last))
+        {
+            pending.outstanding.remove(index);
+        }
+        Self::publish_frontier(&self.0, &pending);
+    }
+
+    fn publish_frontier(inner: &WatermarkInner, pending: &PendingLsns) {
+        let frontier = match pending.outstanding.front() {
+            None => pending.highest_committed,
+            Some(&(first, _)) => pending.highest_committed.min(first.saturating_sub(1)),
+        };
+        inner.frontier.store(frontier, Ordering::Release);
+    }
+
+    /// Current highest contiguous committed prefix.
     #[must_use]
     pub fn load(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.frontier.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedbCommittedWatermark;
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    #[test]
+    fn out_of_order_commit_does_not_cross_an_outstanding_range() {
+        let watermark = RedbCommittedWatermark::new();
+        watermark.reserve(5, 6);
+        watermark.reserve(7, 7);
+
+        watermark.commit(7, 7);
+        assert_eq!(watermark.load(), 4);
+
+        watermark.commit(5, 6);
+        assert_eq!(watermark.load(), 7);
+    }
+
+    #[test]
+    fn abandoned_range_does_not_stall_a_later_commit() {
+        let watermark = RedbCommittedWatermark::new();
+        watermark.reserve(5, 6);
+        watermark.reserve(7, 7);
+
+        watermark.abandon(5, 6);
+        assert_eq!(watermark.load(), 0);
+
+        watermark.commit(7, 7);
+        assert_eq!(watermark.load(), 7);
+    }
+
+    #[test]
+    fn never_reserved_lsns_are_transparent() {
+        let watermark = RedbCommittedWatermark::new();
+        watermark.reserve(5, 5);
+        watermark.commit(5, 5);
+        assert_eq!(watermark.load(), 5);
+
+        watermark.reserve(8, 8);
+        watermark.commit(8, 8);
+        assert_eq!(watermark.load(), 8);
+    }
+
+    /// A restart resumes from the frontier recovery sealed, and that seed
+    /// must hold until the writes layered on top of it commit. Recovery
+    /// skips every WAL record at or below the published frontier, so a
+    /// seed dragged forward by a later out-of-order commit would drop the
+    /// writes still in flight beneath it.
+    #[test]
+    fn recovery_seed_is_the_frontier() {
+        let watermark = RedbCommittedWatermark::sealed_through(100);
+        assert_eq!(watermark.load(), 100);
+
+        watermark.reserve(101, 102);
+        watermark.reserve(103, 103);
+
+        watermark.commit(103, 103);
+        assert_eq!(watermark.load(), 100);
+
+        watermark.commit(101, 102);
+        assert_eq!(watermark.load(), 103);
+    }
+
+    #[test]
+    fn frontier_never_regresses_across_scrambled_resolutions() {
+        let watermark = RedbCommittedWatermark::new();
+        watermark.reserve(5, 5);
+        watermark.reserve(6, 7);
+        watermark.reserve(8, 10);
+        watermark.reserve(11, 11);
+
+        let mut previous = watermark.load();
+        for (first, last) in [(8, 10), (11, 11), (6, 7), (5, 5)] {
+            watermark.commit(first, last);
+            let current = watermark.load();
+            assert!(current >= previous);
+            previous = current;
+        }
+        assert_eq!(watermark.load(), 11);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            ..ProptestConfig::default()
+        })]
+
+        /// The frontier is a durability claim: every record at or below it
+        /// has committed. Recovery trusts that claim and skips those
+        /// records, so a frontier reaching over a write still in flight —
+        /// or over one that never committed at all — loses acknowledged
+        /// data on restart.
+        ///
+        /// Production supplies every shape this walks: redb transactions
+        /// resolve in arbitrary order, reservations are sparse because
+        /// checkpoint records and subscribe-replay events consume LSNs
+        /// that never reserve, and a failed write abandons its range
+        /// instead of committing it. The claim is checked after every
+        /// resolution, not only at the end, because the violation is
+        /// transient — the frontier can be wrong mid-sequence and right
+        /// again once the queue drains.
+        #[test]
+        fn frontier_never_claims_an_uncommitted_record(
+            seed in 0u64..64,
+            spec in pvec((0u64..4, 0u64..3, 0u64..64, any::<bool>()), 1..12),
+        ) {
+            let watermark = RedbCommittedWatermark::sealed_through(seed);
+
+            // Ascending, gapped reservations. `gap` stands for the LSNs
+            // consumed by records that never reserve at all.
+            let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spec.len());
+            let mut next = seed + 1;
+            for &(span, gap, _, _) in &spec {
+                let first = next + gap;
+                let last = first + span;
+                watermark.reserve(first, last);
+                ranges.push((first, last));
+                next = last + 1;
+            }
+
+            // Resolution order: scrambled by the generated sort keys.
+            let mut order: Vec<usize> = (0..ranges.len()).collect();
+            order.sort_by_key(|&i| (spec[i].2, i));
+
+            let mut outstanding = ranges.clone();
+            let mut highest_committed = seed;
+            let mut previous = watermark.load();
+
+            for &i in &order {
+                let (first, last) = ranges[i];
+                if spec[i].3 {
+                    watermark.commit(first, last);
+                    highest_committed = highest_committed.max(last);
+                } else {
+                    watermark.abandon(first, last);
+                }
+                outstanding.retain(|&range| range != (first, last));
+
+                let frontier = watermark.load();
+                prop_assert!(
+                    frontier >= previous,
+                    "frontier regressed from {previous} to {frontier}: a published \
+                     durability claim can never be withdrawn"
+                );
+                previous = frontier;
+                prop_assert!(
+                    frontier <= highest_committed,
+                    "frontier {frontier} claims durability past the highest commit \
+                     {highest_committed}"
+                );
+                for &(out_first, out_last) in &outstanding {
+                    prop_assert!(
+                        frontier < out_first,
+                        "frontier {frontier} covers outstanding range \
+                         {out_first}..={out_last}, which recovery would then skip"
+                    );
+                }
+            }
+
+            // The other half: nothing may pin the frontier once every
+            // range has resolved — neither the never-reserved gaps nor
+            // the abandoned ranges.
+            prop_assert_eq!(watermark.load(), highest_committed);
+        }
     }
 }
 
@@ -287,21 +678,11 @@ pub enum ForgetCascadeMode {
     Hard,
 }
 
-/// Apply vs revert. v1 implements only Apply; the revert path (used
-/// when a soft FORGET is reversed within grace) is a follow-up. The
-/// discriminant rides along so adding revert later doesn't change
-/// the channel payload shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForgetCascadeKind {
-    Apply,
-    Revert,
-}
-
 /// What the writer pushes into the ForgetCascadeWorker's channel
 /// after a successful `Phase::Tombstone(Memory)` commit.
 ///
-/// Carries the forgotten memory's id + soft/hard mode + apply/revert
-/// discriminant + the commit timestamp. The worker uses the
+/// Carries the forgotten memory's id + soft/hard mode + the commit
+/// timestamp. The worker uses the
 /// timestamp as `now` for the noisy-OR confidence recompute so a
 /// cascade running minutes after the FORGET still re-derives against
 /// the FORGET wall-clock, not the worker's drain time.
@@ -309,7 +690,6 @@ pub enum ForgetCascadeKind {
 pub struct ForgetCascadeJob {
     pub memory_id: brain_core::MemoryId,
     pub mode: ForgetCascadeMode,
-    pub kind: ForgetCascadeKind,
     pub forgot_at_unix_nanos: u64,
 }
 
@@ -329,15 +709,144 @@ pub struct SchemaFlagSweepJob {
     pub enqueued_at_unix_nanos: u64,
 }
 
+/// Arena slots reserved for this writer but not yet handed out.
+struct SlotRun {
+    next: u64,
+    end: u64,
+}
+
+struct ErasureIndexes {
+    hype: Arc<RwLock<HypeHnswIndex>>,
+    entity: Arc<RwLock<EntityHnswIndex>>,
+}
+
+/// Search visibility changes attempted after subject key destruction.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ErasureIndexEviction {
+    /// Resident memory ids hidden by the memory HNSW erasure fence.
+    pub memories_tombstoned: usize,
+    /// Memories whose HyPE question points were tombstoned.
+    pub hype_memories_tombstoned: usize,
+    /// Orphaned entities hidden from entity search.
+    pub entities_tombstoned: usize,
+    /// Per-space graph entries dropped, releasing their copies of the vectors.
+    pub space_graphs_dropped: usize,
+    /// Space graph caches whose retriever handle was unavailable.
+    pub unavailable_space_graphs: usize,
+    /// Requested nodes absent from their index, including optional HyPE points.
+    pub absent_nodes: usize,
+    /// Requested nodes whose index handle was unavailable.
+    pub unavailable_nodes: usize,
+    /// Tombstone operations refused by an index.
+    pub failed_nodes: usize,
+}
+
+impl ErasureIndexEviction {
+    /// Logs the memory, HyPE, entity, absent, unavailable, and failed node
+    /// counters at WARN if any node was unavailable or failed to tombstone,
+    /// and at INFO otherwise. The caller fills and reports the space-graph counters.
+    fn log(&self) {
+        macro_rules! log_summary {
+            ($level:expr, $message:literal) => {
+                tracing::event!(
+                    $level,
+                    memories_tombstoned = self.memories_tombstoned,
+                    hype_memories_tombstoned = self.hype_memories_tombstoned,
+                    entities_tombstoned = self.entities_tombstoned,
+                    absent_nodes = self.absent_nodes,
+                    unavailable_nodes = self.unavailable_nodes,
+                    failed_nodes = self.failed_nodes,
+                    $message
+                )
+            };
+        }
+
+        if self.unavailable_nodes + self.failed_nodes > 0 {
+            log_summary!(
+                tracing::Level::WARN,
+                "erasure index eviction left nodes visible"
+            );
+        } else {
+            log_summary!(tracing::Level::INFO, "erasure index eviction completed");
+        }
+    }
+}
+
 impl RealWriterHandle {
+    /// A writer over `metadata` as the shard store, rooted **beside that
+    /// store** and keyed with the in-process fixture key sources.
+    ///
+    /// Test-only, and two things about it decide whether a write lands:
+    ///
+    /// - The per-namespace store the writer writes through is opened by
+    ///   [`NamespaceStores`] under the shard root, so a test holding only
+    ///   `metadata` holds the shard store and **not** the one the write lands
+    ///   in. The root is the store's own directory, so an executor built over
+    ///   the same `metadata` resolves the same files — a root of this
+    ///   writer's own making put the write in a directory nothing else
+    ///   opened.
+    /// - A keyless store refuses every entity write and every space
+    ///   provisioning, so the fixture key sources are attached here. A test
+    ///   pairing this writer with an `ExecutorContext` must still share
+    ///   **one** resolver with it (`test_support::keyed_executor_for_tests`):
+    ///   redb refuses a second open of the same per-namespace file.
+    #[doc(hidden)]
     #[must_use]
-    pub fn new(metadata: SharedMetadataDb, hnsw_writer: HnswWriter) -> Self {
+    pub fn for_tests(metadata: SharedMetadataDb, hnsw_writer: HnswWriter) -> Self {
+        let root = metadata
+            .path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        Self::new(
+            brain_planner::executor::context::NamespaceStores::new(metadata, root)
+                .with_key_sources(std::sync::Arc::new(
+                    brain_planner::executor::context::FixtureKeySources,
+                )),
+            hnsw_writer,
+        )
+    }
+
+    /// A writer whose frame sealing, segment fsync and tip publication run on a
+    /// dedicated thread, so a submit needs no Glommio executor.
+    ///
+    /// A shard calls [`Self::with_glommio_frame_io`] to move that work onto the
+    /// reactor's blocking pool instead. Frame and pointer durability are the
+    /// same either way.
+    #[must_use]
+    pub fn new(
+        stores: brain_planner::executor::context::NamespaceStores,
+        hnsw_writer: HnswWriter,
+    ) -> Self {
+        Self::new_with_hype_cleanup(
+            stores,
+            hnsw_writer,
+            Arc::new(crate::handlers::HypeCleanup::new()),
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_hype_cleanup(
+        stores: brain_planner::executor::context::NamespaceStores,
+        hnsw_writer: HnswWriter,
+        hype_cleanup: Arc<crate::handlers::HypeCleanup>,
+    ) -> Self {
         Self {
-            metadata,
+            stores,
+            frame_appenders: Arc::new(Mutex::new(HashMap::new())),
+            frame_io: frame_io::FrameIo::Thread,
+            frame_lifecycle: FrameLifecycleGate::default(),
+            #[cfg(test)]
+            frame_commit_pause: Mutex::new(None),
+            #[cfg(test)]
+            next_metadata_commit_failure: Mutex::new(None),
             hnsw_writer: Mutex::new(hnsw_writer),
-            next_slot: AtomicU64::new(1),
+            erasure_indexes: None,
+            memory_lifecycle: Arc::default(),
+            hype_cleanup,
+            slots: Mutex::new(SlotRun { next: 1, end: 1 }),
+            embedding_model_fp_active: None,
             space_id: SpaceId(Uuid::nil()),
-            shard_id: 0,
             events: None,
             wal_sink: None,
             auto_edge_tx: None,
@@ -350,7 +859,8 @@ impl RealWriterHandle {
             forget_cascade_metrics: None,
             schema_flag_sweep_tx: None,
             schema_flag_sweep_metrics: None,
-            memory_text_dispatcher: None,
+            lexical: crate::index::text_indexer::LexicalUpdates::default(),
+            statement_question_index: None,
             write_idempotency: Arc::new(submit::WriteIdempotencyCache::new()),
             writer_metrics: Arc::new(crate::metrics::WriterMetrics::new()),
             redb_committed_watermark: RedbCommittedWatermark::new(),
@@ -376,15 +886,72 @@ impl RealWriterHandle {
         &self.redb_committed_watermark
     }
 
-    /// Seed the in-process slot counter from the persisted high-water mark at
-    /// boot. The counter resets to `1` in [`Self::new`], so without this a
-    /// restart on a non-empty shard re-issues live arena slots — colliding
-    /// `memory_id`s (silently overwriting rows AND tripping the extractor's
-    /// `has_extracted` gate so new writes never extract). `fetch_max` keeps
-    /// the counter monotonic: it only ever moves forward, never below `1`.
-    pub fn seed_next_slot(&self, next_slot: u64) {
-        self.next_slot
-            .fetch_max(next_slot.max(1), Ordering::Relaxed);
+    #[must_use]
+    pub fn hype_cleanup(&self) -> &crate::handlers::HypeCleanup {
+        &self.hype_cleanup
+    }
+
+    /// Reserve the next run of arena slots from the store's persisted cursor.
+    ///
+    /// # Errors
+    /// Refuses a store that holds memories no cursor accounts for: handing out
+    /// slots from the start of the space would overwrite live memories.
+    pub fn open_slot_run(&self) -> Result<(), WriterError> {
+        let wtxn = self
+            .shared_store()
+            .write_txn()
+            .map_err(|e| WriterError::Internal(format!("arena slot run: {e:?}")))?;
+        let (first, last) = brain_metadata::tables::id_cursor::reserve_arena_slot_run(
+            &wtxn,
+            brain_metadata::tables::id_cursor::ARENA_SLOT_RUN_LEN,
+        )
+        .map_err(|e| WriterError::Internal(format!("arena slot run: {e}")))?;
+        wtxn.commit()
+            .map_err(|e| WriterError::Internal(format!("arena slot run commit: {e:?}")))?;
+        let mut run = self.slots.lock();
+        run.next = first;
+        run.end = last + 1;
+        Ok(())
+    }
+
+    /// Hand out the next shard memory slot from a persisted run. A refill
+    /// can perform blocking I/O, so the caller owns the blocking lane.
+    pub fn reserve_memory_slot(&self) -> Result<SlotIndex, WriterError> {
+        {
+            let mut run = self.slots.lock();
+            if run.next < run.end {
+                let slot = run.next;
+                run.next += 1;
+                return Ok(slot);
+            }
+        }
+        self.open_slot_run()?;
+        let mut run = self.slots.lock();
+        if run.next >= run.end {
+            return Err(WriterError::Internal(
+                "arena slot space exhausted".to_string(),
+            ));
+        }
+        let slot = run.next;
+        run.next += 1;
+        Ok(slot)
+    }
+
+    /// Bind this writer to the embedding model the shard's arena is
+    /// holds. The shard reads it from the arena header at boot and
+    /// seeds it here; from then on a vector-bearing write carrying any
+    /// other fingerprint is refused. Left unseeded the writer accepts
+    /// every fingerprint, which is what a writer with no arena behind
+    /// it must do.
+    pub fn seed_embedding_model(&mut self, fp: [u8; 16]) {
+        self.embedding_model_fp_active = Some(fp);
+    }
+
+    /// The embedding model every vector-bearing write to this shard
+    /// must carry, or `None` when the writer has no arena behind it.
+    #[must_use]
+    pub fn embedding_model_fp_active(&self) -> Option<[u8; 16]> {
+        self.embedding_model_fp_active
     }
 
     /// Accessor for the writer-level metric family. Production wires
@@ -436,23 +1003,50 @@ impl RealWriterHandle {
         request_hash: Option<[u8; 32]>,
     ) -> submit::CacheLookup {
         self.write_idempotency
-            .lookup_with_hash(&self.metadata, write_id, request_hash)
+            .lookup_with_hash(self.stores.shared(), write_id, request_hash)
     }
 
-    /// Accessor for the shared metadata DB. Lets [`submit::submit`]
-    /// lock + open wtxns; lets tests inspect post-commit state. Kept
-    /// pub(crate) so external code goes through the writer's submit
-    /// methods rather than the metadata directly.
+    /// The store a write belongs in, chosen by the write's own namespace.
+    ///
+    /// Every apply phase opens its transaction here, which is what makes a
+    /// cross-tenant write unrepresentable rather than merely unlikely. Outside
+    /// the writer, code goes through the writer's submit methods
+    /// rather than reaching a store directly.
+    fn store_for(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.stores.get(namespace)
+    }
+
+    /// [`Self::store_for`] for a fixture that holds only this writer.
+    ///
+    /// Test-only. A writer-only fixture has no `ExecutorContext` to resolve
+    /// through, and the shard store it opened holds the namespace registry
+    /// and none of the rows its submits wrote.
+    ///
+    /// # Errors
+    /// Propagates a store that will not open.
+    #[doc(hidden)]
+    pub fn store_for_tests(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.store_for(namespace)
+    }
+
+    /// The shard-level store: the namespace registry and anything a boot must
+    /// read before it knows which namespaces exist. Never tenant rows.
     #[must_use]
-    pub(crate) fn metadata(&self) -> &SharedMetadataDb {
-        &self.metadata
+    fn shared_store(&self) -> &SharedMetadataDb {
+        self.stores.shared()
     }
 
     /// Accessor for the optional EventBus. Lets [`submit::submit`]
     /// publish post-commit events to subscribers. `None` when the
     /// writer was constructed without `with_event_bus` (test path).
     #[must_use]
-    pub(crate) fn event_bus(&self) -> Option<&Arc<EventBus>> {
+    fn event_bus(&self) -> Option<&Arc<EventBus>> {
         self.events.as_ref()
     }
 
@@ -461,15 +1055,80 @@ impl RealWriterHandle {
     /// the redb wtxn. `None` when the writer was constructed without
     /// `with_wal_sink` (test path).
     #[must_use]
-    pub(crate) fn wal_sink_ref(&self) -> Option<&Arc<dyn wal_sink::WalSink>> {
+    fn wal_sink_ref(&self) -> Option<&Arc<dyn wal_sink::WalSink>> {
         self.wal_sink.as_ref()
     }
 
-    /// Lock the HNSW writer for the unified path's side-effect step.
-    /// Returns a `MutexGuard` so the caller holds the lock for the
-    /// minimum window (single insert / mark_tombstoned).
-    pub(crate) fn hnsw_writer_lock(&self) -> parking_lot::MutexGuard<'_, brain_index::Writer> {
-        self.hnsw_writer.lock()
+    fn reserve_pending_index(
+        &self,
+        count: usize,
+    ) -> Result<brain_index::PendingReservation, brain_index::PendingAdmissionError> {
+        self.hnsw_writer.lock().try_reserve(count)
+    }
+
+    /// Attach the auxiliary search indexes reached by subject erasure.
+    pub fn set_erasure_indexes(
+        &mut self,
+        hype: Arc<RwLock<HypeHnswIndex>>,
+        entity: Arc<RwLock<EntityHnswIndex>>,
+    ) {
+        self.erasure_indexes = Some(ErasureIndexes { hype, entity });
+    }
+
+    /// Hide erased memories and only orphaned entities from live vector search.
+    /// Shared entities with surviving mentions must not be passed here.
+    ///
+    /// Shared HNSW tombstones hide search hits; its resident plaintext f32 vectors
+    /// and index snapshots retain the vectors until a rebuild. Statement-question
+    /// points remain because erasure leaves every statement standing: it removes
+    /// no evidence, so a statement citing an erased memory keeps its evidence list and stays
+    /// current. Hiding one would make a live claim unreachable through the
+    /// question bridge while the row store still serves it. The shard separately
+    /// drops the erased space's cached graph, if it has one.
+    /// Failures are logged and counted: key destruction is already complete.
+    pub fn evict_erased_subject_indexes(
+        &self,
+        memories: &[MemoryId],
+        orphaned: &[EntityId],
+    ) -> ErasureIndexEviction {
+        let mut report = ErasureIndexEviction::default();
+        // These parking_lot locks do not poison after a panic.
+        {
+            let erased = self.hnsw_writer.lock().erase_batch(memories);
+            report.memories_tombstoned += erased.hidden();
+            report.absent_nodes += erased.absent();
+        }
+        if let Some(indexes) = &self.erasure_indexes {
+            {
+                let mut hype = indexes.hype.write();
+                for &memory in memories {
+                    if hype.contains_memory(memory) {
+                        hype.mark_memory_tombstoned(memory);
+                        report.hype_memories_tombstoned += 1;
+                    } else {
+                        report.absent_nodes += 1;
+                    }
+                }
+            }
+            let mut entity = indexes.entity.write();
+            for &id in orphaned {
+                if !entity.contains(id) {
+                    report.absent_nodes += 1;
+                    continue;
+                }
+                match entity.mark_tombstoned(id) {
+                    Ok(()) => report.entities_tombstoned += 1,
+                    Err(error) => {
+                        report.failed_nodes += 1;
+                        tracing::warn!(id = %id.0.simple(), %error, "erasure entity tombstone failed");
+                    }
+                }
+            }
+        } else {
+            report.unavailable_nodes = memories.len() + orphaned.len();
+        }
+        report.log();
+        report
     }
 
     #[must_use]
@@ -478,14 +1137,15 @@ impl RealWriterHandle {
         self
     }
 
-    /// Stamp the shard prefix on every `MemoryId` this writer issues.
-    /// Production must call this with the owning shard's id;
-    /// otherwise LINK / UNLINK / FORGET route to the wrong shard and
-    /// return `NotFound`. Tests on a single shard can keep the
-    /// default (`0`).
+    /// Seal frames on the Glommio reactor's blocking pool rather than on a
+    /// dedicated thread.
+    ///
+    /// Only a writer running inside a Glommio executor may ask for this: the
+    /// pool is reached through the executor's own thread-local, and a submit
+    /// from anywhere else would find none.
     #[must_use]
-    pub fn with_shard_id(mut self, shard_id: ShardId) -> Self {
-        self.shard_id = shard_id;
+    pub fn with_glommio_frame_io(mut self) -> Self {
+        self.frame_io = frame_io::FrameIo::Glommio;
         self
     }
 
@@ -525,7 +1185,7 @@ impl RealWriterHandle {
 
     /// Accessor for the auto-edge sender so the encode + batch paths
     /// can call `try_send` without re-borrowing the whole writer.
-    pub(super) fn auto_edge_sender(&self) -> Option<&flume::Sender<AutoEdgeEnqueue>> {
+    fn auto_edge_sender(&self) -> Option<&flume::Sender<AutoEdgeEnqueue>> {
         self.auto_edge_tx.as_ref()
     }
 
@@ -545,7 +1205,7 @@ impl RealWriterHandle {
 
     /// Accessor for the extractor sender so the encode + batch paths
     /// can call `try_send` without re-borrowing the whole writer.
-    pub(super) fn extractor_sender(&self) -> Option<&flume::Sender<ExtractorEnqueue>> {
+    fn extractor_sender(&self) -> Option<&flume::Sender<ExtractorEnqueue>> {
         self.extractor_tx.as_ref()
     }
 
@@ -557,7 +1217,7 @@ impl RealWriterHandle {
         self.auto_edge_metrics = Some(metrics);
     }
 
-    pub(super) fn auto_edge_metrics(&self) -> Option<&Arc<crate::metrics::AutoEdgeMetrics>> {
+    fn auto_edge_metrics(&self) -> Option<&Arc<crate::metrics::AutoEdgeMetrics>> {
         self.auto_edge_metrics.as_ref()
     }
 
@@ -567,7 +1227,7 @@ impl RealWriterHandle {
         self.extractor_metrics = Some(metrics);
     }
 
-    pub(super) fn extractor_metrics(&self) -> Option<&Arc<crate::metrics::ExtractorMetrics>> {
+    fn extractor_metrics(&self) -> Option<&Arc<crate::metrics::ExtractorMetrics>> {
         self.extractor_metrics.as_ref()
     }
 
@@ -580,7 +1240,7 @@ impl RealWriterHandle {
         self.temporal_edge_tx = Some(sender);
     }
 
-    pub(super) fn temporal_edge_sender(&self) -> Option<&flume::Sender<TemporalEdgeEnqueue>> {
+    fn temporal_edge_sender(&self) -> Option<&flume::Sender<TemporalEdgeEnqueue>> {
         self.temporal_edge_tx.as_ref()
     }
 
@@ -590,9 +1250,7 @@ impl RealWriterHandle {
         self.temporal_edge_metrics = Some(metrics);
     }
 
-    pub(super) fn temporal_edge_metrics(
-        &self,
-    ) -> Option<&Arc<crate::metrics::TemporalEdgeMetrics>> {
+    fn temporal_edge_metrics(&self) -> Option<&Arc<crate::metrics::TemporalEdgeMetrics>> {
         self.temporal_edge_metrics.as_ref()
     }
 
@@ -605,7 +1263,7 @@ impl RealWriterHandle {
         self.forget_cascade_tx = Some(sender);
     }
 
-    pub(super) fn forget_cascade_sender(&self) -> Option<&flume::Sender<ForgetCascadeJob>> {
+    fn forget_cascade_sender(&self) -> Option<&flume::Sender<ForgetCascadeJob>> {
         self.forget_cascade_tx.as_ref()
     }
 
@@ -620,9 +1278,7 @@ impl RealWriterHandle {
         self.forget_cascade_metrics = Some(metrics);
     }
 
-    pub(super) fn forget_cascade_metrics(
-        &self,
-    ) -> Option<&Arc<crate::metrics::ForgetCascadeMetrics>> {
+    fn forget_cascade_metrics(&self) -> Option<&Arc<crate::metrics::ForgetCascadeMetrics>> {
         self.forget_cascade_metrics.as_ref()
     }
 
@@ -639,7 +1295,7 @@ impl RealWriterHandle {
         self.schema_flag_sweep_tx = Some(sender);
     }
 
-    pub(super) fn schema_flag_sweep_sender(&self) -> Option<&flume::Sender<SchemaFlagSweepJob>> {
+    fn schema_flag_sweep_sender(&self) -> Option<&flume::Sender<SchemaFlagSweepJob>> {
         self.schema_flag_sweep_tx.as_ref()
     }
 
@@ -654,50 +1310,58 @@ impl RealWriterHandle {
         self.schema_flag_sweep_metrics = Some(metrics);
     }
 
-    pub(super) fn schema_flag_sweep_metrics(
-        &self,
-    ) -> Option<&Arc<crate::metrics::SchemaMigrationMetrics>> {
+    fn schema_flag_sweep_metrics(&self) -> Option<&Arc<crate::metrics::SchemaMigrationMetrics>> {
         self.schema_flag_sweep_metrics.as_ref()
     }
 
-    /// Install the memory text dispatcher. After this call, every
-    /// successful ENCODE (single-op or TXN batch) enqueues a
-    /// `MemoryTextOp::Upsert` to the dispatcher so the lexical
-    /// indexer worker picks it up. Without this call the writer
-    /// skips lexical dispatch — used by tests that don't open
-    /// tantivy.
-    pub fn set_memory_text_dispatcher(
-        &mut self,
-        dispatcher: Arc<crate::index::text_indexer::MemoryTextDispatcher>,
-    ) {
-        self.memory_text_dispatcher = Some(dispatcher);
+    /// Install the shard's lexical indexers. Without them the writer
+    /// publishes no lexical change.
+    pub fn set_lexical_updates(&mut self, lexical: crate::index::text_indexer::LexicalUpdates) {
+        self.lexical = lexical;
+    }
+
+    /// Share the per-shard question-bridge pool. After this call a
+    /// committed `Phase::Tombstone(Statement)` tombstones the
+    /// statement's question points in this pool. Without it the phase
+    /// leaves the pool untouched and a retired statement keeps its
+    /// probe slots until the next rebuild.
+    pub fn set_statement_question_index(&mut self, index: Arc<RwLock<StatementQuestionHnswIndex>>) {
+        self.statement_question_index = Some(index);
     }
 }
 
 impl WriterHandle for RealWriterHandle {
     fn reserve_memory_id<'a>(
         &'a self,
+        namespace: NamespaceId,
     ) -> Pin<Box<dyn Future<Output = Result<MemoryId, WriterError>> + 'a>> {
         Box::pin(async move {
-            let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
-            // Lookup the persisted version for this slot — fresh slots
-            // have no row (mint as version 1); recycled slots carry
-            // the post-reclaim bumped version. Stale references to the
-            // prior occupant then mismatch on every read path.
+            let slot = self.reserve_memory_slot()?;
+            // The version a slot's next occupant carries is read from the store
+            // that holds `namespace`'s rows, because that is the one store a
+            // retirement can commit in: it commits in the same transaction that
+            // removes the memory row it retires, and that row is
+            // namespace-local. The shard-level store holds no memory row, so
+            // every slot reads there as having no retired occupant and this
+            // mint would re-issue the identifier the slot's previous occupant
+            // still answers to.
+            //
+            // A slot the namespace still holds a memory at is refused rather
+            // than minted, so the cursor handing out a live slot surfaces here
+            // instead of overwriting that memory's identity.
             let version: u32 = {
-                let rtxn = self
-                    .metadata
+                let store = self.store_for(namespace).map_err(|e| {
+                    WriterError::Internal(format!("reserve slot version store: {e}"))
+                })?;
+                let rtxn = store
                     .read_txn()
                     .map_err(|e| WriterError::Internal(format!("reserve slot ver read: {e:?}")))?;
-                let table = rtxn
-                    .open_table(brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE)
-                    .map_err(|e| WriterError::Internal(format!("reserve slot ver open: {e:?}")))?;
-                table
-                    .get(&slot)
-                    .map_err(|e| WriterError::Internal(format!("reserve slot ver get: {e:?}")))?
-                    .map_or(1, |a| a.value())
+                brain_metadata::tables::slot_version::version_for_next_occupant(
+                    &rtxn, namespace, slot,
+                )
+                .map_err(|e| WriterError::Internal(format!("reserve slot version: {e}")))?
             };
-            Ok(MemoryId::pack(self.shard_id, slot, version))
+            Ok(MemoryId::pack(namespace.raw(), slot, version))
         })
     }
 
@@ -709,38 +1373,10 @@ impl WriterHandle for RealWriterHandle {
         self
     }
 
-    /// `WriterHandle` entry point used by the `EXTRACT_BACKFILL` admin
-    /// op. Operators call this to replay an existing memory through the
-    /// extractor pipeline (e.g. after declaring a new schema or
-    /// enabling a previously-disabled extractor).
-    ///
-    /// The encode-time post-commit enqueue goes through
-    /// `try_enqueue_extractor` instead — it lives outside the trait
-    /// because the submit pipeline doesn't go through the
-    /// `WriterHandle` indirection. Both ultimately push onto the same
-    /// `flume::Sender<ExtractorEnqueue>` channel (`extractor_sender`).
+    /// Sends an `EXTRACT_BACKFILL` hint through `try_enqueue_extractor`.
+    /// A `false` return means the hint was not delivered and the caller reports it as skipped.
     fn enqueue_for_extraction(&self, memory_id: MemoryId, text: &str) -> bool {
-        let Some(sender) = self.extractor_sender() else {
-            return false;
-        };
-        let payload: ExtractorEnqueue = (memory_id, std::sync::Arc::from(text));
-        match sender.try_send(payload) {
-            Ok(()) => true,
-            Err(flume::TrySendError::Full(_)) => {
-                tracing::warn!(
-                    memory_id = ?memory_id,
-                    "extract_backfill: extractor channel full; dropping enqueue"
-                );
-                false
-            }
-            Err(flume::TrySendError::Disconnected(_)) => {
-                tracing::debug!(
-                    memory_id = ?memory_id,
-                    "extract_backfill: extractor worker disconnected"
-                );
-                false
-            }
-        }
+        try_enqueue_extractor(self, memory_id, text)
     }
 }
 
@@ -749,6 +1385,8 @@ impl WriterHandle for RealWriterHandle {
 // ---------------------------------------------------------------------------
 
 pub mod extractor_writes;
+mod frame_io;
+mod reclaim;
 pub mod submit;
 pub mod wal_map;
 pub mod wal_sink;
@@ -767,7 +1405,7 @@ pub use wal_sink::{
 /// (encode succeeds without auto-edges). Disconnected channel logs at
 /// debug. This is the single enqueue point both the single-encode and
 /// TXN batch paths route through.
-pub(crate) fn try_enqueue_auto_edge(
+fn try_enqueue_auto_edge(
     writer: &RealWriterHandle,
     memory_id: MemoryId,
     vector: &[f32; brain_embed::VECTOR_DIM],
@@ -807,7 +1445,7 @@ pub(crate) fn try_enqueue_auto_edge(
 /// onto the TemporalEdgeWorker channel if one is wired. Mirrors
 /// [`try_enqueue_auto_edge`] semantics — full channel drops with a
 /// counter bump; disconnected logs at debug.
-pub(crate) fn try_enqueue_temporal_edge(
+fn try_enqueue_temporal_edge(
     writer: &RealWriterHandle,
     memory_id: MemoryId,
     space_id: brain_core::SpaceId,
@@ -850,47 +1488,25 @@ pub(crate) fn try_enqueue_temporal_edge(
     }
 }
 
-/// Submit-path post-commit helper. Sends a low-latency *wakeup hint*
-/// onto the ExtractorWorker channel if one is wired.
+/// Sends a wakeup hint for the encode post-commit and `EXTRACT_BACKFILL` paths.
 ///
-/// This is NOT the durable source of truth for extraction work — the
-/// memory is durably enqueued in `EXTRACTION_QUEUE_TABLE` inside the
-/// same redb txn that wrote the memory row (`apply_upsert_memory`), so
-/// a crash, restart, or full/dropped channel never loses the work. The
-/// flume send here only wakes the worker sooner than its interval tick;
-/// the worker reads its actual work list from the durable table. A
-/// full channel therefore drops harmlessly (logged + counted), and a
-/// disconnected channel logs at debug.
-///
-/// The admin path (`EXTRACT_BACKFILL` op) uses
-/// [`WriterHandle::enqueue_for_extraction`] instead — same
-/// destination channel, different caller surface (trait method vs
-/// free function) because the submit pipeline doesn't go through the
-/// `WriterHandle` indirection.
-pub(crate) fn try_enqueue_extractor(
-    writer: &RealWriterHandle,
-    memory_id: MemoryId,
-    text: &str,
-) -> bool {
+/// When metrics are wired, a successful send increments `hints_sent_total`
+/// and a full channel increments `drops_total`. A full channel logs at DEBUG.
+/// On the encode path, the durable `EXTRACTION_QUEUE_TABLE` row preserves
+/// extraction work if the hint is dropped.
+fn try_enqueue_extractor(writer: &RealWriterHandle, memory_id: MemoryId, text: &str) -> bool {
     let Some(sender) = writer.extractor_sender() else {
-        tracing::info!(
-            target: "brain_debug::extractor",
-            memory_id = ?memory_id,
-            sender_present = false,
-            send_result = "no_sender",
-            "try_enqueue_extractor: no sender wired on writer",
-        );
         return false;
     };
     let payload: ExtractorEnqueue = (memory_id, std::sync::Arc::from(text));
     match sender.try_send(payload) {
         Ok(()) => {
-            tracing::info!(
+            if let Some(m) = writer.extractor_metrics() {
+                m.inc_hint_sent();
+            }
+            tracing::trace!(
                 target: "brain_debug::extractor",
-                memory_id = ?memory_id,
-                sender_present = true,
-                send_result = "ok",
-                receiver_count = sender.receiver_count(),
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
                 "try_enqueue_extractor: enqueued",
             );
             true
@@ -899,22 +1515,18 @@ pub(crate) fn try_enqueue_extractor(
             if let Some(m) = writer.extractor_metrics() {
                 m.inc_drop();
             }
-            tracing::warn!(
+            tracing::debug!(
                 target: "brain_debug::extractor",
-                memory_id = ?memory_id,
-                sender_present = true,
-                send_result = "full",
-                "extractor channel full; dropping enqueue"
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                "extractor channel full; dropping wakeup hint",
             );
             false
         }
         Err(flume::TrySendError::Disconnected(_)) => {
-            tracing::warn!(
+            tracing::debug!(
                 target: "brain_debug::extractor",
-                memory_id = ?memory_id,
-                sender_present = true,
-                send_result = "disconnected",
-                "try_enqueue_extractor: receiver dropped — worker not listening",
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                "extractor worker disconnected",
             );
             false
         }
@@ -927,7 +1539,7 @@ pub(crate) fn try_enqueue_extractor(
 /// will see a stale-confidence statement until a later cascade catches
 /// up). Disconnected channel logs at debug. The single enqueue point
 /// for both single-op FORGET and TXN batch paths.
-pub(crate) fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetCascadeJob) -> bool {
+fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetCascadeJob) -> bool {
     let Some(sender) = writer.forget_cascade_sender() else {
         return false;
     };
@@ -967,10 +1579,7 @@ pub(crate) fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetC
 /// later sweep catches up). Disconnected channel logs at debug. The
 /// single enqueue point for both single-op and TXN batch
 /// `Phase::UpsertSchema` paths.
-pub(crate) fn try_enqueue_schema_flag_sweep(
-    writer: &RealWriterHandle,
-    job: SchemaFlagSweepJob,
-) -> bool {
+fn try_enqueue_schema_flag_sweep(writer: &RealWriterHandle, job: SchemaFlagSweepJob) -> bool {
     let Some(sender) = writer.schema_flag_sweep_sender() else {
         return false;
     };
@@ -1004,5 +1613,366 @@ pub(crate) fn try_enqueue_schema_flag_sweep(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use brain_core::{MemoryKind, NamespaceId, SessionId};
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::slot_version::{retire_slot, SLOT_VERSIONS_TABLE};
+    use brain_planner::WriterHandle;
+    use futures_lite::future::block_on;
+
+    fn writer(metadata: brain_planner::SharedMetadataDb) -> RealWriterHandle {
+        let (_shared, hnsw_writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        RealWriterHandle::for_tests(metadata, hnsw_writer)
+    }
+
+    fn put_memory(db: &brain_metadata::MetadataDb, id: MemoryId) {
+        let memory = MemoryMetadata::new_active(
+            id,
+            id.namespace(),
+            brain_core::SpaceId::NIL,
+            SessionId(0),
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            1,
+            1_700_000_000_000,
+        );
+        let txn = db.write_txn().unwrap();
+        let memory_key = memory.memory_id_bytes;
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&memory_key, memory)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn extractor_enqueue_counts_sent_and_full_hints() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata = Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let mut writer = writer(metadata);
+        let (sender, receiver) = flume::bounded(1);
+        let metrics = Arc::new(crate::metrics::ExtractorMetrics::new());
+        writer.set_extractor_sender(sender);
+        writer.set_extractor_metrics(Arc::clone(&metrics));
+
+        let memory_id = MemoryId::pack(1, 1, 1);
+        assert!(try_enqueue_extractor(&writer, memory_id, "first hint"));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.hints_sent_total, 1);
+        assert_eq!(snapshot.drops_total, 0);
+
+        assert!(!try_enqueue_extractor(&writer, memory_id, "second hint"));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.hints_sent_total, 1);
+        assert_eq!(snapshot.drops_total, 1);
+        assert_eq!(receiver.try_recv().unwrap().0, memory_id);
+    }
+
+    #[test]
+    fn a_restarted_writer_never_re_issues_an_arena_slot() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let a = writer(metadata.clone());
+        a.open_slot_run().unwrap();
+        let ids: Vec<_> = (0..3)
+            .map(|_| block_on(a.reserve_memory_id(NamespaceId::from(1))).unwrap())
+            .collect();
+        for id in ids.iter().copied() {
+            put_memory(&metadata, id);
+        }
+        let reclaimed = *ids.iter().max_by_key(|id| id.slot()).unwrap();
+        let txn = metadata.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(&reclaimed.to_be_bytes())
+            .unwrap();
+        {
+            let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+            retire_slot(&mut versions, reclaimed.slot(), reclaimed.version()).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(a);
+        let b = writer(metadata.clone());
+        b.open_slot_run().unwrap();
+        let next = block_on(b.reserve_memory_id(NamespaceId::from(1))).unwrap();
+        assert!(next.slot() > ids.iter().map(|id| id.slot()).max().unwrap());
+        assert!(ids.iter().all(|id| *id != next));
+    }
+
+    /// Arena slots are unique across every tenant the store serves, so a
+    /// restart must resume above the highest slot the store has assigned —
+    /// not above the highest slot of whichever tenant happens to sort last.
+    /// A slot re-issued under one tenant while another still holds it
+    /// overwrites that tenant's memory.
+    #[test]
+    fn a_restart_never_re_issues_a_slot_another_namespace_holds() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let a = writer(metadata.clone());
+        a.open_slot_run().unwrap();
+        // The tenant that sorts last takes the lowest slot, so the last row in
+        // the table is the one that has assigned the least.
+        let trailing = block_on(a.reserve_memory_id(NamespaceId::from(9))).unwrap();
+        put_memory(&metadata, trailing);
+        let leading: Vec<_> = (0..40)
+            .map(|_| block_on(a.reserve_memory_id(NamespaceId::from(1))).unwrap())
+            .collect();
+        for id in leading.iter().copied() {
+            put_memory(&metadata, id);
+        }
+        let highest = leading.iter().map(|id| id.slot()).max().unwrap();
+        assert!(
+            highest > trailing.slot(),
+            "the trailing tenant must hold the lower slot"
+        );
+        drop(a);
+
+        let b = writer(metadata.clone());
+        b.open_slot_run().unwrap();
+        let next = block_on(b.reserve_memory_id(NamespaceId::from(9))).unwrap();
+        assert!(
+            next.slot() > highest,
+            "resumed at slot {} which another tenant already holds (highest assigned {highest})",
+            next.slot(),
+        );
+    }
+
+    #[test]
+    fn an_exhausted_run_refills_without_repeating_a_slot() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata);
+        let slots: Vec<_> = (0..brain_metadata::tables::id_cursor::ARENA_SLOT_RUN_LEN + 5)
+            .map(|_| {
+                block_on(w.reserve_memory_id(NamespaceId::from(1)))
+                    .unwrap()
+                    .slot()
+            })
+            .collect();
+        assert!(slots.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// Point the shard's arena cursor so the next run opens at `slot`, letting
+    /// a test plant rows at the slot the next mint will land on.
+    ///
+    /// The cursor stays in the shard store, which is the one thing about this
+    /// area's placement that is deliberate: a slot is unique across every
+    /// tenant the shard serves. The witness is written alongside it, because a
+    /// cursor present without one is a store that is about to be refused.
+    fn seed_next_slot(shared: &brain_metadata::MetadataDb, slot: u64) {
+        use brain_metadata::tables::id_cursor::{
+            ARENA_SLOT_CURSOR_TABLE, ARENA_SLOT_CURSOR_WITNESS_TABLE,
+        };
+        let mark = slot - 1;
+        let txn = shared.write_txn().unwrap();
+        txn.open_table(ARENA_SLOT_CURSOR_TABLE)
+            .unwrap()
+            .insert(&(), &mark)
+            .unwrap();
+        txn.open_table(ARENA_SLOT_CURSOR_WITNESS_TABLE)
+            .unwrap()
+            .insert(&(), &mark)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// The reclaim worker retires a vacated slot in the store it removed the
+    /// memory row from — the store that holds the namespace's rows. The minter
+    /// must read that same store, and this asserts it directly rather than
+    /// inferring it from a version number: the retirement is written to the
+    /// namespace store only, and the version the minter hands out is the one
+    /// standing there.
+    #[test]
+    fn the_minter_reads_the_store_the_reclaim_worker_writes() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata.clone());
+        let namespace = NamespaceId::from(1);
+        let slot = 4096u64;
+        seed_next_slot(&metadata, slot);
+
+        {
+            let ns_store = w.store_for_tests(namespace).unwrap();
+            let txn = ns_store.write_txn().unwrap();
+            {
+                let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+                retire_slot(&mut versions, slot, 7).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        w.open_slot_run().unwrap();
+        let minted = block_on(w.reserve_memory_id(namespace)).unwrap();
+        assert_eq!(minted.slot(), slot);
+        assert_eq!(
+            minted.version(),
+            8,
+            "the mint must carry the retirement the worker wrote in the \
+             namespace store, not the version a fresh slot would get",
+        );
+    }
+
+    /// The shard-level store is not a home for this table. A retirement
+    /// planted there reaches nothing, so the namespace store is the single
+    /// authority rather than one of two that can disagree about a slot.
+    #[test]
+    fn a_retirement_in_the_shard_store_does_not_reach_the_minter() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata.clone());
+        let namespace = NamespaceId::from(1);
+        let slot = 4096u64;
+        seed_next_slot(&metadata, slot);
+
+        {
+            let txn = metadata.write_txn().unwrap();
+            {
+                let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+                retire_slot(&mut versions, slot, 7).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        w.open_slot_run().unwrap();
+        let minted = block_on(w.reserve_memory_id(namespace)).unwrap();
+        assert_eq!(minted.slot(), slot);
+        assert_eq!(
+            minted.version(),
+            1,
+            "a slot version in the shard store must not decide a mint; the \
+             store that holds the memory rows is the only authority",
+        );
+    }
+
+    /// A slot the namespace still holds a memory at is refused rather than
+    /// minted over.
+    ///
+    /// This is the state a lost arena cursor produces, and the shard store
+    /// cannot detect it: the rows that prove the slot is taken are the memories
+    /// themselves, and they are in the namespace store. Reading the slot
+    /// version there is what puts the refusal within reach.
+    #[test]
+    fn the_minter_refuses_a_slot_its_namespace_still_holds() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata.clone());
+        let namespace = NamespaceId::from(1);
+        let slot = 4096u64;
+        seed_next_slot(&metadata, slot);
+
+        {
+            let ns_store = w.store_for_tests(namespace).unwrap();
+            put_memory(&ns_store, MemoryId::pack(namespace.raw(), slot, 1));
+        }
+
+        w.open_slot_run().unwrap();
+        assert!(
+            block_on(w.reserve_memory_id(namespace)).is_err(),
+            "minting onto a slot the namespace still holds would hand out an \
+             identifier that already names a live memory",
+        );
+    }
+}
+
+impl RealWriterHandle {
+    /// Runs one frame reclaim job (discovery, staging or retirement) on the writer's blocking executor.
+    pub async fn run_frame_reclaim_job<T, F>(&self, job: F) -> Result<T, WriterError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let span = tracing::Span::current();
+        self.frame_io.run(move || Ok(span.in_scope(job))).await
+    }
+
+    /// Waits for all writes in this space to resolve and closes its appender.
+    /// The caller retains the returned guard through reclamation and retirement.
+    pub async fn frame_reclaim_pass(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+    ) -> FramePassGuard {
+        let guard = self.frame_lifecycle.pass(namespace, space).await;
+        self.frame_appenders.lock().remove(&(namespace, space));
+        guard
+    }
+}
+
+#[cfg(test)]
+mod frame_gate_tests {
+    use super::*;
+    use futures_lite::future::poll_once;
+
+    #[tokio::test]
+    async fn waiting_pass_precedes_new_writes_and_waits_for_all_existing_writes() {
+        let gate = FrameLifecycleGate::default();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let first = gate.write(namespace, space).await;
+        let second = gate.write(namespace, space).await;
+        let mut pass = Box::pin(gate.pass(namespace, space));
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        let mut newcomer = Box::pin(gate.write(namespace, space));
+        assert!(poll_once(newcomer.as_mut()).await.is_none());
+        drop(first);
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        drop(second);
+        assert!(poll_once(newcomer.as_mut()).await.is_none());
+        let exclusive = pass.await;
+        assert!(poll_once(newcomer.as_mut()).await.is_none());
+        drop(exclusive);
+        let _write = newcomer.await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_pass_releases_its_waiting_reservation() {
+        let gate = FrameLifecycleGate::default();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let _write = gate.write(namespace, space).await;
+        let mut pass = Box::pin(gate.pass(namespace, space));
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        drop(pass);
+        let mut newcomer = Box::pin(gate.write(namespace, space));
+        assert!(poll_once(newcomer.as_mut()).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn blocking_append_owner_keeps_a_cancelled_write_inside_the_gate() {
+        let gate = FrameLifecycleGate::default();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let submit = gate.write(namespace, space).await;
+        let blocking_append = submit.clone();
+        drop(submit);
+        let mut pass = Box::pin(gate.pass(namespace, space));
+        assert!(poll_once(pass.as_mut()).await.is_none());
+        drop(blocking_append);
+        let _pass = pass.await;
     }
 }

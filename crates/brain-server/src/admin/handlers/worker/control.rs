@@ -1,7 +1,9 @@
 //! `POST /v1/workers/{name}/{action}` — live control plane.
 //!
-//! Wired through to the Scheduler's `pause` / `resume` / `run_now`
-//! primitives.
+//! `stop` / `start` / `run-now` map onto the scheduler's `pause` /
+//! `resume` / `run_now`. Refusals: a non-POST method is `405`, an
+//! unknown action is `400`, a C0 always-on worker is `403`, and a name
+//! registered on no shard is `400`.
 
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use hyper::body::Incoming;
 use tracing::warn;
 
 use crate::admin::handlers::worker::{classify_control, ControlDecision, KNOWN_ACTIONS};
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::shard::WorkerAction;
 
@@ -20,14 +22,11 @@ pub async fn control(
     state: Arc<AdminState>,
 ) -> brain_http::Result<Response<ResponseBody>> {
     if req.method() != Method::POST {
-        return Ok(text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed\n",
-        ));
+        return Ok(brain_http::problem::method_not_allowed("POST"));
     }
     let path = req.uri().path();
     let Some(rest) = path.strip_prefix("/v1/workers/") else {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::NOT_FOUND,
             "worker route not found\n",
         ));
@@ -43,8 +42,8 @@ pub async fn control(
     // either drifting as the worker set evolves.
     let mut registered: Vec<&'static str> = Vec::new();
     for shard in state.shards.iter() {
-        if let Ok(snaps) = shard.scheduler_snapshot().await {
-            for (n, _, _) in snaps {
+        if let Ok(names) = shard.registered_worker_names().await {
+            for n in names {
                 if !registered.contains(&n) {
                     registered.push(n);
                 }
@@ -54,7 +53,7 @@ pub async fn control(
     match classify_control(&name, &registered) {
         ControlDecision::Allow => {}
         ControlDecision::RejectC0 => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::FORBIDDEN,
                 &format!(
                     "worker `{name}` is C0 always-on and cannot be paused, resumed, or run on demand\n"
@@ -62,7 +61,7 @@ pub async fn control(
             ));
         }
         ControlDecision::Unknown => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 &format!("unknown worker `{name}`\n"),
             ));
@@ -73,7 +72,7 @@ pub async fn control(
         "start" => WorkerAction::Resume,
         "run-now" => WorkerAction::RunNow,
         _ => {
-            return Ok(text_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 &format!(
                     "unknown worker action `{action_slug}` (allowed: {})\n",
@@ -107,7 +106,7 @@ pub async fn control(
     }
 
     if applied == 0 {
-        return Ok(text_response(
+        return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "no shards applied the action\n",
         ));

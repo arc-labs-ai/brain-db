@@ -1,6 +1,6 @@
 # 04.01 Design and Transport
 
-> **TL;DR.** Why Brain uses a custom binary framing over TCP with portable CBOR payloads (and not gRPC, REST, or a Rust-coupled zero-copy encoding), and what the transport layer looks like: TCP with optional TLS, default port 7474, connection lifecycle, keepalive, and TLS configuration. The framing is custom and tiny; the payloads are CBOR so any language can speak the protocol without a Brain-provided client.
+> **TL;DR.** Why Brain uses a custom binary framing over TCP with portable CBOR payloads (and not gRPC, REST, or a Rust-coupled zero-copy encoding), and what the transport layer looks like: TCP with optional TLS, a listen address the operator must supply, connection lifecycle, keepalive, and TLS configuration. The framing is custom and tiny; the payloads are CBOR so any language can speak the protocol without a Brain-provided client.
 
 ## Design Choices
 
@@ -34,7 +34,7 @@ Each layer adds latency. On a sub-millisecond hot path, each microsecond matters
 
 For a `RECALL` whose total budget is 10 ms (8 ms embedding + 2 ms everything else), 100 µs of gRPC overhead is 5% of the latency budget — eaten by framing alone. For cache-hit `RECALL` (target p50: 1.5 ms), it's 7%.
 
-gRPC's other costs — a build-time `protoc` dependency, generated-client churn across ~10 languages, and an HTTP/2 stack Brain doesn't otherwise need — outweigh its ecosystem benefits for a protocol this small. Brain keeps its own framing and accepts a lightweight payload decode (CBOR) in exchange for portability: any language reads the payload with a stock library, and for Brain's text-in / results-out payloads the decode cost is single-digit microseconds. The zero-copy that a Rust-coupled encoding would buy is retained only where it pays off — internal storage (WAL, arena) and the trailing raw-vector section — not on the structured request/response bodies.
+gRPC's other costs — a build-time `protoc` dependency, generated-client churn across ~10 languages, and an HTTP/2 stack Brain doesn't otherwise need — outweigh its ecosystem benefits for a protocol this small. Brain keeps its own framing and accepts a lightweight payload decode (CBOR) in exchange for portability: any language reads the payload with a stock library, and for Brain's text-in / results-out payloads the decode cost is single-digit microseconds. The zero-copy that a Rust-coupled encoding would buy is retained only where it pays off — the WAL and arena on disk — and even the trailing raw-vector section is read as a copy rather than a cast, because it carries no alignment guarantee. What the split buys on the wire is the absence of a per-float tag, not the absence of a pass.
 
 ### 1.3 What Brain considered as a compromise
 
@@ -50,9 +50,9 @@ The trade-off is real but small:
 
 - **Cost:** a client implements Brain's 32-byte framing (header, CRC32C, opcode dispatch). It is fully specified here and is a few dozen lines in any language.
 - **Cost:** Brain implements its own observability hooks (gRPC's metadata propagation comes for free).
-- **Benefit:** predictable, allocation-light framing on the hot path; portable payloads any language reads with an off-the-shelf CBOR library; zero-copy retained where it matters — the trailing raw-vector section ([`02_wire_format.md`](02_wire_format.md)) and all internal storage (WAL, arena), which keep their original layout.
+- **Benefit:** predictable, allocation-light framing on the hot path; portable payloads any language reads with an off-the-shelf CBOR library; the contiguous-array layout retained where it matters — the trailing raw-vector section ([`02_wire_format.md`](02_wire_format.md)) and all internal storage (WAL, arena), which keep their original layout.
 
-The earlier rationale weighed gRPC's ~30–100 µs framing overhead against a Rust-coupled zero-copy payload (rkyv) and accepted that non-SDK clients couldn't connect. That accepted cost is now the thing the design avoids: a standalone database must be reachable from any language, and clients send **text** (Brain owns the embedding model), so a CBOR decode of a request body costs single-digit µs — not the 50–100 µs a vector-heavy decode would. Zero-copy on the structured payload was solving a problem this workload doesn't have.
+A standalone database must be reachable from any language, which a Rust-coupled zero-copy payload (rkyv) would forbid: non-SDK clients could not connect at all. The payload encoding costs little by comparison. Clients send **text** (Brain owns the embedding model), so a CBOR decode of a request body costs single-digit µs — not the 50–100 µs a vector-heavy decode would, and well inside gRPC's ~30–100 µs framing overhead. Zero-copy on the structured payload solves a problem this workload does not have.
 
 The benefit is consequential at Brain's latency target. The cost is contained: the protocol is small (this spec defines all of it), the client surface is just this spec plus the conformance corpus (Brain ships no SDKs to maintain), and the protocol is unambiguous (Brain controls the spec).
 
@@ -104,19 +104,19 @@ Brain considered 16 bytes (cuts header overhead in half) but ran out of room: wi
 Most payloads carry both structured fields (memory IDs, scores, metadata) and bulk binary data (vectors, embeddings). Brain splits them:
 
 - **Structured fields** are encoded as a CBOR map. Portable — any language decodes it with a stock library, which is what lets Brain ship no client.
-- **Raw vector bytes** are appended after the CBOR section as little-endian `f32`, located by an `offset`+`dim` field in the map. Zero-copy on read; no per-element encoding overhead.
+- **Raw vector bytes** are appended after the CBOR section as little-endian `f32`. They are located by **where the CBOR item ends**, not by an offset field: the decoder reads the CBOR prefix, is told how many bytes it consumed, and reads the rest of the payload as the vector. There are no `vector_offset` / `vector_dim` keys in the map, and no padding between the sections. No per-element encoding overhead.
 
 This yields:
 
 - Portable structured access (CBOR).
-- Zero-copy bulk binary access (the trailing section is a plain `f32` array).
+- Bulk binary access with no per-element decode (the trailing section is a plain little-endian `f32` array, read in 4-byte chunks so an unaligned socket buffer is safe).
 - One frame per logical message (no separate frames for "vector data").
 
 The alternative — encoding vectors as a CBOR array of floats — would add per-element tag overhead. With 384-dim vectors that's 384 tagged elements per memory; the raw trailing section avoids it.
 
 The alternative — sending vectors in a separate frame — would multiply round trips or require complex multi-frame messages.
 
-The split keeps the structured part portable and the bulk part zero-copy. (Note: most clients never send vectors at all — Brain owns the embedding model, so clients send text. The raw section is the power-user `ENCODE_VECTOR_DIRECT` path.)
+The split keeps the structured part portable and the bulk part contiguous. `ENCODE_VECTOR_DIRECT` (`0x002A`) is the **only** frame in either direction that carries a trailing raw-vector section. (Note: most clients never send vectors at all — Brain owns the embedding model, so clients send text. The raw section is the power-user `ENCODE_VECTOR_DIRECT` path.)
 
 ## 7. Why CRC32C, not stronger hashes
 
@@ -144,7 +144,7 @@ Why 32 bits:
 
 - Allows ~4 billion concurrent streams per connection (effectively unlimited for any real workload).
 - Fits in 4 bytes; small overhead.
-- Client uses odd-numbered IDs; server uses even (reserved for future server-initiated streams; not currently used).
+- Client uses odd-numbered IDs. Even ids and `0` are reserved for connection-level frames and for future server-initiated streams, and an op frame carrying one is **rejected** with `BadFrame` rather than merely discouraged. No server-initiated stream exists.
 
 ## 9. Wire opcode is `u16`, split into namespace + index
 
@@ -185,14 +185,14 @@ The opcode width and the `flags` byte are the current wire shape; see [`03_opcod
 
 Two ERROR shapes mean clients write two error-handling paths. Reuse means one path with new enum variants — the cheapest extension point. The cost is coordinated edits to [`07_error_handling.md`](07_error_handling.md) when new typed-graph codes appear; at current scale the surface is small enough that this is fine.
 
-Migration path detailed in [`07_error_handling.md`](07_error_handling.md) §3.10: an interim fallback (mapping new errors to closest existing substrate codes) lets handlers ship before `ErrorCodeWire` is extended; extension is the long-term goal.
+`ErrorCodeWire` carries both families under one `u16` type — substrate codes in `0x00xx`, typed-graph codes in `0x01xx`, with the low-byte family mirroring the typed-graph opcode ranges. A typed-graph failure therefore arrives as a code of its own, not as the nearest substrate approximation. The list is in [`07_error_handling.md`](07_error_handling.md) §3.10.
 
 ## 11. SUBSCRIBE events extend the substrate event envelope
 
 ### Alternatives
 
 (a) Typed-graph events use a separate opcode (`KNOWLEDGE_EVENT = 0x01B0`-ish) and parallel SUBSCRIBE channel.
-(b) Typed-graph events extend Brain's `SubscriptionEvent` body with an optional `knowledge_payload` field.
+(b) Typed-graph events extend Brain's `SubscriptionEvent` body with an optional `graph_payload` field, alongside the `edge_payload` and the three `stage_*` sidecars — five optional fields on one envelope.
 
 ### Choice: (b).
 
@@ -215,7 +215,7 @@ The cost is wire bandwidth — schemaless frames carry an extra 1-2 bytes for th
 
 A fixed `[u8; 16]` field is simpler for a client to read than a present-or-null union: the field is always there, always 16 bytes, and the all-zero value means absent. UUIDv7's first 48 bits are a unix-ms timestamp, so the all-zero value is unreachable — collision is impossible by construction. Keeping the field non-optional also keeps the per-opcode CBOR schemas ([`05_frame_layouts.md`](05_frame_layouts.md)) flat and the conformance vectors deterministic.
 
-Used uniformly for `EntityId`, `StatementId`, `RelationId`, `AuditId`, etc., across the typed-graph wire shapes. Documented per-struct.
+**The sentinel governs response *view* fields, not every id field.** `EntityView.merged_into`, `StatementView.superseded_by` / `supersedes` and `RelationView.superseded_by` are plain `WireUuid`s carrying `[0; 16]` for absent; the full list is in [`02_wire_format.md`](02_wire_format.md) §20.6. Request fields that are genuinely optional — `txn_id`, a relation sidecar's `relation_id` — are typed `Option<WireUuid>` and **are** CBOR optionals: absent means the key is omitted from the map, not that it carries sixteen zero bytes. A client must not read one convention as the other.
 
 ## 13. Replace-not-merge on `ENTITY_UPDATE` / `STATEMENT_*` collection fields
 
@@ -243,9 +243,7 @@ The cost is wire bandwidth on updates with many unchanged aliases. Acceptable un
 
 ### Reasoning
 
-Brain already implements (b) for `RECALL_RESP`, `PLAN_RESP`, `REASON_RESP`, `ADMIN_MIGRATE_EMBEDDINGS_RESP`, `ADMIN_LIST_TOMBSTONED_RESP`. Typed-graph list / query ops have the same shape (one logical result per frame, EOS terminates). Adding a separate envelope would mean two distinct streaming models in one server.
-
-The original draft mentioned `STREAM_START` / `STREAM_ITEM` / `STREAM_END`; that's obsolete. See [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md) R-K3.
+Brain implements (b) for `PLAN_RESP` and `REASON_RESP`, which are the only two ops that emit more than one response frame. Everything else answers in exactly one frame carrying EOS: `RECALL_RESP` returns the whole answer set at once, and the list ops (`MEMORY_LIST`, `ENTITY_LIST`, `STATEMENT_LIST`, `RELATION_LIST_*`, `GRAPH_FETCH`, `EXTRACTOR_LIST`) return one page plus a keyset cursor, which is pagination rather than streaming. Using the per-frame model for the two that do stream avoids a second streaming model in one server.
 
 ## 15. Opaque attribute / property / evidence blobs
 
@@ -260,23 +258,42 @@ The original draft mentioned `STREAM_START` / `STREAM_ITEM` / `STREAM_END`; that
 
 The schema isn't always known at the wire layer (the connection layer doesn't hold the schema registry). Pushing schema-aware decode into the wire forces a circular dependency or eager schema-replica caching at every dispatch point. Opaque blobs let the wire ship without knowing the schema; the handler (which holds `ctx.executor.metadata`) does the typed decode.
 
-The cost is later error reporting on malformed attribute bags; tracked in [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md) OQ-WP-K7.
+The cost is later error reporting on malformed attribute bags: a bad bag is caught in the handler rather than at the wire boundary.
 
 ## 16. Idempotency keying
 
 ### Choice
 
-`(agent_id, opcode_u16, request_id, blake3(payload_bytes))` — the typed-graph opcode takes the same slot as any other opcode in the keying scheme. 24h TTL. See [`08_typed_graph_frames.md`](08_typed_graph_frames.md).
+The request envelope carries an optional `idempotency_key`, encoded as a
+16-byte CBOR byte string and omitted when absent. Exact-space encode, edit,
+usage and schema records scope the key to the effective space, including when
+delegated through `act_as`. The per-operation hash detects a key reused for a
+different request and returns `IDEMPOTENCY_CONFLICT` (`0x0060`). A replay returns
+the original answer and original `server_request_id`, with `replayed=true` in
+the receipt.
 
-### Why not just `(agent_id, request_id)`?
+For other mutations, a completed entry under the key returns
+`IDEMPOTENCY_CONFLICT` and the original receipt with `replayed=true`. An
+in-flight entry also returns `IDEMPOTENCY_CONFLICT`. Repeated read-only
+operations execute again, and the receipt store retains the first receipt for
+the key. The receipt store's default TTL is 24 hours.
 
-Defends against a client recycling a `request_id` for a different operation. The `blake3(payload_bytes)` digest catches the "same id, different params" case as a structured `Conflict` rather than silently returning the stale cached response.
+### Why the request hash as well as the key?
 
-## 17. UUIDv7 everywhere for first-class IDs
+It defends against a client recycling an `idempotency_key` for a different operation. Without the digest, the second request would silently receive the first one's cached response; with it, "same id, different params" is a structured `Conflict`.
+
+## 17. Record and request identifiers
 
 ### Choice
 
-`EntityId`, `StatementId`, `RelationId`, `AuditId`, `MergeId`, `EvidenceOverflowId`, `request_id` are all UUIDv7. `EntityTypeId`, `RelationTypeId`, `PredicateId`, `ExtractorId` are `u32` interned ids.
+`EntityId`, `StatementId`, `RelationId`, `AuditId`, `MergeId`, `EvidenceOverflowId` are all UUIDv7. `EntityTypeId`, `RelationTypeId`, `PredicateId`, `ExtractorId` are `u32` interned ids.
+
+Brain assigns each operation a `server_request_id` as
+`boot (32 bits) || shard (16 bits) || sequence (80 bits)`. For a refusal
+before shard service, the shard field is `0xFFFF` and the sequence consists
+of the 48-bit connection id followed by a 32-bit per-connection counter.
+The response envelope and receipt carry the id as a 16-byte big-endian CBOR
+byte string. Its text representation is 32 lowercase hexadecimal characters.
 
 ### Reasoning
 
@@ -299,7 +316,7 @@ The wire protocol's design choices:
 - **Custom binary, not gRPC** — for latency.
 - **TCP, not UDP/QUIC** — for ordering and reliability.
 - **32-byte fixed header** — for parser simplicity.
-- **CBOR + raw-vector split** — portable structured payloads (no SDK required), zero-copy bulk vectors.
+- **CBOR + raw-vector split** — portable structured payloads (no SDK required), untagged bulk vectors on the one op that carries them.
 - **CRC32C checksums** — for error detection without crypto cost.
 - **Client-allocated 32-bit stream IDs** — for streaming model.
 - **u16 opcode with namespace byte** — substrate at `0x00xx`, typed graph at `0x01xx`, future at `0x02xx+`.
@@ -318,11 +335,11 @@ The transport for Brain's wire protocol is TCP, optionally wrapped in TLS.
 
 ## 1. TCP
 
-### 1.1 Default port
+### 1.1 Listen address
 
-The IANA-assigned port for Brain is **`7474`**. (Subject to formal IANA assignment; this is the documented default.)
+Brain has **no default port and no IANA assignment.** `[server] listen_addr` is a required field with no fallback: a configuration that omits it fails to boot rather than picking a port. The shipped configurations choose `0.0.0.0:8080` in the container image and `127.0.0.1:9090` for local development, and neither is a protocol constant.
 
-Operators MAY run Brain on a different port. Clients accept a server-supplied address and port from configuration.
+Clients therefore take the address and port from configuration in every deployment; a client that hardcodes one is wrong by construction.
 
 ### 1.2 TCP options
 
@@ -341,7 +358,7 @@ Clients SHOULD set:
 
 A single TCP connection can carry many concurrent operations, identified by stream IDs (see [`06_streaming.md`](06_streaming.md)). Clients SHOULD reuse connections rather than creating one per operation.
 
-The server limits connections per agent (default: 100) and per-IP (default: 1000) to prevent abuse. Limits are configurable.
+The server caps concurrent connections **process-wide** at 4096 and **per peer IP** at 64. Both are fixed in the build, not operator-tunable, and both are enforced at accept — before TLS and before the handshake — so an over-cap connection is dropped with no frame on the wire (there is no negotiated session to answer on). Neither cap is per space: the per-space bound on concurrent work is the stream budget (§5.1).
 
 ### 1.4 Connection lifecycle
 
@@ -400,10 +417,9 @@ The server MUST support at least the first two and the client MUST support at le
 
 ### 2.4 Certificate validation
 
-By default, the client validates the server's certificate against the system trust store. Operators may configure:
+By default, the client validates the server's certificate against the system trust store. An operator deploying a self-signed certificate configures a custom trust anchor on the client.
 
-- A custom trust anchor (for self-signed deployments).
-- mTLS — both client and server present certificates.
+**TLS is server-authenticated only.** The server's TLS configuration requests no client certificate, so there is no mTLS: a certificate a client presents is never asked for and never seen. The `AuthMethod::Mtls` wire value exists in the handshake vocabulary and the server neither advertises it in `WELCOME` nor accepts it in `AUTH` — an `AUTH` naming it is refused with `NoSuchAuthMethod`. `Token` is the only working credential. See [`04_handshake.md`](04_handshake.md) §4.
 
 Hostname verification SHOULD use the standard SAN (Subject Alternative Name) match per [RFC 6125](https://datatracker.ietf.org/doc/html/rfc6125).
 
@@ -419,14 +435,14 @@ ALPN SHOULD use the protocol identifier `"brain/1"` for the current protocol ver
 
 ### 3.1 Handshake budget
 
-The full connect-and-handshake budget:
+The connect-and-handshake budget below is a set of **design targets, not measurements** — no handshake percentile has been measured:
 
-| Step | Typical | Worst case |
+| Step | Target | Worst case |
 |---|---|---|
 | TCP connect (3-way) | 0.5–1 ms (LAN) | varies |
 | TLS handshake (1-RTT) | 1–2 ms (LAN, TLS 1.3) | 3–10 ms |
 | HELLO/WELCOME | 0.1–0.5 ms | 1–2 ms |
-| AUTH/AUTH_OK | 0.1–1 ms (token); 5–20 ms (mTLS verification, depends on cert chain) | varies |
+| AUTH/AUTH_OK | 0.1–1 ms — one BLAKE3 hash and one local key-store point read | varies |
 | **Total to first operation** | **~3–5 ms (LAN, TLS, token auth)** | **~15–30 ms** |
 
 The total is amortized across many subsequent operations on the same connection. A connection serving thousands of operations pays the handshake cost once.
@@ -474,7 +490,7 @@ Within a single TCP connection, frames are ordered (TCP guarantees this). Out-of
 
 ### 6.1 Server idle timeout
 
-If a connection is idle (no frames in or out) for more than the configured idle timeout (default: 5 minutes), the server SHOULD send a `PING` frame. If the client doesn't respond within the configured ping timeout (default: 30 seconds), the server closes the connection.
+If a connection is idle (no frames in or out) for more than the idle timeout — 300 s, fixed in the build and advertised as `WELCOME.server_features.idle_timeout_seconds` — the server sends a `SERVER_PING` (`0x0091`) frame. If no `CLIENT_PONG` (`0x0011`) arrives within the ping timeout (30 s, also fixed), the server closes the connection. `PING` / `PONG` is the other direction: the client sends `PING` and the server answers `PONG`.
 
 ### 6.2 Client idle behavior
 
@@ -492,7 +508,7 @@ A `BYE` indicates "I'm done; finish what's in flight, then close". In-flight str
 
 ### 7.2 Abrupt close
 
-A side that needs to close immediately just closes the TCP connection. The peer sees a connection error; in-flight operations fail with `ConnectionLost`.
+A side that needs to close immediately just closes the TCP connection. No `ERROR` frame precedes it, and there is no wire error code for a dropped connection: the responses to in-flight operations have nowhere to go, so they are discarded with the connection. The server records the close as `eof` on `brain_connections_closed_total{reason=}` (or `fatal` when the read failed with an I/O error rather than a clean end-of-stream), and the peer observes a transport-level failure, not a Brain error code. Any transaction the connection had opened is auto-aborted at once by the per-connection orphan sweep rather than left to its own timeout.
 
 This is the only path on emergency shutdown or panic conditions; otherwise, the graceful BYE flow is preferred.
 
@@ -502,13 +518,13 @@ This is the only path on emergency shutdown or panic conditions; otherwise, the 
 
 Clients SHOULD reconnect automatically on connection loss, with reasonable backoff (exponential, capped at ~30 seconds).
 
-Reconnection re-establishes the connection from scratch: TCP, TLS, handshake. Cached connection state (session_id, agent context) is lost; the client must recreate it.
+Reconnection re-establishes the connection from scratch: TCP, TLS, handshake. Cached connection state (session_id, agent session) is lost; the client must recreate it.
 
 ### 8.2 Stream resumption
 
 In-flight streams cannot be resumed across reconnection. The exception is `SUBSCRIBE`, which carries a `from_lsn` parameter to resume the subscription from a specific log position. See [05. Operations](../05_operations/00_purpose.md) §SUBSCRIBE.
 
-For other operations (`RECALL`, `PLAN`, etc.), the client retries from scratch with idempotency (where applicable via `request_id`) on the new connection.
+For other operations (`RECALL`, `PLAN`, etc.), the client retries from scratch with idempotency (where applicable via the request envelope’s `idempotency_key`) on the new connection.
 
 ## 9. Network constraints
 

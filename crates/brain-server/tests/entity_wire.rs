@@ -2,11 +2,12 @@
 //!
 //! Drives `ENTITY_CREATE` / `ENTITY_GET` / `ENTITY_UPDATE` / `ENTITY_RENAME`
 //! through the full data-plane stack (TCP → frame codec → connection
-//! layer → shard executor → brain-ops dispatch → brain-metadata
-//! entity_ops) and asserts:
+//! layer → shard executor → the caller's exact space generation) and asserts:
 //!
 //! - Each request opcode produces the matching response opcode.
-//! - Lifecycle persists: create → get → update → get → rename → get.
+//! - An entity is created in, and read back from, a created space.
+//! - ENTITY_UPDATE and ENTITY_RENAME commit in the space and answer the
+//!   entity as it then reads.
 //! - Negative paths return ERROR with the expected category.
 //!
 //! Mirrors the e2e.rs wire-smoke pattern (Linux-only via zigbuild).
@@ -21,42 +22,17 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::{
-    EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityUpdateRequest,
+    EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityUpdateRequest, EntityView,
+    SpaceCreateRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 /// `Person` entity-type id seeded by `MetadataDb::open`.
@@ -143,148 +119,212 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+fn rid() -> [u8; 16] {
+    *uuid::Uuid::now_v7().as_bytes()
+}
+
+/// Register the default caller's namespace on the shard before it boots.
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+/// Boot one shard on real key material and create the default caller's
+/// space, which every entity of these tests lives in.
+async fn start_in_space() -> (Server, TcpStream) {
+    let data_dir = tempfile::tempdir().expect("tmp");
+    prepare_namespace(data_dir.path());
+    let mut server = start_with_real_keystore(data_dir.path()).await;
+    server._data_dir = Some(data_dir);
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&body, ResponseBody::SpaceCreate(created)
+            if opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {body:?}"
+    );
+    (server, client)
+}
+
+fn create_request(name: &str, attributes_blob: &[u8]) -> RequestBody {
+    RequestBody::EntityCreate(EntityCreateRequest {
+        entity_type_id: PERSON_TYPE_ID,
+        canonical_name: name.into(),
+        aliases: vec![],
+        attributes_blob: attributes_blob.to_vec(),
+        session_id: 0,
+        act_as: None,
+    })
+}
+
+async fn create_entity(
+    client: &mut TcpStream,
+    stream_id: u32,
+    name: &str,
+    attributes_blob: &[u8],
+) -> [u8; 16] {
+    let (opcode, body) = round_trip(client, stream_id, create_request(name, attributes_blob)).await;
+    assert_eq!(
+        opcode,
+        Opcode::EntityCreateResp.as_u16(),
+        "create resp opcode: {body:?}"
+    );
+    match body {
+        ResponseBody::EntityCreate(r) => {
+            assert_ne!(r.entity_id, [0u8; 16], "non-zero EntityId");
+            r.entity_id
+        }
+        other => panic!("expected EntityCreateResp, got {other:?}"),
+    }
+}
+
+async fn get_entity(client: &mut TcpStream, stream_id: u32, entity_id: [u8; 16]) -> EntityView {
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EntityGetResp.as_u16(), "{body:?}");
+    match body {
+        ResponseBody::EntityGet(r) => {
+            assert_eq!(r.entity.entity_id, entity_id);
+            r.entity
+        }
+        other => panic!("expected EntityGetResp, got {other:?}"),
+    }
+}
+
+fn update(entity_id: [u8; 16], canonical_name: &str, attributes_blob: &[u8]) -> RequestBody {
+    RequestBody::EntityUpdate(EntityUpdateRequest {
+        entity_id,
+        canonical_name: canonical_name.into(),
+        aliases: vec![],
+        attributes_blob: attributes_blob.to_vec(),
+        act_as: None,
+    })
+}
+
+fn rename(entity_id: [u8; 16], new_canonical_name: &str) -> RequestBody {
+    RequestBody::EntityRename(EntityRenameRequest {
+        entity_id,
+        new_canonical_name: new_canonical_name.into(),
+        move_to_alias: true,
+        act_as: None,
+    })
+}
+
+/// The entity an ENTITY_UPDATE or ENTITY_RENAME answered.
+fn edited((opcode, body): (u16, ResponseBody), operation: &str) -> EntityView {
+    match body {
+        ResponseBody::EntityUpdate(answer) if opcode == Opcode::EntityUpdateResp.as_u16() => {
+            answer.entity
+        }
+        ResponseBody::EntityRename(answer) if opcode == Opcode::EntityRenameResp.as_u16() => {
+            answer.entity
+        }
+        other => panic!("{operation}: expected its answer, got {opcode:#06x} {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
+/// An entity is created and read back from its space; ENTITY_UPDATE and
+/// ENTITY_RENAME record further spellings there, and each answers what a
+/// read then returns.
 #[tokio::test(flavor = "current_thread")]
-async fn entity_create_get_update_rename_lifecycle() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn entity_create_get_round_trips_and_update_rename_apply() {
+    let (server, mut client) = start_in_space().await;
 
-    // CREATE
-    let (create_opcode, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: "Alice".into(),
-            aliases: vec![],
-            attributes_blob: Vec::new(),
-            session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
+    let entity_id = create_entity(&mut client, 1, "Alice", &[]).await;
+    let created = get_entity(&mut client, 3, entity_id).await;
+    assert_eq!(created.canonical_name.as_deref(), Some("Alice"));
+    assert_eq!(created.normalized_name.as_deref(), Some("alice"));
+    assert_eq!(created.entity_type_id, PERSON_TYPE_ID);
+    assert!(created.aliases.is_empty());
+    assert_eq!(created.embedding_version, 0);
+    assert!(created.created_at_unix_nanos.is_some_and(|at| at > 0));
+    // A direct entity write cites no memory.
+    assert_eq!(created.mention_count, 0);
+
+    // A create records its alias list beside the canonical spelling.
+    let mut with_aliases = create_request("Alicia", &[]);
+    if let RequestBody::EntityCreate(request) = &mut with_aliases {
+        request.aliases = vec!["A.".into(), "Ali".into()];
+    }
+    let (opcode, body) = round_trip(&mut client, 5, with_aliases).await;
     assert_eq!(
-        create_opcode,
+        opcode,
         Opcode::EntityCreateResp.as_u16(),
-        "create resp opcode"
+        "an alias list is accepted: {body:?}"
     );
-    let entity_id = match body {
-        ResponseBody::EntityCreate(r) => {
-            assert_ne!(r.entity_id, [0u8; 16], "non-zero EntityId");
-            r.entity_id
-        }
-        other => panic!("expected EntityCreateResp, got {other:?}"),
+    let ResponseBody::EntityCreate(aliased) = body else {
+        panic!("expected EntityCreateResp, got {body:?}");
     };
+    assert_ne!(aliased.entity_id, entity_id);
+    let aliased = get_entity(&mut client, 21, aliased.entity_id).await;
+    assert_eq!(aliased.canonical_name.as_deref(), Some("Alicia"));
+    let mut aliases = aliased.aliases.clone();
+    aliases.sort();
+    assert_eq!(aliases, ["A.", "Ali"]);
 
-    // GET
-    let (get_opcode, body) = round_trip(
-        &mut client,
-        3,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id,
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(get_opcode, Opcode::EntityGetResp.as_u16());
-    match body {
-        ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.entity_id, entity_id);
-            assert_eq!(r.entity.canonical_name, "Alice");
-            assert_eq!(r.entity.normalized_name, "alice");
-            assert_eq!(r.entity.entity_type_id, PERSON_TYPE_ID);
-            assert!(r.entity.aliases.is_empty());
-            assert_eq!(r.entity.embedding_version, 0);
-        }
-        other => panic!("expected EntityGetResp, got {other:?}"),
+    for (stream_id, request, operation) in [
+        (7, update(entity_id, "A.", &[]), "ENTITY_UPDATE"),
+        (
+            11,
+            update(entity_id, "ALICE", b"bio=astronaut"),
+            "ENTITY_UPDATE",
+        ),
+        (15, rename(entity_id, "Alice Cooper"), "ENTITY_RENAME"),
+    ] {
+        let answered = edited(round_trip(&mut client, stream_id, request).await, operation);
+        assert_eq!(
+            get_entity(&mut client, stream_id + 2, entity_id).await,
+            answered,
+            "{operation} answers what a read returns"
+        );
     }
-
-    // UPDATE (attribute change, same canonical_name)
-    let (update_opcode, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityUpdate(EntityUpdateRequest {
-            entity_id,
-            canonical_name: "Alice".into(),
-            aliases: vec!["A.".into()],
-            attributes_blob: b"bio=astronaut".to_vec(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-        }),
-    )
-    .await;
-    assert_eq!(update_opcode, Opcode::EntityUpdateResp.as_u16());
-    match body {
-        ResponseBody::EntityUpdate(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice");
-            assert_eq!(r.entity.aliases, vec!["A.".to_string()]);
-            assert_eq!(r.entity.attributes_blob, b"bio=astronaut");
-            // canonical_name unchanged → embedding_version unchanged.
-            assert_eq!(r.entity.embedding_version, 0);
-        }
-        other => panic!("expected EntityUpdateResp, got {other:?}"),
-    }
-
-    // RENAME (move_to_alias=true)
-    let (rename_opcode, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::EntityRename(EntityRenameRequest {
-            entity_id,
-            new_canonical_name: "Alice Cooper".into(),
-            move_to_alias: true,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-        }),
-    )
-    .await;
-    assert_eq!(rename_opcode, Opcode::EntityRenameResp.as_u16());
-    match body {
-        ResponseBody::EntityRename(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice Cooper");
-            assert_eq!(r.entity.normalized_name, "alice cooper");
-            assert!(
-                r.entity.aliases.iter().any(|a| a == "Alice"),
-                "old name trailed as alias: {:?}",
-                r.entity.aliases
-            );
-            assert!(r.entity.embedding_version >= 1, "version bumped on rename");
-        }
-        other => panic!("expected EntityRenameResp, got {other:?}"),
-    }
-
-    // GET again to confirm post-rename persistence.
-    let (_, body) = round_trip(
-        &mut client,
-        9,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice Cooper");
-        }
-        other => panic!("expected EntityGetResp after rename, got {other:?}"),
+    let edited = get_entity(&mut client, 19, entity_id).await;
+    assert_eq!(edited.canonical_name.as_deref(), Some("Alice"));
+    for spelling in ["A.", "Alice Cooper"] {
+        assert!(
+            edited.aliases.iter().any(|alias| alias == spelling),
+            "{spelling} is an alias: {edited:?}"
+        );
     }
 
     server.stop().await;
@@ -292,13 +332,9 @@ async fn entity_create_get_update_rename_lifecycle() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn entity_get_missing_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    let bogus_id = *uuid::Uuid::now_v7().as_bytes();
+    let bogus_id = rid();
     let (opcode, body) = round_trip(
         &mut client,
         1,
@@ -330,11 +366,7 @@ async fn entity_get_missing_returns_error() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn entity_create_unknown_type_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
     let (opcode, body) = round_trip(
         &mut client,
@@ -345,7 +377,6 @@ async fn entity_create_unknown_type_returns_error() {
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -367,5 +398,78 @@ async fn entity_create_unknown_type_returns_error() {
         other => panic!("expected Error, got {other:?}"),
     }
 
+    server.stop().await;
+}
+
+/// The attributes an entity is created with are what it reads back; an
+/// ENTITY_UPDATE replaces them and an ENTITY_RENAME keeps them.
+#[tokio::test(flavor = "current_thread")]
+async fn entity_attributes_are_set_at_create_replaced_by_update_and_kept_by_rename() {
+    let (server, mut client) = start_in_space().await;
+
+    let initial = br#"{"role":"engineer"}"#;
+    let replacement = br#"{"role":"manager"}"#;
+    let entity_id = create_entity(&mut client, 1, "Alice", initial).await;
+    let before = get_entity(&mut client, 3, entity_id).await;
+    assert_eq!(before.attributes_blob.as_slice(), initial);
+
+    let replaced = edited(
+        round_trip(&mut client, 5, update(entity_id, "Alice", replacement)).await,
+        "ENTITY_UPDATE",
+    );
+    assert_eq!(replaced.attributes_blob.as_slice(), replacement);
+    let renamed = edited(
+        round_trip(&mut client, 9, rename(entity_id, "Alice Cooper")).await,
+        "ENTITY_RENAME",
+    );
+    assert_eq!(renamed.attributes_blob.as_slice(), replacement);
+    assert_eq!(get_entity(&mut client, 11, entity_id).await, renamed);
+
+    server.stop().await;
+}
+
+/// ENTITY_UPDATE records a spelling for every subject of the space, the
+/// entity's creator and another end user alike.
+#[tokio::test(flavor = "current_thread")]
+async fn entity_update_records_a_spelling_for_every_subject() {
+    let (server, mut client) = start_in_space().await;
+
+    let entity_id = create_entity(&mut client, 1, "Alice", &[]).await;
+
+    edited(
+        round_trip(&mut client, 5, update(entity_id, "Alias 1", &[])).await,
+        "ENTITY_UPDATE",
+    );
+
+    let second_key = server
+        .auth_store
+        .mint(
+            [0; 16],
+            [0x22; 16],
+            "test".into(),
+            server.default_space,
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            0,
+        )
+        .expect("mint a key for another subject");
+    let mut second_client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut second_client, &second_key.secret_bytes).await;
+    edited(
+        round_trip(&mut second_client, 1, update(entity_id, "Alias 2", &[])).await,
+        "ENTITY_UPDATE",
+    );
+
+    let after = get_entity(&mut client, 7, entity_id).await;
+    for spelling in ["Alias 1", "Alias 2"] {
+        assert!(
+            after.aliases.iter().any(|alias| alias == spelling),
+            "{spelling} is an alias: {after:?}"
+        );
+    }
+
+    drop(second_client);
     server.stop().await;
 }

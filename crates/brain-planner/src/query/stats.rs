@@ -1,0 +1,410 @@
+//! Per-space statistics the planner reads to choose access strategies and estimate rows.
+//!
+//! These are values only: the caller reads them from the space and passes them in, so
+//! planning performs no storage read.
+
+use brain_storage::wal::Lsn;
+
+use crate::config::PlannerConfig;
+use crate::recall_limits::LEXICAL_CANDIDATES;
+
+use super::budget::QueryBudget;
+
+/// Whether the space's lexical postings can answer a cue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LexicalState {
+    Absent,
+    Ready,
+}
+
+/// Where the space's vectors are read from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorResidency {
+    /// Every vector scan decrypts the vectors from the space's files.
+    OnDisk,
+    /// `rows` vectors are held in memory, current through `applied_lsn`.
+    Resident { rows: u64, applied_lsn: Lsn },
+}
+
+/// Row counts and sizes of one space at one applied LSN. A vector row is a memory row,
+/// so the space never holds more vector rows than rows. The lexical posting estimate is
+/// unknown unless the caller supplies it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceCounts {
+    rows: u64,
+    vector_rows: u64,
+    edges: u64,
+    claims: u64,
+    lexical_postings_estimate: Option<u64>,
+}
+
+impl SpaceCounts {
+    pub fn new(
+        rows: u64,
+        vector_rows: u64,
+        edges: u64,
+        claims: u64,
+    ) -> Result<Self, SpaceStatsError> {
+        if vector_rows > rows {
+            return Err(SpaceStatsError::VectorRowsExceedRows { vector_rows, rows });
+        }
+        Ok(Self {
+            rows,
+            vector_rows,
+            edges,
+            claims,
+            lexical_postings_estimate: None,
+        })
+    }
+
+    /// The same counts with the posting entries the query's cue terms hold, the sum of
+    /// their document frequencies. The sum bounds the distinct memories the cue
+    /// matches from above.
+    #[must_use]
+    pub const fn with_lexical_postings_estimate(self, postings: u64) -> Self {
+        Self {
+            lexical_postings_estimate: Some(postings),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn rows(self) -> u64 {
+        self.rows
+    }
+
+    #[must_use]
+    pub const fn vector_rows(self) -> u64 {
+        self.vector_rows
+    }
+
+    #[must_use]
+    pub const fn edges(self) -> u64 {
+        self.edges
+    }
+
+    #[must_use]
+    pub const fn claims(self) -> u64 {
+        self.claims
+    }
+
+    #[must_use]
+    pub const fn lexical_postings_estimate(self) -> Option<u64> {
+        self.lexical_postings_estimate
+    }
+}
+
+/// Statistics of one space generation, or none for a caller that has not read them.
+/// With unknown statistics the planner chooses the same plan it chooses without
+/// statistics and leaves every estimate unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpaceStats {
+    observed: Option<ObservedSpace>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedSpace {
+    counts: SpaceCounts,
+    lexical: LexicalState,
+    vectors: VectorResidency,
+    applied_lsn: Lsn,
+    epoch: u64,
+}
+
+impl SpaceStats {
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self { observed: None }
+    }
+
+    /// Statistics observed at `applied_lsn`. Resident vectors are never ahead of the
+    /// space they were loaded from.
+    pub fn observed(
+        counts: SpaceCounts,
+        lexical: LexicalState,
+        vectors: VectorResidency,
+        applied_lsn: Lsn,
+        epoch: u64,
+    ) -> Result<Self, SpaceStatsError> {
+        if let VectorResidency::Resident {
+            applied_lsn: resident,
+            ..
+        } = vectors
+        {
+            if resident > applied_lsn {
+                return Err(SpaceStatsError::ResidentAheadOfSpace {
+                    resident: resident.0,
+                    applied: applied_lsn.0,
+                });
+            }
+        }
+        Ok(Self {
+            observed: Some(ObservedSpace {
+                counts,
+                lexical,
+                vectors,
+                applied_lsn,
+                epoch,
+            }),
+        })
+    }
+
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        self.observed.is_some()
+    }
+
+    #[must_use]
+    pub fn counts(&self) -> Option<SpaceCounts> {
+        self.observed.map(|observed| observed.counts)
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> Option<u64> {
+        self.counts().map(SpaceCounts::rows)
+    }
+
+    #[must_use]
+    pub fn vector_rows(&self) -> Option<u64> {
+        self.counts().map(SpaceCounts::vector_rows)
+    }
+
+    #[must_use]
+    pub fn edges(&self) -> Option<u64> {
+        self.counts().map(SpaceCounts::edges)
+    }
+
+    #[must_use]
+    pub fn claims(&self) -> Option<u64> {
+        self.counts().map(SpaceCounts::claims)
+    }
+
+    /// Memories one lexical lane is estimated to match, unknown unless the space's
+    /// postings are ready: the sum of the cue terms' document frequencies when known,
+    /// otherwise every row. Never more than the space's rows, nor
+    /// `LEXICAL_CANDIDATES`.
+    #[must_use]
+    pub fn lexical_postings(&self) -> Option<u64> {
+        let observed = self.observed?;
+        if observed.lexical != LexicalState::Ready {
+            return None;
+        }
+        let counts = observed.counts;
+        let postings = counts
+            .lexical_postings_estimate
+            .map_or(counts.rows, |sum| sum.min(counts.rows));
+        Some(postings.min(LEXICAL_CANDIDATES))
+    }
+
+    #[must_use]
+    pub fn lexical(&self) -> Option<LexicalState> {
+        self.observed.map(|observed| observed.lexical)
+    }
+
+    #[must_use]
+    pub fn vectors(&self) -> Option<VectorResidency> {
+        self.observed.map(|observed| observed.vectors)
+    }
+
+    #[must_use]
+    pub fn applied_lsn(&self) -> Option<Lsn> {
+        self.observed.map(|observed| observed.applied_lsn)
+    }
+
+    #[must_use]
+    pub fn epoch(&self) -> Option<u64> {
+        self.observed.map(|observed| observed.epoch)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SpaceStatsError {
+    #[error("space holds {vector_rows} vector rows but only {rows} rows")]
+    VectorRowsExceedRows { vector_rows: u64, rows: u64 },
+    #[error("resident vectors at lsn {resident} are ahead of the space at lsn {applied}")]
+    ResidentAheadOfSpace { resident: u64, applied: u64 },
+}
+
+/// Everything planning one space operation reads, built by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct SpacePlanContext<'a> {
+    config: &'a PlannerConfig,
+    stats: SpaceStats,
+    budget: QueryBudget,
+}
+
+impl<'a> SpacePlanContext<'a> {
+    #[must_use]
+    pub const fn new(config: &'a PlannerConfig, stats: SpaceStats, budget: QueryBudget) -> Self {
+        Self {
+            config,
+            stats,
+            budget,
+        }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &'a PlannerConfig {
+        self.config
+    }
+
+    #[must_use]
+    pub const fn stats(&self) -> &SpaceStats {
+        &self.stats
+    }
+
+    #[must_use]
+    pub const fn budget(&self) -> QueryBudget {
+        self.budget
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::OperatorBudget;
+
+    #[test]
+    fn unknown_stats_report_nothing() {
+        let stats = SpaceStats::unknown();
+        assert!(!stats.is_known());
+        assert_eq!(stats.counts(), None);
+        assert_eq!(stats.vector_rows(), None);
+        assert_eq!(stats.lexical(), None);
+        assert_eq!(stats.vectors(), None);
+        assert_eq!(stats.applied_lsn(), None);
+        assert_eq!(stats.epoch(), None);
+        assert_eq!(stats.lexical_postings(), None);
+    }
+
+    #[test]
+    fn lexical_postings_estimate_is_unknown_until_supplied() {
+        let counts = SpaceCounts::new(10, 0, 0, 0).unwrap();
+        assert_eq!(counts.lexical_postings_estimate(), None);
+        let counts = counts.with_lexical_postings_estimate(3);
+        assert_eq!(counts.rows(), 10);
+        assert_eq!(counts.lexical_postings_estimate(), Some(3));
+    }
+
+    #[test]
+    fn lexical_postings_prefer_document_frequency_and_cap() {
+        let stats = |counts, lexical| {
+            SpaceStats::observed(counts, lexical, VectorResidency::OnDisk, Lsn(1), 0).unwrap()
+        };
+        let counts = SpaceCounts::new(1_000, 0, 0, 0).unwrap();
+        assert_eq!(
+            stats(counts, LexicalState::Ready).lexical_postings(),
+            Some(1_000)
+        );
+        let with_df = counts.with_lexical_postings_estimate(7);
+        assert_eq!(
+            stats(with_df, LexicalState::Ready).lexical_postings(),
+            Some(7)
+        );
+        assert_eq!(
+            stats(with_df, LexicalState::Absent).lexical_postings(),
+            None
+        );
+        let over = counts.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1);
+        assert_eq!(
+            stats(over, LexicalState::Ready).lexical_postings(),
+            Some(1_000)
+        );
+        let large = SpaceCounts::new(LEXICAL_CANDIDATES * 2, 0, 0, 0).unwrap();
+        let over = large.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1);
+        assert_eq!(
+            stats(over, LexicalState::Ready).lexical_postings(),
+            Some(LEXICAL_CANDIDATES)
+        );
+        let absent_terms = counts.with_lexical_postings_estimate(0);
+        assert_eq!(
+            stats(absent_terms, LexicalState::Ready).lexical_postings(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn lexical_postings_union_bound_never_exceeds_rows() {
+        let counts = SpaceCounts::new(3, 3, 0, 0).unwrap();
+        let stats = |sum| {
+            SpaceStats::observed(
+                counts.with_lexical_postings_estimate(sum),
+                LexicalState::Ready,
+                VectorResidency::OnDisk,
+                Lsn(1),
+                0,
+            )
+            .unwrap()
+            .lexical_postings()
+        };
+        assert_eq!(stats(1), Some(1));
+        assert_eq!(stats(3), Some(3));
+        assert_eq!(stats(5), Some(3));
+    }
+
+    #[test]
+    fn observed_stats_carry_every_count() {
+        let counts = SpaceCounts::new(10, 7, 3, 2).unwrap();
+        let vectors = VectorResidency::Resident {
+            rows: 7,
+            applied_lsn: Lsn(9),
+        };
+        let stats = SpaceStats::observed(counts, LexicalState::Ready, vectors, Lsn(9), 4).unwrap();
+        assert!(stats.is_known());
+        assert_eq!(stats.rows(), Some(10));
+        assert_eq!(stats.vector_rows(), Some(7));
+        assert_eq!(stats.edges(), Some(3));
+        assert_eq!(stats.claims(), Some(2));
+        assert_eq!(stats.lexical(), Some(LexicalState::Ready));
+        assert_eq!(stats.vectors(), Some(vectors));
+        assert_eq!(stats.applied_lsn(), Some(Lsn(9)));
+        assert_eq!(stats.epoch(), Some(4));
+    }
+
+    #[test]
+    fn vector_rows_never_exceed_rows() {
+        assert_eq!(
+            SpaceCounts::new(4, 5, 0, 0),
+            Err(SpaceStatsError::VectorRowsExceedRows {
+                vector_rows: 5,
+                rows: 4,
+            })
+        );
+        assert!(SpaceCounts::new(5, 5, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn resident_vectors_never_ahead_of_space() {
+        let counts = SpaceCounts::new(1, 1, 0, 0).unwrap();
+        let resident = |lsn| VectorResidency::Resident {
+            rows: 1,
+            applied_lsn: Lsn(lsn),
+        };
+        assert_eq!(
+            SpaceStats::observed(counts, LexicalState::Absent, resident(6), Lsn(5), 0),
+            Err(SpaceStatsError::ResidentAheadOfSpace {
+                resident: 6,
+                applied: 5,
+            })
+        );
+        assert!(SpaceStats::observed(counts, LexicalState::Absent, resident(4), Lsn(5), 0).is_ok());
+        assert!(SpaceStats::observed(
+            counts,
+            LexicalState::Absent,
+            VectorResidency::OnDisk,
+            Lsn(5),
+            0
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn plan_context_returns_its_inputs() {
+        let config = PlannerConfig::default();
+        let budget = QueryBudget::new(OperatorBudget::new(1, 2, 3, 4));
+        let context = SpacePlanContext::new(&config, SpaceStats::unknown(), budget);
+        assert!(std::ptr::eq(context.config(), &config));
+        assert_eq!(context.stats(), &SpaceStats::unknown());
+        assert_eq!(context.budget(), budget);
+    }
+}

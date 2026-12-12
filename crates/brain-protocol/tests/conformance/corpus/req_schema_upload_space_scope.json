@@ -1,0 +1,14 @@
+{
+  "envelope": {},
+  "body": {
+    "schema_document": "namespace org\ndefine entity_type Person\n",
+    "dry_run": false,
+    "allow_breaking": false,
+    "act_as": {
+      "namespace": "org",
+      "space": "support-bot:user123",
+      "grant": 16
+    },
+    "scope": 1
+  }
+}

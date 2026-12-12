@@ -1,0 +1,457 @@
+{
+  "title": "Brain — Memory-growth watch",
+  "uid": "brain-memory-growth",
+  "schemaVersion": 39,
+  "tags": [
+    "brain",
+    "phase5"
+  ],
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "query": {
+          "query": "label_values(brain_up, instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "label_values(brain_up, instance)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "Overview",
+      "type": "link",
+      "url": "/d/brain-overview",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "title": "Attribution",
+      "type": "link",
+      "url": "/d/brain-attribution",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "title": "Drill-down",
+      "type": "link",
+      "url": "/d/brain-drilldown",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "title": "Pipeline",
+      "type": "link",
+      "url": "/d/brain-pipeline",
+      "keepTime": true,
+      "includeVars": true
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Memory Growth by Structure",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: MiB/h"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "brain:memory_bytes:deriv1h{instance=~\"$instance\"} * 3600 / 1048576",
+          "legendFormat": "{{instance}} · shard {{shard}} · {{structure}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Unattributed Memory Growth",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: MiB/h"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "brain:memory_unattributed_bytes:deriv1h{instance=~\"$instance\"} * 3600 / 1048576",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Accounted Memory and Brain RSS Residual",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "brain_memory_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · shard {{shard}} · {{structure}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "expr": "brain:memory_unattributed_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · unattributed",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "description": "The reserved structure is the memory-budget ledger reservation. Residual is process RSS minus all accounted structures."
+    },
+    {
+      "id": 4,
+      "title": "Brain Process Memory",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "process_memory_resident_bytes{job=\"brain-server\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · RSS",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "expr": "process_memory_virtual_bytes{job=\"brain-server\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · virtual",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Structure Change vs 24 h Ago",
+      "type": "stat",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Change as a percentage of the baseline magnitude. A zero or missing baseline has no percentage.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "100 * (brain_memory_bytes{instance=~\"$instance\"} - (brain_memory_bytes{instance=~\"$instance\"} offset 24h)) / abs((brain_memory_bytes{instance=~\"$instance\"} offset 24h) != 0)",
+          "legendFormat": "{{instance}} · shard {{shard}} · {{structure}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Unattributed Change vs 24 h Ago",
+      "type": "stat",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Change as a percentage of the baseline magnitude. Orange marks growth above 20%. A zero or missing baseline has no percentage.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 20
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "100 * (brain:memory_unattributed_bytes{instance=~\"$instance\"} - (brain:memory_unattributed_bytes{instance=~\"$instance\"} offset 24h)) / abs((brain:memory_unattributed_bytes{instance=~\"$instance\"} offset 24h) != 0)",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Structure Change vs 7 d Ago",
+      "type": "stat",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Change as a percentage of the baseline magnitude. A zero or missing baseline has no percentage.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "100 * (brain_memory_bytes{instance=~\"$instance\"} - (brain_memory_bytes{instance=~\"$instance\"} offset 7d)) / abs((brain_memory_bytes{instance=~\"$instance\"} offset 7d) != 0)",
+          "legendFormat": "{{instance}} · shard {{shard}} · {{structure}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Unattributed Change vs 7 d Ago",
+      "type": "stat",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Change as a percentage of the baseline magnitude. Orange marks growth above 20%. A zero or missing baseline has no percentage.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 20
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "expr": "100 * (brain:memory_unattributed_bytes{instance=~\"$instance\"} - (brain:memory_unattributed_bytes{instance=~\"$instance\"} offset 7d)) / abs((brain:memory_unattributed_bytes{instance=~\"$instance\"} offset 7d) != 0)",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Unattributed Memory Alert",
+      "type": "text",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "`BrainUnattributedMemoryGrowing` (severity medium) fires when unattributed memory (`brain:memory_unattributed_bytes`, RSS minus accounted Brain memory) stays more than 20% above its value 6 hours earlier and above 128 MiB for 30 minutes."
+      }
+    }
+  ]
+}

@@ -22,13 +22,16 @@ use brain_core::{
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, SessionId, StatementId, StatementKind,
 };
-use brain_metadata::entity::ops::entity_put;
+use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::apply::flag_statements_outside_schema;
 use brain_metadata::schema::predicate::{predicate_intern_or_get, predicates_active_for_schema};
 use brain_metadata::schema::store::schema_upload;
 use brain_metadata::statement::{statement_create, statement_get};
-use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::statement::{statement_flags, OpenStatementRows};
+use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
+use brain_metadata::PredicateQnames;
 use brain_metadata::RowScope;
 use brain_protocol::schema::{parse_schema, validate, ValidatedSchema};
 use redb::{ReadableDatabase, ReadableTable};
@@ -64,11 +67,15 @@ fn schema_with_predicates(namespace: &str, names: &[&str]) -> ValidatedSchema {
 fn put_anchor_entity(db: &redb::Database) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.begin_write().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
-        brain_core::SessionId::DEFAULT,
         &Entity::new_active(id, EntityTypeId(1), "anchor".into(), "anchor".into(), T0),
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        T0,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -81,10 +88,40 @@ fn write_statement(
     predicate_ns: &str,
     predicate_name: &str,
 ) -> StatementId {
-    let wtxn = db.begin_write().unwrap();
-    let pid = predicate_intern_or_get(&wtxn, predicate_ns, predicate_name, 0, T0).unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
+    let pid = predicate_intern_or_get(&wtxn, DeclScope::base(predicate_ns), predicate_name, 0, T0)
+        .unwrap();
+    let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        &wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        memory,
+        brain_core::SourceGroup::from_group_id(1),
         1.0,
         0,
         ExtractorId::default(),
@@ -95,6 +132,9 @@ fn write_statement(
         SubjectRef::Entity(subject),
         pid,
         StatementObject::Value(StatementValue::Text("hello".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[evidence_entry]),
         ExtractorId::default(),
@@ -115,12 +155,25 @@ fn write_statement(
 
 fn statement_flags_word(db: &redb::Database, sid: StatementId) -> u32 {
     let rtxn = db.begin_read().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
-    t.get(&sid.to_bytes())
+    let t = rtxn.open_statement_rows().unwrap();
+    let guard = t.get(&sid.to_bytes()).unwrap().expect("row exists");
+    guard.value().flags
+}
+/// A statement outlives a declaration change only if its row is still readable
+/// AND its predicate still names the qname the row was written with. A row left
+/// citing a predicate whose interning did not survive is corruption that a
+/// presence check cannot see.
+fn assert_statement_survives(db: &redb::Database, sid: StatementId, qname: &str) {
+    let rtxn = db.begin_read().unwrap();
+    let row = statement_get(&rtxn, sid)
         .unwrap()
-        .expect("row exists")
-        .value()
-        .flags
+        .expect("statement survives the schema change");
+    let mut predicates = PredicateQnames::new();
+    assert_eq!(
+        predicates.resolve(&rtxn, row.predicate),
+        qname,
+        "statement predicate must still resolve to the qname it was written with",
+    );
 }
 
 /// Drive the `OUTSIDE_ACTIVE_SCHEMA` flag-sweep that the
@@ -130,9 +183,9 @@ fn statement_flags_word(db: &redb::Database, sid: StatementId) -> u32 {
 fn drive_flag_sweep(db: &redb::Database, namespace: &str, version: u32) {
     let active = {
         let rtxn = db.begin_read().unwrap();
-        predicates_active_for_schema(&rtxn, namespace, version).unwrap()
+        predicates_active_for_schema(&rtxn, DeclScope::base(namespace), version).unwrap()
     };
-    let wtxn = db.begin_write().unwrap();
+    let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
     flag_statements_outside_schema(&wtxn, namespace, &active).unwrap();
     wtxn.commit().unwrap();
 }
@@ -163,7 +216,13 @@ fn schemaless_to_strict_flags_only_out_of_vocabulary_rows() {
     // Upload a schema that declares only `prefers`.
     {
         let wtxn = db.begin_write().unwrap();
-        let v = schema_upload(&wtxn, &schema_with_predicates("acme", &["prefers"]), T0).unwrap();
+        let v = schema_upload(
+            &wtxn,
+            &schema_with_predicates("acme", &["prefers"]),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         assert_eq!(v, 1);
         wtxn.commit().unwrap();
     }
@@ -190,11 +249,11 @@ fn schemaless_to_strict_flags_only_out_of_vocabulary_rows() {
         "out-of-vocabulary row must carry OUTSIDE_ACTIVE_SCHEMA: flags={f_out:#b}",
     );
 
-    // All three rows remain readable.
-    let rtxn = db.begin_read().unwrap();
-    assert!(statement_get(&rtxn, s_in_a).unwrap().is_some());
-    assert!(statement_get(&rtxn, s_in_b).unwrap().is_some());
-    assert!(statement_get(&rtxn, s_out).unwrap().is_some());
+    // All three rows remain readable, each still naming the predicate it was
+    // written with. Flagging a row must not rewrite what it points at.
+    assert_statement_survives(db, s_in_a, "acme:prefers");
+    assert_statement_survives(db, s_in_b, "acme:prefers");
+    assert_statement_survives(db, s_out, "acme:ghost");
 }
 
 #[test]
@@ -212,7 +271,13 @@ fn statement_in_unrelated_namespace_is_not_touched() {
     {
         let wtxn = db.begin_write().unwrap();
         // Declare only `acme` namespace with `prefers`.
-        schema_upload(&wtxn, &schema_with_predicates("acme", &["prefers"]), T0).unwrap();
+        schema_upload(
+            &wtxn,
+            &schema_with_predicates("acme", &["prefers"]),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
     drive_flag_sweep(db, "acme", 1);
@@ -226,6 +291,10 @@ fn statement_in_unrelated_namespace_is_not_touched() {
         0,
         "crm:ghost is untouched — crm has no active schema",
     );
+    // Both rows remain readable, each still naming the predicate it was
+    // written with — including the one in the namespace the upload declared.
+    assert_statement_survives(db, s_acme, "acme:ghost");
+    assert_statement_survives(db, s_crm, "crm:ghost");
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +320,13 @@ fn schema_upload_adopts_implicit_predicate_and_keeps_rows_clean() {
     // Now declare a schema that *includes* `prefers` (adoption path).
     {
         let wtxn = db.begin_write().unwrap();
-        schema_upload(&wtxn, &schema_with_predicates("acme", &["prefers"]), T0).unwrap();
+        schema_upload(
+            &wtxn,
+            &schema_with_predicates("acme", &["prefers"]),
+            brain_metadata::tables::scope::SPACE_BASE,
+            T0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
     drive_flag_sweep(db, "acme", 1);
@@ -289,8 +364,16 @@ fn schema_upload_adopts_implicit_predicate_and_keeps_rows_clean() {
         statement_flags_word(db, s_out),
     );
 
-    // Both rows remain readable.
-    let rtxn = db.begin_read().unwrap();
-    assert!(statement_get(&rtxn, s_in).unwrap().is_some());
-    assert!(statement_get(&rtxn, s_out).unwrap().is_some());
+    // Both rows remain readable. Adoption keeps the predicate id stable, so
+    // the adopted row still resolves to the qname it was written with.
+    assert_statement_survives(db, s_in, "acme:prefers");
+    assert_statement_survives(db, s_out, "acme:ghost");
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

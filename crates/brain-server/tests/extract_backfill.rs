@@ -2,15 +2,12 @@
 //!
 //! Spawns a 1-shard server, encodes a few memories through the wire
 //! protocol, then drives the admin endpoint with each of the three
-//! selectors (`?memory=<id>`, `?since=<ts>`, `?all`) and asserts the
-//! returned `(enqueued, skipped, shards)` triple.
+//! selectors (`?memory=<id>`, `?since=<ts>`, `?all`) on one exact space
+//! (`?namespace=<name>&space=<32 hex>`) and asserts the returned
+//! `(enqueued, skipped, shards)` triple.
 //!
-//! The test does *not* assert anything about the downstream pipeline
-//! state — that's `tests/extractor_pipeline.rs`'s job. The contract
-//! verified here is the admin route + the per-shard handler's read
-//! over `MEMORIES_TABLE` / `TEXTS_TABLE` + the `WriterHandle`
-//! enqueue. It exists so a regression in the admin wiring fails the
-//! suite cleanly without requiring the live LLM tier.
+//! The contract verified here is the admin route and the space requeue it
+//! drives; derivation itself is `tests/extractor_pipeline.rs`'s job.
 
 #![cfg(target_os = "linux")]
 
@@ -23,7 +20,7 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use tempfile::TempDir;
@@ -31,37 +28,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start_in;
+use support_harness::{start_in, start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -139,22 +110,64 @@ async fn handshake(client: &mut TcpStream, token: &[u8]) {
 
 async fn round_trip(client: &mut TcpStream, stream_id: u32, req: RequestBody) -> ResponseBody {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp")
+}
+
+/// Create the authenticated caller's space; every memory operation runs in it.
+async fn create_space(client: &mut TcpStream, stream_id: u32) {
+    let req = SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+    };
+    match round_trip(client, stream_id, RequestBody::SpaceCreate(req)).await {
+        ResponseBody::SpaceCreate(r) => {
+            assert!(r.created, "SPACE_CREATE must publish a fresh space")
+        }
+        other => panic!("SPACE_CREATE failed: {other:?}"),
+    }
+}
+
+fn prepare_namespaces(data_dir: &std::path::Path, names: &[&str]) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    for name in names {
+        brain_metadata::namespace::namespace_intern_or_get(&txn, name, 1)
+            .expect("register namespace");
+    }
+    txn.commit().expect("commit namespace");
+}
+
+/// Boot one shard on real key material with each named namespace registered.
+async fn start_with_namespaces(data_dir: &std::path::Path, names: &[&str]) -> Server {
+    prepare_namespaces(data_dir, names);
+    start_with_real_keystore(data_dir).await
+}
+
+/// Connect as `token` and create that key's space.
+async fn connect_active_space(server: &Server, token: &[u8]) -> TcpStream {
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    handshake(&mut client, token).await;
+    create_space(&mut client, 97).await;
+    client
 }
 
 async fn encode_one(client: &mut TcpStream, stream_id: u32, text: &str) -> MemoryId {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 1,
-        request_id: *Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -261,6 +274,18 @@ fn http_post_no_body(admin_addr: &str, path: &str) -> (u16, String) {
     (status, body)
 }
 
+fn hex(bytes: [u8; 16]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The backfill path for `selector` on the default caller's space.
+fn backfill_path(server: &Server, selector: &str) -> String {
+    format!(
+        "/v1/extract/backfill?{selector}&namespace=test&space={}",
+        hex(server.default_space)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -269,13 +294,10 @@ fn http_post_no_body(admin_addr: &str, path: &str) -> (u16, String) {
 /// + that the handler walked all three rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_all_enqueues_every_memory() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    handshake(&mut client, &server.token).await;
+    let server = start_with_namespaces(data_dir.path(), &["test"]).await;
+    let mut client = connect_active_space(&server, &server.token).await;
 
     // Client op streams must be non-zero and ODD (1, 3, 5…).
     let _ = encode_one(&mut client, 1, "alpha memory one").await;
@@ -283,11 +305,10 @@ async fn backfill_all_enqueues_every_memory() {
     let _ = encode_one(&mut client, 5, "gamma memory three").await;
 
     let admin_addr = server.admin_addr.to_string();
-    let (status, body) = tokio::task::spawn_blocking(move || {
-        http_post_no_body(&admin_addr, "/v1/extract/backfill?all")
-    })
-    .await
-    .unwrap();
+    let path = backfill_path(&server, "all");
+    let (status, body) = tokio::task::spawn_blocking(move || http_post_no_body(&admin_addr, &path))
+        .await
+        .unwrap();
     assert_eq!(status, 200, "expected 200, got {status}: {body}");
 
     let report: serde_json::Value = serde_json::from_str(&body).expect("json");
@@ -308,23 +329,19 @@ async fn backfill_all_enqueues_every_memory() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_since_zero_matches_all_active() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    handshake(&mut client, &server.token).await;
+    let server = start_with_namespaces(data_dir.path(), &["test"]).await;
+    let mut client = connect_active_space(&server, &server.token).await;
 
     let _ = encode_one(&mut client, 1, "alpha").await;
     let _ = encode_one(&mut client, 3, "beta").await;
 
     let admin_addr = server.admin_addr.to_string();
-    let (status, body) = tokio::task::spawn_blocking(move || {
-        http_post_no_body(&admin_addr, "/v1/extract/backfill?since=0")
-    })
-    .await
-    .unwrap();
+    let path = backfill_path(&server, "since=0");
+    let (status, body) = tokio::task::spawn_blocking(move || http_post_no_body(&admin_addr, &path))
+        .await
+        .unwrap();
     assert_eq!(status, 200, "body = {body}");
 
     let report: serde_json::Value = serde_json::from_str(&body).expect("json");
@@ -340,26 +357,19 @@ async fn backfill_since_zero_matches_all_active() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_memory_id_targets_one_row() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
-
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    handshake(&mut client, &server.token).await;
+    let server = start_with_namespaces(data_dir.path(), &["test"]).await;
+    let mut client = connect_active_space(&server, &server.token).await;
 
     let mem = encode_one(&mut client, 1, "single memory body").await;
     let mem_u128: u128 = u128::from_be_bytes(mem.to_be_bytes());
 
     let admin_addr = server.admin_addr.to_string();
-    let (status, body) = tokio::task::spawn_blocking(move || {
-        http_post_no_body(
-            &admin_addr,
-            &format!("/v1/extract/backfill?memory={mem_u128}"),
-        )
-    })
-    .await
-    .unwrap();
+    let path = backfill_path(&server, &format!("memory={mem_u128}"));
+    let (status, body) = tokio::task::spawn_blocking(move || http_post_no_body(&admin_addr, &path))
+        .await
+        .unwrap();
     assert_eq!(status, 200, "body = {body}");
 
     let report: serde_json::Value = serde_json::from_str(&body).expect("json");
@@ -376,6 +386,7 @@ async fn backfill_memory_id_targets_one_row() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_rejects_empty_selector_400() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_in(data_dir.path(), 1).await;
 
@@ -392,6 +403,7 @@ async fn backfill_rejects_empty_selector_400() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_rejects_conflicting_selectors_400() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_in(data_dir.path(), 1).await;
 
@@ -407,62 +419,77 @@ async fn backfill_rejects_conflicting_selectors_400() {
     server.stop().await;
 }
 
-/// `?memory=<id>&namespace=<name>` re-enqueues the memory only when it
-/// belongs to that namespace. A memory owned by another tenant, or a
-/// never-interned namespace, is an indistinguishable `404`; a scope on the
-/// global `?all` form is a `400`.
+/// A backfill names one exact space. A memory is requeued only through the
+/// space that holds it: another tenant's memory, the right memory under the
+/// wrong namespace or space, a never-interned namespace and a nonexistent id
+/// are all an indistinguishable `404`; a request without the full space
+/// selector is `400`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backfill_memory_id_is_tenant_scoped_by_namespace() {
+async fn backfill_is_scoped_to_one_space() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
+    let server = start_with_namespaces(data_dir.path(), &["test", "other"]).await;
 
-    // Default harness key → namespace "test".
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    handshake(&mut client, &server.token).await;
+    // Default harness key → namespace "test", space `default_space`.
+    let mut client = connect_active_space(&server, &server.token).await;
     let mine = encode_one(&mut client, 1, "tenant test memory").await;
     let mine = u128::from_be_bytes(mine.to_be_bytes());
+    let my_space = hex(server.default_space);
 
-    // A second tenant ("other") on the same shard, so its namespace is
-    // interned and it owns a memory of its own.
+    // A second tenant ("other") with its own space and memory.
+    let their_space_bytes = *Uuid::now_v7().as_bytes();
     let other_token = server.mint(
         "other",
-        *Uuid::now_v7().as_bytes(),
+        their_space_bytes,
         brain_metadata::api_keys::bits::STANDARD_SPACE,
     );
-    let mut other = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect other");
-    handshake(&mut other, &other_token).await;
+    let mut other = connect_active_space(&server, &other_token).await;
     let theirs = encode_one(&mut other, 1, "tenant other memory").await;
     let theirs = u128::from_be_bytes(theirs.to_be_bytes());
+    let their_space = hex(their_space_bytes);
 
     let post = |path: String| {
         let admin_addr = server.admin_addr.to_string();
         tokio::task::spawn_blocking(move || http_post_no_body(&admin_addr, &path))
     };
+    let considered = |body: &str| {
+        let report: serde_json::Value = serde_json::from_str(body).expect("json");
+        report["enqueued"].as_u64().unwrap() + report["skipped"].as_u64().unwrap()
+    };
 
-    // Own namespace: touches exactly the one row.
-    let (status, body) = post(format!("/v1/extract/backfill?memory={mine}&namespace=test"))
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "body = {body}");
-    let report: serde_json::Value = serde_json::from_str(&body).expect("json");
-    assert_eq!(
-        report["enqueued"].as_u64().unwrap() + report["skipped"].as_u64().unwrap(),
-        1,
-        "body = {body}"
-    );
-
-    // Another tenant's memory, a foreign namespace for my memory, a
-    // never-interned namespace, and a nonexistent id: all 404.
+    // Each tenant's own space: exactly the one row.
     for path in [
-        format!("/v1/extract/backfill?memory={theirs}&namespace=test"),
-        format!("/v1/extract/backfill?memory={mine}&namespace=other"),
-        format!("/v1/extract/backfill?memory={mine}&namespace=never-seen"),
+        format!("/v1/extract/backfill?memory={mine}&namespace=test&space={my_space}"),
+        format!("/v1/extract/backfill?memory={theirs}&namespace=other&space={their_space}"),
+    ] {
+        let (status, body) = post(path.clone()).await.unwrap();
+        assert_eq!(status, 200, "{path}: body = {body}");
+        assert_eq!(considered(&body), 1, "{path}: body = {body}");
+    }
+
+    // A space-wide backfill sees only its own space's memories.
+    let (status, body) = post(format!(
+        "/v1/extract/backfill?all&namespace=test&space={my_space}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(considered(&body), 1, "body = {body}");
+
+    // Another tenant's memory, the right memory under the wrong namespace or
+    // space, a never-interned namespace, an uncreated space and a
+    // nonexistent id: all 404.
+    for path in [
+        format!("/v1/extract/backfill?memory={theirs}&namespace=test&space={my_space}"),
+        format!("/v1/extract/backfill?memory={mine}&namespace=other&space={my_space}"),
+        format!("/v1/extract/backfill?memory={mine}&namespace=test&space={their_space}"),
+        format!("/v1/extract/backfill?memory={mine}&namespace=never-seen&space={my_space}"),
         format!(
-            "/v1/extract/backfill?memory={}&namespace=test",
+            "/v1/extract/backfill?all&namespace=test&space={}",
+            hex([0x5A; 16])
+        ),
+        format!(
+            "/v1/extract/backfill?memory={}&namespace=test&space={my_space}",
             mine.wrapping_add(1 << 60)
         ),
     ] {
@@ -470,17 +497,17 @@ async fn backfill_memory_id_is_tenant_scoped_by_namespace() {
         assert_eq!(status, 404, "{path}: body = {body}");
     }
 
-    // The unscoped form is unchanged: still global.
-    let (status, body) = post(format!("/v1/extract/backfill?memory={theirs}"))
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "body = {body}");
-
-    // Scoping the global forms is refused.
-    let (status, body) = post("/v1/extract/backfill?all&namespace=test".into())
-        .await
-        .unwrap();
-    assert_eq!(status, 400, "body = {body}");
+    // There is no namespace-wide or global form.
+    for path in [
+        format!("/v1/extract/backfill?memory={mine}"),
+        "/v1/extract/backfill?all".to_owned(),
+        "/v1/extract/backfill?all&namespace=test".to_owned(),
+        format!("/v1/extract/backfill?all&space={my_space}"),
+        "/v1/extract/backfill?all&namespace=test&space=00ff".to_owned(),
+    ] {
+        let (status, body) = post(path.clone()).await.unwrap();
+        assert_eq!(status, 400, "{path}: body = {body}");
+    }
 
     server.stop().await;
 }

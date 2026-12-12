@@ -15,133 +15,133 @@
     "name": "req_encode",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 102
+    "payload_len": 223
   },
   {
     "name": "req_encode_trace",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 108
+    "payload_len": 229
   },
   {
     "name": "req_encode_allow_duplicates",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 120
+    "payload_len": 241
   },
   {
     "name": "req_encode_vector_direct",
     "opcode": "0x002A",
     "kind": "request",
-    "payload_len": 160
+    "payload_len": 133
   },
   {
     "name": "req_recall",
     "opcode": "0x0021",
     "kind": "request",
-    "payload_len": 299
+    "payload_len": 358
   },
   {
     "name": "req_recall_act_as",
     "opcode": "0x0021",
     "kind": "request",
-    "payload_len": 347
+    "payload_len": 332
   },
   {
     "name": "req_forget",
     "opcode": "0x0024",
     "kind": "request",
-    "payload_len": 65
+    "payload_len": 38
   },
   {
     "name": "req_forget_act_as",
     "opcode": "0x0024",
     "kind": "request",
-    "payload_len": 124
+    "payload_len": 94
   },
   {
     "name": "req_encode_act_as",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 159
+    "payload_len": 277
   },
   {
     "name": "req_plan_act_as",
     "opcode": "0x0022",
     "kind": "request",
-    "payload_len": 243
+    "payload_len": 213
   },
   {
     "name": "req_reason_act_as",
     "opcode": "0x0023",
     "kind": "request",
-    "payload_len": 221
+    "payload_len": 191
   },
   {
     "name": "req_entity_create",
     "opcode": "0x0130",
     "kind": "request",
-    "payload_len": 135
+    "payload_len": 108
   },
   {
     "name": "req_entity_create_act_as",
     "opcode": "0x0130",
     "kind": "request",
-    "payload_len": 194
+    "payload_len": 164
   },
   {
     "name": "req_statement_create",
     "opcode": "0x0140",
     "kind": "request",
-    "payload_len": 279
+    "payload_len": 252
   },
   {
     "name": "req_relation_create",
     "opcode": "0x0150",
     "kind": "request",
-    "payload_len": 257
+    "payload_len": 230
   },
   {
     "name": "req_schema_upload",
     "opcode": "0x0120",
     "kind": "request",
-    "payload_len": 130
+    "payload_len": 110
   },
   {
     "name": "req_materialize_procedural",
     "opcode": "0x0164",
     "kind": "request",
-    "payload_len": 114
+    "payload_len": 87
   },
   {
     "name": "req_query_explain",
     "opcode": "0x0161",
     "kind": "request",
-    "payload_len": 414
+    "payload_len": 387
   },
   {
     "name": "req_query_trace",
     "opcode": "0x0162",
     "kind": "request",
-    "payload_len": 414
+    "payload_len": 387
   },
   {
     "name": "req_memory_list",
     "opcode": "0x0027",
     "kind": "request",
-    "payload_len": 155
+    "payload_len": 156
   },
   {
     "name": "req_memory_inspect",
     "opcode": "0x0028",
     "kind": "request",
-    "payload_len": 28
+    "payload_len": 24
   },
   {
     "name": "req_graph_fetch",
     "opcode": "0x0163",
     "kind": "request",
-    "payload_len": 106
+    "payload_len": 107
   },
   {
     "name": "resp_welcome",
@@ -153,283 +153,511 @@
     "name": "resp_auth_ok",
     "opcode": "0x0082",
     "kind": "response",
-    "payload_len": 184
+    "payload_len": 216
   },
   {
     "name": "resp_auth_ok_act_as",
     "opcode": "0x0082",
     "kind": "response",
-    "payload_len": 184
+    "payload_len": 209
   },
   {
     "name": "resp_encode",
     "opcode": "0x00A0",
     "kind": "response",
-    "payload_len": 241
+    "payload_len": 400
   },
   {
     "name": "resp_encode_trace",
     "opcode": "0x00A0",
     "kind": "response",
-    "payload_len": 1682
+    "payload_len": 1774
   },
   {
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 77
+    "payload_len": 292
+  },
+  {
+    "name": "resp_recall_empty",
+    "opcode": "0x00A1",
+    "kind": "response",
+    "payload_len": 380
+  },
+  {
+    "name": "resp_recall_contested",
+    "opcode": "0x00A1",
+    "kind": "response",
+    "payload_len": 688
   },
   {
     "name": "resp_recall_trace",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 690
+    "payload_len": 1310
   },
   {
     "name": "resp_forget",
     "opcode": "0x00A4",
     "kind": "response",
-    "payload_len": 61
+    "payload_len": 220
   },
   {
     "name": "resp_entity_create",
     "opcode": "0x01B0",
     "kind": "response",
-    "payload_len": 28
+    "payload_len": 188
   },
   {
     "name": "resp_statement_create",
     "opcode": "0x01C0",
     "kind": "response",
-    "payload_len": 92
+    "payload_len": 252
   },
   {
     "name": "resp_relation_create",
     "opcode": "0x01D0",
     "kind": "response",
-    "payload_len": 30
+    "payload_len": 190
   },
   {
     "name": "resp_schema_upload",
     "opcode": "0x01A0",
     "kind": "response",
-    "payload_len": 95
+    "payload_len": 255
   },
   {
     "name": "resp_materialize_procedural",
     "opcode": "0x01E4",
     "kind": "response",
-    "payload_len": 105
+    "payload_len": 265
   },
   {
     "name": "resp_query_explain",
     "opcode": "0x01E1",
     "kind": "response",
-    "payload_len": 77
+    "payload_len": 237
   },
   {
     "name": "resp_query_trace",
     "opcode": "0x01E2",
     "kind": "response",
-    "payload_len": 77
+    "payload_len": 237
   },
   {
     "name": "resp_entity_get",
     "opcode": "0x01B1",
     "kind": "response",
-    "payload_len": 331
+    "payload_len": 530
   },
   {
     "name": "resp_entity_list",
     "opcode": "0x01B7",
     "kind": "response",
-    "payload_len": 331
+    "payload_len": 491
   },
   {
     "name": "resp_entity_resolve",
     "opcode": "0x01B6",
     "kind": "response",
-    "payload_len": 106
+    "payload_len": 266
   },
   {
     "name": "resp_statement_get",
     "opcode": "0x01C1",
     "kind": "response",
-    "payload_len": 557
+    "payload_len": 725
   },
   {
     "name": "resp_statement_list",
     "opcode": "0x01C6",
     "kind": "response",
-    "payload_len": 567
+    "payload_len": 735
   },
   {
     "name": "resp_relation_list",
     "opcode": "0x01D4",
     "kind": "response",
-    "payload_len": 470
+    "payload_len": 630
   },
   {
     "name": "resp_memory_list",
     "opcode": "0x00A7",
     "kind": "response",
-    "payload_len": 359
+    "payload_len": 519
   },
   {
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 723
+    "payload_len": 864
+  },
+  {
+    "name": "resp_memory_inspect_truncated",
+    "opcode": "0x00A8",
+    "kind": "response",
+    "payload_len": 866
   },
   {
     "name": "resp_graph_fetch",
     "opcode": "0x01E3",
     "kind": "response",
-    "payload_len": 634
+    "payload_len": 794
   },
   {
     "name": "resp_plan",
     "opcode": "0x00A2",
     "kind": "response",
-    "payload_len": 152
+    "payload_len": 311
   },
   {
     "name": "resp_reason",
     "opcode": "0x00A3",
     "kind": "response",
-    "payload_len": 182
+    "payload_len": 341
   },
   {
     "name": "resp_plan_trace",
     "opcode": "0x00A2",
     "kind": "response",
-    "payload_len": 606
+    "payload_len": 765
   },
   {
     "name": "resp_reason_trace",
     "opcode": "0x00A3",
     "kind": "response",
-    "payload_len": 990
+    "payload_len": 1210
   },
   {
     "name": "resp_link",
     "opcode": "0x00A5",
     "kind": "response",
-    "payload_len": 105
+    "payload_len": 264
   },
   {
     "name": "resp_txn_begin",
     "opcode": "0x00C0",
     "kind": "response",
-    "payload_len": 74
+    "payload_len": 233
   },
   {
     "name": "resp_txn_commit",
     "opcode": "0x00C1",
     "kind": "response",
-    "payload_len": 78
+    "payload_len": 237
   },
   {
     "name": "resp_txn_abort",
     "opcode": "0x00C2",
     "kind": "response",
-    "payload_len": 47
+    "payload_len": 206
+  },
+  {
+    "name": "req_entity_type_list",
+    "opcode": "0x0139",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_entity_type_list",
+    "opcode": "0x01B9",
+    "kind": "response",
+    "payload_len": 338
   },
   {
     "name": "req_extractor_list",
     "opcode": "0x0124",
     "kind": "request",
-    "payload_len": 1
+    "payload_len": 2
   },
   {
     "name": "resp_extractor_list",
     "opcode": "0x01A4",
     "kind": "response",
-    "payload_len": 124
+    "payload_len": 284
   },
   {
     "name": "req_space_create",
     "opcode": "0x0070",
     "kind": "request",
-    "payload_len": 42
+    "payload_len": 15
   },
   {
     "name": "resp_space_create",
     "opcode": "0x00F0",
     "kind": "response",
-    "payload_len": 131
+    "payload_len": 287
   },
   {
     "name": "req_space_list",
     "opcode": "0x0071",
     "kind": "request",
-    "payload_len": 9
+    "payload_len": 10
   },
   {
     "name": "resp_space_list",
     "opcode": "0x00F1",
     "kind": "response",
-    "payload_len": 154
+    "payload_len": 310
   },
   {
     "name": "req_space_delete",
     "opcode": "0x0072",
     "kind": "request",
-    "payload_len": 29
+    "payload_len": 2
   },
   {
     "name": "resp_space_delete",
     "opcode": "0x00F2",
     "kind": "response",
-    "payload_len": 60
+    "payload_len": 216
+  },
+  {
+    "name": "req_space_state",
+    "opcode": "0x007D",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_space_state",
+    "opcode": "0x00FD",
+    "kind": "response",
+    "payload_len": 288
+  },
+  {
+    "name": "resp_space_state_bytes",
+    "opcode": "0x00FD",
+    "kind": "response",
+    "payload_len": 289
+  },
+  {
+    "name": "req_receipt_lookup",
+    "opcode": "0x007E",
+    "kind": "request",
+    "payload_len": 39
+  },
+  {
+    "name": "req_receipt_lookup_by_request_id",
+    "opcode": "0x007E",
+    "kind": "request",
+    "payload_len": 41
+  },
+  {
+    "name": "resp_receipt_lookup_found",
+    "opcode": "0x00FE",
+    "kind": "response",
+    "payload_len": 269
+  },
+  {
+    "name": "resp_receipt_lookup_in_flight",
+    "opcode": "0x00FE",
+    "kind": "response",
+    "payload_len": 176
+  },
+  {
+    "name": "resp_receipt_lookup_not_found",
+    "opcode": "0x00FE",
+    "kind": "response",
+    "payload_len": 176
   },
   {
     "name": "req_session_create",
     "opcode": "0x0073",
     "kind": "request",
-    "payload_len": 61
+    "payload_len": 34
   },
   {
     "name": "resp_session_create",
     "opcode": "0x00F3",
     "kind": "response",
-    "payload_len": 125
+    "payload_len": 284
   },
   {
     "name": "req_session_list",
     "opcode": "0x0074",
     "kind": "request",
-    "payload_len": 9
+    "payload_len": 10
   },
   {
     "name": "resp_session_list",
     "opcode": "0x00F4",
     "kind": "response",
-    "payload_len": 147
+    "payload_len": 306
   },
   {
     "name": "req_session_delete",
     "opcode": "0x0075",
     "kind": "request",
-    "payload_len": 47
+    "payload_len": 20
   },
   {
     "name": "resp_session_delete",
     "opcode": "0x00F5",
     "kind": "response",
-    "payload_len": 68
+    "payload_len": 227
+  },
+  {
+    "name": "req_llm_credential_put",
+    "opcode": "0x0076",
+    "kind": "request",
+    "payload_len": 121
+  },
+  {
+    "name": "resp_llm_credential_put",
+    "opcode": "0x00F6",
+    "kind": "response",
+    "payload_len": 309
+  },
+  {
+    "name": "req_llm_credential_get",
+    "opcode": "0x0077",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_llm_credential_get",
+    "opcode": "0x00F7",
+    "kind": "response",
+    "payload_len": 322
+  },
+  {
+    "name": "resp_llm_credential_get_absent",
+    "opcode": "0x00F7",
+    "kind": "response",
+    "payload_len": 172
+  },
+  {
+    "name": "req_llm_credential_delete",
+    "opcode": "0x0078",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_llm_credential_delete",
+    "opcode": "0x00F8",
+    "kind": "response",
+    "payload_len": 169
+  },
+  {
+    "name": "req_llm_credential_verify",
+    "opcode": "0x0079",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_llm_credential_verify",
+    "opcode": "0x00F9",
+    "kind": "response",
+    "payload_len": 259
+  },
+  {
+    "name": "req_embed_credential_put",
+    "opcode": "0x007A",
+    "kind": "request",
+    "payload_len": 47
+  },
+  {
+    "name": "resp_embed_credential_put",
+    "opcode": "0x00FA",
+    "kind": "response",
+    "payload_len": 337
+  },
+  {
+    "name": "req_embed_credential_get",
+    "opcode": "0x007B",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_embed_credential_get",
+    "opcode": "0x00FB",
+    "kind": "response",
+    "payload_len": 341
+  },
+  {
+    "name": "resp_embed_credential_get_absent",
+    "opcode": "0x00FB",
+    "kind": "response",
+    "payload_len": 172
+  },
+  {
+    "name": "req_embed_credential_delete",
+    "opcode": "0x007C",
+    "kind": "request",
+    "payload_len": 2
+  },
+  {
+    "name": "resp_embed_credential_delete",
+    "opcode": "0x00FC",
+    "kind": "response",
+    "payload_len": 169
+  },
+  {
+    "name": "req_admin_list_merge_proposals",
+    "opcode": "0x0170",
+    "kind": "request",
+    "payload_len": 10
+  },
+  {
+    "name": "resp_admin_list_merge_proposals",
+    "opcode": "0x01F0",
+    "kind": "response",
+    "payload_len": 694
+  },
+  {
+    "name": "req_admin_approve_merge",
+    "opcode": "0x0171",
+    "kind": "request",
+    "payload_len": 31
+  },
+  {
+    "name": "resp_admin_approve_merge",
+    "opcode": "0x01F1",
+    "kind": "response",
+    "payload_len": 216
+  },
+  {
+    "name": "req_admin_reject_merge",
+    "opcode": "0x0172",
+    "kind": "request",
+    "payload_len": 31
+  },
+  {
+    "name": "resp_admin_reject_merge",
+    "opcode": "0x01F2",
+    "kind": "response",
+    "payload_len": 190
+  },
+  {
+    "name": "req_admin_list_pending_contradictions",
+    "opcode": "0x0178",
+    "kind": "request",
+    "payload_len": 9
+  },
+  {
+    "name": "resp_admin_list_pending_contradictions",
+    "opcode": "0x01F8",
+    "kind": "response",
+    "payload_len": 529
   },
   {
     "name": "resp_get_capabilities",
     "opcode": "0x00B2",
     "kind": "response",
-    "payload_len": 116
+    "payload_len": 275
   },
   {
     "name": "resp_subscribe_event",
     "opcode": "0x00B0",
     "kind": "response",
     "payload_len": 193
+  },
+  {
+    "name": "resp_subscribe_event_stage",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 346
   },
   {
     "name": "resp_pong",
@@ -447,61 +675,79 @@
     "name": "resp_error_protocol",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 113
+    "payload_len": 283
   },
   {
     "name": "resp_error_authentication",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
   },
   {
     "name": "resp_error_authorization",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
   },
   {
     "name": "resp_error_validation",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
   },
   {
     "name": "resp_error_not_found",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
   },
   {
     "name": "resp_error_conflict",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
   },
   {
     "name": "resp_error_resource_exhausted",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
   },
   {
     "name": "resp_error_internal",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 284
   },
   {
     "name": "resp_error_unavailable",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 114
+    "payload_len": 285
+  },
+  {
+    "name": "resp_error_operator_intervention",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 284
+  },
+  {
+    "name": "resp_error_space_required",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 248
+  },
+  {
+    "name": "resp_error_exact_space_unsupported",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 263
   },
   {
     "name": "resp_error_act_as_denied",
     "opcode": "0x00FF",
     "kind": "response",
-    "payload_len": 85
+    "payload_len": 256
   },
   {
     "name": "frame_hello",
@@ -519,367 +765,409 @@
     "name": "frame_encode",
     "opcode": "0x0020",
     "kind": "frame",
-    "payload_len": 134
+    "payload_len": 255
   },
   {
     "name": "frame_encode_vector_direct",
     "opcode": "0x002A",
     "kind": "frame",
-    "payload_len": 192
+    "payload_len": 165
   },
   {
     "name": "frame_error",
     "opcode": "0x00FF",
     "kind": "frame",
-    "payload_len": 103
+    "payload_len": 274
   },
   {
     "name": "frame_recall_eos",
     "opcode": "0x00A1",
     "kind": "frame",
-    "payload_len": 109
+    "payload_len": 324
   },
   {
     "name": "req_entity_get",
     "opcode": "0x0131",
     "kind": "request",
-    "payload_len": 87
+    "payload_len": 85
   },
   {
     "name": "req_entity_update",
     "opcode": "0x0132",
     "kind": "request",
-    "payload_len": 233
+    "payload_len": 206
   },
   {
     "name": "req_entity_rename",
     "opcode": "0x0133",
     "kind": "request",
-    "payload_len": 107
+    "payload_len": 80
   },
   {
     "name": "req_entity_merge",
     "opcode": "0x0134",
     "kind": "request",
-    "payload_len": 144
+    "payload_len": 117
   },
   {
     "name": "req_entity_unmerge",
     "opcode": "0x0135",
     "kind": "request",
-    "payload_len": 60
+    "payload_len": 33
   },
   {
     "name": "req_entity_resolve",
     "opcode": "0x0136",
     "kind": "request",
-    "payload_len": 213
+    "payload_len": 183
   },
   {
     "name": "req_entity_list",
     "opcode": "0x0137",
     "kind": "request",
-    "payload_len": 201
+    "payload_len": 199
   },
   {
     "name": "req_entity_tombstone",
     "opcode": "0x0138",
     "kind": "request",
-    "payload_len": 117
+    "payload_len": 90
   },
   {
     "name": "resp_entity_update",
     "opcode": "0x01B2",
     "kind": "response",
-    "payload_len": 390
+    "payload_len": 550
   },
   {
     "name": "resp_entity_rename",
     "opcode": "0x01B3",
     "kind": "response",
-    "payload_len": 411
+    "payload_len": 571
   },
   {
     "name": "resp_entity_merge",
     "opcode": "0x01B4",
     "kind": "response",
-    "payload_len": 53
+    "payload_len": 213
   },
   {
     "name": "resp_entity_unmerge",
     "opcode": "0x01B5",
     "kind": "response",
-    "payload_len": 37
+    "payload_len": 197
   },
   {
     "name": "resp_entity_tombstone",
     "opcode": "0x01B8",
     "kind": "response",
-    "payload_len": 36
+    "payload_len": 196
   },
   {
     "name": "resp_entity_get_merged",
     "opcode": "0x01B1",
     "kind": "response",
-    "payload_len": 329
+    "payload_len": 511
   },
   {
     "name": "req_relation_get",
     "opcode": "0x0151",
     "kind": "request",
-    "payload_len": 110
+    "payload_len": 108
   },
   {
     "name": "req_relation_supersede",
     "opcode": "0x0152",
     "kind": "request",
-    "payload_len": 476
+    "payload_len": 418
   },
   {
     "name": "req_relation_tombstone",
     "opcode": "0x0153",
     "kind": "request",
-    "payload_len": 107
+    "payload_len": 96
   },
   {
     "name": "req_relation_list_from",
     "opcode": "0x0154",
     "kind": "request",
-    "payload_len": 258
+    "payload_len": 256
   },
   {
     "name": "req_relation_list_to",
     "opcode": "0x0155",
     "kind": "request",
-    "payload_len": 257
+    "payload_len": 255
   },
   {
     "name": "req_relation_traverse",
     "opcode": "0x0156",
     "kind": "request",
-    "payload_len": 244
+    "payload_len": 214
   },
   {
     "name": "resp_relation_get",
     "opcode": "0x01D1",
     "kind": "response",
-    "payload_len": 536
+    "payload_len": 678
   },
   {
     "name": "resp_relation_supersede",
     "opcode": "0x01D2",
     "kind": "response",
-    "payload_len": 43
+    "payload_len": 203
   },
   {
     "name": "resp_relation_tombstone",
     "opcode": "0x01D3",
     "kind": "response",
-    "payload_len": 36
+    "payload_len": 196
   },
   {
     "name": "resp_relation_list_to",
     "opcode": "0x01D5",
     "kind": "response",
-    "payload_len": 1031
+    "payload_len": 1173
   },
   {
     "name": "resp_relation_traverse",
     "opcode": "0x01D6",
     "kind": "response",
-    "payload_len": 386
+    "payload_len": 546
   },
   {
     "name": "req_statement_get",
     "opcode": "0x0141",
     "kind": "request",
-    "payload_len": 111
+    "payload_len": 109
   },
   {
     "name": "req_statement_supersede",
     "opcode": "0x0142",
     "kind": "request",
-    "payload_len": 458
+    "payload_len": 400
   },
   {
     "name": "req_statement_tombstone",
     "opcode": "0x0143",
     "kind": "request",
-    "payload_len": 127
+    "payload_len": 100
   },
   {
     "name": "req_statement_retract",
     "opcode": "0x0144",
     "kind": "request",
-    "payload_len": 137
+    "payload_len": 110
+  },
+  {
+    "name": "req_statement_resolve_conflict",
+    "opcode": "0x0147",
+    "kind": "request",
+    "payload_len": 108
+  },
+  {
+    "name": "req_statement_void",
+    "opcode": "0x0148",
+    "kind": "request",
+    "payload_len": 104
+  },
+  {
+    "name": "req_statement_retier",
+    "opcode": "0x0149",
+    "kind": "request",
+    "payload_len": 96
   },
   {
     "name": "req_statement_history",
     "opcode": "0x0145",
     "kind": "request",
-    "payload_len": 64
+    "payload_len": 65
   },
   {
     "name": "req_statement_list",
     "opcode": "0x0146",
     "kind": "request",
-    "payload_len": 264
+    "payload_len": 262
   },
   {
     "name": "resp_statement_supersede",
     "opcode": "0x01C2",
     "kind": "response",
-    "payload_len": 72
+    "payload_len": 232
   },
   {
     "name": "resp_statement_tombstone",
     "opcode": "0x01C3",
     "kind": "response",
-    "payload_len": 36
+    "payload_len": 196
   },
   {
     "name": "resp_statement_retract",
     "opcode": "0x01C4",
     "kind": "response",
-    "payload_len": 67
+    "payload_len": 227
+  },
+  {
+    "name": "resp_statement_resolve_conflict",
+    "opcode": "0x01C7",
+    "kind": "response",
+    "payload_len": 211
+  },
+  {
+    "name": "resp_statement_void",
+    "opcode": "0x01C8",
+    "kind": "response",
+    "payload_len": 216
+  },
+  {
+    "name": "resp_statement_retier",
+    "opcode": "0x01C9",
+    "kind": "response",
+    "payload_len": 208
   },
   {
     "name": "resp_statement_history",
     "opcode": "0x01C5",
     "kind": "response",
-    "payload_len": 1747
+    "payload_len": 1913
   },
   {
     "name": "req_schema_get",
     "opcode": "0x0121",
     "kind": "request",
-    "payload_len": 24
+    "payload_len": 25
   },
   {
     "name": "req_schema_list",
     "opcode": "0x0122",
     "kind": "request",
-    "payload_len": 37
+    "payload_len": 38
   },
   {
     "name": "req_schema_validate",
     "opcode": "0x0123",
     "kind": "request",
-    "payload_len": 88
+    "payload_len": 96
   },
   {
     "name": "req_schema_replace",
     "opcode": "0x0127",
     "kind": "request",
-    "payload_len": 148
+    "payload_len": 128
   },
   {
     "name": "req_schema_drop",
     "opcode": "0x0125",
     "kind": "request",
-    "payload_len": 83
+    "payload_len": 63
   },
   {
     "name": "req_schema_get_act_as",
     "opcode": "0x0121",
     "kind": "request",
-    "payload_len": 75
+    "payload_len": 73
   },
   {
     "name": "req_schema_list_act_as",
     "opcode": "0x0122",
     "kind": "request",
-    "payload_len": 88
+    "payload_len": 86
   },
   {
     "name": "req_schema_validate_act_as",
     "opcode": "0x0123",
     "kind": "request",
-    "payload_len": 139
+    "payload_len": 144
   },
   {
     "name": "req_schema_upload_act_as_grant",
     "opcode": "0x0120",
     "kind": "request",
-    "payload_len": 170
+    "payload_len": 147
+  },
+  {
+    "name": "req_schema_upload_space_scope",
+    "opcode": "0x0120",
+    "kind": "request",
+    "payload_len": 147
   },
   {
     "name": "req_schema_replace_act_as_grant",
     "opcode": "0x0127",
     "kind": "request",
-    "payload_len": 207
+    "payload_len": 184
   },
   {
     "name": "req_schema_drop_act_as_grant",
     "opcode": "0x0125",
     "kind": "request",
-    "payload_len": 142
+    "payload_len": 119
   },
   {
     "name": "resp_schema_get",
     "opcode": "0x01A1",
     "kind": "response",
-    "payload_len": 262
+    "payload_len": 318
   },
   {
     "name": "resp_schema_list",
     "opcode": "0x01A2",
     "kind": "response",
-    "payload_len": 228
+    "payload_len": 388
   },
   {
     "name": "resp_schema_validate",
     "opcode": "0x01A3",
     "kind": "response",
-    "payload_len": 176
+    "payload_len": 336
   },
   {
     "name": "resp_schema_replace",
     "opcode": "0x01A7",
     "kind": "response",
-    "payload_len": 65
+    "payload_len": 225
   },
   {
     "name": "resp_schema_drop",
     "opcode": "0x01A5",
     "kind": "response",
-    "payload_len": 103
+    "payload_len": 263
   },
   {
     "name": "req_txn_begin",
     "opcode": "0x0040",
     "kind": "request",
-    "payload_len": 43
+    "payload_len": 44
   },
   {
     "name": "req_txn_commit",
     "opcode": "0x0041",
     "kind": "request",
-    "payload_len": 25
+    "payload_len": 26
   },
   {
     "name": "req_txn_abort",
     "opcode": "0x0042",
     "kind": "request",
-    "payload_len": 25
+    "payload_len": 26
   },
   {
     "name": "req_subscribe",
     "opcode": "0x0030",
     "kind": "request",
-    "payload_len": 276
+    "payload_len": 274
   },
   {
     "name": "req_unsubscribe",
     "opcode": "0x0031",
     "kind": "request",
-    "payload_len": 19
+    "payload_len": 20
   },
   {
     "name": "resp_unsubscribe",
     "opcode": "0x00B1",
     "kind": "response",
-    "payload_len": 32
+    "payload_len": 191
   },
   {
     "name": "req_ping",
@@ -909,37 +1197,37 @@
     "name": "req_get_capabilities",
     "opcode": "0x0032",
     "kind": "request",
-    "payload_len": 1
+    "payload_len": 2
   },
   {
     "name": "req_get_capabilities_act_as",
     "opcode": "0x0032",
     "kind": "request",
-    "payload_len": 60
+    "payload_len": 58
   },
   {
     "name": "req_link",
     "opcode": "0x0025",
     "kind": "request",
-    "payload_len": 166
+    "payload_len": 136
   },
   {
     "name": "req_unlink",
     "opcode": "0x0026",
     "kind": "request",
-    "payload_len": 156
+    "payload_len": 126
   },
   {
     "name": "resp_unlink",
     "opcode": "0x00A6",
     "kind": "response",
-    "payload_len": 54
+    "payload_len": 213
   },
   {
     "name": "resp_encode_vector_direct",
     "opcode": "0x00AA",
     "kind": "response",
-    "payload_len": 245
+    "payload_len": 404
   },
   {
     "name": "resp_cancel_stream_ack",

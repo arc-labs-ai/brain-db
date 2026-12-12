@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Idempotency cleanup worker integration tests.
 //!
 //! Guards TTL expiry of the request-idempotency table: entries past the
@@ -7,16 +6,15 @@
 //! large backlog is fully swept, plus the no-op / batch-size-zero edges
 //! and the processed-count metric the scheduler consumes.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{
     IdempotencyCleanupWorker, Worker, WorkerConfig, WorkerContext, WorkerKind, WorkerScheduler,
 };
@@ -30,11 +28,14 @@ const HOUR_NS: u64 = 60 * 60 * 1_000_000_000;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -42,25 +43,27 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
+    // An idempotency key is per-shard replay state, not a tenant row, and
+    // this is the one worker in the crate that sweeps `stores.shared()` and
+    // never a namespace store. Seeding a tenant store here leaves the sweep
+    // nothing to find.
+    let metadata = fx.shard.clone();
+    let executor = fx.executor;
+
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -104,7 +107,7 @@ fn count_entries(metadata: &SharedMetadataDb) -> usize {
 
 async fn run_one(
     worker: &IdempotencyCleanupWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -240,7 +243,7 @@ fn cycle_processed_count_feeds_metrics() {
         let mut sched = WorkerScheduler::new();
         sched
             .register(
-                Arc::new(IdempotencyCleanupWorker::new().with_config(cfg)),
+                Rc::new(IdempotencyCleanupWorker::new().with_config(cfg)),
                 fix.ctx,
             )
             .unwrap();

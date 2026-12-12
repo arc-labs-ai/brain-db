@@ -2,30 +2,38 @@
 //!
 //! Plugin surface for the Brain write pipeline.
 //!
-//! Three plugin kinds, each anchored on the shared lifecycle trait
+//! **Nothing in the workspace depends on this crate.** No shard builds a
+//! [`PluginRegistry`], no plugin ships, and the
+//! `brain_extractors::enricher_hook::EnricherHook` seam this registry
+//! implements is invoked only from that module's own tests. Every
+//! sentence below about "the pipeline" or "the host" describes the
+//! contract an implementor would get once a shard wires the registry in,
+//! not a path a write currently takes.
+//!
+//! Two plugin kinds, each anchored on the shared lifecycle trait
 //! [`RecallPlugin`]:
 //!
 //! - [`EnricherPlugin`] — mutate candidate items between extraction
 //!   and persistence. Adds, mutates, or drops [`brain_extractors::framework::item::ExtractedItem`]s.
-//! - [`ConnectorPlugin`] — pull raw memories from external sources
-//!   (Drive / GitHub / Slack — none shipped in v1, just the trait).
+//! - [`ConnectorPlugin`] — pull raw memories from external sources. No
+//!   connector implementation exists, and nothing polls one.
 //!
-//! Plugins run on the writer's executor only and must be sync — they
-//! MUST NOT spawn threads, await on tokio futures, or perform
-//! synchronous IO that exceeds a few microseconds. Doing so will stall
-//! the shard's Glommio executor. Use plugin-side caches and pre-built
-//! indexes for any non-trivial work.
+//! Plugins must be sync: they would run on the writer's Glommio
+//! executor, so they MUST NOT spawn threads, await on tokio futures, or
+//! perform synchronous IO that exceeds a few microseconds. Use
+//! plugin-side caches and pre-built indexes for any non-trivial work.
 //!
 //! Plugins are registered at compile time via
 //! [`PluginRegistry::register_enricher`] / [`PluginRegistry::register_connector`].
-//! Dynamic loading is intentionally not supported in v1.
+//! Dynamic loading is not supported.
 //!
 //! # Failure isolation
 //!
-//! Every plugin call is wrapped in `std::panic::catch_unwind`. Errors
-//! and panics are logged via `tracing::warn!` and translated into
-//! [`PluginError::Failed`] / [`PluginError::Panicked`]; the host
-//! pipeline continues with the un-enriched items (fail-open).
+//! Every plugin call this registry makes is wrapped in
+//! `std::panic::catch_unwind`. Errors and panics are logged via
+//! `tracing::warn!` and translated into [`PluginError::Failed`] /
+//! [`PluginError::Panicked`]; the registry returns the items as they
+//! stand and reports the failure in its outcome row (fail-open).
 //!
 //! # Example
 //!

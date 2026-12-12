@@ -10,17 +10,19 @@
 //! (or small-N-phase) write. `TXN_COMMIT` buffers phases across many
 //! wire calls and submits them as one [`Write`].
 //!
-//! Inside this module the layers ("substrate" vs "typed-graph") that
-//! used to scatter writes across three code paths do not exist. There
-//! is a write, with phases, going through one writer queue.
+//! This model draws no line between "substrate" and "typed-graph"
+//! writes: there is a write, with phases, going through one writer
+//! queue.
 
 pub mod id;
 pub mod phase;
+mod space_encode;
 pub mod transaction;
 
 pub use id::{AllocatedId, IdKind, WriteId};
 pub use phase::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
-    SupersedeTarget, TombstoneTarget,
+    SupersedeTarget, TombstoneTarget, WritePhase,
 };
+pub use space_encode::{SpaceEncodeIntent, SpaceEncodeIntentError, SpaceEncodeRequestKey};
 pub use transaction::{PendingStage, Write, WriteAck};

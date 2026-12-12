@@ -10,32 +10,34 @@
   "panels": [
     {
       "id": 1,
-      "title": "Request Rate by Shard",
+      "title": "RECALL and ENCODE Request Rate by Shard",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (rate(brain_request_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "sum by (instance, shard, op) (rate(brain_requests_total{op=~\"recall|encode\",shard!=\"none\"}[5m]))", "legendFormat": "{{instance}} · shard {{shard}} · {{op}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
     },
     {
       "id": 2,
-      "title": "p99 Latency by Shard (ms)",
+      "title": "RECALL p99 Latency by Shard",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "histogram_quantile(0.99, sum by (shard, le) (rate(brain_request_duration_ms_bucket[5m])))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_operation_duration_seconds_bucket{op=\"recall\",shard!=\"none\"}[5m]))) * 1000", "legendFormat": "{{instance}} · shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
     },
     {
       "id": 3,
-      "title": "In-flight Requests by Shard",
+      "title": "Extraction Queue Depth by Shard",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (brain_request_active)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (shard) (brain_extraction_queue_depth)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -45,28 +47,19 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (brain_hnsw_node_count)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (shard) (brain_hnsw_node_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
       "id": 5,
-      "title": "Error Rate by Shard",
+      "title": "Failed RECALL and ENCODE Requests by Shard",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (rate(brain_request_total{status=\"error\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
-    },
-    {
-      "id": 6,
-      "title": "Frame Recv Rate by Shard",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "sum by (shard) (rate(brain_frame_recv_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "sum by (instance, shard, op) (rate(brain_requests_total{op=~\"recall|encode\",shard!=\"none\",outcome=\"failed\"}[5m]))", "legendFormat": "{{instance}} · shard {{shard}} · {{op}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
     }
   ]
 }

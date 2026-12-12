@@ -23,13 +23,12 @@ pub struct SubscriptionFilter {
     pub session_filter: Option<Vec<WireSessionId>>,
     pub kinds: Option<Vec<MemoryKindWire>>,
     pub similar_to: Option<SimilarityFilter>,
-    /// Subset of space ids whose events the subscriber wants. `None`
-    /// or empty = all spaces (server-wide / shard-wide). The single
-    /// most useful filter on a multi-tenant shard — without it, a
-    /// subscriber sees every other space's events that happen to
-    /// route to the same shard. Server-side matching is a
-    /// `HashSet::contains` per event.
-    #[serde(with = "crate::codec::cbor::opt_vec_byte_array16")]
+    /// The space whose events the subscriber wants, named by its resolved
+    /// id. The server accepts only the caller's effective space (the
+    /// `act_as` target when the subscription carries one) and refuses
+    /// `None`, an empty list, or any other id: a shard is multi-tenant, so
+    /// an unfiltered feed would carry other tenants' events.
+    #[serde(with = "crate::cbor::opt_vec_byte_array16")]
     pub spaces: Option<Vec<WireUuid>>,
     /// Subset of memory ids whose events the subscriber wants. `None`
     /// or empty = all memories. Lets a client scope a subscription to
@@ -121,11 +120,11 @@ pub struct EdgeEventPayload {
     pub weight: f32,
     /// `Some(_)` for typed-relation events — the per-relation
     /// disambiguator id. `None` for memory-graph / mentions edges.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub relation_id: Option<WireUuid>,
     /// Only populated for `EdgeSuperseded` — the prior relation that
     /// got replaced.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub superseded_relation_id: Option<WireUuid>,
     /// Origin discriminator copied from
     /// `brain_metadata::tables::edge::origin::*`:
@@ -219,7 +218,8 @@ pub struct EntityUpdatedEvent {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
+    /// `None` when the entity renders unnamed.
+    pub canonical_name: Option<String>,
     pub embedding_version_changed: bool,
 }
 
@@ -227,8 +227,10 @@ pub struct EntityUpdatedEvent {
 pub struct EntityRenamedEvent {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
-    pub old_canonical_name: String,
-    pub new_canonical_name: String,
+    /// The name a read rendered before and after the rename; `None` where
+    /// the entity rendered unnamed.
+    pub old_canonical_name: Option<String>,
+    pub new_canonical_name: Option<String>,
     pub old_moved_to_alias: bool,
 }
 
@@ -346,7 +348,7 @@ pub struct SchemaUpdatedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+    use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 
     fn uuid(seed: u8) -> WireUuid {
         let mut u = [0u8; 16];

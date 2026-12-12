@@ -15,8 +15,7 @@
 //!    `(memory_id, space_id, session_id, created_at_unix_nanos)`
 //!    into a per-shard `flume::Sender` after redb commit. Non-blocking;
 //!    full channel drops with a counter bump.
-//! 2. The worker drains the receiver in bounded batches every
-//!    `interval_ms`. For each enqueue it walks
+//! 2. The worker drains the receiver in bounded batches when work arrives. For each enqueue it walks
 //!    `MEMORIES_BY_SPACE_TIMELINE_TABLE` backwards from the new
 //!    memory's timestamp to find the predecessor in the same space +
 //!    context, computes a linear-decay weight from the gap, and writes
@@ -37,13 +36,16 @@
 //! - Backfilling existing memories. Migration is for the timeline
 //!   index itself; this worker only writes from live enqueues.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SpaceId};
+use brain_core::{
+    EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, SessionId, SpaceId,
+};
 use brain_metadata::tables::edge::{derived_by, origin, zero_disambiguator, EdgeKey};
 use brain_metadata::tables::memory::{
     space_timeline_prefix_space, space_timeline_prefix_space_time,
@@ -56,10 +58,9 @@ use brain_ops::{
 use brain_protocol::shared::enums::{
     EventType, StageKind, StageOutcome, StagePayload, StageTemporalEdgePayload,
 };
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
 use tracing::{trace, warn};
 
+use super::{load_memory_scope, Scope};
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
@@ -150,7 +151,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
 pub struct TemporalEdgeWorker {
     config: WorkerConfig,
     knobs: TemporalEdgeKnobs,
-    queue: flume::Receiver<TemporalEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<TemporalEdgeEnqueue>,
     metrics: Arc<TemporalEdgeMetrics>,
 }
 
@@ -160,7 +161,7 @@ impl TemporalEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::TemporalEdge),
             knobs: TemporalEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(TemporalEdgeMetrics::new()),
         }
     }
@@ -204,6 +205,18 @@ impl Worker for TemporalEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -246,26 +259,8 @@ async fn do_temporal_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval). The queue's wake fires on every writer
-        // enqueue, so the encode→edge derivation path has no
-        // per-interval latency floor. Subsequent iterations drain
-        // without blocking so a burst batches into one cycle.
-        let item = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(item) = worker.queue.pop() else {
+            break;
         };
         let (new_memory_id, space_id, session_id, new_ts, new_vector) = item;
         processed += 1;
@@ -397,10 +392,22 @@ async fn do_temporal_edge_cycle(
         // Memory endpoint whose row is not in `write.space_id`, so stamping
         // `SpaceId::default()` here silently discarded every FollowedBy
         // edge for real (non-default-space) tenants.
-        let mut by_space: HashMap<SpaceId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
+        //
+        // The namespace is the other half of that same scope key, and the
+        // enqueue payload does not carry it, so it is read from the source
+        // memory's own row. A write that names no namespace is stamped with
+        // the system one and becomes unreachable to the tenant that owns
+        // the memories the edge was derived from.
+        let mut by_space: HashMap<Scope, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
+        let mut scope_cache: HashMap<MemoryId, Option<Scope>> = HashMap::new();
         for link in &to_link {
-            let space = source_spaces.get(&link.1).copied().unwrap_or_default();
-            by_space.entry(space).or_default().push(*link);
+            let Some(scope) = *scope_cache
+                .entry(link.1)
+                .or_insert_with(|| load_memory_scope(ctx, link.1))
+            else {
+                continue;
+            };
+            by_space.entry(scope).or_default().push(*link);
         }
         let real_writer = ctx
             .ops
@@ -411,7 +418,10 @@ async fn do_temporal_edge_cycle(
             .ok_or_else(|| {
                 WorkerError::Ops("temporal_edge: unified path requires RealWriterHandle".into())
             })?;
-        for (space, links) in by_space {
+        for (scope, links) in by_space {
+            let (namespace_id, space_id_bytes) = scope;
+            let space = SpaceId::from(space_id_bytes);
+            let namespace = NamespaceId::from(namespace_id);
             let phases: Vec<Phase> = links
                 .iter()
                 .map(|(from, to, weight)| Phase::Link {
@@ -426,8 +436,9 @@ async fn do_temporal_edge_cycle(
                 })
                 .collect();
             let request_hash = hash_temporal_batch(&links);
-            let write =
-                Write::from_phases(WriteId::new(), space, phases).with_request_hash(request_hash);
+            let write = Write::from_phases(WriteId::new(), space, phases)
+                .with_namespace(namespace)
+                .with_request_hash(request_hash);
             real_writer
                 .submit(write)
                 .await
@@ -439,14 +450,12 @@ async fn do_temporal_edge_cycle(
     // Merge the real per-edge detail (predecessor memory id + real decay
     // weight, not just the count) into the successor's durable
     // write-artifact bundle, so `MEMORY_INSPECT` can show it later —
-    // mirroring `extractor`'s `merge_graph_from_committed` and `hype`'s
-    // `merge_hype_questions`. Keyed by successor (`new_memory_id`, the
+    // mirroring `extractor`'s `merge_graph_from_committed`. Keyed by successor (`new_memory_id`, the
     // second tuple element) to match `per_source_edges`'s / the
     // `StageCompleted` publish's grouping below. Best-effort: a merge
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.
     if written > 0 {
-        let metadata = ctx.ops.executor.metadata.as_ref();
         let mut by_successor: HashMap<MemoryId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
         for (prev_id, new_memory_id, weight) in &to_link {
             by_successor.entry(*new_memory_id).or_default().push((
@@ -456,16 +465,25 @@ async fn do_temporal_edge_cycle(
             ));
         }
         for (successor, links) in by_successor {
-            if let Err(e) = brain_ops::memory_artifact::merge_edge_links(
-                metadata,
-                successor,
-                "followed_by",
-                &links,
-            ) {
+            let merged = ctx
+                .ops
+                .executor
+                .stores
+                .sweep_targets()
+                .into_iter()
+                .any(|store| {
+                    brain_ops::memory_artifact::merge_edge_links(
+                        &store,
+                        successor,
+                        "followed_by",
+                        &links,
+                    )
+                    .is_ok()
+                });
+            if !merged {
                 warn!(
                     target: "brain_workers::temporal_edge",
                     memory_id = ?successor,
-                    error = %e,
                     "artifact edge merge failed (durable edges are committed; bundle detail deferred)",
                 );
             }
@@ -557,9 +575,32 @@ fn lookup_predecessor(
     new_memory_id: MemoryId,
     cross_session: bool,
 ) -> PredecessorOutcome {
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let outcome = lookup_predecessor_in_store(
+            &store,
+            space_id,
+            session_id,
+            new_ts,
+            new_memory_id,
+            cross_session,
+        );
+        if matches!(&outcome, PredecessorOutcome::Found(_, _)) {
+            return outcome;
+        }
+    }
+    PredecessorOutcome::Skip(TemporalSkipReason::NoPrev)
+}
+
+fn lookup_predecessor_in_store(
+    db: &brain_metadata::MetadataDb,
+    space_id: SpaceId,
+    session_id: SessionId,
+    new_ts: u64,
+    new_memory_id: MemoryId,
+    cross_session: bool,
+) -> PredecessorOutcome {
     use brain_metadata::tables::memory::flags as memory_flags;
 
-    let db = ctx.ops.executor.metadata.as_ref();
     let rtxn = match db.read_txn() {
         Ok(t) => t,
         Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
@@ -579,7 +620,8 @@ fn lookup_predecessor(
             Ok(t) => t,
             Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
         };
-        match memories_t.get(&new_memory_id.to_be_bytes()) {
+        let row = memories_t.get(&new_memory_id.to_be_bytes());
+        match row {
             Ok(Some(g)) => g.value().namespace_id,
             _ => brain_core::NamespaceId::SYSTEM.raw(),
         }
@@ -596,7 +638,7 @@ fn lookup_predecessor(
 
     let lower_slice = lower.as_slice();
     let upper_slice = upper_24.as_slice();
-    let iter = match timeline_t.range::<&[u8]>(lower_slice..upper_slice) {
+    let iter = match timeline_t.range(lower_slice..upper_slice) {
         Ok(it) => it,
         Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
     };

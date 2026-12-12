@@ -1,341 +1,252 @@
-//! Delegated (`act_as`) capabilities + schema ops.
-//!
-//! The shared-pool gateway authenticates ONE service principal and runs each
-//! tenant's op under a per-request `act_as`. The server materializes the
-//! effective caller (`RequestScope::to_effective_caller`): namespace/space of
-//! the tenant, permissions `STANDARD_SPACE | (grant & delegator & DELEGABLE)`.
-//! This file drives the real `dispatch` → handler path with exactly those
-//! effective callers on ONE shard's metadata and proves:
-//!
-//!   - schema GET / VALIDATE / UPLOAD / REPLACE bind to the effective
-//!     (tenant) namespace, and a delegated caller cannot read or write another
-//!     tenant's schema;
-//!   - without a grant a delegated caller keeps the historical
-//!     `STANDARD_SPACE` rights (reads + validate only — no UPLOAD / REPLACE);
-//!     with `SCHEMA_UPLOAD` / `ADMIN` granted it may upload / replace;
-//!   - `GET_CAPABILITIES.schema_namespaces` lists only the caller's own
-//!     namespace — never the roster of tenants on the shard.
-//!
-//! The wire-level gate (R1/R2 + the grant-bound check) and the effective
-//! caller's permission arithmetic are covered in brain-server
-//! (`network::auth` unit tests and `tests/act_as_isolation.rs`).
+//! Schema authorization for effective delegated callers.
 
 #![cfg(target_os = "linux")]
 
+#[allow(dead_code)]
+#[path = "support/published_space.rs"]
+mod published_space;
+
 use std::sync::Arc;
 
-use brain_core::SpaceId;
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits;
-use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpError, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::{GetCapabilitiesRequest, ResponseBody};
+use brain_ops::{dispatch, NativeRoute, NativeSpaceRead, OpError, OwnerRequest, RequestCaller};
+use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::{
-    ActAs, SchemaGetRequest, SchemaReplaceRequest, SchemaUploadRequest, SchemaValidateRequest,
+    ActAs, ExtractorListRequest, SchemaDropRequest, SchemaGetRequest, SchemaReplaceRequest,
+    SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
 };
+use published_space::{PublishedSpace, NAMESPACE_NAME};
 
 struct NopDispatcher;
 
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
     }
 }
 
-const ACME_V1: &str =
-    "namespace acme\ndefine predicate prefers { kind: Preference object: Value<text> }\n";
-const ACME_V2: &str =
-    "namespace acme\ndefine predicate avoids { kind: Preference object: Value<text> }\n";
-const GLOBEX_V1: &str =
-    "namespace globex\ndefine predicate dislikes { kind: Preference object: Value<text> }\n";
+const SPACE: &str = "gateway-user";
+const SCHEMA: &str =
+    "namespace fixture\ndefine predicate prefers { kind: Preference object: Value<text> }\n";
 
-fn build_ctx() -> (tempfile::TempDir, OpsContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
-    (dir, ctx)
+fn fixture() -> PublishedSpace {
+    PublishedSpace::new(Arc::new(NopDispatcher), &[SPACE])
 }
 
-/// The wire selector the gateway sends for `namespace`.
-fn act_as(namespace: &str, grant: u32) -> Option<ActAs> {
+fn act_as(grant: u32) -> Option<ActAs> {
     Some(ActAs {
-        namespace: namespace.into(),
-        space_id: format!("{namespace}:gateway-user"),
+        namespace: NAMESPACE_NAME.into(),
+        space: SPACE.into(),
+        subject: String::new(),
         grant,
     })
 }
 
-/// The effective caller the server materializes for `act_as(namespace,
-/// grant)` from a delegator holding every delegable bit — mirrors
-/// `RequestScope::to_effective_caller` + `delegated_permissions`.
-fn delegated(namespace: &str, grant: u32) -> RequestCaller {
-    let space = format!("{namespace}:gateway-user");
-    RequestCaller::from_scope(
-        SpaceId::derive_from_string(namespace, &space),
-        [0x6A; 16],
-        [0u8; 16],
-        namespace.into(),
-        bits::STANDARD_SPACE | (grant & bits::DELEGABLE),
-    )
-    .with_space_string(space)
+fn delegated(fixture: &PublishedSpace, grant: u32) -> RequestCaller {
+    fixture
+        .caller(
+            fixture.space(SPACE),
+            bits::delegated_permissions(bits::ALL, grant),
+        )
+        .delegated(None)
 }
 
-async fn upload(
-    ctx: &OpsContext,
-    caller: RequestCaller,
-    doc: &str,
-    grant: u32,
-    rid: u8,
-) -> Result<u32, OpError> {
-    let ns = caller.namespace.clone();
-    let out = dispatch(
-        RequestBody::SchemaUpload(SchemaUploadRequest {
-            schema_document: doc.into(),
-            dry_run: false,
-            allow_breaking: false,
-            request_id: [rid; 16],
-            act_as: act_as(&ns, grant),
-        }),
-        caller,
-        ctx,
-    )
-    .await?;
-    match single_body(out) {
-        ResponseBody::SchemaUpload(r) => {
-            assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
-            Ok(r.schema_version)
-        }
-        other => panic!("expected SchemaUpload, got {other:?}"),
-    }
-}
-
-async fn get(ctx: &OpsContext, caller: RequestCaller, namespace: &str) -> Result<u32, OpError> {
-    let ns = caller.namespace.clone();
-    let out = dispatch(
-        RequestBody::SchemaGet(SchemaGetRequest {
-            namespace: namespace.into(),
-            version: 0,
-            act_as: act_as(&ns, 0),
-        }),
-        caller,
-        ctx,
-    )
-    .await?;
-    match single_body(out) {
-        ResponseBody::SchemaGet(r) => {
-            assert_eq!(r.namespace, namespace);
-            Ok(r.schema_version)
-        }
-        other => panic!("expected SchemaGet, got {other:?}"),
-    }
-}
-
-async fn capabilities(ctx: &OpsContext, caller: RequestCaller) -> Vec<String> {
-    let ns = caller.namespace.clone();
-    let out = dispatch(
-        RequestBody::GetCapabilities(GetCapabilitiesRequest {
-            act_as: if ns.is_empty() { None } else { act_as(&ns, 0) },
-        }),
-        caller,
-        ctx,
-    )
-    .await
-    .unwrap();
-    match single_body(out) {
-        ResponseBody::GetCapabilities(r) => {
-            let mut v = r.capabilities.schema_namespaces;
-            v.sort();
-            v
-        }
-        other => panic!("expected GetCapabilities, got {other:?}"),
-    }
-}
-
-fn assert_unauthorized<T: std::fmt::Debug>(r: Result<T, OpError>, what: &str) {
-    match r {
+fn assert_unauthorized<T: std::fmt::Debug>(result: Result<T, OpError>, what: &str) {
+    match result {
         Err(OpError::Unauthorized(_)) => {}
         other => panic!("{what}: expected Unauthorized, got {other:?}"),
     }
 }
 
+fn upload(grant: u32) -> RequestBody {
+    RequestBody::SchemaUpload(SchemaUploadRequest {
+        schema_document: SCHEMA.into(),
+        dry_run: false,
+        allow_breaking: false,
+        act_as: act_as(grant),
+        scope: SchemaScope::Space,
+    })
+}
+
+fn replace(grant: u32) -> RequestBody {
+    RequestBody::SchemaReplace(SchemaReplaceRequest {
+        schema_document: SCHEMA.into(),
+        force_drop_existing: true,
+        act_as: act_as(grant),
+        scope: SchemaScope::Space,
+    })
+}
+
+fn get(namespace: &str, grant: u32) -> RequestBody {
+    RequestBody::SchemaGet(SchemaGetRequest {
+        namespace: namespace.into(),
+        version: 0,
+        act_as: act_as(grant),
+    })
+}
+
+fn assert_schema_owner(caller: &RequestCaller, request: RequestBody) {
+    assert_eq!(
+        NativeRoute::for_caller(request.clone(), caller).unwrap(),
+        NativeRoute::Owner(OwnerRequest::Schema(request)),
+    );
+}
+
 #[test]
-fn delegated_schema_ops_without_grant_keep_standard_rights() {
+fn a_delegation_that_names_nothing_can_do_nothing() {
     run_in_glommio(|| async {
-        let (_dir, ctx) = build_ctx();
-
-        // No grant → STANDARD_SPACE: no SCHEMA_UPLOAD, no ADMIN. Exactly
-        // the pre-grant behaviour.
+        let fixture = fixture();
+        let caller = delegated(&fixture, 0);
+        assert_eq!(caller.permissions, 0);
         assert_unauthorized(
-            upload(&ctx, delegated("acme", 0), ACME_V1, 0, 1).await,
-            "upload without grant",
+            NativeRoute::for_caller(upload(0), &caller),
+            "upload under a grant that names nothing",
         );
-        let replace = dispatch(
-            RequestBody::SchemaReplace(SchemaReplaceRequest {
-                schema_document: ACME_V1.into(),
-                force_drop_existing: true,
-                request_id: [2; 16],
-                act_as: act_as("acme", 0),
-            }),
-            delegated("acme", 0),
-            &ctx,
-        )
-        .await;
-        assert_unauthorized(replace, "replace without grant");
+        assert_unauthorized(
+            NativeRoute::for_caller(replace(0), &caller),
+            "replace under a grant that names nothing",
+        );
+        assert_unauthorized(
+            NativeSpaceRead::prepare(&caller, get(NAMESPACE_NAME, 0)),
+            "read under a grant that names nothing",
+        );
 
-        // Reads + validate ride RECALL, which STANDARD_SPACE holds, and bind
-        // to the effective namespace.
-        let validate = dispatch(
-            RequestBody::SchemaValidate(SchemaValidateRequest {
-                schema_document: ACME_V1.into(),
-                act_as: act_as("acme", 0),
-            }),
-            delegated("acme", 0),
-            &ctx,
-        )
-        .await
-        .expect("delegated validate of own namespace");
-        match single_body(validate) {
-            ResponseBody::SchemaValidate(r) => {
-                assert!(r.validation_errors.is_empty());
-                assert_eq!(r.namespace, "acme");
-                assert_eq!(r.would_be_version, 1);
-            }
-            other => panic!("expected SchemaValidate, got {other:?}"),
-        }
+        let validate = RequestBody::SchemaValidate(SchemaValidateRequest {
+            schema_document: SCHEMA.into(),
+            act_as: act_as(bits::RECALL),
+            scope: Some(SchemaScope::Space),
+        });
+        assert_schema_owner(&delegated(&fixture, bits::RECALL), validate);
     })
 }
 
 #[test]
 fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
     run_in_glommio(|| async {
-        let (_dir, ctx) = build_ctx();
+        let fixture = fixture();
         let su = bits::SCHEMA_UPLOAD;
+        assert_schema_owner(&delegated(&fixture, su), upload(su));
 
-        // Granted SCHEMA_UPLOAD: each tenant uploads its own schema.
-        let v = upload(&ctx, delegated("acme", su), ACME_V1, su, 10)
-            .await
-            .expect("acme upload");
-        assert_eq!(v, 1);
-        upload(&ctx, delegated("globex", su), GLOBEX_V1, su, 11)
-            .await
-            .expect("globex upload");
-
-        // Cross-tenant write: acme's delegated caller submitting globex's DSL.
+        let recall = delegated(&fixture, bits::RECALL);
+        let read = fixture.read(fixture.space(SPACE));
+        let prepared = NativeSpaceRead::prepare(
+            &recall,
+            get(
+                brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+                bits::RECALL,
+            ),
+        )
+        .unwrap();
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let result = read
+            .with_scoped_snapshot(
+                |error| OpError::Internal(error.to_string()),
+                |txn, scope| prepared.read(txn, scope, &keys),
+            )
+            .expect("delegated RECALL can read the system schema in its generation");
+        assert!(matches!(
+            result,
+            ResponseBody::SchemaGet(response) if response.schema_version > 0
+        ));
         assert_unauthorized(
-            upload(&ctx, delegated("acme", su), GLOBEX_V1, su, 12).await,
-            "cross-tenant upload",
-        );
-
-        // Own-namespace read works; a foreign namespace is refused by the
-        // dispatch namespace gate (bound to the EFFECTIVE namespace) before
-        // the handler ever reads it.
-        assert_eq!(get(&ctx, delegated("acme", 0), "acme").await.unwrap(), 1);
-        assert_unauthorized(
-            get(&ctx, delegated("acme", 0), "globex").await,
+            NativeSpaceRead::prepare(&recall, get("globex", bits::RECALL)),
             "cross-tenant get",
         );
-        // Validate of a foreign DSL is rejected too (no version oracle).
-        let foreign_validate = dispatch(
-            RequestBody::SchemaValidate(SchemaValidateRequest {
-                schema_document: GLOBEX_V1.into(),
-                act_as: act_as("acme", 0),
-            }),
-            delegated("acme", 0),
-            &ctx,
-        )
-        .await;
-        assert_unauthorized(foreign_validate, "cross-tenant validate");
 
-        // REPLACE needs ADMIN: SCHEMA_UPLOAD alone is not enough ...
-        let replace = |grant: u32, doc: &'static str, rid: u8| {
-            dispatch(
-                RequestBody::SchemaReplace(SchemaReplaceRequest {
-                    schema_document: doc.into(),
-                    force_drop_existing: true,
-                    request_id: [rid; 16],
-                    act_as: act_as("acme", grant),
-                }),
-                delegated("acme", grant),
-                &ctx,
-            )
+        let frontier = || {
+            read.with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+                .unwrap()
         };
-        assert_unauthorized(replace(su, ACME_V2, 20).await, "replace with only SU");
-        // ... granted ADMIN may replace its own namespace ...
-        let out = replace(bits::ADMIN, ACME_V2, 21)
-            .await
-            .expect("replace with ADMIN grant");
-        match single_body(out) {
-            ResponseBody::SchemaReplace(r) => {
-                assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
-                assert_eq!(r.namespace, "acme");
-                assert!(r.schema_version >= 2, "replace bumps the version");
-            }
-            other => panic!("expected SchemaReplace, got {other:?}"),
+        let before = frontier();
+        for (grant, label) in [
+            (su, "replace with only SCHEMA_UPLOAD"),
+            (bits::ADMIN, "replace under a grant naming ADMIN"),
+            (bits::READ_WRITE, "replace with the write bundle"),
+        ] {
+            let caller = delegated(&fixture, grant);
+            assert_eq!(
+                caller.permissions & bits::ADMIN,
+                0,
+                "{label}: ADMIN must not survive the hop"
+            );
+            assert_unauthorized(NativeRoute::for_caller(replace(grant), &caller), label);
         }
-        // ... but never another tenant's, even with ADMIN.
+        let admin = delegated(&fixture, bits::SCHEMA_ADMIN);
+        assert_schema_owner(&admin, replace(bits::SCHEMA_ADMIN));
+
+        let drop = |grant| {
+            RequestBody::SchemaDrop(SchemaDropRequest {
+                namespace: NAMESPACE_NAME.into(),
+                target_kind: brain_protocol::schema_drop_target::PREDICATE,
+                target_name: "prefers".into(),
+                force: true,
+                act_as: act_as(grant),
+                scope: SchemaScope::Space,
+            })
+        };
         assert_unauthorized(
-            replace(bits::ADMIN, GLOBEX_V1, 22).await,
-            "cross-tenant replace",
+            NativeRoute::for_caller(
+                drop(bits::READ_WRITE),
+                &delegated(&fixture, bits::READ_WRITE),
+            ),
+            "drop with the write bundle",
         );
-        // globex is untouched.
-        assert_eq!(
-            get(&ctx, delegated("globex", 0), "globex").await.unwrap(),
-            1
-        );
+        assert_schema_owner(&admin, drop(bits::SCHEMA_ADMIN));
+        assert_eq!(frontier(), before);
+        let active = read
+            .with_scoped_snapshot(
+                |error| error.to_string(),
+                |txn, scope| {
+                    brain_metadata::space_schema::read_space_schema(txn, scope)
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .unwrap();
+        assert!(active.is_none());
     })
 }
 
 #[test]
-fn capabilities_list_only_the_callers_own_schema_namespace() {
+fn delegated_introspection_reaches_extractor_listing() {
     run_in_glommio(|| async {
-        let (_dir, ctx) = build_ctx();
-        let su = bits::SCHEMA_UPLOAD;
-        upload(&ctx, delegated("acme", su), ACME_V1, su, 30)
-            .await
-            .unwrap();
-        upload(&ctx, delegated("globex", su), GLOBEX_V1, su, 31)
-            .await
-            .unwrap();
-
-        // Delegated callers see only their own tenant.
-        assert_eq!(capabilities(&ctx, delegated("acme", 0)).await, ["acme"]);
-        assert_eq!(capabilities(&ctx, delegated("globex", 0)).await, ["globex"]);
-        // A tenant with no schema learns nothing about the others.
-        assert!(capabilities(&ctx, delegated("initech", 0)).await.is_empty());
-
-        // A direct (non-delegated) key-bound caller is filtered the same way.
-        let direct = RequestCaller::from_scope(
-            SpaceId::derive_from_string("globex", "direct"),
-            [0u8; 16],
-            [0u8; 16],
-            "globex".into(),
-            bits::STANDARD_SPACE,
-        );
-        assert_eq!(capabilities(&ctx, direct).await, ["globex"]);
-
-        // The test-only no-namespace-lock caller still sees the full list.
-        assert_eq!(
-            capabilities(&ctx, RequestCaller::for_tests()).await,
-            ["acme", "globex"]
+        let fixture = fixture();
+        let ctx = fixture.context();
+        let request = |grant| {
+            RequestBody::ExtractorList(ExtractorListRequest {
+                act_as: act_as(grant),
+            })
+        };
+        let listed = dispatch(
+            request(bits::INTROSPECT),
+            delegated(&fixture, bits::INTROSPECT),
+            ctx,
+        )
+        .await
+        .expect("a grant naming INTROSPECT permits extractor listing");
+        match single_body(listed) {
+            ResponseBody::ExtractorList(r) => {
+                assert!(r.is_final);
+                assert!(r.items.iter().all(|item| {
+                    item.namespace == NAMESPACE_NAME
+                        || item.namespace == brain_extractors::SYSTEM_NAMESPACE
+                }));
+            }
+            other => panic!("expected ExtractorList, got {other:?}"),
+        }
+        assert_unauthorized(
+            dispatch(request(bits::ADMIN), delegated(&fixture, bits::ADMIN), ctx).await,
+            "extractor listing under a grant naming ADMIN",
         );
     })
 }

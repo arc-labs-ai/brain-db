@@ -2,26 +2,104 @@
 //!
 //! Implements the post-commit text-indexing pipeline.
 //!
-//! Two indexers per shard (memory + statement), both:
+//! Two indexers per shard (memory + statement), one per lexical scope. Each
+//! drains operations for every space on the shard and routes each operation to
+//! the index of the `(namespace, space)` it names. A space's documents are
+//! written only to that space's own index. Both:
 //!
-//! - Run on the near-foreground priority lane.
+//! - Run as detached `glommio::spawn_local` tasks in the shard
+//!   executor's default task queue — the same lane the request path
+//!   uses.
 //! - Use a bounded `flume` channel; on overflow the foreground
 //!   awaits the send (backpressure).
-//! - Drain via an async loop that owns the per-scope `IndexWriter`.
-//! - Group-commit on N=256 writes OR T=1 s, env-overridable.
+//! - Drain via an async loop that borrows writers from a bounded pool; at most
+//!   one writer per space per scope is open at a time, and at most
+//!   `WriterPermits::total()` across the process.
+//! - Group-commit on N=256 writes OR T=1 s, both overridable through
+//!   the `[index]` config keys `tantivy_commit_n` / `tantivy_commit_ms`.
 //! - Stamp the brain schema-version payload on
 //!   every commit so subsequent opens see a current
 //!   version.
 //! - Retry once on commit failure, then escalate to shard-fatal
 //!   — text indexing is correctness, not best-effort.
+//! - Erase a deleted space by closing its writer and removing its index
+//!   directory after the delete commits, so its plaintext leaves the disk
+//!   before the purge is acked.
 
+#[cfg(target_os = "linux")]
+mod erase;
 pub mod memory;
 pub mod rebuild;
 pub mod statement;
+mod updates;
+pub mod writer_heap;
+#[cfg(target_os = "linux")]
+mod writers;
 
-pub use memory::{MemoryTextDispatcher, MemoryTextOp};
+pub use memory::{
+    reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
+};
 pub use rebuild::{rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport};
 pub use statement::{StatementTextDispatcher, StatementTextOp};
+pub use updates::{LexicalChange, LexicalUpdates};
+#[cfg(target_os = "linux")]
+use writers::{Checkout, OpenWriter, SpaceWriters};
+
+/// Resolves a space's lexical index directories through the shard's storage
+/// layout. A space's lexical index directories sit inside that space's own
+/// directory, under the namespace directory named by the address the shard's
+/// `namespaces.catalog` holds for it; `brain_storage`'s layout is the single
+/// definition of where. Two spaces never resolve to one directory.
+#[derive(Debug, Clone)]
+pub struct ShardLexicalDirs {
+    catalog: std::sync::Arc<brain_storage::NamespaceCatalog>,
+}
+
+impl ShardLexicalDirs {
+    /// Resolve addresses using the shard's live catalog.
+    #[must_use]
+    pub fn from_catalog(catalog: std::sync::Arc<brain_storage::NamespaceCatalog>) -> Self {
+        Self { catalog }
+    }
+
+    #[must_use]
+    pub fn shard_root(&self) -> &std::path::Path {
+        self.catalog.shard_root()
+    }
+}
+
+impl brain_index::LexicalDirs for ShardLexicalDirs {
+    fn dir(
+        &self,
+        space: brain_index::SpaceAddress,
+        scope: brain_index::LexicalScope,
+    ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
+        let paths = self.catalog.lookup(space.namespace()).ok_or_else(|| {
+            brain_index::LexicalOpenError::Unaddressed {
+                space,
+                reason: brain_storage::NamespaceCatalogError::UnknownNamespace(
+                    space.namespace().raw(),
+                )
+                .to_string(),
+            }
+        })?;
+        let space_paths = paths.space(space.space());
+        Ok(match scope {
+            brain_index::LexicalScope::MemoryText => space_paths.memory_text_tantivy(),
+            brain_index::LexicalScope::StatementText => space_paths.statements_tantivy(),
+        })
+    }
+}
+
+/// A registry using the supplied shard address resolver.
+#[must_use]
+pub fn lexical_indexes(dirs: ShardLexicalDirs) -> std::sync::Arc<brain_index::LexicalIndexes> {
+    std::sync::Arc::new(brain_index::LexicalIndexes::new(
+        std::sync::Arc::new(dirs),
+        brain_index::DEFAULT_RESIDENT_SPACES,
+        brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
+    ))
+}
 
 #[cfg(target_os = "linux")]
 pub use memory::spawn_memory_text_indexer_local;
@@ -44,98 +122,75 @@ use std::time::Duration;
 /// Control-plane message for a live tantivy rebuild.
 #[cfg(target_os = "linux")]
 pub enum IndexerControl {
-    /// Drop the current writer (releasing tantivy's exclusive per-directory
-    /// lock) and pause draining so the shard can rebuild the on-disk index
-    /// from authoritative redb and swap it into place. Acked once the writer
-    /// is closed. Ops keep buffering in the op channel while paused, and are
-    /// re-drained after [`Resume`](Self::Resume) — every buffered op was
-    /// applied post-redb-commit, so re-applying it to the rebuilt index is
-    /// idempotent (delete-term then add).
-    Quiesce { ack: flume::Sender<()> },
-    /// Resume draining against a fresh writer built from `handle` — a handle
-    /// on the reopened, post-swap index. Acked once running again.
+    /// Close one space's writer, releasing tantivy's exclusive per-directory
+    /// lock so that space's index can be rebuilt from authoritative redb and
+    /// swapped into place. Every other space keeps draining. Acked once the
+    /// writer is closed. The space's uncommitted batch is discarded, not
+    /// flushed: every op in it was applied after its redb commit, so the
+    /// authoritative rows are in redb and the rebuild reconstructs them.
+    Quiesce {
+        space: brain_index::SpaceAddress,
+        ack: flume::Sender<()>,
+    },
+    /// Resume draining for one space. The indexer asks the registry for that
+    /// space's handle again, so it picks up the post-swap index and its commit
+    /// generation. Acked once running again. A `Resume` for a space that was
+    /// never quiesced is acked and does nothing.
     Resume {
-        handle: brain_index::IndexHandle,
+        space: brain_index::SpaceAddress,
         ack: flume::Sender<()>,
     },
 }
 
-/// Build the group-commit `IndexWriter` shared by both indexers: 50 MB
-/// heap, one writer thread. Tantivy enforces a ~15 MB minimum; 50 MB is
-/// comfortable for the 256-doc batch shape.
-#[cfg(target_os = "linux")]
-pub(crate) fn build_indexer_writer(
-    handle: &brain_index::IndexHandle,
-) -> Result<tantivy::IndexWriter, tantivy::TantivyError> {
-    handle.index.writer_with_num_threads(1, 50_000_000)
-}
-
-/// Park a drain loop after a `Quiesce`: the writer is already dropped, so
-/// this waits only for `Resume` (build + return a fresh writer on the new
-/// index) or shutdown. A stray `Quiesce` while paused is idempotent (acked,
-/// stays paused). Ops remain buffered in the op channel throughout and are
-/// drained after resume.
+/// Remove one scope's index directory of a deleted space, off the reactor.
+/// The space's records are already committed as deleted; see [`erase`] for
+/// what a crash during removal leaves.
 ///
-/// Returns `Some((writer, commit_generation))` on `Resume` and `None` on
-/// shutdown. The returned counter is the reopened index's commit generation —
-/// the drain loop must adopt it so post-rebuild commits bump the counter the
-/// swapped-in retriever now watches (the pre-rebuild counter is stale). A
-/// shutdown observed *while paused* returns `None` without a final commit —
-/// there is no writer to commit through. In the shard this is unreachable: the
-/// rebuild dance (`Quiesce` … `Resume`) runs to completion within one
-/// single-threaded main-loop turn, so the shard's own teardown signal cannot
-/// interleave between them; the arm exists for the standalone-task tests and
-/// as a defensive backstop.
+/// The caller has already closed the space's writer. The resident entry is
+/// released before and after the removal, so a handle opened in between is not
+/// left serving a directory that no longer exists. An absent directory is
+/// already erased.
 #[cfg(target_os = "linux")]
-pub(crate) async fn wait_while_paused(
-    control: &flume::Receiver<IndexerControl>,
-    shutdown: &flume::Receiver<()>,
-) -> Option<(
-    tantivy::IndexWriter,
-    std::sync::Arc<std::sync::atomic::AtomicU64>,
-)> {
-    use futures_lite::FutureExt;
-    loop {
-        let ctrl = async { Some(control.recv_async().await) };
-        let stop = async {
-            let _ = shutdown.recv_async().await;
-            None
-        };
-        match ctrl.or(stop).await {
-            Some(Ok(IndexerControl::Resume { handle, ack })) => match build_indexer_writer(&handle)
-            {
-                Ok(w) => {
-                    let counter = handle.commit_generation_counter();
-                    let _ = ack.send_async(()).await;
-                    return Some((w, counter));
-                }
-                Err(e) => {
-                    tracing::error!(
-                        target: "brain_ops::text_indexer",
-                        error = %e,
-                        "indexer resume: writer rebuild failed; terminating drain loop",
-                    );
-                    // Do NOT ack success. A success ack would make the
-                    // rebuild orchestrator's `await_ack` return `Ok`, so the
-                    // rebuild reports success — yet this drain loop is about to
-                    // terminate and drop its op-channel receiver, after which
-                    // every later ENCODE/FORGET silently discards its lexical
-                    // write forever (invariant #7). Dropping the ack sender
-                    // instead closes the ack channel, so `await_ack` observes
-                    // the drop and the rebuild fails loudly.
-                    drop(ack);
-                    return None;
-                }
-            },
-            Some(Ok(IndexerControl::Quiesce { ack })) => {
-                // Already paused; ack and keep waiting for Resume.
-                let _ = ack.send_async(()).await;
-            }
-            // Control channel closed, or shutdown signalled: tear down.
-            Some(Err(_)) | None => return None,
+async fn erase_space_index(
+    indexes: &std::sync::Arc<brain_index::LexicalIndexes>,
+    space: brain_index::SpaceAddress,
+    scope: brain_index::LexicalScope,
+) {
+    indexes.release(space);
+    let dir = match indexes.dirs().dir(space, scope) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::error!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                ?scope,
+                %error,
+                "deleted space's lexical index could not be located; its directory remains",
+            );
+            return;
         }
+    };
+    let removed = glommio::executor()
+        .spawn_blocking(move || erase::erase_index_dir(&dir))
+        .await;
+    indexes.release(space);
+    if let Err(error) = removed {
+        tracing::error!(
+            target: "brain_ops::text_indexer",
+            namespace = space.namespace().raw(),
+            space = %space.space().0,
+            ?scope,
+            %error,
+            "deleted space's lexical index could not be removed",
+        );
     }
 }
+
+/// An indexer that has stopped takes no more operations.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the lexical indexer has stopped")]
+pub struct IndexerClosed;
 
 /// Default queue capacity — bounded queues with
 /// capacity 4096 by default.
@@ -182,5 +237,102 @@ mod tests {
         let p = CommitPolicy::default();
         assert_eq!(p.n_writes, 256);
         assert_eq!(p.interval, Duration::from_millis(1000));
+    }
+
+    fn space(raw: u8) -> brain_core::SpaceId {
+        brain_core::SpaceId::from([raw; 16])
+    }
+
+    #[test]
+    fn an_unaddressed_namespace_is_refused_and_caches_nothing() {
+        let root = tempfile::tempdir().expect("a shard root");
+        let namespace = brain_core::NamespaceId::from(1);
+        let address = brain_index::SpaceAddress::new(namespace, space(1));
+        let catalog =
+            brain_storage::NamespaceCatalog::reconcile(root.path(), &[(2, "other".into())])
+                .expect("seed namespace addresses");
+        let indexes = lexical_indexes(ShardLexicalDirs::from_catalog(catalog.clone()));
+        indexes
+            .get(brain_index::SpaceAddress::new(
+                brain_core::NamespaceId::from(2),
+                space(1),
+            ))
+            .expect("an addressable namespace opens");
+        let refused = indexes.get(address);
+        assert!(
+            matches!(
+                refused,
+                Err(brain_index::LexicalOpenError::Unaddressed { .. })
+            ),
+            "an unaddressable namespace must be refused, got {refused:?}",
+        );
+        assert!(!indexes.is_resident(address));
+        let expected = catalog
+            .resolve(namespace)
+            .unwrap()
+            .space(space(1))
+            .memory_text_tantivy();
+        assert!(!expected.exists());
+        indexes
+            .get(address)
+            .expect("open after address publication");
+        assert!(indexes.is_resident(address));
+        assert!(expected.is_dir());
+    }
+
+    #[test]
+    fn live_lexical_resolution_uses_the_published_address() {
+        let root = tempfile::tempdir().expect("a shard root");
+        let namespace = brain_core::NamespaceId::from(1);
+        let catalog =
+            brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
+        let expected = catalog
+            .resolve(namespace)
+            .unwrap()
+            .space(space(1))
+            .memory_text_tantivy();
+        let dirs = ShardLexicalDirs::from_catalog(catalog);
+        std::fs::remove_file(brain_storage::ShardPaths::at(root.path()).namespace_catalog())
+            .unwrap();
+        assert_eq!(
+            brain_index::LexicalDirs::dir(
+                &dirs,
+                brain_index::SpaceAddress::new(namespace, space(1)),
+                brain_index::LexicalScope::MemoryText,
+            )
+            .unwrap(),
+            expected,
+        );
+    }
+
+    /// A space's indexes resolve inside that space's directory, so two spaces
+    /// of one namespace never share an index and the namespace directory
+    /// itself holds none.
+    #[test]
+    fn each_space_of_a_namespace_resolves_to_its_own_index_directory() {
+        let root = tempfile::tempdir().expect("a shard root");
+        let namespace = brain_core::NamespaceId::from(1);
+        let catalog =
+            brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
+        let namespace_root = catalog.resolve(namespace).unwrap().root().to_path_buf();
+        let dirs = ShardLexicalDirs::from_catalog(catalog);
+        let resolve = |raw, scope| {
+            brain_index::LexicalDirs::dir(
+                &dirs,
+                brain_index::SpaceAddress::new(namespace, space(raw)),
+                scope,
+            )
+            .unwrap()
+        };
+        for scope in [
+            brain_index::LexicalScope::MemoryText,
+            brain_index::LexicalScope::StatementText,
+        ] {
+            let a = resolve(1, scope);
+            let b = resolve(2, scope);
+            assert_ne!(a, b);
+            assert!(a.starts_with(namespace_root.join("spaces").join(space(1).0.to_string())));
+            assert_ne!(a.parent(), Some(namespace_root.as_path()));
+        }
     }
 }

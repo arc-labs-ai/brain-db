@@ -12,9 +12,9 @@ use candle_core::Device;
 
 use super::config::{default_xdg_model_dir_with, ClassifierConfig};
 use super::extractor::ClassifierExtractor;
-use super::model::{ClassifiedSpan, ClassifierModel, GlinerClassifier};
+use super::model::{ClassifiedSpan, ClassifierModel, LocalClassifier};
 use super::{
-    simple_label, DEFAULT_GLINER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME,
+    simple_label, DEFAULT_CLASSIFIER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME,
     NER_MODEL_REQUIRED_FILES,
 };
 use crate::framework::extractor::ExtractionContext;
@@ -49,6 +49,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: reg,
@@ -73,28 +74,25 @@ fn default_labels() -> Arc<Vec<String>> {
 #[test]
 fn config_default_disables_classifier() {
     let c = ClassifierConfig::default();
-    assert!(c.model_path.is_none());
+    assert!(!c.has_path());
     assert!(matches!(c.device, Device::Cpu));
     assert_eq!(c.max_seq_len, DEFAULT_MAX_SEQ_LEN);
-    assert!((c.threshold - DEFAULT_GLINER_THRESHOLD).abs() < 1e-6);
+    assert!((c.threshold - DEFAULT_CLASSIFIER_THRESHOLD).abs() < 1e-6);
 }
 
 #[test]
 fn config_with_model_path_keeps_defaults() {
     let c = ClassifierConfig::with_model_path("/tmp/ner".into());
-    assert_eq!(
-        c.model_path.as_deref(),
-        Some(std::path::Path::new("/tmp/ner"))
-    );
+    assert_eq!(c.model_path(), Path::new("/tmp/ner"));
     assert_eq!(c.max_seq_len, DEFAULT_MAX_SEQ_LEN);
 }
 
-// ----- GlinerClassifier::load error paths -------------------------------
+// ----- LocalClassifier::load error paths -------------------------------
 
 #[test]
 fn load_returns_error_when_path_is_none() {
     let cfg = ClassifierConfig::unloaded();
-    let err = GlinerClassifier::load(&cfg).unwrap_err();
+    let err = LocalClassifier::load(&cfg).unwrap_err();
     assert!(
         matches!(err, ExtractorError::ModelNotFound { ref id }
             if id.contains("model_path unset")),
@@ -103,9 +101,16 @@ fn load_returns_error_when_path_is_none() {
 }
 
 #[test]
+fn load_returns_error_when_explicit_path_is_empty() {
+    let cfg = ClassifierConfig::with_model_path(Path::new("").to_path_buf());
+    let err = LocalClassifier::load(&cfg).unwrap_err();
+    assert!(matches!(err, ExtractorError::ModelNotFound { id } if id == "not a directory: "));
+}
+
+#[test]
 fn load_returns_error_when_directory_missing() {
     let cfg = ClassifierConfig::with_model_path("/this/does/not/exist/420".into());
-    let err = GlinerClassifier::load(&cfg).unwrap_err();
+    let err = LocalClassifier::load(&cfg).unwrap_err();
     assert!(matches!(err, ExtractorError::ModelNotFound { .. }));
 }
 
@@ -113,7 +118,7 @@ fn load_returns_error_when_directory_missing() {
 fn load_returns_error_when_required_files_missing() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = ClassifierConfig::with_model_path(dir.path().to_path_buf());
-    let err = GlinerClassifier::load(&cfg).unwrap_err();
+    let err = LocalClassifier::load(&cfg).unwrap_err();
     assert!(matches!(err, ExtractorError::ModelNotFound { .. }));
 }
 
@@ -122,7 +127,7 @@ fn load_returns_error_when_required_files_missing() {
 fn degraded_ext() -> ClassifierExtractor {
     ClassifierExtractor::degraded(
         ExtractorId::from(42),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.5,
@@ -201,7 +206,7 @@ fn predict_passes_stripped_labels_to_model() {
     let labels = default_labels();
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.5,
@@ -228,11 +233,11 @@ fn per_cycle_ctx_labels_override_construction_labels() {
     // it a fresh per-cycle label set via the ExtractionContext (e.g. after a
     // user SCHEMA_UPLOAD adds `Drug`). The model must see the per-cycle labels,
     // not the frozen construction ones — this is what lets a new entity type
-    // reach GLiNER without a shard restart.
+    // reach the model without a shard restart.
     let model = Arc::new(LabelCaptureModel::new(Vec::new()));
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.5,
@@ -247,6 +252,7 @@ fn per_cycle_ctx_labels_override_construction_labels() {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: Some(&cycle_labels),
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: &reg,
@@ -262,6 +268,47 @@ fn per_cycle_ctx_labels_override_construction_labels() {
 }
 
 #[test]
+fn every_schema_label_is_forwarded_and_later_mentions_are_projected() {
+    let model = Arc::new(LabelCaptureModel::new(vec![ClassifiedSpan {
+        label: "T69".into(),
+        text: "Alice".into(),
+        char_start: 0,
+        char_end: 5,
+        confidence: 0.97,
+    }]));
+    let ext = ClassifierExtractor::new(
+        ExtractorId::from(1),
+        "brain:classifier".into(),
+        entity_target(),
+        1,
+        0.5,
+        model.clone(),
+        default_labels(),
+    );
+    let reg = ExtractorRegistry::new();
+    let cycle_labels: Vec<String> = (0..70).map(|i| format!("brain:T{i:02}")).collect();
+    let cycle_ctx = ExtractionContext {
+        entity_type_labels: Some(&cycle_labels),
+        ..ctx(&reg)
+    };
+    let first = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("Alice")));
+    let rows = [memory("Alice"), memory("Alice again")];
+    let batch = futures_lite::future::block_on(ext.run_batch(&cycle_ctx, &rows));
+    assert_eq!(batch.len(), 2);
+    for result in std::iter::once(first).chain(batch) {
+        assert!(
+            matches!(result.items.as_slice(), [ExtractedItem::EntityMention(mention)]
+            if mention.entity_type_qname == "brain:T69" && mention.text == "Alice")
+        );
+    }
+    let labels: Vec<_> = cycle_labels
+        .iter()
+        .map(|label| simple_label(label).to_string())
+        .collect();
+    assert_eq!(*model.seen.lock(), [labels.clone(), labels.clone(), labels]);
+}
+
+#[test]
 fn predict_remaps_label_back_to_qname_before_projection() {
     let spans = vec![ClassifiedSpan {
         label: "Person".into(),
@@ -273,7 +320,7 @@ fn predict_remaps_label_back_to_qname_before_projection() {
     let model = Arc::new(LabelCaptureModel::new(spans));
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.5,
@@ -313,7 +360,7 @@ fn predict_drops_spans_whose_label_did_not_match_a_known_simple() {
     let model = Arc::new(LabelCaptureModel::new(spans));
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.5,
@@ -337,7 +384,7 @@ fn empty_label_snapshot_yields_skipped() {
     let model = Arc::new(LabelCaptureModel::new(Vec::new()));
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.5,
@@ -354,36 +401,8 @@ fn empty_label_snapshot_yields_skipped() {
 }
 
 #[test]
-fn project_emits_brain_qname_verbatim_from_span_label() {
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:gliner".into(),
-        entity_target(),
-        1,
-        0.5,
-        Arc::new(LabelCaptureModel::new(Vec::new())),
-        default_labels(),
-    );
-    let span = ClassifiedSpan {
-        label: "brain:Organization".into(),
-        text: "Acme".into(),
-        char_start: 0,
-        char_end: 4,
-        confidence: 0.9,
-    };
-    let item = ext.project(span).expect("entity span projects");
-    match item {
-        ExtractedItem::EntityMention(em) => {
-            assert_eq!(em.entity_type_qname, "brain:Organization");
-            assert_eq!(em.text, "Acme");
-        }
-        other => panic!("expected EntityMention, got {other:?}"),
-    }
-}
-
-#[test]
 fn run_filters_below_confidence_threshold() {
-    // Spans carry the *simple* label GLiNER would emit — the extractor
+    // Spans carry the *simple* label the model would emit — the extractor
     // remaps them back to the full qname before projection.
     let spans = vec![
         ClassifiedSpan {
@@ -404,7 +423,7 @@ fn run_filters_below_confidence_threshold() {
     let model = Arc::new(LabelCaptureModel::new(spans));
     let ext = ClassifierExtractor::new(
         ExtractorId::from(1),
-        "brain:gliner".into(),
+        "brain:classifier".into(),
         entity_target(),
         1,
         0.6,
@@ -456,12 +475,15 @@ fn env_pair(k: &str, v: &str) -> (String, String) {
     (k.to_string(), v.to_string())
 }
 
-/// Materialise a directory containing every required GLiNER file as
+/// Materialise a directory containing every required model file as
 /// a one-byte stub so `Path::is_file` succeeds on each entry.
-fn write_fake_gliner_dir(dir: &std::path::Path) {
+fn write_fake_model_dir(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).expect("mkdir model dir");
     for f in NER_MODEL_REQUIRED_FILES {
-        std::fs::write(dir.join(f), b"x").expect("write stub file");
+        let path = dir.join(f);
+        std::fs::create_dir_all(path.parent().expect("model file parent"))
+            .expect("mkdir model file parent");
+        std::fs::write(path, b"x").expect("write stub file");
     }
 }
 
@@ -477,7 +499,7 @@ fn auto_discover_returns_unloaded_when_env_unset_and_default_path_missing() {
     assert!(
         !cfg.has_path(),
         "expected unloaded; got {:?}",
-        cfg.model_path
+        cfg.model_path()
     );
 }
 
@@ -489,7 +511,7 @@ fn auto_discover_returns_with_path_when_env_unset_and_default_path_valid() {
         .join("brain")
         .join("models")
         .join(NER_MODEL_DIR_NAME);
-    write_fake_gliner_dir(&model_dir);
+    write_fake_model_dir(&model_dir);
 
     let env = env_fn(vec![env_pair(
         "XDG_DATA_HOME",
@@ -497,7 +519,7 @@ fn auto_discover_returns_with_path_when_env_unset_and_default_path_valid() {
     )]);
     let is_file = |p: &Path| p.is_file();
     let cfg = ClassifierConfig::auto_discover_with(&env, &is_file);
-    assert_eq!(cfg.model_path.as_deref(), Some(model_dir.as_path()));
+    assert_eq!(cfg.model_path(), model_dir.as_path());
 }
 
 #[test]
@@ -508,7 +530,7 @@ fn auto_discover_skips_default_when_one_required_file_missing() {
         .join("brain")
         .join("models")
         .join(NER_MODEL_DIR_NAME);
-    write_fake_gliner_dir(&model_dir);
+    write_fake_model_dir(&model_dir);
     // Remove one of the required files to simulate a broken install.
     std::fs::remove_file(model_dir.join("tokenizer.json")).unwrap();
 
@@ -533,7 +555,7 @@ fn default_xdg_model_dir_prefers_xdg_data_home() {
     let dir = default_xdg_model_dir_with(&env).expect("env supplies both");
     assert_eq!(
         dir,
-        PathBuf::from("/srv/data/brain/models/gliner-small-v2.1")
+        PathBuf::from("/srv/data/brain/models/gliner2.5-multi-v1")
     );
 }
 
@@ -543,44 +565,51 @@ fn default_xdg_model_dir_falls_back_to_home_local_share() {
     let dir = default_xdg_model_dir_with(&env).expect("HOME is set");
     assert_eq!(
         dir,
-        PathBuf::from("/home/dev/.local/share/brain/models/gliner-small-v2.1")
+        PathBuf::from("/home/dev/.local/share/brain/models/gliner2.5-multi-v1")
     );
 }
 
 // ----- Real-inference smoke (operator-gated) ----------------------------
 //
-// Run with `BRAIN_NER_MODEL_PATH=/path/to/gliner cargo test \
+// Run with `BRAIN_NER_MODEL_PATH=/path/to/model cargo test \
 //     -p brain-extractors --lib classifier::tests::real_inference -- \
 //     --ignored --nocapture`.
 
 #[test]
-#[ignore = "requires BRAIN_NER_MODEL_PATH and an operator-provided GLiNER model"]
+#[ignore = "requires BRAIN_NER_MODEL_PATH and an operator-provided classifier model"]
 fn real_inference_returns_brain_qnames_for_alice() {
-    let path = match std::env::var("BRAIN_NER_MODEL_PATH") {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!("BRAIN_NER_MODEL_PATH unset — skipping");
-            return;
-        }
-    };
-    let cfg = ClassifierConfig::with_model_path(path.into());
-    let model = GlinerClassifier::load(&cfg).expect("load");
-    let labels = ["brain:Person", "brain:Place"];
-    let spans = model
-        .predict("Alice met Bob in Paris.", &labels)
-        .expect("predict");
-    // GLiNER emits the qnames we passed in verbatim.
-    assert!(spans
+    let path = std::env::var_os("BRAIN_NER_MODEL_PATH").expect("installed classifier model path");
+    let model = Arc::new(
+        LocalClassifier::load(&ClassifierConfig::with_model_path(path.into())).expect("load"),
+    );
+    let qualified = Arc::new(vec!["brain:Person".into(), "brain:Place".into()]);
+    let ext = ClassifierExtractor::new(
+        ExtractorId::from(1),
+        "brain:classifier".into(),
+        entity_target(),
+        1,
+        DEFAULT_CLASSIFIER_THRESHOLD,
+        model,
+        qualified,
+    );
+    let reg = ExtractorRegistry::new();
+    let result =
+        futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob in Paris.")));
+    assert!(result
+        .items
         .iter()
-        .any(|s| s.label == "brain:Person" && s.text.contains("Alice")));
-    assert!(spans
+        .any(|item| matches!(item, ExtractedItem::EntityMention(mention)
+        if mention.entity_type_qname == "brain:Person" && mention.text == "Alice")));
+    assert!(result
+        .items
         .iter()
-        .any(|s| s.label == "brain:Place" && s.text.contains("Paris")));
+        .any(|item| matches!(item, ExtractedItem::EntityMention(mention)
+        if mention.entity_type_qname == "brain:Place" && mention.text == "Paris")));
 }
 
 #[test]
-fn gliner_label_splits_camel_case_and_leaves_single_words() {
-    use super::gliner_label;
+fn classifier_label_splits_camel_case_and_leaves_single_words() {
+    use super::classifier_label;
     let cases = [
         ("brain:CloneEnv", "Clone Env"),
         ("brain:AgentPolicy", "Agent Policy"),
@@ -592,7 +621,7 @@ fn gliner_label_splits_camel_case_and_leaves_single_words() {
         ("brain:snake_case", "snake case"),
     ];
     for (q, want) in cases {
-        assert_eq!(gliner_label(q), want, "input={q:?}");
+        assert_eq!(classifier_label(q), want, "input={q:?}");
     }
 }
 
@@ -600,7 +629,7 @@ fn gliner_label_splits_camel_case_and_leaves_single_words() {
 mod label_echo_tests {
     use super::super::extractor::is_label_echo;
 
-    /// The observed failure: "the agent policy CheckoutBot" made GLiNER tag
+    /// The observed failure: "the agent policy CheckoutBot" made the model tag
     /// the type words as an `AgentPolicy`, so the graph gained an entity
     /// literally named "agent policy" beside the real CheckoutBot.
     #[test]
@@ -640,4 +669,52 @@ mod label_echo_tests {
             "whitespace is not an echo"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Forward-pass width
+// ---------------------------------------------------------------------------
+
+/// A sizing table with one field moved, so the width rule is exercised
+/// without installing anything process-wide.
+fn bounds_with_classifier_batch(batch: usize) -> brain_core::bounds::MachineBounds {
+    brain_core::bounds::MachineBounds {
+        classifier_batch: batch,
+        ..brain_core::bounds::MachineBounds::default()
+    }
+}
+
+/// The backbone has no amortisation left past the resolved width, so a wider
+/// micro-batch is split into passes of that width rather than run as one.
+#[test]
+fn a_micro_batch_is_split_into_passes_of_the_resolved_width() {
+    for (batch, memories, passes) in [(8usize, 32usize, 4usize), (2, 32, 16), (8, 8, 1), (8, 9, 2)]
+    {
+        let width = super::extractor::pass_width(&bounds_with_classifier_batch(batch));
+        assert_eq!(width, batch);
+        let mems: Vec<usize> = (0..memories).collect();
+        assert_eq!(mems.chunks(width).count(), passes);
+        assert!(
+            mems.chunks(width).all(|c| c.len() <= batch),
+            "no pass may carry more than the resolved width"
+        );
+    }
+}
+
+/// A pass over no memory classifies nothing, so the width never falls to zero
+/// however the table was resolved.
+#[test]
+fn a_forward_pass_always_carries_at_least_one_memory() {
+    assert_eq!(
+        super::extractor::pass_width(&bounds_with_classifier_batch(0)),
+        1
+    );
+}
+
+/// Whatever is in force in this process, the width is one a pass can run.
+#[test]
+fn the_width_in_force_is_one_a_pass_can_run() {
+    let width = super::extractor::pass_width(brain_core::bounds::active());
+    assert!(width >= 1);
+    assert!(width <= brain_core::bounds::CLASSIFIER_GEMM_SATURATION);
 }

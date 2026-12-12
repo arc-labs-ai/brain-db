@@ -1,7 +1,51 @@
 {
-  "system_block": "## Behaviors\n- step 1",
-  "statement_ids": [
-    [
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 356,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
       17,
       17,
       17,
@@ -19,7 +63,30 @@
       17,
       17
     ]
-  ],
-  "total_candidates": 1,
-  "trimmed_by_budget": false
+  },
+  "body": {
+    "system_block": "## Behaviors\n- step 1",
+    "statement_ids": [
+      [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ]
+    ],
+    "total_candidates": 1,
+    "trimmed_by_budget": false
+  }
 }

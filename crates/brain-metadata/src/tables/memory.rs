@@ -1,7 +1,5 @@
 //! `memories` table: per-memory metadata.
 //!
-//! Row layout is ~140 bytes/row.
-//!
 //! ## Storage representation
 //!
 //! `MemoryMetadata` derives `rkyv::Archive`/`Serialize`/`Deserialize`.
@@ -21,9 +19,11 @@
 
 use std::ops::Bound;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-use redb::{ReadTransaction, TableDefinition};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
+use crate::tables::entity_mention::SubjectId;
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -35,8 +35,9 @@ use crate::tables::scope::RowScope;
 pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
     TableDefinition::new("memories");
 
-/// Secondary timeline index keyed `(space_id_bytes, created_at_unix_nanos
-/// BE bytes, session_id BE bytes, memory_id BE bytes)` → `()`.
+/// Secondary timeline index keyed `(namespace_id BE bytes, space_id_bytes,
+/// created_at_unix_nanos BE bytes, session_id BE bytes, memory_id BE
+/// bytes)` → `()`.
 ///
 /// The TemporalEdgeWorker (`FollowedBy` auto-derivation) needs
 /// to answer "most-recent memory by space A within context C and
@@ -44,7 +45,8 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
 /// either full-scan `MEMORIES_TABLE` per encode or maintain an
 /// in-memory shadow that can't survive recovery.
 ///
-/// Key layout (48 bytes total) is chosen so a backward range scan
+/// Key layout ([`SPACE_TIMELINE_KEY_LEN`] = 52 bytes) is chosen so a
+/// backward range scan
 /// from `(space, t_now, ctx, *)` yields rows in descending-time order;
 /// the worker stops at the first hit that satisfies its window. The
 /// trailing `memory_id` is purely a disambiguator so two memories
@@ -111,6 +113,66 @@ pub fn space_timeline_prefix_space_time(
     p
 }
 
+/// Membership index keyed `(namespace_id, space_id_bytes, memory_id_bytes)`
+/// → `()`.
+///
+/// Names every memory the space holds, forgotten or not, from the moment the
+/// memory row is written until that row itself is deleted. A tombstone leaves
+/// the entry in place, so the space erase enumerates the space's memories in
+/// full whatever their forget state and reaches each one's metadata and
+/// plaintext. The leading `namespace_id` and `space_id` make one space's
+/// memories a contiguous keyspace, so the enumeration costs the space's own
+/// memories and never traverses another tenant's rows.
+pub const MEMORIES_BY_SCOPE_TABLE: TableDefinition<'static, (u32, [u8; 16], [u8; 16]), ()> =
+    TableDefinition::new("memories_by_scope");
+
+/// Why a membership-index write could not complete.
+#[derive(thiserror::Error, Debug)]
+pub enum MemoryScopeIndexError {
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+}
+
+/// Record that `(namespace_id, space_id_bytes)` holds `memory_id_bytes`.
+///
+/// Every path that writes a memory row calls this in the same write
+/// transaction, so the row and its membership entry commit together.
+/// Idempotent: recording a memory the space already names changes nothing.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_scope_index_put(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
+) -> Result<(), MemoryScopeIndexError> {
+    let mut t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    t.insert(&(namespace_id, space_id_bytes, memory_id_bytes), &())?;
+    Ok(())
+}
+
+/// Drop the membership entry for `memory_id_bytes`.
+///
+/// Only a path that deletes the memory row itself calls this: a forgotten
+/// memory is still a memory the space holds, so a tombstone keeps the entry.
+/// No-op when the space does not name the memory.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_scope_index_remove(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
+) -> Result<(), MemoryScopeIndexError> {
+    let mut t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    t.remove(&(namespace_id, space_id_bytes, memory_id_bytes))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // MEMORY_LIST keyset enumeration.
 // ---------------------------------------------------------------------------
@@ -162,28 +224,20 @@ impl MemoryTimelineFilter {
                 return false;
             }
         }
-        if row.salience < self.salience_min || row.salience > self.salience_max {
-            return false;
-        }
-        true
+        // The salience band is the last predicate, written as a negation so
+        // that a score which compares to neither bound still belongs to the
+        // page rather than being dropped from it.
+        !(row.salience < self.salience_min || row.salience > self.salience_max)
     }
 }
 
 /// One page of the timeline enumeration: the matching rows plus a flag
 /// telling the caller whether more matching rows exist beyond this page.
 pub struct MemoryTimelinePage {
-    pub rows: Vec<MemoryMetadata>,
-    /// True when the scan found at least one more matching row after the
-    /// page limit — the caller should mint a resume cursor from
-    /// [`Self::last_key`].
+    /// Matching rows paired with their exact timeline-index keys in scan order.
+    pub rows: Vec<([u8; SPACE_TIMELINE_KEY_LEN], MemoryMetadata)>,
+    /// True when the scan found another matching row after the last pair.
     pub has_more: bool,
-    /// The exact timeline-index key bytes of the last returned row. The
-    /// resume cursor MUST be built from this, not reconstructed from the
-    /// row's fields: the index key and the row can disagree on
-    /// `created_at_unix_nanos` (they are stamped from separate reads at
-    /// write time), and a reconstructed key would land between real keys —
-    /// breaking the exclusive-resume boundary (descending re-emits it).
-    pub last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
 }
 
 /// Lexicographic successor of `prefix`: the smallest byte string strictly
@@ -258,13 +312,12 @@ pub fn memory_timeline_page(
         (lo, hi)
     };
 
-    let range = timeline_t.range::<&[u8]>((lower_bound, upper_bound))?;
+    let range = timeline_t.range((lower_bound, upper_bound))?;
 
     // Peek one past `limit` so `has_more` reflects a genuine next page,
     // not merely a full page.
-    let mut rows: Vec<MemoryMetadata> = Vec::with_capacity(limit.min(128));
+    let mut rows = Vec::with_capacity(limit.min(128));
     let mut has_more = false;
-    let mut last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = None;
 
     // A closure over one timeline entry: load the row, tenant-check,
     // filter, and either push or signal has_more. Returns true to stop.
@@ -290,12 +343,9 @@ pub fn memory_timeline_page(
             has_more = true;
             return Ok(true);
         }
-        // Record the exact key bytes so the resume cursor is the real
-        // index key (see `MemoryTimelinePage::last_key`).
         let mut kb = [0u8; SPACE_TIMELINE_KEY_LEN];
         kb.copy_from_slice(key);
-        last_key = Some(kb);
-        rows.push(row);
+        rows.push((kb, row));
         Ok(false)
     };
 
@@ -315,11 +365,7 @@ pub fn memory_timeline_page(
         }
     }
 
-    Ok(MemoryTimelinePage {
-        rows,
-        has_more,
-        last_key,
-    })
+    Ok(MemoryTimelinePage { rows, has_more })
 }
 
 // ---------------------------------------------------------------------------
@@ -331,42 +377,178 @@ pub mod flags {
     pub const ACTIVE: u32 = 1 << 0;
     /// Bit 1: vector was zeroed by hard-forget.
     pub const HARD_FORGOTTEN: u32 = 1 << 1;
-    /// Bit 2: memory is pinned (won't be auto-evicted).
+    /// Bit 2: memory is pinned. No production writer sets it; nothing in
+    /// the engine reads it.
     pub const PINNED: u32 = 1 << 2;
-    /// Bit 3: vector is stale (model fingerprint changed; not re-embedded).
+    /// Bit 3: the vector no longer matches the embedding model
+    /// fingerprint. No production writer sets it; `UPDATE_EMBEDDING`
+    /// clears it.
     pub const STALE: u32 = 1 << 3;
     /// Bits 4..=31 are reserved.
     pub const RESERVED_MASK: u32 = !(ACTIVE | HARD_FORGOTTEN | PINNED | STALE);
 }
 
-// ---------------------------------------------------------------------------
-// MemoryKind ↔ u8 mapping.
-// ---------------------------------------------------------------------------
-//
-// Duplicates `brain_storage::wal::payload::memory_kind_to_u8` (kept
-// private there). If a third caller appears, promote to brain-core.
-
-pub(crate) fn memory_kind_to_u8(k: MemoryKind) -> u8 {
-    match k {
-        MemoryKind::Episodic => 0,
-        MemoryKind::Semantic => 1,
-        MemoryKind::Consolidated => 2,
-    }
-}
-
-#[allow(dead_code)] // used by `crate::sink` and tests
-pub(crate) fn memory_kind_from_u8(b: u8) -> Result<MemoryKind, BadMemoryKind> {
-    Ok(match b {
-        0 => MemoryKind::Episodic,
-        1 => MemoryKind::Semantic,
-        2 => MemoryKind::Consolidated,
-        other => return Err(BadMemoryKind::Invalid(other)),
-    })
-}
-
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadMemoryKind {
     #[error("MemoryKind byte {0} is not in {{0, 1, 2}}")]
+    Invalid(u8),
+}
+
+// ---------------------------------------------------------------------------
+// The contributing subject of a memory row.
+// ---------------------------------------------------------------------------
+
+/// A subject a memory row may be filed under — an end user, agent or
+/// service account whose erasure reaches this row's derived mentions.
+///
+/// Distinct from [`SubjectId`] by what it refuses: the all-zero id is the
+/// knowledge-base subject, which has no contributing end user and which no
+/// erasure reaches, so a memory filed under it is content no erasure can
+/// destroy. It is refused here rather than accepted as "unset", because the
+/// two readings differ by exactly whether an erasure reaches the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemorySubject(SubjectId);
+
+/// Why a subject was refused for a memory row.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectRefused {
+    #[error(
+        "the all-zero subject names the knowledge base, which has no contributing end user and \
+         which no erasure reaches; it is refused rather than accepted as an unset subject"
+    )]
+    KnowledgeBase,
+}
+
+impl MemorySubject {
+    /// The subject a first-party write names for itself.
+    ///
+    /// Refuses the knowledge-base subject, so a caller that reached here with
+    /// an unbound credential identity cannot file its memory beyond the reach
+    /// of every erasure.
+    pub fn new(subject: SubjectId) -> Result<Self, SubjectRefused> {
+        if subject.is_knowledge_base() {
+            Err(SubjectRefused::KnowledgeBase)
+        } else {
+            Ok(Self(subject))
+        }
+    }
+
+    /// A memory in the namespace's knowledge space has no contributing
+    /// subject. Other spaces validate the optional effective subject.
+    pub fn for_scope(
+        namespace: NamespaceId,
+        space: SpaceId,
+        candidate: Option<SubjectId>,
+    ) -> Result<Option<Self>, SubjectRefused> {
+        if RowScope::new(namespace, space).is_knowledge_space() {
+            return Ok(None);
+        }
+        candidate.map(Self::new).transpose()
+    }
+
+    #[must_use]
+    pub const fn subject(self) -> SubjectId {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0.to_bytes()
+    }
+}
+
+/// Why the tier of a derived claim could not be decided.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum DerivedTierError {
+    #[error(
+        "a derived claim takes the MIN over its evidence and the evidence set is empty; there is \
+         no minimum over nothing"
+    )]
+    NoEvidence,
+    #[error(
+        "evidence memory {0:?} has no row, so its tier cannot bound the derived claim; dropping \
+         it would raise the claim's tier by removing a member of the minimum"
+    )]
+    MissingEvidence(MemoryId),
+    #[error("evidence memory {memory:?} carries an unnameable tier: {source}")]
+    BadTier {
+        memory: MemoryId,
+        source: BadTrustTier,
+    },
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+/// The tier a claim derived from `evidence` takes: the `MIN` over the tier of
+/// every memory it cites (§12a).
+///
+/// This is what closes the laundering path. A statement extracted from
+/// `REPORTED` text is `REPORTED`, and an abstraction over `OBSERVED`
+/// statements is `OBSERVED`, so a poisoned input cannot launder itself upward
+/// through extraction, consolidation or abstraction.
+///
+/// Every cited memory must be present and must carry a nameable tier. A
+/// missing or unreadable member is refused rather than skipped: the minimum
+/// over a set with its lowest member dropped is higher than the minimum over
+/// the set, which is a raise performed by omission.
+pub fn derived_tier_over_evidence(
+    wtxn: &WriteTransaction,
+    evidence: &[MemoryId],
+) -> Result<TrustTier, DerivedTierError> {
+    let t = wtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| DerivedTierError::Storage(e.to_string()))?;
+    derived_tier_from_table(&t, evidence)
+}
+
+/// [`derived_tier_over_evidence`] against an already-open read transaction,
+/// for a worker that decides a derived row's tier before it submits the
+/// write that creates it.
+pub fn derived_tier_over_evidence_ro(
+    rtxn: &ReadTransaction,
+    evidence: &[MemoryId],
+) -> Result<TrustTier, DerivedTierError> {
+    let t = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| DerivedTierError::Storage(e.to_string()))?;
+    derived_tier_from_table(&t, evidence)
+}
+
+fn derived_tier_from_table<T>(t: &T, evidence: &[MemoryId]) -> Result<TrustTier, DerivedTierError>
+where
+    T: ReadableTable<[u8; 16], MemoryMetadata>,
+{
+    if evidence.is_empty() {
+        return Err(DerivedTierError::NoEvidence);
+    }
+    let mut tiers = Vec::with_capacity(evidence.len());
+    for id in evidence {
+        let row = t
+            .get(&id.to_be_bytes())
+            .map_err(|e| DerivedTierError::Storage(e.to_string()))?
+            .ok_or(DerivedTierError::MissingEvidence(*id))?;
+        let tier = row
+            .value()
+            .tier()
+            .map_err(|source| DerivedTierError::BadTier {
+                memory: *id,
+                source,
+            })?;
+        tiers.push(tier);
+    }
+    // `TrustTier::derived` is the rule; this function supplies the set it
+    // folds. A non-empty set always yields a minimum.
+    TrustTier::derived(tiers).ok_or(DerivedTierError::NoEvidence)
+}
+
+/// A stored tier byte this build cannot name.
+///
+/// Never substituted with one it can: a tier decides resolutions (§12a), so
+/// a default in place of a corrupt byte would decide them wrongly rather
+/// than report the corruption.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadTrustTier {
+    #[error("TrustTier byte {0} is not in {{0, 1, 2, 3}}")]
     Invalid(u8),
 }
 
@@ -393,9 +575,31 @@ pub struct MemoryMetadata {
     pub session_id: u64,
     pub slot_id: u64,
     pub slot_version: u32,
+    /// The subject whose content this memory is — the identity whose data
+    /// key its derived mentions are payload under, and the identity whose
+    /// erasure reaches them (§3c). Plaintext scope metadata, which **I2**
+    /// names alongside space, session and the timestamps.
+    ///
+    /// `None` names no contributing end user, and it is the state a write
+    /// whose `act_as` selector named none leaves: a delegation carries a
+    /// subject, and a delegation that names one files the row under that end
+    /// user. A `None` row's typed-graph half is refused rather than
+    /// attributed, because attributing every end user's mentions to the
+    /// delegating credential would put one identity on all of them. The
+    /// all-zero subject is not representable here — see [`MemorySubject`].
+    pub subject_bytes: Option<[u8; 16]>,
 
     // -- Type and content --
     pub kind: u8,
+    /// Provenance tier of this memory's content (§12a). Derived from the
+    /// writing credential and the path, never from a request field, because
+    /// a self-declared tier is the first thing an attacker would set.
+    ///
+    /// Every claim extracted from this memory takes the `MIN` over its
+    /// evidence, of which this row is a member, so a `REPORTED` memory
+    /// cannot yield an `OBSERVED` statement — the raise through extraction
+    /// §12a's inheritance rule exists to stop.
+    pub tier: u8,
     pub text_size: u32,
 
     // -- Temporal (unix nanoseconds) --
@@ -409,6 +613,7 @@ pub struct MemoryMetadata {
     /// time). `None` when the client didn't supply one. Echoed back on
     /// recall via `MemoryResult.occurred_at_unix_nanos`.
     pub occurred_at_unix_nanos: Option<u64>,
+    source_time_span: Option<SourceTimeSpan>,
 
     // -- Salience --
     pub salience: f32,
@@ -426,29 +631,71 @@ pub struct MemoryMetadata {
     pub edges_in_count: u32,
 
     // -- Opt-in dedup index back-reference --
-    /// `Some(BLAKE3(text)[..32])` iff this row was written by an
-    /// ENCODE with `deduplicate = true` — used by `do_forget` /
-    /// slot reclamation to evict the matching `FINGERPRINTS` row
-    /// in the same write txn as the tombstone. `None` for the
-    /// dedup-off path so we don't pay 32 B per row in
-    /// no-schema deployments.
+    /// The row's dedup index digest — a keyed BLAKE3 of the content hash
+    /// under the `(space, subject)` partition's own MAC key (§4c r1), never
+    /// a bare content hash — iff this row was written by an ENCODE with
+    /// `deduplicate = true`. The forget, restore and slot-reclamation apply
+    /// paths read it back to address the matching `FINGERPRINTS` row in the
+    /// same write txn as the tombstone, and the digest rather than the hash
+    /// is what the row keeps for two reasons: the hash does not address the
+    /// entry, and a bare content hash beside the row in the clear would be
+    /// the membership oracle the keyed index exists not to be.
+    /// `None` for the dedup-off path.
     pub content_hash: Option<[u8; 32]>,
 
     // -- Provenance: WAL position of the ENCODE that wrote this row --
     /// LSN of the `WalPayload::Encode` record that created this
-    /// memory. `0` means "unknown" — either the writer has no WAL
-    /// sink wired (test path) or the row predates the field
-    /// (rkyv-schema break would surface that case differently;
-    /// not a concern in the hard-cut shipping model).
+    /// memory. `0` means "unknown".
     ///
-    /// Surfaced through `RecallHit.encoded_at_lsn` →
-    /// `MemoryResult.lsn`, letting a client chain
-    /// `recall → subscribe --start-lsn lsn+1` to "follow this
-    /// memory's downstream events from when it was written."
+    /// Only WAL recovery replay stamps a real LSN here. The live ENCODE
+    /// apply path does not, so a row written while the engine was up
+    /// carries `0` until a replay rewrites it.
+    ///
+    /// Surfaced on recall results as `MemoryResult.lsn`.
     pub encoded_at_lsn: u64,
 }
 
+/// Inclusive span of the known occurrence times of a summary's sources.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceTimeSpan {
+    earliest: u64,
+    latest: u64,
+}
+
+impl SourceTimeSpan {
+    pub fn include(span: Option<Self>, time: u64) -> Self {
+        span.map_or(
+            Self {
+                earliest: time,
+                latest: time,
+            },
+            |span| Self {
+                earliest: span.earliest.min(time),
+                latest: span.latest.max(time),
+            },
+        )
+    }
+
+    pub fn earliest(self) -> u64 {
+        self.earliest
+    }
+
+    pub fn latest(self) -> u64 {
+        self.latest
+    }
+}
+
 impl MemoryMetadata {
+    pub fn with_source_time_span(mut self, span: SourceTimeSpan) -> Self {
+        self.occurred_at_unix_nanos = Some(span.latest());
+        self.source_time_span = Some(span);
+        self
+    }
+
+    pub fn source_time_span(&self) -> Option<SourceTimeSpan> {
+        self.source_time_span
+    }
+
     /// Construct a fresh active memory row.
     ///
     /// Sets `flags = ACTIVE`; all temporal optionals are `None`; salience
@@ -462,6 +709,8 @@ impl MemoryMetadata {
         session_id: SessionId,
         slot_id: u64,
         slot_version: u32,
+        subject: Option<MemorySubject>,
+        tier: TrustTier,
         kind: MemoryKind,
         embedding_model_fp: [u8; 16],
         salience_initial: f32,
@@ -470,6 +719,12 @@ impl MemoryMetadata {
     ) -> Self {
         Self {
             memory_id_bytes: memory_id.to_be_bytes(),
+            // Named, never defaulted. `None` is a decision the write path
+            // makes explicitly — a delegated write names no end user — and
+            // the all-zero knowledge-base subject cannot be spelled here at
+            // all, so no row reaches storage with a subject nobody chose.
+            subject_bytes: subject.map(MemorySubject::to_bytes),
+            tier: crate::statement::resolve::tier_to_byte(tier),
             // The owning tenant — required, never defaulted. The server
             // derives it from the authenticated connection's `(namespace,
             // space)` scope and threads it here; a row can never be built
@@ -487,6 +742,7 @@ impl MemoryMetadata {
             tombstoned_at_unix_nanos: None,
             consolidated_at_unix_nanos: None,
             occurred_at_unix_nanos: None,
+            source_time_span: None,
             salience: salience_initial,
             salience_initial,
             access_count: 0,
@@ -495,28 +751,24 @@ impl MemoryMetadata {
             edges_out_count: 0,
             edges_in_count: 0,
             content_hash: None,
-            // Default to 0 = "unknown LSN". Live writers stamp the
-            // real value via `with_encoded_at_lsn` after they get
-            // the LSN back from `wal_sink.append`. Test fixtures
-            // that bypass the WAL get 0, which is fine — they
-            // don't exercise the `RecallHit.encoded_at_lsn` flow.
+            // 0 = "unknown LSN". Only WAL recovery replay stamps a real
+            // value, via `with_encoded_at_lsn`.
             encoded_at_lsn: 0,
         }
     }
 
-    /// Stamp the content hash on this row. Called by `do_encode`
-    /// when the ENCODE opted in to fingerprint dedup; the value is
-    /// later read by `do_forget` (and the slot-reclamation worker)
-    /// to evict the matching `FINGERPRINTS` entry.
+    /// Stamp the dedup index digest on this row. Set by the ENCODE apply
+    /// path when the request opted in to dedup; the forget, restore and
+    /// slot-reclamation apply paths read it back to address the matching
+    /// `FINGERPRINTS` entry.
     pub fn with_content_hash(mut self, content_hash: [u8; 32]) -> Self {
         self.content_hash = Some(content_hash);
         self
     }
 
-    /// Stamp the WAL LSN this memory was encoded at. Called by
-    /// `do_encode` after `wal_sink.append` returns. Builder-style so
-    /// the field defaults to `0` (unknown) and callers without WAL
-    /// access don't need to thread a value through.
+    /// Stamp the WAL LSN this memory was encoded at. Called only from
+    /// WAL recovery replay, which knows the record's LSN; every other
+    /// writer leaves the field at `0` (unknown).
     pub fn with_encoded_at_lsn(mut self, lsn: u64) -> Self {
         self.encoded_at_lsn = lsn;
         self
@@ -555,6 +807,26 @@ impl MemoryMetadata {
 
     pub fn kind(&self) -> Result<MemoryKind, BadMemoryKind> {
         memory_kind_from_u8(self.kind)
+    }
+
+    /// The subject this memory is filed under, or `None` when the write
+    /// named no contributing end user (§3c).
+    ///
+    /// A stored all-zero subject is reported as `None` rather than as the
+    /// knowledge-base subject: [`MemorySubject`] refuses that id at every
+    /// construction site, so the bytes cannot have come from a write, and
+    /// treating them as a subject would hand an erasure a key to destroy
+    /// that nothing is sealed under.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject_bytes
+            .map(SubjectId::from_bytes)
+            .filter(|s| !s.is_knowledge_base())
+    }
+
+    /// The provenance tier of this memory's content (§12a).
+    pub fn tier(&self) -> Result<TrustTier, BadTrustTier> {
+        crate::statement::resolve::tier_from_byte(self.tier).ok_or(BadTrustTier::Invalid(self.tier))
     }
 
     // ---- Flag helpers ----
@@ -623,8 +895,6 @@ impl redb::Value for MemoryMetadata {
         Self: 'a,
         Self: 'b,
     {
-        // 256-byte scratch is roomy for the ~140-byte struct; rkyv grows
-        // if needed.
         rkyv::to_bytes::<rkyv::rancor::Error>(value)
             .expect("MemoryMetadata is rkyv-serializable")
             .into_vec()
@@ -632,7 +902,7 @@ impl redb::Value for MemoryMetadata {
 
     fn type_name() -> redb::TypeName {
         // Embed schema version so type-confused mismatches surface early.
-        redb::TypeName::new("brain_metadata::MemoryMetadata")
+        redb::TypeName::new("brain_metadata::MemoryMetadata:v2")
     }
 }
 
@@ -645,6 +915,45 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use redb::{Database, ReadableDatabase};
+
+    #[test]
+    fn effective_memory_subject_uses_the_authoritative_knowledge_space() {
+        let namespace = NamespaceId::from(7);
+        let knowledge = SpaceId::from(crate::knowledge_space(namespace.raw()));
+        let other_knowledge = SpaceId::from(crate::knowledge_space(8));
+        let exact_subject = SubjectId::from_bytes([9; 16]);
+        let reserved_subject = SubjectId::from_bytes([0; 16]);
+
+        for candidate in [None, Some(exact_subject), Some(reserved_subject)] {
+            assert_eq!(
+                MemorySubject::for_scope(namespace, knowledge, candidate),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            MemorySubject::for_scope(namespace, other_knowledge, Some(exact_subject)),
+            Ok(Some(MemorySubject::new(exact_subject).unwrap()))
+        );
+    }
+
+    #[test]
+    fn effective_memory_subject_validates_ordinary_space_candidates() {
+        let namespace = NamespaceId::from(7);
+        let ordinary = SpaceId::from([8; 16]);
+        let subject = SubjectId::from_bytes([9; 16]);
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, None),
+            Ok(None)
+        );
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, Some(subject)),
+            Ok(Some(MemorySubject::new(subject).unwrap()))
+        );
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, Some(SubjectId::from_bytes([0; 16]))),
+            Err(SubjectRefused::KnowledgeBase)
+        );
+    }
 
     fn aid(byte: u8) -> SpaceId {
         let mut b = [0u8; 16];
@@ -660,6 +969,8 @@ mod tests {
             SessionId(0xCAFE),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0xAB; 16],
             0.5,
@@ -747,6 +1058,8 @@ mod tests {
                     SessionId(0),
                     i,
                     1,
+                    None,
+                    brain_core::TrustTier::Observed,
                     MemoryKind::Episodic,
                     [0xAB; 16],
                     0.5,
@@ -774,9 +1087,7 @@ mod tests {
         };
 
         // A full keyset walk must return every row exactly once regardless of
-        // direction. The resume cursor is taken from `page.last_key` (the
-        // real index key) — not reconstructed from the row — so the
-        // key/row `created_at` divergence above does not corrupt the boundary.
+        // direction, even when the index key and row disagree on creation time.
         for descending in [false, true] {
             let mut ids: Vec<[u8; 16]> = Vec::new();
             let mut after: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = None;
@@ -790,13 +1101,13 @@ mod tests {
                     &filter,
                 )
                 .unwrap();
-                for r in &page.rows {
-                    ids.push(r.memory_id_bytes);
+                for (_, row) in &page.rows {
+                    ids.push(row.memory_id_bytes);
                 }
                 if !page.has_more {
                     break;
                 }
-                after = page.last_key;
+                after = page.rows.last().map(|(key, _)| *key);
             }
             let unique: std::collections::HashSet<_> = ids.iter().collect();
             assert_eq!(
@@ -827,6 +1138,8 @@ mod tests {
             context,
             0x1234_5678,
             42,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Semantic,
             [0; 16],
             0.5,

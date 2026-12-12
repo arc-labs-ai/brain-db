@@ -1,13 +1,17 @@
-//! Statement family — 8 tables.
+//! Statement family — 13 tables.
 //!
-//! - [`STATEMENTS_TABLE`]                  — primary `StatementId → StatementMetadata`.
-//! - [`STATEMENTS_BY_SUBJECT_TABLE`]       — subject-anchored secondary.
-//! - [`STATEMENTS_BY_PREDICATE_TABLE`]     — predicate-anchored secondary.
-//! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`] — object-side reverse index.
-//! - [`STATEMENTS_BY_EVENT_TIME_TABLE`]    — time-range Event queries.
-//! - [`STATEMENTS_BY_EVIDENCE_TABLE`]      — reverse: which statements derive from memory M.
-//! - [`STATEMENT_CHAIN_TABLE`]             — supersession-chain traversal.
-//! - [`EVIDENCE_OVERFLOW_TABLE`]           — long evidence lists that don't fit inline.
+//! - the statement table                   — primary `StatementId → StatementMetadata`.
+//! - [`STATEMENTS_BY_SUBJECT_TABLE`]        — subject-anchored secondary.
+//! - [`STATEMENTS_BY_CELL_TABLE`]           — the cell index: `(subject, predicate)`.
+//! - [`STATEMENTS_BY_PREDICATE_TABLE`]      — predicate-anchored secondary.
+//! - [`STATEMENTS_BY_SUBJECT_ID_TABLE`]     — subject-anchored keyset-pagination resume.
+//! - [`STATEMENTS_BY_PREDICATE_ID_TABLE`]   — predicate-anchored keyset-pagination resume.
+//! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`]  — object-side reverse index.
+//! - [`STATEMENTS_BY_EVENT_TIME_TABLE`]     — time-range Event queries.
+//! - [`STATEMENTS_BY_EVIDENCE_TABLE`]       — reverse: which statements derive from memory M.
+//! - [`STATEMENTS_BY_SESSION_TABLE`]        — session-anchored listing.
+//! - [`STATEMENT_CHAIN_TABLE`]              — supersession-chain traversal.
+//! - [`EVIDENCE_OVERFLOW_TABLE`]            — long evidence lists that don't fit inline.
 //!
 //! `StatementMetadata.evidence_inline` is a parallel structure
 //! carrying confidence + timestamp + extractor, and the typed
@@ -36,8 +40,7 @@ use smallvec::SmallVec;
 // primary `STATEMENTS_TABLE` stays keyed by `StatementId`; the scope
 // lives on the row.
 
-pub const STATEMENTS_TABLE: TableDefinition<'static, [u8; 16], StatementMetadata> =
-    TableDefinition::new("statements");
+pub use crate::space_stats::OpenStatementRows;
 
 /// `(namespace_id, space_id_bytes, EntityId, kind, predicate_id,
 /// is_current, statement_id)` → `StatementId.to_bytes()`.
@@ -55,6 +58,83 @@ pub const STATEMENTS_BY_SUBJECT_TABLE: TableDefinition<
     (u32, [u8; 16], [u8; 16], u8, u32, u8, [u8; 16]),
     [u8; 16],
 > = TableDefinition::new("statements_by_subject");
+
+/// `(namespace_id, space_id_bytes, subject_bytes, predicate_id, is_current,
+/// statement_id)` → `StatementId.to_bytes()`.
+///
+/// **The cell index.** A cell is one `(subject, predicate)` pair, and a cell
+/// is what a caller declares when it names the question. Every row of one
+/// cell shares a key prefix here, so resolving a declared cell is a bounded
+/// range over that prefix and never a walk over the subject's other
+/// predicates.
+///
+/// `kind` is **not** a key column, and that is the point. `StatementKind`
+/// admits `Custom(u8)` from byte 6 up, so the kinds are not enumerable: a
+/// caller that names a cell without naming a kind cannot be served by fanning
+/// out over the kinds, and a kind column above the predicate would make every
+/// such read a per-subject walk. A kind the caller does name is applied
+/// against the row, which costs nothing — a cell holds one statement 77.7% of
+/// the time.
+///
+/// `is_current` is a **coarse pre-filter and never the answer.** It records
+/// the stored state only — `Currency::reportable()` and not tombstoned and
+/// not superseded — while `Statement::is_current(now)` additionally folds
+/// `[valid_from, valid_to)`, and time eligibility is never stored (**I7**). A
+/// lapsed lease and a future plan both carry the bit set. Every reader
+/// therefore ranges **both** halves of the bit and decides currency from the
+/// primary row, which is also what distinguishes a cell whose claims are all
+/// displaced from a cell that does not exist.
+///
+/// The trailing statement id keeps the index multi-value: a multi-valued
+/// predicate holding several current claims for one subject gets one row per
+/// claim rather than colliding on a single key.
+#[allow(clippy::type_complexity)] // a redb composite-key tuple, not worth a type alias
+pub const STATEMENTS_BY_CELL_TABLE: TableDefinition<
+    'static,
+    (u32, [u8; 16], [u8; 16], u32, u8, [u8; 16]),
+    [u8; 16],
+> = TableDefinition::new("statements_by_cell");
+
+/// One key of [`STATEMENTS_BY_CELL_TABLE`].
+pub type CellIndexKey = (u32, [u8; 16], [u8; 16], u32, u8, [u8; 16]);
+
+/// Build the cell-index key addressing exactly one statement.
+#[must_use]
+pub fn cell_index_key(
+    scope: RowScope,
+    subject_bytes: [u8; 16],
+    predicate_id: u32,
+    is_current: u8,
+    statement_id_bytes: [u8; 16],
+) -> CellIndexKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        subject_bytes,
+        predicate_id,
+        is_current,
+        statement_id_bytes,
+    )
+}
+
+/// The inclusive range covering one whole cell — **both** `is_current`
+/// halves, every kind, every claim.
+///
+/// Taking both halves is not caution: the displaced rows are what tell a cell
+/// that was emptied apart from a cell that never existed (§5b), and the bit
+/// alone cannot answer currency because it does not carry the validity window
+/// (**I7**).
+#[must_use]
+pub fn cell_index_bounds(
+    scope: RowScope,
+    subject_bytes: [u8; 16],
+    predicate_id: u32,
+) -> (CellIndexKey, CellIndexKey) {
+    (
+        cell_index_key(scope, subject_bytes, predicate_id, 0, [0u8; 16]),
+        cell_index_key(scope, subject_bytes, predicate_id, u8::MAX, [0xffu8; 16]),
+    )
+}
 
 /// `(namespace_id, space_id_bytes, predicate_id, kind, confidence_bucket,
 /// statement_id)` → `StatementId.to_bytes()`.
@@ -131,6 +211,30 @@ pub const STATEMENTS_BY_EVIDENCE_TABLE: TableDefinition<
     (),
 > = TableDefinition::new("statements_by_evidence");
 
+/// `(namespace_id, space_id_bytes, session_id, statement_id)` → `()`.
+///
+/// Session-anchored listing index. A range scan over
+/// `(namespace, space, session, *)` yields exactly the statements extracted
+/// within that session, so scoping a read to one conversation costs that
+/// conversation's rows and not the space's. `session_id` is carried
+/// verbatim, `0` included: a statement with no session occupies the
+/// `session_id = 0` range and is therefore unreachable from a scan for any
+/// other session, and a scan for `0` reaches only statements with no
+/// session. "Every session" is the absence of a scan bound, never the value
+/// `0`.
+///
+/// The trailing `statement_id` is the only varying column below the
+/// session and it never changes, so supersession, tombstoning and a
+/// confidence recompute all leave a row where it is — the same immutable
+/// ordering [`STATEMENTS_BY_SUBJECT_ID_TABLE`] relies on for keyset
+/// pagination resume.
+#[allow(clippy::type_complexity)]
+pub const STATEMENTS_BY_SESSION_TABLE: TableDefinition<
+    'static,
+    (u32, [u8; 16], u64, [u8; 16]),
+    (),
+> = TableDefinition::new("statements_by_session");
+
 /// `(namespace_id, space_id_bytes, chain_root, version)` →
 /// `StatementId.to_bytes()`. Walk this to reconstruct the supersession
 /// chain of a statement.
@@ -141,24 +245,31 @@ pub const STATEMENT_CHAIN_TABLE: TableDefinition<
     [u8; 16],
 > = TableDefinition::new("statement_chain");
 
-pub const EVIDENCE_OVERFLOW_TABLE: TableDefinition<'static, [u8; 16], EvidenceOverflow> =
+/// `(namespace_id, space_id_bytes, overflow_id_bytes)` → evidence entries.
+/// Readers must hold the owning statement's scope and overflow id. Every
+/// scope's overflow rows occupy one contiguous range.
+pub const EVIDENCE_OVERFLOW_TABLE: TableDefinition<'static, EvidenceOverflowKey, EvidenceOverflow> =
     TableDefinition::new("evidence_overflow");
 
-/// Queue of statement ids awaiting Statement-HNSW embedding.
-///
-/// Populated by `insert_new_statement` (statement create + supersede paths)
-/// and drained by the per-shard `StatementEmbedWorker`. Tombstone removes
-/// the row so a forget cascade doesn't pull a doomed statement into the
-/// HNSW. The value is the enqueue timestamp in unix nanos — used only for
-/// observability (worker logs "oldest pending" age), not for ordering.
-///
-/// A redb table rather than an in-memory channel for two reasons:
-/// crash-safe — a shard that restarts after extractor commit but before
-/// the worker drains still has the queue rows; and naturally idempotent —
-/// re-running the worker on the same row does not double-insert because
-/// the worker removes the row only after a successful HNSW write.
-pub const STATEMENT_EMBED_QUEUE_TABLE: TableDefinition<'static, [u8; 16], u64> =
-    TableDefinition::new("statement_embed_queue");
+/// Scope and the overflow id cited by a statement in that scope.
+pub type EvidenceOverflowKey = (u32, [u8; 16], [u8; 16]);
+
+/// Address an overflow row in its owning statement's scope.
+#[must_use]
+pub fn evidence_overflow_key(scope: RowScope, overflow: [u8; 16]) -> EvidenceOverflowKey {
+    (scope.namespace_id, scope.space_id_bytes, overflow)
+}
+
+/// Inclusive bounds for every evidence overflow row in one scope.
+#[must_use]
+pub fn evidence_overflow_scope_bounds(
+    scope: RowScope,
+) -> (EvidenceOverflowKey, EvidenceOverflowKey) {
+    (
+        evidence_overflow_key(scope, [0; 16]),
+        evidence_overflow_key(scope, [0xff; 16]),
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Tombstone-reason discriminant.
@@ -188,9 +299,18 @@ pub mod tombstone_reason {
 /// Per-evidence row stored inside `StatementMetadata.evidence_inline`.
 /// Mirrors `brain_core::EvidenceEntry`; uses `confidence_milli`
 /// (u16) so the rkyv-archived shape is fixed-width and cache-friendly.
+///
+/// The statement row's `writer_key_id` identifies the full writer, including
+/// the delegated subject. Each entry's `source_group_id` identifies the citing
+/// credential without that subject. Evidence from two end users under one
+/// principal therefore shares a group even though their claims have different
+/// writers.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EvidenceEntryRow {
     pub memory_id_bytes: [u8; 16],
+    /// The source that cited this memory. Half the key, so a row has no form
+    /// in which it is absent.
+    pub source_group_id: u64,
     pub confidence_milli: u16,
     pub timestamp_unix_nanos: u64,
     pub extractor_id: u32,
@@ -201,6 +321,7 @@ impl EvidenceEntryRow {
     pub fn from_entry(e: &EvidenceEntry) -> Self {
         Self {
             memory_id_bytes: e.memory_id.to_be_bytes(),
+            source_group_id: e.source_group.group_id(),
             confidence_milli: e.confidence_milli,
             timestamp_unix_nanos: e.timestamp_unix_nanos,
             extractor_id: e.extractor_id.raw(),
@@ -211,6 +332,7 @@ impl EvidenceEntryRow {
     pub fn to_entry(&self) -> EvidenceEntry {
         EvidenceEntry {
             memory_id: MemoryId::from_be_bytes(self.memory_id_bytes),
+            source_group: brain_core::SourceGroup::from_group_id(self.source_group_id),
             confidence_milli: self.confidence_milli,
             timestamp_unix_nanos: self.timestamp_unix_nanos,
             extractor_id: ExtractorId::from(self.extractor_id),
@@ -406,23 +528,26 @@ pub struct StatementMetadata {
     pub space_id_bytes: [u8; 16],
     /// Conversation/run this statement was extracted from — the REAL
     /// per-utterance `session_id`, copied from the source memory (or the
-    /// explicit `STATEMENT_CREATE` request). A GROUPING/FILTER column,
-    /// NOT part of the `(namespace, space)` isolation prefix: no
-    /// secondary-index key includes it. `0` is the default session.
-    /// Appended after the scope so old rkyv rows still decode (positional).
+    /// explicit `STATEMENT_CREATE` request). `0` means the statement
+    /// carries no session, and a filter naming a session never admits it.
+    ///
+    /// A GROUPING column, not an isolation boundary: `(namespace, space)`
+    /// alone is the tenant wall, and the scope prefix of every secondary
+    /// index leads with it. [`STATEMENTS_BY_SESSION_TABLE`] keys on this
+    /// value below that prefix, so a session-scoped read ranges over one
+    /// session inside one tenant.
     pub session_id: u64,
     pub chain_root_bytes: [u8; 16],
     pub version: u32,
-    /// Fact=0 / Preference=1 / Event=2 per `brain_core::StatementKind`.
+    /// `brain_core::StatementKind::as_u8`: the six built-ins are
+    /// Fact=0 / Preference=1 / Event=2 / Attribute=3 / Relation=4 /
+    /// Directive=5, and any byte from `FIRST_CUSTOM_BYTE` (6) up is a
+    /// user-declared `Custom` kind. The set is open.
     pub kind: u8,
     pub subject_entity_bytes: [u8; 16],
     /// Subject kind: `0` = `SubjectRef::Entity`, `1` = `SubjectRef::Pending`
     /// (in which case `subject_entity_bytes` holds the pending audit id),
     /// `2` = `SubjectRef::Memory` (the bytes hold the source memory id).
-    /// rkyv is positional, so this repurposes the former
-    /// `subject_is_pending` slot in place. Readers that asked
-    /// `subject_is_pending == 0` ("is an entity subject") stay correct as
-    /// `subject_kind == 0`.
     pub subject_kind: u8,
     pub predicate_id: u32,
     /// rkyv-encoded `StatementObject` (via [`encode_object`]).
@@ -438,8 +563,9 @@ pub struct StatementMetadata {
     pub event_at_unix_nanos: Option<u64>,
     pub superseded_by_bytes: Option<[u8; 16]>,
     pub supersedes_bytes: Option<[u8; 16]>,
-    /// Inline evidence list. Bounded length (`INLINE_EVIDENCE_CAP = 8`
-    /// ); overflow spills into `evidence_overflow`.
+    /// Inline evidence list, bounded at `INLINE_EVIDENCE_CAP = 8`
+    /// entries; beyond that the list spills into
+    /// [`EVIDENCE_OVERFLOW_TABLE`].
     pub evidence_inline: Vec<EvidenceEntryRow>,
     pub evidence_overflow_id_bytes: Option<[u8; 16]>,
     pub tombstoned: u8,
@@ -455,14 +581,44 @@ pub struct StatementMetadata {
     /// Bit flags. Bits in use:
     /// - bit 0: row was authored from an open-vocabulary write
     ///   (predicate origin is `ImplicitFromWrite`).
-    /// - bit 1: `OUTSIDE_ACTIVE_SCHEMA` — set lazily by SCHEMA_UPLOAD
-    ///   when the row's predicate is not in the new active schema
-    ///   version. Allows readers to surface "pre-schema" data while
-    ///   schema-strict queries can opt to filter it out.
+    /// - bit 1: `OUTSIDE_ACTIVE_SCHEMA` — the row's predicate is not in
+    ///   the namespace's active schema version. No production writer
+    ///   sets it.
     pub flags: u32,
     /// `1` if the row is stateful (per-statement signal), `0` otherwise.
     /// Copied from `PredicateDefinition.is_stateful` at write time.
     pub is_stateful: u8,
+    /// The one stored state this claim is in; see
+    /// [`crate::statement::resolve::currency_to_byte`].
+    pub currency: u8,
+    /// The record-axis instant this claim entered `currency`.
+    pub state_since_unix_nanos: u64,
+    /// Whether the claim affirms its object or denies it; see
+    /// [`crate::statement::resolve::polarity_to_byte`]. Stored, never
+    /// inferred from the text.
+    pub polarity: u8,
+    /// Provenance tier; see [`crate::statement::resolve::tier_to_byte`]. A
+    /// higher tier wins outright in a single-valued cell and between two claims
+    /// naming one object; claims naming different objects of a multi-valued
+    /// cell coexist whatever their tiers.
+    pub tier: u8,
+    /// Stable identifier of the key that wrote the claim. Two claims carrying
+    /// one `writer_key_id` are one channel, which is what the resolution
+    /// ladder reads to tell a source correcting itself from a dispute between
+    /// two sources.
+    pub writer_key_id: u64,
+    /// The subject a delegated write was made on behalf of. `None` is a
+    /// first-party write, and a claim written through a subject's own channel
+    /// is never defeated silently by a tier comparison.
+    pub writer_acts_as: Option<[u8; 16]>,
+    /// Which kind of subject `writer_acts_as` holds — the same encoding as
+    /// `subject_kind`. Carries no meaning when `writer_acts_as` is `None`.
+    pub writer_acts_as_kind: u8,
+    /// The end user whose memory asserted this claim — not
+    /// `subject_entity_bytes`, which is the S of the triple. Plaintext beside
+    /// the other scope columns, so the claims an erasure would have to find
+    /// can be found. `None` on a claim with no contributing end user.
+    pub asserted_by_bytes: Option<[u8; 16]>,
 }
 
 /// Bit flags written to [`StatementMetadata::flags`].
@@ -474,13 +630,12 @@ pub mod statement_flags {
     /// cleared but `IMPLICIT_PREDICATE` remains as historical signal.
     pub const IMPLICIT_PREDICATE: u32 = 1 << 0;
     /// The statement's predicate is not present in the namespace's
-    /// active schema version. Set on SCHEMA_UPLOAD for pre-existing
-    /// rows whose predicate is missing from the new schema, and on
-    /// open-vocabulary STATEMENT_CREATE when the predicate gets
-    /// interned but a schema is already active in some other
-    /// namespace. Readers must keep returning these rows; queries
-    /// running in strict mode use the flag to decide whether to
-    /// drop them.
+    /// active schema version. Readers must keep returning these rows;
+    /// a strict-mode query uses the flag to decide whether to drop
+    /// them.
+    ///
+    /// No production writer sets or clears it: neither SCHEMA_UPLOAD nor
+    /// STATEMENT_CREATE runs the sweep that would.
     pub const OUTSIDE_ACTIVE_SCHEMA: u32 = 1 << 1;
 }
 
@@ -535,6 +690,32 @@ impl StatementMetadata {
     pub fn is_current(&self) -> bool {
         self.is_current != 0
     }
+
+    /// Whether a read can still reach this claim, on either axis — which is
+    /// what makes a citation it carries a **readable** citation (§9).
+    ///
+    /// Three states fail it, and each is excluded from every read rather than
+    /// merely not current:
+    ///
+    /// - **tombstoned** — the row is withdrawn storage: no read reports it,
+    ///   and the reclamation sweep removes it outright once its grace closes;
+    /// - **`Voided`** — declared never to have been true, so a world-time
+    ///   read excludes the interval instead of reporting one that ended
+    ///   (§7a);
+    /// - **`Retracted`** — withdrawn by an operation naming the claim.
+    ///
+    /// `Superseded`, `Contested`, `Stale` and `Unsupported` all pass: the
+    /// record axis keeps a displaced claim, a contested cell returns every
+    /// contesting claim marked as such, and an unsupported claim is revivable
+    /// (**I7**). A claim in one of those states is still something a read can
+    /// hand back, so a citation it makes is still a citation that must not
+    /// point at nothing.
+    #[must_use]
+    pub fn is_readable(&self) -> bool {
+        !self.is_tombstoned()
+            && self.currency != crate::statement::resolve::currency_byte::VOIDED
+            && self.currency != crate::statement::resolve::currency_byte::RETRACTED
+    }
 }
 
 impl StatementMetadata {
@@ -562,12 +743,17 @@ impl StatementMetadata {
 impl_redb_rkyv_value!(StatementMetadata, "brain_metadata::StatementMetadata");
 
 /// Overflow row for statements whose inline evidence list outgrew the
-/// `INLINE_EVIDENCE_CAP = 8` inline budget. Four parallel vectors per
-/// — one entry across all = one `EvidenceEntry`.
+/// `INLINE_EVIDENCE_CAP = 8` inline budget. Five parallel vectors —
+/// index `i` across all five is one `EvidenceEntry`.
+///
+/// `source_group_ids[i]` with `memory_ids[i]` is entry `i`'s corroboration key.
+/// Independent credentials citing one memory remain distinct in overflow just
+/// as they do in the inline buffer.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EvidenceOverflow {
     pub overflow_id_bytes: [u8; 16],
     pub memory_ids: Vec<[u8; 16]>,
+    pub source_group_ids: Vec<u64>,
     pub extractor_ids: Vec<u32>,
     pub confidences_milli: Vec<u16>,
     pub timestamps_unix_nanos: Vec<u64>,
@@ -576,9 +762,9 @@ pub struct EvidenceOverflow {
 
 impl EvidenceOverflow {
     /// Build an overflow row from a slice of brain-core
-    /// `EvidenceEntry` values. The four parallel vectors line up:
-    /// `memory_ids[i]`, `confidences_milli[i]`, `timestamps[i]`,
-    /// `extractor_ids[i]` together describe entry `i`.
+    /// `EvidenceEntry` values. The five parallel vectors line up:
+    /// `memory_ids[i]`, `source_group_ids[i]`, `confidences_milli[i]`,
+    /// `timestamps[i]`, `extractor_ids[i]` together describe entry `i`.
     #[must_use]
     pub fn from_entries(
         overflow_id: EvidenceOverflowId,
@@ -587,11 +773,13 @@ impl EvidenceOverflow {
     ) -> Self {
         let n = entries.len();
         let mut memory_ids = Vec::with_capacity(n);
+        let mut source_group_ids = Vec::with_capacity(n);
         let mut extractor_ids = Vec::with_capacity(n);
         let mut confidences_milli = Vec::with_capacity(n);
         let mut timestamps_unix_nanos = Vec::with_capacity(n);
         for e in entries {
             memory_ids.push(e.memory_id.to_be_bytes());
+            source_group_ids.push(e.source_group.group_id());
             extractor_ids.push(e.extractor_id.raw());
             confidences_milli.push(e.confidence_milli);
             timestamps_unix_nanos.push(e.timestamp_unix_nanos);
@@ -599,6 +787,7 @@ impl EvidenceOverflow {
         Self {
             overflow_id_bytes: overflow_id.to_bytes(),
             memory_ids,
+            source_group_ids,
             extractor_ids,
             confidences_milli,
             timestamps_unix_nanos,
@@ -611,7 +800,7 @@ impl EvidenceOverflow {
         EvidenceOverflowId::from(self.overflow_id_bytes)
     }
 
-    /// Project the four parallel vectors back into a `Vec<EvidenceEntry>`.
+    /// Project the five parallel vectors back into a `Vec<EvidenceEntry>`.
     /// Truncates to the shortest vector length defensively — corrupt
     /// rows should never reach here (rkyv `check_bytes` validates).
     #[must_use]
@@ -619,12 +808,14 @@ impl EvidenceOverflow {
         let n = self
             .memory_ids
             .len()
+            .min(self.source_group_ids.len())
             .min(self.extractor_ids.len())
             .min(self.confidences_milli.len())
             .min(self.timestamps_unix_nanos.len());
         (0..n)
             .map(|i| EvidenceEntry {
                 memory_id: MemoryId::from_be_bytes(self.memory_ids[i]),
+                source_group: brain_core::SourceGroup::from_group_id(self.source_group_ids[i]),
                 confidence_milli: self.confidences_milli[i],
                 timestamp_unix_nanos: self.timestamps_unix_nanos[i],
                 extractor_id: ExtractorId::from(self.extractor_ids[i]),
@@ -636,19 +827,56 @@ impl EvidenceOverflow {
 impl_redb_rkyv_value!(EvidenceOverflow, "brain_metadata::EvidenceOverflow");
 
 // ---------------------------------------------------------------------------
+// Subject-reference bytes.
+// ---------------------------------------------------------------------------
+
+/// The stored byte for each [`SubjectRef`] variant. Stable; never reassigned.
+/// Used by `subject_kind` and, for a delegated write, by
+/// `writer_acts_as_kind`.
+pub mod subject_kind_byte {
+    pub const ENTITY: u8 = 0;
+    pub const PENDING: u8 = 1;
+    pub const MEMORY: u8 = 2;
+}
+
+/// Split a subject reference into its 16 identity bytes and its kind byte.
+/// Entity, memory and audit ids occupy disjoint byte spaces, so the kind byte
+/// is what disambiguates them on read.
+#[must_use]
+pub fn subject_to_bytes(subject: SubjectRef) -> ([u8; 16], u8) {
+    match subject {
+        SubjectRef::Entity(id) => (id.to_bytes(), subject_kind_byte::ENTITY),
+        SubjectRef::Pending(audit) => (audit.to_bytes(), subject_kind_byte::PENDING),
+        SubjectRef::Memory(id) => (id.to_be_bytes(), subject_kind_byte::MEMORY),
+    }
+}
+
+/// Rebuild a subject reference from its stored bytes. An unrecognised kind
+/// byte is corruption, not a default: naming a subject the engine cannot
+/// classify is the one outcome the kind byte exists to prevent.
+#[must_use]
+pub fn subject_from_bytes(bytes: [u8; 16], kind: u8) -> Option<SubjectRef> {
+    Some(match kind {
+        subject_kind_byte::ENTITY => SubjectRef::Entity(EntityId::from_bytes(bytes)),
+        subject_kind_byte::PENDING => SubjectRef::Pending(brain_core::AuditId::from_bytes(bytes)),
+        subject_kind_byte::MEMORY => {
+            SubjectRef::Memory(brain_core::MemoryId::from_raw(u128::from_be_bytes(bytes)))
+        }
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Projections — Statement (brain-core) ↔ StatementMetadata (rkyv row).
 // ---------------------------------------------------------------------------
 
-/// `Statement → StatementMetadata`. Derives the `is_current` byte from
-/// `superseded_by / tombstoned` only — validity-window timing is left
-/// to query-time.
+/// `Statement → StatementMetadata`. The `is_current` byte is derived from the
+/// claim's stored state together with `superseded_by` / `tombstoned`;
+/// validity-window timing is left to query-time, because a lapsed lease and a
+/// future plan are both current rows a read declines to report.
 #[must_use]
 pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetadata {
-    let (subject_entity_bytes, subject_kind) = match s.subject {
-        SubjectRef::Entity(id) => (id.to_bytes(), 0u8),
-        SubjectRef::Pending(audit) => (audit.to_bytes(), 1u8),
-        SubjectRef::Memory(id) => (id.to_be_bytes(), 2u8),
-    };
+    let (subject_entity_bytes, subject_kind) = subject_to_bytes(s.subject);
     let object_discriminant = s.object.discriminant() + 1;
     let object_blob = encode_object(&s.object);
 
@@ -667,7 +895,19 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         .map(|r| r.as_u8())
         .unwrap_or(tombstone_reason::NOT_TOMBSTONED);
 
-    let is_current = u8::from(!s.tombstoned && s.superseded_by.is_none());
+    // A row the cell index reports as current must be one a read may report a
+    // value from. `Contested` is displaced by nobody and tombstoned by
+    // nobody, so without the state in this expression it would land current.
+    let is_current =
+        u8::from(s.currency.reportable() && !s.tombstoned && s.superseded_by.is_none());
+
+    let (writer_acts_as, writer_acts_as_kind) = match s.writer.acts_as {
+        Some(subject) => {
+            let (bytes, kind) = subject_to_bytes(subject);
+            (Some(bytes), kind)
+        }
+        None => (None, subject_kind_byte::ENTITY),
+    };
 
     StatementMetadata {
         statement_id_bytes: s.id.to_bytes(),
@@ -709,6 +949,14 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         // right bits after `metadata_from_statement` returns.
         flags: 0,
         is_stateful: u8::from(s.is_stateful),
+        currency: crate::statement::resolve::currency_to_byte(s.currency),
+        state_since_unix_nanos: s.state_since_unix_nanos,
+        polarity: crate::statement::resolve::polarity_to_byte(s.polarity),
+        tier: crate::statement::resolve::tier_to_byte(s.tier),
+        writer_key_id: s.writer.key_id,
+        writer_acts_as,
+        writer_acts_as_kind,
+        asserted_by_bytes: s.asserted_by.map(brain_core::SubjectId::to_bytes),
     }
 }
 
@@ -721,13 +969,19 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
     let kind = m.kind()?;
     let object = decode_object(&m.object_blob)?;
 
-    let subject = match m.subject_kind {
-        0 => SubjectRef::Entity(EntityId::from_bytes(m.subject_entity_bytes)),
-        2 => SubjectRef::Memory(brain_core::MemoryId::from_raw(u128::from_be_bytes(
-            m.subject_entity_bytes,
-        ))),
-        // 1 (and any unknown byte, defensively) → Pending.
-        _ => SubjectRef::Pending(brain_core::AuditId::from_bytes(m.subject_entity_bytes)),
+    let subject = subject_from_bytes(m.subject_entity_bytes, m.subject_kind)?;
+
+    // Stored channels supply writer provenance to the ladder. Corroboration
+    // groups belong to the evidence entries; new citations require the live
+    // authenticated channel. The row carries no credential group for its writer.
+    // An undecodable delegated subject refuses the row.
+    let writer = match m.writer_acts_as {
+        Some(bytes) => brain_core::WriterChannel::delegated(
+            m.writer_key_id,
+            m.writer_key_id,
+            subject_from_bytes(bytes, m.writer_acts_as_kind)?,
+        ),
+        None => brain_core::WriterChannel::first_party(m.writer_key_id),
     };
 
     let evidence = if let Some(bytes) = m.evidence_overflow_id_bytes {
@@ -766,6 +1020,12 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
         tombstone_reason,
         record_invalidated_at_unix_nanos: m.record_invalidated_at_unix_nanos,
         is_stateful: m.is_stateful != 0,
+        polarity: crate::statement::resolve::polarity_from_byte(m.polarity)?,
+        tier: crate::statement::resolve::tier_from_byte(m.tier)?,
+        writer,
+        asserted_by: m.asserted_by_bytes.map(brain_core::SubjectId::from_bytes),
+        currency: crate::statement::resolve::currency_from_byte(m.currency)?,
+        state_since_unix_nanos: m.state_since_unix_nanos,
     })
 }
 
@@ -779,10 +1039,13 @@ mod tests {
     use crate::tables::fresh_db;
     use brain_core::{EntityId, MemoryId, SessionId};
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     fn sample_evidence_entry(byte: u8, confidence_milli: u16) -> EvidenceEntry {
         EvidenceEntry {
-            memory_id: MemoryId::pack(byte as u16, SessionId::DEFAULT.into(), 0),
+            memory_id: MemoryId::pack((byte as u16).into(), SessionId::DEFAULT.into(), 0),
+            // Each entry carries a distinct corroborating credential group.
+            source_group: brain_core::SourceGroup::from_group_id(u64::from(byte) + 100),
             confidence_milli,
             timestamp_unix_nanos: 1_700_000_000_000_000_000,
             extractor_id: ExtractorId::from(0),
@@ -809,6 +1072,135 @@ mod tests {
         }
     }
 
+    /// Every claim field the resolution ladder reads survives the row.
+    /// Losing any of them reloads a stored claim with provenance it never had,
+    /// and the ladder then decides the next write against the wrong pair.
+    #[test]
+    fn the_claim_fields_the_ladder_reads_survive_the_row() {
+        let subject = SubjectRef::Entity(EntityId::new());
+        let channels = [
+            brain_core::WriterChannel::first_party(0),
+            brain_core::WriterChannel::first_party(7),
+            brain_core::WriterChannel::delegated(3, 9, subject),
+            brain_core::WriterChannel::delegated(
+                3,
+                9,
+                SubjectRef::Memory(MemoryId::pack(3, SessionId::DEFAULT.into(), 0)),
+            ),
+        ];
+        for writer in channels {
+            for polarity in [brain_core::Polarity::Affirmed, brain_core::Polarity::Denied] {
+                for tier in [
+                    brain_core::TrustTier::Reported,
+                    brain_core::TrustTier::Observed,
+                    brain_core::TrustTier::Asserted,
+                    brain_core::TrustTier::Curated,
+                ] {
+                    let s = Statement::new_root(
+                        StatementId::new(),
+                        StatementKind::Fact,
+                        subject,
+                        PredicateId::from(7u32),
+                        StatementObject::Value(StatementValue::Text("blue".into())),
+                        polarity,
+                        tier,
+                        writer,
+                        0.9,
+                        EvidenceRef::default(),
+                        ExtractorId::from(0),
+                        1_700_000_000_000_000_000,
+                        1,
+                    );
+                    let scope = RowScope::from_bytes(0, [0xAB; 16]);
+                    let back = statement_from_metadata(&metadata_from_statement(&s, scope))
+                        .expect("a row this crate wrote must decode");
+                    assert_eq!(back.polarity, polarity);
+                    assert_eq!(back.tier, tier);
+                    assert_eq!(back.writer.identity(), writer.identity());
+                    assert_eq!(back.writer.acts_as, writer.acts_as);
+                }
+            }
+        }
+    }
+
+    /// A claim no read may report a value from must not be reachable under the
+    /// cell index's current prefix. `Contested` is displaced by nobody and
+    /// tombstoned by nobody, which is exactly how it used to land current.
+    #[test]
+    fn only_a_reportable_state_sets_the_current_bit() {
+        let s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(EntityId::new()),
+            PredicateId::from(7u32),
+            StatementObject::Value(StatementValue::Text("blue".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1_700_000_000_000_000_000,
+            1,
+        );
+        let scope = RowScope::from_bytes(0, [0xAB; 16]);
+        assert!(metadata_from_statement(&s, scope).is_current());
+        for state in [
+            brain_core::Currency::Superseded,
+            brain_core::Currency::Contested,
+            brain_core::Currency::Stale,
+            brain_core::Currency::Unsupported,
+            brain_core::Currency::Retracted,
+        ] {
+            let mut s = s.clone();
+            s.currency = state;
+            assert!(
+                !metadata_from_statement(&s, scope).is_current(),
+                "{state:?} must not set the current bit"
+            );
+        }
+    }
+
+    /// A stored byte the engine cannot name is corruption, and the projection
+    /// refuses the row rather than inventing the provenance it is missing.
+    #[test]
+    fn an_unknown_claim_byte_refuses_the_row() {
+        let s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(EntityId::new()),
+            PredicateId::from(7u32),
+            StatementObject::Value(StatementValue::Text("blue".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::delegated(9, 9, SubjectRef::Entity(EntityId::new())),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1_700_000_000_000_000_000,
+            1,
+        );
+        let scope = RowScope::from_bytes(0, [0xAB; 16]);
+        let good = metadata_from_statement(&s, scope);
+        assert!(statement_from_metadata(&good).is_some());
+
+        let mut m = good.clone();
+        m.polarity = 9;
+        assert!(statement_from_metadata(&m).is_none(), "polarity");
+        let mut m = good.clone();
+        m.tier = 9;
+        assert!(statement_from_metadata(&m).is_none(), "tier");
+        let mut m = good.clone();
+        m.currency = 9;
+        assert!(statement_from_metadata(&m).is_none(), "currency");
+        let mut m = good.clone();
+        m.writer_acts_as_kind = 9;
+        assert!(statement_from_metadata(&m).is_none(), "acts_as kind");
+        let mut m = good;
+        m.subject_kind = 9;
+        assert!(statement_from_metadata(&m).is_none(), "subject kind");
+    }
+
     #[test]
     fn confidence_bucket_clamps() {
         assert_eq!(confidence_bucket(0.0), 0);
@@ -830,7 +1222,7 @@ mod tests {
             .map(|i| sample_evidence_entry(i as u8, (i as u16) * 100))
             .collect();
         let row = EvidenceOverflow::from_entries(id, &entries, 1_700_000_000_000_000_000);
-        let key = row.overflow_id_bytes;
+        let key = evidence_overflow_key(RowScope::from_bytes(7, [8; 16]), row.overflow_id_bytes);
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -845,5 +1237,76 @@ mod tests {
         assert_eq!(got, row);
         let back = got.to_entries();
         assert_eq!(back, entries);
+    }
+
+    #[test]
+    fn evidence_overflow_scope_ranges_isolate_and_round_trip_interleaved_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let scope = RowScope::from_bytes(7, [8; 16]);
+        let sibling = RowScope::from_bytes(7, [9; 16]);
+        let stranger = RowScope::from_bytes(8, [8; 16]);
+        let absent = RowScope::from_bytes(7, [10; 16]);
+        let entries = vec![sample_evidence_entry(1, 750)];
+        let expected: Vec<_> = [[0; 16], [2; 16], [0xff; 16]]
+            .into_iter()
+            .map(|id| {
+                (
+                    evidence_overflow_key(scope, id),
+                    EvidenceOverflow::from_entries(EvidenceOverflowId::from(id), &entries, 123),
+                )
+            })
+            .collect();
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut table = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+            for (key, row) in &expected {
+                table.insert(key, row).unwrap();
+            }
+            for other in [sibling, stranger] {
+                for id in [[1; 16], [3; 16]] {
+                    let row =
+                        EvidenceOverflow::from_entries(EvidenceOverflowId::from(id), &entries, 456);
+                    table
+                        .insert(&evidence_overflow_key(other, id), &row)
+                        .unwrap();
+                }
+            }
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+        let (lo, hi) = evidence_overflow_scope_bounds(scope);
+        let rows: Vec<_> = table
+            .range(lo..=hi)
+            .unwrap()
+            .map(|entry| {
+                let (key, row) = entry.unwrap();
+                (key.value(), row.value())
+            })
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows[1].1.to_entries(), entries);
+        let (lo, hi) = evidence_overflow_scope_bounds(absent);
+        assert_eq!(table.range(lo..=hi).unwrap().count(), 0);
+        assert!(table
+            .get(&evidence_overflow_key(sibling, [2; 16]))
+            .unwrap()
+            .is_none());
+        for other in [sibling, stranger] {
+            let (lo, hi) = evidence_overflow_scope_bounds(other);
+            let keys: Vec<_> = table
+                .range(lo..=hi)
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    evidence_overflow_key(other, [1; 16]),
+                    evidence_overflow_key(other, [3; 16]),
+                ]
+            );
+        }
     }
 }

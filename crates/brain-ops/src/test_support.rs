@@ -16,9 +16,9 @@ use std::sync::Arc;
 use brain_embed::Dispatcher;
 use brain_index::{
     GraphRetriever, LexicalRetriever, SemanticRetriever, SharedHnsw, TantivyLexicalRetriever,
-    TantivyShard,
 };
 use brain_metadata::MetadataDb;
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::response::ResponseBody;
 
 use crate::DispatchOutcome;
@@ -36,67 +36,99 @@ pub fn single_body(outcome: DispatchOutcome) -> ResponseBody {
     }
 }
 
-/// Build a real `LexicalRetriever` backed by a `TantivyShard` opened
-/// against `dir`. Tests pass a `tempfile::TempDir` so the indexes live
-/// for the duration of the test only.
-///
-/// Production shards never construct retrievers this way — they go
-/// through `spawn_shard`, which propagates open + recovery failures
-/// through `ShardError`. Tests can `expect()` here because a failing
-/// open on a fresh tempdir is a bug in the helper, not a runtime
-/// concern under test.
+/// Build a lexical retriever that opens each namespace's index on first use.
 #[must_use]
-pub fn tantivy_for_tests(dir: &Path) -> Arc<dyn LexicalRetriever> {
-    let startup = TantivyShard::open(dir).expect("TantivyShard::open(tempdir) must succeed");
-    Arc::new(
-        TantivyLexicalRetriever::new(startup.shard)
-            .expect("TantivyLexicalRetriever::new must succeed on a fresh tempdir"),
-    )
+pub fn tantivy_for_tests(
+    dirs: crate::index::text_indexer::ShardLexicalDirs,
+) -> Arc<dyn LexicalRetriever> {
+    Arc::new(TantivyLexicalRetriever::new(
+        crate::index::text_indexer::lexical_indexes(dirs),
+    ))
 }
 
 /// Rebuild the memory-text lexical index from redb and return a fresh
 /// retriever over it. Fixtures encode through the writer (redb + HNSW)
 /// but no background text-indexer runs in a unit test, so the lexical
 /// lane would otherwise stay empty. Production keeps it populated (the
-/// indexer worker, or `rebuild_memory_text` on cold start), and the read
-/// path's structural abstention relies on that: a stored memory's own
-/// words confirm it lexically, so a genuine hit is never dropped as
-/// unanchored semantic noise. Call this after seeding and before recall
-/// so the fixture matches a fully-indexed shard.
+/// indexer worker, or `rebuild_memory_text` on cold start), so a fixture
+/// that skips this measures a shard with one retrieval lane dark. Call it
+/// after seeding and before recall so the fixture matches a fully-indexed
+/// shard.
 #[must_use]
-pub fn reindex_memory_lexical_for_tests(
-    dir: &Path,
-    metadata: &MetadataDb,
-) -> Arc<dyn LexicalRetriever> {
-    crate::index::text_indexer::rebuild_memory_text(dir, metadata)
-        .expect("rebuild_memory_text on a tempdir must succeed");
-    tantivy_for_tests(dir)
+pub fn reindex_memory_lexical_for_tests(ctx: &crate::OpsContext) -> Arc<dyn LexicalRetriever> {
+    // One rebuild per space: an index belongs to one space and its swap
+    // touches that space's directory alone, so every space the fixture
+    // seeded memories into needs its own pass.
+    let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(
+        ctx.executor.stores.catalog().clone(),
+    );
+    for (namespace, store) in ctx.executor.stores.sweep_namespaces() {
+        for space in seeded_memory_spaces(store.as_ref(), namespace) {
+            crate::index::text_indexer::rebuild_memory_text(
+                &dirs,
+                brain_index::SpaceAddress::new(namespace, space),
+                store.as_ref(),
+            )
+            .expect("rebuild_memory_text on a tempdir must succeed");
+        }
+    }
+    tantivy_for_tests(dirs)
+}
+
+/// Every space of `namespace` that holds at least one memory row in `store`.
+fn seeded_memory_spaces(
+    store: &brain_metadata::MetadataDb,
+    namespace: brain_core::NamespaceId,
+) -> std::collections::BTreeSet<brain_core::SpaceId> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use redb::ReadableTable;
+    let rtxn = store.read_txn().expect("read txn");
+    let table = rtxn.open_table(MEMORIES_TABLE).expect("memories table");
+    table
+        .iter()
+        .expect("iterate memories")
+        .map(|row| row.expect("memory row").1.value())
+        .filter(|meta| meta.namespace_id == namespace.raw())
+        .map(|meta| brain_core::SpaceId::from(meta.space_id_bytes))
+        .collect()
 }
 
 /// Build a real `SemanticRetriever` over the in-memory HNSW. The
 /// statement-side HNSW is left `None` — the integration tests that
 /// exercise statement-semantic paths build the index themselves.
+///
+/// Takes the resolver, not one store: the retriever reads each row from the
+/// store of the namespace the query names. Pass the fixture's own resolver
+/// rather than building a second one — two resolvers over one shard root each
+/// open the same per-namespace file and redb refuses the second open.
 #[must_use]
 pub fn semantic_for_tests(
     embedder: Arc<dyn Dispatcher>,
     memory_index: SharedHnsw,
-    metadata: Arc<MetadataDb>,
+    stores: brain_planner::executor::context::NamespaceStores,
 ) -> Arc<dyn SemanticRetriever> {
     Arc::new(
         crate::index::semantic_retriever::BrainSemanticRetriever::new(
             embedder,
             memory_index,
             None,
-            metadata,
+            stores,
         ),
     )
 }
 
-/// Build a real `GraphRetriever` over the redb metadata store.
+/// Build a real `GraphRetriever` over the namespace store set.
+///
+/// Takes the resolver, not one store: every walk resolves its store from the
+/// namespace its own config names. Pass the fixture's own resolver rather
+/// than building a second one — two resolvers over one shard root each open
+/// the same per-namespace file and redb refuses the second open.
 #[must_use]
-pub fn graph_for_tests(metadata: Arc<MetadataDb>) -> Arc<dyn GraphRetriever> {
+pub fn graph_for_tests(
+    stores: brain_planner::executor::context::NamespaceStores,
+) -> Arc<dyn GraphRetriever> {
     Arc::new(crate::index::graph_retriever::BrainGraphRetriever::new(
-        metadata,
+        stores,
     ))
 }
 
@@ -104,35 +136,43 @@ pub fn graph_for_tests(metadata: Arc<MetadataDb>) -> Arc<dyn GraphRetriever> {
 /// each test's set-up stays a one-liner.
 #[must_use]
 pub fn retrievers_for_tests(
-    dir: &Path,
     embedder: Arc<dyn Dispatcher>,
     memory_index: SharedHnsw,
-    metadata: Arc<MetadataDb>,
+    stores: brain_planner::executor::context::NamespaceStores,
 ) -> (
     Arc<dyn LexicalRetriever>,
     Arc<dyn SemanticRetriever>,
     Arc<dyn GraphRetriever>,
 ) {
     (
-        tantivy_for_tests(dir),
-        semantic_for_tests(embedder, memory_index, metadata.clone()),
-        graph_for_tests(metadata),
+        tantivy_for_tests(crate::index::text_indexer::ShardLexicalDirs::from_catalog(
+            stores.catalog().clone(),
+        )),
+        semantic_for_tests(embedder, memory_index, stores.clone()),
+        graph_for_tests(stores),
     )
 }
 
 /// One-shot helper: build a default `OpsContext` whose three retriever
-/// slots are wired to real impls backed by `dir`. Pulls the embedder /
+/// slots are wired to the executor's namespace stores. Pulls the embedder /
 /// memory HNSW / metadata out of the already-built `ExecutorContext`
 /// so the test only has to pass one `ExecutorContext` value.
 #[must_use]
 pub fn ops_context_for_tests(
     executor: brain_planner::ExecutorContext,
-    dir: &Path,
+    _dir: &Path,
 ) -> crate::OpsContext {
     let embedder = executor.embedder.clone();
     let memory_index = executor.index.clone();
-    let metadata = executor.metadata.clone();
-    let (lexical, semantic, graph) = retrievers_for_tests(dir, embedder, memory_index, metadata);
+    // The resolver, not one store. Every row a retriever reads — a memory,
+    // an entity, a relation, a statement — is written on behalf of one tenant
+    // and lands in that tenant's database, so a retriever over
+    // `stores.shared()` searches a file the write path never touched and
+    // every lane comes back empty. Both the semantic and the graph lane
+    // resolve their store per call from this resolver.
+    let (lexical, semantic, graph) =
+        retrievers_for_tests(embedder, memory_index, executor.stores.clone());
+    let executor = executor.with_semantic_retriever(semantic.clone());
     crate::OpsContext::new(executor, lexical, semantic, graph)
 }
 
@@ -158,6 +198,180 @@ pub fn ops_context_for_tests_owning_tempdir(
     ctx
 }
 
+/// A fixture rooted in one shard directory, with the two stores a test has to
+/// tell apart.
+///
+/// `shard` holds what must never be split per tenant — the namespace name→id
+/// registry above all. `tenant` holds the authenticated caller's rows, and is
+/// the store every write in the fixture lands in. Seeding one and reading the
+/// other is the single most expensive mistake available here: the row is
+/// written, the read finds nothing, and the test reports an engine fault.
+pub struct KeyedOpsFixture {
+    pub ctx: crate::OpsContext,
+    /// Shard-level state: the namespace registry, worker checkpoints.
+    pub shard: SharedMetadataDb,
+    /// The caller namespace's own database — where a write lands and where a
+    /// fixture's own assertions must read.
+    pub tenant: SharedMetadataDb,
+}
+
+/// The one namespace→store resolver a fixture may hold, keyed so that writes
+/// land.
+///
+/// Two resolvers over one shard root each open the same per-namespace file and
+/// redb refuses the second open, so the writer and the executor must share
+/// **this** value rather than build one apiece. The keys are attached on the
+/// chain from construction because [`NamespaceStores`] caches every database it
+/// opens: a store opened keyless stays keyless and keeps refusing every entity
+/// write and every space provisioning.
+///
+/// [`NamespaceStores`]: brain_planner::executor::context::NamespaceStores
+#[must_use]
+pub fn keyed_stores_for_tests(
+    shard: SharedMetadataDb,
+    shard_root: &Path,
+) -> brain_planner::executor::context::NamespaceStores {
+    brain_planner::executor::context::NamespaceStores::new(shard, shard_root.to_path_buf())
+        .with_key_sources(Arc::new(
+            brain_planner::executor::context::FixtureKeySources,
+        ))
+}
+
+/// Build an `ExecutorContext` that resolves through `stores` — the same
+/// resolver the writer was built over.
+#[must_use]
+pub fn executor_sharing_stores(
+    embedder: Arc<dyn Dispatcher>,
+    index: brain_index::SharedHnsw,
+    stores: brain_planner::executor::context::NamespaceStores,
+    writer: Arc<dyn brain_planner::WriterHandle>,
+) -> brain_planner::ExecutorContext {
+    brain_planner::ExecutorContext::new(embedder, index, stores, writer)
+}
+
+/// The store a write made on behalf of `namespace` lands in.
+///
+/// A fixture's own assertions read here. The shard store — `MetadataDb::open`'s
+/// return value, the one a fixture builds first — holds the namespace registry
+/// and nothing a tenant owns, so a row asserted against it is always absent and
+/// the test reports the write path as broken.
+#[must_use]
+pub fn tenant_store_for(
+    ctx: &crate::OpsContext,
+    namespace: brain_core::NamespaceId,
+) -> SharedMetadataDb {
+    ctx.executor
+        .stores
+        .get(namespace)
+        .expect("tenant_store_for: namespace store must open")
+}
+
+/// The store `name`'s writes land in, for a fixture that knows the namespace it
+/// dispatched under by name rather than by id.
+///
+/// The name→id resolution is the registry's, so it reads the shard store; the
+/// returned handle is the tenant's.
+#[must_use]
+pub fn tenant_store_named(ctx: &crate::OpsContext, name: &str) -> SharedMetadataDb {
+    let rtxn = ctx
+        .executor
+        .stores
+        .shared()
+        .read_txn()
+        .expect("tenant_store_named: shard read txn");
+    let id = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, name)
+        .expect("tenant_store_named: registry read")
+        .unwrap_or_else(|| panic!("tenant_store_named: namespace {name} was never interned"));
+    drop(rtxn);
+    tenant_store_for(ctx, id)
+}
+
+/// The store a [`crate::RequestCaller::for_tests`] write lands in.
+#[must_use]
+pub fn default_tenant_store(ctx: &crate::OpsContext) -> SharedMetadataDb {
+    default_tenant(ctx).1
+}
+
+/// The namespace a [`crate::RequestCaller::for_tests`] write is owned by, and
+/// the store it lands in.
+///
+/// That caller holds the default space, and dispatch leaves a default-space
+/// caller's scope alone: the per-request context keeps the shared context's
+/// own namespace, which is `SYSTEM`. Resolving the caller's namespace STRING
+/// instead would intern a second namespace and open a store the write never
+/// touched.
+///
+/// A fixture that writes a memory row by hand needs both halves: the row
+/// carries its owning namespace and every read re-checks it
+/// (`memory_in_caller_scope`), so a row stamped with another namespace is
+/// walled out of its own caller's reads.
+#[must_use]
+pub fn default_tenant(ctx: &crate::OpsContext) -> (brain_core::NamespaceId, SharedMetadataDb) {
+    let namespace = ctx.executor.caller_namespace;
+    (namespace, tenant_store_for(ctx, namespace))
+}
+
+/// The store memory `id`'s row lives in, read from the id itself.
+///
+/// A `MemoryId` carries its namespace in its top 32 bits, so a fixture
+/// asserting against a row it was handed needs no separate record of which
+/// tenant wrote it.
+#[must_use]
+pub fn store_of_memory(ctx: &crate::OpsContext, id: brain_core::MemoryId) -> SharedMetadataDb {
+    tenant_store_for(ctx, id.namespace())
+}
+
+/// Builds a test executor whose writer shares its keyed namespace stores.
+#[must_use]
+pub fn keyed_executor_for_tests(
+    embedder: Arc<dyn Dispatcher>,
+    index: brain_index::SharedHnsw,
+    hnsw_writer: brain_index::Writer,
+    shard: SharedMetadataDb,
+    shard_root: &Path,
+) -> brain_planner::ExecutorContext {
+    let stores = keyed_stores_for_tests(shard, shard_root);
+    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), hnsw_writer));
+    executor_sharing_stores(
+        embedder,
+        index,
+        stores,
+        writer as Arc<dyn brain_planner::WriterHandle>,
+    )
+}
+
+/// The whole default fixture: one keyed shard root, one resolver shared by the
+/// writer and the executor, real retrievers over the caller's own store.
+///
+/// A test that needs to configure the writer (an event bus, a WAL sink, a
+/// question index) builds it from [`keyed_stores_for_tests`] and finishes with
+/// [`executor_sharing_stores`] instead; everything else wants this.
+#[must_use]
+pub fn keyed_ops_context_for_tests(
+    embedder: Arc<dyn Dispatcher>,
+    shard_root: &Path,
+) -> KeyedOpsFixture {
+    let shard: SharedMetadataDb = Arc::new(
+        MetadataDb::open(shard_root.join("metadata.redb"))
+            .expect("keyed_ops_context_for_tests: shard store must open"),
+    );
+    let (index, hnsw_writer) = brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+        .expect("keyed_ops_context_for_tests: SharedHnsw::new");
+    let stores = keyed_stores_for_tests(shard.clone(), shard_root);
+    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let executor = executor_sharing_stores(
+        embedder,
+        index,
+        stores,
+        writer as Arc<dyn brain_planner::WriterHandle>,
+    );
+    let tenant = executor
+        .tenant_store()
+        .expect("keyed_ops_context_for_tests: caller namespace store must open");
+    let ctx = ops_context_for_tests(executor, shard_root);
+    KeyedOpsFixture { ctx, shard, tenant }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     /// Run an async test body inside a fresh Glommio executor on a
@@ -181,4 +395,42 @@ mod linux {
             .join()
             .expect("test executor join")
     }
+}
+
+/// Intern two distinct namespaces in `db` and return their ids.
+///
+/// # Why this exists
+///
+/// Every worker test in this repo runs a single namespace, so a background
+/// sweep that silently narrows to one tenant passes all of them. Once each
+/// namespace has its own metadata store, a sweep written against one handle
+/// instead of `NamespaceStores::sweep_targets()` stops processing every other
+/// tenant's rows — and nothing fails.
+///
+/// A sweep test is therefore only meaningful if rows exist under **two**
+/// namespaces and the assertion covers both. This seeds the namespaces; the
+/// test seeds its own rows under each, because every worker sweeps a different
+/// table and there is no useful generic row.
+///
+/// ```ignore
+/// let (ns_a, ns_b) = two_namespaces(&db);
+/// seed_my_rows(&db, ns_a);
+/// seed_my_rows(&db, ns_b);
+/// run_the_sweep();
+/// assert_swept(ns_a);
+/// assert_swept(ns_b);  // the half that catches a narrowed sweep
+/// ```
+#[must_use]
+pub fn two_namespaces(db: &MetadataDb) -> (brain_core::NamespaceId, brain_core::NamespaceId) {
+    let wtxn = db.write_txn().expect("two_namespaces: write txn");
+    let a = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant-a", 1)
+        .expect("intern tenant-a");
+    let b = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant-b", 2)
+        .expect("intern tenant-b");
+    wtxn.commit().expect("two_namespaces: commit");
+    assert_ne!(
+        a, b,
+        "two_namespaces must return distinct ids or a sweep test proves nothing"
+    );
+    (a, b)
 }

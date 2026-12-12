@@ -1,22 +1,9 @@
-//! Top-level dispatch. Routes a wire `RequestBody` to its handler
-//! and returns a wire `ResponseBody`: each operation
-//! is a request-response interaction (or streaming for SUBSCRIBE).
-//!
-//! The `match req { … }` is exhaustive over `RequestBody`'s variants.
-//! When the wire shape gains a new variant, this file fails to
-//! compile until the corresponding arm is added — the bug-prevention
-//! guarantee we want.
-//!
-//! The dispatcher is complete: every data-plane and typed-graph
-//! variant routes to a real handler. `OpError::NotYetImplemented` now
-//! marks only the two arms this crate deliberately does not own — the
-//! connection-lifecycle ops handled by the network layer
-//! (`brain-server`) and, on non-Linux builds, the SUBSCRIBE stub that
-//! stands in for the io_uring-backed streaming path.
+//! Native permissions, caller scope and dispatch for catalog requests and
+//! operations buffered in an exact-space transaction.
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits as perm_bits;
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 
 use crate::context::OpsContext;
@@ -31,11 +18,13 @@ use crate::error::OpError;
 /// tests use [`RequestCaller::for_tests`].
 #[derive(Debug, Clone)]
 pub struct RequestCaller {
+    operation_key: Option<[u8; 16]>,
     /// Authenticated space, resolved from the API key.
     pub space_id: SpaceId,
     /// Tenant identity (reserved audit tag; currently zeroed).
     pub org_id: [u8; 16],
-    /// User identity (optional human/service). Zero when not bound.
+    /// Credential user identity. Dispatch refuses entity mention writes from
+    /// keys carrying an all-zero user ID.
     pub user_id: [u8; 16],
     /// Schema namespace the caller may address, resolved from the key.
     pub namespace: String,
@@ -53,6 +42,33 @@ pub struct RequestCaller {
     /// test path or pre-handshake dispatch); the auto-abort sweep
     /// treats all-zero as a no-op.
     pub connection_id: [u8; 16],
+    /// Whether this request arrived over a connection that protects its
+    /// contents: TLS, mTLS, or loopback.
+    ///
+    /// Defaults to `false` and is raised only by the connection layer, which
+    /// is the only place that knows the transport. Fail-closed on purpose:
+    /// an unconfirmed connection refuses to carry a plaintext provider key,
+    /// so a future transport that forgets to set this errs toward refusing a
+    /// registration rather than leaking one.
+    pub transport_confidential: bool,
+    /// Whether this caller is a delegated (`act_as`) identity rather than the
+    /// connection principal itself.
+    ///
+    /// Provenance, not a request field: the connection layer sets it when it
+    /// builds the effective caller, and nothing on the wire can raise it. It
+    /// is what caps the delegated trust tier at `Observed` — a channel that
+    /// recorded what an end user said has observed something, it has not
+    /// asserted a fact.
+    pub delegated: bool,
+    /// The end user a delegated request acts for, derived from
+    /// `act_as.subject` inside the effective `(namespace, space)`.
+    ///
+    /// `None` on a first-party caller, which is its own subject, and on a
+    /// delegated caller whose selector named no end user — still legitimate,
+    /// and it simply has nothing per-subject to erase. The connection layer
+    /// is the only writer: a subject is a data-partitioning claim, so it
+    /// widens no capability and nothing downstream may invent one.
+    pub delegated_subject: Option<brain_core::SubjectId>,
 }
 
 impl RequestCaller {
@@ -74,7 +90,33 @@ impl RequestCaller {
             permissions,
             space_string: String::new(),
             connection_id: [0u8; 16],
+            transport_confidential: false,
+            delegated: false,
+            delegated_subject: None,
+            operation_key: None,
         }
+    }
+
+    /// Bind the write key after operation admission.
+    #[must_use]
+    pub fn with_operation_key(mut self, key: [u8; 16]) -> Self {
+        self.operation_key = Some(key);
+        self
+    }
+
+    /// The native idempotency key, or the admitted operation identity.
+    pub fn operation_key(&self) -> Result<[u8; 16], OpError> {
+        self.operation_key
+            .ok_or_else(|| OpError::Internal("operation identity is unavailable".into()))
+    }
+
+    /// Mark this request as having arrived over a connection that protects
+    /// its contents. Called by the connection layer once it knows the
+    /// transport.
+    #[must_use]
+    pub fn with_confidential_transport(mut self) -> Self {
+        self.transport_confidential = true;
+        self
     }
 
     /// Test-only caller: a fully-scoped caller with FULL permissions and
@@ -86,13 +128,143 @@ impl RequestCaller {
     pub fn for_tests() -> Self {
         Self {
             space_id: SpaceId::default(),
-            org_id: [0u8; 16],
-            user_id: [0u8; 16],
+            org_id: [0x66; 16],
+            // Non-zero on purpose: the all-zero id is the reserved
+            // knowledge-base subject, which has no contributing end user and
+            // which no erasure reaches. A caller that writes an entity name
+            // files it under its own credential identity, so a test caller
+            // needs a real one or it cannot write a name at all.
+            //
+            // It is `FIXTURE_SUBJECT` exactly, because the in-process fixture
+            // key source admits that subject and no other: a mention sealed
+            // under any other id is refused here as it would be in production.
+            user_id: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             namespace: String::new(),
             permissions: perm_bits::FULL,
             space_string: String::new(),
             connection_id: [0u8; 16],
+            transport_confidential: true,
+            delegated: false,
+            delegated_subject: None,
+            operation_key: None,
         }
+    }
+
+    /// Mark this caller as a delegated (`act_as`) identity acting for
+    /// `subject`. Called by the connection layer when it materializes the
+    /// effective caller.
+    ///
+    /// `None` is a delegated request that named no end user: it writes, and
+    /// it has nothing per-subject to erase. The two are set together because
+    /// a delegation and the end user it is for are one fact about the
+    /// request, and a caller marked delegated without its subject files every
+    /// end user's rows under one identity.
+    #[must_use]
+    pub fn delegated(mut self, subject: Option<brain_core::SubjectId>) -> Self {
+        self.delegated = true;
+        self.delegated_subject = subject;
+        self
+    }
+
+    /// The subject this caller's entity mentions belong to (§3c), or `None`
+    /// when the request names none.
+    ///
+    /// A first-party key writes for itself, so its own credential identity
+    /// IS the contributing subject and erasing it reaches exactly the
+    /// mentions it wrote. A **delegated** write carries an end user's
+    /// content and names that end user in `act_as.subject`, so it answers the
+    /// subject derived from it — the identity whose data key its rows are
+    /// sealed under and whose erasure destroys them. A delegated request that
+    /// named no end user answers `None` and has nothing per-subject to erase.
+    /// Dispatch refuses entity mention writes from keys without a user
+    /// identity. Context stamping leaves their first-party subject absent.
+    #[must_use]
+    pub fn mention_subject(&self) -> Option<brain_metadata::tables::entity_mention::SubjectId> {
+        if self.delegated {
+            return self
+                .delegated_subject
+                .filter(|subject| !subject.is_knowledge_base());
+        }
+        (self.user_id != [0; 16]).then(|| brain_core::SubjectId::from_bytes(self.user_id))
+    }
+
+    /// The full writer identifies the credential and delegated end user, so
+    /// two end users can dispute each other. The source group identifies only
+    /// the credential, so those users cannot corroborate each other.
+    #[must_use]
+    pub fn writer_channel(&self) -> brain_core::WriterChannel {
+        let digest = |tag: &[u8], subject: Option<brain_core::SubjectId>| {
+            let mut h = blake3::Hasher::new();
+            h.update(tag);
+            h.update(&self.org_id);
+            h.update(&self.user_id);
+            if let Some(subject) = subject {
+                h.update(b"acting-for:");
+                h.update(&subject.to_bytes());
+            }
+            let mut k = [0u8; 8];
+            k.copy_from_slice(&h.finalize().as_bytes()[..8]);
+            u64::from_le_bytes(k)
+        };
+        let group_id = digest(b"brain_ops::source_group:", None);
+        let writer_id = digest(b"brain_ops::writer_channel:", self.delegated_subject);
+        match self.delegated_subject {
+            Some(subject) => brain_core::WriterChannel::delegated(
+                group_id,
+                writer_id,
+                brain_core::SubjectRef::Entity(brain_core::EntityId::from_bytes(
+                    subject.to_bytes(),
+                )),
+            ),
+            None if self.delegated => brain_core::WriterChannel {
+                key_id: writer_id,
+                source_group_id: group_id,
+                acts_as: None,
+            },
+            None => brain_core::WriterChannel::first_party(writer_id),
+        }
+    }
+
+    /// The trust tier this identity may act and write at (§12a).
+    ///
+    /// Derived from the credential and the channel, never from the request: a
+    /// delegated write carries end-user content and is `Observed`; a
+    /// first-party key asserting explicitly is `Asserted`. `Curated` is the
+    /// knowledge-base curator's tier and no capability bit grants it, so no
+    /// credential reaches it today — which is what makes a `Curated` claim
+    /// undefeatable through this surface.
+    #[must_use]
+    pub fn trust_tier(&self) -> brain_core::TrustTier {
+        if self.delegated {
+            brain_core::TrustTier::Observed
+        } else {
+            brain_core::TrustTier::Asserted
+        }
+    }
+
+    /// The writer an exact-space claim is stored and replayed under: the same tier, writer
+    /// channel and asserting subject a STATEMENT_CREATE through the shared store records.
+    ///
+    /// # Errors
+    /// `PermanentFault` when the caller's tier is one no claim may carry.
+    pub fn claim_writer(&self) -> Result<brain_storage::wal::payload::ClaimWriter, OpError> {
+        let writer = self.writer_channel();
+        brain_storage::wal::payload::ClaimWriter::new(
+            self.trust_tier() as u8,
+            writer.key_id,
+            writer.source_group_id,
+            writer
+                .acts_as
+                .map(|subject| match subject {
+                    brain_core::SubjectRef::Entity(entity) => Ok(entity.to_bytes()),
+                    other => Err(OpError::PermanentFault(format!(
+                        "a claim writer acts for an entity subject, not {other:?}"
+                    ))),
+                })
+                .transpose()?,
+            self.mention_subject().map(|subject| subject.to_bytes()),
+        )
+        .map_err(|error| OpError::PermanentFault(format!("claim writer: {error}")))
     }
 
     /// Stamp the wire-level session id minted at HELLO/WELCOME. The
@@ -166,6 +338,73 @@ impl RequestCaller {
     }
 }
 
+/// Owned create input for resolving the effective namespace on a blocking owner.
+pub struct PreparedNativeSpaceCreate {
+    namespace: String,
+    space: SpaceId,
+    effective_label: String,
+    request_id: [u8; 16],
+    metadata: Option<Vec<u8>>,
+}
+
+impl PreparedNativeSpaceCreate {
+    #[must_use]
+    pub fn into_parts(self) -> (String, SpaceId, String, [u8; 16], SpaceCreateRequest) {
+        (
+            self.namespace,
+            self.space,
+            self.effective_label,
+            self.request_id,
+            SpaceCreateRequest {
+                metadata: self.metadata,
+                act_as: None,
+            },
+        )
+    }
+}
+
+/// Check native create authority against the authenticated, effective caller.
+/// Namespace storage resolution happens after this handoff.
+pub fn prepare_native_space_create(
+    caller: RequestCaller,
+    request: SpaceCreateRequest,
+) -> Result<PreparedNativeSpaceCreate, OpError> {
+    let body = RequestBody::SpaceCreate(request);
+    enforce_permission(&caller, &body)?;
+    enforce_namespace(&caller, &body)?;
+    if caller.namespace == brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE {
+        return Err(OpError::Unauthorized(
+            "SPACE_CREATE cannot target the reserved system namespace".into(),
+        ));
+    }
+    brain_metadata::namespace::validate_namespace_name(&caller.namespace)
+        .map_err(|error| OpError::Unauthorized(format!("SPACE_CREATE: {error}")))?;
+    if caller.space_id == SpaceId::NIL {
+        return Err(OpError::Unauthorized(
+            "SPACE_CREATE requires an authenticated space".into(),
+        ));
+    }
+
+    let RequestBody::SpaceCreate(SpaceCreateRequest { metadata, .. }) = body else {
+        unreachable!("wrapped a SpaceCreate body above")
+    };
+    let request_id = caller.operation_key()?;
+    Ok(PreparedNativeSpaceCreate {
+        namespace: caller.namespace,
+        space: caller.space_id,
+        effective_label: caller.space_string,
+        request_id,
+        metadata,
+    })
+}
+
+/// Check a native request's permission and target namespace against the
+/// authenticated, effective caller, as [`dispatch`] does before any work.
+pub fn authorize_native_request(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
+    enforce_permission(caller, req)?;
+    enforce_namespace(caller, req)
+}
+
 /// Result of dispatching a single wire request.
 ///
 /// `Single` carries the one response body for ops that finish in a
@@ -205,350 +444,150 @@ pub async fn dispatch(
     caller: RequestCaller,
     ctx: &OpsContext,
 ) -> Result<DispatchOutcome, OpError> {
-    // First gate: every op carries a required-permission tag. An API
-    // key without the bit gets rejected before any work is done.
-    enforce_permission(&caller, &req)?;
-    // Second gate: handlers that act as a specific space_id must see
-    // the AUTH-bound one, not whatever the client claimed. Namespace
-    // checks for schema-touching ops happen inside the namespace-bound
-    // handlers (SCHEMA_UPLOAD, etc.).
-    enforce_namespace(&caller, &req)?;
-    // Reads are structurally isolated to the caller's own space: RECALL no
-    // longer carries any client-supplied space filter, so the handlers scope
-    // to `caller.space_id` unconditionally. There is no cross-space read path
-    // to gate here.
-
+    let req = match crate::NativeRoute::for_caller(req, &caller)? {
+        #[cfg(not(test))]
+        crate::NativeRoute::Catalog(RequestBody::SpaceList(_)) => {
+            return Err(OpError::InvalidRequest(
+                "SPACE_LIST requires the shard space catalog".into(),
+            ));
+        }
+        crate::NativeRoute::Catalog(body) => body,
+        crate::NativeRoute::Transaction(body) => {
+            let txn_id = match &body {
+                RequestBody::Forget(request) => request.txn_id,
+                RequestBody::Link(request) => request.txn_id,
+                RequestBody::Unlink(request) => request.txn_id,
+                _ => None,
+            }
+            .ok_or(OpError::TxnNotFound)?;
+            if ctx.transaction_space_reader(txn_id)?.is_none() {
+                return Err(OpError::TxnNotFound);
+            }
+            body
+        }
+        crate::NativeRoute::SpaceRequired => return Err(OpError::SpaceRequired),
+        crate::NativeRoute::Refused(refusal) => {
+            return Err(OpError::ExactSpaceUnsupported(refusal))
+        }
+        crate::NativeRoute::Owner(_) | crate::NativeRoute::Ingress => {
+            return Err(OpError::InvalidRequest(
+                "request requires the space owner or connection layer".into(),
+            ));
+        }
+    };
     let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    // Shorthand: one frame, wrap into DispatchOutcome::Single.
-    let single = DispatchOutcome::Single;
+    let single = DispatchOutcome::single;
     match req {
-        // -----------------------------------------------------------
-        // Cognitive primitives.
-        // Handlers read `ctx.executor.caller_space` to populate
-        // `space_id` on the writer Ops they build; the per-request
-        // clone above ensures they see the auth-time value, not the
-        // shared per-shard default.
-        // -----------------------------------------------------------
-        RequestBody::Encode(r) => crate::encode::handle_encode(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::Encode(b))),
-
-        RequestBody::EncodeVectorDirect(r) => {
-            crate::encode_vector_direct::handle_encode_vector_direct(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::EncodeVectorDirect(b)))
-        }
-
-        RequestBody::Recall(r) => crate::recall::handle_recall(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::Recall(b))),
-
-        // PLAN streams one frame per scored path plus a terminal frame
-        // carrying the aggregate status. The connection layer writes
-        // each frame to the wire; only the last carries the EOS flag.
-        RequestBody::Plan(r) => crate::plan::handle_plan(r, ctx).await.map(|frames| {
-            DispatchOutcome::Stream(frames.into_iter().map(ResponseBody::Plan).collect())
-        }),
-
-        // REASON streams one frame per inference step plus a terminal.
-        // v1 always produces a length-1 step stream; the framing is
-        // multi-frame-ready for future passes.
-        RequestBody::Reason(r) => crate::reason::handle_reason(r, ctx).await.map(|frames| {
-            DispatchOutcome::Stream(frames.into_iter().map(ResponseBody::Reason).collect())
-        }),
-
-        RequestBody::Forget(r) => crate::forget::handle_forget(r, ctx)
+        RequestBody::Forget(r) => crate::forget::handle_forget(r, caller.operation_key()?, ctx)
             .await
             .map(|b| single(ResponseBody::Forget(b))),
 
         // -----------------------------------------------------------
         // LINK / UNLINK.
         // -----------------------------------------------------------
-        RequestBody::Link(r) => crate::link::handle_link(r, ctx)
+        RequestBody::Link(r) => crate::link::handle_link(r, caller.operation_key()?, ctx)
             .await
             .map(|b| single(ResponseBody::Link(b))),
 
-        RequestBody::Unlink(r) => crate::link::handle_unlink(r, ctx)
+        RequestBody::Unlink(r) => crate::link::handle_unlink(r, caller.operation_key()?, ctx)
             .await
             .map(|b| single(ResponseBody::Unlink(b))),
 
-        RequestBody::MemoryList(r) => crate::handlers::memory_list::handle_memory_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::MemoryList(b))),
-
-        RequestBody::MemoryInspect(r) => {
-            crate::handlers::memory_inspect::handle_memory_inspect(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::MemoryInspect(b)))
-        }
-
-        RequestBody::GraphFetch(r) => crate::handlers::graph_fetch::handle_graph_fetch(r, ctx)
-            .map(|b| single(ResponseBody::GraphFetch(b))),
-
-        // -----------------------------------------------------------
-        // Streaming. First-event shape only; subsequent
-        // events ride a broadcast channel.
-        // -----------------------------------------------------------
-        RequestBody::Subscribe(r) => crate::subscribe::handle_subscribe(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SubscribeEvent(b))),
-
-        RequestBody::Unsubscribe(r) => crate::subscribe::handle_unsubscribe(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::Unsubscribe(b))),
-
-        // -----------------------------------------------------------
-        // Capability introspection. Same permission model as the
-        // connection-lifecycle ops above (no special caller bits) —
-        // capability bits don't reveal sensitive state and clients
-        // call this at session warm-up.
-        // -----------------------------------------------------------
-        RequestBody::GetCapabilities(r) => {
-            crate::handlers::capabilities::handle_get_capabilities(r, ctx, &caller.namespace)
-                .await
-                .map(|b| single(ResponseBody::GetCapabilities(b)))
-        }
-
-        // -----------------------------------------------------------
-        // Transactions.
-        // -----------------------------------------------------------
-        // TXN_BEGIN stamps the wire-level session id on the entry so
-        // the connection-drop sweep (on connection drop
-        // before commit, none of the operations take effect) can
-        // identify which buffered work belongs to a dying connection.
-        RequestBody::TxnBegin(r) => crate::txn::handle_txn_begin(r, caller.connection_id, ctx)
-            .await
-            .map(|b| single(ResponseBody::TxnBegin(b))),
-
-        RequestBody::TxnCommit(r) => crate::txn::handle_txn_commit(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::TxnCommit(b))),
-
-        RequestBody::TxnAbort(r) => crate::txn::handle_txn_abort(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::TxnAbort(b))),
-
-        // -----------------------------------------------------------
-        // Connection lifecycle — brain-server owns these.
-        // -----------------------------------------------------------
-        RequestBody::Hello(_)
-        | RequestBody::Auth(_)
-        | RequestBody::Bye(_)
-        | RequestBody::Ping(_)
-        | RequestBody::ClientPong(_)
-        | RequestBody::CancelStream(_) => Err(OpError::NotYetImplemented(
-            "connection-lifecycle op — owned by the network layer (server)",
-        )),
-
-        // -----------------------------------------------------------
-        // Admin ops — workers / server own these.
-        // -----------------------------------------------------------
-        RequestBody::AdminListPendingContradictions(r) => {
-            handle_list_pending_contradictions(r, ctx).map(single)
-        }
-
-        // Substrate admin ops (stats / snapshot / restore / integrity-check /
-        // migrate-embeddings / context create+rename / move-memory / reclassify
-        // / list-tombstoned / backfill control) are NOT wire operations. The
-        // operator control plane is the HTTP admin listener (the SDK +
-        // observability specs make admin HTTP-only — "Brain ships no CLI;
-        // operators administer over the admin API"). The opcodes remain
-        // allocated in the wire table for namespace stability, but a client
-        // that sends one is on the wrong plane: reject it permanently and point
-        // at HTTP, rather than implying "coming later". (The typed-graph admin
-        // family and SCHEMA_REPLACE ARE genuine per-shard wire ops, dispatched
-        // above.)
-        //
-        // Backfill control (submit / cancel) rejects here too: the resumable
-        // BackfillWorker is driven from the HTTP admin listener
-        // (`POST/GET/DELETE /v1/backfill`), which reaches the same per-shard
-        // worker handle through the shard's message loop. It is not a wire op.
-        RequestBody::AdminStats(_)
-        | RequestBody::AdminSnapshot(_)
-        | RequestBody::AdminRestore(_)
-        | RequestBody::AdminIntegrityCheck(_)
-        | RequestBody::AdminMigrateEmbeddings(_)
-        | RequestBody::AdminCreateSession(_)
-        | RequestBody::AdminRenameSession(_)
-        | RequestBody::AdminMoveMemory(_)
-        | RequestBody::AdminReclassify(_)
-        | RequestBody::AdminListTombstoned(_)
-        | RequestBody::AdminBackfill(_)
-        | RequestBody::AdminBackfillCancel(_) => Err(OpError::InvalidRequest(
-            "admin operations are served over the HTTP admin listener, not the wire protocol"
-                .to_owned(),
-        )),
-
-        // -----------------------------------------------------------
-        // typed-graph phases.
-        // -----------------------------------------------------------
-        RequestBody::EntityCreate(r) => crate::handlers::entity::handle_entity_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityCreate(b))),
-
-        RequestBody::EntityGet(r) => crate::handlers::entity::handle_entity_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityGet(b))),
-
-        RequestBody::EntityUpdate(r) => crate::handlers::entity::handle_entity_update(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityUpdate(b))),
-
-        RequestBody::EntityRename(r) => crate::handlers::entity::handle_entity_rename(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityRename(b))),
-
-        RequestBody::EntityMerge(r) => crate::handlers::entity::handle_entity_merge(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityMerge(b))),
-
-        RequestBody::EntityUnmerge(r) => crate::handlers::entity::handle_entity_unmerge(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityUnmerge(b))),
-
-        RequestBody::EntityResolve(r) => crate::handlers::entity::handle_entity_resolve(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityResolve(b))),
-
-        RequestBody::EntityList(r) => crate::handlers::entity::handle_entity_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityList(b))),
-
-        RequestBody::EntityTombstone(r) => crate::handlers::entity::handle_entity_tombstone(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityTombstone(b))),
-
-        // Statement ops.
-        RequestBody::StatementCreate(r) => {
-            crate::handlers::statement::handle_statement_create(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementCreate(b)))
-        }
-        RequestBody::StatementGet(r) => crate::handlers::statement::handle_statement_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::StatementGet(b))),
-        RequestBody::StatementSupersede(r) => {
-            crate::handlers::statement::handle_statement_supersede(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementSupersede(b)))
-        }
-        RequestBody::StatementTombstone(r) => {
-            crate::handlers::statement::handle_statement_tombstone(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementTombstone(b)))
-        }
-        RequestBody::StatementRetract(r) => {
-            crate::handlers::statement::handle_statement_retract(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementRetract(b)))
-        }
-        RequestBody::StatementHistory(r) => {
-            crate::handlers::statement::handle_statement_history(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementHistory(b)))
-        }
-        RequestBody::StatementList(r) => crate::handlers::statement::handle_statement_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::StatementList(b))),
-
-        // Relation ops.
-        RequestBody::RelationCreate(r) => crate::handlers::relation::handle_relation_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::RelationCreate(b))),
-        RequestBody::RelationGet(r) => crate::handlers::relation::handle_relation_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::RelationGet(b))),
-        RequestBody::RelationSupersede(r) => {
-            crate::handlers::relation::handle_relation_supersede(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationSupersede(b)))
-        }
-        RequestBody::RelationTombstone(r) => {
-            crate::handlers::relation::handle_relation_tombstone(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationTombstone(b)))
-        }
-        RequestBody::RelationListFrom(r) => {
-            crate::handlers::relation::handle_relation_list_from(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationListFrom(b)))
-        }
-        RequestBody::RelationListTo(r) => {
-            crate::handlers::relation::handle_relation_list_to(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationListTo(b)))
-        }
-        RequestBody::RelationTraverse(r) => {
-            crate::handlers::relation::handle_relation_traverse(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationTraverse(b)))
-        }
-
-        // Schema ops.
-        RequestBody::SchemaUpload(r) => crate::handlers::schema::handle_schema_upload(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaUpload(b))),
-        RequestBody::SchemaGet(r) => crate::handlers::schema::handle_schema_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaGet(b))),
-        RequestBody::SchemaList(r) => crate::handlers::schema::handle_schema_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaList(b))),
-        RequestBody::SchemaValidate(r) => crate::handlers::schema::handle_schema_validate(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaValidate(b))),
-        RequestBody::SchemaReplace(r) => {
-            crate::handlers::schema_replace::handle_schema_replace(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::SchemaReplace(b)))
-        }
-        RequestBody::SchemaDrop(r) => crate::handlers::schema_drop::handle_schema_drop(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaDrop(b))),
-
         // Extractor introspection (read-only).
         RequestBody::ExtractorList(r) => {
-            crate::handlers::extractor_admin::handle_extractor_list(r, ctx)
+            let _store = admit_catalog_store(ctx).await?;
+            crate::handlers::extractor_admin::handle_extractor_list(r, &caller, ctx)
                 .await
                 .map(|b| single(ResponseBody::ExtractorList(b)))
         }
 
-        // Retrieval query introspection ops.
-        RequestBody::QueryExplain(r) => crate::query::handle_query_explain(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::QueryExplain(b))),
-        RequestBody::QueryTrace(r) => crate::query::handle_query_trace(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::QueryTrace(b))),
-
-        // Procedural-memory materialization (W3.1, wire v2).
-        RequestBody::MaterializeProcedural(r) => {
-            crate::handlers::procedural::handle_materialize_procedural(r, ctx)
+        #[cfg(test)]
+        RequestBody::SpaceList(r) => {
+            let _store = admit_catalog_store(ctx).await?;
+            crate::handlers::space::handle_space_list(r, ctx)
                 .await
-                .map(|b| single(ResponseBody::MaterializeProcedural(b)))
+                .map(|b| single(ResponseBody::SpaceList(b)))
+        }
+        // -----------------------------------------------------------
+        // A tenant's own LLM provider key. These take the caller directly:
+        // the namespace a credential belongs to is the authenticated one, and
+        // PUT also needs to know whether the connection can carry a plaintext
+        // key. Only PUT is handed its payload — the other three read nothing
+        // from it, so the pattern discards it here rather than passing a value
+        // the handler would have to ignore.
+        // -----------------------------------------------------------
+        RequestBody::LlmCredentialPut(r) => {
+            crate::handlers::llm_credential::handle_llm_credential_put(r, &caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::LlmCredentialPut(b)))
         }
 
-        // Space & session registry (non-admin, scoped to caller).
-        RequestBody::SpaceCreate(r) => crate::handlers::space::handle_space_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceCreate(b))),
-        RequestBody::SpaceList(r) => crate::handlers::space::handle_space_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceList(b))),
-        RequestBody::SpaceDelete(r) => crate::handlers::space::handle_space_delete(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceDelete(b))),
-        RequestBody::SessionCreate(r) => crate::handlers::session::handle_session_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SessionCreate(b))),
-        RequestBody::SessionList(r) => crate::handlers::session::handle_session_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SessionList(b))),
-        RequestBody::SessionDelete(r) => crate::handlers::session::handle_session_delete(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SessionDelete(b))),
+        RequestBody::LlmCredentialGet(_) => {
+            crate::handlers::llm_credential::handle_llm_credential_get(&caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::LlmCredentialGet(b)))
+        }
+
+        RequestBody::LlmCredentialDelete(_) => {
+            crate::handlers::llm_credential::handle_llm_credential_delete(&caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::LlmCredentialDelete(b)))
+        }
+
+        RequestBody::LlmCredentialVerify(_) => {
+            crate::handlers::llm_credential::handle_llm_credential_verify(&caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::LlmCredentialVerify(b)))
+        }
+
+        // -----------------------------------------------------------
+        // A tenant's own embedding key. Same shape as the LLM credential
+        // ops above: the namespace is the authenticated one, and PUT needs
+        // to know whether the connection can carry a plaintext key. PUT is
+        // async because it exercises the key against the provider before
+        // storing it.
+        // -----------------------------------------------------------
+        RequestBody::EmbedCredentialPut(r) => {
+            crate::handlers::embed_credential::handle_embed_credential_put(r, &caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::EmbedCredentialPut(b)))
+        }
+
+        RequestBody::EmbedCredentialGet(_) => {
+            crate::handlers::embed_credential::handle_embed_credential_get(&caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::EmbedCredentialGet(b)))
+        }
+
+        RequestBody::EmbedCredentialDelete(_) => {
+            crate::handlers::embed_credential::handle_embed_credential_delete(&caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::EmbedCredentialDelete(b)))
+        }
+        _ => unreachable!("dispatch accepts only catalog and exact transaction requests"),
     }
+}
+
+async fn admit_catalog_store(ctx: &OpsContext) -> Result<brain_planner::SharedMetadataDb, OpError> {
+    let executor = &ctx.executor;
+    let namespace = executor.caller_namespace;
+    #[cfg(target_os = "linux")]
+    let store = executor.stores.admit(namespace, blocking_storage).await?;
+    #[cfg(not(target_os = "linux"))]
+    let store = executor.stores.get(namespace)?;
+    Ok(store)
+}
+
+/// Run a synchronous storage operation in the request's tracing span.
+pub async fn blocking_storage<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+    let span = tracing::Span::current();
+    #[cfg(target_os = "linux")]
+    return glommio::executor()
+        .spawn_blocking(move || span.in_scope(job))
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    span.in_scope(job)
 }
 
 /// Build the per-request `OpsContext` for a caller: stamp the caller's wire
@@ -559,8 +598,7 @@ pub async fn dispatch(
 /// Fail-closed: an authenticated (non-default-space) caller MUST carry a
 /// namespace that resolves to a real per-shard `NamespaceId` — never the
 /// reserved SYSTEM namespace, which would silently cross tenant boundaries.
-/// Shared by `dispatch` and the namespace-wide fan-out entry points so all
-/// three stamp identity identically.
+/// Shared by catalog dispatch and exact-space adapters.
 pub fn build_per_request_ctx(
     caller: &RequestCaller,
     ctx: &OpsContext,
@@ -569,15 +607,25 @@ pub fn build_per_request_ctx(
     if caller.space_id == brain_core::SpaceId::default() {
         // Test-only default-space caller — no space/namespace override needed.
         // Only clone when a session id must be stamped.
-        if needs_session {
+        if needs_session
+            || caller.trust_tier() != ctx.caller_trust_tier
+            || caller.writer_channel() != ctx.caller_writer_channel
+            || caller.mention_subject() != ctx.caller_subject
+        {
             let mut owned = ctx.clone();
             owned.caller_connection_id = caller.connection_id;
+            owned.caller_trust_tier = caller.trust_tier();
+            owned.caller_writer_channel = caller.writer_channel();
+            owned.caller_subject = caller.mention_subject();
             return Ok(Some(owned));
         }
         return Ok(None);
     }
     let mut owned = ctx.clone();
     owned.caller_connection_id = caller.connection_id;
+    owned.caller_trust_tier = caller.trust_tier();
+    owned.caller_writer_channel = caller.writer_channel();
+    owned.caller_subject = caller.mention_subject();
     owned.executor = owned
         .executor
         .with_caller_space(caller.space_id)
@@ -588,26 +636,28 @@ pub fn build_per_request_ctx(
         ));
     }
     let ns = {
-        let read = owned.executor.metadata.read_txn().ok().and_then(|rtxn| {
-            brain_metadata::namespace::namespace_lookup_by_name(&rtxn, &caller.namespace)
-                .ok()
-                .flatten()
-        });
+        // Deliberately the shard store, not `tenant_store()`: this read is what
+        // RESOLVES the namespace, so `caller_namespace` is still SYSTEM here and
+        // a per-namespace handle could not be chosen yet. The name→id registry
+        // stays shard-level for exactly this reason.
+        let read = owned
+            .executor
+            .stores
+            .shared()
+            .read_txn()
+            .ok()
+            .and_then(|rtxn| {
+                brain_metadata::namespace::namespace_lookup_by_name(&rtxn, &caller.namespace)
+                    .ok()
+                    .flatten()
+            });
         match read {
             Some(ns) => ns,
-            None => {
-                let wtxn = owned
-                    .executor
-                    .metadata
-                    .write_txn()
-                    .map_err(|e| OpError::Internal(format!("namespace intern txn: {e}")))?;
-                let ns =
-                    brain_metadata::namespace::namespace_intern_or_get(&wtxn, &caller.namespace, 0)
-                        .map_err(|e| OpError::Internal(format!("namespace intern: {e}")))?;
-                wtxn.commit()
-                    .map_err(|e| OpError::Internal(format!("namespace intern commit: {e}")))?;
-                ns
-            }
+            None => owned
+                .executor
+                .stores
+                .admit_namespace(&caller.namespace)
+                .map_err(OpError::from)?,
         }
     };
     if ns == brain_core::NamespaceId::SYSTEM {
@@ -615,104 +665,21 @@ pub fn build_per_request_ctx(
             "namespace resolved to the reserved system namespace; user data requires a real namespace".into(),
         ));
     }
-    owned.executor = owned.executor.with_caller_namespace(ns);
-    Ok(Some(owned))
-}
-
-/// Namespace-wide RECALL — stage 1 dispatch (per shard). Applies the same
-/// permission + namespace gates and per-request ctx stamping `dispatch` does,
-/// then runs the raw-candidate + grounding/HyPE gather over this shard's spaces
-/// (widened to the caller's namespace). Returns the unshaped partial for the
-/// connection layer to merge. Called on every shard in the fan-out.
-pub async fn dispatch_recall_gather(
-    req: brain_protocol::ops::memory::RecallRequest,
-    caller: RequestCaller,
-    ctx: &OpsContext,
-) -> Result<crate::handlers::recall::NamespaceRecallPartial, OpError> {
-    // Reuse the exact permission + namespace gates via a Recall body.
-    let body = RequestBody::Recall(req);
-    enforce_permission(&caller, &body)?;
-    enforce_namespace(&caller, &body)?;
-    let RequestBody::Recall(req) = body else {
-        unreachable!("wrapped a Recall body above")
-    };
-    let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
-    let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    crate::handlers::recall::recall_gather_namespace(req, ctx).await
-}
-
-/// Namespace-wide RECALL — stage 3 dispatch (coordinator shard). Shapes the
-/// merged cross-shard inputs into the final answer, applying the same gates +
-/// ctx stamping as a normal recall.
-pub async fn dispatch_recall_shape_merged(
-    merged: crate::handlers::recall::MergedNamespaceRecall,
-    req: brain_protocol::ops::memory::RecallRequest,
-    caller: RequestCaller,
-    ctx: &OpsContext,
-) -> Result<brain_protocol::ops::memory::RecallResponseFrame, OpError> {
-    let body = RequestBody::Recall(req);
-    enforce_permission(&caller, &body)?;
-    enforce_namespace(&caller, &body)?;
-    let RequestBody::Recall(req) = body else {
-        unreachable!("wrapped a Recall body above")
-    };
-    let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
-    let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    crate::handlers::recall::recall_shape_namespace(merged, req, ctx).await
-}
-
-/// Default cap on returned open contradictions when the request passes
-/// `limit == 0`.
-const DEFAULT_CONTRADICTION_LIST_LIMIT: usize = 256;
-
-/// `ADMIN_LIST_PENDING_CONTRADICTIONS` — return open Fact-vs-Fact
-/// contradictions. Opens one metadata write txn: the lister prunes
-/// no-longer-live ids and lazily resolves rows that no longer
-/// contradict, so the audit index self-heals on each call.
-fn handle_list_pending_contradictions(
-    req: brain_protocol::envelope::request::AdminListPendingContradictionsRequest,
-    ctx: &OpsContext,
-) -> Result<ResponseBody, OpError> {
-    use brain_protocol::envelope::response::{
-        AdminListPendingContradictionsResponse, ContradictionAuditView,
-    };
-
-    let limit = if req.limit == 0 {
-        DEFAULT_CONTRADICTION_LIST_LIMIT
-    } else {
-        req.limit as usize
-    };
-    let now = crate::clock::now_unix_nanos();
-
-    let metadata = &ctx.executor.metadata;
-    let wtxn = metadata
-        .write_txn()
-        .map_err(|e| OpError::Internal(format!("contradiction list wtxn: {e}")))?;
-    let rows = brain_metadata::statement::contradiction_audit_list_pending(&wtxn, limit, now)
-        .map_err(|e| OpError::Internal(format!("contradiction list: {e}")))?;
-    wtxn.commit()
-        .map_err(|e| OpError::Internal(format!("contradiction list commit: {e}")))?;
-
-    let contradictions = rows
-        .into_iter()
-        .map(|r| ContradictionAuditView {
-            audit_id: r.audit_id_bytes,
-            subject_id: r.subject_bytes,
-            predicate_id: r.predicate_id,
-            contradicting_statement_ids: r.contradicting_statement_ids,
-            detected_at_unix_nanos: r.detected_at_unix_nanos,
-            outcome: r.outcome,
-        })
-        .collect();
-    Ok(ResponseBody::AdminListPendingContradictions(
-        AdminListPendingContradictionsResponse { contradictions },
+    Ok(Some(
+        owned.with_named_caller_namespace(ns, &caller.namespace),
     ))
 }
 
-/// Map each `RequestBody` variant to the permission bit it needs and
-/// fail with `Unauthorized` when the caller's bitfield lacks it.
 fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
-    let (op_bit, what): (u32, &'static str) = match req {
+    if let Some((bits, label)) = required_permission(req) {
+        caller.require(bits, label)?;
+    }
+    Ok(())
+}
+
+/// Return the permissions required for the effects the request authorizes.
+fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
+    let permission = match req {
         // Cognitive primitives.
         RequestBody::Encode(_) => (perm_bits::ENCODE, "ENCODE"),
         RequestBody::EncodeVectorDirect(_) => (perm_bits::ENCODE, "ENCODE_VECTOR_DIRECT"),
@@ -728,6 +695,7 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         RequestBody::MemoryList(_) => (perm_bits::RECALL, "MEMORY_LIST"),
         // Per-memory inspection — same read capability.
         RequestBody::MemoryInspect(_) => (perm_bits::RECALL, "MEMORY_INSPECT"),
+        RequestBody::MemoryFeedback(_) => (perm_bits::ENCODE, "MEMORY_FEEDBACK"),
 
         // Streaming reads.
         RequestBody::Subscribe(_) | RequestBody::Unsubscribe(_) | RequestBody::CancelStream(_) => {
@@ -742,16 +710,27 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         }
 
         // Schema ops. SCHEMA_UPLOAD merges additively (any schema-writer
-        // key); SCHEMA_REPLACE is the destructive namespace wipe, so it
-        // requires the ADMIN capability — a routine upload key must not be
-        // able to drop or narrow an existing namespace.
+        // key); replacing or dropping declarations requires SCHEMA_ADMIN.
+        // A routine upload key must not drop or narrow an existing schema.
         RequestBody::SchemaUpload(_) => (perm_bits::SCHEMA_UPLOAD, "SCHEMA_UPLOAD"),
-        RequestBody::SchemaReplace(_) => (perm_bits::ADMIN, "SCHEMA_REPLACE"),
-        // SCHEMA_DROP narrows a declaration destructively — admin, like
-        // SCHEMA_REPLACE. A routine upload key must not narrow a namespace.
-        RequestBody::SchemaDrop(_) => (perm_bits::ADMIN, "SCHEMA_DROP"),
+        RequestBody::SchemaReplace(_) => (perm_bits::SCHEMA_ADMIN, "SCHEMA_ADMIN"),
+        RequestBody::SchemaDrop(_) => (perm_bits::SCHEMA_ADMIN, "SCHEMA_ADMIN"),
         RequestBody::SchemaGet(_) | RequestBody::SchemaList(_) | RequestBody::SchemaValidate(_) => {
             (perm_bits::RECALL, "SCHEMA_READ")
+        }
+
+        // A tenant's provider key. Its own capability: a key that can store a
+        // memory must not also be able to replace the credential that pays
+        // for processing it, and a tenant running their own budget should not
+        // need ADMIN to do it.
+        RequestBody::LlmCredentialPut(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_PUT"),
+        RequestBody::LlmCredentialGet(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_GET"),
+        RequestBody::LlmCredentialDelete(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_DELETE"),
+        RequestBody::LlmCredentialVerify(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_VERIFY"),
+        RequestBody::EmbedCredentialPut(_) => (perm_bits::LLM_CREDENTIAL, "EMBED_CREDENTIAL_PUT"),
+        RequestBody::EmbedCredentialGet(_) => (perm_bits::LLM_CREDENTIAL, "EMBED_CREDENTIAL_GET"),
+        RequestBody::EmbedCredentialDelete(_) => {
+            (perm_bits::LLM_CREDENTIAL, "EMBED_CREDENTIAL_DELETE")
         }
 
         // typed-graph writes ride under ENCODE.
@@ -762,9 +741,26 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::EntityUnmerge(_)
         | RequestBody::StatementCreate(_)
         | RequestBody::StatementSupersede(_)
-        | RequestBody::StatementRetract(_)
         | RequestBody::RelationCreate(_)
         | RequestBody::RelationSupersede(_) => (perm_bits::ENCODE, "GRAPH_WRITE"),
+        RequestBody::EntityResolve(r) if r.allow_create => {
+            (perm_bits::RECALL | perm_bits::ENCODE, "GRAPH_WRITE")
+        }
+
+        // The four operations that move a claim's currency. Their own
+        // capability bit, because excluding a claim is strictly more
+        // destructive than superseding one: a voided interval is removed from
+        // every world-time read, so an ungated invalidation lets a low-tier
+        // writer make a high-tier claim unreportable. `RESOLVE` is in no
+        // bundle, so an ENCODE key cannot reach any of them.
+        //
+        // The bit is half the gate. Each handler additionally requires the
+        // acting identity's trust tier to be at least the highest tier
+        // present in the contest, which only a read of the rows can decide.
+        RequestBody::StatementRetract(_)
+        | RequestBody::StatementResolveConflict(_)
+        | RequestBody::StatementVoid(_)
+        | RequestBody::StatementRetier(_) => (perm_bits::RESOLVE, "CURRENCY_MOVE"),
 
         // typed-graph tombstones ride under FORGET.
         RequestBody::EntityTombstone(_)
@@ -774,6 +770,7 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         // typed-graph reads.
         RequestBody::EntityGet(_)
         | RequestBody::EntityList(_)
+        | RequestBody::EntityTypeList(_)
         | RequestBody::EntityResolve(_)
         | RequestBody::StatementGet(_)
         | RequestBody::StatementHistory(_)
@@ -792,30 +789,22 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         RequestBody::SpaceCreate(_) | RequestBody::SessionCreate(_) => {
             (perm_bits::ENCODE, "REGISTRY_CREATE")
         }
-        RequestBody::SpaceList(_) | RequestBody::SessionList(_) => {
-            (perm_bits::RECALL, "REGISTRY_LIST")
-        }
+        RequestBody::SpaceList(_)
+        | RequestBody::SessionList(_)
+        | RequestBody::SpaceState(_)
+        | RequestBody::ReceiptLookup(_) => (perm_bits::RECALL, "REGISTRY_LIST"),
         RequestBody::SpaceDelete(_) | RequestBody::SessionDelete(_) => {
             (perm_bits::FORGET, "REGISTRY_DELETE")
         }
 
-        // Extractor introspection — admin-only.
-        RequestBody::ExtractorList(_) => (perm_bits::ADMIN, "EXTRACTOR_ADMIN"),
+        // Read-only namespace configuration.
+        RequestBody::ExtractorList(_) => (perm_bits::INTROSPECT, "INTROSPECT"),
 
         // Admin ops — admin-only.
-        RequestBody::AdminStats(_)
-        | RequestBody::AdminSnapshot(_)
-        | RequestBody::AdminRestore(_)
-        | RequestBody::AdminIntegrityCheck(_)
-        | RequestBody::AdminMigrateEmbeddings(_)
-        | RequestBody::AdminCreateSession(_)
-        | RequestBody::AdminRenameSession(_)
-        | RequestBody::AdminMoveMemory(_)
-        | RequestBody::AdminReclassify(_)
-        | RequestBody::AdminListTombstoned(_)
-        | RequestBody::AdminListPendingContradictions(_)
-        | RequestBody::AdminBackfill(_)
-        | RequestBody::AdminBackfillCancel(_) => (perm_bits::ADMIN, "ADMIN"),
+        RequestBody::AdminListMergeProposals(_)
+        | RequestBody::AdminApproveMerge(_)
+        | RequestBody::AdminRejectMerge(_)
+        | RequestBody::AdminListPendingContradictions(_) => (perm_bits::ADMIN, "ADMIN"),
 
         // Connection-lifecycle ops never reach the dispatcher in
         // production (the network layer handles them inline); the
@@ -824,15 +813,15 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::Auth(_)
         | RequestBody::Bye(_)
         | RequestBody::Ping(_)
-        | RequestBody::ClientPong(_) => return Ok(()),
+        | RequestBody::ClientPong(_) => return None,
 
         // Capability introspection is open to every authenticated
         // caller — same model as the keepalive / handshake ops above.
         // Capability bits don't reveal sensitive state and clients need
         // them at session warm-up.
-        RequestBody::GetCapabilities(_) => return Ok(()),
+        RequestBody::GetCapabilities(_) => return None,
     };
-    caller.require(op_bit, what)
+    Some(permission)
 }
 
 /// Reject namespace-touching ops whose target namespace doesn't match
@@ -862,14 +851,217 @@ fn enforce_namespace(caller: &RequestCaller, req: &RequestBody) -> Result<(), Op
 }
 
 // ---------------------------------------------------------------------------
-// Tests (pure permission / namespace checks).
+// Tests.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use brain_protocol::EncodeRequest;
-    use brain_protocol::{SchemaGetRequest, SchemaListRequest};
+    use brain_protocol::{EntityResolveRequest, SchemaGetRequest, SchemaListRequest};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_route_admits_only_catalog_store_off_reactor() {
+        use std::sync::{Arc, Mutex};
+
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+            NamespaceStores,
+        };
+
+        struct NoEmbedding;
+        impl brain_embed::Dispatcher for NoEmbedding {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                panic!("space listing does not embed")
+            }
+
+            fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                panic!("space listing does not embed")
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingKeys(Mutex<Vec<std::thread::ThreadId>>);
+
+        impl NamespaceKeySources for RecordingKeys {
+            fn key_sources(
+                &self,
+                paths: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.0.lock().unwrap().push(std::thread::current().id());
+                FixtureKeySources.key_sources(paths)
+            }
+        }
+
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let keys = Arc::new(RecordingKeys::default());
+            let shared =
+                Arc::new(brain_metadata::MetadataDb::open(root.join("metadata.redb")).unwrap());
+            let stores =
+                NamespaceStores::new(shared, root.to_path_buf()).with_key_sources(keys.clone());
+            let namespace = stores.admit_namespace("cold-tenant").unwrap();
+            let extractor_namespace = stores.admit_namespace("extractor-tenant").unwrap();
+            assert!(stores.sweep_namespaces().is_empty());
+            let (index, writer_index) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), writer_index));
+            let executor = crate::test_support::executor_sharing_stores(
+                Arc::new(NoEmbedding),
+                index,
+                stores,
+                writer,
+            );
+            let ctx = crate::test_support::ops_context_for_tests(
+                executor.with_caller_namespace(namespace),
+                root,
+            );
+            let reactor = std::thread::current().id();
+
+            let nil = strict(0, "cold-tenant", SpaceId::NIL);
+            assert!(matches!(
+                dispatch(encode_req(), nil, &ctx).await,
+                Err(OpError::Unauthorized(_))
+            ));
+            let nil = strict(perm_bits::FULL, "cold-tenant", SpaceId::NIL);
+            assert!(matches!(
+                dispatch(encode_req(), nil.clone(), &ctx).await,
+                Err(OpError::SpaceRequired)
+            ));
+            assert!(keys.0.lock().unwrap().is_empty());
+
+            let (_root, _resident, reader) =
+                crate::handlers::recall::tests::recall_test_resident_holding(2);
+            let identity = reader.identity();
+            let caller = strict(perm_bits::FULL, "cold-tenant", identity.space());
+            let authority = crate::txn::TxnAuthority::new(
+                identity,
+                namespace,
+                identity.space(),
+                caller.space_string.clone(),
+                caller.mention_subject(),
+                caller.trust_tier(),
+                caller.connection_id,
+            )
+            .unwrap();
+            let txn_id = [42; 16];
+            let transactions = Arc::new(crate::txn::TxnStore::new());
+            transactions
+                .begin_scoped(txn_id, 30, authority.clone())
+                .unwrap();
+            let transaction_ctx = ctx
+                .clone()
+                .with_txn_store(transactions)
+                .with_transaction_authority(authority)
+                .with_transaction_space_reader(reader)
+                .unwrap();
+            let source = brain_core::MemoryId::pack(7, 1, 1).raw();
+            let target = brain_core::MemoryId::pack(7, 2, 1).raw();
+            use brain_protocol::envelope::request::{
+                EdgeKindWire, ForgetMode, ForgetRequest, LinkRequest, UnlinkRequest,
+            };
+            let result = dispatch(
+                RequestBody::Link(LinkRequest {
+                    source,
+                    target,
+                    kind: EdgeKindWire::Caused,
+                    weight: 0.5,
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.clone().with_operation_key([1; 16]),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Link(_))
+            ));
+            let result = dispatch(
+                RequestBody::Unlink(UnlinkRequest {
+                    source,
+                    target,
+                    kind: EdgeKindWire::Caused,
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.clone().with_operation_key([2; 16]),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result, DispatchOutcome::Single(ResponseBody::Unlink(response)) if response.removed
+            ));
+            let result = dispatch(
+                RequestBody::Forget(ForgetRequest {
+                    memory_id: source,
+                    mode: ForgetMode::Soft,
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.with_operation_key([3; 16]),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Forget(_))
+            ));
+            assert!(
+                keys.0.lock().unwrap().is_empty(),
+                "transaction opened namespace metadata"
+            );
+
+            for _ in 0..2 {
+                let request =
+                    RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
+                        limit: 1,
+                        act_as: None,
+                    });
+                dispatch(request, nil.clone(), &ctx).await.unwrap();
+            }
+            assert_eq!(keys.0.lock().unwrap().len(), 1);
+
+            assert!(ctx
+                .executor
+                .stores
+                .sweep_namespaces()
+                .iter()
+                .any(|(id, _)| *id == namespace));
+
+            let mut extractor_ctx = ctx.clone();
+            extractor_ctx.executor = extractor_ctx
+                .executor
+                .with_caller_namespace(extractor_namespace);
+            let result = dispatch(
+                RequestBody::ExtractorList(brain_protocol::ExtractorListRequest { act_as: None }),
+                strict(perm_bits::FULL, "extractor-tenant", SpaceId::NIL),
+                &extractor_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::ExtractorList(_))
+            ));
+            let threads = keys.0.lock().unwrap();
+            assert_eq!(threads.len(), 2);
+            assert!(threads.iter().all(|thread| *thread != reactor));
+        });
+    }
 
     fn space(byte: u8) -> SpaceId {
         let mut a = [0u8; 16];
@@ -896,13 +1088,274 @@ mod tests {
         RequestBody::Encode(EncodeRequest {
             text: "hi".into(),
             session_id: 0,
-            request_id: [0u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
         })
+    }
+
+    #[test]
+    fn first_party_mention_subject_preserves_the_user_id() {
+        let caller =
+            RequestCaller::from_scope(space(1), [0; 16], [7; 16], "acme".into(), perm_bits::ENCODE);
+        assert_eq!(
+            caller.mention_subject(),
+            Some(brain_core::SubjectId::from_bytes([7; 16]))
+        );
+    }
+
+    fn feedback_req(memory_id: u128) -> RequestBody {
+        RequestBody::MemoryFeedback(
+            brain_protocol::envelope::request::MemoryFeedbackRequest::new(
+                None,
+                vec![brain_protocol::envelope::request::MemoryFeedbackItem {
+                    memory_id,
+                    verdict: brain_protocol::envelope::request::FeedbackVerdictWire::Used,
+                    statement_id: None,
+                }],
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn memory_feedback_requires_the_encode_bit() {
+        let memory = brain_core::MemoryId::pack(7, 1, 1).raw();
+        let recall_only = strict(perm_bits::RECALL, "acme", space(1));
+        assert!(matches!(
+            enforce_permission(&recall_only, &feedback_req(memory)),
+            Err(OpError::Unauthorized(_))
+        ));
+        let encode = strict(perm_bits::ENCODE, "acme", space(1));
+        enforce_permission(&encode, &feedback_req(memory)).unwrap();
+    }
+
+    fn supplied_create_selector() -> brain_protocol::ActAs {
+        brain_protocol::ActAs {
+            namespace: "other-tenant".into(),
+            space: "other-space".into(),
+            subject: "other-subject".into(),
+            grant: perm_bits::ENCODE,
+        }
+    }
+
+    #[test]
+    fn prepare_native_space_create_moves_direct_request_fields() {
+        let caller = strict(perm_bits::ENCODE, "1acme_eu", space(1));
+        let metadata = vec![0, 1, 2, 255];
+        let allocation = metadata.as_ptr();
+        let request_id = [7; 16];
+        let prepared = prepare_native_space_create(
+            caller.with_operation_key(request_id),
+            SpaceCreateRequest {
+                metadata: Some(metadata),
+                act_as: None,
+            },
+        )
+        .unwrap();
+        let (namespace, target, label, key, request) = prepared.into_parts();
+        assert_eq!(namespace, "1acme_eu");
+        assert_eq!(target, space(1));
+        assert!(label.is_empty());
+        assert_eq!(key, request_id);
+        assert!(request.act_as.is_none());
+        let metadata = request.metadata.unwrap();
+        assert_eq!(metadata, [0, 1, 2, 255]);
+        assert_eq!(metadata.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn prepare_native_space_create_uses_only_the_effective_delegated_target() {
+        let namespace = "acme-eu";
+        let label = "support:customer-42";
+        let target = SpaceId::derive_from_string(namespace, label);
+        let effective = perm_bits::delegated_permissions(perm_bits::ALL, perm_bits::ENCODE);
+        let caller = strict(effective, namespace, target)
+            .with_space_string(label.into())
+            .delegated(None);
+        let prepared = prepare_native_space_create(
+            caller.with_operation_key([8; 16]),
+            SpaceCreateRequest {
+                metadata: Some(Vec::new()),
+                act_as: Some(supplied_create_selector()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.into_parts(),
+            (
+                namespace.to_owned(),
+                target,
+                label.to_owned(),
+                [8; 16],
+                SpaceCreateRequest {
+                    metadata: Some(Vec::new()),
+                    act_as: None,
+                },
+            )
+        );
+    }
+
+    #[test]
+    fn prepare_native_space_create_requires_registry_create_permission() {
+        let caller = strict(perm_bits::RECALL, "acme", space(1));
+        let result = prepare_native_space_create(
+            caller,
+            SpaceCreateRequest {
+                metadata: None,
+                act_as: Some(supplied_create_selector()),
+            },
+        );
+        assert!(matches!(result, Err(OpError::Unauthorized(message))
+            if message == "API key lacks permission: REGISTRY_CREATE"));
+    }
+
+    #[test]
+    fn prepare_native_space_create_rejects_incomplete_or_reserved_effective_scope() {
+        for (namespace, target) in [
+            ("", space(1)),
+            ("Acme Europe", space(1)),
+            (
+                brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+                space(1),
+            ),
+            ("acme", SpaceId::NIL),
+        ] {
+            let caller = strict(perm_bits::ENCODE, namespace, target);
+            let result = prepare_native_space_create(
+                caller,
+                SpaceCreateRequest {
+                    metadata: None,
+                    act_as: Some(supplied_create_selector()),
+                },
+            );
+            assert!(matches!(result, Err(OpError::Unauthorized(_))));
+        }
+    }
+
+    /// A delegated write names the end user it acts for, and its mentions are
+    /// filed under that end user — not under the service principal that
+    /// carried it, whose erasure would otherwise be the only one that could
+    /// reach them, and would reach every other tenant's end user with it.
+    #[test]
+    fn a_delegated_caller_files_its_mentions_under_the_subject_it_names() {
+        let subject =
+            brain_core::SubjectId::derive_from_string("acme", space(1), "user-42").unwrap();
+        let caller = full_caller().delegated(Some(subject));
+        assert_eq!(caller.mention_subject(), Some(subject));
+    }
+
+    /// A delegated write that names no end user still writes; it simply has
+    /// nothing per-subject to erase, and the entity half of its extraction is
+    /// refused downstream rather than filed under the delegating credential.
+    #[test]
+    fn a_delegated_caller_naming_no_subject_names_none() {
+        assert_eq!(full_caller().delegated(None).mention_subject(), None);
+    }
+
+    /// Two end users under one principal can dispute each other, while their
+    /// agreement counts as one source of corroboration.
+    #[test]
+    fn two_subjects_under_one_service_principal_are_two_writer_channels() {
+        let principal = full_caller();
+        let for_user = |name: &str| {
+            principal
+                .clone()
+                .delegated(Some(
+                    brain_core::SubjectId::derive_from_string("acme", space(1), name).unwrap(),
+                ))
+                .writer_channel()
+        };
+        assert_ne!(
+            for_user("alice").identity(),
+            for_user("bob").identity(),
+            "two end users' claims must be able to dispute each other"
+        );
+        assert_eq!(
+            for_user("alice").source_group(),
+            for_user("bob").source_group(),
+            "one principal contributes only once per memory"
+        );
+        assert_eq!(
+            for_user("alice").source_group(),
+            principal
+                .clone()
+                .delegated(None)
+                .writer_channel()
+                .source_group(),
+            "omitting an end user must not create a second source group"
+        );
+        assert_eq!(
+            for_user("alice"),
+            for_user("alice"),
+            "one end user correcting itself is one source"
+        );
+        assert_ne!(
+            for_user("alice").identity(),
+            principal
+                .clone()
+                .delegated(None)
+                .writer_channel()
+                .identity(),
+            "a delegation naming an end user is not the principal's own channel"
+        );
+    }
+
+    #[test]
+    fn different_credentials_are_independent_source_groups() {
+        let subject = brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
+        let principal = full_caller().delegated(Some(subject));
+        let mut other_user = principal.clone();
+        other_user.user_id[0] ^= 1;
+        let mut other_org = principal.clone();
+        other_org.org_id[0] ^= 1;
+        for other in [other_user, other_org] {
+            assert_ne!(
+                principal.writer_channel().identity(),
+                other.writer_channel().identity()
+            );
+            assert_ne!(
+                principal.writer_channel().source_group(),
+                other.writer_channel().source_group()
+            );
+        }
+    }
+
+    /// An exact-space claim stores the writer a shared-store STATEMENT_CREATE stores.
+    #[test]
+    fn statement_claim_writer_of_a_first_party_key_is_asserted_under_its_own_writer() {
+        let mut caller = full_caller();
+        caller.user_id = [0x42; 16];
+        let writer = caller.claim_writer().expect("first-party claim writer");
+        let channel = caller.writer_channel();
+        assert_eq!(writer.tier(), brain_core::TrustTier::Asserted);
+        assert_eq!(writer.key_id(), channel.key_id);
+        assert_eq!(writer.source_group_id(), channel.source_group_id);
+        assert_eq!(writer.acts_as(), None);
+        assert_eq!(writer.asserted_by(), Some(caller.user_id));
+    }
+
+    #[test]
+    fn statement_claim_writer_of_a_delegated_caller_is_observed_for_its_subject() {
+        let subject = brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
+        let caller = full_caller().delegated(Some(subject));
+        let writer = caller.claim_writer().expect("delegated claim writer");
+        let channel = caller.writer_channel();
+        assert_eq!(writer.tier(), brain_core::TrustTier::Observed);
+        assert_eq!(writer.key_id(), channel.key_id);
+        assert_eq!(writer.source_group_id(), channel.source_group_id);
+        assert_eq!(writer.acts_as(), Some(subject.to_bytes()));
+        assert_eq!(writer.asserted_by(), Some(subject.to_bytes()));
+        assert_ne!(
+            writer,
+            full_caller()
+                .claim_writer()
+                .expect("first-party claim writer"),
+            "a delegated claim is not the principal's own claim"
+        );
     }
 
     #[test]
@@ -921,6 +1374,70 @@ mod tests {
     }
 
     #[test]
+    fn scoped_permissions_gate_schema_and_introspection() {
+        use brain_protocol::{
+            ExtractorListRequest, SchemaDropRequest, SchemaReplaceRequest, SchemaScope,
+        };
+
+        let cases = [
+            (
+                RequestBody::SchemaReplace(SchemaReplaceRequest {
+                    schema_document: "namespace acme\n".into(),
+                    force_drop_existing: true,
+                    act_as: None,
+                    scope: SchemaScope::Namespace,
+                }),
+                perm_bits::SCHEMA_ADMIN,
+                "SCHEMA_ADMIN",
+            ),
+            (
+                RequestBody::SchemaDrop(SchemaDropRequest {
+                    namespace: "acme".into(),
+                    target_kind: brain_protocol::schema_drop_target::PREDICATE,
+                    target_name: "prefers".into(),
+                    force: true,
+                    act_as: None,
+                    scope: SchemaScope::Namespace,
+                }),
+                perm_bits::SCHEMA_ADMIN,
+                "SCHEMA_ADMIN",
+            ),
+            (
+                RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
+                perm_bits::INTROSPECT,
+                "INTROSPECT",
+            ),
+        ];
+
+        for (req, required, label) in cases {
+            for held in [
+                0,
+                perm_bits::ADMIN,
+                perm_bits::RECALL,
+                perm_bits::SCHEMA_UPLOAD,
+                perm_bits::INTROSPECT,
+                perm_bits::SCHEMA_ADMIN,
+                perm_bits::MAINTENANCE,
+            ] {
+                let caller = strict(held, "acme", space(1));
+                if held == required {
+                    assert!(enforce_permission(&caller, &req).is_ok());
+                } else {
+                    match enforce_permission(&caller, &req).unwrap_err() {
+                        OpError::Unauthorized(message) => {
+                            assert_eq!(message, format!("API key lacks permission: {label}"));
+                        }
+                        other => panic!("expected Unauthorized, got {other:?}"),
+                    }
+                }
+            }
+            let effective = perm_bits::delegated_permissions(perm_bits::ALL, required);
+            let delegate = strict(effective, "acme", space(1)).delegated(None);
+            assert!(enforce_permission(&delegate, &req).is_ok());
+        }
+    }
+
+    #[test]
     fn list_pending_contradictions_requires_admin() {
         let req = RequestBody::AdminListPendingContradictions(
             brain_protocol::envelope::request::AdminListPendingContradictionsRequest { limit: 0 },
@@ -935,10 +1452,81 @@ mod tests {
         ));
     }
 
+    /// The merge-review verbs decide whether two of a tenant's entities are
+    /// one. That is an operator judgement, so all three carry the ADMIN
+    /// capability and a data-plane key is refused before any proposal row is
+    /// read.
+    #[test]
+    fn merge_review_verbs_require_admin() {
+        use brain_protocol::envelope::request::{
+            AdminApproveMergeRequest, AdminListMergeProposalsRequest, AdminRejectMergeRequest,
+        };
+
+        let reqs = [
+            RequestBody::AdminListMergeProposals(AdminListMergeProposalsRequest { limit: 0 }),
+            RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
+                proposal_id: [7u8; 16],
+            }),
+            RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
+                proposal_id: [7u8; 16],
+            }),
+        ];
+        let data_plane = strict(
+            perm_bits::ENCODE | perm_bits::RECALL | perm_bits::FORGET,
+            "acme",
+            space(1),
+        );
+        for req in reqs {
+            assert!(
+                enforce_permission(&full_caller(), &req).is_ok(),
+                "an ADMIN key must pass the gate"
+            );
+            assert!(
+                matches!(
+                    enforce_permission(&data_plane, &req).unwrap_err(),
+                    OpError::Unauthorized(_)
+                ),
+                "a key without ADMIN must be refused"
+            );
+        }
+    }
+
     #[test]
     fn strict_caller_with_encode_passes() {
         let caller = strict(perm_bits::ENCODE | perm_bits::RECALL, "acme", space(1));
         assert!(enforce_permission(&caller, &encode_req()).is_ok());
+    }
+
+    fn entity_resolve_req(allow_create: bool) -> RequestBody {
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: "Ada".into(),
+            resolution_context: String::new(),
+            entity_type_hint: 0,
+            allow_create,
+            act_as: None,
+        })
+    }
+
+    #[test]
+    fn recall_only_caller_cannot_resolve_with_create() {
+        let caller = strict(perm_bits::RECALL, "acme", space(1));
+        let error = enforce_permission(&caller, &entity_resolve_req(true)).unwrap_err();
+        assert!(matches!(
+            error,
+            OpError::Unauthorized(message) if message == "API key lacks permission: GRAPH_WRITE"
+        ));
+    }
+
+    #[test]
+    fn recall_only_caller_can_resolve_without_create() {
+        let caller = strict(perm_bits::RECALL, "acme", space(1));
+        assert!(enforce_permission(&caller, &entity_resolve_req(false)).is_ok());
+    }
+
+    #[test]
+    fn caller_with_recall_and_encode_can_resolve_with_create() {
+        let caller = strict(perm_bits::RECALL | perm_bits::ENCODE, "acme", space(1));
+        assert!(enforce_permission(&caller, &entity_resolve_req(true)).is_ok());
     }
 
     #[test]

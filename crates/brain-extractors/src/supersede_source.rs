@@ -1,21 +1,22 @@
-//! `StatementSimilaritySource` adapter over the per-shard
-//! `StatementHnswIndex`.
+//! `brain_metadata::statement::StatementSimilaritySource` adapter over
+//! the per-shard `StatementHnswIndex`.
 //!
-//! The metadata-layer
-//! `brain_metadata::statement::TieredSupersedeDecider` calls
-//! `StatementSimilaritySource::nearest` on the candidate vector for
-//! Tier 1/2 of the supersession ladder. The metadata crate itself
-//! does not depend on `brain-index` — inverting the dep would break
-//! the layering — so the adapter lives here where the LLM judge
-//! (`LlmExtractor`) and the HNSW index can be wired together cheaply.
+//! No production call site: nothing constructs a [`StatementHnswSource`]
+//! outside this module's own tests and the `pub use` in `lib.rs`, and
+//! `nearest` is never called on the write path. The live supersession
+//! decision is made inside `brain_metadata::statement::statement_create`,
+//! which does not consult this trait.
+//!
+//! The adapter lives here because the metadata crate must not depend on
+//! `brain-index` — inverting the dep would break the layering — and this
+//! is where the HNSW index handle and the LLM judge both already are.
 //!
 //! ## Wiring
 //!
-//! Pass the per-shard `Arc<RwLock<StatementHnswIndex>>` (already
-//! threaded through brain-ops + brain-workers for the embedder
-//! worker) plus the metadata db handle. The adapter takes a read
-//! lock on the HNSW for the search and a snapshot of the metadata
-//! to materialise candidate rows.
+//! Construct it from the per-shard `Arc<RwLock<StatementHnswIndex>>`
+//! (already threaded through brain-ops + brain-workers for the embedder
+//! worker). `nearest` takes a read lock on the HNSW for the search and
+//! reads candidate rows from the caller's read transaction.
 
 use std::sync::Arc;
 
@@ -27,12 +28,13 @@ use brain_metadata::statement::{
 use parking_lot::RwLock;
 use redb::ReadTransaction;
 
-/// Adapter wrapping the per-shard statement HNSW so the metadata
-/// decider can query it without taking a direct dep on `brain-index`.
+/// Adapter wrapping the per-shard statement HNSW so the metadata layer
+/// can query it without taking a direct dep on `brain-index`.
 ///
-/// `nearest` truncates the new vector to the HNSW's fixed dimension
-/// when the caller passes a shorter slice (no panic — Tier 0
-/// would have caught the obvious case before we got here).
+/// `nearest` requires a query vector of exactly `VECTOR_DIM` components.
+/// Any other length, and any HNSW search error, yields an empty candidate
+/// set rather than a panic or an error: no candidate means no supersession
+/// claim, which is the safe answer.
 pub struct StatementHnswSource {
     pub hnsw: Arc<RwLock<StatementHnswIndex>>,
 }
@@ -116,7 +118,7 @@ mod tests {
         let db = brain_metadata::MetadataDb::open(tmp.path().join("md.redb")).unwrap();
         let rtxn = db.read_txn().unwrap();
 
-        // Dim 5 ≠ DIM (384) → empty.
+        // Dim 5 ≠ VECTOR_DIM → empty.
         let out = source.nearest(&rtxn, &[1.0; 5], 10).unwrap();
         assert!(out.is_empty());
     }

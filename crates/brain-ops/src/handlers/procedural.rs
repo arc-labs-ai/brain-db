@@ -1,4 +1,4 @@
-//! `MATERIALIZE_PROCEDURAL` handler (W3.1, wire v2).
+//! `MATERIALIZE_PROCEDURAL` handler.
 //!
 //! Reads the calling space's stored `brain:behavior_*` Preferences,
 //! sorts by confidence, applies the `top_k` cap, and renders a single
@@ -9,16 +9,17 @@
 //! and dispatches per-predicate listings through the existing
 //! `statement_list` index. No writes, no extractor calls.
 
+use brain_metadata::DeclScope;
 use std::collections::HashMap;
 
-use brain_core::{EntityId, PredicateId, SessionId, StatementKind};
+use brain_core::{EntityId, PredicateId, StatementKind};
 use brain_core::{Statement, StatementObject, StatementValue};
 use brain_metadata::schema::predicate::{predicate_get, predicate_lookup_by_qname};
 use brain_metadata::statement::{statement_list, StatementListFilter};
 use brain_protocol::{MaterializeProceduralRequest, MaterializeProceduralResponse};
 
-use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::limits::CATEGORY_MAX_BYTES;
 
 /// Hard cap on `top_k`. Bigger requests get rejected up-front so a
 /// runaway caller can't burn an unbounded amount of CPU rendering a
@@ -32,10 +33,6 @@ const TOP_K_DEFAULT: u32 = 20;
 /// wire input. Each entry is a short word (e.g. `"tone"`); 32 is
 /// well past anything sensible.
 const CATEGORIES_MAX: usize = 32;
-
-/// Longest accepted category suffix. Defensive — predicate names are
-/// short identifiers in practice.
-const CATEGORY_LEN_MAX: usize = 64;
 
 /// All five `brain:behavior_*` predicate names declared in
 /// `system_schema/schema.brain`. Held as a static array so the renderer
@@ -72,11 +69,29 @@ fn section_for(name: &str) -> Section {
     }
 }
 
-pub async fn handle_materialize_procedural(
+/// Materialize the behaviors `scope` stores, read from one transaction.
+/// An all-zero `space_id` names `scope`'s own space as the subject; rows of
+/// any other scope are never read.
+///
+/// # Errors
+/// `InvalidRequest` for a session filter or an out-of-range `top_k`,
+/// `min_confidence` or category; the store's error for a failed read.
+pub fn materialize_procedural_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     req: MaterializeProceduralRequest,
-    ctx: &OpsContext,
 ) -> Result<MaterializeProceduralResponse, OpError> {
     // ── Validation ────────────────────────────────────────────────
+    // Materialization serves the space's behaviors. Evidence sessions belong
+    // to memories; requests for session-scoped behaviors are refused.
+    if req.session_filter.is_some() {
+        return Err(OpError::InvalidRequest(
+            "session_filter is unsupported for MATERIALIZE_PROCEDURAL: \
+             evidence sessions belong to memories and are not resolved by this operation; \
+             omit session_filter to materialize the space's behaviors"
+                .into(),
+        ));
+    }
     if req.top_k > TOP_K_MAX {
         return Err(OpError::InvalidRequest(format!(
             "top_k must be in 0..={TOP_K_MAX} (0 means default)"
@@ -93,10 +108,10 @@ pub async fn handle_materialize_procedural(
         )));
     }
     for c in &req.categories {
-        if c.is_empty() || c.len() > CATEGORY_LEN_MAX {
-            return Err(OpError::InvalidRequest(
-                "each category must be 1..=64 chars".into(),
-            ));
+        if c.is_empty() || c.len() > CATEGORY_MAX_BYTES {
+            return Err(OpError::InvalidRequest(format!(
+                "each category must be 1..={CATEGORY_MAX_BYTES} bytes"
+            )));
         }
     }
     let effective_top_k = if req.top_k == 0 {
@@ -105,21 +120,13 @@ pub async fn handle_materialize_procedural(
         req.top_k
     };
 
-    // The wire field is opt-in; an all-zeros space_id means "use the
-    // authenticated caller". Anonymous deployments fall back to
-    // SpaceId::NIL which won't have any procedural statements stored
-    // against it — the renderer returns an empty block in that case.
+    // A zero subject id selects the calling space as the subject.
     let space_bytes = if req.space_id == [0u8; 16] {
-        ctx.executor.caller_space.0.into_bytes()
+        scope.space_id_bytes
     } else {
         req.space_id
     };
     let subject_entity = EntityId::from(space_bytes);
-
-    let session_filter: Option<std::collections::HashSet<SessionId>> = match &req.session_filter {
-        Some(ids) if !ids.is_empty() => Some(ids.iter().map(|id| SessionId(*id)).collect()),
-        _ => None,
-    };
 
     // ── Resolve the procedural predicate set ─────────────────────
     // Walks the registry once per call (5 lookups). When a schema
@@ -133,12 +140,6 @@ pub async fn handle_materialize_procedural(
     };
 
     let (matched_rows, total_candidates) = {
-        let rtxn = ctx
-            .executor
-            .metadata
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
         // Resolve the procedural predicates that exist in the registry.
         // Missing rows are skipped — they're a deployment-config story
         // (the operator hasn't seeded the system schema), not a
@@ -148,7 +149,7 @@ pub async fn handle_materialize_procedural(
             if !category_matches(name, categories_set) {
                 continue;
             }
-            match predicate_lookup_by_qname(&rtxn, BEHAVIOR_NAMESPACE, name)
+            match predicate_lookup_by_qname(rtxn, DeclScope::base(BEHAVIOR_NAMESPACE), name)
                 .map_err(OpError::from)?
             {
                 Some(p) => {
@@ -191,26 +192,13 @@ pub async fn handle_materialize_procedural(
                 // sort + cap across the union below.
                 limit: TOP_K_MAX as usize,
             };
-            let rows = statement_list(
-                &rtxn,
-                brain_metadata::RowScope::new(
-                    ctx.executor.caller_namespace,
-                    ctx.executor.caller_space,
-                ),
-                &filter,
-            )
-            .map_err(OpError::from)?;
+            let rows = statement_list(rtxn, scope, &filter).map_err(OpError::from)?;
             for row in rows {
                 if row.tombstoned {
                     continue;
                 }
                 if row.superseded_by.is_some() {
                     continue;
-                }
-                if let Some(ref sessions) = session_filter {
-                    if !statement_touches_session(&row, sessions) {
-                        continue;
-                    }
                 }
                 hits.push(row);
             }
@@ -239,7 +227,7 @@ pub async fn handle_materialize_procedural(
         for s in hits {
             let predicate_name = match procedural_ids.get(&s.predicate) {
                 Some(name) => name.clone(),
-                None => match predicate_get(&rtxn, s.predicate).map_err(OpError::from)? {
+                None => match predicate_get(rtxn, s.predicate).map_err(OpError::from)? {
                     Some(p) => p.name,
                     None => continue,
                 },
@@ -305,22 +293,6 @@ fn render_object(obj: &StatementObject) -> Option<String> {
     }
 }
 
-fn statement_touches_session(
-    s: &Statement,
-    sessions: &std::collections::HashSet<SessionId>,
-) -> bool {
-    // Procedural memory is inherently space-scoped; the per-memory
-    // SessionId lives in the `memories` redb row, not on the
-    // statement itself, so a precise filter would require an
-    // O(n_evidence) row-by-row lookup against the rtxn. For v1 we
-    // treat the session filter as advisory and accept every row —
-    // a space's `behavior_*` claim doesn't shift meaning across
-    // sessions the way a Fact would. A later pass can fold per-
-    // evidence session lookups in if a use case emerges.
-    let _ = (s, sessions);
-    true
-}
-
 fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> String {
     if rows.is_empty() {
         return render_empty_block();
@@ -341,7 +313,8 @@ fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> Str
     out.push_str("# Learned behaviors (procedural memory)\n\n");
     out.push_str("The following are behaviors the space has learned over prior sessions.\n");
     out.push_str(
-        "They are sorted by confidence; ignore any that seem inconsistent with the current request.\n\n",
+        "They are sorted by confidence; ignore any that seem inconsistent with the current \
+         request.\n\n",
     );
 
     push_section(&mut out, "Tone & style", &tone);
@@ -413,13 +386,12 @@ fn uuid_short(b: &[u8; 16]) -> String {
     s
 }
 
-// Errors are classified by `OpError`'s `From` impls (crate::error) —
-// this path previously downgraded everything to Internal (500), losing
-// NotFound/Conflict classification; routing through `From` fixes that.
+// Errors are classified by `OpError`'s `From` impls (crate::error) rather
+// than by a map hand-rolled here: a local map downgrades everything to
+// Internal (500) and loses the NotFound/Conflict classification.
 
 // ---------------------------------------------------------------------------
-// Tests (rendering / validation only — handler integration tests live in
-// `tests/procedural.rs` since they need the full OpsContext fixture).
+// Rendering tests; handler tests below exercise materialization and refusal.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)]
 //! End-to-end test for the SCHEMA_UPLOAD → flag-sweep pipeline.
 //!
 //! Verifies that `Phase::UpsertSchema` submitted through the unified
@@ -12,6 +11,9 @@
 //! immediately after upload commit, and gains the bit only after the
 //! worker drains the post-commit enqueue.
 
+use brain_metadata::DeclScope;
+use redb::ReadableTable;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -20,17 +22,16 @@ use brain_core::{
     StatementObject, StatementValue, SubjectRef,
 };
 use brain_core::{EntityId, ExtractorId, MemoryId, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
-use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::statement::{statement_flags, OpenStatementRows};
 use brain_ops::{
     Phase, RealWriterHandle, SchemaFlagSweepJob, SchemaMigrationMetrics, Write, WriteId,
 };
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_workers::workers::schema_migration::SchemaMigrationWorker;
 use brain_workers::WorkerContext;
 use tempfile::TempDir;
@@ -39,11 +40,20 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0f32; VECTOR_DIM])
+    fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0f32; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
@@ -60,10 +70,8 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let mut writer_raw = RealWriterHandle::new(metadata.clone(), hnsw_writer);
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+    let mut writer_raw = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
 
     let (tx, rx) = flume::unbounded::<SchemaFlagSweepJob>();
     writer_raw.set_schema_flag_sweep_sender(tx);
@@ -73,13 +81,17 @@ fn build_fixture() -> Fixture {
 
     let worker = SchemaMigrationWorker::new(rx).with_metrics(metrics);
 
-    let executor = ExecutorContext::new(
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
         writer.clone() as Arc<dyn WriterHandle>,
     );
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    // The store the sweep reaches, not the shard store.
+    let metadata = brain_workers::test_support::tenant_store(&executor);
+
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let ctx = WorkerContext {
         ops,
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -96,10 +108,10 @@ fn build_fixture() -> Fixture {
 fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
     let id = EntityId::new();
     let wtxn = metadata.write_txn().unwrap();
-    entity_put(
+    brain_metadata::entity::ops::entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         __ts(),
-        brain_core::SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -107,9 +119,46 @@ fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
             normalize_name("anchor"),
             NOW,
         ),
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
     )
     .unwrap();
     wtxn.commit().unwrap();
+    id
+}
+
+/// Evidence is stored in the namespace and space that own the statement.
+fn seed_evidence_memory(wtxn: &redb::WriteTransaction) -> MemoryId {
+    let id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let scope = __ts();
+    let row = MemoryMetadata::new_active(
+        id,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        16,
+        NOW,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&id.to_be_bytes(), row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        id.to_be_bytes(),
+    )
+    .unwrap();
     id
 }
 
@@ -119,10 +168,12 @@ fn write_statement(
     namespace: &str,
     predicate_name: &str,
 ) -> StatementId {
-    let wtxn = metadata.write_txn().unwrap();
-    let pid = predicate_intern_or_get(&wtxn, namespace, predicate_name, 0, NOW).unwrap();
+    let wtxn = metadata.statement_write_txn().unwrap();
+    let pid =
+        predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW).unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        seed_evidence_memory(&wtxn),
+        brain_core::SourceGroup::from_group_id(1),
         1.0,
         0,
         ExtractorId::default(),
@@ -133,6 +184,9 @@ fn write_statement(
         SubjectRef::Entity(subject),
         pid,
         StatementObject::Value(StatementValue::Text("v".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[evidence_entry]),
         ExtractorId::default(),
@@ -147,7 +201,7 @@ fn write_statement(
 
 fn statement_has_outside_flag(metadata: &SharedMetadataDb, sid: StatementId) -> bool {
     let rtxn = metadata.read_txn().unwrap();
-    let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+    let t = rtxn.open_statement_rows().unwrap();
     let row = t.get(&sid.to_bytes()).unwrap().unwrap().value();
     row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA)
 }
@@ -156,6 +210,7 @@ fn submit_upload(writer: &RealWriterHandle, source: &str) {
     let phase = Phase::UpsertSchema {
         namespace: "acme".into(),
         version: 1,
+        space: brain_metadata::tables::scope::SPACE_BASE,
         blob: source.as_bytes().to_vec(),
         declared_predicates: Vec::new(),
         declared_relation_types: Vec::new(),

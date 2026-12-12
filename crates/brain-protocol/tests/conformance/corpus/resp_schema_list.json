@@ -1,26 +1,93 @@
 {
-  "namespace": "org",
-  "items": [
-    {
-      "schema_version": 3,
-      "uploaded_at_unix_nanos": 1767225600000000000,
-      "validator_version": 2,
-      "has_source_text": true
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 290,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
     },
-    {
-      "schema_version": 2,
-      "uploaded_at_unix_nanos": 1767139200000000000,
-      "validator_version": 1,
-      "has_source_text": false
-    }
-  ],
-  "total": 3,
-  "next_cursor": [
-    154,
-    2,
-    0,
-    0,
-    2
-  ],
-  "is_final": false
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "namespace": "org",
+    "items": [
+      {
+        "schema_version": 3,
+        "uploaded_at_unix_nanos": 1767225600000000000,
+        "validator_version": 2,
+        "has_source_text": true
+      },
+      {
+        "schema_version": 2,
+        "uploaded_at_unix_nanos": 1767139200000000000,
+        "validator_version": 1,
+        "has_source_text": false
+      }
+    ],
+    "total": 3,
+    "next_cursor": [
+      154,
+      2,
+      0,
+      0,
+      2
+    ],
+    "is_final": false
+  }
 }

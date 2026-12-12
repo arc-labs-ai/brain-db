@@ -1,51 +1,56 @@
 //! Admin / observability HTTP server.
 //!
-//! Built on `brain-http` (hyper 1.x). Replaces an earlier
-//! hand-rolled HTTP/1.1 parser + writeln-chain.
+//! Built on `brain-http` (hyper 1.x).
 //!
 //! ## Two listeners
 //!
 //! Production binds **two** [`AdminServer`] instances:
 //!
 //! - **Public** (constructed via [`AdminServer::public`], bound to
-//!   `cfg.server.metrics_addr`, default `127.0.0.1:9091`):
-//!   `GET /healthz` + `GET /metrics`. Safe to expose to load
-//!   balancers and Prometheus scrapers.
+//!   `cfg.server.metrics_addr`; `config/dev.toml` binds
+//!   `127.0.0.1:9091`): liveness at `/healthz`, readiness at `/readyz`,
+//!   and `GET /metrics`. The probes support GET and HEAD and use health JSON.
+//!   Safe to expose to load balancers and Prometheus scrapers.
 //! - **Admin** (constructed via [`AdminServer::admin`], bound to
-//!   `cfg.server.admin_addr`, default `127.0.0.1:9092` — loopback):
-//!   every `/v1/*` route (snapshots, rebuild-ann, workers, config,
-//!   audit, spaces, shards, diagnostics). Operationally sensitive and the
+//!   `cfg.server.admin_addr`; `config/dev.toml` binds `127.0.0.1:9092`,
+//!   loopback): every `/v1/*` route (snapshots, rebuild, backfill,
+//!   workers, config, audit, api-keys, spaces, memories, shards,
+//!   schema review, diagnostics, subject erasure and legal holds).
+//!   Operationally sensitive and the
 //!   bootstrap channel for minting data-plane API keys, so every `/v1/*`
 //!   request is gated on the operator admin secret (`[admin] token` /
 //!   `BRAIN__ADMIN__TOKEN`) presented as `Authorization: Bearer <token>`.
-//!   The server refuses to start the admin listener when no token is
-//!   configured (fail-closed).
+//!   Boot preflight refuses to start the server without a nonblank token.
 //!
 //! Unknown paths → `404 Not Found`. Routes
 //! that exist on the "other" listener also 404 — `/v1/workers` on
 //! `metrics_addr` and `/metrics` on `admin_addr` both fail closed.
 //!
-//! The unified [`AdminServer::new`] constructor still exists for the
-//! test harness; production must not use it.
+//! [`AdminServer::new`] mounts both sets on one listener. Test-only;
+//! production must not use it.
 
 #![cfg(target_os = "linux")]
 
-mod handlers;
+mod custody_reanchor;
+pub mod handlers;
 mod query;
 mod router;
+mod subject_eraser;
 mod util;
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use brain_core::ShardId;
 use brain_http::server::{BoundServer, HttpServer, ShutdownHandle};
-use tracing::{info, warn};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::{debug, warn};
 
 use crate::auth::AuthStore;
-use crate::config::Config;
+use crate::bootstrap::{RecentError, RecentErrors};
+use crate::config::{Config, LiveConfig};
 use crate::connection::{ConnectionMetrics, ShutdownSignal};
 use crate::metrics::format::{BuildInfo, Snapshot as MetricsSnapshot};
 use crate::metrics::request::RequestMetrics;
@@ -59,49 +64,41 @@ use crate::shard::ShardHandle;
 pub fn build_info_from_env() -> BuildInfo {
     BuildInfo {
         version: env!("CARGO_PKG_VERSION"),
-        // No vergen wired up yet; surface the literal in v1 and
-        // upgrade to `env!("VERGEN_GIT_SHA")` when the build script
-        // is added.
-        git_commit: "unknown",
+        // build.rs records GIT_COMMIT, then tries `git rev-parse --short HEAD`, and defaults to "unknown".
+        git_commit: crate::GIT_COMMIT,
     }
 }
 
-/// Shared, read-only state the admin server consults per scrape.
-/// All atomics live behind `Arc` so the connection layer and the
-/// admin server can publish / read concurrently.
+/// Shared server state used by the admin and metrics listeners.
 pub struct AdminState {
     pub started_at: Instant,
     pub started_at_unix_secs: u64,
     pub build_info: BuildInfo,
     pub shards: Arc<Vec<ShardHandle>>,
+    profile_slot: Arc<Semaphore>,
+    profile_worker_slot: Arc<Semaphore>,
+    recent_errors: Option<Arc<RecentErrors>>,
     pub connections: Arc<ConnectionMetrics>,
-    /// Read-only view of the loaded config, surfaced
-    /// by `GET /v1/config`.
+    /// Resolved startup configuration.
     pub config: Arc<Config>,
+    live_config: Option<Arc<LiveConfig>>,
+    telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
     /// Per-op request counters / histograms / in-flight gauges.
     /// Same instance shared with `Topology::request_metrics`.
     pub request_metrics: Arc<RequestMetrics>,
-    /// Scope-bound API key store (W2.5). Mint / revoke / list endpoints
+    /// Scope-bound API key store. Mint / revoke / list endpoints
     /// read and write through this handle.
     pub auth_store: Arc<AuthStore>,
-    /// Path to the config file this server booted from. `Some` in
-    /// production (wired from the `--config` arg); `None` in the test
-    /// harness, which constructs [`Config::for_tests`] with no file
-    /// behind it. `POST /v1/config/reload` needs this to re-read the
-    /// file; without it the endpoint reports that reload is unavailable.
-    pub config_path: Option<PathBuf>,
-    /// Applies a new log level to the live tracing subscriber, returning
-    /// whether the reload took effect. Wraps the logging reload handle so
-    /// `admin` stays decoupled from the tracing internals (and test crates
-    /// that mount only `admin` need not mount `logging`). `Some` in
-    /// production; `None` in the test harness.
-    pub apply_log_level: Option<ApplyLogLevel>,
+    /// Drives §9a's subject erasure and §8's legal holds against the shard
+    /// that owns the row store and the keystore.
+    ///
+    /// `None` is a deployment that cannot record a destruction, and every
+    /// erasure and hold route then answers `503` naming that. A deletion
+    /// guarantee that cannot be honoured must not be offered, so nothing
+    /// here degrades to a soft answer.
+    pub subject_eraser: Option<Arc<dyn handlers::erasure::SubjectEraser>>,
+    pub custody_reanchor: Option<Arc<dyn handlers::custody::CustodyReanchor>>,
 }
-
-/// Callback that applies a log level to the running subscriber. `Send +
-/// Sync` because [`AdminState`] is shared across the Tokio connection
-/// layer and the admin server.
-pub type ApplyLogLevel = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl AdminState {
     pub fn new(
@@ -110,37 +107,106 @@ impl AdminState {
         config: Arc<Config>,
         request_metrics: Arc<RequestMetrics>,
         auth_store: Arc<AuthStore>,
+        keys: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
     ) -> Self {
         let started_at_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let custody_reanchor = keys.clone().map(|k| {
+            Arc::new(custody_reanchor::StoreCustodyReanchor::new(
+                shards.clone(),
+                k,
+            )) as Arc<dyn handlers::custody::CustodyReanchor>
+        });
+        let eraser = Arc::new(subject_eraser::StoreSubjectEraser::new(
+            shards.clone(),
+            keys,
+        ));
         Self {
             started_at: Instant::now(),
             started_at_unix_secs,
             build_info: build_info_from_env(),
             shards,
+            profile_slot: Arc::new(Semaphore::new(1)),
+            profile_worker_slot: Arc::new(Semaphore::new(1)),
+            recent_errors: None,
             connections,
             config,
+            live_config: None,
+            telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
+                true,
+                false,
+                0,
+                u32::MAX,
+            )),
             request_metrics,
             auth_store,
-            config_path: None,
-            apply_log_level: None,
+            subject_eraser: None,
+            custody_reanchor,
         }
+        .with_subject_eraser(eraser)
     }
 
-    /// Wire the live-config-reload dependencies: the path the config was
-    /// loaded from and a callback that applies a log level to the running
-    /// subscriber. Production calls this immediately after [`Self::new`];
-    /// the test harness leaves both unset, so `POST /v1/config/reload`
-    /// reports reload unavailable there rather than acting on a
-    /// non-existent file.
+    fn try_begin_profile(&self) -> Option<OwnedSemaphorePermit> {
+        self.profile_slot.clone().try_acquire_owned().ok()
+    }
+
+    fn try_reserve_profile_worker(&self) -> Option<OwnedSemaphorePermit> {
+        self.profile_worker_slot.clone().try_acquire_owned().ok()
+    }
+
+    /// Attach the process's shard error histories.
     #[must_use]
-    #[allow(dead_code)] // called from main.rs; test crates construct via `new` only.
-    pub fn with_reload(mut self, config_path: PathBuf, apply_log_level: ApplyLogLevel) -> Self {
-        self.config_path = Some(config_path);
-        self.apply_log_level = Some(apply_log_level);
+    pub fn with_recent_errors(mut self, recent_errors: Arc<RecentErrors>) -> Self {
+        self.recent_errors = Some(recent_errors);
         self
+    }
+
+    /// Return the recorded errors for a shard when its history is available.
+    #[must_use]
+    pub fn recent_errors(&self, shard_id: ShardId) -> Option<Vec<RecentError>> {
+        self.recent_errors.as_ref()?.snapshot(shard_id)
+    }
+
+    /// Attach the live configuration shared by both listeners.
+    #[must_use]
+    pub fn with_live_config(mut self, live_config: Arc<LiveConfig>) -> Self {
+        self.live_config = Some(live_config);
+        self
+    }
+
+    #[must_use]
+    pub fn live_config(&self) -> Option<&Arc<LiveConfig>> {
+        self.live_config.as_ref()
+    }
+
+    /// Wire the driver §9a's erasure and §8's holds run against.
+    ///
+    /// Supplied by whoever opened the shard's row store and keystore, since
+    /// those are the only handles that can record a destruction. Without it
+    /// the erasure and hold routes refuse rather than report success.
+    #[must_use]
+    pub fn with_subject_eraser(
+        mut self,
+        eraser: Arc<dyn handlers::erasure::SubjectEraser>,
+    ) -> Self {
+        self.subject_eraser = Some(eraser);
+        self
+    }
+
+    #[must_use]
+    pub fn with_telemetry_switches(
+        mut self,
+        switches: Arc<brain_telemetry::TelemetrySwitches>,
+    ) -> Self {
+        self.telemetry_switches = switches;
+        self
+    }
+
+    #[must_use]
+    pub fn telemetry_switches(&self) -> &brain_telemetry::TelemetrySwitches {
+        &self.telemetry_switches
     }
 
     /// Borrow-only view consumed by `crate::metrics::format::format`.
@@ -153,6 +219,7 @@ impl AdminState {
             shards: self.shards.as_slice(),
             connections: self.connections.as_ref(),
             request_metrics: self.request_metrics.as_ref(),
+            telemetry_switches: self.telemetry_switches(),
             config: self.config.as_ref(),
         }
     }
@@ -165,10 +232,9 @@ impl AdminState {
 /// Which router this listener serves. See module docs.
 // `Public` and `Admin` are unused in the test build (tests construct
 // `Unified` listeners); they ship for production wiring.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 enum RouterKind {
-    /// `/healthz` + `/metrics`.
+    /// `/healthz`, `/readyz`, and `/metrics`.
     Public,
     /// `/v1/*`.
     Admin,
@@ -207,9 +273,8 @@ pub struct BoundAdminServer {
 }
 
 impl AdminServer {
-    /// Public listener: `/healthz` + `/metrics` only.
+    /// Public listener: `/healthz`, `/readyz`, and `/metrics`.
     // Unused in test builds (see [`RouterKind`]).
-    #[allow(dead_code)]
     pub fn public(
         listen_addr: SocketAddr,
         state: Arc<AdminState>,
@@ -225,7 +290,6 @@ impl AdminServer {
 
     /// Admin listener: `/v1/*` only.
     // Unused in test builds (see [`RouterKind`]).
-    #[allow(dead_code)]
     pub fn admin(
         listen_addr: SocketAddr,
         state: Arc<AdminState>,
@@ -241,7 +305,6 @@ impl AdminServer {
 
     /// Test-only: serve every route on one listener. Production
     /// uses [`Self::public`] + [`Self::admin`] on separate ports.
-    #[allow(dead_code)] // exercised by tests/admin.rs + tests/support_harness
     pub fn new(listen_addr: SocketAddr, state: Arc<AdminState>, shutdown: ShutdownSignal) -> Self {
         Self {
             listen_addr,
@@ -270,7 +333,7 @@ impl AdminServer {
                 other => io::Error::other(format!("brain-http bind: {other}")),
             })?;
         let local_addr = bound.local_addr()?;
-        info!(addr = %local_addr, "{log_name} bound");
+        debug!(addr = %local_addr, "{log_name} bound");
         Ok(BoundAdminServer {
             bound,
             local_addr,
@@ -289,12 +352,13 @@ impl BoundAdminServer {
     }
 
     /// Run the accept loop until the brain-server shutdown signal
-    /// fires, then drain in-flight connections via brain-http's
-    /// graceful shutdown (30 s cap). Returns the bound local address.
+    /// fires, then drain in-flight connections through brain-http's
+    /// accept loop (30 s cap, then stragglers are aborted). Returns the
+    /// bound local address.
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
         let log_name = self.log_name;
-        info!(addr = %local_addr, "{log_name} accepting");
+        debug!(addr = %local_addr, "{log_name} accepting");
 
         // Bridge: brain-server::ShutdownSignal → brain-http::ShutdownHandle.
         // When the project-wide shutdown fires, trigger brain-http's
@@ -315,7 +379,7 @@ impl BoundAdminServer {
 
         match result {
             Ok(()) => {
-                info!(addr = %local_addr, "{log_name} shutdown complete");
+                debug!(addr = %local_addr, "{log_name} shutdown complete");
                 Ok(local_addr)
             }
             Err(brain_http::Error::Io(e)) => Err(e),

@@ -28,7 +28,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::codec::crc::header_crc;
 use crate::error::ProtocolError;
-use crate::{MAGIC, MAX_PAYLOAD_BYTES};
+use crate::{HEADER_SIZE, MAGIC, MAX_PAYLOAD_BYTES};
 
 /// Wire protocol version.
 ///
@@ -36,6 +36,13 @@ use crate::{MAGIC, MAX_PAYLOAD_BYTES};
 /// the VERSION byte will lock at `1` when v1.0 ships. Until then,
 /// breaking wire changes are made in place without a version bump.
 pub const VERSION: u8 = 1;
+
+/// Wire-protocol versions this codec decodes.
+///
+/// [`Header::validate`] accepts exactly these, and a handshake may not
+/// settle on a version outside the set: every frame after it would be
+/// rejected on a connection both peers consider established.
+pub const SUPPORTED_VERSIONS: &[u8] = &[VERSION];
 
 /// 32-byte frame header. Layout matches exactly.
 ///
@@ -101,6 +108,13 @@ impl PartialEq for Header {
 impl Eq for Header {}
 
 impl Header {
+    /// Decode and validate a fixed-size wire header.
+    pub fn decode(bytes: &[u8; HEADER_SIZE]) -> Result<Self, ProtocolError> {
+        let header: Self = bytemuck::cast(*bytes);
+        header.validate()?;
+        Ok(header)
+    }
+
     /// Build a new header for the given opcode/flags/stream/payload, computing
     /// and storing the header CRC32C.
     ///
@@ -146,7 +160,7 @@ impl Header {
         if self.magic != MAGIC {
             return Err(ProtocolError::BadMagic);
         }
-        if self.version != VERSION {
+        if !SUPPORTED_VERSIONS.contains(&self.version) {
             return Err(ProtocolError::BadVersion {
                 got: self.version,
                 expected: VERSION,

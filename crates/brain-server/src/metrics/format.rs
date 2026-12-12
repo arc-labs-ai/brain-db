@@ -15,14 +15,12 @@ use std::time::Instant;
 
 use tracing::warn;
 
-use super::exposition::{
-    emit_counter_labeled, emit_gauge_labeled, emit_header, emit_histogram, emit_info, emit_scalar,
-};
+use super::exposition::{emit_header, emit_histogram, emit_info, emit_scalar};
 use super::process::ProcessSnapshot;
-use super::request::{RequestMetrics, OP_LABELS, STATUS_LABELS};
+use super::request::RequestMetrics;
 use crate::config::Config;
 use crate::connection::ConnectionMetrics;
-use crate::shard::ShardHandle;
+use crate::shard::{RegistrySample, ShardHandle};
 
 /// Compile-time build identifiers exposed via `brain_build_info`.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +40,7 @@ pub struct Snapshot<'a> {
     pub shards: &'a [ShardHandle],
     pub connections: &'a ConnectionMetrics,
     pub request_metrics: &'a RequestMetrics,
+    pub telemetry_switches: &'a brain_telemetry::TelemetrySwitches,
     /// Read-only borrow of the loaded config, surfaces as
     /// `brain_config_info` labels.
     pub config: &'a Config,
@@ -57,20 +56,47 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_config_info(&mut s, snap.config);
     emit_up(&mut s);
     emit_shards_total(&mut s, snap.shards);
+    emit_derivation_admission(&mut s);
     emit_connection_basic(&mut s, snap.connections);
     emit_process_uptime(&mut s, snap.started_at, snap.started_at_unix_secs);
     emit_process_resource(&mut s);
     emit_worker_counters(&mut s, snap.shards).await;
     emit_hnsw_counts(&mut s, snap.shards).await;
     emit_storage_gauges(&mut s, snap.shards).await;
-    emit_request_metrics(&mut s, snap.request_metrics);
+    emit_extraction_queue_gauges(&mut s, snap.shards).await;
+    emit_space_registry_metrics(&mut s, snap.shards).await;
+    #[cfg(feature = "telemetry")]
+    {
+        emit_header(
+            &mut s,
+            "brain_telemetry_enabled",
+            "Runtime telemetry switches.",
+            "gauge",
+        );
+        for (name, enabled) in [
+            ("counters", snap.telemetry_switches.counters_enabled()),
+            ("tracing", snap.telemetry_switches.tracing_enabled()),
+        ] {
+            let _result = writeln!(
+                s,
+                "brain_telemetry_enabled{{switch=\"{name}\"}} {}",
+                u8::from(enabled)
+            );
+        }
+        emit_shard_telemetry(&mut s, snap.shards, snap.request_metrics).await;
+    }
     emit_auto_edge_metrics(&mut s, snap.shards);
     emit_extractor_metrics(&mut s, snap.shards);
+    snap.request_metrics.expose_extraction_worker(&mut s);
     emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
-    emit_statement_embed_metrics(&mut s, snap.shards);
+    emit_cue_cache_metrics(&mut s, snap.shards);
+    emit_confidence_sweep_metrics(&mut s, snap.shards);
+    emit_llm_cache_sweep_metrics(&mut s, snap.shards);
     emit_retriever_metrics(&mut s, snap.shards);
     emit_query_metrics(&mut s, snap.shards);
+    emit_read_degrade_metrics(&mut s);
+    emit_writer_metrics(&mut s, snap.shards);
     emit_tracing_metrics(&mut s);
 
     s
@@ -128,10 +154,10 @@ fn emit_config_info(out: &mut String, cfg: &Config) {
     );
     let labels = format!(
         "{{shard_count=\"{sc}\",arena_capacity_bytes=\"{arena}\",hnsw_m=\"{m}\",embedder_model=\"{em}\"}}",
-        sc = cfg.storage.shard_count,
+        sc = cfg.storage.shards(),
         arena = cfg.shard.arena_capacity_bytes,
         m = cfg.hnsw.m,
-        em = cfg.embedder.model,
+        em = cfg.embedder.model(),
     );
     emit_info(out, "brain_config_info", &labels);
 }
@@ -154,6 +180,129 @@ fn emit_shards_total(out: &mut String, shards: &[ShardHandle]) {
         "gauge",
     );
     let _ = writeln!(out, "brain_shards_total {}", shards.len());
+}
+
+/// What provider calls are holding right now, and the most they ever held.
+///
+/// Process-global, with no shard label: shards are share-nothing for data but
+/// face one provider over one connection pool, so this pressure belongs to the
+/// process.
+///
+/// `peak_bytes` is the operative number. Derivation admission is bounded by a
+/// hand-chosen count today, which cannot use a large machine and says nothing
+/// about what a call costs on a small one — a long text with a big response
+/// schema and a one-liner are not the same load at the same count. Sizing a
+/// memory budget to replace that bound needs the footprint measured first,
+/// and this is that measurement.
+fn emit_derivation_admission(out: &mut String) {
+    let meter = brain_llm::inflight::global();
+    emit_header(
+        out,
+        "brain_llm_calls_in_flight",
+        "Provider calls currently outstanding.",
+        "gauge",
+    );
+    let _ = writeln!(out, "brain_llm_calls_in_flight {}", meter.llm().holds());
+    emit_header(
+        out,
+        "brain_llm_bytes_in_flight",
+        "Request payload bytes currently outstanding across provider calls.",
+        "gauge",
+    );
+    let _ = writeln!(out, "brain_llm_bytes_in_flight {}", meter.llm().bytes());
+    emit_header(
+        out,
+        "brain_llm_peak_calls_in_flight",
+        "Most provider calls ever outstanding at once, since start.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_llm_peak_calls_in_flight {}",
+        meter.llm().peak_holds()
+    );
+    let admission = brain_llm::admission::global();
+    emit_header(
+        out,
+        "brain_derivation_admission_budget_bytes",
+        "Bytes derivation may hold at once, across BOTH in-flight provider payloads and prepared context.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_derivation_admission_budget_bytes {}",
+        admission.budget_bytes()
+    );
+    emit_header(
+        out,
+        "brain_derivation_admission_available_bytes",
+        "Budget still admittable right now; sustained zero means derivation is waiting on memory.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_derivation_admission_available_bytes {}",
+        admission.available_bytes()
+    );
+    emit_header(
+        out,
+        "brain_llm_peak_bytes_in_flight",
+        "Most request payload bytes ever outstanding at once, since start.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_llm_peak_bytes_in_flight {}",
+        meter.llm().peak_bytes()
+    );
+
+    // Prep occupancy, metered apart from provider payloads because the
+    // remedies differ: payload pressure is relieved by narrowing LLM
+    // fan-out, prep pressure by narrowing the batch or the neighbour
+    // fan-out that feeds it. They are admitted against ONE budget, so
+    // the combined gauge below is the figure that budget actually
+    // bounds — neither pool alone tells an operator how close
+    // derivation is to parking.
+    emit_header(
+        out,
+        "brain_derivation_prep_holds_in_flight",
+        "Prepared-context reservations currently outstanding.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_derivation_prep_holds_in_flight {}",
+        meter.prep().holds()
+    );
+    emit_header(
+        out,
+        "brain_derivation_prep_bytes_in_flight",
+        "Bytes of prepared context (neighbour texts, candidate embeddings) currently held.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_derivation_prep_bytes_in_flight {}",
+        meter.prep().bytes()
+    );
+    emit_header(
+        out,
+        "brain_derivation_prep_peak_bytes_in_flight",
+        "Most prepared-context bytes ever held at once, since start.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
+        "brain_derivation_prep_peak_bytes_in_flight {}",
+        meter.prep().peak_bytes()
+    );
+    emit_header(
+        out,
+        "brain_derivation_bytes_in_flight",
+        "Payload plus prepared-context bytes held together; this is what the admission budget bounds.",
+        "gauge",
+    );
+    let _ = writeln!(out, "brain_derivation_bytes_in_flight {}", meter.bytes());
 }
 
 fn emit_connection_basic(out: &mut String, connections: &ConnectionMetrics) {
@@ -551,6 +700,302 @@ async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
+/// Per-shard derivation backlog — the durable extraction queue, which
+/// is where writes wait to become statements, entities and relations.
+///
+/// Separate family from `brain_extractor_*`: those are worker counters
+/// that vanish when the worker is off, while the queue is a table on
+/// disk that keeps growing exactly then. Depth is the leading indicator
+/// (writes arrive far faster than derivation drains); age says how far
+/// a workspace has already drifted from its own data.
+///
+/// A shard whose metadata read failed emits no rows rather than zeros —
+/// `absent()` is a legible gap, a fabricated `0` is a silent all-clear.
+async fn emit_extraction_queue_gauges(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_extraction_queue_depth",
+        "Memories durably queued for derivation, awaiting the extractor worker.",
+        "gauge",
+    );
+    emit_header(
+        out,
+        "brain_extraction_queue_oldest_age_seconds",
+        "Seconds the oldest memory in the derivation queue has been waiting.",
+        "gauge",
+    );
+    for shard in shards.iter() {
+        let shard_id = shard.shard_id();
+        match shard.extraction_backlog().await {
+            Ok(Some(backlog)) => {
+                let _ = writeln!(
+                    out,
+                    "brain_extraction_queue_depth{{shard=\"{shard_id}\"}} {}",
+                    backlog.depth
+                );
+                let _ = writeln!(
+                    out,
+                    "brain_extraction_queue_oldest_age_seconds{{shard=\"{shard_id}\"}} {}",
+                    backlog.oldest_age_secs
+                );
+            }
+            Ok(None) => {
+                warn!(
+                    shard_id,
+                    "extraction backlog unavailable; emitting no series"
+                );
+            }
+            Err(e) => {
+                warn!(shard_id, error = %e, "extraction_backlog failed");
+            }
+        }
+    }
+}
+
+/// Per-shard space registry families: slots by state, the residency
+/// ledger's reserved bytes, the deepest write lane, the registry's counters
+/// and its lane and retirement timings. Labels are `shard` plus a bounded
+/// enum (`state`, `cause`, `outcome`); no series names a space.
+///
+/// A shard that does not answer emits no rows rather than zeros.
+async fn emit_space_registry_metrics(out: &mut String, shards: &[ShardHandle]) {
+    let mut samples = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        match shard.space_registry_sample().await {
+            Ok(sample) => samples.push((shard_id, sample)),
+            Err(e) => warn!(shard_id, error = %e, "space_registry_sample failed"),
+        }
+    }
+    render_space_registry_metrics(out, &samples);
+}
+
+fn render_space_registry_metrics(
+    out: &mut String,
+    samples: &[(brain_core::ShardId, RegistrySample)],
+) {
+    emit_header(
+        out,
+        "brain_space_slots",
+        "Space registry slots by state.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        for (state, count) in sample.slots() {
+            let _ = writeln!(
+                out,
+                "brain_space_slots{{shard=\"{shard_id}\",state=\"{state}\"}} {count}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_resident_reserved_bytes",
+        "Bytes the space residency ledger holds for resident and draining spaces.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_resident_reserved_bytes{{shard=\"{shard_id}\"}} {}",
+            sample.reserved_bytes()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_queue_depth_max",
+        "Admitted, unanswered jobs on the shard's deepest space write lane.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_write_queue_depth_max{{shard=\"{shard_id}\"}} {}",
+            sample.max_lane_depth()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_cold_opens_total",
+        "Spaces opened from cold into the registry.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_cold_opens_total{{shard=\"{shard_id}\"}} {}",
+            sample.cold_opens()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_cold_open_seconds",
+        "Time spent on successful physical space opens in seconds.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_cold_open_seconds",
+            &inner,
+            sample.cold_open(),
+        );
+    }
+
+    type CounterGetter = fn(&RegistrySample) -> u64;
+    let counters: [(&str, &str, CounterGetter); 4] = [
+        (
+            "brain_space_eviction_skipped_busy_total",
+            "Busy space examinations skipped by the eviction sweep.",
+            RegistrySample::eviction_skipped_busy,
+        ),
+        (
+            "brain_space_reads_total",
+            "Successful published-generation acquisitions for reads.",
+            RegistrySample::reads,
+        ),
+        (
+            "brain_space_read_reopen_total",
+            "Read acquisitions that opened or waited for a generation.",
+            RegistrySample::read_reopens,
+        ),
+        (
+            "brain_space_replay_retired_skipped_total",
+            "WAL records skipped at startup because their generation was retired.",
+            RegistrySample::replay_retired_skipped,
+        ),
+    ];
+    for (name, help, get) in counters {
+        emit_header(out, name, help, "counter");
+        for (shard_id, sample) in samples {
+            writeln!(out, "{name}{{shard=\"{shard_id}\"}} {}", get(sample))
+                .expect("writing metrics to a String cannot fail");
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_evictions_total",
+        "Idle spaces evicted from the registry to make room.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_evictions_total{{shard=\"{shard_id}\"}} {}",
+            sample.evictions()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_slot_faults_total",
+        "Space slots faulted until restart replays them.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_slot_faults_total{{shard=\"{shard_id}\"}} {}",
+            sample.slot_faults()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_backpressure_total",
+        "Space operations refused with backpressure, by cause.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        for (cause, count) in sample.backpressure() {
+            let _ = writeln!(
+                out,
+                "brain_space_write_backpressure_total{{shard=\"{shard_id}\",cause=\"{cause}\"}} {count}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_retirements_total",
+        "Space retirements by SPACE_DELETE, by how they ended.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        for (outcome, count) in sample.retirements() {
+            let _ = writeln!(
+                out,
+                "brain_space_retirements_total{{shard=\"{shard_id}\",outcome=\"{outcome}\"}} {count}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_wait_seconds",
+        "Seconds a space write lane job waited between admission and its start.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_write_wait_seconds",
+            &inner,
+            sample.write_wait(),
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_service_seconds",
+        "Seconds a space write lane job ran, from its start to its answer.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_write_service_seconds",
+            &inner,
+            sample.write_service(),
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_append_seconds",
+        "Seconds of one space write lane WAL append, fsync included.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_write_append_seconds",
+            &inner,
+            sample.write_append(),
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_retire_seconds",
+        "Seconds from a SPACE_DELETE's durable record to its space leaving the registry.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(out, "brain_space_retire_seconds", &inner, sample.retire());
+    }
+}
+
 /// Per-shard AutoEdgeWorker metric family. Reads through
 /// the metric handle attached to each `ShardHandle`. Shards with the
 /// worker disabled emit no rows for that shard (no `0` placeholder —
@@ -822,96 +1267,161 @@ fn emit_causal_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
-/// Per-shard StatementEmbedWorker metric family. The worker is
-/// unconditional, so every shard contributes a row (no `Option`
-/// dispatch like the channel-driven workers).
-fn emit_statement_embed_metrics(out: &mut String, shards: &[ShardHandle]) {
+/// Per-shard ConfidenceSweepWorker metric family. The handle is wired on
+/// every shard (no `Option` dispatch like the channel-driven workers), so a
+/// family sitting at zero means the sweep found no drift to write or the
+/// operator disabled the worker — not that the shard is missing.
+///
+/// `last_avg_drift` is the lever for the sweep's own cost: a drift that stays
+/// high while `rows_updated_total` climbs is evidence the sweep is chasing
+/// confidence it cannot converge on.
+fn emit_confidence_sweep_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
-        "brain_statement_embed_cycles_total",
-        "StatementEmbedWorker cycles executed (one per tick).",
+        "brain_confidence_sweep_cycles_total",
+        "ConfidenceSweepWorker cycles executed (one per tick).",
         "counter",
     );
     for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
+        let snap = shard.confidence_sweep_metrics().snapshot();
         let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
         let _ = writeln!(
             out,
-            "brain_statement_embed_cycles_total{labels} {}",
+            "brain_confidence_sweep_cycles_total{labels} {}",
             snap.cycles_total
         );
     }
 
     emit_header(
         out,
-        "brain_statement_embed_rows_embedded_total",
-        "Statements successfully inserted into the Statement HNSW.",
+        "brain_confidence_sweep_rows_swept_total",
+        "Active statements visited by the confidence sweep's read scan.",
         "counter",
     );
     for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
+        let snap = shard.confidence_sweep_metrics().snapshot();
         let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
         let _ = writeln!(
             out,
-            "brain_statement_embed_rows_embedded_total{labels} {}",
-            snap.rows_embedded_total
+            "brain_confidence_sweep_rows_swept_total{labels} {}",
+            snap.rows_swept_total
         );
     }
 
     emit_header(
         out,
-        "brain_statement_embed_rows_skipped_total",
-        "Queue rows the worker dropped without embedding (tombstoned, superseded, already in HNSW).",
+        "brain_confidence_sweep_rows_updated_total",
+        "Statements whose recomputed confidence was written back.",
         "counter",
     );
     for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
+        let snap = shard.confidence_sweep_metrics().snapshot();
         let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
         let _ = writeln!(
             out,
-            "brain_statement_embed_rows_skipped_total{labels} {}",
-            snap.rows_skipped_total
+            "brain_confidence_sweep_rows_updated_total{labels} {}",
+            snap.rows_updated_total
         );
     }
 
     emit_header(
         out,
-        "brain_statement_embed_errors_total",
-        "Embedder batch failures during StatementEmbedWorker cycles.",
-        "counter",
+        "brain_confidence_sweep_last_avg_drift",
+        "Mean absolute confidence change applied on the most recent cycle. 0 when the last cycle wrote nothing.",
+        "gauge",
     );
     for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
+        let snap = shard.confidence_sweep_metrics().snapshot();
         let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
         let _ = writeln!(
             out,
-            "brain_statement_embed_errors_total{labels} {}",
-            snap.embed_errors_total
+            "brain_confidence_sweep_last_avg_drift{labels} {}",
+            snap.last_avg_drift
         );
     }
 
     emit_header(
         out,
-        "brain_statement_embed_batch_duration_seconds",
-        "Wall-clock duration of one StatementEmbedWorker tick.",
+        "brain_confidence_sweep_cycle_duration_seconds",
+        "Wall-clock duration of one ConfidenceSweepWorker cycle.",
         "histogram",
     );
     for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
+        let snap = shard.confidence_sweep_metrics().snapshot();
         let inner = format!("shard=\"{}\"", shard.shard_id());
         emit_worker_histogram(
             out,
-            "brain_statement_embed_batch_duration_seconds",
+            "brain_confidence_sweep_cycle_duration_seconds",
             &inner,
-            &snap.batch_duration_seconds,
+            &snap.duration_seconds,
         );
+    }
+}
+
+/// Per-shard LLM extractor-cache sweeper metric family. The sweeper is
+/// registered only on a shard that opened an LLM cache and has the worker
+/// enabled, so `sweeps_total` standing still is a sweeper that is not running
+/// and `rows_removed_total` standing still under a rising `sweeps_total` is a
+/// cache with nothing expired. Same `Option` dispatch as the channel-driven
+/// workers: a handle with no family emits no rows.
+fn emit_llm_cache_sweep_metrics(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_llm_cache_sweeps_total",
+        "LlmCacheSweeper ticks executed, whether or not rows expired.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.llm_cache_sweep_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_llm_cache_sweeps_total{labels} {}",
+                m.snapshot().sweeps_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_llm_cache_rows_removed_total",
+        "Expired extractor-response rows deleted from the per-shard LLM cache.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.llm_cache_sweep_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_llm_cache_rows_removed_total{labels} {}",
+                m.snapshot().rows_removed_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_llm_cache_sweep_duration_seconds",
+        "Wall-clock duration of one LlmCacheSweeper tick.",
+        "histogram",
+    );
+    for shard in shards {
+        if let Some(m) = shard.llm_cache_sweep_metrics() {
+            let inner = format!("shard=\"{}\"", shard.shard_id());
+            emit_worker_histogram(
+                out,
+                "brain_llm_cache_sweep_duration_seconds",
+                &inner,
+                &m.snapshot().sweep_duration_seconds,
+            );
+        }
     }
 }
 
 /// Per-shard read-path retriever metric family. Labeled by
 /// `retriever = semantic | lexical | graph` (a bounded enum — no
 /// unbounded cardinality). Same dispatch shape as
-/// [`emit_statement_embed_metrics`]; recorded by the RECALL handler
+/// [`emit_confidence_sweep_metrics`]; recorded by the RECALL handler
 /// after each `execute`.
 fn emit_retriever_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
@@ -976,9 +1486,118 @@ fn emit_retriever_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
+/// Per-shard write-path metric family, labeled by `phase` — the
+/// [`brain_ops::Phase`] tag the writer already carries, so the label
+/// set is bounded by the phase enum rather than by anything a client
+/// sends. A phase only appears once the shard has submitted one: the
+/// writer's counters are keyed by a map that grows on first sight.
+fn emit_writer_metrics(out: &mut String, shards: &[ShardHandle]) {
+    // One snapshot per shard for the whole family: the writer's
+    // counters sit behind tag-keyed maps, so re-snapshotting per
+    // section would re-lock and re-allocate on every scrape, and the
+    // sections would disagree about which write they saw last.
+    let snaps: Vec<(brain_core::ShardId, brain_ops::WriterMetricsSnapshot)> = shards
+        .iter()
+        .map(|s| (s.shard_id(), s.writer_metrics().snapshot()))
+        .collect();
+
+    emit_header(
+        out,
+        "brain_writer_submit_total",
+        "Phases submitted through the unified write path, by outcome.",
+        "counter",
+    );
+    for (shard_id, snap) in &snaps {
+        for phase in &snap.by_phase {
+            for (outcome, count) in [
+                ("ok", phase.submit_ok),
+                ("err", phase.submit_err),
+                ("conflict", phase.submit_conflict),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "brain_writer_submit_total{{shard=\"{}\",phase=\"{}\",outcome=\"{outcome}\"}} {count}",
+                    *shard_id,
+                    phase.phase,
+                );
+            }
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_writer_wal_skip_total",
+        "Phases elided from the WAL append because they map to no WAL payload (durability via redb only).",
+        "counter",
+    );
+    for (shard_id, snap) in &snaps {
+        for phase in &snap.by_phase {
+            let _ = writeln!(
+                out,
+                "brain_writer_wal_skip_total{{shard=\"{}\",phase=\"{}\"}} {}",
+                *shard_id, phase.phase, phase.wal_skip,
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_writer_apply_errors_total",
+        "Phase apply failures, by phase and error kind.",
+        "counter",
+    );
+    for (shard_id, snap) in &snaps {
+        for err in &snap.apply_errors {
+            let _ = writeln!(
+                out,
+                "brain_writer_apply_errors_total{{shard=\"{}\",phase=\"{}\",error=\"{}\"}} {}",
+                *shard_id, err.phase, err.error, err.count,
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_writer_idempotency_total",
+        "Idempotency-cache lookups on the write path, by outcome.",
+        "counter",
+    );
+    for (shard_id, snap) in &snaps {
+        for (outcome, count) in [
+            ("hit", snap.idempotency_hit),
+            ("miss", snap.idempotency_miss),
+            ("conflict", snap.idempotency_conflict),
+        ] {
+            let _ = writeln!(
+                out,
+                "brain_writer_idempotency_total{{shard=\"{}\",outcome=\"{outcome}\"}} {count}",
+                *shard_id,
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_writer_submit_duration_seconds",
+        "End-to-end submit duration observed once per phase in the write.",
+        "histogram",
+    );
+    for (shard_id, snap) in &snaps {
+        for phase in &snap.by_phase {
+            let inner = format!("shard=\"{shard_id}\",phase=\"{}\"", phase.phase);
+            emit_worker_histogram(
+                out,
+                "brain_writer_submit_duration_seconds",
+                &inner,
+                &phase.submit_duration_seconds,
+            );
+        }
+    }
+}
+
 /// Per-shard end-to-end RECALL (query) metric family. `outcome_total`
 /// is labeled by `outcome = single | many | none` (a bounded enum).
-/// Same dispatch shape as [`emit_statement_embed_metrics`].
+/// Same dispatch shape as [`emit_confidence_sweep_metrics`].
 fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(out, "brain_query_total", "Recalls served.", "counter");
     for shard in shards {
@@ -1023,6 +1642,25 @@ fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
 
     emit_header(
         out,
+        "brain_query_embed_hedge_total",
+        "Recall query-cue embeds by what their hedge did (not_sent / primary_won / hedge_won / \
+         both_failed).",
+        "counter",
+    );
+    for shard in shards {
+        let snap = shard.query_metrics().snapshot();
+        for (idx, outcome) in brain_ops::HEDGE_OUTCOME_LABELS.iter().enumerate() {
+            let labels = format!("{{shard=\"{}\",outcome=\"{outcome}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_query_embed_hedge_total{labels} {}",
+                snap.embed_hedge_total[idx]
+            );
+        }
+    }
+
+    emit_header(
+        out,
         "brain_query_latency_ms",
         "End-to-end recall latency histogram (milliseconds).",
         "histogram",
@@ -1046,13 +1684,108 @@ fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
+/// The process's embedding cue cache, by who each vector was billed to. Every
+/// shard holds the same cache, so it is read once, from the first shard. No
+/// series carries a namespace.
+fn emit_cue_cache_metrics(out: &mut String, shards: &[ShardHandle]) {
+    let stats = shards
+        .first()
+        .map(|shard| shard.cue_cache().stats())
+        .unwrap_or_default();
+    write_cue_cache_metrics(out, &stats);
+}
+
+fn write_cue_cache_metrics(out: &mut String, stats: &brain_embed::CueStats) {
+    use brain_embed::CueBilling;
+    emit_header(
+        out,
+        "brain_embed_cue_cache_hits_total",
+        "Single-text embeds answered from the cue cache, by who the vector was billed to.",
+        "counter",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_hits_total{{billing=\"{label}\"}} {}",
+            stats.of(billing).hits
+        );
+    }
+    emit_header(
+        out,
+        "brain_embed_cue_cache_misses_total",
+        "Single-text embeds the cue cache sent to the provider, failed calls included; each is a billed call.",
+        "counter",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_misses_total{{billing=\"{label}\"}} {}",
+            stats.of(billing).misses
+        );
+    }
+    emit_header(
+        out,
+        "brain_embed_cue_cache_evictions_total",
+        "Cue cache rows displaced by its byte budget, by the billing of the displaced row.",
+        "counter",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_evictions_total{{billing=\"{label}\"}} {}",
+            stats.of(billing).evictions
+        );
+    }
+    emit_header(
+        out,
+        "brain_embed_cue_cache_entries",
+        "Cue cache rows resident now.",
+        "gauge",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_entries{{billing=\"{label}\"}} {}",
+            stats.of(billing).entries
+        );
+    }
+}
+
+/// Rows the read paths served in degraded form, labeled by
+/// `reason`. Process-global rather than per-shard: the projections that
+/// record it hold no shard handle, so there is no `shard` label to carry.
+/// Same read-a-global shape as [`emit_derivation_admission`].
+fn emit_read_degrade_metrics(out: &mut String) {
+    let snap = brain_ops::metrics::read_degrade::global().snapshot();
+    emit_header(
+        out,
+        "brain_read_degraded_rows_total",
+        "Rows a read path returned with a part it could not resolve, by reason.",
+        "counter",
+    );
+    for (idx, reason) in brain_ops::metrics::read_degrade::READ_DEGRADE_REASON_LABELS
+        .iter()
+        .enumerate()
+    {
+        let _ = writeln!(
+            out,
+            "brain_read_degraded_rows_total{{reason=\"{reason}\"}} {}",
+            snap.rows_total[idx]
+        );
+    }
+}
+
 /// Per-shard ExtractorWorker metric family. Same dispatch
 /// shape as [`emit_auto_edge_metrics`].
 fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
         "brain_extractor_drops_total",
-        "Encode-side enqueues dropped because the extractor channel was full.",
+        "Extractor wakeup hints dropped because the extractor channel was full.",
         "counter",
     );
     for shard in shards {
@@ -1068,21 +1801,18 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
 
     emit_header(
         out,
-        "brain_extractor_schema_filtered_total",
-        "Items dropped because their predicate / relation_type isn't in the active schema.",
+        "brain_extractor_hints_sent_total",
+        "Extractor wakeup hints delivered to the extractor channel.",
         "counter",
     );
     for shard in shards {
         if let Some(m) = shard.extractor_metrics() {
-            let snap = m.snapshot();
-            for (predicate, count) in snap.schema_filtered_total {
-                let labels = format!(
-                    "{{shard=\"{}\",predicate=\"{}\"}}",
-                    shard.shard_id(),
-                    escape_label(&predicate)
-                );
-                let _ = writeln!(out, "brain_extractor_schema_filtered_total{labels} {count}",);
-            }
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_extractor_hints_sent_total{labels} {}",
+                m.snapshot().hints_sent_total
+            );
         }
     }
 
@@ -1274,46 +2004,551 @@ fn escape_label(value: &str) -> String {
     s
 }
 
-/// Per-op request counters / in-flight gauge / duration
-/// histogram. Cross-references `crate::metrics::request`.
-fn emit_request_metrics(out: &mut String, m: &RequestMetrics) {
+#[cfg(feature = "telemetry")]
+async fn emit_shard_telemetry(
+    out: &mut String,
+    shards: &[ShardHandle],
+    request_metrics: &RequestMetrics,
+) {
+    use brain_protocol::receipt::Stage;
+    use brain_telemetry::{RecorderSnapshot, ResourceMetrics, ResourceShard, Structure, Work};
+
+    ResourceMetrics::write_headers(out).expect("writing to a String succeeds");
+    if let Some(shard) = shards.first() {
+        ResourceMetrics::write_memory(
+            out,
+            ResourceShard::Global,
+            Structure::Caches,
+            shard.cue_cache().resident_row_bytes(),
+        )
+        .expect("writing to a String succeeds");
+    }
+
     emit_header(
         out,
-        "brain_request_total",
-        "Total requests by operation and terminal status.",
+        "brain_requests_total",
+        "Completed shard operations.",
         "counter",
     );
-    for (op_idx, op) in OP_LABELS.iter().enumerate() {
-        for (status_idx, status) in STATUS_LABELS.iter().enumerate() {
-            let labels = format!("{{op=\"{op}\",status=\"{status}\"}}");
-            emit_counter_labeled(
+    emit_header(
+        out,
+        "brain_operation_duration_seconds",
+        "End-to-end shard operation duration.",
+        "histogram",
+    );
+    emit_header(
+        out,
+        "brain_stage_duration_seconds",
+        "Operation stage duration.",
+        "histogram",
+    );
+    emit_header(
+        out,
+        "brain_trace_context_malformed_total",
+        "Malformed incoming trace context.",
+        "counter",
+    );
+    let _result = writeln!(
+        out,
+        "brain_trace_context_malformed_total {}",
+        request_metrics.malformed_trace_contexts()
+    );
+    for (opcode, count) in request_metrics
+        .ingress_refusals()
+        .filter(|(_, count)| *count != 0)
+    {
+        let op = operation_label(opcode);
+        let _result = writeln!(
+            out,
+            "brain_requests_total{{shard=\"none\",op=\"{op}\",outcome=\"refused\"}} {count}"
+        );
+    }
+    emit_header(
+        out,
+        "brain_trace_spans_sampled_total",
+        "Request spans selected for export.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_trace_spans_dropped_total",
+        "Request spans dropped by the shard ring.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_receipt_store_entries",
+        "Committed receipt store entries.",
+        "gauge",
+    );
+    emit_header(
+        out,
+        "brain_receipt_store_evicted_total",
+        "Receipt store entries evicted.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_storage_io_bytes_total",
+        "Successful storage backend I/O bytes.",
+        "counter",
+    );
+    let mut buffer = RecorderSnapshot::new();
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        buffer = match tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            shard.telemetry_snapshot(buffer),
+        )
+        .await
+        {
+            Ok(Ok(snapshot)) => {
+                let _result = writeln!(
+                    out,
+                    "brain_trace_spans_sampled_total{{shard=\"{shard_id}\"}} {}",
+                    snapshot.spans_sampled
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_trace_spans_dropped_total{{shard=\"{shard_id}\"}} {}",
+                    snapshot.spans_dropped
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_receipt_store_entries{{shard=\"{shard_id}\"}} {}",
+                    snapshot.receipt_entries
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_receipt_store_evicted_total{{shard=\"{shard_id}\"}} {}",
+                    snapshot.receipt_evictions
+                );
+                for (direction, bytes) in [
+                    ("read", snapshot.metadata_io.read_bytes),
+                    ("write", snapshot.metadata_io.written_bytes),
+                ] {
+                    let _result = writeln!(out, "brain_storage_io_bytes_total{{shard=\"{shard_id}\",store=\"metadata\",direction=\"{direction}\"}} {bytes}");
+                }
+                let resource_shard = ResourceShard::Shard(usize::from(shard_id));
+                ResourceMetrics::write_busy(
+                    out,
+                    resource_shard,
+                    Work::Foreground,
+                    snapshot.resources.foreground,
+                )
+                .expect("writing to a String succeeds");
+                if let Some(worker) = snapshot.resources.worker {
+                    ResourceMetrics::write_busy(out, resource_shard, Work::Worker, worker)
+                        .expect("writing to a String succeeds");
+                }
+                ResourceMetrics::write_memory(
+                    out,
+                    resource_shard,
+                    Structure::Reserved,
+                    snapshot.resources.reserved,
+                )
+                .expect("writing to a String succeeds");
+                ResourceMetrics::write_memory(
+                    out,
+                    resource_shard,
+                    Structure::Receipts,
+                    snapshot.resources.pending_receipts,
+                )
+                .expect("writing to a String succeeds");
+                ResourceMetrics::write_memory(
+                    out,
+                    resource_shard,
+                    Structure::WalBuffers,
+                    snapshot.resources.wal_buffers,
+                )
+                .expect("writing to a String succeeds");
+                snapshot.recording
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(shard_id, %error, "telemetry snapshot unavailable");
+                buffer = RecorderSnapshot::new();
+                continue;
+            }
+            Err(error) => {
+                request_metrics.record_scrape_timeout();
+                tracing::debug!(shard_id, %error, "telemetry snapshot timed out");
+                buffer = RecorderSnapshot::new();
+                continue;
+            }
+        };
+        for (opcode, counts) in buffer.operations() {
+            let op = operation_label(usize::from(opcode.as_u16()));
+            for (outcome, count) in ["ok", "refused", "failed"]
+                .into_iter()
+                .zip(counts.outcomes())
+            {
+                if *count != 0 {
+                    let _result = writeln!(out, "brain_requests_total{{shard=\"{shard_id}\",op=\"{op}\",outcome=\"{outcome}\"}} {count}");
+                }
+            }
+            let duration = counts.duration();
+            let total: u64 = duration.buckets().iter().sum();
+            if total != 0 {
+                let labels = format!("shard=\"{shard_id}\",op=\"{op}\"");
+                let mut cumulative = 0;
+                for (index, count) in duration.buckets().iter().enumerate().take(31) {
+                    cumulative += count;
+                    let bound_seconds = ((1u64 << (index + 1)) - 1) as f64 / 1_000_000.0;
+                    let _result = writeln!(out, "brain_operation_duration_seconds_bucket{{{labels},le=\"{bound_seconds}\"}} {cumulative}");
+                }
+                let _result = writeln!(
+                    out,
+                    "brain_operation_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {total}"
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_operation_duration_seconds_count{{{labels}}} {total}"
+                );
+                let seconds = duration.sum_us() as f64 / 1_000_000.0;
+                let _result = writeln!(
+                    out,
+                    "brain_operation_duration_seconds_sum{{{labels}}} {seconds}"
+                );
+            }
+            for (stage, histogram) in Stage::LABELS.into_iter().zip(counts.stages()) {
+                let total: u64 = histogram.buckets().iter().sum();
+                if total == 0 {
+                    continue;
+                }
+                let labels = format!("shard=\"{shard_id}\",op=\"{op}\",stage=\"{stage}\"");
+                let mut cumulative = 0;
+                for (index, count) in histogram.buckets().iter().enumerate().take(31) {
+                    cumulative += count;
+                    let bound_seconds = ((1u64 << (index + 1)) - 1) as f64 / 1_000_000.0;
+                    let _result = writeln!(out, "brain_stage_duration_seconds_bucket{{{labels},le=\"{bound_seconds}\"}} {cumulative}");
+                }
+                let _result = writeln!(
+                    out,
+                    "brain_stage_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {total}"
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_stage_duration_seconds_count{{{labels}}} {total}"
+                );
+                let seconds = histogram.sum_us() as f64 / 1_000_000.0;
+                let _result = writeln!(
+                    out,
+                    "brain_stage_duration_seconds_sum{{{labels}}} {seconds}"
+                );
+            }
+        }
+    }
+    emit_header(
+        out,
+        "brain_scrape_shard_timeouts_total",
+        "Shard scrape timeouts.",
+        "counter",
+    );
+    let _result = writeln!(
+        out,
+        "brain_scrape_shard_timeouts_total {}",
+        request_metrics.scrape_timeouts()
+    );
+}
+
+#[cfg(feature = "telemetry")]
+fn operation_label(opcode: usize) -> String {
+    match opcode {
+        0x0020 => "encode".to_owned(),
+        0x0021 => "recall".to_owned(),
+        512 => "unknown".to_owned(),
+        _ => format!("{opcode:04x}"),
+    }
+}
+
+/// Per-shard ack-path stage latency, labeled by
+/// `stage = wal_append | redb_commit | hnsw_insert | tantivy_index`.
+/// This is the family that attributes synchronous write latency to a
+/// stage; the end-to-end `brain_request_duration_ms` only says a write
+/// was slow, not where. Every stage is emitted on every scrape even at
+/// zero observations, so a stage that stops running is visible as a
+/// flat count rather than as a vanished series.
+#[cfg(test)]
+fn emit_write_stage_metrics(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_writer_stage_duration_ms",
+        "Per-stage wall-clock latency of the synchronous write (ack) path, in milliseconds.",
+        "histogram",
+    );
+    for shard in shards {
+        let snap = shard.writer_metrics().snapshot();
+        for (idx, stage) in brain_ops::WRITE_STAGE_LABELS.iter().enumerate() {
+            let inner = format!("shard=\"{}\",stage=\"{stage}\"", shard.shard_id());
+            emit_worker_histogram(
                 out,
-                "brain_request_total",
-                &labels,
-                m.total(op_idx, status_idx),
+                "brain_writer_stage_duration_ms",
+                &inner,
+                &snap.stages.latency_ms[idx],
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shard::test_support::{detached_handle, ShardInbox};
+    use brain_ops::{SubmitOutcome, WriteStage};
+    use std::time::Duration;
+
+    /// Build a handle whose writer family already carries one of
+    /// everything the ack path records, so the exposition has real
+    /// numbers to render rather than an all-zero skeleton.
+    fn shard_with_recorded_write() -> (ShardHandle, ShardInbox) {
+        let (handle, inbox) = detached_handle(0);
+        let m = handle.writer_metrics();
+        m.record_idempotency(brain_ops::IdempotencyOutcome::Miss);
+        m.record_submit(
+            brain_ops::write::WritePhase::UpsertMemory,
+            SubmitOutcome::Ok,
+            Duration::from_millis(3),
+        );
+        m.record_wal_skip(brain_ops::write::WritePhase::UpdateEntity);
+        m.record_apply_error("link", "not_found");
+        m.stages()
+            .record(WriteStage::WalAppend, Duration::from_micros(400));
+        m.stages()
+            .record(WriteStage::RedbCommit, Duration::from_micros(1_500));
+        m.stages()
+            .record(WriteStage::HnswInsert, Duration::from_micros(120));
+        m.stages()
+            .record(WriteStage::TantivyIndex, Duration::from_micros(3));
+        m.stages()
+            .record(WriteStage::RedbApply, Duration::from_micros(3_400));
+        // The inbox rides back out so the request channel stays
+        // connected for as long as the handle under test lives.
+        (handle, inbox)
+    }
+
+    #[test]
+    fn confidence_sweep_family_renders_every_recorded_value() {
+        let (handle, _inbox) = detached_handle(0);
+        let m = handle.confidence_sweep_metrics();
+        m.inc_cycles();
+        m.add_rows_swept(9);
+        m.add_rows_updated(4);
+        m.set_last_avg_drift(0.25);
+        m.observe_duration(0.002);
+        let shards = vec![handle];
+        let mut out = String::new();
+        emit_confidence_sweep_metrics(&mut out, &shards);
+
+        for line in [
+            "brain_confidence_sweep_cycles_total{shard=\"0\"} 1",
+            "brain_confidence_sweep_rows_swept_total{shard=\"0\"} 9",
+            "brain_confidence_sweep_rows_updated_total{shard=\"0\"} 4",
+            "brain_confidence_sweep_last_avg_drift{shard=\"0\"} 0.25",
+            "brain_confidence_sweep_cycle_duration_seconds_sum{shard=\"0\"} 0.002",
+            "brain_confidence_sweep_cycle_duration_seconds_count{shard=\"0\"} 1",
+        ] {
+            assert!(
+                out.lines().any(|actual| actual == line),
+                "missing {line} in:\n{out}"
             );
         }
     }
 
-    emit_header(
-        out,
-        "brain_request_active",
-        "Requests currently in flight by operation.",
-        "gauge",
-    );
-    for (op_idx, op) in OP_LABELS.iter().enumerate() {
-        let labels = format!("{{op=\"{op}\"}}");
-        emit_gauge_labeled(out, "brain_request_active", &labels, m.active_gauge(op_idx));
+    #[test]
+    fn an_llm_cache_handle_without_the_family_emits_only_headers() {
+        let (handle, _inbox) = detached_handle(0);
+        let shards = vec![handle];
+        let mut out = String::new();
+        emit_llm_cache_sweep_metrics(&mut out, &shards);
+
+        for header in [
+            "# HELP brain_llm_cache_sweeps_total LlmCacheSweeper ticks executed, whether or not rows expired.",
+            "# TYPE brain_llm_cache_sweeps_total counter",
+            "# HELP brain_llm_cache_rows_removed_total Expired extractor-response rows deleted from the per-shard LLM cache.",
+            "# TYPE brain_llm_cache_rows_removed_total counter",
+            "# HELP brain_llm_cache_sweep_duration_seconds Wall-clock duration of one LlmCacheSweeper tick.",
+            "# TYPE brain_llm_cache_sweep_duration_seconds histogram",
+        ] {
+            assert!(
+                out.lines().any(|line| line == header),
+                "missing {header} in:\n{out}"
+            );
+        }
+        assert!(!out.contains("brain_llm_cache_sweeps_total{"));
+        assert!(out
+            .lines()
+            .all(|line| line.is_empty() || line.starts_with('#')));
     }
 
-    emit_header(
-        out,
-        "brain_request_duration_ms",
-        "Request duration histogram (milliseconds) by operation.",
-        "histogram",
-    );
-    for (op_idx, op) in OP_LABELS.iter().enumerate() {
-        let inner = format!("op=\"{op}\"");
-        emit_histogram(out, "brain_request_duration_ms", &inner, m.duration(op_idx));
+    #[test]
+    fn writer_family_exposes_every_recorded_axis() {
+        let (handle, _rx) = shard_with_recorded_write();
+        let shards = vec![handle];
+        let mut out = String::new();
+        emit_writer_metrics(&mut out, &shards);
+
+        for header in [
+            "# HELP brain_writer_submit_total",
+            "# TYPE brain_writer_submit_total counter",
+            "# TYPE brain_writer_wal_skip_total counter",
+            "# TYPE brain_writer_apply_errors_total counter",
+            "# TYPE brain_writer_idempotency_total counter",
+            "# TYPE brain_writer_submit_duration_seconds histogram",
+        ] {
+            assert!(out.contains(header), "missing {header} in:\n{out}");
+        }
+
+        assert!(out.contains(
+            "brain_writer_submit_total{shard=\"0\",phase=\"upsert_memory\",outcome=\"ok\"} 1"
+        ));
+        assert!(out.contains(
+            "brain_writer_submit_total{shard=\"0\",phase=\"upsert_memory\",outcome=\"err\"} 0"
+        ));
+        assert!(out.contains("brain_writer_wal_skip_total{shard=\"0\",phase=\"update_entity\"} 1"));
+        assert!(out.contains(
+            "brain_writer_apply_errors_total{shard=\"0\",phase=\"link\",error=\"not_found\"} 1"
+        ));
+        assert!(out.contains("brain_writer_idempotency_total{shard=\"0\",outcome=\"miss\"} 1"));
+        assert!(out.contains(
+            "brain_writer_submit_duration_seconds_count{shard=\"0\",phase=\"upsert_memory\"} 1"
+        ));
+    }
+
+    /// Every degradation reason has to reach the scrape, or an operator
+    /// cannot tell which kind of corruption they are looking at.
+    /// One series per billing kind and nothing else: a namespace label would
+    /// publish which tenants embed and how often.
+    #[test]
+    fn cue_cache_families_are_labelled_by_billing_only() {
+        struct Byo;
+        impl brain_embed::Dispatcher for Byo {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async { Ok([0.0; brain_embed::VECTOR_DIM]) })
+            }
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; brain_embed::VECTOR_DIM]; texts.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn credential_identity(&self) -> Option<[u8; 16]> {
+                Some([1; 16])
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+        let cache = brain_embed::CueCache::new(
+            4 * brain_embed::ENTRY_BYTES as u64,
+            std::num::NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let byo: std::sync::Arc<dyn brain_embed::Dispatcher> = std::sync::Arc::new(Byo);
+        let test_space = [7; 16];
+        let tenant = cache.scoped("acme", test_space, &byo);
+        futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
+        futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
+
+        let mut out = String::new();
+        write_cue_cache_metrics(&mut out, &cache.stats());
+        for needle in [
+            "# TYPE brain_embed_cue_cache_hits_total counter",
+            "# TYPE brain_embed_cue_cache_entries gauge",
+            "brain_embed_cue_cache_hits_total{billing=\"byo\"} 1",
+            "brain_embed_cue_cache_misses_total{billing=\"byo\"} 1",
+            "brain_embed_cue_cache_entries{billing=\"byo\"} 1",
+            "brain_embed_cue_cache_hits_total{billing=\"operator\"} 0",
+            "brain_embed_cue_cache_evictions_total{billing=\"operator\"} 0",
+        ] {
+            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        }
+        assert!(
+            !out.contains("acme"),
+            "no series may name a namespace:\n{out}"
+        );
+        assert!(!out.contains("namespace"), "{out}");
+
+        // No shard spawned: every series is present at zero.
+        let mut empty = String::new();
+        emit_cue_cache_metrics(&mut empty, &[]);
+        assert!(empty.contains("brain_embed_cue_cache_misses_total{billing=\"operator\"} 0"));
+    }
+
+    #[test]
+    fn read_degrade_family_exposes_every_reason() {
+        use brain_ops::metrics::read_degrade::{global, ReadDegradeReason};
+
+        global().inc(ReadDegradeReason::PredicateQnameMissing);
+        global().inc(ReadDegradeReason::RelationTypeQnameMissing);
+        global().inc(ReadDegradeReason::EvidenceOverflowMissing);
+
+        let mut out = String::new();
+        emit_read_degrade_metrics(&mut out);
+
+        assert!(out.contains("# HELP brain_read_degraded_rows_total"));
+        assert!(out.contains("# TYPE brain_read_degraded_rows_total counter"));
+        for reason in brain_ops::metrics::read_degrade::READ_DEGRADE_REASON_LABELS {
+            let needle = format!("brain_read_degraded_rows_total{{reason=\"{reason}\"}} ");
+            assert!(out.contains(&needle), "missing {needle} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn write_stage_family_exposes_one_series_per_stage() {
+        let (handle, _rx) = shard_with_recorded_write();
+        let shards = vec![handle];
+        let mut out = String::new();
+        emit_write_stage_metrics(&mut out, &shards);
+
+        assert!(out.contains(
+            "# HELP brain_writer_stage_duration_ms Per-stage wall-clock latency of the synchronous write (ack) path, in milliseconds."
+        ));
+        assert!(out.contains("# TYPE brain_writer_stage_duration_ms histogram"));
+        // Exactly one header pair for the whole family — Prometheus
+        // rejects a repeated HELP line for the same metric name.
+        assert_eq!(
+            out.matches("# TYPE brain_writer_stage_duration_ms").count(),
+            1
+        );
+
+        for stage in brain_ops::WRITE_STAGE_LABELS {
+            assert!(
+                out.contains(&format!(
+                    "brain_writer_stage_duration_ms_count{{shard=\"0\",stage=\"{stage}\"}} 1"
+                )),
+                "stage {stage} missing a count line in:\n{out}"
+            );
+            assert!(
+                out.contains(&format!(
+                    "brain_writer_stage_duration_ms_bucket{{shard=\"0\",stage=\"{stage}\",le=\"+Inf\"}} 1"
+                )),
+                "stage {stage} missing its +Inf bucket in:\n{out}"
+            );
+        }
+
+        // Observations are milliseconds: a 1.5 ms redb commit must
+        // render as 1.5, not 0.0015 or 1500.
+        assert!(
+            out.contains(
+                "brain_writer_stage_duration_ms_sum{shard=\"0\",stage=\"redb_commit\"} 1.5"
+            ),
+            "redb_commit sum not in milliseconds:\n{out}"
+        );
+    }
+
+    #[test]
+    fn write_stage_series_are_emitted_before_any_write_lands() {
+        let (handle, _inbox) = detached_handle(0);
+        let shards = vec![handle];
+        let mut out = String::new();
+        emit_write_stage_metrics(&mut out, &shards);
+        for stage in brain_ops::WRITE_STAGE_LABELS {
+            assert!(out.contains(&format!(
+                "brain_writer_stage_duration_ms_count{{shard=\"0\",stage=\"{stage}\"}} 0"
+            )));
+        }
     }
 }

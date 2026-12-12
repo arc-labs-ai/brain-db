@@ -1,23 +1,9 @@
-//! LLM extractor wire smoke.
+//! LLM extractor declarations over the wire.
 //!
-//! Asserts the LLM tier lights up over the wire when an operator
-//! schema declares one:
-//!
-//! - `SCHEMA_UPLOAD` of an `llm` extractor block parses + persists.
-//! - `EXTRACTOR_LIST` returns the LLM row (`kind == 2`) alongside
-//!   the substrate's built-in pair.
-//! - `ENCODE` against a memory matching the trigger produces an
-//!   audit row stamped against the LLM extractor.
-//!
-//! CI never has API keys set, so the LLM extractor registers in
-//! **degraded mode**. The audit row in that case has status
-//! `Failure(reason: "no llm clients configured (...)")`. ENCODE
-//! itself still succeeds — the LLM tier's miss never propagates
-//! to the client.
-//!
-//! Live-provider runs that set `BRAIN__LLM__API_KEY` ahead of this
-//! test would observe a wired extractor instead; we don't fence
-//! that here.
+//! A caller with a space declares schema at `scope = space`, and a space
+//! schema holds no extractor: an `llm` extractor block uploaded there is
+//! refused, and EXTRACTOR_LIST names only the system's built-in extractors.
+//! The same block at `scope = namespace` is refused for a space caller.
 
 #![cfg(target_os = "linux")]
 
@@ -25,44 +11,17 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::Frame;
-use brain_protocol::{ExtractorListRequest, SchemaUploadRequest};
+use brain_protocol::{ErrorCodeWire, ExtractorListRequest, Frame, SchemaUploadRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start_in;
+use support_harness::start_with_real_keystore;
 use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
@@ -146,33 +105,29 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
 }
 
-fn upload_request(source: &str) -> RequestBody {
+fn upload_request(source: &str, scope: brain_protocol::SchemaScope) -> RequestBody {
     RequestBody::SchemaUpload(SchemaUploadRequest {
         schema_document: source.into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
+        scope,
     })
 }
 
-// User schema declaring an LLM extractor. `cost_budget` and
-// `cache_*` left off so the materializer takes the no-router
-// degraded path (CI has no `BRAIN__LLM__API_KEY`).
-// The caller's own namespace ("test", the default token's namespace) — a caller
-// may only upload schema for its own namespace (tenant binding).
+// A schema of the caller's own namespace ("test") declaring an LLM extractor.
 const USER_LLM_SCHEMA: &str = "namespace test\n\
                                define extractor llm_prefs {\n\
                                kind: llm\n\
@@ -188,35 +143,47 @@ const USER_LLM_SCHEMA: &str = "namespace test\n\
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
-async fn schema_upload_registers_llm_extractor_in_list() {
+async fn a_space_schema_refuses_an_llm_extractor() {
     let data_dir = TempDir::new().expect("tmp");
-    let server = start_in(data_dir.path(), 1).await;
+    let server = start_with_real_keystore(data_dir.path()).await;
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
+    let create = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+    });
+    let (opcode, body) = round_trip(&mut client, 1, create).await;
+    assert_eq!(opcode, Opcode::SpaceCreateResp.as_u16(), "{body:?}");
 
-    // 1. SCHEMA_UPLOAD parses + persists the user namespace.
-    let (opcode, body) = round_trip(&mut client, 1, upload_request(USER_LLM_SCHEMA)).await;
-    assert_eq!(opcode, Opcode::SchemaUploadResp.as_u16());
-    let upload_resp = match body {
-        ResponseBody::SchemaUpload(r) => r,
-        other => panic!("expected SchemaUploadResp, got {other:?}"),
-    };
-    assert_eq!(upload_resp.namespace, "test");
-    assert_eq!(upload_resp.schema_version, 1);
-    assert!(
-        upload_resp.validation_errors.is_empty(),
-        "validation errors: {:?}",
-        upload_resp.validation_errors
-    );
+    for (stream_id, scope) in [
+        (3, brain_protocol::SchemaScope::Space),
+        (5, brain_protocol::SchemaScope::Namespace),
+    ] {
+        let (opcode, body) = round_trip(
+            &mut client,
+            stream_id,
+            upload_request(USER_LLM_SCHEMA, scope),
+        )
+        .await;
+        assert_eq!(opcode, Opcode::Error.as_u16(), "{scope:?}: {body:?}");
+        match body {
+            ResponseBody::Error(error) => {
+                assert_eq!(
+                    error.code,
+                    ErrorCodeWire::InvalidArgument as u16,
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected an error frame, got {other:?}"),
+        }
+    }
 
-    // 2. EXTRACTOR_LIST includes the LLM row alongside the two
-    //    system-schema built-ins.
     let (opcode, body) = round_trip(
         &mut client,
-        3,
-        RequestBody::ExtractorList(ExtractorListRequest {}),
+        7,
+        RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
     )
     .await;
     assert_eq!(opcode, Opcode::ExtractorListResp.as_u16());
@@ -224,36 +191,11 @@ async fn schema_upload_registers_llm_extractor_in_list() {
         ResponseBody::ExtractorList(r) => r,
         other => panic!("expected ExtractorListResp, got {other:?}"),
     };
-
-    let llm_row = list
-        .items
-        .iter()
-        .find(|i| i.namespace == "test" && i.name == "llm_prefs")
-        .expect("acme:llm_prefs registered");
-    assert_eq!(llm_row.kind, 2, "kind byte 2 == llm");
+    assert!(
+        list.items.iter().all(|item| item.namespace != "test"),
+        "the caller's namespace registers no extractor: {:?}",
+        list.items
+    );
 
     server.stop().await;
 }
-
-// ---------------------------------------------------------------------------
-// Live-registry sync gap (recorded, not tested here).
-//
-// `SCHEMA_UPLOAD` persists the new extractor row into
-// `EXTRACTORS_TABLE`; `EXTRACTOR_LIST` reads from that same table
-// (see `schema_upload_registers_llm_extractor_in_list` above) so
-// the row is observable on the wire immediately. But the
-// in-memory `ctx.extractor_registry` is only populated at shard
-// startup via `build_registry_from_definitions` —
-// `handle_schema_upload` does NOT re-materialize new rows into
-// the live registry. As a result, `ENCODE` after a new upload
-// does not dispatch the newly-declared extractor.
-//
-// The wire-level audit-row observation for an operator-uploaded
-// LLM extractor therefore can't be exercised end-to-end until a
-// follow-up wires the registry-sync hook (alongside the
-// resolver-tier persistence work). The
-// end-to-end audit-row path stays covered for built-in
-// extractors by `extractors_phase_exit.rs` and
-// at the unit level by `crates/brain-extractors/tests/
-// llm_pipeline.rs`.
-// ---------------------------------------------------------------------------

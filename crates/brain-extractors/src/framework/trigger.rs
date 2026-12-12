@@ -7,10 +7,12 @@
 //! out-of-band events (an explicit demand call, a cron tick, a schema
 //! migration) the encode worker doesn't own, so they must NOT run here.
 //!
-//! The where-clause evaluator is deliberately small. It covers the two
-//! documented field refs — `memory.text matches /re/` and
-//! `memory.kind = <value>` — plus `and` / `or` composition and the `in`
-//! membership test. Anything it can't resolve (an unknown field, an
+//! The where-clause evaluator is deliberately small. It resolves two
+//! memory fields — `memory.text` and `memory.kind`, each also accepted
+//! in its bare spelling — and supports `matches /re/` on the text,
+//! `=` / `!=` / `in` on either, and `and` / `or` composition. Ordered
+//! comparisons are not meaningful over these fields and never match.
+//! Anything it can't resolve (an unknown field, an
 //! unsupported operator, a bad regex) degrades to non-matching (the
 //! extractor is skipped for that memory) with a `trace!` — never a
 //! panic, and never a silent run over an out-of-scope memory.

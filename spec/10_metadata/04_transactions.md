@@ -21,7 +21,7 @@ Brain uses both.
 Used for:
 
 - Lookups during request handling.
-- Iterations over tables (e.g., listing context memories).
+- Iterations over tables (e.g., listing session memories).
 - Snapshot views for SUBSCRIBE.
 
 A read transaction sees the database as-of when it began. Modifications by concurrent write transactions are invisible until the read transaction is dropped and a new one is begun.
@@ -61,21 +61,16 @@ let mut wtxn = db.begin_write()?;
     let mut memories = wtxn.open_table(MEMORIES)?;
     let mut texts = wtxn.open_table(TEXTS)?;
     let mut idem = wtxn.open_table(IDEMPOTENCY)?;
-    let mut edges_out = wtxn.open_table(EDGES_OUT)?;
-    let mut edges_in = wtxn.open_table(EDGES_IN)?;
-    let mut model_fps = wtxn.open_table(MODEL_FINGERPRINTS)?;
+    let mut edges = wtxn.open_table(EDGES_TABLE)?;
+    let mut edges_reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
 
     memories.insert(&memory_id, &metadata)?;
     texts.insert(&memory_id, &text)?;
     idem.insert(&request_id, &idem_entry)?;
 
     for edge in &edges {
-        edges_out.insert(&edge.out_key(), &edge.data())?;
-        edges_in.insert(&edge.in_key(), &edge.data())?;
-    }
-
-    if !model_fps.contains(&fingerprint)? {
-        model_fps.insert(&fingerprint, &model_info)?;
+        edges.insert(&edge.out_key(), &edge.data())?;
+        edges_reverse.insert(&edge.in_key(), &edge.data())?;
     }
 }
 wtxn.commit()?;
@@ -91,9 +86,7 @@ A redb commit:
 - Writes pages to disk.
 - Calls fsync (defaulted to sync-on-commit).
 
-Cost: 0.1-1 ms typically on NVMe. The fsync is the main contributor.
-
-For Brain's per-shard writer pacing: ~10K commits/sec sustainable. Higher with batching.
+Target: 0.1-1 ms on NVMe, with the fsync the main contributor. The ~10K commits/sec per-shard figure is likewise a target, not a measured throughput.
 
 ## 7. Transaction abort
 
@@ -107,17 +100,22 @@ On abort, no changes are applied. The database returns to its pre-transaction st
 
 ## 8. The commit-vs-WAL ordering
 
-Brain's writes go through:
+An ENCODE goes through four synchronous phases before the ack — validate, embed, reserve, persist — and the persist phase is ordered:
 
-1. Allocate slot (in-memory).
-2. Append WAL record.
+1. Reserve a fresh `MemoryId` from the writer's slot allocator (in-memory).
+2. Append the WAL record.
 3. fsync WAL.  ← durability barrier
-4. Apply to arena (memcpy).
-5. Apply to redb (begin txn, insert, commit).
-6. Apply to HNSW.
-7. Acknowledge.
+4. Apply to HNSW.
+5. Apply to redb: open the wtxn, apply each phase, stamp the durable idempotency row **inside the same wtxn**, commit.
+6. Acknowledge.
 
-Steps 4-6 happen after the durability barrier. If Brain crashes between 4 and 6, recovery replays the WAL record, redoing steps 4-6.
+**The HNSW insert comes before the redb transaction, not after.** That ordering is deliberate twice over: it keeps the wtxn's lifetime minimal, and it means a failed HNSW insert abandons the encode before any metadata commits — so there is no half-written memory to reconcile and no repair worker ([09.02](../09_indexing/02_hnsw_operations.md) §10).
+
+The idempotency stamp sharing the wtxn is the other half of that: a crash between "phases applied" and "idempotency stamped" is impossible, because either both commit or neither does.
+
+**Live ENCODE does not write the arena.** It persists sealed payloads in redb and obtains the slot ID from a durably reserved cursor run. Recovery writes arena metadata only. Hard FORGET marks an occupied matching-version slot; neither path copies or zeroes an arena vector because no such region exists.
+
+Steps 4–5 happen after the durability barrier. A crash between them loses the redb commit, and recovery replays the WAL record to redo it — and to populate the arena.
 
 The redb commit (step 5) has its own internal sync. This means Brain has two layers of durability:
 
@@ -128,7 +126,7 @@ The redb sync isn't strictly necessary for substrate-level durability (the WAL i
 
 ## 9. The cost of the double sync
 
-For each ENCODE: WAL fsync (~0.3 ms) + redb commit (~0.5 ms) = ~0.8 ms of fsync overhead. Adding HNSW insertion and other costs, the total per-encode is ~1-2 ms (excluding embedding).
+For each ENCODE, on the budget's targets: WAL fsync (~0.3 ms) + redb commit (~0.5 ms) = ~0.8 ms of fsync overhead. With the HNSW insert and the rest, a target of ~1-2 ms per encode excluding the embedding. **These are targets, not measurements** — none of them has been measured, and the embedding is the dominant term in practice.
 
 A "redb without sync" mode (where redb relies on the OS for eventual durability and trusts the Brain WAL for actual durability) was considered and rejected:
 
@@ -160,7 +158,7 @@ A single write transaction can update multiple tables atomically:
 
 - The `memories` table.
 - The `texts` table.
-- The `edges_out` and `edges_in` tables.
+- The `edges` and `edges_reverse` tables.
 - The `idempotency` table.
 
 After commit, all tables reflect the changes. Before commit, none do (from a read transaction's perspective).
@@ -317,25 +315,27 @@ A search:
 1. Calls HNSW for candidate IDs.
 2. Looks up each candidate's metadata.
 
-These two steps may use different consistency views: HNSW may have a candidate that's tombstoned in the metadata (if the tombstone was set after HNSW's last publication). The metadata read sees this and the candidate is filtered out.
+The two steps use different consistency views, and the asymmetry runs one way only.
 
-Inverse: HNSW doesn't have a candidate that's been added to the metadata. The new memory isn't returned. The next search (after HNSW catches up) will include it.
+**A tombstoned candidate can reach the metadata read.** A soft FORGET sets a bit in the index's tombstone bitmap and leaves the node in the graph until the next rebuild, so the graph still offers it as a neighbour. Two gates catch it: the bitmap check inside the search loop, and the `is_active()` check in the per-candidate admission closure that reads the row. Either is sufficient; both run.
 
-These transient inconsistencies are bounded by the publication interval (~10 ms typical). Acceptable for typical workloads.
+**The inverse cannot happen.** A memory added to the metadata is never missing from the index, because the HNSW insert lands *before* the metadata commit and before the ack (§8), and a search merges the pending buffer alongside the published graph. There is no publication interval to wait out — the generation swap folds pending into the main graph on a cost-and-structure cadence, not a visibility one ([09.04](../09_indexing/04_concurrency.md) §6).
+
+So the only cross-view skew that exists is a tombstoned row surviving in the graph, and it is filtered rather than returned.
 
 ## 9. The arena vs metadata interaction
 
-When a search reads a vector from the arena, it does so via the slot ID stored in the metadata. The metadata says "memory M is at slot 1234, version 5"; the arena's slot 1234 should have version 5 in its metadata.
+Most searches never read the arena at all: the HNSW holds its own full-precision copy of every vector it searches, and redb's `memory_vectors` is the durable home of the embedding.
 
-If they disagree (e.g., the slot was reclaimed and now hosts a different memory), the search detects the version mismatch and skips the candidate. The version field in the slot's metadata is the integrity check.
+The one read path that does reach the arena is the single-space exact-scan lane, and it goes through `SpaceVectorSource::vector_at(slot, expected_version)` — the metadata says "memory M is at slot 1234, version 5" and the slot's own metadata must agree. The call returns `None` when the slot is out of range, unoccupied, tombstoned, hard-forgotten, or its stored version differs, and the caller drops that candidate fail-soft rather than erroring.
 
-In practice, this should rarely happen — reclamation happens after FORGET + grace, and the HNSW would have removed the old node by then. But the version check is defensive.
+The version check is what makes a retired slot safe: reclamation records a version above the one it freed in `slot_versions`, so a re-minted slot can never reproduce the old `MemoryId`. Slots are **retired, not recycled** — every ENCODE mints a fresh one from a monotonic counter — so a slot hosting a different memory is a case the check guards against rather than one the allocator produces.
 
 ## 10. Cross-shard
 
 Different shards have independent metadata stores. No cross-shard transactions.
 
-For operations that span shards (very rare, e.g., a hypothetical cross-agent edge), Brain doesn't support them. Each shard's writes are independent.
+For operations that span shards (very rare, e.g., a hypothetical cross-space edge), Brain doesn't support them. Each shard's writes are independent.
 
 ## 11. The reader-cache pattern
 
@@ -355,7 +355,7 @@ Brain sometimes caches results across multiple read transactions for the same re
 
 ## 12. The "writer pause" pattern
 
-A long maintenance operation (e.g., context deletion of a large context) might want to pause normal writes briefly. Brain doesn't have a built-in mechanism for this; instead, the maintenance worker does the work in chunks:
+A long maintenance operation (e.g., session deletion of a large session) might want to pause normal writes briefly. Brain doesn't have a built-in mechanism for this; instead, the maintenance worker does the work in chunks:
 
 - Open a write transaction.
 - Process N records.

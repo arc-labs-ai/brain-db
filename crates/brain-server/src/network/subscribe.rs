@@ -38,7 +38,6 @@
 // `num_shards` + `active_count` are diagnostic / test-only surfaces;
 // production code paths don't call them yet (admin endpoints
 // will). Avoid churning the surface for now.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -62,9 +61,10 @@ struct SubscriptionMetricsInner {
     /// Subscriptions started since process boot.
     started: AtomicU64,
     /// Subscriptions terminated because the broadcast Receiver fell
-    /// behind the per-shard capacity. A sustained non-zero rate
-    /// means operators should raise `subscription_broadcast_capacity`
-    /// (or look at why subscribers are slow).
+    /// behind the per-shard capacity. A sustained non-zero rate means
+    /// subscribers are draining too slowly for the buffer; the
+    /// capacity is a build constant, so the only operator-side answer
+    /// is a faster subscriber.
     dropped_due_to_lag: AtomicU64,
     /// Per-shard "skipped events at the moment of lag" — sum of all
     /// `Lagged(n).0` reported by tokio broadcast. Useful for sizing
@@ -99,7 +99,7 @@ impl SubscriptionMetrics {
     }
 }
 
-use brain_core::{MemoryId, ShardId};
+use brain_core::{ShardId, SpaceId};
 use brain_ops::{parse_filter, EventEnvelope, ParsedFilter};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::{
@@ -107,29 +107,30 @@ use brain_protocol::envelope::request::{
 };
 use brain_protocol::envelope::response::{
     CancelStreamAck, ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
-    SubscriptionEvent, UnsubscribeResponse,
+    UnsubscribeResponse,
 };
-use brain_protocol::error::ErrorCode;
+use brain_protocol::error::{ErrorCode, ProtocolError};
 use brain_protocol::Frame;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
-use tracing::{debug, warn};
+use tracing::{debug, warn, Instrument as _};
 
 use crate::shard::ShardHandle;
 
-/// Default per-shard broadcast buffer size. Holds ~100 ms of events
-/// at a 10K-events/sec write rate; subscribers that can't drain that
-/// fast are dropped with `Overloaded`. Operators override via
-/// [`ShardEventHub::spawn_with_capacity`] / the matching server
-/// config knob.
+/// Per-shard broadcast buffer size. Holds ~100 ms of events at a
+/// 10K-events/sec write rate; subscribers that can't drain that fast
+/// are dropped with `Overloaded`. No config key sets it — the
+/// connection layer builds the hub through [`ShardEventHub::spawn`],
+/// so this is the capacity every deployment runs.
+/// [`ShardEventHub::spawn_with_capacity`] overrides it for tests.
 pub const DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY: usize = 1024;
 
-/// Default cap on concurrent WAL replays across all subscribers on
-/// this hub. A reconnect storm (every client subscribes from_lsn=1
-/// at the same time) queues at this limit instead of saturating the
-/// tokio blocking pool — keeping the rest of the server responsive
-/// while replays drain in waves. Tunable via
-/// [`ShardEventHub::spawn_with_capacity_and_replay_limit`].
+/// Cap on concurrent WAL replays across all subscribers on this hub.
+/// A reconnect storm (every client subscribes from_lsn=1 at the same
+/// time) queues at this limit instead of saturating the tokio blocking
+/// pool. No config key sets it;
+/// [`ShardEventHub::spawn_with_capacity_and_replay_limit`] overrides
+/// it for tests.
 pub const DEFAULT_REPLAY_CONCURRENCY: usize = 64;
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -276,11 +277,15 @@ pub struct SubscriptionRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     next_stream_id: AtomicU32,
     metrics: SubscriptionMetrics,
-    /// Per-connection cap on concurrently-active subscriptions — the
-    /// advertised `max_concurrent_streams`. Over the cap, `start` returns
-    /// `StreamLimitExceeded` rather than registering an unbounded number of
-    /// per-subscription tasks + broadcast receivers on one connection.
+    /// Per-connection cap on pending and active subscriptions.
     max_streams: usize,
+}
+
+/// Outcome of setting up event delivery on a reserved stream.
+pub enum SubscriptionSetup {
+    Started,
+    Cancelled,
+    Closed,
 }
 
 struct RegistryInner {
@@ -288,34 +293,48 @@ struct RegistryInner {
 }
 
 struct SubscriptionState {
+    space: SpaceId,
     final_lsn: Arc<AtomicU64>,
     cancel: watch::Sender<bool>,
 }
 
-/// RAII slot reclaimer for a per-connection subscription entry.
-///
-/// Held by the per-subscription task; its `Drop` removes the
-/// `stream_id` entry from `RegistryInner::streams` when the task
-/// returns by *any* path — natural end, broadcast `Closed`, lag
-/// `Overloaded`, WAL-replay error, or client disconnect. Without it,
-/// only the explicit `cancel()` path frees the slot, so a churning
-/// connection would leak entries until it hit `StreamLimitExceeded`
-/// with zero live subscriptions.
-///
-/// The reference is a [`Weak`](std::sync::Weak) so a task that outlives its
-/// (per-connection) registry does not resurrect the freed map: if the
-/// registry is gone, the whole `streams` map is gone and the drop is a
-/// no-op. Removing an already-absent key (the `cancel()` raced ahead)
-/// is likewise a harmless no-op.
-struct StreamSlotGuard {
-    inner: std::sync::Weak<Mutex<RegistryInner>>,
-    stream_id: u32,
+impl SubscriptionState {
+    fn signal_cancellation(self) -> u64 {
+        let lsn = self.final_lsn.load(Ordering::SeqCst);
+        self.cancel.send_replace(true);
+        lsn
+    }
 }
 
-impl Drop for StreamSlotGuard {
+/// Owns one pending or active stream reservation until the task exits.
+pub struct SubscriptionSlot {
+    inner: std::sync::Weak<Mutex<RegistryInner>>,
+    stream_id: u32,
+    final_lsn: Arc<AtomicU64>,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+impl SubscriptionSlot {
+    /// Return a receiver that wakes when this reservation is cancelled or invalidated.
+    pub fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+
+    fn owns_entry(&self, inner: &RegistryInner) -> bool {
+        inner
+            .streams
+            .get(&self.stream_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.final_lsn, &self.final_lsn))
+    }
+}
+
+impl Drop for SubscriptionSlot {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.lock().streams.remove(&self.stream_id);
+            let mut inner = inner.lock();
+            if self.owns_entry(&inner) {
+                inner.streams.remove(&self.stream_id);
+            }
         }
     }
 }
@@ -350,22 +369,53 @@ impl SubscriptionRegistry {
         self.metrics.clone()
     }
 
-    /// Start a subscription. Spawns the per-sub task that drains one
-    /// shard's broadcast Receiver, filters events, and pushes
-    /// SUBSCRIPTION_EVENT frames to `frame_tx`.
+    /// Reserve capacity and the client stream ID for setup and delivery.
+    pub fn reserve(&self, stream_id: u32, space: SpaceId) -> Result<SubscriptionSlot, OpError> {
+        let mut inner = self.inner.lock();
+        if inner.streams.contains_key(&stream_id) {
+            return Err(OpError::StreamIdInUse);
+        }
+        if inner.streams.len() >= self.max_streams {
+            return Err(OpError::StreamLimitExceeded);
+        }
+        let (cancel, cancel_rx) = watch::channel(false);
+        let final_lsn = Arc::new(AtomicU64::new(0));
+        inner.streams.insert(
+            stream_id,
+            SubscriptionState {
+                space,
+                final_lsn: final_lsn.clone(),
+                cancel,
+            },
+        );
+        Ok(SubscriptionSlot {
+            inner: Arc::downgrade(&self.inner),
+            stream_id,
+            final_lsn,
+            cancel_rx,
+        })
+    }
+
+    /// Invalidate all reservations and wake their cancellation receivers.
+    pub fn close(&self) {
+        self.inner.lock().streams.clear();
+    }
+
+    /// Validate setup before starting event delivery on the reserved stream.
     ///
-    /// Returns the stream id the client should observe events on. We
-    /// use the client's request `stream_id` directly (so the
-    /// returned id == `client_stream_id`); future per-listener stream
-    /// allocation may reuse the internal `next_stream_id`.
-    pub fn start(
+    /// `Started` means the delivery task was spawned and owns the slot.
+    /// `Cancelled` means the reservation was cancelled during setup.
+    /// `Closed` means the connection closed during setup.
+    /// On `Err`, dropping the slot releases the reservation.
+    pub async fn start(
         &self,
-        client_stream_id: u32,
+        slot: SubscriptionSlot,
         target_shard: ShardId,
         req: &SubscribeRequest,
         frame_tx: flume::Sender<crate::connection::OutgoingFrame>,
         similarity_reference: Option<[f32; brain_embed::VECTOR_DIM]>,
-    ) -> Result<u32, OpError> {
+        opening: Option<Frame>,
+    ) -> Result<SubscriptionSetup, OpError> {
         let mut filter = parse_filter(req).map_err(OpError::Ops)?;
         // Inject the reference vector resolved by the caller
         // (`handle_subscribe_start`) via the one-time shard round-trip.
@@ -424,10 +474,25 @@ impl SubscriptionRegistry {
             //
             // `from_lsn == 0` means "everything still in the WAL" —
             // not an error.
-            let reader =
-                brain_storage::wal::reader::WalReader::open(&locator.dir, locator.shard_uuid)
-                    .map_err(|e| OpError::WalOpen(format!("{e}")))?;
-            let oldest = reader.segments().first().map_or(1, |s| s.starting_lsn);
+            let permit = self.hub.replay_semaphore().acquire_owned().await?;
+            let wal = locator.clone();
+            let span = tracing::Span::current();
+            let mut open = tokio::task::JoinSet::new();
+            open.spawn_blocking(move || {
+                span.in_scope(|| {
+                    let _permit = permit;
+                    let reader = brain_storage::wal::WalReader::open(&wal.dir, wal.shard_uuid)?;
+                    Ok::<_, brain_storage::wal::WalReadError>(
+                        reader.segments().first().map_or(1, |s| s.starting_lsn),
+                    )
+                })
+            });
+            let Some(joined) = open.join_next().await else {
+                return Err(OpError::WalOpen(brain_storage::wal::WalReadError::Io(
+                    std::io::Error::other("WAL open worker returned no result"),
+                )));
+            };
+            let oldest = joined??;
             if from_lsn > 0 && from_lsn < oldest {
                 return Err(OpError::LsnTooOld { oldest });
             }
@@ -436,73 +501,79 @@ impl SubscriptionRegistry {
             None
         };
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let final_lsn = Arc::new(AtomicU64::new(0));
-
-        {
-            let mut inner = self.inner.lock();
-            if inner.streams.contains_key(&client_stream_id) {
-                return Err(OpError::StreamIdInUse);
-            }
-            if inner.streams.len() >= self.max_streams {
-                return Err(OpError::StreamLimitExceeded);
-            }
-            inner.streams.insert(
-                client_stream_id,
-                SubscriptionState {
-                    final_lsn: final_lsn.clone(),
-                    cancel: cancel_tx,
-                },
-            );
+        let stream_id = slot.stream_id;
+        let inner = self.inner.lock();
+        if !slot.owns_entry(&inner) {
+            return Ok(if *slot.cancel_rx.borrow() {
+                SubscriptionSetup::Cancelled
+            } else {
+                SubscriptionSetup::Closed
+            });
         }
-        let _ = self
-            .next_stream_id
-            .fetch_max(client_stream_id, Ordering::SeqCst);
-
+        let _ = self.next_stream_id.fetch_max(stream_id, Ordering::SeqCst);
         self.metrics.record_start();
-        let stream_id = client_stream_id;
-        let final_lsn_for_task = final_lsn;
-        let frame_tx_for_task = frame_tx;
-        let metrics_for_task = self.metrics.clone();
+        let final_lsn = slot.final_lsn.clone();
+        let cancel_rx = slot.cancellation();
+        let metrics = self.metrics.clone();
         let replay_semaphore = self.hub.replay_semaphore();
-        // Free the registry slot on EVERY task exit, not just explicit
-        // cancel(). The guard is moved into the task and drops when
-        // `run_subscription_task` returns by any path.
-        let slot_guard = StreamSlotGuard {
-            inner: Arc::downgrade(&self.inner),
-            stream_id,
-        };
-        tokio::spawn(async move {
-            let _slot_guard = slot_guard;
-            run_subscription_task(
-                stream_id,
-                target_shard,
-                filter,
-                rx,
-                cancel_rx,
-                final_lsn_for_task,
-                frame_tx_for_task,
-                replay,
-                metrics_for_task,
-                replay_semaphore,
-            )
-            .await;
-        });
+        tokio::spawn(
+            async move {
+                let _slot = slot;
+                if let Some(frame) = opening {
+                    if frame_tx
+                        .send_async(crate::connection::OutgoingFrame::new(frame.encode()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                run_subscription_task(
+                    stream_id,
+                    target_shard,
+                    filter,
+                    rx,
+                    cancel_rx,
+                    final_lsn,
+                    frame_tx,
+                    replay,
+                    metrics,
+                    replay_semaphore,
+                )
+                .await;
+            }
+            .in_current_span(),
+        );
 
-        Ok(stream_id)
+        Ok(SubscriptionSetup::Started)
     }
 
-    /// Cancel a subscription (UNSUBSCRIBE_REQ or CANCEL_STREAM path).
-    /// Returns the last-delivered LSN, or None if the stream id isn't
-    /// registered.
+    /// Cancel a subscription using the connection or target's effective space.
+    pub fn unsubscribe(
+        &self,
+        stream_id: u32,
+        bound_space: SpaceId,
+    ) -> Result<u64, brain_ops::OpError> {
+        use std::collections::hash_map::Entry;
+
+        match self.inner.lock().streams.entry(stream_id) {
+            Entry::Occupied(entry)
+                if bound_space != SpaceId::NIL || entry.get().space != SpaceId::NIL =>
+            {
+                Ok(entry.remove().signal_cancellation())
+            }
+            _ if bound_space == SpaceId::NIL => Err(brain_ops::OpError::SpaceRequired),
+            _ => Ok(0),
+        }
+    }
+
+    /// Cancel a subscription by stream ID, regardless of scope.
     pub fn cancel(&self, stream_id: u32) -> Option<u64> {
-        let entry = {
-            let mut inner = self.inner.lock();
-            inner.streams.remove(&stream_id)?
-        };
-        let lsn = entry.final_lsn.load(Ordering::SeqCst);
-        let _ = entry.cancel.send(true);
-        Some(lsn)
+        self.inner
+            .lock()
+            .streams
+            .remove(&stream_id)
+            .map(SubscriptionState::signal_cancellation)
     }
 
     pub fn active_count(&self) -> usize {
@@ -521,7 +592,11 @@ pub enum OpError {
     #[error("subscribe: target shard {0} out of range")]
     ShardOutOfRange(u16),
     #[error("subscribe: WAL open: {0}")]
-    WalOpen(String),
+    WalOpen(#[from] brain_storage::wal::WalReadError),
+    #[error("subscribe: WAL open worker: {0}")]
+    WalOpenWorker(#[from] tokio::task::JoinError),
+    #[error("subscribe: WAL pool unavailable: {0}")]
+    WalPoolUnavailable(#[from] tokio::sync::AcquireError),
     #[error("subscribe: filter parse: {0}")]
     Ops(#[from] brain_ops::OpError),
 }
@@ -538,12 +613,12 @@ impl OpError {
             Self::StreamIdInUse => (ErrorCode::StreamIdInUse, self.to_string()),
             Self::StreamLimitExceeded => (ErrorCode::StreamLimitExceeded, self.to_string()),
             Self::ShardOutOfRange(_) => (ErrorCode::ShardUnavailable, self.to_string()),
-            Self::WalOpen(_) => (ErrorCode::Internal, self.to_string()),
+            Self::WalOpen(_) | Self::WalOpenWorker(_) | Self::WalPoolUnavailable(_) => (ErrorCode::Internal, self.to_string()),
             Self::Ops(e) => (ErrorCode::InvalidArgument, format!("subscribe filter: {e}")),
         };
         let body = ResponseBody::Error(ErrorResponse {
-            code: ErrorCodeWire::from(code),
-            category: ErrorCategoryWire::from(code.category()),
+            code: ErrorCodeWire::from(code) as u16,
+            category: ErrorCategoryWire::from(code.category()) as u8,
             message,
             details: None,
             retry_after_ms: None,
@@ -558,6 +633,54 @@ impl OpError {
 struct ReplayParams {
     from_lsn: u64,
     locator: WalLocator,
+}
+
+/// Classification of a live event after the WAL replay prologue.
+///
+/// `Deliver` means the event belongs on the live stream, `Duplicate` means
+/// the WAL replay already emitted it, and `OutOfOrder` means the live stream
+/// violated the observed WAL order. `replay_high_water` is the highest LSN the
+/// WAL replay prologue actually emitted, so an event at or below it was
+/// already delivered from the WAL and the live copy is a duplicate.
+///
+/// An LSN of 0 marks an event with no durable WAL position because the WAL
+/// append could not happen. It is neither a replay duplicate nor orderable, so
+/// it is delivered and must not move the subscription's resume point.
+#[derive(Debug, PartialEq, Eq)]
+enum LiveEvent {
+    Deliver,
+    Duplicate,
+    OutOfOrder,
+}
+
+/// Classify a live event against the WAL replay high-water mark and live
+/// delivery order.
+///
+/// An LSN of 0 marks an event with no durable WAL position because the WAL
+/// append could not happen. It is delivered even below `replay_high_water`,
+/// and callers must not use it to move the subscription's resume point.
+/// `replay_high_water` is the highest LSN the WAL replay prologue actually
+/// emitted; anything at or below it was already delivered from the WAL and
+/// the live copy is a duplicate.
+///
+/// `OutOfOrder` terminates the stream instead of buffering and reordering.
+/// The shard WAL assigns LSNs to every record, including row writes that never
+/// publish, so notification LSNs are sparse. On seeing LSN 11, the consumer
+/// cannot tell whether 10 is a notification still in flight or a row write
+/// that will never arrive. A reorder buffer therefore cannot decide when the
+/// gap is closed, so the stream reports the violation and lets the client
+/// resubscribe from a known LSN. The replay path is strictly ordered, which is
+/// safer than silently skipping the event.
+fn classify_live_event(lsn: u64, replay_high_water: u64, highest_delivered: u64) -> LiveEvent {
+    if lsn == 0 {
+        LiveEvent::Deliver
+    } else if lsn <= replay_high_water {
+        LiveEvent::Duplicate
+    } else if lsn < highest_delivered {
+        LiveEvent::OutOfOrder
+    } else {
+        LiveEvent::Deliver
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -620,15 +743,13 @@ async fn run_subscription_task(
                     &format!("subscribe replay error: {e}"),
                 );
                 let _ = frame_tx
-                    .send_async(crate::connection::OutgoingFrame {
-                        bytes: f.encode(),
-                        close_after: false,
-                    })
+                    .send_async(crate::connection::OutgoingFrame::new(f.encode()))
                     .await;
                 return;
             }
         }
     }
+    let mut highest_delivered = replay_high_water;
 
     loop {
         tokio::select! {
@@ -641,20 +762,68 @@ async fn run_subscription_task(
             res = rx.recv() => {
                 match res {
                     Ok(env) => {
-                        if env.lsn != 0 && env.lsn <= replay_high_water {
-                            // Already delivered via WAL replay.
-                            continue;
+                        match classify_live_event(env.lsn, replay_high_water, highest_delivered) {
+                            LiveEvent::Duplicate => {
+                                // Already delivered via WAL replay.
+                                continue;
+                            }
+                            LiveEvent::OutOfOrder => {
+                                warn!(
+                                    stream_id,
+                                    target_shard,
+                                    lsn = env.lsn,
+                                    highest_delivered,
+                                    "subscription event arrived out of WAL order; terminating the subscription"
+                                );
+                                let f = error_frame(
+                                    stream_id,
+                                    ErrorCode::Overloaded,
+                                    "subscription event arrived out of WAL order; reconnect with a fresh from_lsn",
+                                );
+                                let _ = frame_tx
+                                    .send_async(crate::connection::OutgoingFrame::new(f.encode()))
+                                    .await;
+                                return;
+                            }
+                            LiveEvent::Deliver => {}
                         }
                         if !filter.matches(&env) {
                             continue;
                         }
-                        let frame = build_subscription_event_frame(stream_id, &env);
-                        final_lsn.store(env.lsn, Ordering::SeqCst);
+                        let frame = match build_subscription_event_frame(stream_id, &env) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                // An event too large to frame cannot be skipped:
+                                // the subscriber resumes from `final_lsn`, so
+                                // continuing past it would drop the event
+                                // silently from an ordered stream. Terminate
+                                // instead, leaving `final_lsn` at the last event
+                                // actually delivered.
+                                warn!(
+                                    stream_id,
+                                    target_shard,
+                                    lsn = env.lsn,
+                                    error = %e,
+                                    "subscription event exceeds the frame limit; terminating the subscription"
+                                );
+                                let f = error_frame(
+                                    stream_id,
+                                    ErrorCode::OversizePayload,
+                                    "subscription event exceeds the frame limit; \
+                                     reconnect with a fresh from_lsn",
+                                );
+                                let _ = frame_tx
+                                    .send_async(crate::connection::OutgoingFrame::new(f.encode()))
+                                    .await;
+                                return;
+                            }
+                        };
+                        if env.lsn != 0 {
+                            final_lsn.store(env.lsn, Ordering::SeqCst);
+                            highest_delivered = env.lsn;
+                        }
                         if frame_tx
-                            .send_async(crate::connection::OutgoingFrame {
-                                bytes: frame.encode(),
-                                close_after: false,
-                            })
+                            .send_async(crate::connection::OutgoingFrame::new(frame.encode()))
                             .await
                             .is_err()
                         {
@@ -672,10 +841,7 @@ async fn run_subscription_task(
                             "subscription lagged; reconnect with a fresh from_lsn",
                         );
                         let _ = frame_tx
-                            .send_async(crate::connection::OutgoingFrame {
-                                bytes: f.encode(),
-                                close_after: false,
-                            })
+                            .send_async(crate::connection::OutgoingFrame::new(f.encode()))
                             .await;
                         return;
                     }
@@ -685,13 +851,50 @@ async fn run_subscription_task(
         }
     }
     // Final EOS frame on this subscription's stream.
-    let eos = empty_subscription_event_frame(stream_id, final_lsn.load(Ordering::SeqCst));
+    let eos = empty_subscription_event_frame(stream_id);
     let _ = frame_tx
-        .send_async(crate::connection::OutgoingFrame {
-            bytes: eos.encode(),
-            close_after: false,
-        })
+        .send_async(crate::connection::OutgoingFrame::new(eos.encode()))
         .await;
+}
+
+#[cfg(test)]
+mod live_event_tests {
+    use super::{classify_live_event, empty_subscription_event_frame, LiveEvent, FLAG_EOS};
+
+    #[test]
+    fn non_durable_event_is_delivered_below_replay_high_water() {
+        assert_eq!(classify_live_event(0, 10, 10), LiveEvent::Deliver);
+    }
+
+    #[test]
+    fn replayed_nonzero_event_is_duplicate() {
+        assert_eq!(classify_live_event(10, 10, 10), LiveEvent::Duplicate);
+    }
+
+    #[test]
+    fn straggler_below_highest_delivered_is_out_of_order() {
+        assert_eq!(classify_live_event(10, 5, 11), LiveEvent::OutOfOrder);
+    }
+
+    #[test]
+    fn event_equal_to_highest_delivered_is_not_out_of_order() {
+        assert_eq!(classify_live_event(11, 5, 11), LiveEvent::Deliver);
+    }
+
+    #[test]
+    fn forward_event_is_delivered() {
+        assert_eq!(classify_live_event(12, 10, 11), LiveEvent::Deliver);
+    }
+
+    /// The terminal frame means "stream over" and nothing else. A payload here
+    /// is decoded by every SDK client as one more event, so a subscriber would
+    /// see a phantom memory at the end of every feed.
+    #[test]
+    fn terminator_carries_no_event() {
+        let f = empty_subscription_event_frame(7);
+        assert!(f.payload.is_empty());
+        assert_eq!(f.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+    }
 }
 
 /// Walk the WAL from `from_lsn` to its current tail, projecting each
@@ -716,79 +919,74 @@ async fn replay_wal_segment(
     // Run the WAL scan + frame emission on a blocking thread so the
     // tokio runtime doesn't stall on synchronous fs reads. The WAL
     // reader is sync; the only async edge is the frame send.
-    let last_lsn = tokio::task::spawn_blocking(move || -> Result<u64, String> {
-        let iter =
-            brain_storage::wal::reader::WalReader::iter_from(&locator_dir, locator_uuid, from_lsn)
-                .map_err(|e| format!("WalReader::iter_from: {e}"))?;
-        let mut last = 0u64;
-        for item in iter {
-            let record = item.map_err(|e| format!("WAL read: {e}"))?;
-            let lsn = record.lsn.raw();
-            // One WAL record may surface multiple envelopes (e.g. an
-            // ENCODE with N edges emits Encoded + N EdgeAdded events).
-            for env in EventEnvelope::from_wal_record(&record) {
-                if !filter.matches(&env) {
-                    continue;
+    let span = tracing::Span::current();
+    let last_lsn = tokio::task::spawn_blocking(move || {
+        span.in_scope(|| -> Result<u64, String> {
+            let iter = brain_storage::wal::reader::WalReader::iter_from(
+                &locator_dir,
+                locator_uuid,
+                from_lsn,
+            )
+            .map_err(|e| format!("WalReader::iter_from: {e}"))?;
+            let mut last = 0u64;
+            for item in iter {
+                let record = item.map_err(|e| format!("WAL read: {e}"))?;
+                let lsn = record.lsn.raw();
+                // One WAL record may surface multiple envelopes (e.g. an
+                // ENCODE with N edges emits Encoded + N EdgeAdded events).
+                for env in EventEnvelope::from_wal_record(&record) {
+                    if !filter.matches(&env) {
+                        continue;
+                    }
+                    let frame = build_subscription_event_frame(stream_id, &env)
+                        .map_err(|e| format!("frame SUBSCRIBE_EVENT at lsn {lsn}: {e}"))?;
+                    final_lsn.store(lsn, Ordering::SeqCst);
+                    // Blocking send into the frame_tx; we're on a blocking
+                    // pool, so this is fine. The async send variant
+                    // requires a tokio context.
+                    frame_tx
+                        .send(crate::connection::OutgoingFrame::new(frame.encode()))
+                        .map_err(|_| "frame_tx dropped".to_string())?;
+                    last = lsn;
                 }
-                let frame = build_subscription_event_frame(stream_id, &env);
-                final_lsn.store(lsn, Ordering::SeqCst);
-                // Blocking send into the frame_tx; we're on a blocking
-                // pool, so this is fine. The async send variant
-                // requires a tokio context.
-                frame_tx
-                    .send(crate::connection::OutgoingFrame {
-                        bytes: frame.encode(),
-                        close_after: false,
-                    })
-                    .map_err(|_| "frame_tx dropped".to_string())?;
-                last = lsn;
             }
-        }
-        Ok(last)
+            Ok(last)
+        })
     })
     .await
     .map_err(|e| format!("spawn_blocking: {e}"))??;
     Ok(last_lsn)
 }
 
-fn build_subscription_event_frame(stream_id: u32, env: &EventEnvelope) -> Frame {
+/// Frame an event whose memory text size is influenced by the client, so an
+/// oversize payload must be reported instead of aborting the process.
+fn build_subscription_event_frame(
+    stream_id: u32,
+    env: &EventEnvelope,
+) -> Result<Frame, ProtocolError> {
     let payload = ResponseBody::SubscribeEvent(env.to_wire()).encode();
     // Intermediate frames in an open-ended subscription don't carry
     // EOS.
-    Frame::new(Opcode::SubscribeEvent.as_u16(), 0, stream_id, payload)
+    Frame::try_new(Opcode::SubscribeEvent.as_u16(), 0, stream_id, payload)
 }
 
-fn empty_subscription_event_frame(stream_id: u32, last_lsn: u64) -> Frame {
-    // Terminal EOS frame for a cancelled / lagged subscription. The
-    // body carries the last-delivered LSN so the client can resume.
-    let payload = ResponseBody::SubscribeEvent(SubscriptionEvent {
-        event_type: brain_protocol::envelope::response::EventType::Forgotten,
-        memory_id: MemoryId::NULL.raw(),
-        session_id: 0,
-        text: String::new(),
-        kind: brain_protocol::envelope::request::MemoryKindWire::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: 0,
-        lsn: last_lsn,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
-    })
-    .encode();
+pub fn empty_subscription_event_frame(stream_id: u32) -> Frame {
+    // Terminal EOS frame for a cancelled / lagged subscription. The payload
+    // is empty: this frame means "the stream is over", not "a memory was
+    // forgotten". A client resuming the feed takes the last-delivered LSN
+    // from UNSUBSCRIBE_RESP.
     Frame::new(
         Opcode::SubscribeEvent.as_u16(),
         FLAG_EOS,
         stream_id,
-        payload,
+        Vec::new(),
     )
 }
 
 fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code),
-        category: ErrorCategoryWire::from(code.category()),
+        code: ErrorCodeWire::from(code) as u16,
+        category: ErrorCategoryWire::from(code.category()) as u8,
         message: message.to_owned(),
         details: None,
         retry_after_ms: None,
@@ -837,7 +1035,7 @@ pub fn build_cancel_stream_ack_frame(
 #[cfg(test)]
 mod slot_reclaim_tests {
     use super::*;
-    use brain_core::{MemoryKind, SessionId, SpaceId};
+    use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
     use brain_protocol::envelope::response::EventType;
     use std::time::Duration;
 
@@ -908,11 +1106,29 @@ mod slot_reclaim_tests {
         );
     }
 
+    #[test]
+    fn subscription_space_refusal_leaves_an_unscoped_reservation_intact() {
+        let (hub, _event_tx) = test_hub();
+        let registry = SubscriptionRegistry::new(hub, 1);
+        let slot = registry.reserve(7, SpaceId::NIL).expect("reserve stream");
+        let cancellation = slot.cancellation();
+
+        assert!(matches!(
+            registry.unsubscribe(7, SpaceId::NIL),
+            Err(brain_ops::OpError::SpaceRequired)
+        ));
+        assert_eq!(registry.active_count(), 1);
+        assert!(!*cancellation.borrow());
+
+        assert_eq!(registry.cancel(7), Some(0));
+        assert!(*cancellation.borrow());
+    }
+
     /// A subscription that exits *naturally* (client gone — the
     /// outgoing frame channel's receiver is dropped, so the task's
     /// frame send fails and it returns) must free its registry slot.
     /// Before the RAII guard, only `cancel()` freed the slot, so this
-    /// path leaked one of `max_concurrent_streams` forever.
+    /// path leaked one subscription slot forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn natural_exit_frees_slot() {
         let (hub, event_tx) = test_hub();
@@ -925,9 +1141,17 @@ mod slot_reclaim_tests {
 
         let req = all_pass_request();
         registry
-            .start(1, 0, &req, frame_tx, None)
+            .start(
+                registry.reserve(1, SpaceId::NIL).expect("reserve stream"),
+                0,
+                &req,
+                frame_tx,
+                None,
+                None,
+            )
+            .await
             .expect("start ok");
-        // Entry is registered synchronously on `start`.
+        // The active subscription keeps the reserved slot.
         assert_eq!(registry.active_count(), 1);
 
         // Publish an event; the task wakes, tries to forward it, the
@@ -951,7 +1175,15 @@ mod slot_reclaim_tests {
         let (frame_tx, frame_rx) = flume::bounded(16);
         drop(frame_rx);
         registry
-            .start(7, 0, &all_pass_request(), frame_tx, None)
+            .start(
+                registry.reserve(7, SpaceId::NIL).expect("reserve stream"),
+                0,
+                &all_pass_request(),
+                frame_tx,
+                None,
+                None,
+            )
+            .await
             .expect("first start ok");
         event_tx.send(synthetic_event(1)).expect("broadcast send");
         wait_for_count(&registry, 0).await;
@@ -960,7 +1192,15 @@ mod slot_reclaim_tests {
         // StreamIdInUse.
         let (frame_tx2, _frame_rx2) = flume::bounded(16);
         registry
-            .start(7, 0, &all_pass_request(), frame_tx2, None)
+            .start(
+                registry.reserve(7, SpaceId::NIL).expect("reserve stream"),
+                0,
+                &all_pass_request(),
+                frame_tx2,
+                None,
+                None,
+            )
+            .await
             .expect("reuse of freed stream_id must succeed");
         assert_eq!(registry.active_count(), 1);
         // Clean shutdown of the live subscription.
@@ -982,7 +1222,15 @@ mod slot_reclaim_tests {
             let (frame_tx, frame_rx) = flume::bounded(16);
             drop(frame_rx);
             registry
-                .start(id, 0, &all_pass_request(), frame_tx, None)
+                .start(
+                    registry.reserve(id, SpaceId::NIL).expect("reserve stream"),
+                    0,
+                    &all_pass_request(),
+                    frame_tx,
+                    None,
+                    None,
+                )
+                .await
                 .expect("start within reclaimed cap");
             event_tx.send(synthetic_event(1)).expect("broadcast send");
             wait_for_count(&registry, 0).await;
@@ -991,7 +1239,15 @@ mod slot_reclaim_tests {
         // Cap is fully reclaimed: a live subscription still fits.
         let (frame_tx, _frame_rx) = flume::bounded(16);
         registry
-            .start(999, 0, &all_pass_request(), frame_tx, None)
+            .start(
+                registry.reserve(999, SpaceId::NIL).expect("reserve stream"),
+                0,
+                &all_pass_request(),
+                frame_tx,
+                None,
+                None,
+            )
+            .await
             .expect("fresh subscribe after churn must succeed");
         assert_eq!(registry.active_count(), 1);
     }

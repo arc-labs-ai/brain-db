@@ -1,61 +1,95 @@
-# 16.05 Rebalancing and Replication
+# 16.05 Rebalancing and Replication — NOT SHIPPED
 
-> **TL;DR.** Future-territory: how shards move between nodes (rebalancing) and how shards replicate for HA (replication). Both are future-major-version features sketched here so v1's design accommodates them. v1 ships single-node, manual rebalance, no replication — a node loss in v1 means its agents are unavailable until snapshot-restore.
+> ## ⛔ Neither rebalancing nor replication exists.
+>
+> **There is no rebalance path of any kind.** No automatic one, no manual one,
+> no offline procedure. Nothing in the engine moves a space or a shard: no
+> admin route, no wire verb, no worker, no script. Grepping `crates/` for
+> `rebalance`, `replicat`, `failover` or `follower` finds nothing outside two
+> unrelated code comments.
+>
+> **There is no replication.** No primary, no replica, no log shipping, no
+> failover, no `[replication]` config section. A space has one shard and no
+> notion of a primary. Losing the host loses availability until it returns or a
+> snapshot is restored onto another one.
+>
+> **§2, §3 and §4 are verified engine behaviour** and the part of this file to
+> rely on: there is no split, no merge, and the four reasons why. **Everything
+> from §5 onward is a design sketch** — a problem written down, not an
+> interface. Where it reads as present tense, read it as "would", and do not
+> quote it as behaviour.
 
 ## Rebalancing
 
-How shards move between nodes (in clustered mode) or are split/merged. Mostly future-major-version territory; v1's rebalancing is manual offline procedures.
+## 1. Why someone asks for a rebalance
 
-## 1. The need to rebalance
+The reasons an operator reaches for one:
 
-Reasons:
+- A shard has grown too large for its host.
+- Hot spots — one shard handling disproportionate load.
+- A desire to use cores the data directory was not created with.
 
-- A shard has grown too large for its node (more memory than available).
-- A node has too many shards (overloaded).
-- A node is being decommissioned.
-- New nodes are added and need work.
-- Hot spots (one shard handles disproportionate load).
+**None of them has a remedy inside Brain.** The levers are the space layout
+above Brain, a bigger host, or a new data directory and a re-ingest. §2 is why.
 
-In v1, these are addressed by operator action (manual splitting, manual node migration). In a future major version, Brain may automate.
+## 2. Shard split
 
-## 2. Shard split (offline procedure for v1)
+**There is no split, and no procedure to supervise.** `POST /v1/shards` and
+`DELETE /v1/shards/{idx}` both answer `501` with a deferred marker; only
+`GET /v1/shards` is implemented
+(`crates/brain-server/src/admin/handlers/shard/create.rs`,
+`.../shard/delete.rs`). `shard_count` is fixed for the life of a data
+directory, recorded in `layout.json` on first boot and checked on every open.
 
-Splitting a shard means dividing its data into two new shards.
+That is not a missing tool. Four properties would each have to be given up
+first:
 
-The procedure:
+1. **Routing is a hash, not a range.** A space lands on
+   `u64::from_le_bytes(BLAKE3(space_id)[..8]) % shard_count`, so there is no
+   split point to pick: changing `shard_count` re-routes roughly every space,
+   not a contiguous half of one shard.
+2. **A `MemoryId` encodes its shard.** Moving a memory to another shard changes
+   its id, and the id is what clients hold, what edges reference, and what
+   evidence lists cite. A split is therefore an id rewrite across the whole
+   typed graph, not a file copy.
+3. **The arena has no payloads.** Copying its 64-byte metadata slots cannot
+   move text or embeddings. Sealed memory payloads and active membership live
+   in the namespace's redb store; both boot and runtime index rebuilds read it.
+4. **Edges would span the split.** Memory A on the old shard with an edge to
+   memory B that lands elsewhere leaves a cross-shard edge, which the
+   single-node architecture does not support.
 
-```
-1. Quiesce the shard (no new writes).
-2. Pick a split point (e.g., agent-id range).
-3. Create two new shard directories.
-4. For each memory:
-   a. Determine which new shard it belongs to.
-   b. Copy its data (arena entry, metadata row, edges).
-5. Verify counts match.
-6. Update the routing config to point to the new shards.
-7. Resume operations.
-8. Delete the old shard.
-```
+So the capacity answer is a bigger shard, not more of them: raise
+`[shard] arena_capacity_bytes` and give the host the RAM. Growing a deployment
+means a new data directory at the count you want and a re-ingest.
 
-This is a long offline procedure (minutes to hours depending on data size). v1 only.
+## 3. What a split would require
 
-## 3. The split's challenges
+Each of the four points above is a work item, and together they are the
+range-based-sharding direction tracked in
+[`ROADMAP.md`](../../ROADMAP.md): ranges in place of the hash so a split moves
+one contiguous piece, an indirection between a memory's identity and its
+location so an id survives a move, and cross-shard edge resolution. That is a
+multi-month design, gated on an operator need the single-node architecture
+cannot meet.
 
-- Edges may span the split (memory A on shard X has an edge to memory B that ends up on shard Y). After the split, the edge is cross-shard, which Brain doesn't natively support.
-- Need to handle in-flight requests.
-- Keeping the WAL accurate during split.
-
-For v1, splits are rare and operator-supervised. A future major version may automate with care.
+Point 3 is the one that bites anything that copies shard files for any reason,
+split or not. **A shard's vectors are not fully readable from `arena.bin` while
+the shard is running.** Anything that needs the live vector set must go through
+redb or through the snapshot routes, which take a consistent bundle; a file
+copy of a running shard's arena is missing this run's writes.
 
 ## 4. Shard merge
 
-The reverse: combining two shards into one. Less common; usually done after split-by-mistake.
+Also absent, for the same four reasons in reverse. Nothing combines two shard
+directories.
 
-The procedure mirrors split.
+## 5. Shard migration — sketch, does not exist
 
-## 5. Shard migration (clustered, future)
-
-Moving a shard from one node to another:
+**Nothing migrates a shard.** A shard's directory name is its routing position
+and its `shard_uuid` is what every bundle is checked against, so a directory
+only ever belongs to the deployment that created it. What a migration *would*
+look like:
 
 ```
 1. Mark the shard for migration in the control plane.
@@ -67,20 +101,23 @@ Moving a shard from one node to another:
 7. Old node removes the shard's files.
 ```
 
-During migration, writes might need to be:
-- Held until the migration completes (downtime).
-- Or applied to both source and destination (synced).
+Writes would have to be held, or applied to both ends. Neither mechanism
+exists.
 
-A future major version will likely use the synced approach for zero-downtime migration.
+What *does* exist, and is the nearest real thing, is per-shard snapshot and
+restore: `POST /v1/snapshots?shard=N` takes a consistent bundle, and
+`POST /v1/snapshots/{id}/restore?shard=N` places it — **only onto a shard with
+the same `shard_uuid`, and only while that shard is offline**. It is same-shard
+recovery, not relocation.
 
-## 6. The downtime tradeoff
+## 6. The downtime tradeoff — sketch
 
 - **Hold writes**: simpler but causes user-visible downtime (10s of seconds to minutes).
 - **Sync writes**: complex but no downtime; needs cross-node coordination.
 
-For the initial clustered release, holding writes is acceptable for shard migrations (rare events). Sync writes are a later enhancement.
+Holding writes would be the simpler first choice. Neither has been built.
 
-## 7. The auto-rebalance algorithm (sketch for a future version)
+## 7. The auto-rebalance algorithm — sketch, does not exist
 
 ```
 periodically:
@@ -91,21 +128,18 @@ periodically:
     schedule migration: shard → N_low
 ```
 
-Many design decisions deferred (which shard to pick, how to avoid thrashing, etc.). Future-major-version territory.
+Which shard to pick and how to avoid thrashing are unanswered. Nothing
+schedules a migration because nothing can perform one.
 
-## 8. The capacity-based placement
+## 8. The capacity-based placement — sketch, does not exist
 
-When a new shard is created:
+A new shard **cannot be created**: `POST /v1/shards` answers `501`. Every shard
+a data directory will ever have is created with the directory, so there is no
+placement decision to make and no load to weigh it against.
 
-- Check the load of all nodes.
-- Place on the least-loaded node.
-- Update membership.
+## 9. The "node added" workflow — sketch, does not exist
 
-For new clusters: distribute evenly. For growing clusters: bias toward less-loaded nodes.
-
-## 9. The "node added" workflow (future)
-
-When an operator adds a new node:
+Adding a node would:
 
 ```
 1. The node joins the cluster (registers with control plane).
@@ -114,11 +148,12 @@ When an operator adds a new node:
 4. Eventually, the new node has its share of work.
 ```
 
-The migration could take hours to complete for large clusters. Throttling avoids overwhelming network or disk.
+Nothing joins a cluster and nothing assigns a shard. Adding capacity to a live
+Brain deployment means a new data directory and a re-ingest.
 
-## 10. The "node removed" workflow (future)
+## 10. The "node removed" workflow — sketch, does not exist
 
-When an operator decommissions a node:
+Decommissioning would:
 
 ```
 1. Mark the node for removal in the control plane.
@@ -127,94 +162,94 @@ When an operator decommissions a node:
 4. Remove from membership.
 ```
 
-If the node is dead (not graceful removal), its shards are unrecoverable without replicas. Replication is what makes node failure recoverable.
+Losing a host loses availability. There are no replicas to recover from —
+recovery is restoring a snapshot, or bringing the host back.
 
-## 11. The "shard at capacity" alert
+## 11. The "shard at capacity" signals — real
 
-Brain monitors per-shard size:
+This section *is* real, and it is the only part of the rebalancing material an
+operator can act on. Per-shard footprint is emitted on `/metrics`, labelled
+with the runtime `shard_id`:
 
-- Memory count.
-- Arena bytes used.
-- HNSW node count.
+- `brain_arena_used_bytes` / `brain_arena_capacity_bytes` — the shipped alert
+  fires above 90% of capacity.
+- `brain_arena_slots_used` / `brain_arena_slots_free`.
+- `brain_hnsw_node_count`.
 
-If a shard approaches limits, an alert fires. The operator can:
+There is **no live memory-count gauge**, and the slot gauges include
+tombstoned slots. When a shard approaches capacity the operator's options are
+not what a rebalance story would suggest: a space cannot be moved (no override
+map is populated), the shard cannot be split, and no shard can be added. The
+real levers are `[shard] arena_capacity_bytes` plus host RAM, or a new data
+directory at a higher `shard_count` and a re-ingest.
 
-- Move some agents to other shards (override map updates).
-- Split the shard (offline).
-- Add more capacity (more nodes / shards).
+## 12. The "hot space" problem — real
 
-## 12. The "hot agent" problem
+A single space can generate disproportionate load on one shard, through many
+memories or many requests. The constraints are the same:
 
-Sometimes a single agent generates disproportionate load on one shard:
+- **A space cannot be spread** across shards.
+- **A space cannot be moved**: its shard is `BLAKE3(space_id) % shard_count`,
+  and the override map that would pin it has no configuration surface.
+- There are **no per-space load metrics**. `space_id` is never a metric label,
+  by design — a tenant label multiplies every series by the tenant count. A hot
+  space is identified from the request logs, where every dispatched request's
+  span carries `brain.space_id`, and from the audit trail.
 
-- Many memories (storage pressure).
-- Many requests (CPU pressure).
+The levers are the space layout above Brain — a tenant hot enough to saturate a
+core wants its own space set, which hashes across more shards — and vertical
+headroom. See [`06_failure_modes.md`](06_failure_modes.md) §9 for what
+saturation actually looks like.
 
-Solutions:
+## 13. The migration ordering — sketch, does not exist
 
-- Multi-shard for that agent (operator config).
-- Move the agent to a less-loaded shard.
-- Add more shards (and re-shard).
+A multi-step rebalance would have to choose between one-at-a-time and
+pipelined. There is no migration to order.
 
-Brain exposes per-agent load metrics for operators to identify hot agents.
+## 14. The rebalance lock — sketch, does not exist
 
-## 13. The migration ordering
+Nothing serialises rebalances, because nothing performs them. There is no
+control plane to track a lock in and no stuck state to unlock.
 
-For multi-step rebalances (e.g., several shards moving):
+## 15. The rebalance audit — sketch, does not exist
 
-- One at a time (safest, slowest).
-- Pipelined (parallel; risk of overwhelming network).
-
-V1 doesn't have automated rebalances; a future major version's policy is to be conservative (one at a time) initially.
-
-## 14. The rebalance lock
-
-To prevent concurrent rebalances:
-
-- Only one rebalance operation at a time per cluster.
-- Tracked in the control plane.
-- Operator can manually unlock if needed (in case of stuck state).
-
-## 15. The rebalance audit
-
-Each rebalance is logged:
-
-```
-{
-  event: "shard_migration",
-  shard_id: ...,
-  from_node: ...,
-  to_node: ...,
-  duration_sec: ...,
-  bytes_transferred: ...,
-}
-```
-
-Operators review these to understand what's happening.
+No `shard_migration` event is ever emitted, and the audit trail does not record
+operator actions at all: it records extraction and entity resolution — which
+extractor ran against which memory, with what outcome, cost and outputs. See
+[17.01 Signals](../17_observability/01_signals.md) §28.
 
 ## 16. The "no rebalance needed" common case
 
-For most deployments, after initial setup, rebalancing is rarely needed:
+For most deployments, once the shard count is chosen, there is nothing to
+rebalance — which is fortunate, because there is no way to. Choosing it is
+therefore a decision made once, when the data directory is created, against the
+data the deployment expects rather than the data it has.
 
-- Workload distribution is stable.
-- Agents grow at similar rates.
-- Hardware doesn't change frequently.
+## 17. The "manual override" preference — not realised here
 
-So even in a future major version, rebalancing is an occasional operation, not a constant background activity.
-
-## 17. The "manual override" preference
-
-Brain's design preference: operators have manual override capability for everything automated.
-
-Auto-rebalance is opt-in. Manual rebalance is always available. This protects against bugs in the auto-rebalance logic.
+The stated design preference is that operators have a manual lever for
+everything automated. The shard tier does not honour it: there is no automated
+rebalance **and** no manual one. The manual levers that exist are
+`POST /v1/workers/{name}/run-now`, `POST /v1/rebuild?index=...`, and the
+snapshot routes.
 
 ---
 
 ## Replication
 
-How shards are replicated across nodes for high availability. Replication is **deferred from v1**: each shard has a single replica (the primary itself), so the loss of a node means its agents are unavailable until snapshot restore. The design below sketches the intended approach for a future major version.
+> ## ⛔ Replication does not exist.
+>
+> There is no primary, no replica, no `[replication]` config section, no
+> replication opcode and no failover. A space has one shard and **no notion of
+> a primary**. Losing the host loses availability until it returns or a
+> snapshot is restored onto another one.
+>
+> Everything in this half is a **design sketch**. The `[replication]` TOML in
+> §33 is **not a real config section**: every config struct is
+> `#[serde(deny_unknown_fields)]`, so putting that block in a config file is a
+> boot failure, not a disabled feature.
 
-## 18. The motivation
+## 18. The motivation — sketch
 
 Without replication:
 
@@ -222,14 +257,15 @@ Without replication:
 - Disk failure = data loss (modulo backups).
 - Maintenance windows require accepting downtime or external HA mechanisms.
 
-Replication addresses these by maintaining multiple copies of each shard.
+Replication would address these by maintaining multiple copies of each shard.
+Today the answers are whole-volume replication underneath Brain, and snapshots.
 
-## 19. The model
+## 19. The model — sketch
 
-Each shard has:
+Each shard **would** have:
 
-- One **primary** — handles writes.
-- One or more **replicas** — track the primary's state.
+- One **primary** — handling writes.
+- One or more **replicas** — tracking the primary's state.
 
 ```
 shard_id_0:
@@ -237,9 +273,9 @@ shard_id_0:
   replicas: [node_b, node_c]
 ```
 
-Writes go to the primary. The primary replicates to replicas. Reads can go to primary (strong consistency) or replicas (eventual consistency, lower latency).
+Brain has neither role. A shard is simply the one place its spaces live.
 
-## 20. The replication protocols (options)
+## 20. The replication protocols — sketch of the options
 
 Several models:
 
@@ -266,81 +302,85 @@ The primary acks after a majority (e.g., 2 of 3) have the write.
 - Balance: tolerates one replica failure without blocking; survives node failure without data loss.
 - Used by Raft, Cassandra (with tunable consistency), etc.
 
-## 21. The recommended choice for a future major version
+## 21. A plausible choice — sketch, not a commitment
 
-**Quorum with 3-replica configuration**:
+**Quorum with 3 replicas** would be the conventional pick:
 
 - Per-shard primary plus 2 replicas.
 - Writes ack after 2 of 3 confirm.
 - Tolerates one node failure with no data loss and continued availability.
 
-This matches industry standards (Cassandra, Spanner, etc.) and provides a reasonable cost/benefit.
+That matches industry practice. Nobody has committed to it, and nothing is
+staged for it.
 
-## 22. The wire-protocol level
+## 22. The wire-protocol level — sketch
 
-Replication uses Brain's existing wire protocol:
+A log-shipping design would want a frame from primary to replica carrying a WAL
+record, and an ack. **No such opcodes exist**: there is no replication request
+type, no replication ack, and no frame a server sends to another server. Do not
+treat the names below as protocol.
 
 ```
-WAL_REPLICATE: a frame from primary to replica with a WAL record
-WAL_REPLICATE_ACK: replica acks
+(sketch) primary → replica : one WAL record
+(sketch) replica → primary : ack
 ```
 
-The replica applies the WAL record locally, just as recovery would.
+## 23. The replica's role — sketch
 
-This is a "log shipping" model. Replicas are essentially always-on recovery: they replay WAL records as they arrive.
-
-## 23. The replica's role
-
-A replica:
+A replica would:
 
 - Accepts incoming WAL records from the primary.
 - Applies them in order.
 - Tracks its applied LSN (so primary can monitor lag).
 - Serves read queries (with eventual-consistency semantics).
 
-Replicas don't accept writes from clients directly. All writes go through the primary.
+None of this is implemented.
 
-## 24. Failover
+## 24. Failover — sketch
 
-When the primary fails:
+If a primary failed, a design would:
 
 - The cluster's membership service detects (heartbeat timeout).
 - Promotion: pick a replica with the most recent LSN; make it the new primary.
 - Clients are redirected.
 
-The promotion process takes ~5-30 seconds (depends on detection time and propagation).
+Promotion in ~5-30 seconds is industry background, not a Brain figure. There
+is no promotion path.
 
-## 25. The "split-brain" prevention
+## 25. The "split-brain" prevention — sketch
 
-Without care, a network partition could create two primaries (split brain). To prevent:
+Without care, a partition could create two primaries. A design would:
 
 - Use a consensus protocol (Raft, Paxos) for promotion decisions.
 - Only one primary can exist for a shard at a time.
 
-This requires the control plane to be itself replicated (Raft cluster of 3-5 nodes).
+That would require a replicated control plane, which does not exist either.
 
-## 26. Replica reads
+## 26. Replica reads — sketch
 
-Reads from replicas are eventual-consistency:
+Reads from replicas would be eventual-consistency:
 
 - Replica may be lag behind the primary.
 - Lag is typically milliseconds (for healthy replication).
 - Can be minutes during heavy load or network issues.
 
-For read-after-write semantics, reads must go to the primary (or a replica known to be caught up).
+Brain's real read-after-write story is different and worth not confusing with
+this: a write's HNSW insert is synchronous and lands before the ack, while its
+lexical entry lands on a ~1 s tantivy group commit, so a fresh memory is
+returned by the first recall 47 of 57 times.
 
-## 27. The "read-from-replica" option
+## 27. The "read-from-replica" option — sketch
 
-Clients can opt to read from replicas (or "any node") for lower latency:
+A clustered design might let a caller choose a consistency level. **No such
+field exists**: no request type carries a `read_consistency`, and there is no
+`ReadConsistency` type in the engine. The names below are a sketch, not an API:
 
 ```
-recall.read_consistency = ReadConsistency::Local    // From any node
-recall.read_consistency = ReadConsistency::Strong   // Primary only
+(sketch) read_consistency = local    // any node
+(sketch) read_consistency = strong   // primary only
 ```
 
-Default: depends on the operation. RECALL might default to local; ENCODE always primary.
-
-## 28. The replication cost
+## 28. The replication cost — sketch
 
 Per write:
 
@@ -349,31 +389,32 @@ Per write:
 - Replica's local apply: ~0.5 ms.
 - Total replicated latency: ~1-2 ms.
 
-For sync replication: total latency is max(primary local, network+replica). For quorum: similar.
+These are illustrative arithmetic, not measurements of anything.
 
-## 29. The replication lag
+## 29. The replication lag — sketch
 
-A replica's lag is `primary_lsn - replica_lsn`. Healthy replicas have lag < 100 ms.
+Lag would be `primary_lsn - replica_lsn`. No such metric exists, and no rule in
+`config/monitoring/alerts/brain-rules.yml` references one.
 
-Lag rises when:
+Lag would rise when:
 
 - Replica is slower than primary (under-provisioned).
 - Network is slow or congested.
 - Replica is doing maintenance (rebuilding HNSW, etc.).
 
-The cluster monitors lag; high lag triggers alerts.
+Nothing monitors lag, because there is no lag.
 
-## 30. The "lagging replica" handling
+## 30. The "lagging replica" handling — sketch
 
-If a replica falls too far behind (e.g., > 30 sec), the primary may:
+A design would, past some threshold:
 
 - Stop sending it WAL records (to avoid further fall-behind).
 - Mark it as "out of sync".
 - Trigger a re-sync (full snapshot transfer + WAL catch-up).
 
-## 31. The "new replica" bootstrap
+## 31. The "new replica" bootstrap — sketch
 
-When adding a replica:
+Adding a replica would:
 
 1. Take a snapshot of the primary.
 2. Transfer the snapshot to the new replica.
@@ -381,42 +422,56 @@ When adding a replica:
 4. Begin streaming WAL records from the post-snapshot LSN.
 5. Once caught up, the replica joins as fully active.
 
-Bootstrap takes minutes to hours, depending on data size.
+Bootstrap time would scale with data size. Nothing bootstraps.
 
-## 32. The "geographic replication"
+## 32. The "geographic replication" — sketch
 
-Replicas may be in different data centers / regions. This adds latency:
+Replicas in other regions would add latency:
 
 - Cross-DC: ~10-50 ms.
 - Cross-region: ~50-200 ms.
 
-For sync replication across regions, write latency is dominated by the slowest region. For async, primary writes are fast but replicas can lag.
+Cross-region write latency would be dominated by the slowest region. Not
+applicable.
 
-## 33. The "config" surface
+## 33. The "config" surface — ⛔ DO NOT COPY THIS INTO A CONFIG FILE
+
+**There is no `[replication]` section.** The config schema has no such key at
+any level, and every config struct is `#[serde(deny_unknown_fields)]`, so a
+file containing the block below **fails to parse and the server refuses to
+start**. It is not a feature switched off; it is an invented name.
 
 ```toml
-[replication]
-enabled = false              # v1 default; v1 only supports a single replica per shard (the primary).
-mode = "quorum"              # quorum, sync, async
-replicas_per_shard = 2       # plus the primary = 3 total
-
-[replication.placement]
-strategy = "spread"          # Spread replicas across nodes / racks / DCs
+# SKETCH ONLY — none of these keys exist. Writing them is a boot failure.
+# [replication]
+# enabled = false
+# mode = "quorum"
+# replicas_per_shard = 2
+#
+# [replication.placement]
+# strategy = "spread"
 ```
 
-V1 has `enabled = false` only. A future major version enables actual replication.
+The real sections are `[server]` (with `[server.tls]`), `[storage]`,
+`[shard]`, `[hnsw]`, `[embedder]`, `[retrieval]`, `[precision]`, `[workers]`
+and its per-worker subsections, `[extractors.*]`, `[index]`,
+`[monitoring.logging]`, `[monitoring.tracing]`, `[admin]`, `[summarizer]`,
+`[llm]` and `[rerank]` — `config/dev.toml` is the reference.
 
-## 34. The simple alternative (for v1)
+## 34. What HA actually looks like today
 
-If full Brain-managed replication is too complex, an alternative is available in v1:
+Brain-managed replication does not exist, so HA is assembled underneath it:
 
-- Use external block-level replication (DRBD, cloud-vendor replicated volumes).
-- Brain sees a single durable disk.
-- HA via the storage layer, not Brain.
+- External block-level or filesystem replication (DRBD, a replicated cloud volume).
+- Brain sees a single durable disk and knows nothing about the arrangement.
+- HA lives in the storage layer, not in Brain.
 
-This keeps Brain simpler at the cost of some flexibility (the granularity is whole-disk, not per-shard).
+The granularity is the whole `data/` directory, not a shard — which is also the
+only granularity available, since `layout.json` binds the directory to one
+process's shard count. Snapshot-and-restore covers the per-shard case, offline
+and same-shard only.
 
-V1 deployments wanting HA can use this approach today.
+This is the approach, not an interim one.
 
 ---
 

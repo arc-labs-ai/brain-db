@@ -121,14 +121,18 @@ jobs:
 
       # Nothing in this workflow started the image before. v0.1.0 shipped
       # unable to boot at all — the embedding model was not on the path the
-      # server reads — and the GLiNER classifier tier was silently unloaded,
+      # server reads — and the classifier tier was silently unloaded,
       # because a build that compiles is not a server that runs. Both would
       # have been caught here.
       #
       # Runs on the native runner, so the just-pushed digest for this platform
-      # can be pulled and started directly. No secret needed: blackholing the
-      # provider host makes Brain's boot credential preflight INCONCLUSIVE
-      # rather than fatal, which is enough to reach shard init and load models.
+      # can be pulled and started directly. No secret needed: nothing here
+      # calls a provider.
+      #
+      # No provider credential of any kind: the image ships without one by
+      # design and a namespace registers its own at run time, so a keyless
+      # boot is exactly what this must prove. The provider hosts stay
+      # blackholed so nothing here can reach the network.
       - name: Smoke-test the pushed image
         run: |
           set -euo pipefail
@@ -138,7 +142,6 @@ jobs:
             --security-opt seccomp=unconfined --ulimit memlock=-1 \
             --add-host=api.openai.com:127.0.0.1 \
             --add-host=api.anthropic.com:127.0.0.1 \
-            -e BRAIN__LLM__API_KEY=smoke-probe-not-a-real-key \
             -e BRAIN__ADMIN__TOKEN=smoke-admin-token \
             "$IMG"
           echo "::endgroup::"
@@ -161,11 +164,10 @@ jobs:
             docker logs smoke; docker rm -f smoke; exit 1
           fi
 
-          # Both bundled models must actually load. Absence of the classifier is
-          # not fatal to startup, so only an explicit check catches it — that is
-          # exactly how v0.1.0 shipped with the tier silently unloaded.
+          # Startup loads the embedder. The extraction worker loads on demand.
+          docker exec smoke test -x /usr/local/bin/brain-extraction-worker
           logs="$(docker logs smoke 2>&1)"
-          for want in "loaded embedding model" "loaded gliner classifier" "brain-server listening"; do
+          for want in "loaded embedding model" "brain-server listening"; do
             if ! grep -qF "$want" <<<"$logs"; then
               echo "::error title=Smoke test failed::missing from startup log: $want"
               echo "$logs" | tail -40; docker rm -f smoke; exit 1

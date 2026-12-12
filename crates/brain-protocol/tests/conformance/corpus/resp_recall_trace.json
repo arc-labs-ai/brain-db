@@ -1,68 +1,206 @@
 {
-  "answer_kind": "None",
-  "memories": [],
-  "is_final": true,
-  "cumulative_count": 0,
-  "estimated_remaining": 0,
-  "trace": {
-    "retrievers": [
-      {
-        "name": 0,
-        "status": 0,
-        "status_detail": "",
-        "latency_ms": 1.5,
-        "candidate_count": 12,
-        "candidates": []
-      },
-      {
-        "name": 2,
-        "status": 1,
-        "status_detail": "no anchor",
-        "latency_ms": 0.0,
-        "candidate_count": 0,
-        "candidates": []
-      }
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
     ],
-    "filter_chain": {
-      "before": 12,
-      "after_type": 12,
-      "after_temporal": 10,
-      "after_confidence": 8,
-      "after_tombstone": 8,
-      "after_supersession": 7,
-      "after_as_of": 7,
-      "after_limit": 5,
-      "dropped_by_type": [],
-      "dropped_by_temporal": [],
-      "dropped_by_confidence": [],
-      "dropped_by_tombstone": [],
-      "dropped_by_supersession": [
+    "receipt": {
+      "op": 33,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "shape": 5,
+    "shape_disposition": 0,
+    "claims": [],
+    "claims_next_cursor": [],
+    "evidence_complete": true,
+    "memories": [],
+    "is_final": true,
+    "cumulative_count": 0,
+    "estimated_remaining": 0,
+    "trace": {
+      "retrievers": [
         {
-          "kind": 1,
-          "id": 33059591799037110662230
+          "name": 0,
+          "status": 0,
+          "status_detail": "",
+          "latency_ms": 1.5,
+          "candidate_count": 12,
+          "candidates": []
+        },
+        {
+          "name": 2,
+          "status": 1,
+          "status_detail": "no anchor",
+          "latency_ms": 0.0,
+          "candidate_count": 0,
+          "candidates": []
         }
       ],
-      "dropped_by_as_of": [
-        {
-          "kind": 3,
-          "id": 33059591799037110662230
-        }
-      ],
-      "dropped_by_limit": [
-        {
-          "kind": 0,
-          "id": 33059591799037110662230
-        }
-      ]
-    },
-    "rerank": {
-      "applied": true,
-      "candidates": 5,
-      "latency_ms": 2.25,
-      "before_order": [],
-      "after_order": []
-    },
-    "total_latency_ms": 4.75,
-    "fusion": null
+      "space_reads": [],
+      "filter_chain": {
+        "before": 12,
+        "after_type": 12,
+        "after_temporal": 10,
+        "after_confidence": 8,
+        "after_tombstone": 8,
+        "after_supersession": 7,
+        "after_as_of": 7,
+        "after_limit": 5,
+        "dropped_by_type": [],
+        "dropped_by_temporal": [],
+        "dropped_by_confidence": [],
+        "dropped_by_tombstone": [],
+        "dropped_by_supersession": [
+          {
+            "kind": 1,
+            "id": 33059591799037110662230
+          }
+        ],
+        "dropped_by_as_of": [
+          {
+            "kind": 3,
+            "id": 33059591799037110662230
+          }
+        ],
+        "dropped_by_limit": [
+          {
+            "kind": 0,
+            "id": 33059591799037110662230
+          }
+        ]
+      },
+      "rerank": {
+        "applied": true,
+        "candidates": 5,
+        "latency_ms": 2.25,
+        "before_order": [],
+        "after_order": []
+      },
+      "total_latency_ms": 4.75,
+      "fusion": null,
+      "assembly": {
+        "graph_only_demoted": [
+          33059591799037110662230
+        ],
+        "statement_sourced": [
+          {
+            "memory_id": 33059591799037110662230,
+            "statement_id": [
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85,
+              85
+            ],
+            "fused_rank": 3,
+            "fused_score": 0.5
+          }
+        ],
+        "projector_dropped": [
+          {
+            "item": {
+              "kind": 2,
+              "id": 33059591799037110662230
+            },
+            "cause": 0
+          }
+        ],
+        "order_into_resolution": [
+          33059591799037110662230
+        ]
+      },
+      "resolution": {
+        "outcome": 0,
+        "gaps": [
+          {
+            "item": {
+              "kind": 0,
+              "id": 33059591799037110662230
+            },
+            "reason": 0
+          },
+          {
+            "item": {
+              "kind": 0,
+              "id": 33059591799037110662230
+            },
+            "reason": null
+          }
+        ]
+      },
+      "embed": {
+        "cue_latency_ms": 0.75,
+        "query_latency_ms": 0.5,
+        "query_reused_cue": false
+      }
+    }
   }
 }

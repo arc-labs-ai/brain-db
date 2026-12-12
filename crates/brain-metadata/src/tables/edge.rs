@@ -1,16 +1,14 @@
 //! Unified edge storage — one forward table plus one reverse table,
 //! keyed by `(NodeRef from, EdgeKindRef kind, NodeRef to, disambiguator)`.
 //!
-//! ## Why one table instead of two
+//! ## One keyspace for every edge
 //!
-//! Previously, substrate edges (`Memory → Memory`) and typed
-//! typed-graph relations (`Entity → Entity`) lived in separate redb
-//! tables. Mention edges (`Memory → Entity`) had no home at all. The
-//! unified table keys both endpoints as [`NodeRef`] and the label as
-//! [`EdgeKindRef`], so every edge in Brain — substrate, mention, or
-//! typed — lives in the same redb pair. Graph traversal is one BFS;
-//! recovery, the change feed, and FORGET cascade work over one
-//! structure.
+//! Both endpoints are keyed as [`NodeRef`] and the label as
+//! [`EdgeKindRef`], so every edge in Brain — substrate
+//! (`Memory → Memory`), mention (`Memory → Entity`) and typed
+//! (`Entity → Entity`) — lives in the same redb pair. Graph traversal
+//! is one BFS; recovery, the change feed, and the FORGET cascade work
+//! over one structure.
 //!
 //! ## Two physical tables, one logical relation
 //!
@@ -21,9 +19,7 @@
 //!
 //! The reverse table duplicates [`EdgeData`] rather than storing `()`
 //! so an incoming-edge scan is a single contiguous range read — no
-//! per-hit point lookup back into the forward table. The redundancy
-//! is < 64 bytes per edge and trades trivial extra disk for ~2x
-//! latency improvement on `walk_incoming` against high-fan-in nodes.
+//! per-hit point lookup back into the forward table.
 //!
 //! ## Symmetric builtin edges
 //!
@@ -56,7 +52,38 @@
 //! per-relation identity for typed edges.
 
 use brain_core::{EdgeKind, EdgeKindRef, EdgeKindRefError, MemoryId, NodeRef, NodeRefError};
-use redb::{ReadOnlyTable, ReadTransaction, Table, TableDefinition};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, StorageError, Table, TableDefinition};
+
+use super::{memory::MemoryMetadata, scope::RowScope};
+
+/// The reason a memory endpoint cannot be linked.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum EndpointRefusal {
+    #[error("edge endpoint does not exist")]
+    NotFound,
+    #[error("edge endpoint belongs to another tenant")]
+    Foreign,
+    #[error("edge endpoint is forgotten")]
+    Forgotten,
+}
+
+/// A memory endpoint must be owned by the caller and live.
+pub fn require_live_owned_endpoint(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    caller: RowScope,
+    id: MemoryId,
+) -> Result<Result<(), EndpointRefusal>, StorageError> {
+    Ok(
+        match memories.get(id.to_be_bytes())?.map(|guard| guard.value()) {
+            None => Err(EndpointRefusal::NotFound),
+            Some(row) if !caller.owns(row.namespace_id, row.space_id_bytes) => {
+                Err(EndpointRefusal::Foreign)
+            }
+            Some(row) if row.is_tombstoned() => Err(EndpointRefusal::Forgotten),
+            Some(_) => Ok(()),
+        },
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Tables.
@@ -86,9 +113,12 @@ pub mod derived_by {
     /// `(space_id, session_id, created_at)` adjacency.
     pub const TEMPORAL_WORKER: u8 = 3;
     /// CausalEdgeWorker — writes `Caused` edges from extractor-
-    /// derived causal statements. Reserved for the v1 implementation.
+    /// derived causal statements.
     pub const CAUSAL_WORKER: u8 = 4;
-    // 5..=255 reserved for future workers.
+    /// ExtractorWorker — writes `Mentions` edges from a memory to each
+    /// entity its text resolved to.
+    pub const EXTRACTOR_WORKER: u8 = 5;
+    // 6..=255 reserved for future workers.
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +281,81 @@ impl EdgeKey {
     }
 }
 
+/// The forward and reverse index keys for one logical edge row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EdgeKeyPair {
+    forward: EdgeKey,
+    reverse: EdgeKey,
+}
+
+/// Return the reverse-index key paired with one forward key.
+#[must_use]
+pub fn reverse_index_key(forward: EdgeKey) -> EdgeKey {
+    EdgeKey {
+        from: forward.to,
+        kind: forward.kind,
+        to: forward.from,
+        disambiguator: forward.disambiguator,
+    }
+}
+
+impl EdgeKeyPair {
+    #[must_use]
+    pub fn forward(self) -> EdgeKey {
+        self.forward
+    }
+
+    #[must_use]
+    pub fn reverse(self) -> EdgeKey {
+        self.reverse
+    }
+}
+
+/// Expand one logical edge into its canonical row and optional symmetric
+/// mirror, with the paired reverse-index key for each row.
+pub fn link_key_pairs(
+    from: NodeRef,
+    kind: EdgeKindRef,
+    to: NodeRef,
+    disambiguator: [u8; DISAMBIGUATOR_LEN],
+) -> impl Iterator<Item = EdgeKeyPair> {
+    let primary = EdgeKeyPair {
+        forward: EdgeKey {
+            from,
+            kind,
+            to,
+            disambiguator,
+        },
+        reverse: reverse_index_key(EdgeKey {
+            from,
+            kind,
+            to,
+            disambiguator,
+        }),
+    };
+    let mirror = (symmetric_auto_mirror(kind) && from != to).then_some(EdgeKeyPair {
+        forward: EdgeKey {
+            from: to,
+            kind,
+            to: from,
+            disambiguator,
+        },
+        reverse: reverse_index_key(EdgeKey {
+            from: to,
+            kind,
+            to: from,
+            disambiguator,
+        }),
+    });
+    [Some(primary), mirror].into_iter().flatten()
+}
+
+/// Construct the persisted value used by native client LINK operations.
+#[must_use]
+pub fn client_edge_data(weight: f32, origin: u8, timestamp_ns: u64) -> EdgeData {
+    EdgeData::new(weight, origin, derived_by::CLIENT, timestamp_ns)
+}
+
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum EdgeKeyError {
     #[error("short read: {0} bytes")]
@@ -308,36 +413,10 @@ pub fn link(
     disambiguator: [u8; DISAMBIGUATOR_LEN],
     data: &EdgeData,
 ) -> Result<(), EdgeOpError> {
-    insert_pair(edges, edges_reverse, from, kind, to, disambiguator, data)?;
-    if symmetric_auto_mirror(kind) && from != to {
-        insert_pair(edges, edges_reverse, to, kind, from, disambiguator, data)?;
+    for pair in link_key_pairs(from, kind, to, disambiguator) {
+        edges.insert(pair.forward.encode().as_slice(), data)?;
+        edges_reverse.insert(pair.reverse.encode().as_slice(), data)?;
     }
-    Ok(())
-}
-
-fn insert_pair(
-    edges: &mut Table<'_, &[u8], EdgeData>,
-    edges_reverse: &mut Table<'_, &[u8], EdgeData>,
-    from: NodeRef,
-    kind: EdgeKindRef,
-    to: NodeRef,
-    disambiguator: [u8; DISAMBIGUATOR_LEN],
-    data: &EdgeData,
-) -> Result<(), EdgeOpError> {
-    let fwd = EdgeKey {
-        from,
-        kind,
-        to,
-        disambiguator,
-    };
-    let rev = EdgeKey {
-        from: to,
-        kind,
-        to: from,
-        disambiguator,
-    };
-    edges.insert(fwd.encode().as_slice(), data)?;
-    edges_reverse.insert(rev.encode().as_slice(), data)?;
     Ok(())
 }
 
@@ -352,35 +431,14 @@ pub fn unlink(
     to: NodeRef,
     disambiguator: [u8; DISAMBIGUATOR_LEN],
 ) -> Result<bool, EdgeOpError> {
-    let fwd = EdgeKey {
-        from,
-        kind,
-        to,
-        disambiguator,
-    };
-    let rev = EdgeKey {
-        from: to,
-        kind,
-        to: from,
-        disambiguator,
-    };
-    let removed = edges.remove(fwd.encode().as_slice())?.is_some();
-    edges_reverse.remove(rev.encode().as_slice())?;
-    if symmetric_auto_mirror(kind) && from != to {
-        let mirror_fwd = EdgeKey {
-            from: to,
-            kind,
-            to: from,
-            disambiguator,
-        };
-        let mirror_rev = EdgeKey {
-            from,
-            kind,
-            to,
-            disambiguator,
-        };
-        edges.remove(mirror_fwd.encode().as_slice())?;
-        edges_reverse.remove(mirror_rev.encode().as_slice())?;
+    let mut removed = false;
+    for (index, pair) in link_key_pairs(from, kind, to, disambiguator).enumerate() {
+        if index == 0 {
+            removed = edges.remove(pair.forward.encode().as_slice())?.is_some();
+        } else {
+            let _ = edges.remove(pair.forward.encode().as_slice())?;
+        }
+        let _ = edges_reverse.remove(pair.reverse.encode().as_slice())?;
     }
     Ok(removed)
 }
@@ -412,7 +470,8 @@ pub fn edge_get(
         disambiguator,
     }
     .encode();
-    Ok(t.get(key.as_slice())?.map(|g| g.value()))
+    let row = t.get(key.as_slice())?.map(|g| g.value());
+    Ok(row)
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +545,7 @@ fn range_scan(
     let (lo, hi) = range_bounds(anchor, kind_filter);
 
     let mut out = Vec::new();
-    for entry in table.range::<&[u8]>(lo.as_slice()..=hi.as_slice())? {
+    for entry in table.range(lo.as_slice()..=hi.as_slice())? {
         let (k, v) = entry?;
         let key = EdgeKey::decode(k.value())?;
         if key.from != anchor {
@@ -507,42 +566,203 @@ fn range_scan(
 // Memory-only edge convenience.
 // ---------------------------------------------------------------------------
 
-/// Memory-only outgoing walk. Returns `(EdgeKind, MemoryId,
-/// EdgeData)` triples for every Memory↔Memory `Builtin` edge anchored
-/// at `from`. Non-builtin kinds and non-memory neighbours are filtered
-/// out — graph retrievers that don't know about entities or typed
-/// relations rely on this to keep returning the memory-anchored view.
+/// One capped memory-edge read.
+///
+/// The cap belongs to the read rather than to whatever trims the result
+/// afterwards: a hub memory's edge list is the one part of an inspection view
+/// that scales with the graph, and materialising all of it only to drop most
+/// of it pays the full peak allocation for a bounded answer.
+pub struct MemoryEdgePage {
+    /// The edges that fit, in edge-index scan order (`(kind, other_endpoint,
+    /// disambiguator)` byte order) — stable across calls, but not a ranking,
+    /// so which edges fit is arbitrary with respect to weight or age.
+    pub rows: Vec<(EdgeKind, MemoryId, EdgeData)>,
+    /// Every edge the memory-only filter admitted, including the ones past
+    /// the cap that `rows` does not carry. A caller tells a partial page from
+    /// a complete one with `total > rows.len() as u64`; there is deliberately
+    /// no second flag that could disagree with this one.
+    pub total: u64,
+}
+
+/// Scan one anchor's edges, counting every admitted row but materialising
+/// only the first `limit` of them. `limit == 0` means "no cap".
+///
+/// The scan runs to the end of the anchor's range whatever the cap, because
+/// that is what makes `total` the real count; past the cap it decodes keys
+/// only, so the per-row [`EdgeData`] — and the heap-allocated annotation
+/// inside it — is never built for an edge the caller will not see.
+fn memory_edge_page(
+    table: &ReadOnlyTable<&'static [u8], EdgeData>,
+    anchor: NodeRef,
+    kind_filter: Option<EdgeKindRef>,
+    limit: usize,
+) -> Result<MemoryEdgePage, EdgeOpError> {
+    memory_edge_page_checked(
+        table,
+        anchor,
+        kind_filter,
+        limit,
+        std::convert::identity,
+        || Ok(()),
+    )
+}
+
+fn memory_edge_page_checked<E>(
+    table: &ReadOnlyTable<&'static [u8], EdgeData>,
+    anchor: NodeRef,
+    kind_filter: Option<EdgeKindRef>,
+    limit: usize,
+    map_error: impl Fn(EdgeOpError) -> E,
+    mut admit_entry: impl FnMut() -> Result<(), E>,
+) -> Result<MemoryEdgePage, E> {
+    let (lo, hi) = range_bounds(anchor, kind_filter);
+    let mut rows = Vec::new();
+    let mut total = 0u64;
+    let storage_error = |error| map_error(EdgeOpError::from(error));
+    let range = table
+        .range(lo.as_slice()..=hi.as_slice())
+        .map_err(storage_error)?;
+    for entry in range {
+        admit_entry()?;
+        let (k, v) = entry.map_err(storage_error)?;
+        let key = EdgeKey::decode(k.value()).map_err(|error| map_error(error.into()))?;
+        // Defensive: range bounds should already exclude this.
+        if key.from != anchor {
+            continue;
+        }
+        if let Some(want) = kind_filter {
+            if key.kind != want {
+                continue;
+            }
+        }
+        // Non-builtin kinds and non-memory neighbours are not part of the
+        // memory-anchored view, so they are neither returned nor counted —
+        // `total` has to mean what `rows` would hold with no cap.
+        let (EdgeKindRef::Builtin(ek), NodeRef::Memory(m)) = (key.kind, key.to) else {
+            continue;
+        };
+        total += 1;
+        if limit == 0 || rows.len() < limit {
+            rows.push((ek, m, v.value()));
+        }
+    }
+    Ok(MemoryEdgePage { rows, total })
+}
+
+/// Visit memory-to-memory built-in edge identities in index order, outgoing
+/// first and then incoming. A self-edge appears in both directions.
+/// Checkpoints run before decoding the first candidate and every 64 candidates
+/// thereafter in each index, including candidates the walk would filter out.
+pub fn visit_memory_incident_edges<E>(
+    txn: &ReadTransaction,
+    id: MemoryId,
+    map_error: impl Fn(EdgeOpError) -> E,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(bool, EdgeKind, MemoryId, [u8; DISAMBIGUATOR_LEN]) -> Result<(), E>,
+) -> Result<(), E> {
+    const CHECKPOINT_INTERVAL: usize = 64;
+
+    let anchor = NodeRef::Memory(id);
+    let (lo, hi) = range_bounds(anchor, None);
+    let edge_error = |error| map_error(EdgeOpError::from(error));
+    for (incoming, definition) in [(false, EDGES_TABLE), (true, EDGES_REVERSE_TABLE)] {
+        let table = txn
+            .open_table(definition)
+            .map_err(|error| map_error(EdgeOpError::from(error)))?;
+        let range = table
+            .range(lo.as_slice()..=hi.as_slice())
+            .map_err(edge_error)?;
+        for (index, entry) in range.enumerate() {
+            let (key, _) = entry.map_err(edge_error)?;
+            if index % CHECKPOINT_INTERVAL == 0 {
+                checkpoint()?;
+            }
+            let key = EdgeKey::decode(key.value()).map_err(|error| map_error(error.into()))?;
+            if let (true, EdgeKindRef::Builtin(kind), NodeRef::Memory(peer)) =
+                (key.from == anchor, key.kind, key.to)
+            {
+                visit(incoming, kind, peer, key.disambiguator)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Memory-only outgoing walk. Returns up to `limit` `(EdgeKind, MemoryId,
+/// EdgeData)` triples for the Memory↔Memory `Builtin` edges anchored at
+/// `from`, alongside the count of every such edge. Non-builtin kinds and
+/// non-memory neighbours are filtered out — graph retrievers that don't know
+/// about entities or typed relations rely on this to keep returning the
+/// memory-anchored view. `limit == 0` means "no cap".
 pub fn list_memory_edges_from(
     rtxn: &ReadTransaction,
     from: MemoryId,
     kind: Option<EdgeKind>,
-) -> Result<Vec<(EdgeKind, MemoryId, EdgeData)>, EdgeOpError> {
+    limit: usize,
+) -> Result<MemoryEdgePage, EdgeOpError> {
     let filter = kind.map(EdgeKindRef::Builtin);
-    let rows = walk_outgoing(rtxn, NodeRef::Memory(from), filter)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(k, to, _disamb, d)| match (k, to) {
-            (EdgeKindRef::Builtin(ek), NodeRef::Memory(m)) => Some((ek, m, d)),
-            _ => None,
-        })
-        .collect())
+    let table = rtxn.open_table(EDGES_TABLE)?;
+    memory_edge_page(&table, NodeRef::Memory(from), filter, limit)
+}
+
+/// Outgoing memory-edge page with admission before decoding each index entry.
+/// Admission includes entries that the page filters out.
+pub fn list_memory_edges_from_checked<E>(
+    rtxn: &ReadTransaction,
+    from: MemoryId,
+    kind: Option<EdgeKind>,
+    limit: usize,
+    map_error: impl Fn(EdgeOpError) -> E,
+    admit_entry: impl FnMut() -> Result<(), E>,
+) -> Result<MemoryEdgePage, E> {
+    let filter = kind.map(EdgeKindRef::Builtin);
+    let table = rtxn
+        .open_table(EDGES_TABLE)
+        .map_err(|error| map_error(error.into()))?;
+    memory_edge_page_checked(
+        &table,
+        NodeRef::Memory(from),
+        filter,
+        limit,
+        map_error,
+        admit_entry,
+    )
+}
+
+/// Incoming memory-edge page with admission before decoding each index entry.
+pub fn list_memory_edges_to_checked<E>(
+    rtxn: &ReadTransaction,
+    to: MemoryId,
+    kind: Option<EdgeKind>,
+    limit: usize,
+    map_error: impl Fn(EdgeOpError) -> E,
+    admit_entry: impl FnMut() -> Result<(), E>,
+) -> Result<MemoryEdgePage, E> {
+    let filter = kind.map(EdgeKindRef::Builtin);
+    let table = rtxn
+        .open_table(EDGES_REVERSE_TABLE)
+        .map_err(|error| map_error(error.into()))?;
+    memory_edge_page_checked(
+        &table,
+        NodeRef::Memory(to),
+        filter,
+        limit,
+        map_error,
+        admit_entry,
+    )
 }
 
 /// Substrate-only incoming walk; mirror of [`list_memory_edges_from`].
+/// `limit == 0` means "no cap".
 pub fn list_memory_edges_to(
     rtxn: &ReadTransaction,
     to: MemoryId,
     kind: Option<EdgeKind>,
-) -> Result<Vec<(EdgeKind, MemoryId, EdgeData)>, EdgeOpError> {
+    limit: usize,
+) -> Result<MemoryEdgePage, EdgeOpError> {
     let filter = kind.map(EdgeKindRef::Builtin);
-    let rows = walk_incoming(rtxn, NodeRef::Memory(to), filter)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(k, from, _disamb, d)| match (k, from) {
-            (EdgeKindRef::Builtin(ek), NodeRef::Memory(m)) => Some((ek, m, d)),
-            _ => None,
-        })
-        .collect())
+    let table = rtxn.open_table(EDGES_REVERSE_TABLE)?;
+    memory_edge_page(&table, NodeRef::Memory(to), filter, limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,10 +1351,224 @@ mod tests {
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let rows = list_memory_edges_from(&rtxn, a, None).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, EdgeKind::Caused);
-        assert_eq!(rows[0].1, b);
+        let page = list_memory_edges_from(&rtxn, a, None, 1).unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].0, EdgeKind::Caused);
+        assert_eq!(page.rows[0].1, b);
+    }
+
+    #[test]
+    fn memory_edge_pages_cap_rows_but_count_admitted_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let d = data(1.0);
+        let a = mid(10);
+        let peers = [mid(11), mid(12), mid(13)];
+        let entity = eid(0xBB);
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
+            let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+            for peer in peers {
+                link(
+                    &mut et,
+                    &mut rt,
+                    NodeRef::Memory(a),
+                    EdgeKindRef::Builtin(EdgeKind::Caused),
+                    NodeRef::Memory(peer),
+                    zero_disambiguator(),
+                    &d,
+                )
+                .unwrap();
+            }
+            link(
+                &mut et,
+                &mut rt,
+                NodeRef::Memory(a),
+                EdgeKindRef::Mentions,
+                NodeRef::Entity(entity),
+                zero_disambiguator(),
+                &d,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let capped = list_memory_edges_from(&rtxn, a, None, 2).unwrap();
+        assert_eq!(capped.rows.len(), 2);
+        assert_eq!(capped.total, 3);
+        let uncapped = list_memory_edges_from(&rtxn, a, None, 0).unwrap();
+        assert_eq!(uncapped.rows.len(), 3);
+        assert_eq!(uncapped.total, 3);
+    }
+
+    #[test]
+    fn checked_outgoing_page_admits_each_raw_entry() {
+        for size in [130, 260] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = fresh_db(&dir);
+            let d = data(1.0);
+            let anchor = mid(1);
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
+                let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+                let peers = (2..).map(|slot| NodeRef::Memory(mid(slot))).take(size / 2);
+                let entities = (0..size / 2).map(|byte| NodeRef::Entity(eid(byte as u8)));
+                for peer in peers.chain(entities) {
+                    link(
+                        &mut et,
+                        &mut rt,
+                        NodeRef::Memory(anchor),
+                        EdgeKindRef::Builtin(EdgeKind::Caused),
+                        peer,
+                        zero_disambiguator(),
+                        &d,
+                    )
+                    .unwrap();
+                }
+            }
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            let mut admissions = 0;
+            let page = list_memory_edges_from_checked(
+                &rtxn,
+                anchor,
+                None,
+                1,
+                |_| "edge error",
+                || {
+                    admissions += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(admissions, size);
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.total, (size / 2) as u64);
+
+            let mut admissions = 0;
+            let result = list_memory_edges_from_checked(
+                &rtxn,
+                anchor,
+                None,
+                1,
+                |_| "edge error",
+                || {
+                    admissions += 1;
+                    if admissions == 3 {
+                        return Err("interrupted");
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(admissions, 3);
+            assert!(matches!(result, Err("interrupted")));
+        }
+    }
+
+    #[test]
+    fn checked_incoming_page_admits_each_raw_entry() {
+        for size in [130, 260] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = fresh_db(&dir);
+            let d = data(1.0);
+            let anchor = mid(1);
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
+                let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+                let peers = (2..).map(|slot| NodeRef::Memory(mid(slot))).take(size / 2);
+                let entities = (0..size / 2).map(|byte| NodeRef::Entity(eid(byte as u8)));
+                for peer in peers.chain(entities) {
+                    link(
+                        &mut et,
+                        &mut rt,
+                        peer,
+                        EdgeKindRef::Builtin(EdgeKind::Caused),
+                        NodeRef::Memory(anchor),
+                        zero_disambiguator(),
+                        &d,
+                    )
+                    .unwrap();
+                }
+            }
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            let mut admissions = 0;
+            let page = list_memory_edges_to_checked(
+                &rtxn,
+                anchor,
+                None,
+                1,
+                |_| "edge error",
+                || {
+                    admissions += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(admissions, size);
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.total, (size / 2) as u64);
+
+            let mut admissions = 0;
+            let result = list_memory_edges_to_checked(
+                &rtxn,
+                anchor,
+                None,
+                1,
+                |_| "edge error",
+                || {
+                    admissions += 1;
+                    if admissions == 3 {
+                        return Err("interrupted");
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(admissions, 3);
+            assert!(matches!(result, Err("interrupted")));
+        }
+    }
+
+    #[test]
+    fn incoming_memory_edge_pages_have_the_same_cap_and_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let d = data(1.0);
+        let target = mid(20);
+        let sources = [mid(21), mid(22), mid(23)];
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut et = wtxn.open_table(EDGES_TABLE).unwrap();
+            let mut rt = wtxn.open_table(EDGES_REVERSE_TABLE).unwrap();
+            for source in sources {
+                link(
+                    &mut et,
+                    &mut rt,
+                    NodeRef::Memory(source),
+                    EdgeKindRef::Builtin(EdgeKind::Caused),
+                    NodeRef::Memory(target),
+                    zero_disambiguator(),
+                    &d,
+                )
+                .unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let capped = list_memory_edges_to(&rtxn, target, None, 2).unwrap();
+        assert_eq!(capped.rows.len(), 2);
+        assert_eq!(capped.total, 3);
+        let uncapped = list_memory_edges_to(&rtxn, target, None, 0).unwrap();
+        assert_eq!(uncapped.rows.len(), 3);
+        assert_eq!(uncapped.total, 3);
     }
 
     // -----------------------------------------------------------------

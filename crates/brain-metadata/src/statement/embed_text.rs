@@ -1,0 +1,211 @@
+//! Canonical Statement HNSW embedding text.
+//!
+//! This is the single definition of the Statement HNSW's embed input: both the
+//! embed worker and the snapshot source digest render through it, so a snapshot
+//! is validated against the same text that produced its vectors.
+
+use std::borrow::Cow;
+
+use brain_core::{Statement, StatementObject, StatementValue, SubjectRef};
+
+use crate::entity::ops::entity_get;
+use crate::schema::predicate::predicate_get;
+use crate::tables::entity_mention::EntityKeys;
+
+/// Maximum UTF-8 bytes in statement embedding input.
+pub const EMBED_TEXT_MAX_BYTES: usize = 8 * 1024;
+
+/// Return the longest UTF-8 prefix within the remaining embedding byte budget.
+pub fn bound_embed_text(text: &str, remaining: usize) -> &str {
+    &text[..text.floor_char_boundary(remaining.min(EMBED_TEXT_MAX_BYTES))]
+}
+
+/// Render `(subject, predicate, object)` to the canonical embed text
+/// per `crates/brain-index/src/statement_hnsw.rs` module docs.
+/// The byte budget is filled by the subject and predicate before the object.
+///
+/// `Err(reason)` indicates the statement is structurally fine but
+/// cannot produce a useful embedding (subject entity missing,
+/// predicate gone, etc.). Caller drops the queue row in that case.
+///
+/// The entity names come from the mentions the keys can open. An entity
+/// whose contributors have been erased is unnamed, and this text renders
+/// it as an empty string: the embedding keeps the predicate and the other
+/// side, and no spelling the engine cannot read is invented for it.
+pub fn render_embed_text(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    s: &Statement,
+) -> Result<String, &'static str> {
+    let SubjectRef::Entity(subject_id) = s.subject else {
+        return Err("subject is pending");
+    };
+    let subject_entity = entity_get(rtxn, keys, subject_id)
+        .map_err(|_| "subject lookup failed")?
+        .ok_or("subject entity missing")?;
+
+    let predicate = predicate_get(rtxn, s.predicate)
+        .map_err(|_| "predicate lookup failed")?
+        .ok_or("predicate missing")?;
+    // The qname's namespace prefix carries no semantic signal for an
+    // embedding model — "brain:" or "user_ns:" are bookkeeping. Use
+    // only the predicate name.
+    let predicate_text = predicate.name.as_str();
+
+    let object_text = match &s.object {
+        StatementObject::Entity(eid) => {
+            let entity = entity_get(rtxn, keys, *eid)
+                .map_err(|_| "object entity lookup failed")?
+                .ok_or("object entity missing")?;
+            Cow::Owned(unnamed_as_empty(entity.canonical_name))
+        }
+        StatementObject::Value(StatementValue::Text(text)) => Cow::Borrowed(text.as_str()),
+        StatementObject::Value(v) => Cow::Owned(render_statement_value(v)),
+        StatementObject::Memory(m) => Cow::Owned(format!("memory:{}", m.raw())),
+        StatementObject::Statement(s) => {
+            Cow::Owned(format!("statement:{}", uuid_hex(&s.to_bytes())))
+        }
+    };
+
+    let subject_text = subject_entity.canonical_name.as_deref().unwrap_or_default();
+    let parts = [subject_text, " ", predicate_text, " ", object_text.as_ref()];
+    let len = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut text = String::with_capacity(len.min(EMBED_TEXT_MAX_BYTES));
+    for part in parts {
+        let remaining = EMBED_TEXT_MAX_BYTES - text.len();
+        let prefix = bound_embed_text(part, remaining);
+        text.push_str(prefix);
+        if prefix.len() < part.len() {
+            break;
+        }
+    }
+    Ok(text)
+}
+
+/// This text's placeholder for an unnamed entity: nothing.
+fn unnamed_as_empty(name: Option<String>) -> String {
+    name.unwrap_or_default()
+}
+
+/// Render a statement value to the canonical text used by Statement HNSW
+/// embedding inputs and bridge questions.
+pub fn render_statement_value(v: &StatementValue) -> String {
+    match v {
+        StatementValue::Text(s) => s.clone(),
+        StatementValue::Integer(n) => n.to_string(),
+        StatementValue::Float(f) => f.to_string(),
+        StatementValue::Bool(b) => b.to_string(),
+        StatementValue::UnixNanos(ns) => ns.to_string(),
+        // Opaque bytes have no human-readable form; embed as a short
+        // hash-shaped tag so the corpus carries *something*. A
+        // Blob-valued statement is unusual; recall over them goes
+        // through structured filters, not text similarity.
+        StatementValue::Blob(b) => format!("blob:{}", b.len()),
+    }
+}
+
+fn uuid_hex(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::entity::ops::entity_put_named;
+    use crate::schema::predicate::predicate_intern_or_get;
+    use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use crate::{DeclScope, MetadataDb, RowScope};
+    use brain_core::{
+        Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
+        SessionId, StatementId, StatementKind, TrustTier, WriterChannel,
+    };
+
+    const PREFIX: &str = "Ada likes ";
+    const T0: u64 = 1_700_000_000_000_000_000;
+
+    fn render_value(value: String) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let subject = EntityId::new();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let wtxn = db.write_txn().unwrap();
+        entity_put_named(
+            &wtxn,
+            &keys,
+            scope,
+            &Entity::new_active(
+                subject,
+                EntityType::PERSON_ID,
+                "Ada".into(),
+                "ada".into(),
+                T0,
+            ),
+            Some(FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
+        let predicate =
+            predicate_intern_or_get(&wtxn, DeclScope::base("test"), "likes", 0, T0).unwrap();
+        wtxn.commit().unwrap();
+
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Preference,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(value)),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        render_embed_text(&db.read_txn().unwrap(), &keys, &statement).unwrap()
+    }
+
+    #[test]
+    fn shared_bound_preserves_utf8_prefix() {
+        for bytes in [16 * 1024, 40 * 1024] {
+            let prefix = "x".repeat(EMBED_TEXT_MAX_BYTES - 1);
+            let input = format!("{prefix}🙂{}", "x".repeat(bytes - prefix.len() - 4));
+            assert_eq!(bound_embed_text(&input, usize::MAX), prefix);
+            assert_eq!(bound_embed_text("a🙂b", 4), "a");
+            assert_eq!(bound_embed_text("a🙂", 5), "a🙂");
+        }
+    }
+
+    #[test]
+    fn truncates_large_object_at_utf8_boundary() {
+        let expected = format!(
+            "{PREFIX}{}",
+            "🙂".repeat((EMBED_TEXT_MAX_BYTES - PREFIX.len()) / 4)
+        );
+        for bytes in [16 * 1024, 64 * 1024] {
+            let rendered = render_value("🙂".repeat(bytes / 4));
+            assert_eq!(rendered, expected);
+            assert!(rendered.len() <= EMBED_TEXT_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn preserves_text_at_the_byte_limit() {
+        let value = "x".repeat(EMBED_TEXT_MAX_BYTES - PREFIX.len());
+        assert_eq!(render_value(value.clone()), format!("{PREFIX}{value}"));
+    }
+
+    #[test]
+    fn preserves_short_statement_text() {
+        assert_eq!(render_value("tea".into()), "Ada likes tea");
+    }
+}

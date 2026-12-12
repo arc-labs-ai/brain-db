@@ -9,6 +9,7 @@
 //! The response side lives in the envelope response module.
 
 use crate::envelope::request::{WireSessionId, WireUuid};
+use crate::ActAs;
 
 /// `MATERIALIZE_PROCEDURAL` (`0x0164`).
 ///
@@ -25,7 +26,6 @@ use crate::envelope::request::{WireSessionId, WireUuid};
 /// - `categories` — optional predicate-suffix filter (`["tone",
 ///   "style"]` matches `behavior_tone` and `behavior_style`). Empty
 ///   means "every brain:behavior_* predicate".
-/// - `request_id` — idempotency / tracing id.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MaterializeProceduralRequest {
     #[serde(with = "serde_bytes")]
@@ -34,8 +34,12 @@ pub struct MaterializeProceduralRequest {
     pub top_k: u32,
     pub min_confidence: f32,
     pub categories: Vec<String>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
+    /// Effective identity this materialization runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 #[cfg(test)]
@@ -60,7 +64,7 @@ mod tests_req {
             top_k: 0,
             min_confidence: 0.0,
             categories: Vec::new(),
-            request_id: sample_uuid(6),
+            act_as: None,
         };
         let body = RequestBody::MaterializeProcedural(req.clone());
         assert_eq!(body.opcode(), Opcode::MaterializeProceduralReq);
@@ -85,7 +89,7 @@ mod tests_req {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MaterializeProceduralResponse {
     pub system_block: String,
-    #[serde(with = "crate::codec::cbor::vec_byte_array16")]
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     pub statement_ids: Vec<WireUuid>,
     pub total_candidates: u32,
     pub trimmed_by_budget: bool,

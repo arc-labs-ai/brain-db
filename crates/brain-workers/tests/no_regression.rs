@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! No-regression smoke gate.
 //!
 //! Goal: catch a worker implementation that catastrophically starves
@@ -8,24 +7,21 @@
 //! workers-on run and assert the workers-on path is within a generous
 //! 5× multiplier.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_ops::test_support::single_body;
-use brain_ops::{dispatch, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, OpsContext};
 use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBody};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_workers::{
-    AccessBoostWorker, CacheEvictionWorker, ConsolidationWorker, CounterReconcileWorker,
-    DecayWorker, DisabledCacheEvictionSource, DisabledRebuildSource, DisabledSnapshotSource,
-    DisabledSummarizer, DisabledWalRetentionSource, EdgeScrubWorker, HnswMaintenanceWorker,
-    IdempotencyCleanupWorker, SlotReclamationWorker, SnapshotWorker, StatisticsUpdateWorker,
-    WalRetentionWorker, WorkerConfig, WorkerScheduler,
+    AccessBoostWorker, CacheEvictionWorker, CounterReconcileWorker, DecayWorker,
+    DisabledCacheEvictionSource, DisabledRebuildSource, DisabledSnapshotSource,
+    DisabledWalRetentionSource, EdgeScrubWorker, HnswMaintenanceWorker, IdempotencyCleanupWorker,
+    SlotReclamationWorker, SnapshotWorker, WalRetentionWorker, WorkerConfig, WorkerScheduler,
 };
 
 // ---------------------------------------------------------------------------
@@ -34,15 +30,26 @@ use brain_workers::{
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, b) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, b) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCD; 16]
@@ -50,24 +57,23 @@ impl Dispatcher for MockDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let _metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         _tempdir: tempdir,
     }
 }
@@ -82,7 +88,6 @@ async fn encode_one(ctx: &OpsContext, rid: u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 1,
-        request_id,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -91,7 +96,7 @@ async fn encode_one(ctx: &OpsContext, rid: u32, text: &str) {
     };
     let _ = dispatch(
         RequestBody::Encode(req),
-        brain_ops::RequestCaller::for_tests(),
+        brain_ops::RequestCaller::for_tests().with_operation_key(request_id),
         ctx,
     )
     .await
@@ -114,9 +119,11 @@ async fn recall_one(ctx: &OpsContext, cue: &str) -> usize {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: None,
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     let outcome = dispatch(
         RequestBody::Recall(req),
@@ -165,31 +172,22 @@ fn fast_worker_cfg() -> WorkerConfig {
 /// Register every worker on `sched`. Pluggable workers get
 /// `Disabled*Source` so they tick (stressing the scheduler) but do
 /// no real work.
-fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
+fn register_all_workers(sched: &mut WorkerScheduler, ctx: Rc<OpsContext>) {
     sched
         .register(
-            Arc::new(DecayWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(DecayWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(AccessBoostWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(AccessBoostWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(
-                ConsolidationWorker::new(Arc::new(DisabledSummarizer))
-                    .with_config(fast_worker_cfg()),
-            ),
-            ctx.clone(),
-        )
-        .unwrap();
-    sched
-        .register(
-            Arc::new(
+            Rc::new(
                 HnswMaintenanceWorker::new(Arc::new(DisabledRebuildSource))
                     .with_config(fast_worker_cfg()),
             ),
@@ -198,19 +196,19 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
         .unwrap();
     sched
         .register(
-            Arc::new(IdempotencyCleanupWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(IdempotencyCleanupWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(SlotReclamationWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(SlotReclamationWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(
+            Rc::new(
                 WalRetentionWorker::new(Arc::new(DisabledWalRetentionSource))
                     .with_config(fast_worker_cfg()),
             ),
@@ -219,25 +217,19 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
         .unwrap();
     sched
         .register(
-            Arc::new(EdgeScrubWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(EdgeScrubWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(CounterReconcileWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(CounterReconcileWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(StatisticsUpdateWorker::new().with_config(fast_worker_cfg())),
-            ctx.clone(),
-        )
-        .unwrap();
-    sched
-        .register(
-            Arc::new(
+            Rc::new(
                 CacheEvictionWorker::new(Arc::new(DisabledCacheEvictionSource))
                     .with_config(fast_worker_cfg()),
             ),
@@ -248,9 +240,8 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
     // stress test.
     sched
         .register(
-            Arc::new(
-                SnapshotWorker::new(Arc::new(DisabledSnapshotSource))
-                    .with_config(fast_worker_cfg()),
+            Rc::new(
+                SnapshotWorker::new(Rc::new(DisabledSnapshotSource)).with_config(fast_worker_cfg()),
             ),
             ctx,
         )

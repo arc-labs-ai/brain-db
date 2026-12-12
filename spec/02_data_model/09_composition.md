@@ -16,7 +16,7 @@ A Memory does not have a field linking to its derived statements. Direction is o
 
 Reason: Memories are authoritative. Statements are derived. Letting Memories reference Statements would couple the authoritative layer to a layer that may be regenerated. The reverse coupling (Statement → Memory) is fine because Statements are disposable.
 
-To query "what statements were derived from this memory?", Brain maintains a `memory_to_statement` reverse index, updated by extractors. The index is a derived structure; it can be rebuilt from the statements.
+To query "what statements were derived from this memory?", Brain maintains the `statements_by_evidence` reverse index, keyed `(namespace, space, memory_id, statement_id)` and written as each statement is. The index is a derived structure; it can be rebuilt from the statements.
 
 ## Rule 2: Entities can exist without statements
 
@@ -26,7 +26,7 @@ An Entity is created when first mentioned (by an extractor) and persists even if
 - An Entity may be referenced by other Entities through Relations. Dropping Entities would require cascading through Relations.
 - The cost of an "orphan" Entity is small: one row in the entity table. The cost of recreating it later (re-resolving aliases, re-generating embedding) is higher.
 
-A background worker (entity garbage collection, optional and configurable) can prune Entities with no recent references after a long grace period (e.g., 90 days). Off by default.
+A background worker (entity garbage collection) can prune Entities with no inbound references after a grace period, 30 days by default. It is **off by default** — an operator opts in — and its cadence is daily. It only ever sets the tombstone flag and writes an audit row; physical reclamation rides the standard tombstone-grace-then-reclaim flow, and an inbound reference landing during grace clears the tombstone through the entity-ops layer. Each sweep collects candidates under a read transaction, then re-verifies each one is still orphaned and still past grace while holding the writer lock, so an inbound write that landed between the two phases is caught.
 
 ## Rule 3: FORGET on a Memory triggers re-derivation
 
@@ -42,20 +42,32 @@ When a user forgets a Memory:
    - Statements with this Memory in their `evidence` list have the reference removed.
    - If a Statement loses *all* its evidence, it is supersedes-with-null, and the supersede record's evidence becomes the FORGET audit entry itself (so the chain stays auditable even without the original).
 
-Brain's FORGET handler checks the `memory_to_statement` reverse index and queues re-derivation jobs.
+Brain's FORGET handler checks the evidence reverse index and queues the cascade.
 
-Implementation status: shipped in v1.0 via the `forget_cascade` worker. The handler enqueues `(memory_id, mode)` onto the worker's queue post-commit; the worker walks `STATEMENTS_BY_EVIDENCE_TABLE` at prefix `(memory_id, *)`, decides per-kind whether to re-derive against the surviving evidence or to supersede-with-null, and emits a `StatementsCascadedFromForget` subscription event when the cascade completes. The cascade survives mid-flight crashes: the WAL preserves the original FORGET, and the worker's idempotency check (statements that already lost the evidence ref are skipped on re-run) handles re-enqueue on restart.
+The cascade is **shipped**, as the `forget_cascade` worker. The handler enqueues `(memory_id, mode)` onto the worker's queue post-commit; the worker walks `statements_by_evidence` at prefix `(memory_id, *)`, decides per-kind whether to re-derive against the surviving evidence or to supersede-with-null, and emits a `StatementsCascadedFromForget` subscription event when the cascade completes. It covers relations in the same pass: a relation whose sole evidence was the forgotten memory is tombstoned, and a multi-evidence relation just drops the evidence entry.
+
+The cascade survives mid-flight crashes: the WAL preserves the original FORGET, and the worker's idempotency check (statements that already lost the evidence ref are skipped on re-run) handles re-enqueue on restart.
 
 ## Rule 4: Entities are deduplicated by canonical name + embedding
 
-When an extractor mentions "Priya," the entity resolver checks (in order):
+When an extractor mentions "Priya," the entity resolver runs a gauntlet of **nine lookup steps followed by a create step**, stopping at the first that answers. A Person surface first has any leading greeting or vocative stripped ("Hey Mel" → "Mel"), and the cleaned form is what flows through every step:
 
-1. Exact match on canonical name or alias in the entity table.
-2. Fuzzy match (trigram similarity above threshold) on canonical names.
-3. Embedding similarity (the candidate name + context embedded; nearest entity in the entity HNSW above threshold).
-4. (Optional, configurable) LLM resolution against top-K candidates.
+1. **Exact** — the normalized form in the canonical-name index.
+2. **Alias** — the same form in the alias index, which is multi-valued; the smallest `EntityId` wins so the answer is stable across re-runs.
+3. **Cross-type exact** — the same normalized name under a *different* entity type, taken only when exactly one such entity exists. Two differently-typed entities sharing a name are a genuine homograph and fall through.
+4. **Trigram fuzzy** — trigram candidates scored by Jaccard.
+5. **Token-containment coref** — a surface whose tokens are a strict subset of exactly one candidate's canonical name ("Niraj" → "Niraj Georgian").
+6. **Diminutive coref** (Person only) — a single-token surface that is a strict prefix of exactly one candidate's first name ("Mel" → "Melanie").
+7. **Retroactive nickname absorption** (Person only) — the mirror of step 6, for when the nickname was stored first.
+8. **Embedding** — the surface embedded and searched in the entity HNSW against a cosine floor (`[extractors.resolver] embed_threshold`, default 0.78).
+9. **Disambiguation** — a second opinion, LLM-backed and live. It is consulted in **both** directions: on an at-or-above-threshold hit, because a high cosine alone does not prove identity ("Japan" vs "Tokyo", both Places), and on a candidate in the ambiguous band.
+10. **Create** — a new Entity.
 
-If no match above threshold: a new Entity is created.
+Two guarantees worth knowing. Steps 4 through 7 only ever consider the trigram candidate set. And every string-matching step, plus the embedding auto-alias, **refuses to merge across differing digit runs**: `eval-0916` and `eval-0917`, `run 41` and `run 42` stay distinct however close they look.
+
+The reported tier is coarser than the step list: `ResolutionTier::Fuzzy` is **never produced**, because the trigram step adds an alias and reports `Alias` — so `Alias` covers steps 2 and 4 through 7. See [`../11_extractors/03_resolver.md`](../11_extractors/03_resolver.md) for the full gauntlet and the tier mapping.
+
+A candidate that lands in the partial-match band below the embedding floor is neither aliased nor dropped: the surface form is written as a fresh entity **and** a merge proposal linking it to the close candidate is queued, for the ambiguity-resolver worker to re-score as the index absorbs more aliases ([`06_entity_lifecycle.md`](06_entity_lifecycle.md) §"Ambiguity resolver worker").
 
 If multiple matches: the extractor reports ambiguity. The Statement is still written, but the subject is a placeholder `EntityId` linked to a pending-resolution audit record. A background worker, possibly with LLM assistance, attempts to resolve. Until resolved, the Statement is queryable but not graph-joined.
 
@@ -90,7 +102,7 @@ When a user changes the schema (adds a new entity type, adds a new predicate, mo
 
 - Existing Entities and Statements are not invalidated.
 - A `schema_version` field tracks which version of the schema each Statement was extracted under.
-- When schemas change, a migration worker can re-run extractors over the relevant Memories. The new Statements get the new `schema_version`. Old Statements remain queryable but flagged as stale.
+- A backfill re-runs the extractors over existing Memories; it is operator-triggered on the admin plane, not automatic on schema change. The new Statements carry the new `schema_version`. Statements extracted under a version whose predicate or relation type is not in the new active schema stay queryable and are flagged as outside it.
 - Users can choose to keep stale statements (audit value), supersede them with new extractions, or hard-delete them.
 
 This is detailed in [`../03_schema/`](../03_schema/00_purpose.md) and [`../10_metadata/`](../10_metadata/00_purpose.md) §Provenance.
@@ -106,21 +118,23 @@ A user can deploy Brain and never declare a schema. In this case:
 
 This is the open-vocabulary mode. It is a first-class deployment posture, not a degraded one.
 
-When the user declares their first schema, extractors gain a typed vocabulary and may optionally trigger a backfill over existing memories. Declaring a schema activates **strict validation** for statements, relations, and predicate filters within that namespace — unknown qnames produce `PredicateNotInSchema` / `RelationTypeNotInSchema`, and declared cardinalities are enforced. It does NOT activate retrieval; the retrieval pipeline (semantic + lexical + memory-edge graph) is already the default. What schema adds is typed entity-anchored graph traversal and predicate-vocabulary checking.
+When the user declares their first schema, extractors gain a typed vocabulary and may optionally trigger a backfill over existing memories. Declaring a schema activates **strict validation** for statements, relations, and predicate filters within that declaration scope — the space the schema was uploaded at, or the namespace base if it was uploaded there — unknown qnames produce `PredicateNotInSchema` / `RelationTypeNotInSchema`, and declared cardinalities are enforced. It does NOT activate retrieval; the retrieval pipeline (semantic + lexical + memory-edge graph) is already the default. What schema adds is typed entity-anchored graph traversal and predicate-vocabulary checking.
 
 ## What gets stored where: summary
 
 | Data | Storage | Authoritative? |
 |---|---|---|
-| Raw memory text and vector | Arena + WAL | Yes |
-| Memory metadata (timestamps, agent, kind) | redb `memory_meta` | Yes |
-| Memory-to-memory edges | redb `edges` | Yes |
+| Raw memory text and vector | redb `texts` + `memory_vectors`, with the WAL behind them | Yes |
+| Memory metadata (timestamps, space, session, kind, salience) | redb `memories` | Yes |
+| Every edge — memory, mention and typed relation | redb `edges` + `edges_reverse` | Yes |
 | Entity records | redb `entities` | Yes (declarative identity) |
-| Entity embeddings (for resolution) | Entity HNSW | Derived (recomputable from entity table) |
+| Entity embeddings (for resolution) | redb `entity_vectors` + the entity HNSW | Derived (recomputable from the entity table) |
+| Entity resolution indexes | redb `entity_by_canonical_name`, `entity_aliases`, `entity_trigrams` | Derived (recomputable from the entity table) |
 | Statement records | redb `statements` | Derived (recomputable from memories + schema) |
-| Relation records | redb `relations` | Derived (recomputable from memories + schema) |
-| Memory ↔ Statement reverse index | redb `memory_statements` | Derived (maintained by extractors) |
-| Memory ↔ Entity mention index | redb `memory_entities` | Derived (maintained by entity resolver) |
+| Relation sidecar (confidence, validity, chain, properties) | redb `relation_metadata` | Derived (recomputable from memories + schema) |
+| Memory → Statement reverse index | redb `statements_by_evidence` | Derived (written with each statement) |
+| Memory → Relation reverse index | redb `relation_by_evidence` | Derived (written with each relation) |
+| Memory ↔ Entity mention index | redb `entity_mentions` | Derived (maintained by the entity resolver) |
 | BM25 statement index | tantivy | Derived (rebuildable from statements) |
 | BM25 memory text index | tantivy | Derived (rebuildable from memories) |
 | Extractor audit log | redb `extractor_audit` | Yes (operational truth) |
@@ -169,11 +183,11 @@ One conceptual fact is one edge with properties. Queries access properties direc
 - `confidence` (float)
 - `evidence` (list of MemoryIds)
 - `extractor_id` (the extractor that produced it)
-- `extracted_at` (timestamp)
-- `valid_from`, `valid_to` (validity period)
+- `extracted_at`, `record_invalidated_at` (record time, per §5a)
+- `valid_from`, `valid_to` (object time, per §5a)
 - `version`, `superseded_by` (for revisable statements)
 
-Eight properties per statement. In RDF, that's nine triples to express one statement. In property graph, it's one edge with eight properties. Storage and query cost differ by ~9x.
+Nine properties per statement, before the kind-specific fields. In RDF each is its own triple about a reified statement; in a property graph it is one edge carrying nine properties. Storage and query cost differ by roughly an order of magnitude.
 
 **2. Query patterns are direct.** A typical Brain query asks "what's Priya's *current* preference about meetings, with confidence ≥ 0.7?"
 
@@ -234,23 +248,26 @@ A Statement is one row in a redb table, with the object stored as a tagged union
 ```rust
 struct StatementRow {
     id: StatementId,
-    kind: StatementKind,        // Fact | Preference | Event
+    kind: StatementKind,        // six built-ins plus Custom(u8)
     subject: EntityId,
     predicate: PredicateId,     // interned string
     object: StatementObject,    // tagged union, rkyv-serialized
     confidence: f32,
     evidence: Vec<MemoryId>,    // rkyv-serialized list
     extractor_id: ExtractorId,
-    extracted_at: u64,          // unix micros
-    valid_from: Option<u64>,
-    valid_to: Option<u64>,
+    extracted_at_unix_nanos: u64,
+    valid_from_unix_nanos: Option<u64>,
+    valid_to_unix_nanos: Option<u64>,
+    record_invalidated_at_unix_nanos: Option<u64>,
     version: u32,
     superseded_by: Option<StatementId>,
     // ... kind-specific fields packed at end
 }
 ```
 
-A Relation is one row in a separate redb table, similarly structured but with two entity references (`from`, `to`) instead of one subject.
+The authoritative field list is [`07_statement.md`](07_statement.md); the shape above is what the comparison with RDF turns on.
+
+A Relation is split: the `(from, type, to)` triple is a row in the shared edge table, and the per-relation fields with no memory-edge analogue — confidence, validity window, supersession chain, evidence pointers, tombstone state, property blob — live in a `relation_metadata` sidecar keyed by `RelationId` ([`08_relation.md`](08_relation.md)).
 
 This is fewer rows than reified RDF would require, with native indexes on `subject`, `predicate`, `confidence`, `valid_to`, etc. Queries hit indexes directly.
 

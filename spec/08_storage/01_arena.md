@@ -1,79 +1,69 @@
 # 08.01 Arena
 
-The vector arena: overview, byte-level layout, and growth. The arena is a memory-mapped flat file holding all of a shard's vectors — Brain's bulk storage for the high-dimensional content that ANN search and attractor dynamics need.
+The metadata arena: overview, byte-level layout, and growth. Each slot holds
+64 bytes of metadata; embeddings remain sealed in redb during live writes
+and replay. The arena is included in snapshots and must hold no embedding.
+
+The pre-production format remains version **1**, with `slot_size=64`. The
+previous vector-bearing development layout is intentionally unsupported:
+there is no migration or backward reader. A development data directory or
+snapshot with the old stride is rejected, not silently reinterpreted.
 
 ## Overview
 
-The vector arena is a memory-mapped flat file holding all of a shard's vectors. It is Brain's bulk storage for the high-dimensional content that ANN search and attractor dynamics need.
-
 ### 1. The arena's purpose
 
-The arena exists because vectors need a home that is:
+The arena materializes replayed occupancy, slot versions, model provenance
+and timestamps. The allocator rebuild scans its metadata at startup.
+It does not supply vectors to the memory HNSW or the request path. Those
+read sealed embeddings from redb through the keyed metadata adapters.
 
-- **Persistent.** Vectors must survive process restarts.
-- **Fast to read.** ANN search visits hundreds of vectors per query; per-vector read latency matters.
-- **Densely packed.** A shard with 1M memories has 1.5 GB of vectors; layout affects cache and TLB behavior.
-- **Crash-consistent with the WAL.** After a crash, the arena's contents must be recoverable by replaying the WAL.
-
-The arena meets these by being a contiguous file mmapped into Brain's address space. Vectors are written via memcpy; vectors are read via direct pointer access. The kernel's page cache transparently caches hot regions.
+The file is mapped with `MAP_SHARED`; replay writes metadata through exclusive
+`&mut Slot` borrows. The WAL and checkpointed metadata carry durable state.
+An arena alone is neither a complete memory store nor allocation authority.
 
 ### 2. Slots, not records
 
-The arena is organized as an array of fixed-size **slots**, not as a sequence of variable-length records.
+`arena.bin` contains a 4096-byte header followed by N fixed 64-byte slots.
+Slot index i is at `4096 + i*64`. There is no vector prefix or indirection
+inside the arena. A slot contains only `SlotMeta`.
 
-```
-arena.bin:
-  [slot 0]  [slot 1]  [slot 2]  [slot 3]  ...  [slot N]
-  ^         ^                    ^
-  4096-byte aligned slots        empty (tombstoned or never used)
-```
+Live slot IDs come from the shard-wide persisted high-water cursor in redb.
+The writer reserves runs of 1024 before use; unused run tails are skipped
+on restart. Reclaimed indices are retired rather than recycled.
 
-Each slot is 1600 bytes:
-- 1536 bytes — the 384-dim f32 vector.
-- 64 bytes — slot metadata (flags, version, padding).
+### 3. Why 64 bytes per slot
 
-The fixed slot size means:
-- Slot ID → byte offset is `slot_id * 1600`. No indirection table.
-- Allocation is "find the next free slot" — a per-shard free list.
-- Reuse is direct — overwrite the slot.
-
-Brain does not pack arbitrary lengths into a flat file. Variable-length data (text, edges) lives in the metadata store; the arena is for fixed-size vectors only.
-
-### 3. Why 1600 bytes per slot
-
-The slot size is dictated by:
-
-- Vector size: 384 × 4 = 1536 bytes.
-- Metadata: enough to hold version, flags, fingerprint reference, alignment padding.
-
-Brain uses 64 bytes of metadata to:
-- Make the slot a multiple of 64 (a cache line). Vectors are SIMD-loaded; alignment matters.
-- Pack the version, flags, and small reference fields without overflow.
-
-Total: 1600 bytes = 25 × 64-byte cache lines.
-
-The next-larger natural choice is 2048 bytes (32 cache lines). It was rejected: 28% wasted space, with no operational benefit.
+`SlotMeta` is 64 bytes. `Slot` wraps it with `#[repr(C, align(64))]` and
+has no implicit padding. Each slot fits exactly one 64-byte cache line.
+The stride is independent of the embedding dimension. A capacity of N slots
+requires exactly `4096 + 64*N` bytes; CRC refresh hashes 40 bytes per slot.
+There is no reserved payload region.
 
 ### 4. Slot metadata layout (64 bytes)
 
 ```
 offset  size  field
 ─────   ───   ─────
-0       4     version: u32
+0       4     slot_version: u32
 4       4     flags: u32
-8       16    embedding_model_fp_short: [u8; 16]   (truncated; full version in metadata)
+8       16    embedding_model_fp_short: [u8; 16]
 24      8     created_at: u64                     (unix nanoseconds)
 32      8     last_modified_at: u64
-40      24    reserved (zeroed)
+40      4     metadata_crc32c: u32
+44      20    reserved (zeroed)
 ```
 
 The `flags` field carries:
 - `bit 0` — slot occupied (1) or free (0).
 - `bit 1` — tombstoned (set after FORGET, before reclaim).
-- `bit 2` — being-written (transient; set during WAL→arena window).
-- bits 3–31 — reserved.
+- `bit 2` — pending-write (transient).
+- `bit 3` — hard-forgotten (payload purge marker; informational).
+- bits 4–31 — reserved.
 
-The truncated fingerprint (16 bytes) lets ANN search filter by model fingerprint without consulting the metadata store. The full fingerprint (also 16 bytes in Brain's scheme) is stored, but the field carries the same value here for fast access.
+`embedding_model_fp_short` carries the same 16 bytes as the memory row's `embedding_model_fp`; the field name is a leftover and nothing is truncated. **Nothing reads it to filter anything** — there is no cross-fingerprint exclusion anywhere in the engine ([`../07_embedding/05_fingerprinting.md`](../07_embedding/05_fingerprinting.md) §6). It is provenance for the memory named by the slot; the sealed vector lives in redb.
+
+§3 under Byte-Level Layout is the authoritative table; it and this one must agree.
 
 ### 5. The arena header
 
@@ -90,92 +80,103 @@ offset  size  field
 32      8     slot_count_capacity: u64
 40      8     slot_count_in_use: u64                    (advisory)
 48      16    embedding_model_fp_active: [u8; 16]
-64      4032  reserved (zeroed)
+64      8     created_at_unix_nanos: u64
+72      8     last_grow_at_unix_nanos: u64
+80      4     header_crc32c: u32
+84      4012  reserved (zeroed)
 ```
 
-The header is read at startup. `slot_count_in_use` is advisory; the authoritative count comes from the metadata store and free-list reconstruction during recovery.
+The header is read and validated at startup.
 
-The arena header MUST be a multiple of the system page size (4096 on Linux x86_64) so that subsequent slots are page-aligned.
+- **`slot_count_in_use`** is set to 0 at create and never updated. It is advisory in the strongest sense — it is always 0. The occupancy figure an operator sees (`brain_arena_slots_used`) is the metadata store's memory-row count, not this field and not the allocator's.
+- **`embedding_model_fp_active`** is zeroed at create and bound at the first startup that loads an embedding model: `ArenaFile::bind_embedding_model` writes the fingerprint, refreshes the header CRC and `msync`s the header page. A populated arena keeps the model it already holds, and that value is what the write and query paths refuse a different model against — see [`07.05 Model Fingerprinting`](../07_embedding/05_fingerprinting.md).
+
+The arena header is a multiple of the system page size (4096) so that the slot array starts page-aligned.
+
+§2 under Byte-Level Layout is the authoritative table; it and this one must agree.
 
 ### 6. Initial sizing
 
-A new shard's arena starts at:
-- 4096 bytes (header) + 1600 × 1024 bytes (1024 slots) = ~1.6 MB.
+A new shard's arena starts at `DEFAULT_INITIAL_CAPACITY_SLOTS = 1024`:
+- 4096 bytes (header) + 64 × 1024 bytes = 69,632 bytes = 68 KiB.
 
-This is small enough to allocate without ceremony. As the shard grows, the file is extended (see § Growth below).
+That is the only initial capacity a build uses. `ShardSpawnConfig::arena_initial_capacity_slots` exists and is set to the constant at construction; nothing in the server overrides it, and `[shard] arena_capacity_bytes` does **not** reach it (§9 under Growth).
 
-A practical operational target is ~10M slots per shard — at 1600 bytes per slot, that's 16 GB of arena per shard. With ~64 shards per node (a typical configuration), 1 TB of arena per node.
+Because the arena is filled by replay rather than by the live path, the initial capacity barely matters: replay grows it on demand to fit the whole recovered data set, however large.
+
+The default shard count is one per core less one, so per-node arena footprint is a function of the machine's cores and the corpus, not of a fixed shards-per-node figure.
 
 ### 7. Mapping into Brain's address space
 
 At startup, Brain:
 
-1. Opens `arena.bin` for read+write.
-2. Parses the header.
-3. Calls `mmap(NULL, file_size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)`.
-4. Stores the resulting pointer.
+1. Opens `arena.bin` for read+write, creating it if absent.
+2. If the file is empty, creates it: `fallocate` to `4096 + initial_capacity * 64`, map, write the header, `msync` the header page. If it is non-empty, maps it and validates the header (§11).
+3. Calls `mmap(NULL, file_size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)` over the **whole** file.
+4. Applies `madvise` hints: `MADV_RANDOM` (the access pattern is not sequential once the rebuild is past) and `MADV_DONTDUMP` (exclude the arena metadata mapping from core dumps). Both are advisory; a failure is logged at warn and ignored.
 
 The mmap is `MAP_SHARED` — writes through the pointer are persisted to the file. Brain does **not** use `MAP_PRIVATE`; that would create a private copy on write.
 
-The page size for mmap on Linux x86_64 is 4096 bytes. Larger huge-page mappings (`MAP_HUGETLB`) are not used by Brain for the arena, because:
+Larger huge-page mappings are not used:
 
-- HugeTLB requires explicit kernel reservation.
-- Transparent Huge Pages (THP) do not apply to file-backed mmaps on regular filesystems.
+- `MAP_HUGETLB` requires explicit kernel reservation.
+- **Transparent Huge Pages do not apply to the arena at all**, because THP does not back a file-backed mapping on a regular filesystem. There is nothing to enable and nothing to tune.
 
-Brain accepts regular 4 KB pages. For arena sizes up to ~64 GB, the TLB overhead is acceptable; beyond that, larger nodes should split into more shards rather than relying on huge pages.
+Brain accepts regular 4 KB pages. Beyond very large arenas the answer is more shards, not huge pages.
 
-### 8. Writes via memcpy
+### 8. Writes: replay, and one live exception
 
-Writing a vector to a slot:
+Replay writes metadata only: Encode and Consolidate set occupancy, version,
+fingerprint and timestamps; Forget stamps tombstone flags; Reclaim advances
+the retirement version and clears flags unless a newer slot version already
+exists; MigrateEmbedding updates fingerprint and timestamp. Each refreshes
+the CRC. No operation copies a plaintext or sealed embedding into a slot.
 
-```rust
-let slot_ptr: *mut f32 = arena_base.add(slot_offset(slot_id));
-unsafe {
-    std::ptr::copy_nonoverlapping(
-        vector.as_ptr(),
-        slot_ptr,
-        VECTOR_DIM,
-    );
-}
-```
+`slot_mut` and `grow_to` require `&mut self`, excluding overlapping borrows.
+Slot writes rely on the WAL for durability. Checkpoint calls `msync_all`;
+growth and model binding sync the header page separately.
 
-The metadata bytes are written similarly, in a separate memcpy after the vector.
+### 8a. Hard forget is a live arena write
 
-The kernel marks the affected pages as dirty. The pages are eventually written back to disk by the kernel's writeback mechanism. For durability, Brain does not rely on this — the WAL is the durability mechanism. Arena writes are not synchronously fsync'd in the hot path.
+`hard_forget_slot(slot_idx, expected_version)` sets
+`TOMBSTONED | HARD_FORGOTTEN` and refreshes CRC on an occupied matching slot.
+Out-of-range, free and mismatched-version slots are unchanged. Repeating
+the marker is idempotent. There is no arena payload to wipe; hard-forget
+payload removal takes place in the sealed metadata store.
 
 ### 9. Reads via pointer access
 
-Reading a vector from a slot:
+`slot(idx) -> &Slot` bounds-checks and returns a borrow into the mapping.
+The production allocator reads flags and versions. The per-space arena
+vector source returns `None`; it cannot turn metadata into an embedding.
 
-```rust
-let slot_ptr: *const f32 = arena_base.add(slot_offset(slot_id));
-let vector: &[f32] = unsafe {
-    std::slice::from_raw_parts(slot_ptr, VECTOR_DIM)
-};
-```
+`4096 + n*64` is a multiple of 64 for every index. Compile-time assertions
+pin slot size and alignment at 64 and metadata offset at zero.
 
-This is a zero-copy borrow into the mmap'd region. The borrowed slice is valid as long as the slot's content is still committed (concurrency rules in [14. Concurrency](../14_concurrency/00_purpose.md) §Read Path).
+### 10. The free list exists and serves nothing
 
-For SIMD-friendly access, the slot pointer is cache-line-aligned (slots start at multiples of 1600, which is itself a multiple of 64 — see § Byte-level layout below for the exact byte layout).
+`SlotAllocator` holds a free list plus a next-fresh counter, and is rebuilt from the post-replay arena at startup by scanning slot metadata: a slot counts as *used* if `OCCUPIED` or `PENDING_WRITE` is set or its `slot_version` is above zero, and every non-occupied slot below the highest used index goes onto the free list.
 
-### 10. The free list
+**Nothing in production allocates from it.** The shard holds one, and the only path that calls `alloc` is a `ShardRequest::AllocSlot` whose sole callers are tests. The live write path reserves an index from a persisted shard-wide cursor in runs of 1024 instead, and replay writes the index the WAL record already names. Slot reclamation does not push the freed index back, either: it records the slot's next version in `SLOT_VERSIONS` so the index is **retired** rather than freed ([`03_write_path.md`](03_write_path.md) §2).
 
-Free slots are tracked via a per-shard in-memory free list. The list is rebuilt at startup by scanning the arena's metadata bytes (looking for slots with `bit 0 == 0` in `flags`).
+The allocator is bookkeeping rather than allocation authority. Occupancy metrics
+use the metadata store's memory-row count; the allocator's used count reflects
+only the arena state materialized by recovery.
 
-For a 10M-slot arena, the rebuild scans 10M × 64 bytes = 640 MB of metadata bytes. At sequential read speeds (~3 GB/s on NVMe), this takes ~200 ms. Acceptable for startup; not a hot path.
-
-The free list is not persisted as a separate structure. The arena's slot flags are the source of truth.
+The free list is not persisted. If it were ever reconnected, the arena's slot flags would be its source of truth.
 
 ### 11. The arena is not the source of truth
 
-As stated in [`00_purpose.md`](00_purpose.md) §4: the WAL is the source of truth, not the arena.
+The arena is derived metadata. Its header CRC is verified on open, but
+production readers currently do not verify slot CRCs. No vector verifier
+is needed here because the slot has no vector field.
 
-If the arena is corrupted (bit flips on disk, partial write before fsync), Brain detects it via:
-- Slot version mismatches with metadata.
-- Norm checks on read.
-- Periodic background scrubbing.
-
-Corruptions are repaired by replaying the WAL or restoring from snapshot.
+Do not repair it by deleting the file and assuming ordinary replay can
+reconstruct all slots: recovery skips through `durable_lsn`, and older WAL
+may have been pruned. A supported future rebuild would need the checkpoint
+image or reconstruction from authoritative metadata, preserving indices
+and retired versions. This pre-production format change supplies no such
+converter; old development directories must be recreated deliberately.
 
 ### 12. Single arena per shard
 
@@ -186,9 +187,9 @@ This simplifies things:
 - One mmap call.
 - One contiguous address range.
 
-The drawback: a single arena can grow to many GBs. Truncating an arena (removing the trailing portion after a large eviction) is supported via `fallocate(FALLOC_FL_PUNCH_HOLE)` but is not currently in the active design — the arena grows monotonically.
+The drawback: a single arena can grow to many GBs and never shrinks. `grow_to` refuses a shrink outright with `ShrinkRequested`; there is no hole-punching, no truncation and no compaction path (§8 under Growth). The arena grows monotonically for the life of the data directory.
 
-Future versions may add arena rotation if operationally desirable (e.g., for snapshot-friendly partitioning).
+Arena rotation — splitting the file for snapshot-friendly partitioning — is not designed and not built.
 
 ## Byte-Level Layout
 
@@ -198,14 +199,14 @@ The exact bytes in `arena.bin`. Implementers MUST produce this layout; clients o
 
 ```
 [header: 4096 bytes]
-[slot 0:  1600 bytes (or 1664 with cache-line padding — see § 4)]
-[slot 1:  1600 bytes]
-[slot 2:  1600 bytes]
+[slot 0:  64 bytes]
+[slot 1:  64 bytes]
+[slot 2:  64 bytes]
 ...
-[slot N-1: 1600 bytes]
+[slot N-1: 64 bytes]
 ```
 
-The file's total size is `4096 + (slot_count × slot_size)` bytes. Brain maintains a `slot_count_capacity` in the header that may exceed the currently-allocated file size; the difference is a region Brain has reserved (via `fallocate`) for future growth.
+The file's total size is **exactly** `4096 + slot_count_capacity × 64`, and that is an opened-file invariant, not an approximation: `open` stats the file, computes the expected size from the header's `slot_count_capacity`, and refuses the arena with `FileSizeInconsistent` if they differ. The header's capacity therefore never "runs ahead" of the file — growth extends the file with `fallocate` and updates the capacity in the same sequence, and a crash between the two leaves a file the next open refuses rather than silently accepts (§13 under Growth).
 
 ### 2. The header (4096 bytes)
 
@@ -214,203 +215,146 @@ The file's total size is `4096 + (slot_count × slot_size)` bytes. Brain maintai
 | 0 | 4 | magic | ASCII "BARN" (0x42 0x41 0x52 0x4E) |
 | 4 | 4 | format_version | u32, little-endian |
 | 8 | 16 | shard_uuid | UUIDv7 bytes |
-| 24 | 4 | vector_dim | u32 LE (must be 384) |
-| 28 | 4 | slot_size | u32 LE (must be 1600) |
+| 24 | 4 | vector_dim | u32 LE, embedding compatibility dimension (1024) |
+| 28 | 4 | slot_size | u32 LE (must be 64) |
 | 32 | 8 | slot_count_capacity | u64 LE |
 | 40 | 8 | slot_count_in_use | u64 LE (advisory) |
 | 48 | 16 | embedding_model_fp_active | [u8; 16] |
 | 64 | 8 | created_at | u64 LE, unix nanoseconds |
 | 72 | 8 | last_grow_at | u64 LE |
-| 80 | 4 | header_crc32c | u32 LE, computed over bytes [0..76] |
+| 80 | 4 | header_crc32c | u32 LE, computed over bytes [0..80] |
 | 84 | 4012 | reserved | zero |
 
 Endianness is **little-endian** for storage. (The wire protocol uses big-endian; storage uses LE because it matches modern x86_64 and ARM native order.)
 
-The `header_crc32c` is computed over bytes 0–75 (i.e., excluding the CRC field itself and the reserved region). Validating the header on startup catches accidental header corruption before anything depends on the file.
+The `header_crc32c` covers bytes **`[0..80]`** — every field before the CRC itself, and nothing after it. The boundary is 80 and not 76: 76 would split `last_grow_at_unix_nanos`, which spans bytes 72..80, leaving half a field uncovered for no reason. The constant is `HEADER_CRC_COVERAGE_END = 80`.
 
-### 3. The slot (1600 bytes)
+Validating the header at open catches accidental header corruption before anything depends on the file, and the CRC is checked **before** the field-by-field comparisons so a corrupted UUID is not reported as a shard mismatch.
 
-```
-+------+------+------+------+ -+
-|     vector (1536 bytes)    |  |
-|   384 × f32 little-endian  |  |
-|                            |  |
-+----------------------------+  |  1600 bytes total
-|   slot metadata (64 bytes) |  |
-+----------------------------+ -+
-```
+### 3. The slot (64 bytes)
 
-#### 3.1 Vector (1536 bytes)
+The slot is exactly `SlotMeta`, at offset zero, with 64-byte alignment.
 
-384 f32 values, little-endian, contiguous. Element 0 is at byte offset 0 within the slot; element 383 is at byte offset 1532.
+| Offset | Bytes | Field |
+|---|---:|---|
+| 0 | 4 | slot_version, u32 LE |
+| 4 | 4 | flags, u32 LE |
+| 8 | 16 | embedding_model_fp_short (full 16-byte fingerprint) |
+| 24 | 8 | created_at_unix_nanos, u64 LE |
+| 32 | 8 | last_modified_at_unix_ns, u64 LE |
+| 40 | 4 | metadata_crc32c, u32 LE |
+| 44 | 20 | reserved |
 
-The values must be finite and form an L2-normalized vector (norm in `[1.0 - 1e-3, 1.0 + 1e-3]`). Brain validates norms on input and during periodic scrubbing.
-
-#### 3.2 Slot metadata (64 bytes)
-
-Slot metadata is at byte offset 1536–1599 within the slot.
-
-| Offset within metadata | Size | Field | Type |
-|---|---|---|---|
-| 0 | 4 | slot_version | u32 LE |
-| 4 | 4 | flags | u32 LE |
-| 8 | 16 | embedding_model_fp_short | [u8; 16] |
-| 24 | 8 | created_at | u64 LE, unix nanoseconds |
-| 32 | 8 | last_modified_at | u64 LE |
-| 40 | 4 | metadata_crc32c | u32 LE, computed over slot metadata bytes [0..36] and the vector bytes |
-| 44 | 20 | reserved | zero |
-
-The `metadata_crc32c` covers the slot's vector and most of its metadata, so a corruption check spans the whole slot. Computing this CRC on every read would slow the hot path; Brain computes it only during periodic scrubbing or when a recovery suspects a slot.
-
-The flags layout:
-
-| Bit | Meaning |
-|---|---|
-| 0 | Slot occupied (1 = has a memory; 0 = free) |
-| 1 | Tombstoned (1 = forgotten, awaiting reclaim) |
-| 2 | Pending-write (1 = write in progress; transient) |
-| 3 | Hard-forgotten (1 = vector was zeroed; informational) |
-| 4–31 | Reserved (zero) |
-
-The combination `bit 0 = 1, bit 1 = 1` is "active but tombstoned" — the slot still has its vector and metadata, but the memory is no longer queryable. After reclaim, both bits become 0 (slot free) until the next encode flips bit 0 back.
+CRC32C hashes bytes `[0..40]`, excluding the CRC and reserved tail. Every
+slot mutation refreshes it. Slot CRC verification remains test-only.
+Flag bits are OCCUPIED=1, TOMBSTONED=2, PENDING_WRITE=4,
+HARD_FORGOTTEN=8; higher bits are reserved.
 
 ### 4. Cache-line padding consideration
 
-Slot size 1600 is a multiple of 64 (cache line size). Slot offsets `4096 + n × 1600` are also multiples of 64 because 4096 is, and 1600 is. So slots are naturally cache-line-aligned.
-
-Each slot's vector starts at offset 0 of the slot, which is cache-line-aligned. Each slot's metadata starts at offset 1536, also cache-line-aligned (1536 = 24 × 64).
-
-Padding slots to 1664 (26 cache lines) to align with 4 KB page boundaries every 16 slots was considered and rejected:
-
-- Wastes 64 bytes per slot (4% overhead at 1.5 GB scale = 60 MB of padding for 1M slots).
-- Doesn't help TLB utilization meaningfully — the working set during search isn't 16 sequential slots.
-- Adds complexity (slot offset computation becomes more error-prone).
-
-Brain sticks with 1600.
+The slot occupies one 64-byte cache line. Both the header and the stride
+are multiples of 64; neither metadata nor a slot straddles a cache line.
 
 ### 5. Page boundaries and slots
 
-A slot's bytes may straddle a 4 KB page boundary. With slot size 1600:
-
-- Slot 0 starts at offset 4096 (page-aligned).
-- Slot 1 starts at offset 5696 (within the same page).
-- Slot 2 starts at offset 7296 (in the next page; specifically, page 8192 starts within slot 2).
-
-This means a single slot may span two pages. For random access patterns (which ANN search has), this is fine — the page cache loads both pages, and access patterns aren't sequential anyway.
-
-For sequential scans (during recovery, scrubbing), reading slots in order accesses pages in order, which the kernel readahead handles efficiently.
+A 4096-byte page holds 64 slots. The 4096-byte header puts slot zero at a
+page boundary; with a 64-byte stride no slot straddles a 4096-byte page.
 
 ### 6. Vector storage format
 
-Each f32 is 4 bytes, little-endian IEEE 754. NaN, ±Inf, and subnormals are technically representable; Brain validates that vectors contain only finite values.
-
-A normalized 384-dim vector has typical f32 element magnitudes of ~0.05 (since 1/sqrt(384) ≈ 0.051). The full IEEE 754 dynamic range is wildly more than needed; Brain uses f32 for SIMD efficiency, not range.
-
-f16 (half precision) is a future possibility:
-- 2× storage savings (768 bytes per vector instead of 1536).
-- Sufficient precision for cosine similarity at 384 dim.
-- But: poorer SIMD support on x86 (gather/scatter required), and the model itself outputs f32.
-
-f32 is the current choice. f16 is a possible future optimization (tracked in [`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md)).
+There is no vector storage format in an arena slot. The header's
+`vector_dim` remains an embedding-compatibility assertion against
+`brain_core::VECTOR_DIM` (1024), independently of `slot_size=64`.
+The sealed vector representation belongs to the metadata store.
 
 ### 7. Slot ID to offset
 
 ```rust
 fn slot_offset(slot_id: u64) -> usize {
-    HEADER_SIZE as usize + (slot_id as usize) * SLOT_SIZE
+    HEADER_SIZE + (slot_id as usize) * SLOT_SIZE
 }
 
-const HEADER_SIZE: u32 = 4096;
-const SLOT_SIZE: u32 = 1600;
-const VECTOR_DIM: usize = 384;
+const HEADER_SIZE: usize = 4096;
+const SLOT_SIZE: usize = 64;
+const VECTOR_DIM: usize = 1024; // compatibility assertion, not slot geometry
 ```
 
-Slot ID 0 is the first slot at file offset 4096. Slot ID `slot_count - 1` is the last slot at file offset `4096 + (slot_count - 1) × 1600`.
+Slot ID 0 is the first slot at file offset 4096. Slot ID `slot_count - 1` is the last slot at file offset `4096 + (slot_count - 1) × 64`.
 
 ### 8. The MemoryId encodes the slot
 
-A `MemoryId` is 16 bytes laid out as ([02.03 Identifiers](../02_data_model/02_memory.md)):
+`MemoryId` packs a namespace (32 bits), slot index (48 bits), version
+(32 bits), and reserved low 16 bits. The slot identifies an arena position;
+the full ID identifies a redb memory row. Reads resolve the full primary key,
+not an arena vector or a separate arena version lookup.
 
-```
-[shard_id_runtime: 2 bytes]
-[slot_id: 6 bytes]
-[slot_version: 4 bytes]
-[reserved: 4 bytes]
-```
-
-The `slot_id` is 48-bit, allowing up to 2^48 ≈ 281 trillion slots per shard — far beyond any practical limit.
-
-`slot_version` is 32-bit. It increments each time the slot is reclaimed. Saturation at 2^32 retires the slot permanently.
-
-Validation when looking up a memory by its `MemoryId`:
-
-1. Extract `slot_id` and `slot_version`.
-2. Read the slot at `slot_offset(slot_id)`.
-3. Compare the slot's stored `slot_version` (in metadata) to the `MemoryId`'s.
-4. If they match, this is the right memory. If they don't, return `MemoryNotFound`.
+Slot IDs come from the persisted shard-wide reservation cursor and witness.
+The namespace's `SLOT_VERSIONS` tracks the current or retired generation.
+Reclaim records a monotonic version above the departing occupant, in the
+same transaction as row deletion. Exhausted generations stay occupied.
+Arena version is used for stale hard-forget and reclaim guards.
 
 ### 9. The empty-arena case
 
-A freshly-initialized arena (no memories yet) has:
-
-- Header populated with zeros except for the magic, format version, shard UUID, and dimensions.
-- All slots zeroed (their flags bit 0 = 0, indicating free).
-- `slot_count_capacity = 1024` (default initial capacity).
-- File on disk: 4096 + 1024 × 1600 = 1,642,496 bytes ≈ 1.6 MB, sparse if the filesystem supports it.
-
-A newly-allocated slot (the first encode) goes to slot ID 0 (the lowest free slot). Subsequent encodes use slots 1, 2, 3, ... in order, populating the arena densely.
+A fresh arena has a valid header, capacity 1024 and zero slots. Its logical
+length is `4096 + 1024*64 = 69,632` bytes. Zero slots have no initialized
+slot CRC. The first live slot reservation starts at 1 and advances the
+persistent cursor before handing out any indices.
 
 ### 10. Reading slots that haven't been written
 
-A slot in the file's reserved-but-not-written region returns zeros when read. The flags' bit 0 is 0 (free), so Brain correctly identifies it as not occupied. The vector bytes are zero, but Brain never reads vectors from free slots.
-
-This depends on the filesystem honoring the sparse-file convention (or initializing zeroes on allocation, which Brain does explicitly via `fallocate` followed by no writes).
+Fresh file regions read as zero metadata, with OCCUPIED unset. No payload
+can be inferred from an unoccupied slot. Allocation bookkeeping treats
+nonzero versions and PENDING_WRITE as accounted-for positions.
 
 ### 11. Verification on load
 
-At startup, after the file is mmap'd, Brain optionally:
+At startup, after the file is mmap'd, Brain checks the header — not optionally, always, in this order:
 
-1. Reads the header.
-2. Verifies the magic bytes (`"BARN"`).
-3. Verifies the header CRC32C.
-4. Verifies the shard UUID matches the configured shard.
-5. Verifies the format version is supported.
-6. Verifies dim and slot_size match expectations.
+1. The file is at least `HEADER_LEN` bytes (`FileTooSmall`).
+2. The magic bytes are `"BARN"` (`InvalidMagic`).
+3. The header CRC32C over `[0..80]` matches (`HeaderCrcMismatch`). This comes **before** the field comparisons, so corrupted bytes are reported as corruption rather than as a mismatch.
+4. `format_version` is exactly 1 (`UnsupportedFormatVersion`). There is no supported range and no migration path.
+5. `vector_dim` matches `brain_core::VECTOR_DIM` (1024) (`BadVectorDim`).
+6. `slot_size` is exactly 64 (`BadSlotSize`).
+7. `shard_uuid` equals the shard's own (`ShardUuidMismatch`).
+8. The file size equals `4096 + slot_count_capacity × 64` (`FileSizeInconsistent`).
 
-Any mismatch is a startup failure; Brain refuses to operate with a malformed arena.
+Every one of these fails shard spawn. Brain does not operate with a malformed arena, and it does not repair one.
 
-The full slot-level CRC verification is a separate background-job; the startup path is fast and only verifies the header.
+There is **no slot-level verification**, at startup or in the background. The startup path verifies the header and nothing else; §11 under Overview says what that leaves undetected.
 
 ## Growth
 
-The arena starts small and grows over time as the shard's memories accumulate. This section specifies how growth happens — the system calls used, the mmap remapping, and the policies for when to grow.
+The arena grows during **replay**, not during client writes — live ENCODE never materializes a slot, so allocation does not grow the arena (§8 under Overview). This section specifies how growth happens and who triggers it.
 
 ### 1. The growth model
 
-The arena grows in **doubling steps**: each growth doubles the slot capacity. So the sequence of capacities is:
+`grow_to(new_capacity_slots)` sets an absolute capacity; the doubling policy lives in its caller. `ensure_slot_capacity` in the recovery driver, handed a slot index a WAL record names, doubles the current capacity until that index is addressable and then calls `grow_to` once. So the sequence of capacities a shard passes through is:
 
 ```
-1024 → 2048 → 4096 → ... → 1M → 2M → 4M → ... → 268M
+1024 → 2048 → 4096 → ... → 1M → 2M → 4M → ...
 ```
 
-Doubling is the standard choice for amortized-O(1) growth. Linear growth (add a fixed number of slots) would have O(n²) total cost across n growths; doubling is O(n).
+Doubling is amortized-O(1): `O(log n)` grows across a replay run, each one `mremap`. Linear growth would be O(n²) in total.
 
-Initial capacity: 1024 slots (1.6 MB). Maximum capacity: 2^48 slots (effectively unbounded; bounded by the operator's disk).
+Initial capacity: 1024 slots (§6 under Overview). Maximum: bounded by the 48-bit slot index and, long before that, by the operator's disk.
+
+**Growth is a recovery-time concern.** A shard that ever wrote more memories than its initial slot count could not recover without it — which is the whole reason it exists. No client write path can trigger it.
 
 ### 2. The growth procedure
 
-When the slot allocator can't find a free slot:
+`grow_to` is a five-step sequence under `&mut self`:
 
-1. Compute the new capacity: `new_capacity = current_capacity × 2`.
-2. Compute the new file size: `4096 + new_capacity × 1600`.
-3. Extend the file via `fallocate(fd, 0, 0, new_file_size)`.
-4. Re-map: either via `mremap` (Linux) or by `mmap`-ing additional pages.
-5. Update the header's `slot_count_capacity` field.
-6. Sync the header (single 4 KB page) to ensure the new capacity survives a crash.
-7. Add the new slots to the free list.
-8. Continue with the encode that triggered growth.
+1. Return immediately if the capacity is unchanged; return `ShrinkRequested` if it is lower. The arena never shrinks.
+2. Extend the file: `fallocate(fd, 0, 0, 4096 + new_capacity × 64)`.
+3. Resize the mapping: `mremap(base, old_size, new_size, MREMAP_MAYMOVE)`. The returned pointer replaces the old base.
+4. Update the header in the new mapping — `slot_count_capacity`, `last_grow_at_unix_nanos`, then recompute `header_crc32c` — and re-apply the `madvise` hints, which the new region does not inherit on every kernel.
+5. `msync(MS_SYNC)` the header page alone, so the new capacity is durable before any slot in the new region is written (§13).
 
-The growth happens in the writer task. Other readers continue using the existing mmap region; once growth completes, they see the new region on their next read.
+A failure at step 2, 3 or 5 returns `FallocateFailed`, `MremapFailed` or `MsyncFailed` respectively. There is no partial-success state to unwind: the capacity field is only raised after the mapping has already been resized.
+
+Because `grow_to` takes `&mut self`, no reader can hold a slot borrow across it. That is the whole of the concurrency story at this layer (§10).
 
 ### 3. fallocate
 
@@ -424,53 +368,34 @@ The Linux kernel header for fallocate flags is at [`include/uapi/linux/falloc.h`
 
 ### 4. mremap
 
-After extending the file, Brain requires to extend the mmap region.
+After extending the file, Brain resizes the mapping in place:
 
 ```rust
-let new_addr = unsafe {
-    libc::mremap(
-        old_addr,
-        old_size,
-        new_size,
-        libc::MREMAP_MAYMOVE,
-    )
+let raw = unsafe {
+    libc::mremap(self.base.as_ptr(), self.file_size, new_file_size, libc::MREMAP_MAYMOVE)
 };
 ```
 
-`MREMAP_MAYMOVE` lets the kernel relocate the mapping if there's no contiguous space at the old address. Brain handles the relocation by atomically swapping the mmap pointer.
+`MREMAP_MAYMOVE` lets the kernel relocate the mapping if there is no contiguous space at the old address. The returned pointer becomes the new base.
 
-The relocation is a concurrency event:
+`mremap` is also why the arena is hand-rolled `libc` rather than `memmap2`: `memmap2` does not expose `mremap`, so going through it would force the unmap-then-mmap fallback instead of resizing one owned region in place.
 
-- Readers that obtained the old pointer continue using it (still valid until they release it).
-- New reads acquire the new pointer.
-- The old mapping is unmapped after no readers reference it.
+Relocation needs no reader coordination, because there can be no concurrent reader. `grow_to` takes `&mut self` and `slot` takes `&self`, so the borrow checker makes a stale pointer unrepresentable: no borrow into the old mapping can outlive the call that moved it. There is **no `arc-swap` on the arena** and no generation to publish — those exist on the HNSW and Tantivy index handles, which do have concurrent readers.
 
-Coordination uses `arc-swap`: the mmap pointer is wrapped in `Arc<MmapRegion>`, swapped atomically on growth. Readers use `arc-swap`'s load to get the current Arc; growth updates with `store`.
+### 5. There is no re-mmap fallback
 
-See [14. Concurrency](../14_concurrency/00_purpose.md) §arena_remap for the full coordination protocol.
-
-### 5. The fallback: re-mmap
-
-If `mremap` is not available or fails, Brain falls back to:
-
-1. `mmap` a new region at `new_size`.
-2. Copy data... no wait, Brain does not copy. The new mapping points at the same file. The kernel maps the same file pages.
-3. Atomically swap.
-4. `munmap` the old region.
-
-This works because both regions point at the same file; the kernel doesn't duplicate page-cache pages.
+If `mremap` fails, `grow_to` returns `MremapFailed` and the arena keeps its current capacity. Brain does not fall back to mapping a fresh region and swapping. The primary path is the only path, which is what keeps a single owned region as the invariant.
 
 ### 6. When growth fails
 
-`fallocate` can fail with `ENOSPC` (out of disk space) or `EFBIG` (file too large for the filesystem).
+`fallocate` can fail with `ENOSPC` (out of disk space) or `EFBIG` (file too large for the filesystem); `mremap` can fail for want of address space; `msync` can fail on a failing device.
 
 Response:
-- The encode operation that triggered growth fails with `OutOfStorage`.
-- Brain logs the failure with current capacity and disk free-space stats.
-- Brain continues operating with the existing arena.
-- The operator must address the underlying issue (add disk, evict memories, split shards).
+- `grow_to` returns the matching error and the arena keeps its old capacity.
+- Growth happens during replay, so the caller is recovery, and the failure surfaces as `RecoveryError::ArenaGrow` naming the slot index and the LSN. **The shard does not come up.** That is the correct outcome: a shard whose arena cannot hold the replayed data set has an incomplete metadata image and cannot complete recovery.
+- The operator must address the underlying issue — add disk, or move the data directory.
 
-Brain does **not** automatically delete or evict to make room. Eviction happens only via the consolidation worker on its own schedule, not as a response to growth failure.
+Brain does **not** delete anything to make room, and there is nothing it could delete. **Eviction does not exist.** There is no eviction mechanism anywhere in the engine: no worker evicts, the consolidation worker never tombstones a source, and salience decay clamps at `SALIENCE_FLOOR = 0.05` and erases nothing. A memory leaves a shard exactly one way: an explicit `forget`, which tombstones the row, after which slot reclamation removes it once the grace window has passed and **retires** its slot index (§10 under Overview).
 
 ### 7. Write amplification
 
@@ -480,61 +405,45 @@ So growth itself has minimal write cost (some metadata in the filesystem). The c
 
 For NVMe SSDs, this is a non-issue. For older storage with significant block-allocation overhead, the cost is bounded.
 
-### 8. Shrinking?
+### 8. Shrinking
 
-The arena does not shrink. Slots that become free (after FORGET + reclaim) are reused, not returned to the OS.
-
-Why no shrinking:
-- The mmap region's address range can't be partially unmapped without disrupting the file's logical layout.
-- Slot IDs are monotonic; "shrinking" would require reorganizing live slots, breaking MemoryId stability.
-- The cost of unused slots is small (1600 bytes each, on cheap storage).
-
-A shrinking operation would be a tool-level offline procedure: snapshot, copy live slots to a new compact arena, atomically swap. Useful but not currently implemented.
+The arena never shrinks in place; `grow_to` refuses a lower capacity.
+Retired indices leave metadata positions in the file, costing 64 bytes
+each. Compaction must not renumber `MemoryId` slots. Removing the file and
+running ordinary checkpoint-skipping replay is not a supported compaction
+procedure.
 
 ### 9. Pre-allocation
 
-Operators expecting a known shard size can pre-allocate via configuration:
+There is **no pre-allocation knob**. `[shard.<shard_uuid>]` is not a config section and `initial_arena_slots` is not a key; writing either is a boot failure, because the config is `deny_unknown_fields`.
 
-```
-[shard.<shard_uuid>]
-initial_arena_slots = 1000000
-```
+`[shard] arena_capacity_bytes` is a real key and does **not** size the arena. It is parsed, validated, reported as a `brain_build_info` label and exposed as the `brain_arena_capacity_bytes` gauge's sibling — and never reaches `ArenaFile::open`. Every shard opens at `DEFAULT_INITIAL_CAPACITY_SLOTS = 1024` and grows during replay.
 
-At startup, Brain sizes the arena to 1M slots (1.6 GB) immediately. This avoids growth events during the first ~1M encodes.
-
-Pre-allocation is an optimization, not a requirement. Default is the doubling sequence starting at 1024.
+That costs nothing worth a knob: growth happens only during replay, where the doubling sequence reaches any size in `O(log n)` `mremap` calls, and no client write ever waits on one.
 
 ### 10. Growth concurrency
 
-A grow event holds the per-shard writer lock briefly:
+There is no lock. `grow_to` takes `&mut self` on the `ArenaFile`, and the shard holds the arena in an `Rc<RefCell<ArenaFile>>` on its own single-threaded executor — so exclusivity is the `RefCell`'s borrow, taken and dropped around a synchronous call with no `.await` inside it.
 
-1. Lock acquired (shared with all writes).
-2. Compute new size, call `fallocate`.
-3. Call `mremap` and atomic-swap the pointer.
-4. Update header's `slot_count_capacity` (one cache-line write to mmap'd region).
-5. Lock released.
+Growth happens during replay, before the shard accepts requests, so in practice there is nothing to exclude it from. The `&mut self` signature is what makes the stale-pointer class of bug unrepresentable (§4) rather than what serializes against concurrent writers.
 
-Total wall time: typically < 1 ms on NVMe. The lock is held for the duration; readers continue without contention; new writes wait briefly.
+Wall time is `fallocate` plus `mremap` plus one 4 KB `msync`. On a large arena `fallocate` dominates, and on an extent-based filesystem it allocates extents without zeroing them.
 
-For very large arenas (10 GB → 20 GB grow), `fallocate` may take longer; typically still under 50 ms but operator-visible.
+### 11. Very large shards
 
-### 11. The scheme for very large shards
+Mapping a 100 GB arena is fine on 64-bit Linux; the question is whether a shard that size makes operational sense. Costs that grow with it:
 
-Some operators may want shards larger than the 16 GB-class arena (say, 100 GB). At slot size 1600, this is 64M slots. Mapping a 100 GB region is fine on modern Linux (64-bit address space, ample RAM); the question is whether it makes operational sense.
+- TLB pressure, with no huge pages available to relieve it — THP does not back a file-backed mapping (§7 under Overview).
+- Recovery time, since replay is what fills the arena.
+- Snapshot size, since the bundle copies `arena.bin`.
 
-The recommendation is to keep individual shards at ≤ 32 GB arenas (≈ 20M memories). Beyond that:
-
-- TLB pressure increases (no huge pages for file-backed mmaps on regular FS).
-- Recovery times grow.
-- Backup sizes become unwieldy.
-
-If a deployment needs more, add more shards (the cluster-level horizontal split) rather than growing individual shards.
+If a deployment needs more capacity, add shards. That is a **single-node** split — more Glommio executors on more cores of the same machine. Brain is a server; there is no clustering, no replication and no cross-node sharding, and none is planned ([01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md)).
 
 ### 12. Fragmentation
 
-Slot reuse means the arena's logical layout becomes "swiss cheese" over time — interleaved live and free slots. This is fine for random-access ANN search; it doesn't affect correctness or performance meaningfully.
+Because indexes are retired rather than recycled, the arena does not become "swiss cheese" through reuse: it fills densely in index order, and a reclaimed index leaves a permanent hole that nothing fills.
 
-For sequential scans (recovery, scrubbing), Brain handles free slots in stride; no cost beyond the time to look at the flag.
+Holes cost the boot scan one flag read each. The scan walks every index up to capacity regardless, so a shard that has forgotten heavily pays the same scan as one that has not — a little wasted page-cache residency and nothing else.
 
 ### 13. Header sync on growth
 
@@ -552,9 +461,11 @@ unsafe {
 }
 ```
 
-`MS_SYNC` blocks until the page is durably written. This is the only fsync the arena performs in the hot path; other arena writes are asynchronous (the WAL is the durability mechanism).
+`MS_SYNC` blocks until the page is durably written. It is the arena's **only** sync outside the checkpoint's `msync_all`; slot writes are left to the kernel's writeback, because the WAL is the durability mechanism.
 
-If the crash happens before the header sync completes, recovery sees the old capacity. The newly-allocated file region is lost (the file is truncated back to the old size during recovery). Brain logs this as a recoverable inconsistency; no data is lost because no slots in the new region were actually populated yet.
+The ordering matters: the capacity is made durable *before* any slot in the new region is written. A crash the other way round — slots durable, capacity not — would leave a file whose header describes a smaller arena than it contains.
+
+What a crash between `fallocate` and the header `msync` actually leaves is a file **larger** than its header's capacity describes. The next open does not truncate it and does not log an inconsistency: the file-size check refuses the arena with `FileSizeInconsistent`, and the shard fails to spawn. No data is lost — nothing in the new region was written — but the operator has to truncate the file to `4096 + capacity × 64` by hand before the shard will come up. There is no automatic repair for this case.
 
 ---
 

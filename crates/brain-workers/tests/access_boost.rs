@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Access-boost worker integration tests.
 //!
 //! Guards the recall-to-salience feedback loop: RECALL records each
@@ -8,17 +7,16 @@
 //! per-cycle caps, requeue-on-undersized-batch, and the missing-memory
 //! skip. The Glommio executor is required because OpsContext is `!Send`.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{AccessBuffer, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{AccessBuffer, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_workers::{
     boosted_salience, AccessBoostWorker, Worker, WorkerConfig, WorkerContext, WorkerKind,
     WorkerScheduler, DEFAULT_BOOST_FACTOR, MAX_SALIENCE,
@@ -32,11 +30,14 @@ use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -44,27 +45,23 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture_with_buffer(buffer: Arc<AccessBuffer>) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor)
         .with_access_buffer(buffer);
     Fixture {
-        ctx: Arc::new(ctx),
+        ctx: Rc::new(ctx),
         metadata,
         _tempdir: tempdir,
     }
@@ -99,6 +96,8 @@ fn seed_memory(metadata: &SharedMetadataDb, slot: u64, salience: f32) -> MemoryI
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             salience,
@@ -119,7 +118,7 @@ fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata
 
 async fn run_cycle(
     worker: &AccessBoostWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -308,15 +307,29 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         // actually produce vectors.
         struct MockDispatcher;
         impl Dispatcher for MockDispatcher {
-            fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                let mut v = [0.0f32; VECTOR_DIM];
-                for (i, b) in text.as_bytes().iter().enumerate() {
-                    v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
-                }
-                Ok(v)
+            fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    let mut v = [0.0f32; VECTOR_DIM];
+                    for (i, b) in text.as_bytes().iter().enumerate() {
+                        v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
+                    }
+                    Ok(v)
+                })
             }
-            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                texts.iter().map(|t| self.embed(t)).collect()
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for t in texts {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]
@@ -324,23 +337,17 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let db_path = tempdir.path().join("metadata.redb");
-        let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let fx = brain_workers::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
         );
-        let mut ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
+        let metadata = fx.tenant.clone();
+        let mut ctx = brain_ops::test_support::ops_context_for_tests(fx.executor, tempdir.path());
 
         // Encode two memories.
-        let encode_req = |rid: [u8; 16], text: &str| EncodeRequest {
+        let encode_req = |text: &str| EncodeRequest {
             text: text.into(),
             session_id: 1,
-            request_id: rid,
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -348,15 +355,15 @@ fn recall_fills_buffer_then_boost_worker_applies() {
             allow_duplicates: false,
         };
         let _ = dispatch(
-            RequestBody::Encode(encode_req([1; 16], "alpha")),
-            brain_ops::RequestCaller::for_tests(),
+            RequestBody::Encode(encode_req("alpha")),
+            brain_ops::RequestCaller::for_tests().with_operation_key([1; 16]),
             &ctx,
         )
         .await
         .unwrap();
         let _ = dispatch(
-            RequestBody::Encode(encode_req([2; 16], "beta")),
-            brain_ops::RequestCaller::for_tests(),
+            RequestBody::Encode(encode_req("beta")),
+            brain_ops::RequestCaller::for_tests().with_operation_key([2; 16]),
             &ctx,
         )
         .await
@@ -371,9 +378,9 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         // Populate the lexical lane from redb so recall sees a fully-indexed
         // corpus, the way a production shard does — without it the read path's
         // structural abstention drops the unanchored semantic-only hit.
-        ctx.lexical_retriever =
-            brain_ops::test_support::reindex_memory_lexical_for_tests(tempdir.path(), &metadata);
-        let ctx = Arc::new(ctx);
+        let lexical = brain_ops::test_support::reindex_memory_lexical_for_tests(&ctx);
+        ctx.lexical_retriever = lexical;
+        let ctx = Rc::new(ctx);
 
         // RECALL fills the buffer.
         let recall = RecallRequest {
@@ -391,9 +398,11 @@ fn recall_fills_buffer_then_boost_worker_applies() {
             include_edges: false,
             include_graph: false,
             include_text: false,
-            request_id: None,
             txn_id: None,
             act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
         };
         let outcome = dispatch(
             RequestBody::Recall(recall),
@@ -422,7 +431,7 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         let mut sched = WorkerScheduler::new();
         sched
             .register(
-                Arc::new(AccessBoostWorker::new().with_config(WorkerConfig {
+                Rc::new(AccessBoostWorker::new().with_config(WorkerConfig {
                     enabled: true,
                     interval: Duration::from_millis(20),
                     batch_size: 100,

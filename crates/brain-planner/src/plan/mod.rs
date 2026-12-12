@@ -29,10 +29,10 @@ pub use recall::{
     ResponseStep, ShardSearchStep, TextFetchStep,
 };
 
-/// The planner's output. One variant per cognitive operation.
-///
-/// Admin / Txn / Subscribe plans are deferred (they don't fit the
-/// cognitive-operation shape and their lifecycles differ).
+/// The planner's output. One variant per cognitive operation, and the
+/// cognitive operations are the whole of what the planner covers:
+/// admin, transaction and subscription ops are dispatched without a
+/// plan, so no variant exists for them.
 #[derive(Debug, Clone)]
 pub enum ExecutionPlan {
     Encode(EncodePlan),

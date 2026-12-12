@@ -1,54 +1,50 @@
 //! Idempotency cache helpers for the LLM extractor tier.
 //!
-//! Wraps the substrate's [`LlmCacheDb`] with the `(input_hash,
-//! extractor_id, extractor_version, model_id_hash, credential_scope)`
-//! keying so two extractor versions can co-exist on the same memory and the
-//! sweeper can drop entries by extractor when a schema is migrated.
+//! Wraps the sealed, scoped cache in [`brain_metadata::LlmCacheDb`]. An entry
+//! is keyed by the memory's `(namespace, space, subject, row)` and a keyed
+//! digest of the request, with `(extractor_id, extractor_version, model_id)`
+//! trailing, so two extractor versions can co-exist on the same memory and
+//! the sweeper can drop entries by expiry. The value is sealed under the
+//! memory's subject data key: erasing the subject destroys the key that opens
+//! an entry and the key that addresses it.
 //!
-//! `credential_scope` is which credential paid for the row. Under BYOK a
-//! completion bought with one tenant's provider key must not be served to
-//! another tenant, so it is part of the key rather than a filter applied
-//! afterwards. A single-key deployment passes `CredentialScope::HOUSE` for
-//! every namespace and shares rows exactly as it did before.
+//! The namespace leads the key, so one tenant's paid completion is never
+//! another's row. That is what the credential scope used to be part of the
+//! key for, and it needs no component of its own here.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_metadata::llm_cache::{LlmResponse as CachedResponse, LLM_RESPONSES_TABLE};
-use brain_metadata::LlmCacheDb;
+use brain_metadata::{
+    llm_cache_get, llm_cache_put, CacheRead, LlmCacheDb, LlmCacheKeying, LlmCacheRequest,
+    SubjectDataKeys,
+};
 use parking_lot::Mutex;
 
-pub(super) fn cache_get(
+pub fn cache_get(
     cache: &Arc<Mutex<LlmCacheDb>>,
-    input_hash: [u8; 32],
-    extractor_id: u32,
-    extractor_version: u32,
-    model_id_hash: u64,
-    credential_scope: u64,
-) -> Option<CachedResponse> {
+    keys: &dyn SubjectDataKeys,
+    keying: &LlmCacheKeying,
+    req: &LlmCacheRequest<'_>,
+) -> CacheRead {
     let db = cache.lock();
-    let rtxn = db.read_txn().ok()?;
-    let t = rtxn.open_table(LLM_RESPONSES_TABLE).ok()?;
-    let key = (
-        input_hash,
-        extractor_id,
-        extractor_version,
-        model_id_hash,
-        credential_scope,
-    );
-    let row = t.get(&key).ok().flatten()?;
-    Some(row.value())
+    match db.read_txn() {
+        Ok(rtxn) => llm_cache_get(&rtxn, Some(keys), keying, req),
+        // An unreadable cache is a cold one: the caller re-derives.
+        Err(_) => CacheRead::Miss,
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cache_put(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors llm_cache_put, whose parameters are the cache entry itself"
+)]
+pub fn cache_put(
     cache: &Arc<Mutex<LlmCacheDb>>,
-    input_hash: [u8; 32],
-    extractor_id: u32,
-    extractor_version: u32,
-    model_id_hash: u64,
-    credential_scope: u64,
-    response_blob: Vec<u8>,
+    keys: &dyn SubjectDataKeys,
+    keying: &LlmCacheKeying,
+    req: &LlmCacheRequest<'_>,
+    response_blob: &[u8],
     token_count: u32,
     now_nanos: u64,
     ttl: Duration,
@@ -57,42 +53,17 @@ pub(super) fn cache_put(
     let wtxn = db
         .write_txn()
         .map_err(|e| format!("cache write_txn: {e}"))?;
-    let key = (
-        input_hash,
-        extractor_id,
-        extractor_version,
-        model_id_hash,
-        credential_scope,
-    );
-    let expires_at_nanos = now_nanos.saturating_add(ttl.as_nanos() as u64);
-    let value = CachedResponse::new(
+    llm_cache_put(
+        &wtxn,
+        Some(keys),
+        keying,
+        req,
         response_blob,
-        now_nanos,
-        expires_at_nanos,
         token_count,
-        model_id_hash,
-    );
-    {
-        let mut tbl = wtxn
-            .open_table(LLM_RESPONSES_TABLE)
-            .map_err(|e| format!("cache open_table: {e}"))?;
-        tbl.insert(&key, &value)
-            .map_err(|e| format!("cache insert: {e}"))?;
-    }
-    // Index entry for the periodic sweep worker. The TTL table is keyed by
-    // (expiry_unix_secs, input_hash) so the sweeper can range-scan
-    // `expiry <= now` cheaply. Without this insert the main table would
-    // grow unbounded — the sweeper has no other way to find expired rows.
-    {
-        let expiry_secs = expires_at_nanos / 1_000_000_000;
-        let ttl_key: brain_metadata::llm_cache::LlmTtlKey = (expiry_secs, input_hash);
-        let mut ttl_tbl = wtxn
-            .open_table(brain_metadata::llm_cache::LLM_RESPONSE_TTL_TABLE)
-            .map_err(|e| format!("cache ttl open_table: {e}"))?;
-        ttl_tbl
-            .insert(&ttl_key, &())
-            .map_err(|e| format!("cache ttl insert: {e}"))?;
-    }
+        now_nanos,
+        ttl,
+    )
+    .map_err(|e| format!("cache put: {e}"))?;
     wtxn.commit().map_err(|e| format!("cache commit: {e}"))?;
     Ok(())
 }

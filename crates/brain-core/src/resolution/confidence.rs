@@ -6,12 +6,13 @@
 //! confidence(S, now) = 1 - Π (1 - c_i · decay(age_i, kind))
 //! ```
 //!
-//! Pure function — no I/O, no async, no state. Called by
-//! `brain-metadata::statement_ops::statement_create` (and supersede)
-//! when inline evidence carries per-entry metadata
-//! (`confidence_milli > 0`). Wire callers without per-evidence
-//! metadata keep their caller-supplied statement-level confidence
-//! until the `STATEMENT_ADD_EVIDENCE` op lands.
+//! Pure function — no I/O, no async, no state. Three callers, each gated
+//! on evidence that carries per-entry metadata (`confidence_milli > 0`):
+//! `brain-metadata`'s statement create and supersede paths, its FORGET
+//! evidence cascade, and `brain-workers`' confidence sweep. Evidence
+//! without per-entry metadata keeps the caller-supplied statement-level
+//! confidence — the wire form drops the per-entry field, so wire callers
+//! never reach this function.
 
 use crate::nodes::{kinds::StatementKind, statement::EvidenceEntry};
 
@@ -20,12 +21,18 @@ use crate::nodes::{kinds::StatementKind, statement::EvidenceEntry};
 // ---------------------------------------------------------------------------
 
 /// Knobs for the per-kind decay used by [`aggregate_confidence`].
-/// Defaults from.
+///
+/// Both time constants are characteristic times (tau), not half-lives:
+/// evidence decays to `1/e ≈ 0.368` of its weight after one of them, not
+/// to `0.5`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfidenceConfig {
-    /// Fact half-life. Default 365 days (`31_536_000` s).
+    /// Decay tau for Fact, Attribute, Relation, Directive and Custom
+    /// evidence. Default 365 days (`31_536_000` s).
     pub fact_half_life_seconds: u64,
-    /// Preference half-life. Default 60 days (`5_184_000` s).
+    /// Decay tau for Preference evidence. Default 60 days
+    /// (`5_184_000` s), so Preference evidence decays about six times
+    /// faster than Fact evidence.
     pub pref_half_life_seconds: u64,
     /// When `true`, Event evidence does not decay.
     pub event_decay_disabled: bool,
@@ -91,11 +98,11 @@ pub fn decay_for(kind: StatementKind, age_secs: f32, config: &ConfidenceConfig) 
     match kind {
         StatementKind::Event if config.event_decay_disabled => 1.0,
         StatementKind::Event => exp_decay(age_secs, config.fact_half_life_seconds),
-        // Preferences are the slowest to decay — a stated like/dislike stays
-        // true far longer than an episodic fact.
+        // Preference evidence decays on the shorter tau, so it loses weight
+        // faster than every other kind.
         StatementKind::Preference => exp_decay(age_secs, config.pref_half_life_seconds),
         // Everything else (Fact, Attribute, Relation, Directive, and
-        // user-declared Custom kinds) decays on the fact half-life.
+        // user-declared Custom kinds) decays on the fact tau.
         StatementKind::Fact
         | StatementKind::Attribute
         | StatementKind::Relation
@@ -104,19 +111,15 @@ pub fn decay_for(kind: StatementKind, age_secs: f32, config: &ConfidenceConfig) 
     }
 }
 
-/// `exp(-age / half_life)` — the half-life is the time at which the
-/// decay output equals `0.5`.
+/// `exp(-age / tau)`. The parameter is a characteristic time, not a
+/// half-life: the output is `1/e ≈ 0.368` at `age == tau`, and reaches
+/// `0.5` at `ln(2) · tau`. A tau of zero decays immediately (`0.0`).
 #[must_use]
 fn exp_decay(age_secs: f32, half_life_seconds: u64) -> f32 {
     if half_life_seconds == 0 {
         // Guard against div-by-zero — treat as immediate decay.
         return 0.0;
     }
-    // `exp(-age / half_life)` does NOT yield 0.5 at age = half_life;
-    // that needs `exp(-ln(2) * age / half_life)`.1 uses the
-    // `exp(-age / half_life)` form, which gives `1/e ≈ 0.368` at one
-    // half-life (more like a "characteristic time" than a half-life).
-    // We follow the spec verbatim; tests verify the published numbers.
     (-age_secs / half_life_seconds as f32).exp()
 }
 
@@ -137,6 +140,7 @@ mod tests {
     fn evi(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
         EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            crate::SourceGroup::from_group_id(1),
             confidence,
             timestamp_unix_nanos,
             ExtractorId::from(0),
@@ -242,6 +246,7 @@ mod proptests {
         (0.0f32..=1.0f32, 0u64..2_000_000_000_000_000_000u64).prop_map(|(c, ts)| {
             EvidenceEntry::from_parts(
                 MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                crate::SourceGroup::from_group_id(1),
                 c,
                 ts,
                 ExtractorId::from(0),
@@ -252,6 +257,7 @@ mod proptests {
     fn evi_at(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
         EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            crate::SourceGroup::from_group_id(1),
             confidence,
             timestamp_unix_nanos,
             ExtractorId::from(0),

@@ -86,8 +86,7 @@ pub struct SessionMetadata {
     pub last_active_unix_nanos: u64,
     /// Optional caller-supplied display title.
     pub title: Option<String>,
-    /// Denormalized live memory count; display-only, reconciled by the
-    /// counter-reconcile maintenance worker.
+    /// Denormalized live memory count, saturated at `u32::MAX`.
     pub memory_count: u32,
 }
 
@@ -139,7 +138,7 @@ impl redb::Value for SessionMetadata {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use redb::{Database, ReadableDatabase};
+    use redb::{Database, ReadableDatabase, ReadableTable};
 
     fn fresh_db(dir: &tempfile::TempDir) -> Database {
         Database::create(dir.path().join("test.redb")).expect("create redb")

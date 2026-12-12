@@ -12,6 +12,7 @@
 //! parsed.
 
 use crate::envelope::request::{WireSessionId, WireUuid};
+use crate::ActAs;
 
 // ---------------------------------------------------------------------------
 // Shared wire-domain types — used by the query request body.
@@ -61,7 +62,7 @@ pub struct FusionConfigWire {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueryRequest {
     pub text: String,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub entity_anchor: Option<WireUuid>,
     /// StatementKind bytes (0=Fact / 1=Preference / 2=Event).
     pub kind_filter: Vec<u8>,
@@ -88,8 +89,6 @@ pub struct QueryRequest {
     pub limit: u32,
     pub retrievers: RetrieverSelectionWire,
     pub fusion_config: Option<FusionConfigWire>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +98,14 @@ pub struct QueryRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueryExplainRequest {
     pub query: QueryRequest,
+    /// Effective identity this explain runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    /// Planning runs against the effective identity's data, so an explain
+    /// reflects what that tenant's query would actually do.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +115,14 @@ pub struct QueryExplainRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueryTraceRequest {
     pub query: QueryRequest,
+    /// Effective identity this trace runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    /// The trace runs against the effective identity's data, so its timings
+    /// and candidate counts are that tenant's.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 #[cfg(test)]
@@ -118,8 +133,8 @@ mod tests_req {
     where
         T: serde::Serialize + serde::de::DeserializeOwned + Clone,
     {
-        let bytes = crate::codec::cbor::to_cbor_bytes(value);
-        crate::codec::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
+        let bytes = crate::cbor::to_cbor_bytes(value);
+        crate::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
     }
 
     #[test]
@@ -166,8 +181,8 @@ mod tests_resp {
     where
         T: serde::Serialize + serde::de::DeserializeOwned + Clone,
     {
-        let bytes = crate::codec::cbor::to_cbor_bytes(value);
-        crate::codec::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
+        let bytes = crate::cbor::to_cbor_bytes(value);
+        crate::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
     }
 
     #[test]

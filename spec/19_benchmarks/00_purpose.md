@@ -1,6 +1,8 @@
 # 19. Benchmarks + Acceptance Criteria
 
-> **TL;DR.** The acceptance gate for v1.0. Seven gates — correctness, latency (p99 within targets at 1M memories), throughput, recall (>95% at default ef_search), durability (zero data loss in chaos tests), resource budgets, operational readiness — all must pass. Benchmarks use a realistic 70/25/5 workload mix on reference hardware (16-core x86_64, 64 GB RAM, NVMe SSD) at 100K/1M/10M memory scales, with cold-start and warm-up phases. Brain publishes honest numbers including comparison points against Pinecone, Weaviate, Milvus, and pgvector.
+> **TL;DR.** The acceptance criteria for v1.0. **Every number in this chapter is a target or an acceptance criterion, never a measurement.** No latency percentile anywhere in it has been measured on any path — there is no measured p99 for any Brain operation — and no throughput, resource or recall figure below is an observed result unless the text says so in those words. The v1.0 lock gate is [`06_complete_acceptance.md`](06_complete_acceptance.md), which locks on the **functional** and **operational** criteria and holds the performance criteria advisory. The intended measurement shape is a 70/25/5 workload mix on reference hardware (16-core x86_64, 64 GB RAM, NVMe SSD) at 100K/1M/10M memory scales with cold-start and warm-up phases; the harness that would produce it on that hardware does not ship.
+
+> **Reading rule.** A target states what Brain must achieve when someone measures it. Quoting one as a measured, customer-facing number is a misreading this chapter has suffered repeatedly, so each table restates the qualifier at its own head rather than relying on an intro paragraph.
 
 ## Status
 
@@ -49,9 +51,7 @@ This spec sets concrete targets so claims can be checked.
 
 ## 3. The "v1 scope"
 
-This document specifies criteria for v1. Future major versions (clustered, replicated) will have their own.
-
-v1 is single-node. The targets reflect what's achievable on a single machine with reasonable hardware.
+Brain is a single-node server. Clustering and replication are **not shipped and not planned**, so every criterion here is stated for one machine, and there is no second set of criteria waiting on a distributed mode.
 
 ## 4. The reference hardware
 
@@ -78,11 +78,17 @@ This matches typical AI agent workloads.
 
 Memories:
 - Average text size: 1 KB (typical for a chat exchange or knowledge bullet).
-- Vector dimension: 1536 (OpenAI text-embedding-3-large).
+- Vector dimension: **1024** lanes, L2-normalised — `brain_core::VECTOR_DIM` (`crates/brain-core/src/lib.rs:24`). The engine stores one width and refuses any other where it enters, so the dimension is a property of the build and not a benchmark choice. The model is the configured endpoint's; what the endpoint is asked for is this width.
+- Text length: no cap applies on this side. How a text divides into tokens is the endpoint's business, and a text past the endpoint's own limit is refused by it rather than truncated here, so a 1 KB average sits well inside any endpoint's limit.
 - Salience: distributed [0.1, 1.0].
 - Edges: average 5 per memory, distributed (some have 0, some 50).
 
-This matches realistic data.
+Dimension affects sealed redb payload size and HNSW vector residency: 1024
+f32 lanes use 4096 plaintext bytes before sealing. Arena slots remain exactly
+64 metadata bytes regardless of vector width or text length; include its
+4096-byte header when reporting file size.
+
+**Brain embeds server-side, through one configured endpoint.** It does not take vectors from the client on the default path, so a benchmark's write latency includes an HTTP round trip it does not control and its write throughput is bounded by that endpoint's rate limit as much as by the engine. A benchmark that wants to measure the engine rather than the endpoint supplies its own `Dispatcher`, as the harnesses do; a benchmark that reports end-to-end write latency must say which endpoint it measured.
 
 ## 7. The dataset sizes
 
@@ -104,71 +110,62 @@ Cold-start results are reported separately if relevant.
 
 ## 9. The "regression catching"
 
-Benchmarks run on every release candidate:
+The intended practice, run by hand against a release candidate — no automation enforces it:
 
-- Compare to previous release.
-- If any p99 latency rises > 20%: investigate.
-- If any throughput drops > 10%: investigate.
+- Compare to the previous release on the same machine.
+- A p99 latency rise above 20% is worth investigating.
+- A throughput drop above 10% is worth investigating.
 
-Catches regressions before users see them.
+What ships instead is narrower: two Criterion benches, `relation_traverse` and `lexical_retrieve`, dispatched manually and read by an operator against a machine-local baseline. Neither asserts a bound. See [`04_benchmark_methodology.md`](04_benchmark_methodology.md) §17.
 
 ## 10. The "first principles" justification
 
-Where targets seem aggressive:
+Where the targets look aggressive, each is reasoned from a device or model property rather than picked:
 
-- p99 latency 25 ms for RECALL: reasonable given embedder + HNSW search profiles.
-- Throughput 10K ops/s/shard: matches NVMe SSD random read rates (~50K IOPS).
-- HNSW recall > 95%: standard HNSW performance.
+- p99 latency 25 ms for RECALL: within reach of the embedder forward pass plus an HNSW search.
+- Throughput 10K ops/s/shard: the order of NVMe random-read rates (~50K IOPS).
+- HNSW recall > 95%: ordinary HNSW behaviour at the shipped parameters.
 
-These aren't arbitrary; they're achievable with good engineering.
+These are the reasons the targets are plausible. None of the three has been measured on reference hardware.
 
 ## 11. The "publish honest numbers" principle
 
-Brain's benchmark results will be published with:
-- The hardware used.
-- The workload generator.
-- The dataset.
-- The full configuration.
+Any published benchmark result must carry the hardware used, the workload generator, the dataset and the full configuration, so a reader can reproduce it. A figure published without them is a figure nobody can check.
 
-Anyone can reproduce. No surprises.
+The corollary binds this chapter: **nothing here may be republished as a measured number.** These are the criteria a measurement would be judged against. There is no measured result set to publish.
 
 ## 12. The "comparison to alternatives"
 
-Brain's benchmarks include comparison points:
+**Not shipped.** There is no comparative benchmark against Pinecone, Weaviate, Milvus, pgvector or any other system — no harness, no dataset, no recorded result. A comparison would need a workload generator driving each system's own API over the same corpus, which does not exist in this repo.
 
-- Pinecone (cloud vector DB).
-- Weaviate, Milvus.
-- pgvector (Postgres extension).
-
-Brain shows how it compares: where it's faster, where it's competitive, where the alternatives are better.
-
-Brain isn't always best; the comparison is transparent about where.
+Stated as a design goal: if a comparison is published, it reports where Brain is faster, where it is competitive and where the alternative is better, under the disclosure rules of §11.
 
 ## 13. The acceptance "gates"
 
-For v1 release:
+[`06_complete_acceptance.md`](06_complete_acceptance.md) is the v1.0 gate and is authoritative on which of these block a release. It splits them:
 
 ```
-GATE 1: Correctness — all unit and integration tests pass.
-GATE 2: Latency — p99 within targets at 1M memories.
-GATE 3: Throughput — minimum throughput met at 1M memories.
-GATE 4: Recall — > 95% recall at default settings.
-GATE 5: Durability — no data loss in chaos tests.
-GATE 6: Resource — within budgets.
-GATE 7: Operational — runbooks exercised; metrics complete.
+LOCK GATES (hardware-independent, run in CI on any box):
+  Correctness   — the workspace test sweep plus doctests pass.
+  Durability    — no data loss for committed writes under the crash tests.
+  Operational   — shutdown, recovery, rebuild, backfill, metrics, audit.
+
+ADVISORY (reference hardware; measured post-lock, never a blocker):
+  Latency       — per-operation percentile targets at 1M memories.
+  Throughput    — per-shard sustained targets at 1M memories.
+  Recall        — recall@K targets at default parameters.
+  Resource      — CPU / RAM / disk budgets.
 ```
 
-All gates must pass for release.
+A miss on an advisory criterion is a tuning follow-up. The reason is stated in §06: a gate nobody can reproduce is not a gate, and several of the performance figures are per-core model-inference costs that move with ISA and clock.
 
 ## 14. The "known limitations" disclosure
 
-Brain v1 doesn't claim:
+Brain v1 does not claim:
 - Sub-millisecond p99 latency.
-- 100K+ ops/s/shard throughput.
+- 100K+ ops/s/shard throughput for a text ENCODE. That path pays one embedder forward pass per request, so its per-shard ceiling is a per-core model-inference rate.
 - Cross-shard transactions.
-- Distributed deployment (future versions).
-
-These are known limitations. They're documented for transparency.
+- Clustering, replication or failover. **Not shipped, and not planned** — Brain is a single-node server, and there is no embedded mode either.
 
 ## 15. The "test, then deploy"
 
@@ -194,11 +191,11 @@ Production should match benchmark performance, modulo workload differences.
 
 V1 is:
 - Single-node.
-- The 5 cognitive primitives.
+- The five cognitive primitives — `ENCODE`, `RECALL`, `PLAN`, `REASON`, `FORGET`.
 - All documented features.
-- Meets all MUST criteria.
+- The functional and operational lock gates of [`06_complete_acceptance.md`](06_complete_acceptance.md), passing.
 
-Anything beyond is v1.x or a future major version.
+Anything beyond is v1.x.
 
 ---
 

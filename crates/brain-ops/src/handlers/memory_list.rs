@@ -19,30 +19,58 @@
 //! O(N) full scan.
 
 use brain_metadata::tables::memory::{
-    memory_timeline_page, MemoryMetadata, MemoryTimelineFilter, SPACE_TIMELINE_KEY_LEN,
+    memory_timeline_page, space_timeline_prefix_space, MemoryMetadata, MemoryTimelineFilter,
+    SPACE_TIMELINE_KEY_LEN,
 };
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::RowScope;
 use brain_protocol::{
     MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
     MemoryListSortWire, MemoryListTimeAxisWire,
 };
+use redb::ReadableTable;
 
-use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::cursor::PageBudget;
+use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
 
-/// Cursor wire format version. A mismatch means the client echoed a
-/// cursor minted by an incompatible server build → treat as stale.
-const CURSOR_VERSION: u8 = 1;
+/// Cursor wire format version. Any other value is a malformed cursor.
+const CURSOR_VERSION: u8 = 2;
 
+/// Bytes of the cursor the integrity tag covers:
 /// `[version(1)][sort(1)][dir(1)][filter_sig(8)][timeline_key(52)]`.
-const CURSOR_LEN: usize = 1 + 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
+/// The timeline key begins with the owning `(namespace, space)`.
+const CURSOR_BODY_LEN: usize = 1 + 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
+
+/// Length of the integrity tag that closes the cursor.
+const CURSOR_TAG_LEN: usize = 16;
+
+/// `[body(63)][tag(16)]`.
+const CURSOR_LEN: usize = CURSOR_BODY_LEN + CURSOR_TAG_LEN;
+
+/// BLAKE3 derive-key context of the cursor integrity tag.
+const CURSOR_TAG_CONTEXT: &str = "brain-ops MEMORY_LIST cursor tag v2";
+
+/// Offset of the timeline key inside the cursor.
+const CURSOR_KEY_OFFSET: usize = 1 + 1 + 1 + 8;
 
 const MAX_LIMIT: u32 = 100;
 
-pub async fn handle_memory_list(
+// CBOR allowance for the item map and its field names (205 bytes),
+// fixed values (up to 118 bytes), and the text length prefix (up to 9 bytes).
+const ITEM_OVERHEAD_BYTES: usize = 205 + 118 + 9;
+
+/// MEMORY_LIST answered from `rtxn` for a caller in `scope`: one keyset page
+/// of the scope's memory timeline. `text_of` opens one listed row's text.
+///
+/// # Errors
+/// `InvalidRequest` or `InvalidField` for a limit, sort, axis, filter or
+/// cursor the listing does not serve; the refusal of `text_of` for a text
+/// that does not open; `Internal` on a storage failure.
+pub fn memory_list_in(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
     req: MemoryListRequest,
-    ctx: &OpsContext,
+    mut text_of: impl FnMut(&MemoryMetadata) -> Result<Option<String>, OpError>,
 ) -> Result<MemoryListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
@@ -68,6 +96,19 @@ pub async fn handle_memory_list(
             "text filter not yet supported".into(),
         ));
     }
+    for (field, value) in [
+        ("salience_min", req.salience_min),
+        ("salience_max", req.salience_max),
+    ] {
+        if !value.is_finite() {
+            return Err(OpError::InvalidField {
+                field: field.into(),
+                expected: Some("finite number".into()),
+                actual: Some(value.to_string()),
+                reason: format!("{field} must be finite"),
+            });
+        }
+    }
     if req.salience_min > req.salience_max {
         return Err(OpError::InvalidRequest(
             "salience_min must be <= salience_max".into(),
@@ -80,6 +121,8 @@ pub async fn handle_memory_list(
         ));
     }
 
+    check_entry_count("kinds", req.kinds.len(), MEMORY_LIST_KINDS_MAX_ENTRIES)?;
+
     let descending = matches!(req.dir, MemoryListDirWire::Desc);
     let filter = build_filter(&req);
     let filter_sig = filter_signature(&req);
@@ -89,19 +132,11 @@ pub async fn handle_memory_list(
     let after_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = if req.cursor.is_empty() {
         None
     } else {
-        Some(decode_cursor(&req.cursor, &req, &filter_sig)?)
+        Some(decode_cursor(&req.cursor, scope, &req, &filter_sig)?)
     };
 
-    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
     let page = memory_timeline_page(
-        &rtxn,
+        rtxn,
         scope,
         descending,
         after_key.as_ref().map(|k| k.as_slice()),
@@ -110,19 +145,20 @@ pub async fn handle_memory_list(
     )
     .map_err(|e| OpError::Internal(format!("memory timeline scan: {e}")))?;
 
-    let texts = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
-
     let mut items: Vec<MemoryListItem> = Vec::with_capacity(page.rows.len());
-    for row in &page.rows {
-        let text = texts
-            .get(&row.memory_id_bytes)
-            .map_err(|e| OpError::Internal(format!("text read: {e}")))?
-            .and_then(|g| String::from_utf8(g.value().to_vec()).ok())
-            .unwrap_or_default();
+    let mut fill = PageBudget::for_response(req.limit as usize).start();
+    let mut has_more = page.has_more;
+    for (_, row) in &page.rows {
+        if !fill.admit(row.text_size as usize + ITEM_OVERHEAD_BYTES) {
+            has_more = true;
+            break;
+        }
+        // An unreadable text refuses the page. A listing that rendered an
+        // erased subject's memory with an empty body would report the row as
+        // present and contentless, which is not what a destroyed key means.
+        let text = text_of(row)?.unwrap_or_default();
         let (statement_count, entity_count, relation_count) =
-            graph_counts(&rtxn, scope, row.memory_id_bytes);
+            graph_counts(rtxn, scope, row.memory_id_bytes);
         let mut item = row_to_item(row, text);
         item.statement_count = statement_count;
         item.entity_count = entity_count;
@@ -130,15 +166,13 @@ pub async fn handle_memory_list(
         items.push(item);
     }
 
-    // Resume token: the EXACT timeline index key of the last row we
-    // returned (from `page.last_key`, not reconstructed from the row's
-    // fields — the index key and the row can disagree on `created_at`).
-    // Present only when the scan proved more matching rows exist.
-    let next_cursor = if page.has_more {
-        match page.last_key {
-            Some(key) => encode_cursor(&req, &filter_sig, &key),
-            None => Vec::new(),
-        }
+    // The scan resumes exclusively after the last emitted timeline key.
+    let next_cursor = if has_more {
+        items
+            .len()
+            .checked_sub(1)
+            .map(|last| encode_cursor(&req, &filter_sig, &page.rows[last].0))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -228,7 +262,7 @@ fn build_filter(req: &MemoryListRequest) -> MemoryTimelineFilter {
 
 fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
     MemoryListItem {
-        memory_id: row.memory_id_bytes,
+        memory_id: u128::from_be_bytes(row.memory_id_bytes),
         space_id: row.space_id_bytes,
         session_id: row.session_id,
         text,
@@ -242,9 +276,8 @@ fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
         // v1: memory rows don't persist the originating request id, so
         // there is no cheap way to surface it here.
         source_request_id: [0u8; 16],
-        // v1: reverse evidence index (statement/relation → source memory)
-        // is not yet wired, and a per-memory forward scan would be O(N);
-        // the drawer fetches these lazily via the typed-graph LIST ops.
+        // The page loop fills these from the evidence indexes once the row's
+        // text is in hand.
         statement_count: 0,
         entity_count: 0,
         relation_count: 0,
@@ -276,6 +309,10 @@ fn filter_signature(req: &MemoryListRequest) -> [u8; 8] {
     out
 }
 
+/// Mint the opaque resume cursor for the page that ended on `key`.
+///
+/// Every byte, including the resume position and the owning scope inside
+/// `key`, is covered by the integrity tag.
 fn encode_cursor(
     req: &MemoryListRequest,
     sig: &[u8; 8],
@@ -287,25 +324,59 @@ fn encode_cursor(
     out.push(req.dir as u8);
     out.extend_from_slice(sig);
     out.extend_from_slice(key);
+    let tag = cursor_tag(&out);
+    out.extend_from_slice(&tag);
     out
 }
 
+/// The integrity tag over a cursor body.
+fn cursor_tag(body: &[u8]) -> [u8; CURSOR_TAG_LEN] {
+    let mut hasher = blake3::Hasher::new_derive_key(CURSOR_TAG_CONTEXT);
+    hasher.update(body);
+    let mut tag = [0u8; CURSOR_TAG_LEN];
+    tag.copy_from_slice(&hasher.finalize().as_bytes()[..CURSOR_TAG_LEN]);
+    tag
+}
+
+/// Open a cursor minted by [`encode_cursor`] and return the timeline key to
+/// resume strictly after.
+///
+/// # Errors
+/// `InvalidRequest`:
+/// - `malformed cursor` for a wrong length, an unknown version or any byte
+///   that does not match its tag;
+/// - `cursor does not belong to the caller's tenant` for a cursor minted in
+///   another `(namespace, space)`;
+/// - `stale_cursor` for a cursor minted under another sort, direction or
+///   filter set.
 fn decode_cursor(
     cursor: &[u8],
+    scope: RowScope,
     req: &MemoryListRequest,
     sig: &[u8; 8],
 ) -> Result<[u8; SPACE_TIMELINE_KEY_LEN], OpError> {
-    let stale = || OpError::InvalidRequest("stale_cursor: filters changed".into());
     if cursor.len() != CURSOR_LEN || cursor[0] != CURSOR_VERSION {
-        return Err(stale());
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
-    if cursor[1] != req.sort as u8 || cursor[2] != req.dir as u8 {
-        return Err(stale());
-    }
-    if &cursor[3..11] != sig.as_slice() {
-        return Err(stale());
+    let (body, tag) = cursor.split_at(CURSOR_BODY_LEN);
+    if cursor_tag(body).as_slice() != tag {
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut key = [0u8; SPACE_TIMELINE_KEY_LEN];
-    key.copy_from_slice(&cursor[11..]);
+    key.copy_from_slice(&body[CURSOR_KEY_OFFSET..]);
+    let owner = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    if key[..owner.len()] != owner {
+        return Err(OpError::InvalidRequest(
+            "cursor does not belong to the caller's tenant".into(),
+        ));
+    }
+    if body[1] != req.sort as u8 || body[2] != req.dir as u8 || body[3..CURSOR_KEY_OFFSET] != *sig {
+        return Err(OpError::InvalidRequest(
+            "stale_cursor: filters changed between pages".into(),
+        ));
+    }
     Ok(key)
 }
+
+#[cfg(test)]
+mod tests;

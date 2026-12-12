@@ -2,11 +2,10 @@
 //!
 //! Resolves a [`brain_llm::LlmClient`] (Anthropic / OpenAI) per namespace
 //! through a [`brain_llm::LlmCredentialResolver`] and presents it behind the
-//! [`Extractor`] trait. Adds a per-shard response cache, a per-call
-//! cost budget, JSON-schema validation with one retry on schema
-//! failure, and output projection to `EntityMention` /
-//! `StatementMention` / `RelationMention` per the extractor's
-//! [`ExtractorTarget`].
+//! [`Extractor`] trait. Adds a per-shard response cache, JSON-schema
+//! validation with one retry on schema failure, and output projection to
+//! `EntityMention` / `StatementMention` / `RelationMention` per the
+//! extractor's [`ExtractorTarget`].
 //!
 //! ## Degraded mode
 //!
@@ -25,21 +24,21 @@ use brain_core::{ExtractorKind, Statement, StatementObject, StatementValue, Subj
 use brain_llm::types::SystemBlock;
 use brain_llm::{
     CredentialOutcome, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest, LlmRole,
+    ModelPricing,
 };
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::{JudgeError, JudgeFuture, JudgeVerdict, StatementJudge};
-use brain_metadata::LlmCacheDb;
+use brain_metadata::statement::{JudgeError, JudgeVerdict};
+use brain_metadata::tables::entity_mention::EntityKeys;
+use brain_metadata::{LlmCacheDb, LlmCacheRequest};
 use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
-use jsonschema::JSONSchema;
 use parking_lot::Mutex;
 use redb::ReadTransaction;
 use serde_json::Value;
 
 use super::cache::{cache_get, cache_put};
-use super::pricing::{estimate_cost, CostBudget, Pricing};
-use super::validation::{looks_like_json, strip_code_fences, validate_against};
+use super::validation::{parse_freeform, FreeformError, ResponseSchema};
 use crate::framework::extractor::{
     ExtractionContext, ExtractionFailureClass, ExtractionFuture, ExtractionResult,
     ExtractionStatus, Extractor, ExtractorContext, NeighborMemory,
@@ -56,7 +55,7 @@ const DEFAULT_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60; // 7 days.
 /// is conservative on purpose: Haiku-class models stay sub-second
 /// under ~4k input tokens; pushing past that trades latency for
 /// signal that the bounded-context worker already filtered for.
-pub(super) const LLM_INPUT_TOKEN_BUDGET: u64 = 4_000;
+pub const LLM_INPUT_TOKEN_BUDGET: u64 = 4_000;
 
 /// Per-neighbor character cap in the rendered prompt section. The
 /// fetch helper truncates at the storage layer (200 chars); this is
@@ -64,10 +63,12 @@ pub(super) const LLM_INPUT_TOKEN_BUDGET: u64 = 4_000;
 /// case the helper's cap changes.
 const NEIGHBOR_TEXT_CHAR_CAP_IN_PROMPT: usize = 200;
 
-/// Hard cap on the rolling summary's chars in the prompt — the
-/// summarizer worker (when wired) is expected to honour this, but
-/// we enforce it here too so a misbehaving summarizer can't blow the
-/// prompt budget.
+/// Hard cap on the rolling summary's chars in the prompt. The summary
+/// section truncates to this; separately, the per-call token budget drops
+/// the whole section before it peels off any neighbour.
+///
+/// Never binds in production: the ENCODE-path context fetch always hands
+/// the extractor `summary: None`, so no summary section is rendered.
 const SUMMARY_CHAR_CAP: usize = 500;
 
 /// LLM-tier extractor. Constructed by the materializer
@@ -78,9 +79,8 @@ pub struct LlmExtractor {
     target: ExtractorTarget,
     extractor_version: u32,
     confidence_threshold: f32,
-    cost_budget: Option<CostBudget>,
     cache_ttl: Duration,
-    pub(super) inner: Option<Arc<LlmExtractorInner>>,
+    inner: Option<Arc<LlmExtractorInner>>,
     degraded_reason: Option<String>,
     /// When this extractor fires on the ENCODE path. Threaded from the
     /// `ExtractorDef`'s `trigger` field by the materializer; defaults to
@@ -95,51 +95,52 @@ pub struct LlmExtractor {
 pub struct LlmExtractorInner {
     /// Resolves which credential serves a given namespace.
     ///
-    /// Pre-BYOK this was a single `Arc<dyn LlmClient>` baked in at shard
-    /// startup. It cannot stay that way: under BYOK the credential depends on
-    /// whose memory is being extracted, which is not known until dispatch. A
-    /// single-key deployment wires a `StaticResolver` here and behaves exactly
-    /// as before.
+    /// A resolver rather than a client, because the credential depends on
+    /// whose memory is being extracted and that is not known until dispatch.
+    /// A test wires a `RouterResolver` here to pin one client.
     pub resolver: Arc<dyn LlmCredentialResolver>,
     /// The `model:` field declared on the extractor definition, passed to the
-    /// resolver as a preference. A static resolver honours it exactly; a
-    /// broker-backed one serves whatever model the namespace's key can pay
-    /// for.
+    /// resolver as a preference. A resolver holding one fixed router honours
+    /// it exactly; a store-backed one serves whatever model the namespace's
+    /// own credential declares.
     pub model: String,
     pub cache: Option<Arc<Mutex<LlmCacheDb>>>,
     pub prompt: String,
     pub examples: Option<Value>,
-    pub response_schema: Option<Value>,
-    /// Compiled draft-7 validator. `None` when `response_schema`
-    /// is absent (free-form response mode).
-    pub schema_compiled: Option<JSONSchema>,
+    /// The declared response schema, retaining both the raw provider
+    /// document and its validator, or `None` for free-form response mode.
+    pub response_schema: Option<ResponseSchema>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub timeout: Duration,
 }
 
 /// Output-token ceiling for one LLM extraction call when the operator
-/// sets none.
+/// sets no `[extractors.llm] max_tokens`.
 ///
-/// Was 1024. The tier asks for a memory's whole typed graph as one JSON
-/// document, so the ceiling scales with how much the memory SAYS, not how
-/// long it is — and a single dense paragraph (eight entities with their
-/// statements and relations) runs past 1024. The JSON was then cut
-/// mid-token and read downstream as malformed output, so the memory
-/// landed with entities but zero statements and zero relations, reported
-/// as "schema validation failed twice".
+/// The tier asks for a memory's whole typed graph as one JSON document,
+/// so the budget scales with how much the memory SAYS, not how long it
+/// is: a single dense paragraph — eight entities with their statements
+/// and relations — needs several thousand output tokens. A ceiling too
+/// low for the document cuts the JSON mid-token, and that reads
+/// downstream as malformed output, so the memory lands with entities and
+/// zero statements. The extractor names the budget in that failure
+/// rather than retrying, because the retry regenerates the same prefix
+/// and stops at the same ceiling.
+///
+/// On a reasoning model the budget also has to cover reasoning tokens:
+/// one too small for them returns an empty completion every time and
+/// bills for each attempt.
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 
 impl LlmExtractor {
     /// Fully-wired extractor.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
         extractor_version: u32,
         confidence_threshold: f32,
-        cost_budget: Option<CostBudget>,
         cache_ttl: Duration,
         inner: LlmExtractorInner,
     ) -> Self {
@@ -149,7 +150,6 @@ impl LlmExtractor {
             target,
             extractor_version,
             confidence_threshold,
-            cost_budget,
             cache_ttl,
             inner: Some(Arc::new(inner)),
             degraded_reason: None,
@@ -184,10 +184,8 @@ impl LlmExtractor {
         cache: Option<Arc<Mutex<LlmCacheDb>>>,
         prompt: String,
         examples: Option<Value>,
-        response_schema: Option<Value>,
-        schema_compiled: Option<JSONSchema>,
+        response_schema: Option<ResponseSchema>,
         confidence_threshold: f32,
-        cost_budget: Option<CostBudget>,
         cache_ttl: Duration,
         max_tokens: Option<u32>,
     ) -> Self {
@@ -197,7 +195,6 @@ impl LlmExtractor {
             target,
             extractor_version,
             confidence_threshold,
-            cost_budget,
             cache_ttl,
             LlmExtractorInner {
                 resolver,
@@ -206,7 +203,6 @@ impl LlmExtractor {
                 prompt,
                 examples,
                 response_schema,
-                schema_compiled,
                 max_tokens: max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
                 temperature: 0.0,
                 timeout: Duration::from_secs(30),
@@ -232,7 +228,6 @@ impl LlmExtractor {
             target,
             extractor_version,
             confidence_threshold,
-            cost_budget: None,
             cache_ttl: Duration::from_secs(DEFAULT_CACHE_TTL_SECS),
             inner: None,
             degraded_reason: Some(reason.into()),
@@ -249,18 +244,15 @@ impl LlmExtractor {
     /// Compile the operator-declared JSON schema. Returns `None`
     /// when `schema` is `None`; otherwise either the compiled
     /// validator or `Err` describing why compilation failed.
-    pub fn compile_schema(schema: Option<&Value>) -> Result<Option<JSONSchema>, String> {
+    pub fn compile_schema(schema: Option<&Value>) -> Result<Option<ResponseSchema>, String> {
         match schema {
             None => Ok(None),
-            Some(v) => match JSONSchema::options().compile(v) {
-                Ok(c) => Ok(Some(c)),
-                Err(e) => Err(format!("schema compile failed: {e}")),
-            },
+            Some(v) => ResponseSchema::compile(v.clone()).map(Some),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn build_request(
+    fn build_request(
         &self,
         inner: &LlmExtractorInner,
         // Model id of the credential resolved for this call — not
@@ -312,7 +304,7 @@ impl LlmExtractor {
                 role: brain_llm::LlmRole::User,
                 content: user_body,
             }],
-            response_schema: inner.response_schema.clone(),
+            response_schema: inner.response_schema.as_ref().map(|s| s.raw().clone()),
             temperature: inner.temperature,
             max_tokens: inner.max_tokens,
             timeout: inner.timeout,
@@ -420,8 +412,36 @@ impl LlmExtractor {
         let mut out = Vec::new();
         match parsed {
             Value::Object(obj)
-                if obj.contains_key("statements") || obj.contains_key("relations") =>
+                if obj.contains_key("entities")
+                    || obj.contains_key("statements")
+                    || obj.contains_key("relations") =>
             {
+                // ENTITIES ARE EXTRACTED IN THEIR OWN RIGHT, not as a
+                // by-product of the triples.
+                //
+                // Deriving them from per-triple `subject_type` /
+                // `object_type` fields instead — so an entity exists only if
+                // some triple happens to mention it — costs three things. A
+                // thing the memory is plainly about but asserts nothing
+                // durable against is never stored at all. The same thing
+                // named in two statements can be given two different types,
+                // and whichever lands first wins permanently. And the typing
+                // decision sits inside a per-triple field, which is where a
+                // prompt matrix measured it being ignored — 0 of 20 novel
+                // kinds typed as anything but the generic fallback.
+                //
+                // As its own section it is one decision per thing, made once.
+                if let Some(Value::Array(arr)) = obj.get("entities") {
+                    for v in arr {
+                        if let Some(item) =
+                            project_named_entity(v, self.id.raw(), self.extractor_version)
+                        {
+                            if item.confidence() >= self.confidence_threshold {
+                                out.push(item);
+                            }
+                        }
+                    }
+                }
                 if let Some(Value::Array(arr)) = obj.get("statements") {
                     for v in arr {
                         if let Some(item) =
@@ -429,15 +449,6 @@ impl LlmExtractor {
                         {
                             if item.confidence() >= self.confidence_threshold {
                                 out.push(item);
-                                // The model's type for the statement's
-                                // endpoints — the only tier that types an
-                                // entity from the whole memory and the
-                                // namespace's schema.
-                                out.extend(typed_endpoint_mentions(
-                                    v,
-                                    self.id.raw(),
-                                    self.extractor_version,
-                                ));
                             }
                         }
                     }
@@ -500,29 +511,37 @@ impl LlmExtractor {
         }
     }
 
-    /// Run the supersession judge over a pair of statements. Tier 2 of
-    /// the `brain_metadata::statement::TieredSupersedeDecider` ladder
-    /// calls this when a candidate's cosine sits in the ambiguity band
-    /// (typically `[0.82, 0.92)`). Returns `Supersedes` /
-    /// `Contradicts` / `Coexists` per the prompt below.
+    /// Run the supersession judge over a pair of statements. Returns
+    /// `Supersedes` / `Contradicts` / `Coexists` per the prompt below, or
+    /// a transport error when the extractor is degraded.
     ///
-    /// The judge reuses the LLM extractor's wired resolver + cache + cost
-    /// budget so deployments don't need a second transport — the
-    /// per-call budget guards against runaway costs, and the role
-    /// block ships through the same Anthropic prompt-cache breakpoint
-    /// as the extractor's role block so the steady-state input-token
-    /// bill collapses on repeated judge invocations.
+    /// No production call site. This is the `brain-extractors` half of
+    /// `brain_metadata::statement::StatementJudge`, but nothing on the
+    /// write path holds a `dyn StatementJudge`: the live supersession
+    /// decision is made inside `statement_create`, which never asks a
+    /// model.
+    ///
+    /// The judge reuses the LLM extractor's wired resolver + cache so
+    /// deployments don't need a second transport, and the role block ships
+    /// through the same Anthropic prompt-cache breakpoint as the extractor's
+    /// role block so the steady-state input-token bill collapses on repeated
+    /// judge invocations.
     ///
     /// The credential is resolved from **`namespace`**: a judgement about a
     /// tenant's statements is billed to that tenant's key, the same as the
     /// extraction that produced them. Without this the judge would quietly run
     /// on the house key while extraction ran on the tenant's.
+    ///
+    /// `keys` opens the mentions the prompt names the pair's entities by. A
+    /// subject whose entities are all unnamed is judged on ids, because the
+    /// spellings are sealed under keys this caller does not hold.
     pub async fn judge_supersedes_call(
         &self,
         namespace: &str,
         new: &Statement,
         existing: &Statement,
         rtxn: &ReadTransaction,
+        keys: &dyn EntityKeys,
     ) -> Result<JudgeVerdict, JudgeError> {
         let Some(inner) = self.inner.as_ref() else {
             return Err(JudgeError::Transport(
@@ -530,9 +549,9 @@ impl LlmExtractor {
             ));
         };
 
-        let new_human = render_statement_human_readable(new, rtxn)
+        let new_human = render_statement_human_readable(new, rtxn, keys)
             .map_err(|e| JudgeError::Transport(format!("render new statement: {e}")))?;
-        let old_human = render_statement_human_readable(existing, rtxn)
+        let old_human = render_statement_human_readable(existing, rtxn, keys)
             .map_err(|e| JudgeError::Transport(format!("render existing statement: {e}")))?;
 
         let user_body = format!(
@@ -547,7 +566,7 @@ impl LlmExtractor {
 
         // Bill the judgement to the namespace whose statements are being
         // judged. `Unavailable` maps to Transport (the tier retries);
-        // `Missing` is a budget-class refusal the operator can act on.
+        // `Missing` is a credential-class refusal the operator can act on.
         let credential = match inner
             .resolver
             .client_for(namespace, Some(&inner.model))
@@ -567,7 +586,6 @@ impl LlmExtractor {
             }
         };
         let client = credential.client.clone();
-        let pricing = Pricing::for_model(client.model());
 
         let request = LlmRequest {
             model: client.model().to_string(),
@@ -578,20 +596,24 @@ impl LlmExtractor {
             }],
             response_schema: None,
             temperature: 0.0,
-            // Single-token verdict; cap budget tightly so a runaway
-            // model can't blow the per-call ceiling.
+            // The verdict is one word. A ceiling this tight also bounds what a
+            // model that ignored the instruction and started explaining itself
+            // can bill for.
             max_tokens: 16,
             timeout: inner.timeout,
         };
 
-        if let Some(budget) = self.cost_budget {
-            let est = estimate_cost(&request, &pricing);
-            if est > budget.per_call_micro_usd {
-                return Err(JudgeError::Budget(format!(
-                    "estimated {} µ$ exceeds per-call budget {} µ$",
-                    est, budget.per_call_micro_usd
-                )));
-            }
+        // Projected spend for this judgement, recorded before the call so an
+        // operator watching a tenant's key can see what is about to be billed
+        // against it. It is an observation, never a gate: a BYOK tenant's own
+        // key is never rationed.
+        if let Some(pricing) = ModelPricing::for_model(client.model()) {
+            tracing::debug!(
+                target: "brain_extractors::llm",
+                model = client.model(),
+                estimate_micro_usd = pricing.estimate_request_micro_usd(&request),
+                "judge call projected spend",
+            );
         }
 
         let resp = client
@@ -617,7 +639,7 @@ const JUDGE_ROLE_BLOCK: &str = "You are a knowledge-graph supersession judge for
 /// match one of the three verdicts so a model that drifted into
 /// free-form explanation surfaces as a Parse error rather than
 /// silently picking a default.
-pub(super) fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
+pub fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
     let cleaned: String = s
         .chars()
         .filter(|c| c.is_ascii_alphabetic())
@@ -632,16 +654,24 @@ pub(super) fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
 }
 
 /// Render a [`Statement`] into a one-line human-readable phrase using
-/// the subject's canonical name and the predicate's qname. Used by
-/// the judge to give the LLM a stable, terse rendering of the pair.
+/// the name its subject's earliest surviving mention carries and the
+/// predicate's qname. Used by the judge to give the LLM a stable, terse
+/// rendering of the pair.
+///
+/// An entity with no readable mention renders as its id: it is unnamed,
+/// and there is no name column to fall back to.
 fn render_statement_human_readable(
     s: &Statement,
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
 ) -> Result<String, String> {
     let subject = match s.subject {
-        SubjectRef::Entity(eid) => match entity_get(rtxn, eid) {
-            Ok(Some(e)) => e.canonical_name,
-            Ok(None) => format!("entity:{eid:?}"),
+        SubjectRef::Entity(eid) => match entity_get(rtxn, keys, eid) {
+            Ok(Some(brain_core::Entity {
+                canonical_name: Some(name),
+                ..
+            })) => name,
+            Ok(Some(_) | None) => format!("entity:{eid:?}"),
             Err(e) => return Err(format!("entity_get: {e}")),
         },
         SubjectRef::Memory(mid) => format!("memory:{mid:?}"),
@@ -653,9 +683,12 @@ fn render_statement_human_readable(
         Err(e) => return Err(format!("predicate_get: {e}")),
     };
     let object = match &s.object {
-        StatementObject::Entity(eid) => match entity_get(rtxn, *eid) {
-            Ok(Some(e)) => e.canonical_name,
-            Ok(None) => format!("entity:{eid:?}"),
+        StatementObject::Entity(eid) => match entity_get(rtxn, keys, *eid) {
+            Ok(Some(brain_core::Entity {
+                canonical_name: Some(name),
+                ..
+            })) => name,
+            Ok(Some(_) | None) => format!("entity:{eid:?}"),
             Err(e) => return Err(format!("entity_get(object): {e}")),
         },
         StatementObject::Value(v) => render_value(v),
@@ -676,28 +709,13 @@ fn render_value(v: &StatementValue) -> String {
     }
 }
 
-impl StatementJudge for LlmExtractor {
-    fn judge_supersedes<'a>(
-        &'a self,
-        namespace: &'a str,
-        new_stmt: &'a Statement,
-        existing_stmt: &'a Statement,
-        rtxn: &'a ReadTransaction,
-    ) -> JudgeFuture<'a> {
-        Box::pin(async move {
-            self.judge_supersedes_call(namespace, new_stmt, existing_stmt, rtxn)
-                .await
-        })
-    }
-}
-
 /// Pull `EntityMention`s for `memory_id` out of `ctx.prior_tier_items`.
 /// Statement / relation mentions are filtered out — the LLM tier owns
 /// predicate and relation extraction, and forwarding lower-tier guesses
 /// would muddy its prompt. Returns an empty slice when no prior tier
 /// ran (e.g. first tier in the pipeline) or no entities were extracted
 /// for this memory.
-pub(super) fn collect_prior_entities<'a>(
+pub fn collect_prior_entities<'a>(
     ctx: &'a ExtractionContext<'a>,
     memory_id: brain_core::MemoryId,
 ) -> Vec<&'a EntityMention> {
@@ -716,14 +734,23 @@ pub(super) fn collect_prior_entities<'a>(
         .collect()
 }
 
-/// Constant role block sent on every LLM extractor call. Stable text
-/// — Anthropic's ephemeral prompt cache will serve it as a cache hit
-/// after the first call within the 5-minute window, slashing the
-/// input-token cost of high-volume extraction.
+/// Constant role block sent on every LLM extractor call. Stable text, and
+/// marked for caching, so Anthropic's ephemeral prompt cache serves it as
+/// a cache hit after the first call within the 5-minute window.
+///
+/// The JSON-only sentence still earns its place even though both provider
+/// clients now put the declared schema on the wire — Anthropic as a
+/// forced tool call, OpenAI as `response_format: json_schema` — because
+/// an extractor in free-form response mode declares no schema at all. For
+/// that extractor the prompt is the only thing asking for a bare JSON
+/// document, and a reply wrapped in prose or a code fence reaches the
+/// parser with a non-JSON byte at offset 0 and costs the memory its whole
+/// typed graph.
 const ROLE_BLOCK: &str = "You are an entity, statement, and relation extractor for Brain. \
 Read the user's text and emit a JSON response that conforms to the response schema. \
 Be conservative: only emit items you are confident about, and include a confidence score in [0.0, 1.0] on each. \
-Do not invent entities that are not present in the text.";
+Do not invent entities that are not present in the text. \
+Reply with the JSON document ONLY: no preamble, no explanation, no Markdown code fences.";
 
 /// Build the system blocks for an extractor call. Returns up to two
 /// blocks, both marked `cache: true` so Anthropic's prompt cache
@@ -843,7 +870,7 @@ fn format_rolling_summary_section(summary: &str) -> String {
 /// date. Returns `None` when neither timestamp is usable (both zero, or the
 /// instant falls outside the representable range) — the caller then renders
 /// the placeholder empty and the prompt rule no-ops.
-pub(super) fn anchor_date_iso(mem: &Memory) -> Option<String> {
+pub fn anchor_date_iso(mem: &Memory) -> Option<String> {
     let nanos = mem.occurred_at_unix_nanos.filter(|n| *n > 0).or_else(|| {
         mem.created_at_unix_ms
             .checked_mul(1_000_000)
@@ -862,7 +889,7 @@ pub(super) fn anchor_date_iso(mem: &Memory) -> Option<String> {
 /// Render a "T-Nh" / "T-Nm" / "T-Ns" relative-time hint between two
 /// monotonic timestamps. Both arguments are unix nanos; an `older >
 /// now` case (clock skew) collapses to "T+0".
-pub(super) fn relative_time_hint(now_unix_nanos: u64, older_unix_nanos: u64) -> String {
+pub fn relative_time_hint(now_unix_nanos: u64, older_unix_nanos: u64) -> String {
     let Some(delta_ns) = now_unix_nanos.checked_sub(older_unix_nanos) else {
         return "T+0".into();
     };
@@ -888,7 +915,7 @@ pub(super) fn relative_time_hint(now_unix_nanos: u64, older_unix_nanos: u64) -> 
 /// UTF-8-safe char-count truncation with an ellipsis suffix on
 /// overflow. Mirrors the storage-layer helper of the same name in
 /// `brain_ops::apply::encode_helpers`.
-pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
@@ -907,7 +934,7 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// request exceeds [`LLM_INPUT_TOKEN_BUDGET`] the function drops the
 /// summary first, then trims neighbors from the lowest-similarity
 /// end until the request fits.
-pub(super) fn render_prompt_with_context(
+pub fn render_prompt_with_context(
     template: &str,
     memory_text: &str,
     prior_entities: &[&EntityMention],
@@ -1041,7 +1068,7 @@ fn approx_tokens_of(s: &str) -> u64 {
 /// classify actions as Event and set `event_at` for relative expressions
 /// ("last Saturday", "in June") the pattern extractor missed. Empty when
 /// the memory carries no usable timestamp — the prompt rule then no-ops.
-pub(super) fn substitute_schema_placeholders(
+pub fn substitute_schema_placeholders(
     template: &str,
     declared_entity_types: Option<&str>,
     candidate_predicates: Option<&str>,
@@ -1058,7 +1085,7 @@ pub(super) fn substitute_schema_placeholders(
         .replace("{ANCHOR_DATE}", anchor_date.unwrap_or(""))
 }
 
-pub(super) fn render_prompt(
+pub fn render_prompt(
     template: &str,
     memory_text: &str,
     prior_entities: &[&EntityMention],
@@ -1069,21 +1096,22 @@ pub(super) fn render_prompt(
     } else {
         format_prior_entities_section(prior_entities)
     };
-    let mut out = template.to_string();
-    let has_text_placeholder = out.contains("{TEXT}");
-    out = out.replace("{TEXT}", memory_text);
-    out = out.replace("{PRIOR_ENTITIES}", prior_section.trim_end());
-    // Detect placeholders the runtime didn't fill. We log+strip rather
-    // than panic — a stuck `{FOO}` in a prompt is a configuration bug
-    // an operator can fix without losing the in-flight extraction.
-    if let Some(unfilled) = find_unfilled_placeholder(&out) {
+    if let Some(unfilled) = find_unfilled_placeholder(
+        &template
+            .replace("{TEXT}", "")
+            .replace("{PRIOR_ENTITIES}", ""),
+    ) {
         tracing::warn!(
             target: "brain_extractors::llm",
-            memory_id = ?memory_id,
+            memory_id = %format_args!("{:032x}", u128::from(memory_id)),
             placeholder = %unfilled,
             "llm prompt template contains an unfilled placeholder; leaving literal text in place",
         );
     }
+    let mut out = template.to_string();
+    let has_text_placeholder = out.contains("{TEXT}");
+    out = out.replace("{TEXT}", memory_text);
+    out = out.replace("{PRIOR_ENTITIES}", prior_section.trim_end());
     if !has_text_placeholder {
         // Fallback: append the standard text section so prompts that
         // predate the templating layer still receive the memory body.
@@ -1114,7 +1142,7 @@ fn format_prior_entities_section(prior_entities: &[&EntityMention]) -> String {
 /// uppercase + underscores only — that's the convention the templating
 /// layer reserves. Lowercase / mixed-case curly fragments are left
 /// alone so JSON examples in the prompt body don't get flagged.
-pub(super) fn find_unfilled_placeholder(s: &str) -> Option<String> {
+pub fn find_unfilled_placeholder(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1238,51 +1266,64 @@ fn read_event_at(v: &Value) -> Option<u64> {
     read_str(v, "event_at").and_then(|s| crate::pattern::temporal::parse_event_date(&s))
 }
 
-/// Typed entity mentions for a statement's subject / object, from the
-/// model's `subject_type` / `object_type`. Without these the LLM tier could
-/// not type an entity at all — every entity it contributed was minted as the
-/// generic type, so only the span classifier ever assigned real types. The
-/// subject is skipped when it is the speaker (`subject_is_self`); the object
-/// only counts when it names an entity. A bare type name is qualified as
-/// `brain:<Name>`, the label form every entity type is offered under.
-pub(crate) fn typed_endpoint_mentions(
+/// One named entity from the response's `entities` section: the thing the
+/// memory is about, with the kind it is.
+///
+/// This is the whole of the LLM tier's entity extraction. It replaced
+/// `typed_endpoint_mentions`, which derived entities from each statement's
+/// `subject_type` / `object_type` and so could only ever see things that
+/// appeared in a triple — and could give one thing two types when two
+/// triples disagreed.
+///
+/// A bare type name is qualified as `brain:<Name>`, the label form every
+/// entity type is offered under. The namespace is rewritten to the caller's
+/// own tenant downstream in `resolver::resolve_entity_type`, so `brain:` here
+/// means "unqualified", not "shared across tenants".
+pub fn project_named_entity(
     v: &Value,
     extractor_id: u32,
     extractor_version: u32,
-) -> Vec<ExtractedItem> {
-    let qualify = |t: String| {
-        let t = t.trim().to_string();
-        if t.is_empty() {
-            None
-        } else if t.contains(':') {
-            Some(t)
-        } else {
-            Some(format!("brain:{t}"))
-        }
-    };
-    let mut out = Vec::new();
-    let mut push = |text: Option<String>, ty: Option<String>| {
-        if let (Some(text), Some(ty)) = (text, ty.and_then(qualify)) {
-            if !crate::resolver::is_temporal_expression_surface(&text) {
-                out.push(ExtractedItem::EntityMention(EntityMention {
-                    entity_type_qname: ty,
-                    text,
-                    start: 0,
-                    end: 0,
-                    confidence: read_conf(v),
-                    extractor_id,
-                    extractor_version,
-                }));
-            }
-        }
-    };
-    if !read_subject_is_self(v) {
-        push(read_str(v, "subject"), read_str(v, "subject_type"));
+) -> Option<ExtractedItem> {
+    let text = read_str(v, "name")?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return None;
     }
-    if read_object_is_entity(v) {
-        push(read_str(v, "object"), read_str(v, "object_type"));
+    // A date or relative-time phrase names no referent. Left in, it mints a
+    // phantom node and pollutes the entity graph.
+    if crate::resolver::is_temporal_expression_surface(&text) {
+        return None;
     }
-    out
+    let ty = read_str(v, "type")?;
+    let ty = ty.trim().to_string();
+    // A STRINGIFIED JSON LITERAL IS AN ABSENT TYPE, NOT A TYPE NAMED "null".
+    //
+    // The field is specified as a string, and a model with nothing to put in
+    // it writes the literal as one. `acme:null` reached a live registry that
+    // way and was applied to two entities. This is a WIRE-FORMAT rule: those
+    // three words are JSON's own literals, spelled identically by every
+    // emitter whatever language the content is in. Matched exactly and
+    // case-sensitively, so a domain whose real kind is `Null` keeps it —
+    // nothing here judges whether a word is meaningful, and a denylist of
+    // English words would refuse `Object` to an astronomer while covering no
+    // other language at all.
+    if ty.is_empty() || matches!(ty.as_str(), "null" | "true" | "false") {
+        return None;
+    }
+    let entity_type_qname = if ty.contains(':') {
+        ty
+    } else {
+        format!("brain:{ty}")
+    };
+    Some(ExtractedItem::EntityMention(EntityMention {
+        entity_type_qname,
+        text,
+        start: 0,
+        end: 0,
+        confidence: read_conf(v),
+        extractor_id,
+        extractor_version,
+    }))
 }
 
 fn project_entity(
@@ -1467,9 +1508,9 @@ impl Extractor for LlmExtractor {
     /// round-trip (build prompt → `client.complete().await` → cache →
     /// project), so overlapping them on the executor lane turns an
     /// N×round-trip drain into ~1×. Output stays input-aligned
-    /// (`join_all` preserves order). Cost-budget overshoot is bounded by
-    /// the micro-batch size (all calls in a batch launch before any
-    /// completes); the cross-cycle budget gate still stops the next batch.
+    /// (`join_all` preserves order). A batch's provider spend is recorded,
+    /// not capped, so concurrency changes what the batch costs per wall
+    /// second and nothing about what it is allowed to cost.
     fn run_batch<'a>(
         &'a self,
         ctx: &'a ExtractionContext<'a>,
@@ -1538,7 +1579,6 @@ impl Extractor for LlmExtractor {
                 }
             };
             let client = credential.client.clone();
-            let pricing = Pricing::for_model(client.model());
 
             let text = mem.text.as_deref().unwrap_or("");
             // Cache key hashes the full materialized prompt context (text +
@@ -1550,21 +1590,41 @@ impl Extractor for LlmExtractor {
             // another for byte-identical text.
             let input_hash = self.cache_input_hash(ctx, mem);
             let model_id_hash = client.model_id_hash();
-            let credential_scope = credential.scope.get();
             let extractor_id_raw = self.id.raw();
             let extractor_version = self.extractor_version;
+            // The cache is reached only for a memory whose row names a subject:
+            // the entry is sealed under that subject's key, and an entry no
+            // erasure could reach is one the engine declines to create.
+            let cache_entry = inner
+                .cache
+                .as_ref()
+                .zip(ctx.llm_cache)
+                .and_then(|(cache, scope)| {
+                    scope
+                        .keying
+                        .get(&mem.id)
+                        .map(|keying| (cache, keying, scope.keys))
+                });
+            let cache_request = LlmCacheRequest {
+                extractor_id: extractor_id_raw,
+                extractor_version,
+                model_id: model_id_hash,
+                content: &input_hash,
+            };
 
             // ----- 1. Cache lookup ---------------------------------------------
-            if let Some(cache) = inner.cache.as_ref() {
-                if let Some(row) = cache_get(
-                    cache,
-                    input_hash,
-                    extractor_id_raw,
-                    extractor_version,
-                    model_id_hash,
-                    credential_scope,
-                ) {
-                    return match decode_cached(&row.response_blob, inner.response_schema.as_ref()) {
+            if let Some((cache, keying, keys)) = cache_entry {
+                let read = cache_get(cache, keys, keying, &cache_request);
+                if let Some(reason) = read.miss_reason() {
+                    tracing::debug!(
+                        target: "brain_extractors::llm",
+                        extractor_id = extractor_id_raw,
+                        reason,
+                        "llm cache miss",
+                    );
+                }
+                if let Some(response_blob) = read.into_hit() {
+                    return match decode_cached(&response_blob) {
                         Ok(parsed) => {
                             let items = self.project_value(&parsed);
                             ExtractionResult::success(items, started, started)
@@ -1578,7 +1638,7 @@ impl Extractor for LlmExtractor {
                 }
             }
 
-            // ----- 2. Build request + cost budget ------------------------------
+            // ----- 2. Build request ---------------------------------------------
             // Pull prior-tier entity mentions for this memory so the
             // LLM gets canonical anchors without re-extracting them.
             // Statement / relation mentions from earlier tiers are
@@ -1616,25 +1676,24 @@ impl Extractor for LlmExtractor {
                 anchor_date.as_deref(),
                 started,
             );
-            if let Some(budget) = self.cost_budget {
-                let est = estimate_cost(&request, &pricing);
-                if est > budget.per_call_micro_usd {
-                    let reason = format!(
-                        "estimated {} µ$ exceeds per-call budget {} µ$",
-                        est, budget.per_call_micro_usd
-                    );
-                    return ExtractionResult::skipped(
-                        ExtractionStatus::SkippedBudget,
-                        reason,
-                        started,
-                    );
-                }
+            // Projected spend for this extraction, recorded before the call so an
+            // operator watching a tenant's key can see what is about to be billed
+            // against it. It is an observation, never a gate: a BYOK tenant's own
+            // key is never rationed.
+            if let Some(pricing) = ModelPricing::for_model(client.model()) {
+                tracing::debug!(
+                    target: "brain_extractors::llm",
+                    model = client.model(),
+                    memory_id = ?mem.id,
+                    estimate_micro_usd = pricing.estimate_request_micro_usd(&request),
+                    "extraction call projected spend",
+                );
             }
 
             // Provider cost this run incurs, summed across the first call
             // and any schema-retry call. Threaded onto the final result so
-            // the worker's per-cycle budget gate and the cost metric see
-            // real spend instead of zero.
+            // the run's extraction audit row and the cost metric carry real
+            // spend instead of zero.
             let mut cost_micro: u64 = 0;
 
             // Total tokens this run consumes, summed across the first call
@@ -1647,7 +1706,9 @@ impl Extractor for LlmExtractor {
             let resp1 = match client.complete(request.clone()).await {
                 Ok(r) => r,
                 Err(e) => {
+                    // A billed completion that produced no usable content is still tenant spend.
                     return ExtractionResult::failure(llm_error_reason(&e), started, started)
+                        .with_cost(e.billed_usage().map_or(0, |b| b.cost_micro_usd))
                         .with_failure_class(extraction_failure_class(&e));
                 }
             };
@@ -1657,14 +1718,23 @@ impl Extractor for LlmExtractor {
                 .saturating_add(resp1.tokens_out);
 
             // ----- 4. Validate + retry-once ------------------------------------
-            let parsed = match inner.schema_compiled.as_ref() {
-                None => match serde_json::from_str::<Value>(strip_code_fences(&resp1.content)) {
+            let parsed = match inner.response_schema.as_ref() {
+                None => match parse_freeform(&resp1.content) {
                     Ok(v) => v,
                     // An evident JSON attempt that fails to parse (truncated,
                     // unbalanced) is malformed output. Never fall through to
                     // the plain-text projection below: that would mint the raw
                     // fragment (`{"subject": "Mirror"},{`) as an entity NAME.
-                    Err(e) if looks_like_json(&resp1.content) => {
+                    Err(FreeformError::MalformedJson(e)) => {
+                        tracing::warn!(
+                            target: "brain_extractors::llm",
+                            memory_id = %format_args!("{:032x}", u128::from(mem.id)),
+                            extractor_id = extractor_id_raw,
+                            truncated = resp1.truncated,
+                            error = %e,
+                            response_len = resp1.content.len(),
+                            "llm extraction reply is malformed JSON",
+                        );
                         return ExtractionResult::failure(
                             format!("response is malformed JSON: {e}"),
                             started,
@@ -1674,11 +1744,11 @@ impl Extractor for LlmExtractor {
                         .with_failure_class(ExtractionFailureClass::Permanent);
                     }
                     // A deliberate plain-text answer (e.g. an entity-target
-                    // extractor replying with a bare name) keeps the legacy
+                    // extractor replying with a bare name) keeps the bare
                     // string projection.
-                    Err(_) => Value::String(resp1.content.clone()),
+                    Err(FreeformError::PlainText) => Value::String(resp1.content.clone()),
                 },
-                Some(schema) => match validate_against(schema, &resp1.content) {
+                Some(schema) => match schema.validate(&resp1.content) {
                     Ok(v) => v,
                     // The output was cut off at `max_tokens`. Retrying is
                     // pointless and not free: the prompt is unchanged, so
@@ -1702,7 +1772,22 @@ impl Extractor for LlmExtractor {
                         .with_failure_class(ExtractionFailureClass::Permanent);
                     }
                     Err(err1) => {
-                        // Retry with the validation error in the prompt.
+                        tracing::debug!(
+                            target: "brain_extractors::llm",
+                            memory_id = %format_args!("{:032x}", u128::from(mem.id)),
+                            extractor_id = extractor_id_raw,
+                            error = %err1,
+                            response_len = resp1.content.len(),
+                            "llm extraction reply failed schema validation; re-prompting once",
+                        );
+                        // Retry with the validation error in the prompt, plus
+                        // the shape instruction the error itself cannot carry.
+                        // A parse failure at offset 0 is almost always
+                        // PACKAGING (prose, a fence) rather than a schema
+                        // disagreement, and "retry with valid JSON" alone does
+                        // not tell the model to drop the packaging — so at
+                        // temperature 0 it sends the same bytes back and the
+                        // retry is spent for nothing.
                         request.messages.push(brain_llm::LlmMessage {
                             role: brain_llm::LlmRole::Assistant,
                             content: resp1.content.clone(),
@@ -1711,7 +1796,11 @@ impl Extractor for LlmExtractor {
                             role: brain_llm::LlmRole::User,
                             content: format!(
                                 "Your previous response did not match the expected schema. \
-                                 Error: {err1}. Please retry with valid JSON."
+                                 Error: {}. Reply again with the JSON document ONLY: \
+                                 no explanation, no preamble, no Markdown code fences. \
+                                 The first character of your reply must be {{ and the \
+                                 last must be }}.",
+                                err1.model_feedback()
                             ),
                         });
                         let resp2 = match client.complete(request).await {
@@ -1719,14 +1808,16 @@ impl Extractor for LlmExtractor {
                             Err(e) => {
                                 // The first call already billed real provider
                                 // spend; carry it onto the failure so the
-                                // worker's per-cycle budget gate counts it
-                                // (both calls counted in cost_micro_usd).
+                                // recorded cost covers both calls rather than
+                                // reporting the failed run as free.
                                 return ExtractionResult::failure(
                                     llm_error_reason(&e),
                                     started,
                                     started,
                                 )
-                                .with_cost(cost_micro)
+                                .with_cost(cost_micro.saturating_add(
+                                    e.billed_usage().map_or(0, |b| b.cost_micro_usd),
+                                ))
                                 .with_failure_class(extraction_failure_class(&e));
                             }
                         };
@@ -1734,7 +1825,7 @@ impl Extractor for LlmExtractor {
                         total_tokens = total_tokens
                             .saturating_add(resp2.tokens_in)
                             .saturating_add(resp2.tokens_out);
-                        match validate_against(schema, &resp2.content) {
+                        match schema.validate(&resp2.content) {
                             Ok(v) => v,
                             // The retry ran long even though the first
                             // attempt did not: same ceiling, same verdict.
@@ -1757,10 +1848,10 @@ impl Extractor for LlmExtractor {
                                 // provider blip — retrying the same prompt won't
                                 // help, so it's permanent (terminal, no retry loop).
                                 // Both calls billed real spend; carry the summed
-                                // cost onto the failure so the worker's per-cycle
-                                // budget gate counts it (both calls counted
-                                // in cost_micro_usd) — else a malformed prompt
-                                // burns two API calls every cycle unbounded.
+                                // cost onto the failure so the recorded cost
+                                // covers both calls — else a malformed prompt
+                                // burns two API calls a cycle with nothing in
+                                // the audit row to show for it.
                                 // Name BOTH errors. `schema validation failed
                                 // twice` alone is unactionable: it says the
                                 // model disagreed with the compiled schema but
@@ -1771,6 +1862,16 @@ impl Extractor for LlmExtractor {
                                 // differ — the retry carries err1 in its prompt,
                                 // so a *changed* err2 means the model moved and
                                 // an *identical* one means it did not.
+                                tracing::warn!(
+                                    target: "brain_extractors::llm",
+                                    memory_id = %format_args!("{:032x}", u128::from(mem.id)),
+                                    extractor_id = extractor_id_raw,
+                                    attempt1_error = %err1,
+                                    attempt2_error = %err2,
+                                    attempt1_len = resp1.content.len(),
+                                    attempt2_len = resp2.content.len(),
+                                    "llm extraction reply failed schema validation twice",
+                                );
                                 return ExtractionResult::failure(
                                     format!(
                                         "schema validation failed twice \
@@ -1788,17 +1889,15 @@ impl Extractor for LlmExtractor {
             };
 
             // ----- 5. Cache write ----------------------------------------------
-            if let Some(cache) = inner.cache.as_ref() {
+            if let Some((cache, keying, keys)) = cache_entry {
                 let blob = parsed.to_string().into_bytes();
                 let token_count = total_tokens.try_into().unwrap_or(u32::MAX);
                 if let Err(e) = cache_put(
                     cache,
-                    input_hash,
-                    extractor_id_raw,
-                    extractor_version,
-                    model_id_hash,
-                    credential_scope,
-                    blob,
+                    keys,
+                    keying,
+                    &cache_request,
+                    &blob,
                     token_count,
                     started,
                     self.cache_ttl,
@@ -1819,7 +1918,7 @@ impl Extractor for LlmExtractor {
     }
 }
 
-fn decode_cached(blob: &[u8], _schema: Option<&Value>) -> Result<Value, String> {
+fn decode_cached(blob: &[u8]) -> Result<Value, String> {
     let s = std::str::from_utf8(blob).map_err(|e| format!("non-UTF8 blob: {e}"))?;
     serde_json::from_str::<Value>(s).map_err(|e| format!("blob json parse: {e}"))
 }
@@ -1845,3 +1944,6 @@ fn extraction_failure_class(e: &LlmError) -> ExtractionFailureClass {
 }
 
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests;

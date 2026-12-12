@@ -1,9 +1,12 @@
 //! Supersession sweeper.
 //!
 //! Periodic low-priority worker that hard-deletes superseded
-//! statements past the configured retention. **Off by default**
-//! (`retention_seconds == 0`) retains superseded
-//! statements forever and lets operators opt in to sweeping.
+//! statements past the configured retention.
+//!
+//! It is scheduled by default but inert by default: retention defaults
+//! to `0`, which means keep superseded statements forever, and a cycle
+//! with zero retention sweeps nothing. Supersession history is
+//! therefore permanent unless an operator sets a non-zero retention.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -73,28 +76,31 @@ impl SupersessionSweeper {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("supersession sweeper wtxn: {e}")))?;
-        let summary: SweepSummary = sweep_superseded_statements(
-            &wtxn,
-            self.retention_seconds,
-            now_ns,
-            self.config.batch_size,
-            self.dry_run,
-        )
-        .map_err(|e| WorkerError::Internal(format!("supersession sweeper: {e}")))?;
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("supersession commit: {e}")))?;
-        tracing::debug!(
-            target: "brain_workers::supersession_sweeper",
-            scanned = summary.scanned,
-            deleted = summary.deleted,
-            dry_run_would_delete = summary.dry_run_would_delete,
-            "supersession sweep complete",
-        );
-        Ok(summary.deleted as usize)
+        let mut deleted = 0usize;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let wtxn = metadata
+                .statement_write_txn()
+                .map_err(|e| WorkerError::Internal(format!("supersession sweeper wtxn: {e}")))?;
+            let summary: SweepSummary = sweep_superseded_statements(
+                &wtxn,
+                self.retention_seconds,
+                now_ns,
+                self.config.batch_size,
+                self.dry_run,
+            )
+            .map_err(|e| WorkerError::Internal(format!("supersession sweeper: {e}")))?;
+            wtxn.commit()
+                .map_err(|e| WorkerError::Internal(format!("supersession commit: {e}")))?;
+            deleted = deleted.saturating_add(summary.deleted as usize);
+            tracing::debug!(
+                target: "brain_workers::supersession_sweeper",
+                scanned = summary.scanned,
+                deleted = summary.deleted,
+                dry_run_would_delete = summary.dry_run_would_delete,
+                "supersession sweep complete",
+            );
+        }
+        Ok(deleted)
     }
 }
 

@@ -27,17 +27,18 @@ use std::time::Instant;
 
 use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
-use brain_metadata::tables::edge::list_memory_edges_from;
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::RowScope;
+use brain_metadata::TextReader;
 use brain_protocol::envelope::request::ObservationInput;
 
+use crate::plan::common::SessionScope;
 use crate::plan::reason::ReasonPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid, Codebook};
 
 use super::analogical::{self, EvidenceTriple};
 use super::context::ExecutorContext;
 use super::error::ExecError;
+use super::reasoning_read::ReasoningContext;
 use super::result::{
     DerivedInference, EvidenceItem, InferenceKind, InferenceStep, InferenceStream,
     InferenceStreamTerminal, ReasonResult, ReasonStatus, ReasonTrace, ReasonTraceBase,
@@ -76,7 +77,15 @@ pub async fn execute_reason_stream(
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<InferenceStream, ExecError> {
-    let result = execute_reason(plan, ctx, trace).await?;
+    reason_stream(plan, ctx, trace)
+}
+
+pub fn reason_stream(
+    plan: ReasonPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<InferenceStream, ExecError> {
+    let result = execute_reason_inner(plan, ctx, trace)?;
     let confidence = result.confidence;
     let status = result.status;
     let trace_out = result.trace;
@@ -123,8 +132,17 @@ pub async fn execute_reason(
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<ReasonResult, ExecError> {
+    execute_reason_inner(plan, ctx, trace)
+}
+
+fn execute_reason_inner(
+    plan: ReasonPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<ReasonResult, ExecError> {
+    ctx.check()?;
     // 1. Base resolution.
-    let (base_scores, base_memories, base_trace) = resolve_base(&plan, ctx, trace)?;
+    let (base_scores, base_memories, mut base_trace) = resolve_base(&plan, ctx, trace)?;
     if base_scores.is_empty() {
         return Ok(ReasonResult {
             base_memories,
@@ -175,11 +193,18 @@ pub async fn execute_reason(
     // is as close to "X is blocked" as the record that says so. Each hit
     // is classified against the observation (`stance::stance_pass`):
     // supporting hits stay supporting, opposing hits become contradicting
-    // evidence, off-topic / state-silent hits are dropped, and whichever
-    // side is older than the newest opposing record is damped.
+    // evidence, and whichever side is older than the newest opposing
+    // record is damped. Off-topic hits and hits whose agreement could not
+    // be established — either text asserting no readable state, which is
+    // every observation the English cue lexicons cannot read — count
+    // towards neither sum, so such an observation aggregates to
+    // confidence `0.0` rather than to its ANN similarity. Both
+    // populations are reported separately on the trace: an empty
+    // aggregate means "the stance could not be read" or "nothing on this
+    // topic exists", and only the trace tells a caller which.
     let now = now_unix_nanos();
-    let scope = RowScope::new(ctx.caller_namespace, ctx.caller_space);
-    let observation_profile = observation_profile(&plan.observation, ctx);
+    let scope = ctx.scope();
+    let observation_profile = observation_profile(&plan.observation, ctx)?;
     let mut stance_contradicting: Vec<EvidenceItem> = Vec::new();
     let mut direct_supporting: Vec<EvidenceItem> = Vec::new();
     let mut direct_trace: Vec<ReasonTraceScoreBreakdown> = Vec::new();
@@ -201,12 +226,22 @@ pub async fn execute_reason(
                 .iter()
                 .filter_map(|id| base_scores.get(id).map(|s| (*id, *s)))
                 .collect();
-            let rtxn = ctx
-                .metadata
-                .read_txn()
-                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let (sup, con) = stance::stance_pass(&rtxn, scope, &observation_profile, &ranked, now);
-            for item in sup {
+            let rtxn = ctx.read()?;
+            let rows = stance::StanceRows::reasoning(&rtxn, scope, ctx, &plan.session_scope);
+            let pass = stance::stance_pass_with(
+                &rows,
+                rtxn.subject_keys(),
+                &observation_profile,
+                &ranked,
+                now,
+            )
+            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            rows.finish()?;
+            if trace {
+                base_trace.undetermined = pass.undetermined;
+                base_trace.unrelated = pass.unrelated;
+            }
+            for item in pass.supporting {
                 let sim = base_scores
                     .get(&item.memory_id)
                     .copied()
@@ -221,7 +256,7 @@ pub async fn execute_reason(
                     trace,
                 );
             }
-            for item in con {
+            for item in pass.contradicting {
                 let sim = base_scores
                     .get(&item.memory_id)
                     .copied()
@@ -259,6 +294,7 @@ pub async fn execute_reason(
         started,
         wall_ms,
         base_centroid.as_ref(),
+        &plan.session_scope,
         trace,
     )?;
 
@@ -276,6 +312,7 @@ pub async fn execute_reason(
         started,
         wall_ms,
         base_centroid.as_ref(),
+        &plan.session_scope,
         trace,
     )?;
     if trace {
@@ -310,40 +347,47 @@ pub async fn execute_reason(
     // `executor::analogical`). One fresh, deterministically seeded
     // `Codebook` per call, dropped at the end of this function; never
     // a shared/global mutable singleton.
-    let analogical_rtxn = ctx.metadata.read_txn().ok();
-    let observation_triple: Option<EvidenceTriple> =
-        analogical_rtxn
-            .as_ref()
-            .and_then(|rtxn| match &plan.observation {
-                ObservationInput::ByMemoryId(raw) => {
-                    analogical::resolve_statement_triple(rtxn, scope, MemoryId::from(*raw))
-                }
-                // No natural memory id to bridge to a statement for a
-                // ByText observation; analogical fit stays neutral for
-                // every item in this call (handled by `analogical_fit`'s
-                // None-either-side fallback).
-                ObservationInput::ByText(_) => None,
-            });
-    if let Some(rtxn) = &analogical_rtxn {
+    let analogical_rtxn = ctx.read()?;
+    let analogical_keys = analogical_rtxn.entity_keys();
+    let observation_triple = match (&plan.observation, analogical_keys) {
+        (ObservationInput::ByMemoryId(raw), Some(keys)) => {
+            analogical::resolve_statement_triple_checked(
+                &analogical_rtxn,
+                keys,
+                scope,
+                MemoryId::from(*raw),
+                Some(&plan.session_scope),
+                Some(ctx),
+            )?
+        }
+        _ => None,
+    };
+    if let Some(keys) = analogical_keys {
         let mut codebook = Codebook::new(analogical::ANALOGICAL_CODEBOOK_SEED);
         apply_analogical_fit(
             &mut supporting,
-            rtxn,
+            &analogical_rtxn,
+            keys,
             scope,
+            &plan.session_scope,
             observation_triple.as_ref(),
             &mut codebook,
             &mut scoring_trace,
             trace,
-        );
+            ctx,
+        )?;
         apply_analogical_fit(
             &mut contradicting,
-            rtxn,
+            &analogical_rtxn,
+            keys,
             scope,
+            &plan.session_scope,
             observation_triple.as_ref(),
             &mut codebook,
             &mut scoring_trace,
             trace,
-        );
+            ctx,
+        )?;
     }
 
     // Sort by (possibly nudged) score descending for a deterministic
@@ -397,12 +441,13 @@ pub async fn execute_reason(
         derive_inferences(
             ctx,
             scope,
+            &plan.session_scope,
             &observation_profile,
             &supporting,
             &contradicting,
             now,
             max_inferences.saturating_sub(1),
-        )
+        )?
     };
 
     Ok(ReasonResult {
@@ -424,6 +469,11 @@ pub async fn execute_reason(
 /// balance is scaled by the best item score. `ByMemoryId` keeps the
 /// plain balance (the observation memory is itself a stored record at
 /// score 1.0).
+///
+/// Base hits the stance pass could not adjudicate reach neither list, so
+/// they move the balance in neither direction; a `ByText` observation
+/// with no readable state therefore scores `0.0` — undetermined — however
+/// close its ANN neighbourhood is.
 fn aggregate_confidence(
     observation: &ObservationInput,
     supporting: &[EvidenceItem],
@@ -459,18 +509,26 @@ fn observation_claim(observation: &ObservationInput) -> Option<String> {
 }
 
 /// Stance profile of the observation: its own text for `ByText`, the
-/// stored memory text for `ByMemoryId` (empty profile when missing).
-fn observation_profile(observation: &ObservationInput, ctx: &ExecutorContext) -> stance::Profile {
+/// stored memory text for `ByMemoryId`.
+///
+/// A memory with no text gives an empty profile. A memory whose text exists
+/// and **cannot be opened** refuses the REASON: reasoning on an empty profile
+/// would answer about an observation the engine could not read, and an erased
+/// subject's memory would silently become an observation with no content.
+fn observation_profile(
+    observation: &ObservationInput,
+    ctx: &dyn ReasoningContext,
+) -> Result<stance::Profile, ExecError> {
     match observation {
-        ObservationInput::ByText(t) => stance::Profile::of(t),
+        ObservationInput::ByText(t) => Ok(stance::Profile::of(t)),
         ObservationInput::ByMemoryId(raw) => {
-            let text = ctx
-                .metadata
-                .read_txn()
-                .ok()
-                .and_then(|rtxn| stance::memory_text(&rtxn, MemoryId::from(*raw)))
+            let rtxn = ctx.read()?;
+            let texts = brain_metadata::TextReader::open(&rtxn, rtxn.subject_keys(), ctx.scope())
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            let text = stance::memory_text(&texts, MemoryId::from(*raw))
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
                 .unwrap_or_default();
-            stance::Profile::of(&text)
+            Ok(stance::Profile::of(&text))
         }
     }
 }
@@ -509,42 +567,50 @@ fn push_direct(
 }
 
 /// Draw up to `max_claims` claims outward from the statements of the
-/// final supporting + contradicting evidence (see
-/// `stance::derive_claims`). Best-effort: a read failure yields no
-/// derived claims, never an error.
+/// final supporting + contradicting evidence (see `stance::derive_claims`).
+///
+/// A store or transaction this call cannot obtain yields no derived claims,
+/// as before. A seed memory whose text exists and **cannot be opened**
+/// refuses: a dropped seed would quietly shrink the claim set over exactly
+/// the memories a destroyed key covers.
+#[allow(clippy::too_many_arguments)]
 fn derive_inferences(
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     scope: RowScope,
+    sessions: &SessionScope,
     observation: &stance::Profile,
     supporting: &[EvidenceItem],
     contradicting: &[EvidenceItem],
     now: u64,
     max_claims: usize,
-) -> Vec<DerivedInference> {
+) -> Result<Vec<DerivedInference>, ExecError> {
     if max_claims == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(rtxn) = ctx.metadata.read_txn() else {
-        return Vec::new();
+    let rtxn = ctx.read()?;
+    let Some(entity_keys) = rtxn.entity_keys() else {
+        return Ok(Vec::new());
     };
+    let texts = brain_metadata::TextReader::open(&rtxn, rtxn.subject_keys(), scope)
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     let mut seeds: Vec<MemoryId> = Vec::new();
     let mut stanced: Vec<stance::StancedItem> = Vec::new();
     for item in supporting.iter().chain(contradicting.iter()) {
-        if seeds.contains(&item.memory_id) {
+        if seeds.contains(&item.memory_id) || !ctx.allows(&rtxn, item.memory_id, sessions)? {
             continue;
         }
         seeds.push(item.memory_id);
-        let (Some(text), Some(time)) = (
-            stance::memory_text(&rtxn, item.memory_id),
-            stance::memory_time(&rtxn, scope, item.memory_id),
-        ) else {
+        let opened = stance::memory_text(&texts, item.memory_id)
+            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+        let (Some(text), Some(time)) = (opened, stance::memory_time(&rtxn, scope, item.memory_id))
+        else {
             continue;
         };
         let profile = stance::Profile::of(&text);
         stanced.push(stance::StancedItem {
             memory_id: item.memory_id,
             score: item.score,
-            stance: stance::Stance::Unrelated,
+            stance: stance::Stance::Undetermined,
             time,
             polarity: profile.polarity,
             tokens: profile.tokens,
@@ -568,7 +634,8 @@ fn derive_inferences(
             })
             .collect()
     };
-    stance::derive_claims(&rtxn, scope, &sources)
+    let rows = stance::StanceRows::reasoning(&rtxn, scope, ctx, sessions);
+    let out: Vec<DerivedInference> = stance::derive_claims_with(&rows, entity_keys, &sources)
         .into_iter()
         .map(|c| DerivedInference {
             claim: c.claim,
@@ -577,7 +644,9 @@ fn derive_inferences(
             confidence: c.confidence,
             inference_kind: InferenceKind::EvidenceAccumulation,
         })
-        .collect()
+        .collect();
+    rows.finish()?;
+    Ok(out)
 }
 
 fn now_unix_nanos() -> u64 {
@@ -597,32 +666,33 @@ fn now_unix_nanos() -> u64 {
 type ResolveBaseResult =
     Result<(HashMap<MemoryId, f32>, Vec<MemoryId>, ReasonTraceBase), ExecError>;
 
-fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> ResolveBaseResult {
+fn resolve_base(plan: &ReasonPlan, ctx: &dyn ReasoningContext, trace: bool) -> ResolveBaseResult {
     match &plan.observation {
         ObservationInput::ByMemoryId(raw) => {
+            let rtxn = ctx.read()?;
             let id = MemoryId::from(*raw);
-            // A tombstoned seed returns an empty base. The downstream
-            // BFS short-circuits to an empty result set, matching
-            // `search_active`'s silent-filter for ByText seeds.
-            if ctx.index.is_tombstoned(id) {
+            // A tombstoned seed yields an empty base.
+            if ctx.is_tombstoned(id) {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
             // Tenant wall: a foreign-tenant seed id would let REASON aggregate
             // over another tenant's subgraph. Out-of-scope (or missing) → empty
             // base, indistinguishable from tombstoned (leaks nothing).
-            if !ctx.memory_in_caller_scope(id) {
+            if !ctx.allows(&rtxn, id, &plan.session_scope)? {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
             let mut map = HashMap::with_capacity(1);
             map.insert(id, 1.0_f32);
             let base_trace = if trace {
-                let texts = fetch_trace_texts(&[id], ctx);
+                let texts = fetch_trace_texts(&[id], ctx)?;
                 ReasonTraceBase {
                     candidates: vec![ReasonTraceCandidate {
                         memory_id: id,
                         text: texts.get(&id).cloned(),
                         score: 1.0,
                     }],
+                    undetermined: Vec::new(),
+                    unrelated: Vec::new(),
                 }
             } else {
                 ReasonTraceBase::default()
@@ -630,25 +700,15 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
             Ok((map, vec![id], base_trace))
         }
         ObservationInput::ByText(text) => {
-            // Caller-supplied observation text — query side of BGE
-            // asymmetric retrieval.
-            let vector = ctx.embedder.embed_query(text)?;
             let k = plan
                 .aggregation
                 .max_supporting
                 .saturating_add(plan.aggregation.max_contradicting)
                 .max(1);
-            let hits: Vec<(MemoryId, f32)> = ctx
-                .index
-                .search_active(&vector, k, Some(BASE_RECALL_EF))
-                .into_iter()
-                // The shard HNSW is tenant-blind; keep only the caller's own
-                // memories as base candidates.
-                .filter(|(id, _)| ctx.memory_in_caller_scope(*id))
-                .collect();
+            let hits = ctx.search(text, &plan.session_scope, k, BASE_RECALL_EF)?;
             let base_trace = if trace {
                 let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
-                let texts = fetch_trace_texts(&ids, ctx);
+                let texts = fetch_trace_texts(&ids, ctx)?;
                 ReasonTraceBase {
                     candidates: hits
                         .iter()
@@ -658,6 +718,8 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                             score: *score,
                         })
                         .collect(),
+                    undetermined: Vec::new(),
+                    unrelated: Vec::new(),
                 }
             } else {
                 ReasonTraceBase::default()
@@ -669,29 +731,33 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
     }
 }
 
-/// Batched text lookup for the full-detail base-candidate trace. Best-
-/// effort: misses (tombstoned row races, non-UTF8, no text row) are
-/// silently skipped, matching `fetch_texts`'s precedent in the RECALL
-/// executor (`retrieval::executor::logic`). Only called when
-/// `trace = true`.
-fn fetch_trace_texts(ids: &[MemoryId], ctx: &ExecutorContext) -> HashMap<MemoryId, String> {
+/// Batched text lookup for the full-detail base-candidate trace. Only called
+/// when `trace = true`.
+///
+/// A memory with no text row is absent from the map; a text that exists and
+/// **cannot be opened** is a refusal. The two were one answer while text was
+/// plaintext, and conflating them now would let a trace report "no text" for a
+/// memory whose subject key was destroyed — a sealed class reading as an empty
+/// one, which is how a seal comes to cover less than it claims.
+fn fetch_trace_texts(
+    ids: &[MemoryId],
+    ctx: &dyn ReasoningContext,
+) -> Result<HashMap<MemoryId, String>, ExecError> {
     let mut out = HashMap::with_capacity(ids.len());
-    let Ok(rtxn) = ctx.metadata.read_txn() else {
-        return out;
-    };
-    let Ok(table) = rtxn.open_table(TEXTS_TABLE) else {
-        return out;
-    };
+    let rtxn = ctx.read()?;
+    let texts = TextReader::open(&rtxn, rtxn.subject_keys(), ctx.scope())
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     for id in ids {
-        if let Ok(Some(guard)) = table.get(id.to_be_bytes()) {
-            if let Ok(s) = std::str::from_utf8(guard.value()) {
-                if !s.is_empty() {
-                    out.insert(*id, s.to_string());
-                }
+        if let Some(s) = texts
+            .get_string(*id)
+            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
+        {
+            if !s.is_empty() {
+                out.insert(*id, s);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -713,10 +779,11 @@ fn walk_outward(
     edge_kinds: &HashSet<EdgeKind>,
     max_depth: usize,
     max_inferences: usize,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     started: Instant,
     wall_ms: u64,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
+    sessions: &SessionScope,
     trace: bool,
 ) -> Result<
     (
@@ -733,10 +800,7 @@ fn walk_outward(
         return Ok((Vec::new(), walk_trace, scoring_trace));
     }
 
-    let rtxn = ctx
-        .metadata
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let rtxn = ctx.read()?;
     let mut visited: HashMap<MemoryId, Crumb> = HashMap::new();
     let mut queue: VecDeque<MemoryId> = VecDeque::new();
 
@@ -769,22 +833,24 @@ fn walk_outward(
         }
         let candidate_depth = crumb.depth + 1;
 
-        let raw_edges = list_memory_edges_from(&rtxn, node, None)
-            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-
-        let mut neighbours: Vec<(EdgeKind, MemoryId, f32)> = Vec::with_capacity(raw_edges.len());
-        for (k, t, data) in raw_edges {
+        ctx.check()?;
+        let raw_edges = ctx.neighbours(&rtxn, node, true)?;
+        let mut neighbours = Vec::with_capacity(raw_edges.len());
+        for (k, t, weight) in raw_edges {
+            if trace && ctx.exact() && !ctx.allows(&rtxn, t, sessions)? {
+                continue;
+            }
             if trace {
                 walk_trace.considered.push(ReasonTraceEdgeCandidate {
                     memory_id: t,
                     edge_kind: k,
                     depth: candidate_depth,
                     from_memory_id: node,
-                    raw_score: data.weight,
+                    raw_score: weight,
                 });
             }
             if edge_kinds.contains(&k) {
-                neighbours.push((k, t, data.weight));
+                neighbours.push((k, t, weight));
             } else if trace {
                 walk_trace
                     .dropped_by_edge_kind
@@ -793,18 +859,17 @@ fn walk_outward(
                         edge_kind: k,
                         depth: candidate_depth,
                         from_memory_id: node,
-                        raw_score: data.weight,
+                        raw_score: weight,
                     });
             }
         }
 
         // Drop committed tombstoned memories from REASON traversals.
-        // Outside an active txn this is the only filter; inside one,
-        // the snap retain below layers in-flight tombstones on top.
+        // In-flight tombstones are applied after pending links are added.
         if trace {
             let mut kept = Vec::with_capacity(neighbours.len());
             for (k, t, w) in neighbours {
-                if ctx.index.is_tombstoned(t) {
+                if ctx.is_tombstoned(t) {
                     walk_trace
                         .dropped_by_tombstone
                         .push(ReasonTraceEdgeCandidate {
@@ -820,10 +885,10 @@ fn walk_outward(
             }
             neighbours = kept;
         } else {
-            neighbours.retain(|(_, t, _)| !ctx.index.is_tombstoned(*t));
+            neighbours.retain(|(_, t, _)| !ctx.is_tombstoned(*t));
         }
 
-        if let Some(snap) = &ctx.txn {
+        if let Some(snap) = ctx.overlay() {
             for (src, kind, tgt, w) in &snap.pending_links {
                 if *src == node && edge_kinds.contains(kind) {
                     neighbours.push((*kind, *tgt, *w));
@@ -834,6 +899,9 @@ fn walk_outward(
         }
 
         for (kind, next, weight) in neighbours {
+            if !ctx.allows(&rtxn, next, sessions)? {
+                continue;
+            }
             if visited.contains_key(&next) {
                 if trace {
                     walk_trace
@@ -848,6 +916,7 @@ fn walk_outward(
                 }
                 continue;
             }
+            let alignment = topic_alignment_factor(next, base_centroid, ctx)?;
             let new_depth = crumb.depth + 1;
             visited.insert(
                 next,
@@ -881,7 +950,6 @@ fn walk_outward(
                 .map(|w| w.abs())
                 .product::<f32>()
                 .max(0.0);
-            let alignment = topic_alignment_factor(next, base_centroid, &rtxn, ctx);
             let score = crumb.base_similarity * decay * weight_product * alignment;
             if trace {
                 scoring_trace.push(ReasonTraceScoreBreakdown {
@@ -983,17 +1051,28 @@ fn filter_and_trim(
 /// `ReasonTrace::scoring` already makes) so the nudge is inspectable
 /// in trace mode; a lookup miss there (item wasn't captured in the
 /// trace, e.g. `trace = false`) is silently skipped.
+#[allow(clippy::too_many_arguments)]
 fn apply_analogical_fit(
     items: &mut [EvidenceItem],
     rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
     scope: RowScope,
+    sessions: &SessionScope,
     observation_triple: Option<&EvidenceTriple>,
     codebook: &mut Codebook,
     scoring_trace: &mut [ReasonTraceScoreBreakdown],
     trace: bool,
-) {
+    ctx: &dyn ReasoningContext,
+) -> Result<(), ExecError> {
     for item in items.iter_mut() {
-        let candidate_triple = analogical::resolve_statement_triple(rtxn, scope, item.memory_id);
+        let candidate_triple = analogical::resolve_statement_triple_checked(
+            rtxn,
+            keys,
+            scope,
+            item.memory_id,
+            Some(sessions),
+            Some(ctx),
+        )?;
         let fit =
             analogical::analogical_fit(observation_triple, candidate_triple.as_ref(), codebook);
         item.score *= fit;
@@ -1011,31 +1090,34 @@ fn apply_analogical_fit(
             }
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Topic-alignment heuristic. Bundles the base memories' embeddings
 // into a single direction (sum + L2 normalize, the HRR bundling
-// algebra applied in the 384-dim embedding space) and damps evidence
+// algebra applied in the 1024-dim embedding space) and damps evidence
 // whose own embedding drifts away from that direction. Multiplicative
 // factor in [0, 1] — aligned candidates score at the unmodified
 // baseline; orthogonal/opposite candidates get quieted.
 // ---------------------------------------------------------------------------
 
-/// Build the consensus direction across a base set by re-embedding
-/// each member's stored text. Returns `None` when:
+/// Build the consensus direction across a base set from each member's
+/// stored vector. Returns `None` when:
 ///
 /// - the set is a singleton (centroid would equal the only input —
 ///   the damper degenerates to a self-cosine and provides no signal),
 /// - the observation is `ByText` (we already represent the user's
 ///   intent through `base_similarity`; layering it twice would
 ///   double-count rather than add a new axis),
-/// - any required text row is missing,
-/// - or the embedder errors / the sum is zero-norm.
+/// - no semantic retriever is provisioned,
+/// - a member's stored vector cannot be read,
+/// - fewer than two members carry a stored vector,
+/// - or the sum is zero-norm.
 fn build_base_centroid(
     observation: &ObservationInput,
     base: &HashMap<MemoryId, f32>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     trace: bool,
 ) -> (Option<[f32; VECTOR_DIM]>, ReasonTraceCentroid) {
     let mut out = ReasonTraceCentroid::default();
@@ -1058,44 +1140,19 @@ fn build_base_centroid(
         skip!("by_text_observation");
     }
 
-    let rtxn = match ctx.metadata.read_txn() {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::debug!(error = %e, "REASON base-centroid: read txn failed; skipping");
-            skip!(format!("read_txn_failed: {e}"));
-        }
-    };
-    let table = match rtxn.open_table(TEXTS_TABLE) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::debug!(error = %e, "REASON base-centroid: texts table open failed; skipping");
-            skip!(format!("table_open_failed: {e}"));
-        }
-    };
-
     let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(base.len());
     for id in base.keys() {
-        let row = match table.get(id.to_be_bytes()) {
-            Ok(r) => r,
+        match ctx.vector_for(*id) {
+            Ok(Some(v)) => vectors.push(v),
+            Ok(None) => {}
             Err(e) => {
-                tracing::debug!(?id, error = %e, "REASON base-centroid: text lookup failed; skipping");
-                skip!(format!("text_lookup_failed: {e}"));
-            }
-        };
-        let Some(guard) = row else { continue };
-        let text = match std::str::from_utf8(guard.value()) {
-            Ok(s) if !s.is_empty() => s,
-            _ => continue,
-        };
-        match ctx.embedder.embed(text) {
-            Ok(v) => vectors.push(v),
-            Err(e) => {
-                tracing::debug!(?id, error = %e, "REASON base-centroid: embed failed; skipping member");
+                tracing::debug!(?id, error = %e, "REASON base-centroid: vector unreadable; skipping");
+                skip!(format!("vector_unreadable: {e}"));
             }
         }
     }
     if vectors.len() < 2 {
-        skip!("missing_text_rows");
+        skip!("missing_vectors");
     }
     let refs: Vec<&[f32; VECTOR_DIM]> = vectors.iter().collect();
     match semantic_centroid::<VECTOR_DIM>(&refs) {
@@ -1111,44 +1168,678 @@ fn build_base_centroid(
 }
 
 /// Multiplicative factor in `[0, 1]` that quiets evidence whose
-/// memory text drifts away from the base set's consensus direction.
-/// Returns `1.0` (no damp) when no centroid is provided, when the
-/// memory has no text row, or when any read fails — keeping the
-/// existing scoring intact whenever VSA can't add signal.
+/// stored vector drifts away from the base set's consensus direction.
+/// Missing centroids, retrievers, and vectors give a neutral factor of
+/// `1.0`. Evidence vectors are read only when a centroid is available.
+/// An unreadable evidence vector fails the walk.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.
-///
-/// Takes the BFS-scoped read txn rather than acquiring a fresh one —
-/// `walk_outward` already holds the metadata mutex for the lifetime
-/// of the traversal and `parking_lot::Mutex` is non-reentrant.
 fn topic_alignment_factor(
     memory_id: MemoryId,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
-    rtxn: &redb::ReadTransaction,
-    ctx: &ExecutorContext,
-) -> f32 {
+    ctx: &dyn ReasoningContext,
+) -> Result<f32, ExecError> {
     let Some(centroid) = base_centroid else {
-        return 1.0;
+        return Ok(1.0);
     };
-    let table = match rtxn.open_table(TEXTS_TABLE) {
-        Ok(t) => t,
-        Err(_) => return 1.0,
-    };
-    let Ok(Some(guard)) = table.get(memory_id.to_be_bytes()) else {
-        return 1.0;
-    };
-    let text = match std::str::from_utf8(guard.value()) {
-        Ok(s) if !s.is_empty() => s,
-        _ => return 1.0,
-    };
-    let Ok(vector) = ctx.embedder.embed(text) else {
-        return 1.0;
+    let Some(vector) = (match ctx.vector_for(memory_id) {
+        Err(ExecError::Unsupported(_)) if !ctx.exact() => None,
+        result => result?,
+    }) else {
+        return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);
-    (1.0 + cos) / 2.0
+    Ok((1.0 + cos) / 2.0)
 }
 
-// ---------------------------------------------------------------------------
-// Tests live in `crates/brain-planner/tests/reason_executor.rs`.
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod session_scope_tests {
+    use super::super::evidence;
+    use super::super::path::{fixture, with_test_cue, Fixture};
+    use super::*;
+    use brain_core::{
+        EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, Statement,
+        StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+    };
+    use brain_metadata::entity::ops::{entity_put, MentionWrite};
+    use brain_protocol::envelope::request::ReasonRequest;
+    use futures_lite::future::block_on;
+
+    #[test]
+    fn stance_rivals_require_both_statement_and_memory_session_membership() {
+        use brain_metadata::tables::contradiction::{
+            contest_index_key, contradiction_outcome, ContradictionAudit,
+            STATEMENT_CONTRADICTION_AUDIT_TABLE,
+        };
+        for (rival_memory_session, rival_statement_session) in [(7, 8), (8, 7)] {
+            let f = fixture(&[7, rival_memory_session], &[]);
+            let entity = name(&f, 7, "OAuth login flow");
+            let seed = statement(&f, entity, 0, 7, 0.9, "Acme");
+            let rival = statement(&f, entity, 1, rival_statement_session, 0.9, "Stripe");
+            let store = f.ctx.tenant_store().unwrap();
+            let wtxn = store.write_txn().unwrap();
+            let predicate = predicate_get_or_create(&wtxn);
+            wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                .unwrap()
+                .insert(
+                    contest_index_key(f.ctx.caller_scope(), entity, predicate),
+                    ContradictionAudit {
+                        audit_id_bytes: [1; 16],
+                        subject_bytes: entity.to_bytes(),
+                        predicate_id: predicate.raw(),
+                        contradicting_statement_ids: vec![seed.to_bytes(), rival.to_bytes()],
+                        detected_at_unix_nanos: 1,
+                        resolved_at_unix_nanos: None,
+                        outcome: contradiction_outcome::PENDING,
+                    },
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let observation = stance::Profile::of("OAuth login flow is blocked");
+            let base = [(f.ids[0], 1.0)];
+            let unscoped = stance::stance_pass(
+                &rtxn,
+                store.subject_keys(),
+                f.ctx.caller_scope(),
+                &observation,
+                &base,
+                now_unix_nanos(),
+            )
+            .unwrap();
+            assert_eq!(unscoped.contradicting.len(), 1);
+            let sessions = SessionScope(vec![7.into()]);
+            let rows = stance::StanceRows::scoped(&rtxn, f.ctx.caller_scope(), &f.ctx, &sessions);
+            let scoped = stance::stance_pass_with(
+                &rows,
+                store.subject_keys(),
+                &observation,
+                &base,
+                now_unix_nanos(),
+            )
+            .unwrap();
+            assert!(scoped.contradicting.is_empty());
+            assert_eq!(scoped.supporting[0].score, 1.0);
+        }
+    }
+
+    #[test]
+    fn reason_pending_evidence_and_pending_seed_use_snapshot_session() {
+        block_on(async {
+            use crate::executor::context::{PendingMemorySnapshot, TxnSnapshot};
+            let mut f = fixture(&[7], &[]);
+            let pending = MemoryId::from(100u128);
+            let mut snap = TxnSnapshot::default();
+            snap.pending_memories.insert(
+                pending,
+                PendingMemorySnapshot {
+                    vector: [0.0; VECTOR_DIM],
+                    salience: 0.5,
+                    kind: brain_core::MemoryKind::Episodic,
+                    session_id: SessionId(8),
+                    created_at_unix_nanos: 1,
+                },
+            );
+            snap.pending_links
+                .push((f.ids[0], EdgeKind::Supports, pending, 1.0));
+            f.ctx = f.ctx.with_txn(std::sync::Arc::new(snap));
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, false).await.unwrap();
+            assert!(unscoped.supporting.iter().any(|e| e.memory_id == pending));
+            let scoped = execute_reason(plan(&f, Some(vec![7])), &f.ctx, false)
+                .await
+                .unwrap();
+            assert!(scoped.supporting.iter().all(|e| e.memory_id != pending));
+            let mut p = plan(&f, Some(vec![8]));
+            p.observation = ObservationInput::ByMemoryId(pending.raw());
+            assert_eq!(
+                execute_reason(p.clone(), &f.ctx, false)
+                    .await
+                    .unwrap()
+                    .base_memories,
+                vec![pending]
+            );
+            p.session_scope = SessionScope(vec![7.into()]);
+            assert!(execute_reason(p, &f.ctx, false)
+                .await
+                .unwrap()
+                .base_memories
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn derived_claims_filter_cited_memory_sessions_independently_of_statement_sessions() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[]);
+            let entity = name(&f, 7, "OAuth login flow");
+            statement(&f, entity, 0, 7, 0.9, "Acme");
+            statement(&f, entity, 1, 7, 0.9, "Stripe");
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, false).await.unwrap();
+            assert!(unscoped.derived.iter().any(|d| d.claim.contains("Stripe")));
+            let scoped = execute_reason(plan(&f, Some(vec![7])), &f.ctx, false)
+                .await
+                .unwrap();
+            assert!(scoped.derived.iter().any(|d| d.claim.contains("Acme")));
+            assert!(scoped.derived.iter().all(|d| !d.claim.contains("Stripe")));
+            assert!(scoped
+                .derived
+                .iter()
+                .flat_map(|d| d.supporting.iter().chain(d.contradicting.iter()))
+                .all(|e| e.memory_id != f.ids[1]));
+        });
+    }
+
+    fn plan(f: &Fixture, filter: Option<Vec<u64>>) -> ReasonPlan {
+        crate::planner::reason::plan_reason_inner(
+            &ReasonRequest {
+                observation: ObservationInput::ByMemoryId(f.ids[0].raw()),
+                depth: 3,
+                confidence_threshold: 0.0,
+                session_filter: filter,
+                max_inferences: 5,
+                budget_wall_time_ms: 10_000,
+                txn_id: None,
+                act_as: None,
+                trace: false,
+            },
+            &crate::context::PlannerContext::default(),
+        )
+        .unwrap()
+    }
+
+    fn name(f: &Fixture, session: u64, spelling: &str) -> EntityId {
+        let store = f.ctx.tenant_store().unwrap();
+        let wtxn = store.write_txn().unwrap();
+        let id = EntityId::new();
+        entity_put(
+            &wtxn,
+            store.entity_keys().unwrap(),
+            f.ctx.caller_scope(),
+            id,
+            EntityType::PERSON_ID,
+            &MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(session),
+                f.ids[0],
+                1,
+                spelling,
+            ),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn statement(
+        f: &Fixture,
+        subject: EntityId,
+        memory: usize,
+        session: u64,
+        confidence: f32,
+        object: &str,
+    ) -> StatementId {
+        let store = f.ctx.tenant_store().unwrap();
+        let wtxn = store.statement_write_txn().unwrap();
+        let predicate = predicate_get_or_create(&wtxn);
+        let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            f.ids[memory],
+            brain_core::SourceGroup::from_group_id(1),
+            confidence,
+            1,
+            ExtractorId::from(0),
+        )]);
+        let stmt = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(object.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            confidence,
+            evidence,
+            ExtractorId::from(0),
+            1,
+            1,
+        );
+        let id = brain_metadata::statement::statement_create(
+            &wtxn,
+            f.ctx.caller_scope(),
+            SessionId(session),
+            &stmt,
+            1,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn predicate_get_or_create(wtxn: &redb::WriteTransaction) -> brain_core::PredicateId {
+        brain_metadata::schema::predicate::predicate_intern(
+            wtxn,
+            brain_metadata::DeclScope::base("test"),
+            "works_at",
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reason_scopes_both_walks_and_keeps_sessionless_edges() {
+        block_on(async {
+            let f = fixture(
+                &[7, 7, 8, 7, 8],
+                &[
+                    (0, EdgeKind::Supports, 1),
+                    (0, EdgeKind::Supports, 2),
+                    (0, EdgeKind::Contradicts, 3),
+                    (0, EdgeKind::Contradicts, 4),
+                ],
+            );
+            let scoped = execute_reason(plan(&f, Some(vec![7])), &f.ctx, true)
+                .await
+                .unwrap();
+            assert_eq!(scoped.base_memories, vec![f.ids[0]]);
+            assert_eq!(
+                scoped
+                    .supporting
+                    .iter()
+                    .map(|e| e.memory_id)
+                    .collect::<HashSet<_>>(),
+                [f.ids[0], f.ids[1]].into_iter().collect::<HashSet<_>>()
+            );
+            assert_eq!(
+                scoped
+                    .contradicting
+                    .iter()
+                    .map(|e| e.memory_id)
+                    .collect::<Vec<_>>(),
+                vec![f.ids[3]]
+            );
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, false).await.unwrap();
+            assert_eq!(unscoped.supporting.len(), 3);
+            assert_eq!(unscoped.contradicting.len(), 2);
+            let empty = execute_reason(plan(&f, Some(vec![])), &f.ctx, false)
+                .await
+                .unwrap();
+            assert_eq!(empty.supporting.len(), unscoped.supporting.len());
+            assert_eq!(empty.contradicting.len(), unscoped.contradicting.len());
+            assert_eq!(empty.confidence, unscoped.confidence);
+        });
+    }
+
+    #[test]
+    fn reason_memory_id_seed_and_unknown_session_are_scoped() {
+        block_on(async {
+            let f = fixture(&[7, 8], &[(0, EdgeKind::Supports, 1)]);
+            for sessions in [vec![8], vec![99]] {
+                let p = plan(&f, Some(sessions));
+                assert!(p.base_recall.is_none());
+                let result = execute_reason(p, &f.ctx, true).await.unwrap();
+                assert!(result.base_memories.is_empty());
+                assert!(result.supporting.is_empty());
+                assert!(result.contradicting.is_empty());
+                assert!(result.derived.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn reason_text_base_is_scoped_before_stance_and_trace() {
+        block_on(async {
+            let f = with_test_cue(fixture(&[7, 8], &[]), "OAuth login flow is blocked");
+            for (filter, expected) in [(None, 2), (Some(vec![7]), 1), (Some(vec![99]), 0)] {
+                let mut p = plan(&f, filter);
+                p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
+                let result = execute_reason(p, &f.ctx, true).await.unwrap();
+                assert_eq!(result.base_memories.len(), expected);
+                assert_eq!(result.supporting.len(), expected);
+                assert_eq!(result.trace.unwrap().base.candidates.len(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn text_base_searches_past_out_of_scope_top_k() {
+        block_on(async {
+            let mut f = with_test_cue(fixture(&[8, 8, 7], &[]), "OAuth login flow is blocked");
+            let mut query = [0.0; VECTOR_DIM];
+            query[0] = 1.0;
+            let mut allowed = [0.0; VECTOR_DIM];
+            allowed[0] = 0.6;
+            allowed[1] = 0.8;
+            f.insert_vector(f.ids[2], &allowed);
+
+            let mut p = plan(&f, Some(vec![7]));
+            p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
+            p.aggregation.max_supporting = 1;
+            p.aggregation.max_contradicting = 1;
+            let unscoped = f.ctx.index.search_active(&query, 2, Some(BASE_RECALL_EF));
+            assert_eq!(unscoped.len(), 2);
+            assert!(unscoped.iter().all(|(id, _)| f.ids[..2].contains(id)));
+
+            let result = execute_reason(p, &f.ctx, true).await.unwrap();
+            assert_eq!(result.base_memories, vec![f.ids[2]]);
+            let trace = result.trace.unwrap();
+            assert_eq!(trace.base.candidates.len(), 1);
+            assert_eq!(trace.base.candidates[0].memory_id, f.ids[2]);
+        });
+    }
+
+    #[test]
+    fn analogical_resolution_filters_statement_session_before_best_confidence() {
+        let f = fixture(&[7], &[]);
+        let entity = name(&f, 7, "Alice");
+        statement(&f, entity, 0, 7, 0.5, "admitted");
+        statement(&f, entity, 0, 8, 0.9, "excluded");
+        let store = f.ctx.tenant_store().unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let resolve = |sessions| {
+            analogical::resolve_statement_triple_with_sessions(
+                &rtxn,
+                store.entity_keys().unwrap(),
+                f.ctx.caller_scope(),
+                f.ids[0],
+                Some(&SessionScope(sessions)),
+            )
+        };
+        assert_eq!(resolve(vec![]).unwrap().object, "excluded");
+        assert_eq!(resolve(vec![7.into()]).unwrap().object, "admitted");
+        assert!(resolve(vec![99.into()]).is_none());
+    }
+
+    #[test]
+    fn statement_backed_reason_keeps_foreign_statements_out_of_analogical_scores_and_claims() {
+        block_on(async {
+            let f = fixture(&[7, 7], &[(0, EdgeKind::Supports, 1)]);
+            let entity = name(&f, 7, "OAuth login flow");
+            statement(&f, entity, 0, 7, 0.9, "Acme");
+            statement(&f, entity, 1, 8, 0.9, "Stripe");
+            let result = execute_reason(plan(&f, Some(vec![7])), &f.ctx, true)
+                .await
+                .unwrap();
+            let candidate = result
+                .trace
+                .unwrap()
+                .scoring
+                .into_iter()
+                .find(|e| e.memory_id == f.ids[1])
+                .unwrap();
+            assert_eq!(candidate.analogical_fit, 1.0);
+            assert!(result.derived.iter().all(|d| !d.claim.contains("Stripe")));
+            assert!(result.derived.iter().any(|d| d.claim.contains("Acme")));
+            let unscoped = execute_reason(plan(&f, None), &f.ctx, true).await.unwrap();
+            assert!(unscoped.derived.iter().any(|d| d.claim.contains("Stripe")));
+            let p = plan(&f, Some(vec![7]));
+            let store = f.ctx.tenant_store().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let keys = store.entity_keys().unwrap();
+            let obs = analogical::resolve_statement_triple_with_sessions(
+                &rtxn,
+                keys,
+                f.ctx.caller_scope(),
+                f.ids[0],
+                Some(&SessionScope::default()),
+            )
+            .unwrap();
+            let cand = analogical::resolve_statement_triple_with_sessions(
+                &rtxn,
+                keys,
+                f.ctx.caller_scope(),
+                f.ids[1],
+                Some(&SessionScope::default()),
+            )
+            .unwrap();
+            let expected = analogical::analogical_fit(
+                Some(&obs),
+                Some(&cand),
+                &mut Codebook::new(analogical::ANALOGICAL_CODEBOOK_SEED),
+            );
+            assert_eq!(
+                unscoped
+                    .trace
+                    .unwrap()
+                    .scoring
+                    .iter()
+                    .find(|e| e.memory_id == f.ids[1])
+                    .unwrap()
+                    .analogical_fit,
+                expected
+            );
+            assert!(p.base_recall.is_none());
+        });
+    }
+
+    #[test]
+    fn mention_sessions_scope_names_without_scoping_identity() {
+        let f = fixture(&[7], &[]);
+        let entity = name(&f, 8, "Outside name");
+        let store = f.ctx.tenant_store().unwrap();
+        let wtxn = store.write_txn().unwrap();
+        brain_metadata::entity::ops::entity_mention_record(
+            &wtxn,
+            store.entity_keys().unwrap(),
+            entity,
+            &MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(7),
+                f.ids[0],
+                2,
+                "Inside name",
+            ),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let keys = store.entity_keys().unwrap();
+        assert!(
+            brain_metadata::entity::ops::entity_identity_get(&rtxn, entity)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            evidence::render_subject(
+                &rtxn,
+                keys,
+                &SubjectRef::Entity(entity),
+                Some(&SessionScope::default()),
+            )
+            .as_deref(),
+            Some("Outside name")
+        );
+        assert_eq!(
+            evidence::render_subject(
+                &rtxn,
+                keys,
+                &SubjectRef::Entity(entity),
+                Some(&SessionScope(vec![7.into()])),
+            )
+            .as_deref(),
+            Some("Inside name")
+        );
+        assert!(evidence::render_subject(
+            &rtxn,
+            keys,
+            &SubjectRef::Entity(entity),
+            Some(&SessionScope(vec![99.into()])),
+        )
+        .is_none());
+    }
+
+    use brain_index::{
+        RankedItem, SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
+        SemanticScope, SpaceVectorSource,
+    };
+    use std::sync::Arc;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StoredVectors {
+        vectors: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>,
+        reads: AtomicUsize,
+    }
+
+    impl StoredVectors {
+        fn new(vectors: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>) -> Self {
+            Self {
+                vectors,
+                reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SemanticRetriever for StoredVectors {
+        fn retrieve(
+            &self,
+            _: &SemanticQuery,
+            _: SemanticScope,
+            _: &SemanticRetrieverConfig,
+            _: Option<&dyn SpaceVectorSource>,
+        ) -> Result<Vec<RankedItem>, SemanticError> {
+            Ok(Vec::new())
+        }
+
+        fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            match self.vectors.get(&id) {
+                Some(Some(v)) => Ok(Some(*v)),
+                Some(None) => Err(SemanticError::PayloadUnreadable),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn unit(axis: usize) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0; VECTOR_DIM];
+        v[axis] = 1.0;
+        v
+    }
+
+    fn base_of(ids: &[MemoryId]) -> HashMap<MemoryId, f32> {
+        ids.iter().map(|id| (*id, 1.0)).collect()
+    }
+
+    fn ctx_with(stored: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>) -> ExecutorContext {
+        let f = fixture(&[1], &[]);
+        f.ctx
+            .with_semantic_retriever(Arc::new(StoredVectors::new(stored)))
+    }
+
+    #[test]
+    fn reason_centroid_built_from_stored_vectors_without_embedding() {
+        let (a, b) = (MemoryId::from(1u128), MemoryId::from(2u128));
+        let ctx = ctx_with(HashMap::from([(a, Some(unit(0))), (b, Some(unit(1)))]));
+        let observation = ObservationInput::ByMemoryId(1u128);
+        let (centroid, trace) = build_base_centroid(&observation, &base_of(&[a, b]), &ctx, true);
+        let centroid = centroid.expect("two stored vectors bundle into a centroid");
+        assert!(trace.computed);
+        assert!(cosine_to_centroid(&unit(0), &centroid) > 0.7);
+        assert!(cosine_to_centroid(&unit(1), &centroid) > 0.7);
+        assert!(cosine_to_centroid(&unit(2), &centroid).abs() < 1e-6);
+
+        let aligned = topic_alignment_factor(a, Some(&centroid), &ctx).unwrap();
+        let missing = topic_alignment_factor(MemoryId::from(9u128), Some(&centroid), &ctx).unwrap();
+        assert!(aligned > 0.8, "aligned={aligned}");
+        assert!(
+            (missing - 1.0).abs() < f32::EPSILON,
+            "no stored vector is neutral"
+        );
+    }
+
+    #[test]
+    fn reason_centroid_skipped_when_vector_missing() {
+        let (a, b) = (MemoryId::from(1u128), MemoryId::from(2u128));
+        let ctx = ctx_with(HashMap::from([(a, Some(unit(0))), (b, None)]));
+        let observation = ObservationInput::ByMemoryId(1u128);
+        let (centroid, trace) = build_base_centroid(&observation, &base_of(&[a, b]), &ctx, true);
+        assert!(centroid.is_none());
+        assert!(!trace.computed);
+        assert!(trace
+            .skipped_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("vector_unreadable")));
+        assert!(
+            (topic_alignment_factor(a, centroid.as_ref(), &ctx).unwrap() - 1.0).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn topic_alignment_without_centroid_reads_no_evidence() {
+        let f = fixture(&[1], &[]);
+        let id = f.ids[0];
+        let retriever = Arc::new(StoredVectors::new(HashMap::from([(id, None)])));
+        let ctx = f.ctx.with_semantic_retriever(retriever.clone());
+
+        assert!((topic_alignment_factor(id, None, &ctx).unwrap() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(retriever.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn topic_alignment_walk_propagates_unreadable_evidence() {
+        let f = fixture(&[1, 1, 1], &[(0, EdgeKind::Supports, 2)]);
+        let [first, second, evidence] = f.ids.as_slice() else {
+            panic!("expected two centroid inputs and one evidence memory");
+        };
+        let base = base_of(&[*first, *second]);
+        let observation = ObservationInput::ByMemoryId(first.raw());
+        for evidence_vector in [Some(unit(0)), None] {
+            let ctx = f
+                .ctx
+                .clone()
+                .with_semantic_retriever(Arc::new(StoredVectors::new(HashMap::from([
+                    (*first, Some(unit(0))),
+                    (*second, Some(unit(0))),
+                    (*evidence, evidence_vector),
+                ]))));
+            let (centroid, _) = build_base_centroid(&observation, &base, &ctx, false);
+            let centroid = centroid.expect("two readable base vectors");
+            let result = walk_outward(
+                &base,
+                &HashSet::from([EdgeKind::Supports]),
+                1,
+                5,
+                &ctx,
+                Instant::now(),
+                5_000,
+                Some(&centroid),
+                &SessionScope::default(),
+                false,
+            );
+            if evidence_vector.is_some() {
+                let (supporting, _, _) = result.unwrap();
+                assert!(supporting.iter().any(|item| item.memory_id == *evidence));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ExecError::MetadataReadFailed(cause))
+                        if cause == SemanticError::PayloadUnreadable.to_string()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn topic_alignment_read_error_propagates() {
+        let unreadable = MemoryId::from(1u128);
+        let missing = MemoryId::from(2u128);
+        let ctx = ctx_with(HashMap::from([(unreadable, None)]));
+        let centroid = unit(0);
+
+        let error = topic_alignment_factor(unreadable, Some(&centroid), &ctx).unwrap_err();
+        assert!(matches!(
+            error,
+            ExecError::MetadataReadFailed(cause)
+                if cause == SemanticError::PayloadUnreadable.to_string()
+        ));
+        let factor = topic_alignment_factor(missing, Some(&centroid), &ctx).unwrap();
+        assert!((factor - 1.0).abs() < f32::EPSILON);
+    }
+}

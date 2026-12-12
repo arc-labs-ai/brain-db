@@ -3,7 +3,7 @@
 use brain_core::{EntityId, MemoryId, StatementId};
 use brain_index::{RankedItem, RankedItemId};
 
-use super::{fuse, fuse_rrf, FusedItem, FusionMethod, DEFAULT_K};
+use super::{fuse_rrf, FusedItem, DEFAULT_K};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 // ---------------------------------------------------------------------------
@@ -18,7 +18,6 @@ fn memory_item(slot: u64, rank: u32, score: f32) -> RankedItem {
         snippet: None,
     }
 }
-
 fn statement_item(byte: u8, rank: u32, score: f32) -> RankedItem {
     RankedItem {
         id: RankedItemId::Statement(StatementId::from([byte; 16])),
@@ -27,7 +26,6 @@ fn statement_item(byte: u8, rank: u32, score: f32) -> RankedItem {
         snippet: None,
     }
 }
-
 fn entity_item(byte: u8, rank: u32, score: f32) -> RankedItem {
     RankedItem {
         id: RankedItemId::Entity(EntityId::from([byte; 16])),
@@ -43,47 +41,6 @@ fn find<'a>(out: &'a [FusedItem], id: &RankedItemId) -> Option<&'a FusedItem> {
 
 fn approx_eq(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
-}
-
-// ---------------------------------------------------------------------------
-// Score-aware fusion — magnitude is preserved (RRF's blind spot).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn relative_score_preserves_magnitude_unlike_rrf() {
-    // One retriever, three hits with a sharp score gap between #1 and
-    // the rest. Rank-only RRF flattens that gap (ranks 1/2/3 differ by
-    // ~1/61 vs 1/62); relative-score fusion keeps it (norm 1.0 vs 0.1).
-    let items = vec![
-        memory_item(1, 1, 0.95),
-        memory_item(2, 2, 0.50),
-        memory_item(3, 3, 0.45),
-    ];
-    let outputs = vec![(Retriever::Semantic, items)];
-    let weights = PerRetrieverWeights::default(); // all 1.0
-
-    let rrf = fuse_rrf(&outputs, DEFAULT_K, &weights);
-    let rel = fuse(&outputs, DEFAULT_K, &weights, FusionMethod::RelativeScore);
-
-    // Both rank the strong hit first.
-    let strong = RankedItemId::Memory(MemoryId::pack(0, 1, 0));
-    let mid = RankedItemId::Memory(MemoryId::pack(0, 2, 0));
-    assert_eq!(rrf[0].id, strong);
-    assert_eq!(rel[0].id, strong);
-
-    // RRF gap #1 vs #2 is tiny (rank-driven); relative-score gap is
-    // large (score-driven): min-max maps 0.95->1.0 and 0.50->0.1.
-    let rrf_gap = find(&rrf, &strong).unwrap().fused_score - find(&rrf, &mid).unwrap().fused_score;
-    let rel_gap = find(&rel, &strong).unwrap().fused_score - find(&rel, &mid).unwrap().fused_score;
-    assert!(
-        rrf_gap < 0.001,
-        "rrf gap should be negligible, got {rrf_gap}"
-    );
-    assert!(
-        rel_gap > 0.85,
-        "relative-score gap should reflect the score gap, got {rel_gap}"
-    );
-    assert!(approx_eq(find(&rel, &strong).unwrap().fused_score, 1.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -103,26 +60,16 @@ fn single_retriever_passthrough_score_matches_formula() {
     let fused = fuse_rrf(&outputs, DEFAULT_K, &weights);
 
     assert_eq!(fused.len(), 3);
-    // Equal weight = 1.0, k = 60.
-    assert!(approx_eq(fused[0].fused_score, 1.0 / (60.0 + 1.0)));
-    assert!(approx_eq(fused[1].fused_score, 1.0 / (60.0 + 2.0)));
-    assert!(approx_eq(fused[2].fused_score, 1.0 / (60.0 + 3.0)));
-}
-
-#[test]
-fn adaptive_k_buckets_by_pool_size() {
-    use super::adaptive_k;
-    assert_eq!(adaptive_k(0), 15);
-    assert_eq!(adaptive_k(199), 15);
-    assert_eq!(adaptive_k(200), 30);
-    assert_eq!(adaptive_k(1999), 30);
-    assert_eq!(adaptive_k(2000), 60);
+    // Equal weight = 1.0, k = 30.
+    assert!(approx_eq(fused[0].fused_score, 1.0 / (30.0 + 1.0)));
+    assert!(approx_eq(fused[1].fused_score, 1.0 / (30.0 + 2.0)));
+    assert!(approx_eq(fused[2].fused_score, 1.0 / (30.0 + 3.0)));
 }
 
 #[test]
 fn formula_matches_spec_example() {
-    // rank 1 contributes 1/61 ≈ 0.0164;
-    // rank 10 contributes 1/70 ≈ 0.0143.
+    // At the default k = 30, rank 1 contributes 1/31 ≈ 0.0323;
+    // rank 10 contributes 1/40 = 0.025.
     let items_rank1 = vec![memory_item(1, 1, 1.0)];
     let items_rank10 = vec![memory_item(2, 10, 1.0)];
     let weights = PerRetrieverWeights::default();
@@ -130,8 +77,8 @@ fn formula_matches_spec_example() {
     let f1 = fuse_rrf(&[(Retriever::Semantic, items_rank1)], DEFAULT_K, &weights);
     let f10 = fuse_rrf(&[(Retriever::Semantic, items_rank10)], DEFAULT_K, &weights);
 
-    assert!((f1[0].fused_score - 1.0 / 61.0).abs() < 1e-9);
-    assert!((f10[0].fused_score - 1.0 / 70.0).abs() < 1e-9);
+    assert!((f1[0].fused_score - 1.0 / 31.0).abs() < 1e-9);
+    assert!((f10[0].fused_score - 1.0 / 40.0).abs() < 1e-9);
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +146,7 @@ fn union_two_retrievers_same_doc_sums_contributions() {
     ];
     let fused = fuse_rrf(&outputs, DEFAULT_K, &PerRetrieverWeights::default());
     assert_eq!(fused.len(), 1);
-    let expected = 1.0 / 61.0 + 1.0 / 62.0;
+    let expected = 1.0 / 31.0 + 1.0 / 32.0;
     assert!(approx_eq(fused[0].fused_score, expected));
     assert_eq!(fused[0].contributing.len(), 2);
 }
@@ -247,7 +194,7 @@ fn document_absent_from_one_retriever_contributes_zero_from_it() {
     let fused = fuse_rrf(&outputs, DEFAULT_K, &PerRetrieverWeights::default());
     assert_eq!(fused.len(), 2);
     for item in &fused {
-        assert!(approx_eq(item.fused_score, 1.0 / 61.0));
+        assert!(approx_eq(item.fused_score, 1.0 / 31.0));
         assert_eq!(item.contributing.len(), 1);
     }
 }
@@ -324,7 +271,7 @@ fn ties_break_deterministically_by_id() {
         ),
     ];
     let fused = fuse_rrf(&outputs, DEFAULT_K, &PerRetrieverWeights::default());
-    // Both have score 1/61 + 1/62. Sorted by raw id bytes
+    // Both have score 1/31 + 1/32. Sorted by raw id bytes
     // ascending; id_low's raw u128 is smaller than id_high's.
     assert_eq!(fused.len(), 2);
     assert!(approx_eq(fused[0].fused_score, fused[1].fused_score));
@@ -353,7 +300,7 @@ fn empty_retriever_list_is_harmless() {
     ];
     let fused = fuse_rrf(&outputs, DEFAULT_K, &PerRetrieverWeights::default());
     assert_eq!(fused.len(), 1);
-    assert!(approx_eq(fused[0].fused_score, 1.0 / 61.0));
+    assert!(approx_eq(fused[0].fused_score, 1.0 / 31.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +410,7 @@ mod property {
 #[test]
 fn fuse_rrf_uniform_weights_matches_unweighted() {
     // Backward-compat sanity: passing the default (all-1.0)
-    // weights must reproduce the historical (uniform) fused
+    // weights must reproduce the uniform fused
     // ordering and scores.
     let outputs = vec![
         (
@@ -496,7 +443,7 @@ fn fuse_rrf_uniform_weights_matches_unweighted() {
 #[test]
 fn fuse_rrf_weighted_graph_promotes_graph_results() {
     // Doc S is semantic-rank-1; doc G is graph-rank-1. With
-    // uniform weights they tie on fused score (both 1/61); with
+    // uniform weights they tie on fused score (both 1/31); with
     // graph weight 2.0, G must outrank S.
     let s_id = MemoryId::pack(0, 1, 0);
     let g_id = MemoryId::pack(0, 99, 0);
@@ -609,13 +556,11 @@ fn mixed_id_variants_fuse_independently() {
 
 // ---------------------------------------------------------------------------
 // Property tests — the RRF math surface: no-panic / no-NaN, determinism,
-// rank monotonicity, coverage monotonicity, single-lane passthrough, and
-// the adaptive-k buckets.
+// rank monotonicity, coverage monotonicity, and single-lane passthrough.
 // ---------------------------------------------------------------------------
 
 mod rrf_properties {
     use super::*;
-    use crate::retrieval::fusion::adaptive_k;
 
     use proptest::collection::vec as pvec;
     use proptest::prelude::*;
@@ -678,26 +623,6 @@ mod rrf_properties {
                     w[0].fused_score,
                     w[1].fused_score,
                 );
-            }
-        }
-
-        /// Every fusion strategy (RRF + both relative-score variants)
-        /// is NaN-safe under the same arbitrary inputs.
-        #[test]
-        fn all_methods_are_nan_safe(outputs in outputs_strategy()) {
-            for method in [
-                FusionMethod::Rrf,
-                FusionMethod::RelativeScore,
-                FusionMethod::RelativeScoreZScore,
-            ] {
-                let fused = fuse(&outputs, DEFAULT_K, &weights(), method);
-                for f in &fused {
-                    prop_assert!(
-                        !f.fused_score.is_nan(),
-                        "{:?} produced NaN score",
-                        method,
-                    );
-                }
             }
         }
 
@@ -784,24 +709,6 @@ mod rrf_properties {
             let fused = fuse_rrf(&[(Retriever::Semantic, items)], DEFAULT_K, &weights());
             let got: Vec<RankedItemId> = fused.iter().map(|f| f.id).collect();
             prop_assert_eq!(got, want);
-        }
-
-        /// `adaptive_k` returns exactly the documented bucket for every
-        /// pool size, and is non-decreasing in pool size.
-        #[test]
-        fn adaptive_k_matches_documented_buckets(pool in 0usize..5000usize) {
-            let k = adaptive_k(pool);
-            let expected = if pool < 200 {
-                15
-            } else if pool < 2_000 {
-                30
-            } else {
-                DEFAULT_K
-            };
-            prop_assert_eq!(k, expected, "pool {} got k={}", pool, k);
-            if pool > 0 {
-                prop_assert!(adaptive_k(pool - 1) <= k, "adaptive_k not monotone at {pool}");
-            }
         }
     }
 }

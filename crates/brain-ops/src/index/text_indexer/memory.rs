@@ -1,19 +1,28 @@
 //! Memory text indexer worker.
 //!
-//! Hooks the ENCODE / FORGET post-commit pipelines into
-//! `memory_text.tantivy/`.
+//! Hooks the ENCODE / FORGET post-commit pipelines into each space's own
+//! memory-text index. An op is routed by the namespace in its memory id and
+//! the space it names, so a memory's lexical document is only ever written to
+//! its own space's index.
 
+use redb::ReadableTable;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, MemoryKind, SpaceId};
-use brain_index::{schema_payload_json, IndexHandle, LexicalScope};
+use brain_index::{schema_payload_json, IndexHandle};
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::MetadataDb;
+use brain_metadata::TextReader;
 use flume::{bounded, Receiver, Sender};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
 use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
+#[cfg(target_os = "linux")]
+use tracing::Instrument as _;
 use tracing::{error, warn};
 
 use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
@@ -24,6 +33,10 @@ pub enum MemoryTextOp {
     Upsert {
         id: MemoryId,
         text: String,
+        /// The memory's HyPE questions, appended to the indexed body so the
+        /// lexical lane matches a cue phrased as a question. Empty at encode
+        /// time — HyPE generates them after the write acks and re-upserts.
+        questions: Vec<String>,
         space: SpaceId,
         kind: MemoryKind,
         created_at_unix_ms: u64,
@@ -33,6 +46,8 @@ pub enum MemoryTextOp {
     },
     Forget {
         id: MemoryId,
+        /// The space that owns the memory, and so the index its document is in.
+        space: SpaceId,
         /// Hard forget: the caller demands the memory's plaintext be
         /// physically evicted from the on-disk segments, not merely
         /// tombstoned. Triggers an inline commit + force-merge of any
@@ -42,6 +57,32 @@ pub enum MemoryTextOp {
         /// recoverable within the grace window.
         hard: bool,
     },
+    /// Erase the space's memory-text index. Its writer is closed and its
+    /// directory removed before the ack, so an erased space is no longer
+    /// searchable and its plaintext is off the disk.
+    ///
+    /// The namespace is carried rather than derived: a `SpaceId` is a bare
+    /// UUID that names no namespace.
+    PurgeSpace {
+        namespace: brain_core::NamespaceId,
+        space: SpaceId,
+        ack: flume::Sender<()>,
+    },
+}
+
+/// The space whose index this op is written to. An `Upsert` and a `Forget`
+/// carry the namespace inside the memory id; a space purge carries it
+/// explicitly.
+#[cfg(target_os = "linux")]
+fn op_space(op: &MemoryTextOp) -> brain_index::SpaceAddress {
+    match op {
+        MemoryTextOp::Upsert { id, space, .. } | MemoryTextOp::Forget { id, space, .. } => {
+            brain_index::SpaceAddress::new(id.namespace(), *space)
+        }
+        MemoryTextOp::PurgeSpace {
+            namespace, space, ..
+        } => brain_index::SpaceAddress::new(*namespace, *space),
+    }
 }
 
 /// Foreground-side handle for `OpsContext` to enqueue indexer
@@ -66,19 +107,13 @@ impl MemoryTextDispatcher {
         Self::channel(DEFAULT_QUEUE_CAPACITY)
     }
 
-    /// Enqueue `op` for the indexer. **Awaits** if the queue is
-    /// full — the explicit backpressure-on-overflow
-    /// discipline. Returns `Err` only if the indexer has shut
-    /// down (drop of the receiver), which signals shard
-    /// teardown; the caller logs + continues to drain whatever
-    /// else is in flight.
-    pub async fn dispatch(&self, op: MemoryTextOp) {
-        if self.tx.send_async(op).await.is_err() {
-            warn!(
-                target: "brain_ops::text_indexer",
-                "memory text indexer receiver dropped; event discarded (shard shutting down)",
-            );
-        }
+    /// Enqueue `op` for the indexer. **Awaits** while the queue is full.
+    /// Refused only once the indexer has stopped.
+    pub async fn dispatch(&self, op: MemoryTextOp) -> Result<(), super::IndexerClosed> {
+        self.tx
+            .send_async(op)
+            .await
+            .map_err(|_| super::IndexerClosed)
     }
 }
 
@@ -90,13 +125,150 @@ pub enum IndexerError {
     Writer(#[from] TantivyError),
 }
 
+#[derive(Debug, Error)]
+pub enum ReindexError {
+    #[error("metadata read transaction: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    #[error("metadata table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("metadata storage: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("invalid memory kind: {0}")]
+    InvalidKind(String),
+    /// The memory's text is sealed under its subject's data key and could not
+    /// be opened — or no key source is attached. Coarse (**I5**).
+    #[error("memory text payload: {0}")]
+    Payload(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReindexOutcome {
+    Dispatched,
+    MemoryAbsent,
+    MemoryInactive,
+    TextMissing,
+}
+
+/// Re-index a memory's lexical doc with its HyPE questions appended.
+///
+/// The questions are generated after the write acks, so the doc the
+/// encode path indexed carries none. Reads the memory's own row and
+/// text from metadata and re-upserts; a memory with no active row or
+/// no text row is not indexed and the call is a no-op.
+pub async fn reindex_with_questions(
+    metadata: &MetadataDb,
+    updates: &super::LexicalUpdates,
+    id: MemoryId,
+    questions: Vec<String>,
+) -> Result<ReindexOutcome, ReindexError> {
+    let document = match read_document(metadata, id, questions)? {
+        Ok(document) => document,
+        Err(outcome) => return Ok(outcome),
+    };
+    updates
+        .publish(document.into_change(), Some(metadata))
+        .await;
+    Ok(ReindexOutcome::Dispatched)
+}
+
+/// The memory's document as its records hold it now. `None` when the memory
+/// has no active row or no text.
+pub fn memory_document(
+    metadata: &MetadataDb,
+    id: MemoryId,
+) -> Result<Option<MemoryTextOp>, ReindexError> {
+    Ok(read_document(metadata, id, Vec::new())?
+        .ok()
+        .map(MemoryDocument::into_op))
+}
+
+/// One memory's lexical document, read from its namespace's records.
+struct MemoryDocument {
+    id: MemoryId,
+    text: String,
+    questions: Vec<String>,
+    space: SpaceId,
+    kind: MemoryKind,
+    created_at_unix_ms: u64,
+    session: u64,
+}
+
+impl MemoryDocument {
+    fn into_op(self) -> MemoryTextOp {
+        MemoryTextOp::Upsert {
+            id: self.id,
+            text: self.text,
+            questions: self.questions,
+            space: self.space,
+            kind: self.kind,
+            created_at_unix_ms: self.created_at_unix_ms,
+            session: self.session,
+        }
+    }
+
+    fn into_change(self) -> super::LexicalChange {
+        super::LexicalChange::MemoryWritten {
+            id: self.id,
+            space: self.space,
+            text: self.text,
+            questions: self.questions,
+            kind: self.kind,
+            created_at_unix_ms: self.created_at_unix_ms,
+            session: self.session,
+        }
+    }
+}
+
+/// The memory's document, with `questions` appended to its body. The outcome
+/// names why a memory has no document.
+fn read_document(
+    metadata: &MetadataDb,
+    id: MemoryId,
+    questions: Vec<String>,
+) -> Result<Result<MemoryDocument, ReindexOutcome>, ReindexError> {
+    let rtxn = metadata.read_txn()?;
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    let key = id.to_be_bytes();
+    let Some(meta_guard) = memories.get(&key)? else {
+        return Ok(Err(ReindexOutcome::MemoryAbsent));
+    };
+    let meta = meta_guard.value();
+    if !meta.is_active() {
+        return Ok(Err(ReindexOutcome::MemoryInactive));
+    }
+    // The text is sealed under this memory's own subject, so the re-index
+    // needs the key source. A text that exists and does not open refuses:
+    // re-indexing an erased subject's memory as `TextMissing` would quietly
+    // rebuild its lexical doc from nothing.
+    let texts = TextReader::open(
+        &rtxn,
+        metadata.subject_keys(),
+        brain_metadata::RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes),
+    )
+    .map_err(|e| ReindexError::Payload(e.to_string()))?;
+    let Some(text) = texts
+        .get_string(id)
+        .map_err(|e| ReindexError::Payload(e.to_string()))?
+    else {
+        return Ok(Err(ReindexOutcome::TextMissing));
+    };
+    Ok(Ok(MemoryDocument {
+        id,
+        text,
+        questions,
+        space: SpaceId::from(meta.space_id_bytes),
+        kind: kind_from_u64(u64::from(meta.kind))?,
+        created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
+        session: meta.session_id,
+    }))
+}
+
 /// Resolved schema fields, looked up once at worker construction
 /// time so the hot path is allocation-free.
 #[derive(Clone, Copy)]
 struct MemoryFields {
     memory_id: Field,
     text: Field,
-    space_id: Field,
     kind: Field,
     created_at: Field,
     session: Field,
@@ -113,7 +285,6 @@ impl MemoryFields {
         Ok(Self {
             memory_id: get("memory_id")?,
             text: get("text")?,
-            space_id: get("space_id")?,
             kind: get("kind")?,
             created_at: get("created_at")?,
             session: get("session")?,
@@ -124,67 +295,54 @@ impl MemoryFields {
 /// Spawn the drain loop using `glommio::spawn_local` and hand the
 /// caller its [`glommio::Task`]. Server-side path.
 ///
-/// **The task must be awaited at shard teardown.** It was previously
-/// `.detach()`ed, which loses the final commit: a Glommio executor
-/// polls its main future to completion and then drops whatever tasks
-/// are still pending, so an op applied (or still queued) when the
-/// shard's main loop returned never reached `commit()`. That is
-/// observable — a hard FORGET purges the redb `TEXTS` row in the
+/// The drain task runs inside the span that is current when this helper is called.
+///
+/// **The task must be awaited at shard teardown.** Detaching it loses
+/// the final commit: a Glommio executor polls its main future to
+/// completion and then drops whatever tasks are still pending, so an op
+/// applied (or still queued) when the shard's main loop returned never
+/// reaches `commit()`. That is observable — a hard FORGET purges the
+/// redb `TEXTS` row in the
 /// tombstone's own write txn, but its lexical delete rode this queue,
 /// so the memory's text stayed on disk and keyword-searchable after a
 /// graceful shutdown. Returning the handle is what lets
 /// `shard_main_loop` wait for the commit instead of racing it.
 #[cfg(target_os = "linux")]
 pub fn spawn_memory_text_indexer_local(
-    handle: IndexHandle,
+    indexes: Arc<brain_index::LexicalIndexes>,
     rx: Receiver<MemoryTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
-) -> Result<glommio::Task<()>, IndexerError> {
-    let writer = build_writer(&handle)?;
-    let fields = MemoryFields::resolve(&handle)?;
-    let commit_gen = handle.commit_generation_counter();
-    Ok(glommio::spawn_local(async move {
-        run_loop(writer, fields, commit_gen, rx, policy, shutdown, control).await;
-    }))
+) -> glommio::Task<()> {
+    glommio::spawn_local(
+        async move {
+            run_memory_text_indexer(indexes, rx, policy, shutdown, control).await;
+        }
+        .in_current_span(),
+    )
 }
 
-/// Build the writer + resolved fields and run the drain loop. The
-/// caller spawns this on the current Glommio executor — production
+/// Run the space writer drain loop. The caller spawns this on the
+/// current Glommio executor — production
 /// goes through [`spawn_memory_text_indexer_local`] which detaches;
 /// tests `glommio::spawn_local` it and `.await` the returned task.
 #[cfg(target_os = "linux")]
 pub async fn run_memory_text_indexer(
-    handle: IndexHandle,
+    indexes: Arc<brain_index::LexicalIndexes>,
     rx: Receiver<MemoryTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) {
-    let writer = match build_writer(&handle) {
-        Ok(w) => w,
-        Err(e) => {
-            error!(target: "brain_ops::text_indexer", error = %e, "writer init failed");
-            return;
-        }
-    };
-    let fields = match MemoryFields::resolve(&handle) {
-        Ok(f) => f,
-        Err(e) => {
-            error!(target: "brain_ops::text_indexer", error = %e, "schema fields missing");
-            return;
-        }
-    };
-    let commit_gen = handle.commit_generation_counter();
-    run_loop(writer, fields, commit_gen, rx, policy, shutdown, control).await;
-}
-
-fn build_writer(handle: &IndexHandle) -> Result<IndexWriter, IndexerError> {
-    debug_assert!(matches!(handle.scope, LexicalScope::MemoryText));
-    // 50 MB heap, 1 writer thread. Tantivy enforces a minimum of
-    // ~15 MB; 50 MB is comfortable for the 256-doc batch shape.
-    Ok(handle.index.writer_with_num_threads(1, 50_000_000)?)
+    run_loop(
+        super::SpaceWriters::new(indexes, brain_index::LexicalScope::MemoryText),
+        rx,
+        policy,
+        shutdown,
+        control,
+    )
+    .await;
 }
 
 /// Outcome of the per-iteration wait inside `run_loop`. Decouples
@@ -256,15 +414,14 @@ async fn wait_next<T: 'static>(
 
 #[cfg(target_os = "linux")]
 async fn run_loop(
-    mut writer: IndexWriter,
-    fields: MemoryFields,
-    mut commit_gen: Arc<AtomicU64>,
+    mut writers: super::SpaceWriters<MemoryFields>,
     rx: Receiver<MemoryTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) {
-    let mut pending: Vec<MemoryTextOp> = Vec::new();
+    let mut pending: HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>> = HashMap::new();
+    let mut pending_total: usize = 0;
     let mut last_commit = Instant::now();
 
     loop {
@@ -272,27 +429,29 @@ async fn run_loop(
         let remaining = deadline.saturating_duration_since(Instant::now());
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
+            NextOp::Op(MemoryTextOp::PurgeSpace {
+                namespace,
+                space,
+                ack,
+            }) => {
+                let space = brain_index::SpaceAddress::new(namespace, space);
+                erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                let _ = ack.send(());
+            }
             NextOp::Op(op) => {
-                let is_hard_forget = matches!(op, MemoryTextOp::Forget { hard: true, .. });
-                pending.push(op);
-                // Hard forget: don't wait for the batch/interval — commit the
-                // delete and force-merge so the memory's plaintext is
-                // physically evicted from the on-disk segments now, not on
-                // some incidental future merge (invariant #6).
-                if is_hard_forget || pending.len() >= policy.n_writes {
-                    let (w, ok) = flush_off_reactor(
-                        writer,
-                        fields,
-                        std::mem::take(&mut pending),
-                        &commit_gen,
-                    )
-                    .await;
-                    writer = w;
-                    if !ok {
+                let space = op_space(&op);
+                let urgent = matches!(op, MemoryTextOp::Forget { hard: true, .. });
+                pending.entry(space).or_default().push(op);
+                pending_total += 1;
+                if urgent {
+                    if !flush_space(&mut writers, &mut pending, &mut pending_total, space, true)
+                        .await
+                    {
                         return;
                     }
-                    if is_hard_forget {
-                        purge_merged_deletes(&mut writer).await;
+                } else if pending_total >= policy.n_writes {
+                    if !flush_all(&mut writers, &mut pending, &mut pending_total).await {
+                        return;
                     }
                     last_commit = Instant::now();
                 }
@@ -304,63 +463,145 @@ async fn run_loop(
                 // it — a FORGET's lexical delete is typically the last
                 // op enqueued and would otherwise be the one lost.
                 while let Ok(op) = rx.try_recv() {
-                    pending.push(op);
+                    if let MemoryTextOp::PurgeSpace {
+                        namespace,
+                        space,
+                        ack,
+                    } = op
+                    {
+                        let space = brain_index::SpaceAddress::new(namespace, space);
+                        erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                        let _ = ack.send(());
+                        continue;
+                    }
+                    let space = op_space(&op);
+                    pending.entry(space).or_default().push(op);
+                    pending_total += 1;
                 }
-                if !pending.is_empty() {
-                    let _ = flush_off_reactor(writer, fields, pending, &commit_gen).await;
-                }
+                let _ = flush_all(&mut writers, &mut pending, &mut pending_total).await;
                 return;
             }
             NextOp::DeadlineHit => {
-                if !pending.is_empty() {
-                    let (w, ok) = flush_off_reactor(
-                        writer,
-                        fields,
-                        std::mem::take(&mut pending),
-                        &commit_gen,
-                    )
-                    .await;
-                    writer = w;
-                    if !ok {
-                        return;
-                    }
+                if pending_total > 0
+                    && !flush_all(&mut writers, &mut pending, &mut pending_total).await
+                {
+                    return;
                 }
+                writers.release_idle();
                 last_commit = Instant::now();
             }
-            NextOp::Control(super::IndexerControl::Quiesce { ack }) => {
-                // Release the live-dir writer lock so the shard's rebuild
-                // dance can replace the on-disk index. The uncommitted batch
-                // is discarded, not flushed: every op it held was applied
-                // after its redb commit, so the authoritative rows are in
-                // redb and the rebuild reconstructs them (and any op still
-                // buffered in `rx` re-drains after Resume). Committing here
-                // would only write into the directory about to be renamed
-                // away.
-                drop(writer);
-                pending.clear();
-                let _ = ack.send_async(()).await;
-                // Park until Resume hands us a writer on the reopened index
-                // (or teardown). `rx` keeps buffering ops meanwhile.
-                match super::wait_while_paused(&control, &shutdown).await {
-                    Some((w, gen)) => {
-                        writer = w;
-                        // Adopt the reopened index's counter: the retriever was
-                        // swapped onto the same new index, so post-resume
-                        // commits must bump the generation it now watches.
-                        commit_gen = gen;
-                        last_commit = Instant::now();
-                    }
-                    None => return,
+            NextOp::Control(super::IndexerControl::Quiesce { space, ack }) => {
+                // The discarded batch is reconstructible because every op in
+                // it was applied after its redb commit.
+                writers.quiesce(space);
+                if let Some(ops) = pending.remove(&space) {
+                    pending_total = pending_total.saturating_sub(ops.len());
                 }
+                let _ = ack.send_async(()).await;
             }
-            NextOp::Control(super::IndexerControl::Resume { ack, .. }) => {
-                // Resume without a preceding Quiesce: nothing to do (the
-                // writer is already live). Ack so the orchestrator does not
-                // block on a protocol misstep.
+            NextOp::Control(super::IndexerControl::Resume { space, ack }) => {
+                writers.resume(space);
                 let _ = ack.send_async(()).await;
             }
         }
     }
+}
+
+/// Erase a deleted space's memory-text index: its pending batch is dropped
+/// (the rows it would index are gone), its writer is closed and its directory
+/// removed.
+#[cfg(target_os = "linux")]
+async fn erase_space(
+    writers: &mut super::SpaceWriters<MemoryFields>,
+    pending: &mut HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>>,
+    pending_total: &mut usize,
+    space: brain_index::SpaceAddress,
+) {
+    if let Some(ops) = pending.remove(&space) {
+        *pending_total = pending_total.saturating_sub(ops.len());
+    }
+    writers.close(space);
+    let indexes = Arc::clone(writers.indexes());
+    super::erase_space_index(&indexes, space, writers.scope()).await;
+}
+
+/// Flush one space's batch. Returns `false` only when its commit failed
+/// twice, which is shard-fatal.
+#[cfg(target_os = "linux")]
+async fn flush_space(
+    writers: &mut super::SpaceWriters<MemoryFields>,
+    pending: &mut HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>>,
+    pending_total: &mut usize,
+    space: brain_index::SpaceAddress,
+    purge_now: bool,
+) -> bool {
+    match pending.get(&space) {
+        None => return true,
+        Some(ops) if ops.is_empty() => return true,
+        Some(_) => {}
+    }
+
+    let open = match writers
+        .checkout(space, |handle| {
+            MemoryFields::resolve(handle).map_err(|error| error.to_string())
+        })
+        .await
+    {
+        super::Checkout::Quiesced => return true,
+        super::Checkout::NoPermit => {
+            tracing::debug!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                "memory text indexer writer permit unavailable; batch remains pending",
+            );
+            return true;
+        }
+        super::Checkout::Failed(message) => {
+            if let Some(ops) = pending.remove(&space) {
+                *pending_total = pending_total.saturating_sub(ops.len());
+            }
+            error!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                error = %message,
+                "space lexical index could not be written; batch dropped",
+            );
+            return true;
+        }
+        super::Checkout::Ready(open) => *open,
+    };
+
+    let ops = pending.remove(&space).unwrap_or_default();
+    *pending_total = pending_total.saturating_sub(ops.len());
+    let (mut open, ok) = flush_off_reactor(open, ops).await;
+    if !ok {
+        writers.discard(open);
+        return false;
+    }
+    if purge_now {
+        purge_merged_deletes(&mut open.writer).await;
+    }
+    writers.give_back(space, open);
+    true
+}
+
+/// Flush every space that has pending ops. Returns `false` on the first
+/// space whose commit failed twice.
+#[cfg(target_os = "linux")]
+async fn flush_all(
+    writers: &mut super::SpaceWriters<MemoryFields>,
+    pending: &mut HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>>,
+    pending_total: &mut usize,
+) -> bool {
+    let spaces: Vec<_> = pending.keys().copied().collect();
+    for space in spaces {
+        if !flush_space(writers, pending, pending_total, space, false).await {
+            return false;
+        }
+    }
+    true
 }
 
 fn apply_op(
@@ -370,6 +611,9 @@ fn apply_op(
 ) -> Result<(), TantivyError> {
     let id = match op {
         MemoryTextOp::Upsert { id, .. } | MemoryTextOp::Forget { id, .. } => *id,
+        // A space erase removes the space's whole index directory and never
+        // rides a batch.
+        MemoryTextOp::PurgeSpace { .. } => return Ok(()),
     };
     let id_bytes = memory_id_bytes(id);
     let term = Term::from_field_bytes(fields.memory_id, &id_bytes);
@@ -377,7 +621,7 @@ fn apply_op(
 
     if let MemoryTextOp::Upsert {
         text,
-        space,
+        questions,
         kind,
         created_at_unix_ms,
         session,
@@ -386,8 +630,8 @@ fn apply_op(
     {
         let mut doc = TantivyDocument::default();
         doc.add_bytes(fields.memory_id, &id_bytes);
-        doc.add_text(fields.text, text);
-        doc.add_bytes(fields.space_id, &space_bytes(*space));
+        let body = brain_index::expanded_memory_body(text, questions);
+        doc.add_text(fields.text, &body);
         doc.add_u64(fields.kind, kind_to_u64(*kind));
         doc.add_u64(fields.created_at, *created_at_unix_ms);
         doc.add_u64(fields.session, *session);
@@ -400,10 +644,6 @@ fn memory_id_bytes(id: MemoryId) -> [u8; 16] {
     id.raw().to_be_bytes()
 }
 
-fn space_bytes(space: SpaceId) -> [u8; 16] {
-    space.into()
-}
-
 fn kind_to_u64(kind: MemoryKind) -> u64 {
     // Match the substrate's WAL / metadata encoding
     // (`brain-storage::wal::payload`, `brain-metadata::tables::memory`).
@@ -411,6 +651,15 @@ fn kind_to_u64(kind: MemoryKind) -> u64 {
         MemoryKind::Episodic => 0,
         MemoryKind::Semantic => 1,
         MemoryKind::Consolidated => 2,
+    }
+}
+
+fn kind_from_u64(kind: u64) -> Result<MemoryKind, ReindexError> {
+    match kind {
+        0 => Ok(MemoryKind::Episodic),
+        1 => Ok(MemoryKind::Semantic),
+        2 => Ok(MemoryKind::Consolidated),
+        other => Err(ReindexError::InvalidKind(other.to_string())),
     }
 }
 
@@ -479,24 +728,19 @@ fn attempt_commit(writer: &mut IndexWriter) -> Result<(), TantivyError> {
 /// the delete itself is durable (the doc is gone from queries) and a later
 /// merge still reclaims the bytes. Only a failed commit terminates the
 /// drain loop (`Err(())`), matching [`commit_with_retry`].
-#[cfg(target_os = "linux")]
 /// Apply `ops` and group-commit, entirely off the shard's reactor thread.
-/// See the twin in [`super::statement`] for why: every `IndexWriter` call
-/// blocks on tantivy's own threads, and doing that from inside the glommio
-/// executor turned a ~27 ms batch-plus-commit into a ~72 s shard-wide stall.
+/// Every `IndexWriter` call blocks on tantivy's own threads, and making those
+/// calls inside the glommio executor stalls the whole shard.
 #[cfg(target_os = "linux")]
 async fn flush_off_reactor(
-    writer: IndexWriter,
-    fields: MemoryFields,
+    open: super::OpenWriter<MemoryFields>,
     ops: Vec<MemoryTextOp>,
-    commit_gen: &Arc<AtomicU64>,
-) -> (IndexWriter, bool) {
-    let gen = Arc::clone(commit_gen);
+) -> (super::OpenWriter<MemoryFields>, bool) {
     glommio::executor()
         .spawn_blocking(move || {
-            let mut writer = writer;
+            let mut open = open;
             for op in &ops {
-                if let Err(err) = apply_op(&mut writer, &fields, op) {
+                if let Err(err) = apply_op(&mut open.writer, &open.fields, op) {
                     warn!(
                         target: "brain_ops::text_indexer",
                         error = %err,
@@ -504,8 +748,8 @@ async fn flush_off_reactor(
                     );
                 }
             }
-            let ok = commit_with_retry(&mut writer, &gen).is_ok();
-            (writer, ok)
+            let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
+            (open, ok)
         })
         .await
 }

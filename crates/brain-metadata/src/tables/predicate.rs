@@ -1,9 +1,13 @@
 //! `predicates` table — interned predicate registry.
 //!
 //! The row carries `kind_constraint`, `object_type_constraint_byte`,
-//! `schema_version`, and `description`, plus a `predicates_by_qname`
-//! lookup index. The schema DSL populates user predicates at
-//! `SCHEMA_UPLOAD` time; built-ins are seeded by the substrate.
+//! `schema_version`, `description`, and the two declared policies the row
+//! owns outright — `retention_seconds` and `is_volatile`. A
+//! `predicates_by_scope` index
+//! resolves `(space, qname)` to a `PredicateId`. The schema DSL
+//! populates user predicates at `SCHEMA_UPLOAD` time; the system schema
+//! seeds the five `behavior_*` predicates, and every other predicate is
+//! interned on demand from an open-vocabulary write.
 
 use crate::impl_redb_rkyv_value;
 use brain_core::PredicateId;
@@ -15,15 +19,57 @@ use redb::TableDefinition;
 pub const PREDICATES_TABLE: TableDefinition<'static, u32, PredicateDefinition> =
     TableDefinition::new("predicates");
 
-/// `predicates_by_qname` — secondary index for `(namespace, name) →
-/// PredicateId`. Key is the canonical `"namespace:name"` string;
-/// value is the predicate id.
-pub const PREDICATES_BY_QNAME_TABLE: TableDefinition<'static, &str, u32> =
-    TableDefinition::new("predicates_by_qname");
+/// `predicate_id_high_water` — singleton `() -> u32` holding the highest
+/// `PredicateId` ever issued in this store.
+///
+/// Singleton convention: `()` key with `t.get(&())` / `t.insert(&(), &value)`,
+/// matching [`crate::tables::next_lsn::NEXT_LSN_TABLE`].
+///
+/// Predicate ids are allocated from this mark rather than from the highest
+/// key present in [`PREDICATES_TABLE`]. Dropping a predicate removes its row,
+/// so a scan of live rows would hand the freed id straight back to the next
+/// name interned, and every statement still holding that number would start
+/// asserting a different predicate. The mark only ever rises, so a freed id
+/// stays retired.
+///
+/// The mark is a singleton because [`PREDICATES_TABLE`] is keyed on the bare
+/// id: one id space is shared by every namespace and space in the store.
+///
+/// A store written before the mark existed has no row. The allocator then
+/// seeds the mark from the highest id still witnessed anywhere in the store,
+/// including statements, contradiction records, and leftover embeddings that
+/// may carry a retired predicate id after its registry row is gone.
+pub const PREDICATE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
+    TableDefinition::new("predicate_id_high_water");
+
+/// `predicates_by_scope` — secondary index for `(space, qname) →
+/// PredicateId`. Key is the space the declaration belongs to paired with the
+/// canonical `"namespace:name"`; value is the predicate id.
+///
+/// A predicate is addressed by its full qname, so the namespace is already
+/// part of the key and needs no separate rung — `brain:owns` and `acme:owns`
+/// are different predicates and a caller names which one it means. `space`
+/// adds the one dimension the key lacked: two applications inside a tenant
+/// can mean different things by the same predicate, and each scope keeps its
+/// own row.
+///
+/// [`SPACE_BASE`] is the namespace-wide declaration. A lookup consults the
+/// caller's space first and falls back to the base, so a space that declares
+/// nothing of its own inherits the namespace-wide row.
+///
+/// `space` leads the key so one space's declarations are a contiguous range
+/// a space erase removes without traversing another space's.
+///
+/// [`SPACE_BASE`]: crate::tables::scope::SPACE_BASE
+pub const PREDICATES_BY_SCOPE_TABLE: TableDefinition<'static, ([u8; 16], &str), u32> =
+    TableDefinition::new("predicates_by_scope");
 
 /// `predicate_review_queue` — durable record of predicate qnames the
-/// extractor coined that NO schema declared. Key is the canonical
-/// `"namespace:name"`; value is the number of times it was seen.
+/// extractor coined that NO schema declared. Key is the coining space and
+/// the canonical `"namespace:name"`; value is the number of times that
+/// space saw it. The space leads so one space's sightings are a contiguous
+/// keyspace a space erase removes; the namespace is named once, by the
+/// qname.
 ///
 /// The statement itself is committed and queryable: Brain's predicate
 /// vocabulary is open, and a coined name is interned on demand
@@ -35,12 +81,12 @@ pub const PREDICATES_BY_QNAME_TABLE: TableDefinition<'static, &str, u32> =
 /// Written by `predicate_intern_or_get`, read by `predicate_review_list`
 /// (surfaced on the admin `/schema/review` endpoint). Nothing reads it on
 /// the hot path.
-pub const PREDICATE_REVIEW_QUEUE_TABLE: TableDefinition<'static, &str, u64> =
+pub const PREDICATE_REVIEW_QUEUE_TABLE: TableDefinition<'static, ([u8; 16], &str), u64> =
     TableDefinition::new("predicate_review_queue");
 
 /// `predicate_embeddings` — per-predicate semantic vector, keyed by
 /// `PredicateId.raw()` (u32). Value is the embedding as little-endian
-/// `f32` bytes (BGE-small → 384 dims → 1536 bytes). Written when a
+/// `f32` bytes (`VECTOR_DIM` lanes → 4096 bytes). Written when a
 /// predicate is first interned at extraction time; read by the grounded
 /// answer engine to match a query's relation against a subject's
 /// predicates by cosine (the "two-way match", alongside the exact qname
@@ -55,9 +101,9 @@ pub const PREDICATE_EMBEDDINGS_TABLE: TableDefinition<'static, u32, &[u8]> =
 ///
 /// Encoded as a single byte (`origin_byte` below) plus a payload word:
 /// for `SchemaDeclared(v)` the word holds the schema version; for
-/// `ImplicitFromWrite { first_seen_lsn }` it holds the LSN. Implicit
-/// rows still carry `schema_version = 0` in the legacy field so query
-/// code that filters by version naturally skips them.
+/// `ImplicitFromWrite { first_seen_lsn }` it holds the LSN. An implicit
+/// row carries `schema_version = 0`, so query code that filters by
+/// version skips it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaOrigin {
     /// Predicate was registered through `SCHEMA_UPLOAD` for the
@@ -115,11 +161,13 @@ impl SchemaOrigin {
 
 /// A registered predicate. The `(namespace, name)` pair is logically
 /// unique within a deployment; uniqueness is enforced by
-/// [`PREDICATES_BY_QNAME_TABLE`] writes inside `predicate_intern`.
+/// [`PREDICATES_BY_SCOPE_TABLE`] writes inside `predicate_intern`.
 ///
 /// `kind_constraint`: `0` means "any kind allowed", else `1=Fact /
-/// 2=Preference / 3=Event` (matching [`StatementKind::as_u8`] offset by
-/// 1). `object_type_constraint_byte`: `0` means "any object type", else
+/// 2=Preference / 3=Event / 4=Attribute / 5=Relation / 6=Directive`
+/// (matching [`StatementKind::as_u8`] offset by 1). User-declared
+/// `Custom` kinds are never used as a predicate constraint.
+/// `object_type_constraint_byte`: `0` means "any object type", else
 /// `1=Entity / 2=Value / 3=Memory / 4=Statement` (matches
 /// `StatementObject::discriminant()` offset by 1).
 /// `object_entity_type_id` narrows the `Entity` case to one declared
@@ -158,6 +206,27 @@ pub struct PredicateDefinition {
     /// predicate; `0` = any. Mirrors `object_entity_type_id` on the
     /// subject side. Appended last so the field order stays append-only.
     pub subject_entity_type_id: u32,
+    /// The predicate's value legitimately changes over time, so a later
+    /// `valid_from` supersedes the earlier claim instead of contesting it.
+    /// Read by the resolution ladder's world-time rung.
+    ///
+    /// `false` for every predicate no schema declared volatile, including
+    /// every predicate interned on demand from an open-vocabulary write: an
+    /// undeclared predicate yields a contested conflict, never a silent
+    /// adoption of whichever claim arrived last.
+    ///
+    /// Not derived from [`Self::is_stateful`]. Stateful says a new claim
+    /// retires the prior one on write; volatile says the value may legitimately
+    /// differ at two times. "Was born in" can be declared stateful and is not
+    /// volatile, and inferring one from the other would supersede a fact that
+    /// cannot change.
+    ///
+    /// Set by the schema-apply path via
+    /// [`crate::schema::predicate::predicate_set_volatile`], and carried on the
+    /// projected `Predicate` as `volatile` in both directions, so a caller
+    /// holding a `Predicate` already has the flag and needs no second read of
+    /// this row to gate on it.
+    pub is_volatile: bool,
 }
 
 impl PredicateDefinition {
@@ -166,10 +235,10 @@ impl PredicateDefinition {
         PredicateId::from(self.predicate_id)
     }
 
-    /// Build a redb row from the brain-core value type. The origin
-    /// defaults to `SchemaDeclared` at the predicate's `schema_version`
-    /// — the legacy entry point used by `predicate_intern` (schema-
-    /// driven). Open-vocabulary writes go through
+    /// Build a redb row from the brain-core value type, stamping the
+    /// origin as `SchemaDeclared` at the predicate's `schema_version`.
+    /// This is the schema-driven path `predicate_intern` takes;
+    /// open-vocabulary writes go through
     /// [`Self::from_predicate_with_origin`].
     #[must_use]
     pub fn from_predicate(p: &Predicate, created_at_unix_nanos: u64) -> Self {
@@ -203,6 +272,10 @@ impl PredicateDefinition {
             // via `predicate_set_retention`; a freshly-built row defaults to
             // "no TTL" and the apply path stamps the declared value.
             retention_seconds: 0,
+            // Volatility is declared, never inherited: a freshly-built row is
+            // non-volatile and the apply path stamps the declared value. An
+            // undeclared predicate therefore contests rather than overwriting.
+            is_volatile: p.volatile,
         }
     }
 
@@ -226,12 +299,15 @@ impl PredicateDefinition {
             schema_version: self.schema_version,
             description: self.description.clone(),
             is_stateful: self.is_stateful,
+            volatile: self.is_volatile,
         }
     }
 }
 
-/// `0 → None` / `1 → Fact / 2 → Preference / 3 → Event`. Unknown
-/// bytes collapse to `None` (forwards-compatible).
+/// `0 → None` / `1 → Fact / 2 → Preference / 3 → Event /
+/// 4 → Attribute / 5 → Relation / 6 → Directive`. Every other byte
+/// collapses to `None`: a user-declared `Custom` kind is never a
+/// predicate constraint.
 #[must_use]
 pub fn decode_kind_constraint(b: u8) -> Option<StatementKind> {
     match b {
@@ -268,7 +344,9 @@ impl_redb_rkyv_value!(PredicateDefinition, "brain_metadata::PredicateDefinition"
 mod tests {
     use super::*;
     use crate::tables::fresh_db;
+    use crate::tables::scope::SPACE_BASE;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn round_trip() {
@@ -287,6 +365,7 @@ mod tests {
             schema_version: 3,
             description: "Reports-to relation".into(),
             is_stateful: false,
+            volatile: false,
         };
         let row = PredicateDefinition::from_predicate(&pred, 1_700_000_000_000_000_000);
 
@@ -294,8 +373,9 @@ mod tests {
         {
             let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
             t.insert(&row.predicate_id, &row).unwrap();
-            let mut q = wtxn.open_table(PREDICATES_BY_QNAME_TABLE).unwrap();
-            q.insert("acme:reports_to", &row.predicate_id).unwrap();
+            let mut q = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
+            q.insert(&(SPACE_BASE, "acme:reports_to"), &row.predicate_id)
+                .unwrap();
         }
         wtxn.commit().unwrap();
 
@@ -304,10 +384,58 @@ mod tests {
         let got = t.get(&row.predicate_id).unwrap().unwrap().value();
         assert_eq!(got, row);
         assert_eq!(got.to_predicate(), pred);
+        // A row built from the value type is never volatile: the flag is
+        // declared, and schema-apply stamps it afterwards.
+        assert!(!got.is_volatile);
 
-        let q = rtxn.open_table(PREDICATES_BY_QNAME_TABLE).unwrap();
-        let by_qname = q.get("acme:reports_to").unwrap().unwrap().value();
-        assert_eq!(by_qname, row.predicate_id);
+        let q = rtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
+        let at_base = q
+            .get(&(SPACE_BASE, "acme:reports_to"))
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(at_base, row.predicate_id);
+    }
+
+    /// `is_volatile` survives the rkyv round trip independently of
+    /// `is_stateful`, which is the whole point of its being its own field: a
+    /// stateful predicate whose value cannot change stays non-volatile.
+    #[test]
+    fn volatile_round_trips_independently_of_stateful() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let pred = Predicate {
+            id: PredicateId::from(11),
+            namespace: "acme".into(),
+            name: "born_in".into(),
+            kind_constraint: Some(StatementKind::Fact),
+            object_type_constraint_byte: 2,
+            object_entity_type_id: 0,
+            subject_entity_type_id: 0,
+            schema_version: 1,
+            description: String::new(),
+            is_stateful: true,
+            volatile: false,
+        };
+        let mut row = PredicateDefinition::from_predicate(&pred, 1);
+        assert!(row.is_stateful);
+        assert!(!row.is_volatile, "stateful does not imply volatile");
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
+            t.insert(&row.predicate_id, &row).unwrap();
+            row.is_volatile = true;
+            t.insert(&(row.predicate_id + 1), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(PREDICATES_TABLE).unwrap();
+        assert!(!t.get(&11u32).unwrap().unwrap().value().is_volatile);
+        let volatile_row = t.get(&12u32).unwrap().unwrap().value();
+        assert!(volatile_row.is_volatile);
+        assert!(volatile_row.is_stateful);
     }
 
     #[test]

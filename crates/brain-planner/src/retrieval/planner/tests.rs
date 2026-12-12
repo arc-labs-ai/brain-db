@@ -4,7 +4,8 @@ use brain_core::StatementKind;
 use brain_core::{EntityId, PredicateId, SpaceId};
 
 use super::{
-    plan, PlanError, PreFilter, QueryPlan, Retriever, RetrieverConfig, MAX_TOP_N, MIN_TOP_N,
+    plan, pushdown_targets, PlanError, PushdownTarget, QueryPlan, Retriever, RetrieverConfig,
+    MAX_TOP_N, MIN_TOP_N,
 };
 use crate::retrieval::fusion::DEFAULT_K;
 use crate::retrieval::router::{
@@ -43,7 +44,10 @@ fn default_free_text_plan() {
     // fires only on a resolved entity anchor.
     assert_eq!(p.retrievers.len(), 2);
     assert_eq!(weight_of(&p, Retriever::Semantic), Some(1.0));
-    assert_eq!(weight_of(&p, Retriever::Lexical), Some(1.0));
+    // The rule's own weight. `a_free_text_cue_resolves_lexical_below_semantic`
+    // pins what fusion ends up using, which is the max of this and the class
+    // profile's.
+    assert_eq!(weight_of(&p, Retriever::Lexical), Some(0.5));
     assert!(!has_retriever(&p, Retriever::Graph));
     assert_eq!(p.fusion.k, DEFAULT_K);
 }
@@ -103,15 +107,51 @@ fn temporal_filter_pushes_down_to_every_retriever() {
     let p = plan(&req).expect("plan");
     assert!(p.temporal_pushed_down());
     for r in &p.retrievers {
-        match &r.pre_filter {
-            Some(PreFilter::Temporal(_)) => {}
-            other => panic!("expected temporal pre-filter, got {other:?}"),
-        }
+        assert!(
+            r.pre_filter.temporal.is_some(),
+            "expected temporal pre-filter on {:?}",
+            r.retriever
+        );
     }
 }
 
+/// The creation-time window reaches the probes that carry a creation time
+/// and no others; the statement-text probe and the walk refuse it, and the
+/// post-fusion chain enforces it for them.
 #[test]
-fn predicate_filter_pushes_to_semantic_and_graph_only() {
+fn temporal_pushes_into_the_probes_that_carry_a_creation_time() {
+    let req = QueryRequest {
+        text: Some("budget".into()),
+        entity_anchor: Some(EntityId::new()),
+        time_filter: Some(TimeRange {
+            from_unix_ms: Some(0),
+            to_unix_ms: Some(1000),
+        }),
+        ..Default::default()
+    };
+    let p = plan(&req).expect("plan");
+    for r in &p.retrievers {
+        for target in pushdown_targets(r.retriever) {
+            let projected = r.pre_filter.project(*target);
+            let admits = matches!(
+                target,
+                PushdownTarget::SemanticVectors | PushdownTarget::LexicalMemoryText
+            );
+            assert_eq!(
+                projected.temporal.is_some(),
+                admits,
+                "{target:?} temporal admission"
+            );
+        }
+    }
+    assert!(p.post_filters.time_filter.is_some());
+}
+
+/// The predicate axis reaches the statement-text probe, the only target
+/// that ranks statements on their own predicate. Every other probe refuses
+/// it and the post-fusion chain enforces it there.
+#[test]
+fn predicate_filter_pushes_to_the_statement_text_probe_only() {
     let req = QueryRequest {
         text: Some("note".into()),
         entity_anchor: Some(EntityId::new()),
@@ -119,21 +159,35 @@ fn predicate_filter_pushes_to_semantic_and_graph_only() {
         ..Default::default()
     };
     let p = plan(&req).expect("plan");
+    let mut admitted = 0_usize;
     for r in &p.retrievers {
-        match (r.retriever, &r.pre_filter) {
-            (Retriever::Semantic | Retriever::Graph, Some(PreFilter::PredicateId(ps))) => {
-                assert_eq!(ps.len(), 1);
-            }
-            (Retriever::Lexical, None) => {}
-            (other_r, other_f) => {
-                panic!("unexpected pre-filter for {other_r:?}: {other_f:?}")
+        assert_eq!(
+            r.pre_filter.predicate_ids.as_slice(),
+            &[PredicateId::from(7)],
+            "every lane carries the request's predicate axis"
+        );
+        for target in pushdown_targets(r.retriever) {
+            let projected = r.pre_filter.project(*target);
+            if *target == PushdownTarget::LexicalStatementText {
+                assert_eq!(projected.predicate_ids.len(), 1);
+                admitted += 1;
+            } else {
+                assert!(
+                    projected.predicate_ids.is_empty(),
+                    "{target:?} must not receive a predicate axis"
+                );
             }
         }
     }
+    assert_eq!(admitted, 1, "exactly one probe ranks on the predicate");
+    assert_eq!(p.post_filters.predicate_filter.len(), 1);
 }
 
+/// Naming a time window does not suppress the predicate axis, and naming a
+/// predicate does not suppress the window: the axes are independent and
+/// each reaches the probes that admit it.
 #[test]
-fn temporal_pushdown_takes_precedence_over_predicate() {
+fn temporal_and_predicate_both_push_down() {
     let req = QueryRequest {
         text: Some("note".into()),
         entity_anchor: Some(EntityId::new()),
@@ -145,45 +199,150 @@ fn temporal_pushdown_takes_precedence_over_predicate() {
         ..Default::default()
     };
     let p = plan(&req).expect("plan");
-    // All retrievers should carry the temporal pre-filter
-    // (highest precedence). Predicate falls through to the
-    // post-fusion filter chain.
     for r in &p.retrievers {
-        assert!(matches!(r.pre_filter, Some(PreFilter::Temporal(_))));
+        assert!(r.pre_filter.temporal.is_some());
+        assert_eq!(r.pre_filter.predicate_ids.len(), 1);
     }
-    // Predicate still present in post_filters.
-    assert_eq!(p.post_filters.predicate_filter.len(), 1);
-}
-
-#[test]
-fn space_filter_emits_pre_filter() {
-    let space = SpaceId::new();
-    let req = QueryRequest {
-        text: Some("budget".into()),
-        space_filter: vec![space],
-        ..Default::default()
-    };
-    let p = plan(&req).expect("plan");
-
-    let semantic = p
-        .retrievers
-        .iter()
-        .find(|r| r.retriever == Retriever::Semantic)
-        .expect("semantic present");
-    match &semantic.pre_filter {
-        Some(PreFilter::SpaceIds(ids)) => assert_eq!(ids.as_slice(), &[space]),
-        other => panic!("expected SpaceIds pre-filter on semantic, got {other:?}"),
-    }
-
     let lexical = p
         .retrievers
         .iter()
         .find(|r| r.retriever == Retriever::Lexical)
         .expect("lexical present");
-    match &lexical.pre_filter {
-        Some(PreFilter::SpaceIds(ids)) => assert_eq!(ids.as_slice(), &[space]),
-        other => panic!("expected SpaceIds pre-filter on lexical, got {other:?}"),
+    let memory = lexical
+        .pre_filter
+        .project(PushdownTarget::LexicalMemoryText);
+    assert!(memory.temporal.is_some());
+    assert!(memory.predicate_ids.is_empty());
+    let statement = lexical
+        .pre_filter
+        .project(PushdownTarget::LexicalStatementText);
+    assert!(statement.temporal.is_none());
+    assert_eq!(statement.predicate_ids.len(), 1);
+    // Both axes are enforced after fusion whatever the probes admitted.
+    assert_eq!(p.post_filters.predicate_filter.len(), 1);
+    assert!(p.post_filters.time_filter.is_some());
+}
+
+/// The space scope is the one axis every probe admits: it decides which
+/// rows the caller may see at all, and the post-fusion chain does not
+/// re-check it.
+#[test]
+fn space_filter_reaches_every_probe() {
+    let space = SpaceId::new();
+    let req = QueryRequest {
+        text: Some("budget".into()),
+        entity_anchor: Some(EntityId::new()),
+        space_filter: vec![space],
+        ..Default::default()
+    };
+    let p = plan(&req).expect("plan");
+
+    for r in &p.retrievers {
+        assert_eq!(r.pre_filter.space_ids.as_slice(), &[space]);
+        for target in pushdown_targets(r.retriever) {
+            assert_eq!(
+                r.pre_filter.project(*target).space_ids.as_slice(),
+                &[space],
+                "{target:?} must rank inside the requested space"
+            );
+        }
     }
+}
+
+/// An unconstrained request leaves every axis of every projection open.
+/// The empty set is the no-constraint form, so no probe is handed a value
+/// that would widen it past the request.
+#[test]
+fn an_unfiltered_request_pushes_nothing_down() {
+    let req = QueryRequest {
+        text: Some("budget".into()),
+        entity_anchor: Some(EntityId::new()),
+        ..Default::default()
+    };
+    let p = plan(&req).expect("plan");
+    for r in &p.retrievers {
+        assert!(r.pre_filter.space_ids.is_empty());
+        assert!(r.pre_filter.temporal.is_none());
+        assert!(r.pre_filter.statement_kinds.is_empty());
+        assert!(r.pre_filter.predicate_ids.is_empty());
+        for target in pushdown_targets(r.retriever) {
+            let projected = r.pre_filter.project(*target);
+            assert!(
+                projected.space_ids.is_empty(),
+                "{target:?} received a space scope"
+            );
+            assert!(projected.temporal.is_none(), "{target:?} received a window");
+            assert!(
+                projected.statement_kinds.is_empty(),
+                "{target:?} received a kind"
+            );
+            assert!(
+                projected.predicate_ids.is_empty(),
+                "{target:?} received a predicate"
+            );
+        }
+    }
+}
+
+/// Precedence guard. Every axis the request names survives into every
+/// lane's set, and the union of the probes' projections loses nothing a
+/// probe admits: no axis can be silently dropped by another axis being
+/// present.
+#[test]
+fn no_axis_is_dropped_when_every_axis_is_named() {
+    let space = SpaceId::new();
+    let req = QueryRequest {
+        text: Some("note".into()),
+        entity_anchor: Some(EntityId::new()),
+        space_filter: vec![space],
+        kind_filter: vec![StatementKind::Preference],
+        predicate_filter: vec![PredicateId::from(7)],
+        time_filter: Some(TimeRange {
+            from_unix_ms: Some(0),
+            to_unix_ms: Some(1000),
+        }),
+        ..Default::default()
+    };
+    let p = plan(&req).expect("plan");
+
+    for r in &p.retrievers {
+        // The lane's set is the request, verbatim.
+        assert_eq!(r.pre_filter.space_ids.as_slice(), &[space]);
+        assert!(r.pre_filter.temporal.is_some());
+        assert_eq!(
+            r.pre_filter.statement_kinds.as_slice(),
+            &[StatementKind::Preference]
+        );
+        assert_eq!(
+            r.pre_filter.predicate_ids.as_slice(),
+            &[PredicateId::from(7)]
+        );
+    }
+
+    // Across the plan, every axis reaches at least one probe.
+    let mut space_seen = false;
+    let mut temporal_seen = false;
+    let mut kind_seen = false;
+    let mut predicate_seen = false;
+    for r in &p.retrievers {
+        for target in pushdown_targets(r.retriever) {
+            let projected = r.pre_filter.project(*target);
+            space_seen |= !projected.space_ids.is_empty();
+            temporal_seen |= projected.temporal.is_some();
+            kind_seen |= !projected.statement_kinds.is_empty();
+            predicate_seen |= !projected.predicate_ids.is_empty();
+        }
+    }
+    assert!(space_seen, "space axis reached no probe");
+    assert!(temporal_seen, "temporal axis reached no probe");
+    assert!(kind_seen, "statement-kind axis reached no probe");
+    assert!(predicate_seen, "predicate axis reached no probe");
+
+    // And every axis is enforced after fusion as well, bar the space scope
+    // which every probe enforces itself.
+    assert!(p.post_filters.time_filter.is_some());
+    assert_eq!(p.post_filters.kind_filter.len(), 1);
+    assert_eq!(p.post_filters.predicate_filter.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,6 +422,35 @@ fn fusion_weights_take_router_value_when_request_default() {
     };
     let p = plan(&req).expect("plan");
     assert!((p.fusion.weights.graph - 2.0).abs() < 1e-6);
+}
+
+/// A free-text cue with no anchor and no exact term is semantic-led: lexical
+/// orders within its own lane and does not displace the semantic ordering.
+///
+/// The resolved weight is the MAXIMUM of the router rule's and the class
+/// profile's, so this asserts the end-to-end value rather than either source:
+/// a rule and a profile that disagree silently take the larger of the two.
+#[test]
+fn a_free_text_cue_resolves_lexical_below_semantic() {
+    let req = QueryRequest {
+        text: Some("how should I label a computed column".into()),
+        ..Default::default()
+    };
+    let p = plan(&req).expect("plan");
+    assert!(
+        (p.fusion.weights.lexical - 0.5).abs() < 1e-6,
+        "free-text lexical weight resolved to {}, not 0.5 — a router rule or a \
+         class profile is holding it up",
+        p.fusion.weights.lexical,
+    );
+    assert!(
+        p.fusion.weights.semantic > p.fusion.weights.lexical,
+        "a free-text cue must stay semantic-led",
+    );
+    assert!(
+        p.fusion.weights.lexical > 0.0,
+        "lexical still reaches rows the semantic pool does not",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +588,52 @@ fn graph_config_uses_spec_defaults() {
 fn cost_estimate_is_positive() {
     let p = plan(&req_with_text("x")).expect("plan");
     assert!(p.estimated_cost_ms > 0.0);
+}
+
+#[test]
+fn cost_estimate_tracks_a_measured_text_plan() {
+    // The default text plan is the shape the router builds for nearly every
+    // request: semantic at ef_search 64 and lexical, both at top_n 200. Measured
+    // retrieval traces for that plan over a few hundred memories with warm HNSW
+    // pages centre on ~11.5 ms. An estimate that drifts far from the figure a
+    // run reports is worse than no estimate, because a caller budgets against it.
+    let p = plan(&req_with_text("which weekly task runs in the small hours")).expect("plan");
+    assert!(
+        (8.0..=16.0).contains(&p.estimated_cost_ms),
+        "estimate {} ms is outside the measured band for a default text plan; \
+         re-measure RecallTrace::total_latency_ms before moving the coefficients",
+        p.estimated_cost_ms
+    );
+}
+
+#[test]
+fn cost_estimate_ignores_the_result_limit() {
+    // The filter chain walks the candidate pool the lanes surface; the result
+    // limit truncates after that walk. Two plans differing only in `limit`
+    // therefore cost the same, and a caller asking for more results is not
+    // quoted a higher price for work nobody does.
+    let few = plan(&QueryRequest {
+        text: Some("x".into()),
+        limit: 5,
+        ..Default::default()
+    })
+    .expect("plan");
+    let many = plan(&QueryRequest {
+        text: Some("x".into()),
+        limit: 50,
+        ..Default::default()
+    })
+    .expect("plan");
+    assert!(
+        (few.estimated_cost_ms - many.estimated_cost_ms).abs() < f32::EPSILON,
+        "limit moved the estimate: {} vs {}",
+        few.estimated_cost_ms,
+        many.estimated_cost_ms
+    );
+    assert_ne!(
+        few.limit, many.limit,
+        "the two plans must differ in `limit`"
+    );
 }
 
 #[test]

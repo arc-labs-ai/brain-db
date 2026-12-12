@@ -25,7 +25,7 @@ statement    = _{
 // Namespace + (parsed-and-discarded) `use`.
 // ────────────────────────────────────────────────────────────────────────
 
-namespace_decl = { "namespace" ~ identifier }
+namespace_decl = { "namespace" ~ namespace_name }
 
 use_decl       = { "use" ~ qualified_identifier }
 
@@ -90,6 +90,7 @@ predicate_field = _{
     | predicate_subject_field
     | predicate_object_field
     | predicate_stateful_field
+    | predicate_volatile_field
     | predicate_description_field
     | predicate_retention_field
 }
@@ -103,6 +104,11 @@ predicate_kind_field        = { "kind" ~ ":" ~ statement_kind }
 predicate_subject_field     = { "subject" ~ ":" ~ subject_type }
 predicate_object_field      = { "object" ~ ":" ~ object_type }
 predicate_stateful_field    = { "stateful" ~ ":" ~ bool_literal }
+// Whether the predicate's value legitimately changes over time. A later
+// `valid_from` then supersedes the earlier claim; undeclared, two differing
+// claims from two writer channels contest. Omitted means `false`: an
+// undeclared predicate yields a conflict, never a silent overwrite.
+predicate_volatile_field    = { "volatile" ~ ":" ~ bool_literal }
 predicate_description_field = { "description" ~ ":" ~ string_literal }
 predicate_retention_field   = { "retention" ~ ":" ~ duration_literal }
 
@@ -176,6 +182,7 @@ relation_field = _{
     | relation_to_field
     | relation_cardinality_field
     | relation_symmetric_field
+    | relation_hierarchy_field
     | relation_properties_block
     | relation_description_field
 }
@@ -184,6 +191,15 @@ relation_from_field          = { "from" ~ ":" ~ identifier }
 relation_to_field            = { "to" ~ ":" ~ identifier }
 relation_cardinality_field   = { "cardinality" ~ ":" ~ cardinality }
 relation_symmetric_field     = { "symmetric" ~ ":" ~ bool_literal }
+// Marks this relation type as a refinement hierarchy: an edge `A → B` then
+// means A is finer than B, and the refinement walk reads it. The value is the
+// trust tier the declaration is made at, which must be `asserted` or
+// `curated` — a hierarchy edge changes how truth resolves, so an end user's
+// observation must not be able to alter contradiction semantics. The lower
+// tiers parse so the refusal is a validation error naming the tier rather
+// than a syntax error. `false` is the explicit spelling of "not a hierarchy".
+relation_hierarchy_field     = { "hierarchy" ~ ":" ~ hierarchy_decl }
+hierarchy_decl               = @{ "curated" | "asserted" | "observed" | "reported" | "false" }
 relation_properties_block    = { "properties" ~ "{" ~ attribute_decl* ~ "}" }
 relation_description_field   = { "description" ~ ":" ~ string_literal }
 
@@ -378,7 +394,8 @@ json_string_char   = {
 // ────────────────────────────────────────────────────────────────────────
 
 identifier            = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
-qualified_identifier  = ${ identifier ~ ("." ~ identifier)* }
+namespace_name        = @{ (ASCII_ALPHA_LOWER | ASCII_DIGIT) ~ (ASCII_ALPHA_LOWER | ASCII_DIGIT | "_" | "-")* }
+qualified_identifier  = ${ namespace_name ~ ("." ~ identifier)* }
 
 // ────────────────────────────────────────────────────────────────────────
 // Implicit whitespace + comments

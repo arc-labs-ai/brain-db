@@ -1,9 +1,12 @@
 //! Index rebuild worker.
 //!
-//! Recovers the per-shard tantivy indexes from the authoritative
-//! redb tables when `TantivyShard::open` reports
-//! `IndexStatus::NeedsRebuild` (corrupt segments, missing files,
-//! schema-version mismatch).
+//! Recovers one space's tantivy indexes from the space's rows in its
+//! namespace's authoritative redb tables when the open path reports
+//! `IndexStatus::NeedsRebuild` — a fresh directory, corrupt segments, missing
+//! files, or a schema-version mismatch. A rebuild reads one space's rows and
+//! swaps one space's directory, so no other space's documents are at stake.
+//! The namespace's tables are keyed by row id, so a rebuild scans them and
+//! keeps the rows whose space is the one being rebuilt.
 //!
 //! ## v1 simplifications
 //!
@@ -27,12 +30,12 @@ use std::time::{Duration, Instant};
 use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_index::{
     build_analyzer, memory_text_schema, schema_payload_json, statements_schema, LexicalScope,
-    BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX, TANTIVY_REBUILD_SUFFIX,
+    SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX, TANTIVY_REBUILD_SUFFIX,
 };
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::predicate::PREDICATES_TABLE;
-use brain_metadata::tables::statement::{decode_object, STATEMENTS_TABLE};
+use brain_metadata::tables::statement::{decode_object, OpenStatementRows};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
 use redb::ReadableTable;
@@ -58,32 +61,35 @@ pub enum RebuildError {
     Tantivy(#[from] TantivyError),
     #[error("metadata: {0}")]
     Metadata(String),
+    #[error("lexical directory: {0}")]
+    Directory(#[from] brain_index::LexicalOpenError),
 }
 
-/// Rebuild `memory_text.tantivy/` under `shard_dir`. Iterates
-/// `MEMORIES_TABLE` (active rows only) and joins against
-/// `TEXTS_TABLE` for the text body, projecting each to the
-/// memory-text lexical schema.
+/// Rebuild one space's memory-text index. Iterates `MEMORIES_TABLE` (active
+/// rows of that space only) and joins against `TEXTS_TABLE` for the text body,
+/// projecting each to the memory-text lexical schema. `metadata` is the store of the space's
+/// namespace; the swap at the end touches no other space's documents.
 pub fn rebuild_memory_text(
-    shard_dir: &Path,
+    dirs: &dyn brain_index::LexicalDirs,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
-    let live = shard_dir.join("memory_text.tantivy");
     rebuild_with(
-        &live,
+        &dirs.dir(space, LexicalScope::MemoryText)?,
         memory_text_schema(),
         LexicalScope::MemoryText,
-        |writer, rebuild_index| iterate_memories(writer, rebuild_index, metadata),
+        |writer, rebuild_index| iterate_memories(writer, rebuild_index, space, metadata),
     )
 }
 
 /// Iterate `MEMORIES_TABLE`, join `TEXTS_TABLE`, and index every
 /// active memory's lexical doc. Doc shape mirrors the live indexer
-/// (`text_indexer::memory`): `memory_id` (key bytes), `text`,
-/// `space_id` (bytes), `kind` (u64), `created_at` (unix ms).
+/// (`text_indexer::memory`): `memory_id` (key bytes), `text`, `kind` (u64),
+/// `created_at` (unix ms), `session` (u64).
 fn iterate_memories(
     writer: &mut IndexWriter,
     index: &Index,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<u64, RebuildError> {
     let schema = index.schema();
@@ -93,9 +99,6 @@ fn iterate_memories(
     let text_field = schema
         .get_field("text")
         .map_err(|e| RebuildError::Metadata(format!("text: {e}")))?;
-    let space_id_field = schema
-        .get_field("space_id")
-        .map_err(|e| RebuildError::Metadata(format!("space_id: {e}")))?;
     let kind_field = schema
         .get_field("kind")
         .map_err(|e| RebuildError::Metadata(format!("kind: {e}")))?;
@@ -115,6 +118,12 @@ fn iterate_memories(
     let texts = rtxn
         .open_table(TEXTS_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open TEXTS_TABLE: {e}")))?;
+    // The text is sealed under each memory's own subject's data key,
+    // so each row is opened by its own scope — see
+    // `memory_payload::open_of_row`.
+    let subject_keys = metadata.subject_keys();
+    let namespace_id = space.namespace().raw();
+    let space_id_bytes: [u8; 16] = space.space().into();
 
     let mut count: u64 = 0;
     let mut chunk: usize = 0;
@@ -124,7 +133,10 @@ fn iterate_memories(
     {
         let (key, value) = entry.map_err(|e| RebuildError::Metadata(format!("row read: {e}")))?;
         let meta = value.value();
-        if !meta.is_active() {
+        if !meta.is_active()
+            || meta.namespace_id != namespace_id
+            || meta.space_id_bytes != space_id_bytes
+        {
             continue;
         }
         let key_bytes = key.value();
@@ -136,12 +148,22 @@ fn iterate_memories(
             // skip rather than fail the whole rebuild.
             continue;
         };
-        let text = String::from_utf8_lossy(text_guard.value()).into_owned();
+        // A text that exists and does not open refuses the whole rebuild. An
+        // index rebuilt with an erased subject's memories silently dropped
+        // would be a lexical index that disagrees with the rows, and nothing
+        // downstream could tell which.
+        let opened = brain_metadata::tables::memory_payload::open_of_row(
+            subject_keys,
+            &meta,
+            brain_metadata::MemoryPayloadClass::Text,
+            &text_guard.value(),
+        )
+        .map_err(|e| RebuildError::Metadata(format!("text unreadable: {e}")))?;
+        let text = String::from_utf8_lossy(&opened).into_owned();
 
         let mut doc = TantivyDocument::default();
         doc.add_bytes(memory_id_field, &key_bytes);
         doc.add_text(text_field, &text);
-        doc.add_bytes(space_id_field, &meta.space_id_bytes);
         doc.add_u64(kind_field, u64::from(meta.kind));
         doc.add_u64(created_at_field, meta.created_at_unix_nanos / 1_000_000);
         doc.add_u64(session_field, meta.session_id);
@@ -158,20 +180,21 @@ fn iterate_memories(
     Ok(count)
 }
 
-/// Rebuild `statements.tantivy/` under `shard_dir`. Iterates
-/// `STATEMENTS_TABLE` and joins against `ENTITIES_TABLE` (subject
-/// canonical_name) + `PREDICATES_TABLE` (predicate name), then
-/// projects the row to the lexical-index schema.
+/// Rebuild one space's statement-text index. Iterates `STATEMENTS_TABLE`
+/// (live rows of that space only) and joins against `ENTITIES_TABLE` (subject
+/// canonical_name) + `PREDICATES_TABLE` (predicate name), then projects the
+/// row to the lexical-index schema. `metadata` is the store of the space's
+/// namespace; the swap at the end touches no other space's documents.
 pub fn rebuild_statements(
-    shard_dir: &Path,
+    dirs: &dyn brain_index::LexicalDirs,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
-    let live = shard_dir.join("statements.tantivy");
     rebuild_with(
-        &live,
+        &dirs.dir(space, LexicalScope::StatementText)?,
         statements_schema(),
         LexicalScope::StatementText,
-        |writer, rebuild_index| iterate_statements(writer, rebuild_index, metadata),
+        |writer, rebuild_index| iterate_statements(writer, rebuild_index, space, metadata),
     )
 }
 
@@ -201,7 +224,7 @@ where
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
 
     // Steps 4-6: iterate, write, final commit + stamp payload.
-    let mut writer = index.writer_with_num_threads(1, 50_000_000)?;
+    let mut writer = index.writer_with_num_threads(1, super::writer_heap::bytes())?;
     let rows = iterate_and_index(&mut writer, &index)?;
     let mut prepared = writer.prepare_commit()?;
     prepared.set_payload(&schema_payload_json());
@@ -241,6 +264,7 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
 fn iterate_statements(
     writer: &mut IndexWriter,
     index: &Index,
+    space: SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<u64, RebuildError> {
     let schema = index.schema();
@@ -268,23 +292,25 @@ fn iterate_statements(
     let extracted_at_field = schema
         .get_field("extracted_at")
         .map_err(|e| RebuildError::Metadata(format!("extracted_at: {e}")))?;
-    let space_id_field = schema
-        .get_field("space_id")
-        .map_err(|e| RebuildError::Metadata(format!("space_id: {e}")))?;
+    let session_field = schema
+        .get_field("session")
+        .map_err(|e| RebuildError::Metadata(format!("session: {e}")))?;
 
     let rtxn = metadata
         .read_txn()
         .map_err(|e| RebuildError::Metadata(format!("read_txn: {e}")))?;
     let stmts = rtxn
-        .open_table(STATEMENTS_TABLE)
+        .open_statement_rows()
         .map_err(|e| RebuildError::Metadata(format!("open STATEMENTS_TABLE: {e}")))?;
-    let entities = rtxn
+    let _entities = rtxn
         .open_table(ENTITIES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open ENTITIES_TABLE: {e}")))?;
     let predicates = rtxn
         .open_table(PREDICATES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open PREDICATES_TABLE: {e}")))?;
 
+    let namespace_id = space.namespace().raw();
+    let space_id_bytes: [u8; 16] = space.space().into();
     let mut count: u64 = 0;
     let mut chunk: usize = 0;
 
@@ -297,24 +323,34 @@ fn iterate_statements(
         let stmt = value.value();
 
         // Skip tombstoned statements — lexical layer carries only
-        // live rows.
-        if stmt.tombstoned != 0 {
+        // live rows — and every row of another space.
+        if stmt.tombstoned != 0
+            || stmt.namespace_id != namespace_id
+            || stmt.space_id_bytes != space_id_bytes
+        {
             continue;
         }
+
+        // A live statement's indexed entity names require their keys.
+        let keys = metadata
+            .entity_keys()
+            .map_err(|e| RebuildError::Metadata(format!("entity keys: {e}")))?;
 
         // Subject canonical_name: only for resolved Entity subjects.
         // SubjectRef::Pending statements are skipped (no canonical
         // name to index against).
         let subject_canonical_name = match decode_subject(&stmt) {
             SubjectRef::Entity(_) => {
-                let key = stmt.subject_entity_bytes;
-                let ent = entities
-                    .get(&key)
-                    .map_err(|e| RebuildError::Metadata(format!("entity get: {e}")))?;
-                let Some(ent_guard) = ent else {
+                let id = brain_core::EntityId::from(stmt.subject_entity_bytes);
+                let rendered = brain_metadata::entity::ops::entity_rendered_name(&rtxn, keys, id)
+                    .map_err(|e| RebuildError::Metadata(format!("entity name: {e}")))?;
+                // An unnamed entity — every mention archived or sealed under
+                // a destroyed key — has no subject string to index against,
+                // so its statements stay out of the lexical index.
+                let Some(name) = rendered else {
                     continue;
                 };
-                ent_guard.value().canonical_name.clone()
+                name.canonical_name
             }
             // Memory + Pending subjects have no entity canonical name to
             // index against — skip them from the statement text index.
@@ -336,7 +372,7 @@ fn iterate_statements(
         let predicate = pred_guard.value();
         let predicate_name = predicate.name.clone();
 
-        let object_text = object_text_from_blob(&stmt.object_blob, &entities);
+        let object_text = object_text_from_blob(&stmt.object_blob, &rtxn, keys);
 
         let kind = StatementKind::from_u8(stmt.kind);
 
@@ -354,7 +390,7 @@ fn iterate_statements(
             )),
         );
         doc.add_u64(extracted_at_field, stmt.extracted_at_unix_nanos / 1_000_000);
-        doc.add_bytes(space_id_field, &stmt.space_id_bytes);
+        doc.add_u64(session_field, stmt.session_id);
         writer.add_document(doc)?;
 
         count += 1;
@@ -380,7 +416,8 @@ fn decode_subject(row: &brain_metadata::tables::statement::StatementMetadata) ->
 
 fn object_text_from_blob(
     blob: &[u8],
-    entities: &redb::ReadOnlyTable<[u8; 16], brain_metadata::tables::entity::EntityMetadata>,
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
 ) -> String {
     let Some(object) = decode_object(blob) else {
         return String::new();
@@ -392,12 +429,13 @@ fn object_text_from_blob(
         StatementObject::Value(StatementValue::Bool(b)) => b.to_string(),
         StatementObject::Value(StatementValue::UnixNanos(n)) => n.to_string(),
         StatementObject::Value(StatementValue::Blob(_)) => String::new(),
-        StatementObject::Entity(id) => entities
-            .get(&id.to_bytes())
-            .ok()
-            .flatten()
-            .map(|g| g.value().canonical_name.clone())
-            .unwrap_or_default(),
+        StatementObject::Entity(id) => {
+            brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
+                .ok()
+                .flatten()
+                .map(|n| n.canonical_name)
+                .unwrap_or_default()
+        }
         StatementObject::Memory(_) | StatementObject::Statement(_) => String::new(),
     }
 }

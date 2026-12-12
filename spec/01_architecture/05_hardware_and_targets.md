@@ -1,8 +1,10 @@
 # 01.05 Hardware and Capacity Targets
 
-> **TL;DR.** Hardware envelope Brain is calibrated for (Linux kernel ≥5.15, x86_64/aarch64 with AVX2/NEON, NVMe SSD, 64 GiB RAM target) and the capacity / latency / throughput numbers Brain commits to given that envelope. Per-shard targets feed the per-node and per-cluster envelopes; all numbers are validated by the benchmark suite in §19.
+> **TL;DR.** Hardware envelope Brain is calibrated for (Linux kernel ≥5.15, x86_64 with SSE 4.2 or ARM64 with the CRC32 extension, NVMe SSD, 64 GiB RAM target) and the capacity / latency / throughput numbers Brain **targets** given that envelope.
 
-This file documents the deployment-target assumptions and the capacity / latency / throughput targets Brain commits to given that envelope. Capacity targets appear in [§7 Capacity Targets](#capacity-targets) below.
+**Every number in this file is a target, not a measurement.** They are the acceptance criteria the benchmark suite in §19 exists to check, and they are the numbers a release is held against. None of them is an observed result from a production deployment, and **no percentile here has been measured** — do not quote any of them as something Brain has been seen to do.
+
+This file documents the deployment-target assumptions and the capacity / latency / throughput targets Brain holds itself to given that envelope. Capacity targets appear in [§7 Capacity Targets](#capacity-targets) below.
 
 ## 1. Operating system
 
@@ -15,7 +17,7 @@ The 5.15 kernel is the LTS series with mature `io_uring`. Earlier kernels have `
 Brain depends heavily on Linux-specific I/O facilities:
 
 - **`io_uring`** — Linux-only. macOS uses kqueue, Windows uses IOCP; both have similar capabilities but different APIs and different latency characteristics. Glommio is built directly on `io_uring` and has no portable backend.
-- **`O_DIRECT`** — Linux's interpretation differs significantly from FreeBSD's; macOS doesn't have it; Windows has unbuffered I/O via `FILE_FLAG_NO_BUFFERING` with different semantics.
+- **`mmap` / `mremap`** — the arena is a shared file mapping that grows in place; `mremap` is Linux-only.
 - **The specific `madvise` flags** Brain uses (`MADV_RANDOM`, `MADV_DONTDUMP`) — non-Linux equivalents exist but aren't byte-compatible.
 - **`fallocate` with `FALLOC_FL_KEEP_SIZE`** — Linux-specific behavior.
 
@@ -41,16 +43,14 @@ Brain runs fine inside Docker, Kubernetes, or any OCI-compliant runtime. Operati
 
 **x86_64** with SSE 4.2, **OR** **ARM64** with the CRC32 extension.
 
-### 2.1 SIMD requirements
+### 2.1 Instruction-set requirements
 
-Both SIMD requirements are widely available:
+The one hard requirement is a hardware CRC32C instruction, and both forms are widely available:
 
-- **SSE 4.2 on x86_64** — Intel Nehalem (2008) and AMD Bulldozer (2011) and later. Provides hardware-accelerated CRC32C used for WAL record checksums.
-- **ARMv8.0+ on ARM64** — the optional CRC32 extension is mandatory in ARMv8.1 (released 2014). Modern AArch64 server CPUs (AWS Graviton, Apple Silicon, Ampere Altra) all support it.
+- **SSE 4.2 on x86_64** — Intel Nehalem and AMD Bulldozer and later. Provides hardware-accelerated CRC32C, used for frame-header, frame-payload, arena-slot and WAL-record checksums.
+- **ARMv8.0+ on ARM64** — the optional CRC32 extension, mandatory from ARMv8.1. AArch64 server CPUs (AWS Graviton, Apple Silicon, Ampere Altra) support it.
 
-Brain uses SIMD for vector dot products: AVX2 on x86 (256-bit, 8 floats per instruction), NEON on ARM64 (128-bit, 4 floats per instruction), with portable fallbacks (`std::simd` or [`wide`](https://github.com/Lokathor/wide)) for cores lacking either.
-
-AVX-512 is detected at runtime and used opportunistically when available, but not required. AVX-512 doubles the SIMD width but isn't broadly available outside server-grade Intel CPUs.
+**Vector arithmetic requires nothing beyond baseline.** Brain vectorises exactly one kernel — the L2-norm and cosine used by the brute-force semantic retrieval lane — over 8-wide `f32` lanes through the portable [`wide`](https://github.com/Lokathor/wide) crate, which the compiler lowers to whatever the target offers. The HNSW distance kernel is a plain scalar loop. There are no hand-written AVX2 or NEON intrinsics, no AVX-512 path, and no runtime CPU-feature detection: every deployment runs the same kernels, so no machine gets a faster code path than another.
 
 ### 2.2 Core count
 
@@ -86,20 +86,21 @@ The arena is mmap'd; resident memory tracks the working set, not the total store
 
 ### 3.1 Sizing exercise
 
-A typical sizing exercise for a single shard:
+A one-million-slot arena is exactly `4096 + 1_000_000*64 = 64,004,096`
+bytes. Its 64-byte records contain metadata only. For one million active
+1024-dimensional memories, embeddings add 4,096,000,000 plaintext bytes
+before redb sealing/row overhead, plus HNSW's own resident vector copies and
+graph. Text, edges, lexical indexes, WAL and snapshots add separate costs.
 
-- 1 million memories per shard at 1600 bytes per slot (vector + flags + padding) = ~1.5 GiB on disk.
-- HNSW index overhead ≈ 30% of arena size = ~500 MiB on disk.
-- Working set, with ~10% of memories hot, ≈ 200 MiB resident per shard.
-- Per-connection state ≈ 2–4 KiB (one Glommio task plus session buffers).
-
-For a node serving 100 shards (100M total memories), expect ~20 GiB resident memory at warm steady state. This sizing puts a solid commodity server (64 GiB RAM, 32 cores) in the comfortable zone for ~100 shards with substantial headroom.
+Arena size is therefore not a proxy for corpus size or HNSW RAM. Provision
+against measured active-set residency, payload sizes and retained snapshots;
+no node-wide resident-memory target follows from the arena arithmetic alone.
 
 ### 3.2 The page cache is your friend
 
 mmap delegates working-set management to the OS page cache. This works well for our access pattern:
 
-- HNSW search jumps to candidate slots, which are read into the page cache on first access.
+- HNSW search accesses index-owned vectors in RAM. The page cache backs redb reads and the metadata arena; queries do not fetch arena vectors.
 - Repeated accesses (hot memories) stay resident.
 - Cold memories age out under memory pressure.
 
@@ -107,7 +108,7 @@ The OS makes this decision better than any application-level cache we could buil
 
 ### 3.3 No huge pages on the arena
 
-An earlier draft of this spec proposed using `MADV_HUGEPAGE` on the arena. We've corrected this based on the [Linux kernel transparent hugepage documentation](https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/mm/transhuge.rst):
+`MADV_HUGEPAGE` does not apply to the arena. Per the [Linux kernel transparent hugepage documentation](https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/mm/transhuge.rst):
 
 > "Currently THP only works for anonymous memory mappings and tmpfs/shmem. But in the future it can expand to other filesystems."
 
@@ -188,18 +189,17 @@ Per shard, disk usage is approximately:
 ```
 disk = arena_size + active_wal_size + checkpointed_wal_size + snapshots
 
-For 1M memories at 1600 bytes/slot:
-arena_size              ≈ 1.6 GiB
-active_wal_size         ≈ 256 MiB (default segment size)
-HNSW index              ≈ 0.5 GiB
-metadata (redb)         ≈ 0.1 GiB
-snapshots (configurable retention) ≈ 1× current state per snapshot generation
-
-Total per shard, working: ~2.5 GiB
-With 7 daily snapshots:    ~20 GiB
+For 1M capacity slots:
+arena_size = 64,004,096 bytes exactly
+sealed vectors, text, graph rows, indexes = workload-dependent
+WAL and snapshots = retained-log and snapshot policy dependent
 ```
 
-For sizing: budget 20 GiB per million memories at production retention.
+Arena stride is independent of embedding width and text length. At 1024 f32
+lanes, each embedding has 4096 plaintext bytes before sealing; count this in
+redb and count the HNSW-owned vector copies separately for RAM. The arena is
+not another embedding copy. Budget snapshot headroom according to actual
+retained bundles and filesystem sharing, not a presumed retention policy.
 
 ---
 
@@ -283,7 +283,7 @@ Brain does not currently support cross-shard wall-clock ordering of memories. If
 
 A reasonable production target node:
 
-- **CPU:** 16-core x86_64 or ARM64, AVX2 or NEON.
+- **CPU:** 16-core x86_64 with SSE 4.2, or ARM64 with the CRC32 extension.
 - **RAM:** 64 GiB.
 - **Storage:** 1 TiB NVMe with ext4 or xfs; xfs with reflink recommended.
 - **Network:** 10 Gbps NIC.
@@ -294,7 +294,7 @@ This node sustains ~100 shards (100M total memories) with comfortable headroom f
 
 A development laptop target:
 
-- **CPU:** any modern x86_64 or ARM64 with SSE 4.2 / NEON.
+- **CPU:** any modern x86_64 with SSE 4.2, or ARM64 with the CRC32 extension.
 - **RAM:** 8 GiB sufficient for development.
 - **Storage:** any local SSD.
 - **OS:** Linux 5.15+; container on macOS/Windows is fine for non-perf development.
@@ -303,9 +303,9 @@ A development laptop target:
 
 ## Capacity Targets {#capacity-targets}
 
-The numbers Brain commits to. They are the contract between the architecture and the operator: given the hardware envelope above, here's what the system delivers.
+The numbers Brain holds itself to. They are the contract between the architecture and the operator: given the hardware envelope above, this is what a release must demonstrate before it ships.
 
-These targets are validated by the benchmark suite specified in [19. Benchmarks](../19_benchmarks/00_purpose.md). When a target says "p99 ≤ 25 ms", that's a number the benchmark suite must measure and pass before a release ships.
+**These are targets, not measurements.** Each is a number the benchmark suite in [19. Benchmarks](../19_benchmarks/00_purpose.md) must measure and pass before a release ships. When a target says "p99 ≤ 25 ms", that is the gate — not a latency Brain has been observed to achieve. No percentile in this document has been measured.
 
 ## 1. Per-shard targets
 
@@ -317,7 +317,7 @@ A shard is the unit of internal scaling within a node. Targets are per-shard, as
 |---|---|---|
 | Memories per shard | 10⁶ – 10⁷ | Sweet spot is 1–10 million. Beyond 10M, TLB pressure on the arena starts to matter (see §3.3 above). |
 | Active connections per shard | up to 1000 | Each connection costs 2–4 KiB resident. 1000 connections per shard is a soft limit; spread across shards if higher. |
-| Concurrent in-flight operations per shard | 10–100 | Bound by the shard's writer task. Reads scale much higher. |
+| Concurrent in-flight operations per shard | 15 at the shipped defaults | A hard permit bound, not a target: `max_batch_bytes / 4 KiB`, floored at 2 — 60 KiB / 4 KiB at the defaults (`crates/brain-server/src/shard/mod.rs:4718,4725-4726`). Widening the WAL commit window and its batch budget widens this with it. Admission is in order, so a saturated shard queues rather than reordering. |
 
 ### 1.2 Latency
 
@@ -424,13 +424,13 @@ Background workers run on cores reserved away from the request-serving pool. Tar
 | index maintenance | ≤ 20% of one core, only during active rebuilds |
 | Snapshot | bursts of disk I/O during the snapshot operation |
 
-For a 16-core node with 12 request-serving cores and 4 background cores, the budget is comfortable.
+Background work does not get cores of its own. A shard's workers are tasks on that shard's own executor, in a task queue with fewer scheduler shares than the request lane, because the shard's ops context is `!Send` and cannot be moved to another thread. So the budget above is a share of the same cores the request path uses: derivation gets what the request path is not using, and yields when it needs it.
 
 ---
 
-## 3. Cluster targets
+## 3. Multi-node targets — **not shipped**
 
-A cluster is the collection of all nodes serving a single Brain deployment.
+Everything in this section is a design sketch. **Brain does not cluster**: a deployment is one process serving its own shards, with no second node, no router in front of it, no followers and no failover. The numbers below are what a multi-node design would aim at, not an envelope an operator can deploy into. The only figure here that binds today is the shard-id space, because it is a 16-bit field in `MemoryId`.
 
 ### 3.1 Scale
 
@@ -445,7 +445,7 @@ The lack of an upper limit on nodes is a design choice: each node is independent
 
 ### 3.2 Cross-node latency
 
-The router adds latency between client and shard owner:
+There is no router, so nothing in this subsection is reachable today. Were one to exist, it would add latency between client and shard owner:
 
 | Metric | Target |
 |---|---|
@@ -503,7 +503,7 @@ A confidence of 0.8 should mean "80% chance this is the correct/relevant memory"
 | Acknowledged write durability | 100% (after WAL fsync) |
 | Lost-write rate | 0 in normal operation |
 | Window of vulnerability after WAL fsync | 0 |
-| Window of vulnerability before WAL fsync | bounded by group commit interval (≤ 200 µs) |
+| Window of vulnerability before WAL fsync | bounded by the group-commit window: 100 µs, or sooner if the batch reaches 60 KiB (`GroupCommitConfig::default`, `crates/brain-storage/src/wal/group_commit.rs:52-59`) |
 
 A write that the client sees acknowledged is durable: it survives an immediate process crash or host crash. A write that the client has not yet seen acknowledged may be lost; idempotent retry recovers.
 
@@ -532,11 +532,11 @@ For deployments that *can* bypass embedding (using `ENCODE_VECTOR_DIRECT` with p
 
 ### 5.2 Petabyte-scale single-shard
 
-A single shard tops out at ~10⁷ memories. Very-large-scale agents shard at the application level (e.g., one Brain shard per agent's project, or per time window). The architecture doesn't support a single shard at petabyte scale, and we're not planning to add it.
+A single shard tops out at ~10⁷ memories. Very-large-scale tenants shard at the application level (e.g., one Brain shard per space's project, or per time window). The architecture doesn't support a single shard at petabyte scale, and we're not planning to add it.
 
 ### 5.3 Multi-region active-active
 
-The cluster is single-region. Cross-region replication is supported as a disaster-recovery / read-replica feature (out of scope for v1), but multi-region active-active — where writes go to any region and replicate everywhere — is not on the roadmap.
+A deployment is single-region and single-node. Replication of any kind — cross-region, read-replica, follower — is **not shipped**, so there is no active-active to rule out and no replica to promote; a lost node is restored from a snapshot. Multi-region active-active, where writes go to any region and replicate everywhere, is not on the roadmap.
 
 ### 5.4 Strong cross-shard consistency
 
@@ -544,11 +544,11 @@ Each shard is internally linearizable. Cross-shard operations (the rare admin mi
 
 ### 5.5 Broad multi-tenancy isolation
 
-Each agent is isolated by shard, but Brain doesn't enforce strict resource quotas across tenants on shared infrastructure. A heavy-load agent on shard A doesn't directly affect agent B on shard B (different cores, different storage), but they share NIC bandwidth, page cache, and disk capacity. For hard isolation, run separate Brain clusters.
+Each space is isolated by shard, but Brain doesn't enforce strict resource quotas across tenants on shared infrastructure. A heavy-load space on shard A doesn't directly affect a space on shard B (different cores, different storage), but they share NIC bandwidth, page cache, and disk capacity. For hard isolation, run separate Brain deployments.
 
-### 5.6 Browser-side / client-side embedded use
+### 5.6 Embedded use
 
-Brain is a server. There is no embedded mode that runs in a browser or mobile process. The architecture (mmap'd files, glommio, io_uring) is fundamentally server-side.
+**Brain is a server. There is no embedded mode.** It cannot be linked into a host process, a browser or a mobile app: the architecture — mmap'd files, glommio, io_uring, a thread-per-core executor per shard — is server-side, and a client reaches it over the wire protocol or not at all.
 
 ---
 

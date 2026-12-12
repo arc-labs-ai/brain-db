@@ -9,8 +9,8 @@
 //! - [`IDEMPOTENCY_TABLE`] — `RequestId` → [`IdempotencyEntry`].
 //! - [`IdempotencyEntry`] — cached response bytes + a hash of the
 //!   canonical request form + a `created_at` for the TTL sweep.
-//! - [`prune_expired`] — pure helper the maintenance worker calls
-//!   on a cadence.
+//! - [`prune_expired_bounded`] — the capped sweep the
+//!   idempotency-cleanup worker calls on a cadence.
 //!
 //! ## What does NOT live here
 //!
@@ -19,7 +19,7 @@
 //! - Pruning scheduler / cadence.
 //! - The `IdempotencyConflict` wire error variant. brain-core / brain-protocol.
 
-use redb::{Table, TableDefinition};
+use redb::{ReadableTable, Table, TableDefinition};
 
 // ---------------------------------------------------------------------------
 // Table.
@@ -29,6 +29,63 @@ use redb::{Table, TableDefinition};
 /// UUIDv7).
 pub const IDEMPOTENCY_TABLE: TableDefinition<'static, [u8; 16], IdempotencyEntry> =
     TableDefinition::new("idempotency");
+
+const RAW_IDEMPOTENCY_TABLE: TableDefinition<'static, [u8; 16], RawIdempotencyValue> =
+    TableDefinition::new("idempotency");
+
+#[derive(Debug)]
+struct RawIdempotencyValue;
+
+impl redb::Value for RawIdempotencyValue {
+    type SelfType<'a> = &'a [u8];
+    type AsBytes<'a> = &'a [u8];
+
+    fn fixed_width() -> Option<usize> {
+        None
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+    where
+        Self: 'a,
+    {
+        data
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+    where
+        Self: 'a,
+        Self: 'b,
+    {
+        *value
+    }
+
+    fn type_name() -> redb::TypeName {
+        <IdempotencyEntry as redb::Value>::type_name()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadEntryError {
+    #[error("read idempotency table")]
+    Redb(#[source] redb::Error),
+    #[error("decode idempotency row")]
+    Decode(#[source] rkyv::rancor::Error),
+}
+
+/// Reads one durable entry and reports table, storage, and archive errors.
+pub fn read_entry(
+    txn: &redb::ReadTransaction,
+    key: [u8; 16],
+) -> Result<Option<IdempotencyEntry>, ReadEntryError> {
+    let table = txn
+        .open_table(RAW_IDEMPOTENCY_TABLE)
+        .map_err(|error| ReadEntryError::Redb(error.into()))?;
+    let row = table
+        .get(key)
+        .map_err(|error| ReadEntryError::Redb(error.into()))?;
+    row.map(|value| decode_entry(value.value()).map_err(ReadEntryError::Decode))
+        .transpose()
+}
 
 // ---------------------------------------------------------------------------
 // response_kind byte mapping — idempotency-required op catalog.
@@ -146,11 +203,7 @@ impl redb::Value for IdempotencyEntry {
     where
         Self: 'a,
     {
-        // rkyv 0.7's validation includes alignment; redb returns bytes
-        // at arbitrary alignment, so copy into an AlignedVec first.
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
-        buf.extend_from_slice(data);
-        rkyv::from_bytes::<IdempotencyEntry, rkyv::rancor::Error>(&buf)
+        decode_entry(data)
             .expect("IdempotencyEntry bytes failed rkyv validation; redb file is corrupt")
     }
 
@@ -169,6 +222,12 @@ impl redb::Value for IdempotencyEntry {
     }
 }
 
+fn decode_entry(data: &[u8]) -> Result<IdempotencyEntry, rkyv::rancor::Error> {
+    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+    buf.extend_from_slice(data);
+    rkyv::from_bytes::<IdempotencyEntry, rkyv::rancor::Error>(&buf)
+}
+
 // ---------------------------------------------------------------------------
 // Pruning.
 // ---------------------------------------------------------------------------
@@ -177,72 +236,60 @@ impl redb::Value for IdempotencyEntry {
 /// number of rows removed.
 ///
 /// `now_unix_nanos` and `ttl_nanos` are explicit parameters so the
-/// storage layer stays decision-free and testable. The maintenance
-/// worker is responsible for choosing the cadence (roughly hourly)
-/// and for the wall-clock source.
+/// storage layer stays decision-free and testable.
 ///
-/// Implementation collects keys-to-remove first, then deletes them — we
-/// can't call `remove` while `iter` borrows the table.
+/// Unbounded: the whole table is scanned in one transaction. No
+/// production call site — the idempotency-cleanup worker uses
+/// [`prune_expired_bounded`].
 pub fn prune_expired(
     table: &mut Table<'_, [u8; 16], IdempotencyEntry>,
     now_unix_nanos: u64,
     ttl_nanos: u64,
 ) -> Result<u64, redb::StorageError> {
-    use redb::ReadableTable;
-
-    let mut victims: Vec<[u8; 16]> = Vec::new();
-    for entry in table.iter()? {
-        let (key, value) = entry?;
-        if value.value().is_expired(now_unix_nanos, ttl_nanos) {
-            victims.push(key.value());
-        }
+    let mut removed = 0u64;
+    for entry in table.extract_if(.., |_, value| value.is_expired(now_unix_nanos, ttl_nanos))? {
+        entry?;
+        removed += 1;
     }
-
-    let count = victims.len() as u64;
-    for key in &victims {
-        table.remove(key)?;
-    }
-    Ok(count)
+    Ok(removed)
 }
 
-/// Like [`prune_expired`] but stops after collecting `max` expired
-/// keys for deletion. Returns `(deleted_count, scanned_to_end)` where
-/// `scanned_to_end` is `true` iff the iterator completed without
-/// hitting the `max` cap.
+/// Like [`prune_expired`] but removes at most `max` expired rows.
+/// Returns `(deleted_count, scanned_to_end)` where `scanned_to_end` is
+/// `true` iff the scan reached the end of the table without hitting the
+/// `max` cap.
 ///
 /// The idempotency-cleanup worker uses this to bound work per
-/// transaction (1000 per txn, multiple iterations) without blocking
-/// the writer for too long on a large initial sweep.
+/// transaction to its configured `batch_size` (10 000 by default),
+/// looping until a pass reaches the end, so a large initial sweep never
+/// blocks the writer in one transaction.
 pub fn prune_expired_bounded(
     table: &mut Table<'_, [u8; 16], IdempotencyEntry>,
     now_unix_nanos: u64,
     ttl_nanos: u64,
     max: usize,
 ) -> Result<(u64, bool), redb::StorageError> {
-    use redb::ReadableTable;
-
     if max == 0 {
         return Ok((0, false));
     }
 
-    let mut victims: Vec<[u8; 16]> = Vec::with_capacity(max.min(1024));
-    let mut scanned_to_end = true;
-    for entry in table.iter()? {
-        let (key, value) = entry?;
-        if value.value().is_expired(now_unix_nanos, ttl_nanos) {
-            victims.push(key.value());
-            if victims.len() >= max {
-                scanned_to_end = false;
-                break;
+    let mut removed = 0usize;
+    {
+        let mut expired =
+            table.extract_if(.., |_, value| value.is_expired(now_unix_nanos, ttl_nanos))?;
+        // Only the rows read from the iterator are removed, so stopping at
+        // `max` leaves the rest of the backlog for the next pass.
+        while removed < max {
+            match expired.next() {
+                Some(entry) => {
+                    entry?;
+                    removed += 1;
+                }
+                None => break,
             }
         }
     }
-
-    let count = victims.len() as u64;
-    for key in &victims {
-        table.remove(key)?;
-    }
-    Ok((count, scanned_to_end))
+    Ok((removed as u64, removed < max))
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +335,39 @@ mod tests {
     }
 
     // ----- CRUD ----------------------------------------------------------
+
+    #[test]
+    fn read_entry_checks_the_archive_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        {
+            let rtxn = db.begin_read().unwrap();
+            assert!(matches!(
+                read_entry(&rtxn, rid(1)),
+                Err(ReadEntryError::Redb(redb::Error::TableDoesNotExist(_)))
+            ));
+        }
+
+        let entry = sample(1, T0);
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut table = wtxn.open_table(IDEMPOTENCY_TABLE).unwrap();
+            table.insert(rid(1), &entry).unwrap();
+        }
+        {
+            let mut table = wtxn.open_table(RAW_IDEMPOTENCY_TABLE).unwrap();
+            table.insert(rid(2), b"".as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(read_entry(&rtxn, rid(1)).unwrap(), Some(entry));
+        assert_eq!(read_entry(&rtxn, rid(3)).unwrap(), None);
+        assert!(matches!(
+            read_entry(&rtxn, rid(2)),
+            Err(ReadEntryError::Decode(_))
+        ));
+    }
 
     #[test]
     fn insert_and_get_round_trips() {

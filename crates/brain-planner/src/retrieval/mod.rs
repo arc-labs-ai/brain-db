@@ -13,3 +13,5 @@ pub mod planner;
 pub mod recency;
 pub mod rerank;
 pub mod router;
+pub mod supersession;
+pub mod supersession_probe;

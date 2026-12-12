@@ -17,46 +17,27 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, TxnBeginRequest};
+use brain_protocol::envelope::request::{
+    EncodeRequest, RecallRequest, SpaceCreateRequest, TxnBeginRequest,
+};
 use brain_protocol::envelope::response::{RecallResponseFrame, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::RequestBody;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
+use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Wire helpers — copied minimally from `recall_routing.rs` so each
@@ -139,22 +120,49 @@ async fn complete_handshake(client: &mut TcpStream, client_id: &str, token: &[u8
     assert_eq!(auth_ok.header.opcode_u16(), Opcode::AuthOk.as_u16());
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code
+                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
 }
 
 fn recall_request(cue: &str, txn_id: Option<[u8; 16]>) -> RecallRequest {
@@ -173,17 +181,40 @@ fn recall_request(cue: &str, txn_id: Option<[u8; 16]>) -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
+}
+
+/// Create the default key's space: every memory operation requires a created
+/// space.
+async fn create_space(client: &mut TcpStream) {
+    let response = round_trip(
+        client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
 }
 
 async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -236,7 +267,8 @@ fn is_retrieval_response(frame: &RecallResponseFrame) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
-    let server = Arc::new(start(1).await);
+    let data_dir = TempDir::new().expect("data dir");
+    let server = Arc::new(start_with_real_keystore(data_dir.path()).await);
 
     // Seed the shard once before fan-out.
     {
@@ -244,6 +276,7 @@ async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
             .await
             .expect("connect setup");
         complete_handshake(&mut setup, "recall-c1-setup", &server.token).await;
+        create_space(&mut setup).await;
         seed_fixture(&mut setup).await;
 
         // Wait for the async text-indexer to commit before fanning out, so
@@ -289,7 +322,7 @@ async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
 
             let txn_id = if use_txn {
                 let id = *uuid::Uuid::now_v7().as_bytes();
-                let (opcode, _body) = round_trip(
+                let (opcode, body) = round_trip(
                     &mut client,
                     1,
                     RequestBody::TxnBegin(TxnBeginRequest {
@@ -303,7 +336,11 @@ async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
                     }),
                 )
                 .await;
-                assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+                assert_eq!(
+                    opcode,
+                    Opcode::TxnBeginResp.as_u16(),
+                    "task {i}: TXN_BEGIN failed: {body:?}"
+                );
                 Some(id)
             } else {
                 None

@@ -1,9 +1,9 @@
 //! Per-worker metrics.
 //!
-//! v1 publishes through atomics; the tracing/OpenTelemetry plumbing
-//! reads them out. MetricsSnapshot getters return a plain `MetricsSnapshot`
-//! struct so callers (tests, admin handlers) don't have to chase
-//! atomics by hand.
+//! Counters are published through atomics and read out by the
+//! tracing/OpenTelemetry plumbing. [`WorkerMetrics::snapshot`] returns a
+//! plain [`MetricsSnapshot`] so callers — tests, admin handlers — do not
+//! have to chase atomics by hand.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,4 +70,35 @@ pub struct MetricsSnapshot {
     /// no access to `WorkerControls`). `true` ⇒ the loop is ticking but
     /// skipping `run_cycle` after a `stop`/pause.
     pub paused: bool,
+}
+
+impl MetricsSnapshot {
+    /// Attach the owning queue's current pending-work estimate.
+    #[must_use]
+    pub fn with_pending_work(mut self, pending_work: u64) -> Self {
+        self.pending_work_estimate = pending_work;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_work_update_preserves_cycle_fields() {
+        let before = MetricsSnapshot {
+            cycles_total: 1,
+            processed_total: 2,
+            errors_total: 3,
+            panics_total: 4,
+            last_cycle_duration_ms: 5,
+            last_run_unix_secs: 6,
+            pending_work_estimate: 7,
+            paused: true,
+        };
+        let after = before.with_pending_work(19);
+        assert_eq!(after.pending_work_estimate, 19);
+        assert_eq!(after.with_pending_work(7), before);
+    }
 }

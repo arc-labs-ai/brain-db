@@ -1,0 +1,79 @@
+//! Per-space statistics: a bitmap index of a space's memories by kind,
+//! session, creation day and tombstone state.
+//!
+//! Every change to a memory row moves its slot between bitmaps in the same
+//! redb write transaction as the row, so the index commits, replays and
+//! aborts with the rows it describes. A change touches at most three
+//! containers, each one row holding the slots that share `slot >> 16`, so the
+//! cost of a write does not grow with the space.
+//!
+//! The live, tombstone and session counts are the space's registry row
+//! ([`crate::tables::space::SpaceMetadata`]); this index adds membership.
+//!
+//! The index is bounded per space by a [`StatsBudget`]. An add the budget
+//! refuses saturates its facet: the facet takes no further adds, removals
+//! still apply, and reads of it answer [`StatsAnswer::Unindexed`] so a caller
+//! falls back to a scan rather than trusting a partial set.
+
+mod graph_rows;
+mod header;
+mod image;
+mod provider;
+mod reconcile;
+mod state;
+mod store;
+
+pub use graph_rows::{
+    materialize_statement_rows, statement_snapshot, GraphRowTable, OpenStatementRows,
+    ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,
+    StatementIndexMaintainer, StatementMaintainers, StatementRowWriter, StatementWriteTransaction,
+};
+pub use header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
+pub use image::{
+    Entries, GraphCensus, IdentityChanged, StatsDelta, StatsDimension, StatsFacet, StatsImage,
+};
+pub use provider::{RedbSpaceStats, SpaceCounts, StatsAnswer, StatsProvider};
+pub use reconcile::{
+    reconcile_space_stats, StatsRebuildError, StatsRebuildProgress, StatsRebuildScan,
+    StatsRebuildWriter, StatsReconcile,
+};
+pub use state::read_space_state;
+pub use store::{
+    materialize, purge_space_stats, record_graph_transition, record_resident_cardinality,
+    record_transition, ResidentCardinality, StatsWork, SPACE_STATS_TABLE,
+};
+
+#[cfg(test)]
+mod fixtures {
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+
+    use crate::tables::memory::{flags, MemoryMetadata};
+
+    pub const NAMESPACE: u32 = 7;
+    pub const SPACE: [u8; 16] = [4; 16];
+
+    /// A memory row of the fixture space with the given facets.
+    pub fn row(slot: u64, kind: u8, session: u64, created: u64, active: bool) -> MemoryMetadata {
+        let mut row = MemoryMetadata::new_active(
+            MemoryId::pack(NAMESPACE, slot, 1),
+            NamespaceId::from(NAMESPACE),
+            SpaceId::from(SPACE),
+            SessionId(session),
+            slot,
+            1,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            created,
+        );
+        row.kind = kind;
+        if !active {
+            row.flags &= !flags::ACTIVE;
+            row.tombstoned_at_unix_nanos = Some(created + 1);
+        }
+        row
+    }
+}

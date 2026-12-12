@@ -37,8 +37,6 @@ pub struct RelationCreateRequest {
     /// stamps it onto the relation row for session-scoped read coherence.
     #[serde(default)]
     pub session_id: u64,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this relation-create runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -68,18 +66,38 @@ pub struct RelationSupersedeRequest {
     #[serde(with = "serde_bytes")]
     pub old_relation_id: WireUuid,
     pub new_relation: RelationCreateRequest,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
+    /// Effective identity this supersede runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    ///
+    /// This is the one that counts: `new_relation` carries its own `act_as`
+    /// field because it is a standalone request type, but the server reads
+    /// the selector off the outer request, so setting it on the inner one
+    /// has no effect.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `RELATION_TOMBSTONE` (`0x0153`).
+///
+/// `reason` byte values: `1=SourceMemoryForgotten / 2=UserRequest /
+/// 3=SchemaInvalidation / 4=ExtractorRetraction`, the same closed set
+/// `STATEMENT_TOMBSTONE` takes, so one audit trail classifies a retired
+/// relation and a retired statement the same way. `reason_message` is the
+/// free-text note and is capped at 4 KiB by the validator.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationTombstoneRequest {
     #[serde(with = "serde_bytes")]
     pub relation_id: WireUuid,
-    pub reason: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
+    pub reason: u8,
+    pub reason_message: String,
+    /// Effective identity this tombstone runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `RELATION_LIST_FROM` (`0x0154`).
@@ -140,8 +158,6 @@ pub struct RelationTraverseRequest {
     pub max_nodes: u32,
     pub time_at_unix_nanos: u64,
     pub include_superseded: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this traversal runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -242,19 +258,16 @@ impl RelationView {
     /// Project a wire view back to a brain-core `Relation`. The caller
     /// supplies the resolved `relation_type` id (string canonical form
     /// is the wire transport, not the storage primitive).
-    pub fn to_relation(
-        &self,
-        relation_type: RelationTypeId,
-    ) -> Result<Relation, RelationWireError> {
-        let evidence = match &self.evidence {
-            EvidenceRefWire::Inline(memory_ids) => memory_ids
-                .iter()
-                .map(|b| MemoryId::from_be_bytes(*b))
-                .collect::<Vec<_>>(),
-            EvidenceRefWire::Overflow(_) => {
-                return Err(RelationWireError::OverflowEvidenceNotSupported)
-            }
-        };
+    ///
+    /// Infallible: a relation's evidence is a bare memory-id list and the wire
+    /// carries no other form of it, so there is nothing here to refuse.
+    #[must_use]
+    pub fn to_relation(&self, relation_type: RelationTypeId) -> Relation {
+        let EvidenceRefWire::Inline(memory_ids) = &self.evidence;
+        let evidence = memory_ids
+            .iter()
+            .map(|b| MemoryId::from_be_bytes(*b))
+            .collect::<Vec<_>>();
 
         let opt_id = |b: [u8; 16]| {
             if b == [0u8; 16] {
@@ -265,7 +278,7 @@ impl RelationView {
         };
         let opt_nz = |v: u64| if v == 0 { None } else { Some(v) };
 
-        Ok(Relation {
+        Relation {
             id: RelationId::from_bytes(self.relation_id),
             relation_type,
             from_entity: EntityId::from_bytes(self.from_entity),
@@ -275,6 +288,11 @@ impl RelationView {
             evidence,
             extractor_id: ExtractorId::from(self.extractor_id),
             extracted_at_unix_nanos: self.extracted_at_unix_nanos,
+            // The wire view carries no subject — an end user's id is not
+            // something a read response discloses — so none is recoverable
+            // here. Nothing writes this projection back; a caller that did
+            // would store an unattributed relation.
+            asserted_by: None,
             valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
             valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
             version: self.version,
@@ -284,14 +302,8 @@ impl RelationView {
             tombstoned: self.tombstoned,
             tombstoned_at_unix_nanos: opt_nz(self.tombstoned_at_unix_nanos),
             is_symmetric: self.flags & 1 != 0,
-        })
+        }
     }
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum RelationWireError {
-    #[error("RELATION evidence overflow not supported in v1")]
-    OverflowEvidenceNotSupported,
 }
 
 // ---------------------------------------------------------------------------
@@ -461,7 +473,7 @@ mod tests {
     #[test]
     fn view_round_trip() {
         let view = sample_view();
-        let r = view.to_relation(RelationTypeId::from(7)).unwrap();
+        let r = view.to_relation(RelationTypeId::from(7));
         let view2 = RelationView::from_relation(&r, "test:knows".into());
         // The wire view doesn't preserve `RelationTypeId`; it carries
         // the canonical string. Verify the rest of the fields match
@@ -473,19 +485,9 @@ mod tests {
     fn view_symmetric_flag() {
         let mut view = sample_view();
         view.flags = 1;
-        let r = view.to_relation(RelationTypeId::from(7)).unwrap();
+        let r = view.to_relation(RelationTypeId::from(7));
         assert!(r.is_symmetric);
         let view2 = RelationView::from_relation(&r, "test:knows".into());
         assert_eq!(view2.flags & 1, 1);
-    }
-
-    #[test]
-    fn view_overflow_evidence_rejected() {
-        let mut view = sample_view();
-        view.evidence = EvidenceRefWire::Overflow(sample_uuid(99));
-        let err = view.to_relation(RelationTypeId::from(7)).unwrap_err();
-        matches!(err, RelationWireError::OverflowEvidenceNotSupported)
-            .then_some(())
-            .expect("expected OverflowEvidenceNotSupported");
     }
 }

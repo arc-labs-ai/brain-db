@@ -1,361 +1,401 @@
-//! Integration tests for `handle_forget`.
-//!
-//! Drives the full pipeline:
-//!   dispatcher → handle_forget → plan_forget_inner →
-//!   RealWriterHandle::submit(Write) → wire ForgetResponse
-//!
-//! Pre-populates the index via ENCODE through the dispatcher so we
-//! have real memories to forget.
+//! FORGET admission and previews against a published space generation.
 
 use std::sync::Arc;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
-use brain_protocol::envelope::response::{EncodeResponse, ForgetResponse, ResponseBody};
+use redb::ReadableTable;
 
-// ---------------------------------------------------------------------------
-// Mock dispatcher.
-// ---------------------------------------------------------------------------
+use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_metadata::api_keys::bits::FULL;
+use brain_ops::forget::handle_forget;
+use brain_ops::handlers::txn::{begin_scoped, ScopedCommitClaim, TxnAuthority, TxnBufferOperation};
+use brain_ops::test_support::{run_in_glommio, single_body};
+use brain_ops::{dispatch, NativeSingleOperation, OpError, OpsContext, RequestCaller, TxnStore};
+use brain_protocol::envelope::request::{ForgetMode, ForgetRequest, RequestBody, TxnBeginRequest};
+use brain_protocol::envelope::response::{ForgetResponse, ResponseBody};
+
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+
+    pub fn seed_tombstone(fixture: &PublishedSpace, space: SpaceId, id: MemoryId, hard: bool) {
+        use brain_metadata::tables::memory::flags;
+
+        let db = redb::Database::open(fixture.entry(space).paths.records()).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = rows.get_mut(id.to_be_bytes()).unwrap().unwrap();
+            let mut value = row.value();
+            value.set_flag(flags::ACTIVE, false);
+            value.set_flag(flags::HARD_FORGOTTEN, hard);
+            value.tombstoned_at_unix_nanos = Some(2);
+            row.insert(&value).unwrap();
+        }
+        if hard {
+            txn.open_table(TEXTS_TABLE)
+                .unwrap()
+                .remove(id.to_be_bytes())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+}
+
+use published_space::{seed_tombstone, PublishedSpace};
 
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
-
 struct Fixture {
-    ctx: OpsContext,
-    _tempdir: tempfile::TempDir,
+    published: PublishedSpace,
+    space: SpaceId,
 }
 
-fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
-    );
-
-    Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
-        _tempdir: tempdir,
+impl Fixture {
+    fn new() -> Self {
+        let published = PublishedSpace::new(Arc::new(MockDispatcher), &["forget"]);
+        let space = published.space("forget");
+        Self { published, space }
     }
-}
 
-fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id: 42,
-        request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: false,
+    fn seed(&self, text: &str) -> MemoryId {
+        self.published.seed_memory(
+            self.space,
+            text,
+            MemoryKind::Episodic,
+            SessionId::from(42),
+            &[0.0; VECTOR_DIM],
+        )
     }
-}
 
-fn forget_req(memory_id: u128, request_id: [u8; 16]) -> ForgetRequest {
-    ForgetRequest {
-        memory_id,
-        mode: ForgetMode::Soft,
-        request_id,
-        txn_id: None,
-        act_as: None,
+    fn caller(&self) -> RequestCaller {
+        self.published
+            .caller(self.space, FULL)
+            .with_session_id([99; 16])
     }
-}
 
-async fn encode(fix: &Fixture, request_id: [u8; 16], text: &str) -> u128 {
-    let req = encode_req(request_id, text);
-    let outcome = dispatch(
-        RequestBody::Encode(req),
-        brain_ops::RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .unwrap();
-    match single_body(outcome) {
-        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-        other => panic!("expected Encode response, got {other:?}"),
+    fn preview(&self, request: ([u8; 16], ForgetRequest)) -> (ForgetResponse, bool) {
+        let (body, member) = NativeSingleOperation::prepare(
+            &self.caller().with_operation_key(request.0),
+            RequestBody::Forget(request.1),
+        )
+        .unwrap()
+        .preview(self.published.read(self.space), 3)
+        .unwrap()
+        .into_parts();
+        (forget_response(body), member.is_some())
     }
-}
 
-fn unwrap_forget_resp(outcome: DispatchOutcome) -> ForgetResponse {
-    match single_body(outcome) {
-        ResponseBody::Forget(r) => r,
-        other => panic!("expected ResponseBody::Forget, got {other:?}"),
+    fn transaction(&self, txn_id: [u8; 16]) -> (Arc<TxnStore>, TxnAuthority, OpsContext) {
+        let caller = self.caller();
+        let reader = self.published.read(self.space);
+        let authority = TxnAuthority::new(
+            reader.identity(),
+            self.published.namespace(),
+            self.space,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            caller.connection_id,
+        )
+        .unwrap();
+        let store = Arc::new(TxnStore::default());
+        begin_scoped(
+            TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            },
+            authority.clone(),
+            &store,
+        )
+        .unwrap();
+        let ctx = self
+            .published
+            .context()
+            .clone()
+            .with_txn_store(store.clone())
+            .with_caller_connection_id(caller.connection_id)
+            .with_transaction_authority(authority.clone())
+            .with_transaction_space_reader(reader.clone())
+            .unwrap();
+        (store, authority, ctx)
     }
-}
 
-fn seed_hype_vectors(fix: &Fixture, memory_id: u128, n: u8) {
-    let id = brain_core::MemoryId::from(memory_id);
-    let wtxn = fix.ctx.executor.metadata.write_txn().unwrap();
-    for i in 0..n {
-        let mut v = [0.0f32; VECTOR_DIM];
-        v[usize::from(i) % VECTOR_DIM] = 1.0;
-        brain_metadata::hype_vector_put(&wtxn, id, i, &v).unwrap();
-    }
-    wtxn.commit().unwrap();
-}
-
-fn has_hype_vectors(fix: &Fixture, memory_id: u128) -> bool {
-    let id = brain_core::MemoryId::from(memory_id);
-    let rtxn = fix.ctx.executor.metadata.read_txn().unwrap();
-    brain_metadata::hype_has_vectors(&rtxn, id).unwrap()
-}
-
-// ---------------------------------------------------------------------------
-// 1. Fresh forget.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forget_full_pipeline_tombstones_memory() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let memory_id = encode(&fix, [1; 16], "forgetme").await;
-
-        let resp = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(memory_id, [2; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(resp.memory_id, memory_id);
-        assert!(!resp.was_already_forgotten);
-        assert_eq!(resp.edges_removed, 0);
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 2. Second forget with a fresh RequestId surfaces AlreadyTombstoned.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forget_already_tombstoned_returns_flag() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let memory_id = encode(&fix, [10; 16], "twice").await;
-
-        let first = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(memory_id, [11; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_already_forgotten);
-
-        // Different RequestId targeting the same memory.
-        let second = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(memory_id, [12; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(second.was_already_forgotten);
-        assert_eq!(second.memory_id, memory_id);
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 3. MemoryNotFound is collapsed into the no-op flag.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forget_memory_not_found_returns_flag_not_error() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let phantom: u128 = 0xDEAD_BEEF_DEAD_BEEF_0000_0000_0000_0000;
-
-        let resp = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(phantom, [20; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(resp.memory_id, phantom);
-        assert!(resp.was_already_forgotten);
-        assert_eq!(resp.edges_removed, 0);
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 4. Idempotent replay is transparent on the wire.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forget_idempotent_replay_returns_cached_response() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let memory_id = encode(&fix, [30; 16], "replay").await;
-
-        let req = forget_req(memory_id, [31; 16]);
-        let first = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(req.clone()),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let second = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-
-        // Replay returns the cached outcome: same was_already_forgotten,
-        // same memory_id. (The writer's replay flag is internal — the
-        // wire shape can't distinguish a replay from a fresh result.)
-        assert_eq!(first.was_already_forgotten, second.was_already_forgotten);
-        assert_eq!(first.memory_id, second.memory_id);
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 6. FORGET removes the memory's HyPE question-vectors promptly, on the
-//    same policy as the lexical index (at tombstone time, Soft or Hard).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forget_removes_hype_vectors() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let memory_id = encode(&fix, [50; 16], "hype-owner").await;
-        // Simulate the HyPE worker having generated question-vectors.
-        seed_hype_vectors(&fix, memory_id, 3);
-        assert!(has_hype_vectors(&fix, memory_id));
-
-        let resp = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(memory_id, [51; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!resp.was_already_forgotten);
-        assert!(
-            !has_hype_vectors(&fix, memory_id),
-            "FORGET must drop the memory's HyPE question-vectors"
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 7. A double-forget is a harmless no-op for the HyPE cleanup too — the
-//    second call finds no vectors and succeeds.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn double_forget_hype_cleanup_is_noop() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let memory_id = encode(&fix, [60; 16], "hype-twice").await;
-        seed_hype_vectors(&fix, memory_id, 2);
-
-        // First FORGET drops the vectors.
-        let first = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(memory_id, [61; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!first.was_already_forgotten);
-        assert!(!has_hype_vectors(&fix, memory_id));
-
-        // Second FORGET (fresh request_id) is AlreadyTombstoned; the HyPE
-        // delete never runs again, and there's nothing to remove anyway.
-        let second = unwrap_forget_resp(
-            dispatch(
-                RequestBody::Forget(forget_req(memory_id, [62; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(second.was_already_forgotten);
-        assert!(!has_hype_vectors(&fix, memory_id));
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 5. RequestId reuse with different memory_id → Conflict.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forget_idempotency_conflict_returns_error() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [40; 16], "first-target").await;
-        let b = encode(&fix, [41; 16], "second-target").await;
-
-        let _ok = dispatch(
-            RequestBody::Forget(forget_req(a, [42; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
+    async fn buffer(
+        &self,
+        ctx: &OpsContext,
+        (key, request): ([u8; 16], ForgetRequest),
+    ) -> ForgetResponse {
+        let outcome = dispatch(
+            RequestBody::Forget(request),
+            self.caller().with_operation_key(key),
+            ctx,
         )
         .await
         .unwrap();
-        let err = dispatch(
-            RequestBody::Forget(forget_req(b, [42; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::Conflict);
-        assert!(
-            matches!(err, OpError::ExecError(_)),
-            "Conflict surfaces from the writer through ExecError, got {err:?}"
-        );
+        forget_response(single_body(outcome))
+    }
+
+    fn tombstoned_at(&self, id: MemoryId) -> Option<u64> {
+        self.published
+            .read(self.space)
+            .with_scoped_snapshot(
+                |error| panic!("could not read generation: {error}"),
+                |txn, _| {
+                    let table = txn
+                        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                        .unwrap();
+                    let row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+                    Ok::<_, std::convert::Infallible>(row.tombstoned_at_unix_nanos)
+                },
+            )
+            .unwrap()
+    }
+
+    fn has_stored_text(&self, id: MemoryId) -> bool {
+        self.published
+            .read(self.space)
+            .with_scoped_snapshot(
+                |error| panic!("could not read generation: {error}"),
+                |txn, _| {
+                    let table = txn
+                        .open_table(brain_metadata::tables::text::TEXTS_TABLE)
+                        .unwrap();
+                    let text = table.get(id.to_be_bytes()).unwrap();
+                    Ok::<_, std::convert::Infallible>(text.is_some())
+                },
+            )
+            .unwrap()
+    }
+}
+
+fn forget_response(body: ResponseBody) -> ForgetResponse {
+    let ResponseBody::Forget(response) = body else {
+        panic!("expected FORGET response, got {body:?}");
+    };
+    response
+}
+
+fn request(
+    id: MemoryId,
+    tag: u8,
+    mode: ForgetMode,
+    txn_id: Option<[u8; 16]>,
+) -> ([u8; 16], ForgetRequest) {
+    (
+        [tag; 16],
+        ForgetRequest {
+            memory_id: id.raw(),
+            mode,
+            txn_id,
+            act_as: None,
+        },
+    )
+}
+
+#[test]
+fn forget_previews_tombstone_for_live_memory() {
+    let fix = Fixture::new();
+    let id = fix.seed("forgetme");
+    let (response, has_member) = fix.preview(request(id, 2, ForgetMode::Soft, None));
+    assert_eq!(response.memory_id, id.raw());
+    assert!(!response.was_already_forgotten);
+    assert_eq!(response.edges_removed, 0);
+    assert!(has_member);
+}
+
+#[test]
+fn soft_forget_of_soft_tombstone_returns_flag_and_keeps_text() {
+    let fix = Fixture::new();
+    let id = fix.seed("twice");
+    let live = fix.seed("first forget");
+    seed_tombstone(&fix.published, fix.space, id, false);
+    let (first, _) = fix.preview(request(live, 11, ForgetMode::Soft, None));
+    assert!(!first.was_already_forgotten);
+    let (response, has_member) = fix.preview(request(id, 12, ForgetMode::Soft, None));
+    assert!(response.was_already_forgotten);
+    assert_eq!(response.memory_id, id.raw());
+    assert!(fix.has_stored_text(id));
+    assert!(!has_member);
+}
+
+#[test]
+fn hard_forget_of_soft_tombstone_previews_a_member() {
+    let fix = Fixture::new();
+    let id = fix.seed("erase after soft forget");
+    seed_tombstone(&fix.published, fix.space, id, false);
+    assert!(fix.has_stored_text(id));
+    let (response, has_member) = fix.preview(request(id, 92, ForgetMode::Hard, None));
+    assert!(!response.was_already_forgotten);
+    assert!(has_member);
+}
+
+#[test]
+fn hard_forget_of_hard_tombstone_previews_no_member() {
+    let fix = Fixture::new();
+    let id = fix.seed("forget twice");
+    let live = fix.seed("first hard forget");
+    seed_tombstone(&fix.published, fix.space, id, true);
+    let (first, _) = fix.preview(request(live, 94, ForgetMode::Hard, None));
+    assert!(!first.was_already_forgotten);
+    let first_tombstone = fix.tombstoned_at(id);
+    let (second, has_member) = fix.preview(request(id, 95, ForgetMode::Hard, None));
+    assert!(second.was_already_forgotten);
+    assert!(!has_member);
+    assert_eq!(fix.tombstoned_at(id), first_tombstone);
+}
+
+#[test]
+fn forget_handler_refuses_without_transaction_id() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let id = fix.seed("standalone belongs to the owner");
+        let context = fix.published.context();
+        assert!(matches!(
+            handle_forget(request(id, 96, ForgetMode::Hard, None).1, [96; 16], context).await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert_eq!(fix.tombstoned_at(id), None);
+        assert!(fix.has_stored_text(id));
+    });
+}
+
+#[test]
+fn forget_handler_refuses_without_exact_reader() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let id = fix.seed("must survive missing reader");
+        let txn_id = [97; 16];
+        let request = request(id, 97, ForgetMode::Hard, Some(txn_id));
+        assert!(matches!(
+            handle_forget(request.1.clone(), request.0, fix.published.context()).await,
+            Err(OpError::TxnNotFound)
+        ));
+
+        let (store, authority, _) = fix.transaction(txn_id);
+        let context = fix
+            .published
+            .context()
+            .clone()
+            .with_txn_store(store.clone())
+            .with_caller_connection_id(authority.connection_id())
+            .with_transaction_authority(authority.clone());
+        assert!(matches!(
+            handle_forget(request.1, request.0, &context).await,
+            Err(OpError::TxnNotFound)
+        ));
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                assert_eq!(buffer.ops_count(), 0);
+                assert!(buffer.forgets.is_empty());
+                assert!(buffer.tombstoned.is_empty());
+                assert!(buffer.request_id_cache.is_empty());
+                assert!(buffer.request_hashes.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fix.tombstoned_at(id), None);
+        assert!(fix.has_stored_text(id));
+    });
+}
+
+#[test]
+fn txn_hard_forget_of_soft_tombstone_buffers_one_member() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let id = fix.seed("erase at commit");
+        seed_tombstone(&fix.published, fix.space, id, false);
+        let txn_id = [98; 16];
+        let (store, authority, ctx) = fix.transaction(txn_id);
+        let soft = fix
+            .buffer(&ctx, request(id, 100, ForgetMode::Soft, Some(txn_id)))
+            .await;
+        assert!(soft.was_already_forgotten);
+        let hard = fix
+            .buffer(&ctx, request(id, 101, ForgetMode::Hard, Some(txn_id)))
+            .await;
+        assert!(!hard.was_already_forgotten);
+        assert!(fix.has_stored_text(id));
+        let repeat = fix
+            .buffer(&ctx, request(id, 102, ForgetMode::Hard, Some(txn_id)))
+            .await;
+        assert!(repeat.was_already_forgotten);
+        let ScopedCommitClaim::Claimed { buffer, .. } =
+            store.claim_scoped_for_commit(txn_id, &authority).unwrap()
+        else {
+            panic!("expected first commit claim");
+        };
+        let operations = buffer.ordered_operations().unwrap();
+        assert_eq!(operations.len(), 1);
+        assert!(matches!(operations[0], TxnBufferOperation::Forget(forget)
+            if forget.memory_id == id && forget.mode == ForgetMode::Hard));
+    })
+}
+
+#[test]
+fn forget_counts_live_edges_in_direct_and_buffered_previews() {
+    run_in_glommio(|| async {
+        for transactional in [false, true] {
+            let fix = Fixture::new();
+            let id = fix.seed("memory to forget");
+            let peer = fix.seed("memory to inspect");
+            for (source, target, kind) in [
+                (id, peer, brain_core::EdgeKind::Caused),
+                (peer, id, brain_core::EdgeKind::References),
+                (peer, id, brain_core::EdgeKind::Supports),
+            ] {
+                fix.published.seed_link(fix.space, source, target, kind);
+            }
+            if transactional {
+                let txn_id = [116; 16];
+                let (_, _, ctx) = fix.transaction(txn_id);
+                let request = request(id, 117, ForgetMode::Soft, Some(txn_id));
+                let first = fix.buffer(&ctx, request.clone()).await;
+                assert!(!first.was_already_forgotten);
+                assert_eq!(first.edges_removed, 3);
+                let retry = fix.buffer(&ctx, request).await;
+                assert_eq!(retry.edges_removed, first.edges_removed);
+                assert!(fix
+                    .published
+                    .read(fix.space)
+                    .memory_get(id)
+                    .unwrap()
+                    .unwrap()
+                    .is_active());
+            } else {
+                let (first, has_member) = fix.preview(request(id, 117, ForgetMode::Soft, None));
+                assert!(!first.was_already_forgotten);
+                assert_eq!(first.edges_removed, 3);
+                assert!(has_member);
+            }
+        }
     })
 }

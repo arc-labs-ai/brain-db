@@ -3,18 +3,25 @@
 //! A namespace is the company-level data boundary. Interning maps the
 //! human namespace name (`acme`) to a compact [`NamespaceId`] that gets
 //! stamped onto every owned row and folded into secondary-index keys.
-//! The reserved `brain` system namespace is seeded at
-//! [`NamespaceId::SYSTEM`] (`0`); user namespaces start at `1`.
+//! The reserved `brain` system namespace is [`NamespaceId::SYSTEM`] (`0`) by
+//! definition and has no registry row, so no shard holds a store or a catalog
+//! entry for it; user namespaces start at `1`.
 //!
 //! Mirrors the predicate registry: a forward record table keyed by id
 //! and a `name → id` reverse index for the once-per-connection AUTH-time
 //! lookup.
 
 use brain_core::NamespaceId;
+pub use brain_core::{
+    validate_namespace_name, InvalidNamespaceName, NamespaceName, NAMESPACE_NAME_MAX_LEN,
+};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
-use crate::tables::namespace::{NamespaceDefinition, NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE};
+use crate::tables::id_cursor::{next_u32, NAMESPACE_ID_CURSOR_TABLE};
+use crate::tables::namespace::{
+    NamespaceDefinition, VectorSpaceRef, NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE,
+};
 
 #[derive(thiserror::Error, Debug)]
 pub enum NamespaceOpError {
@@ -23,14 +30,74 @@ pub enum NamespaceOpError {
 
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+
+    /// Refuses an operation that names a namespace id with no persisted row.
+    #[error("unknown namespace id: {id:?}")]
+    UnknownNamespace { id: NamespaceId },
+
+    /// Refuses binding a namespace to a different vector space after vectors
+    /// are already associated with its existing space.
+    #[error(
+        "namespace vector space already bound to {existing_identity:?}, cannot bind {requested_identity:?}"
+    )]
+    VectorSpaceAlreadyBound {
+        existing_identity: String,
+        requested_identity: String,
+    },
+}
+
+/// Reads the complete persisted namespace definition for `id`.
+///
+/// Returns `None` when the id is unknown and refuses no valid namespace read.
+pub fn namespace_row(
+    rtxn: &ReadTransaction,
+    id: NamespaceId,
+) -> Result<Option<NamespaceDefinition>, NamespaceOpError> {
+    let t = rtxn.open_table(NAMESPACES_TABLE)?;
+    let hit = t.get(&id.raw())?;
+    Ok(hit.map(|v| v.value()))
+}
+
+/// Binds a namespace to one vector space and persists the binding.
+///
+/// An equal rebind succeeds unchanged. A different space is refused because
+/// vectors already written under the existing space cannot move. An unknown
+/// namespace id is also refused.
+pub fn namespace_bind_vector_space(
+    wtxn: &WriteTransaction,
+    id: NamespaceId,
+    space: VectorSpaceRef,
+) -> Result<(), NamespaceOpError> {
+    let mut row = wtxn
+        .open_table(NAMESPACES_TABLE)?
+        .get(&id.raw())?
+        .map(|v| v.value())
+        .ok_or(NamespaceOpError::UnknownNamespace { id })?;
+    match &row.vector_space {
+        None => row.vector_space = Some(space),
+        Some(existing) if existing == &space => return Ok(()),
+        Some(existing) => {
+            return Err(NamespaceOpError::VectorSpaceAlreadyBound {
+                existing_identity: existing.identity.clone(),
+                requested_identity: space.identity,
+            });
+        }
+    }
+    let mut t = wtxn.open_table(NAMESPACES_TABLE)?;
+    t.insert(&row.namespace_id, &row)?;
+    Ok(())
 }
 
 /// Resolve a namespace name to its id within a read transaction.
-/// `Ok(None)` if the namespace has never been interned.
+/// `Ok(None)` if the namespace has never been interned. The reserved `brain`
+/// name always resolves to [`NamespaceId::SYSTEM`].
 pub fn namespace_lookup_by_name(
     rtxn: &ReadTransaction,
     name: &str,
 ) -> Result<Option<NamespaceId>, NamespaceOpError> {
+    if name == SYSTEM_SCHEMA_NAMESPACE {
+        return Ok(Some(NamespaceId::SYSTEM));
+    }
     let t = rtxn.open_table(NAMESPACE_BY_NAME_TABLE)?;
     let hit = t.get(name)?;
     Ok(hit.map(|v| NamespaceId::from(v.value())))
@@ -41,6 +108,9 @@ pub fn namespace_lookup_by_name_wtxn(
     wtxn: &WriteTransaction,
     name: &str,
 ) -> Result<Option<NamespaceId>, NamespaceOpError> {
+    if name == SYSTEM_SCHEMA_NAMESPACE {
+        return Ok(Some(NamespaceId::SYSTEM));
+    }
     let t = wtxn.open_table(NAMESPACE_BY_NAME_TABLE)?;
     let hit = t.get(name)?;
     Ok(hit.map(|v| NamespaceId::from(v.value())))
@@ -48,10 +118,14 @@ pub fn namespace_lookup_by_name_wtxn(
 
 /// Resolve a namespace id back to its name (e.g. for capability
 /// listing or diagnostics). `Ok(None)` if the id is unknown.
+/// [`NamespaceId::SYSTEM`] is always the reserved `brain`.
 pub fn namespace_name(
     rtxn: &ReadTransaction,
     id: NamespaceId,
 ) -> Result<Option<String>, NamespaceOpError> {
+    if id.is_system() {
+        return Ok(Some(SYSTEM_SCHEMA_NAMESPACE.to_string()));
+    }
     let t = rtxn.open_table(NAMESPACES_TABLE)?;
     let hit = t.get(&id.raw())?;
     Ok(hit.map(|v| v.value().name))
@@ -62,6 +136,9 @@ pub fn namespace_name_wtxn(
     wtxn: &WriteTransaction,
     id: NamespaceId,
 ) -> Result<Option<String>, NamespaceOpError> {
+    if id.is_system() {
+        return Ok(Some(SYSTEM_SCHEMA_NAMESPACE.to_string()));
+    }
     let t = wtxn.open_table(NAMESPACES_TABLE)?;
     let hit = t.get(&id.raw())?;
     Ok(hit.map(|v| v.value().name))
@@ -69,9 +146,9 @@ pub fn namespace_name_wtxn(
 
 /// Intern a namespace by name, returning its stable id. Idempotent: a
 /// name already present returns its existing id. The reserved `brain`
-/// system namespace always resolves to [`NamespaceId::SYSTEM`]. User
-/// namespaces are allocated `max(existing) + 1`, so the first user
-/// namespace gets id `1` (system `brain` holds `0`).
+/// system namespace always resolves to [`NamespaceId::SYSTEM`] and is never
+/// written. User namespaces receive a persisted, monotonically increasing id,
+/// so the first user namespace gets id `1` (system `brain` is `0`).
 pub fn namespace_intern_or_get(
     wtxn: &WriteTransaction,
     name: &str,
@@ -84,39 +161,25 @@ pub fn namespace_intern_or_get(
         return Ok(existing);
     }
 
-    let next_id_raw: u32 = {
-        let t = wtxn.open_table(NAMESPACES_TABLE)?;
-        let mut max: u32 = 0;
-        for entry in t.iter()? {
-            let (k, _v) = entry?;
-            let id = k.value();
-            if id > max {
-                max = id;
-            }
-        }
-        max.checked_add(1).expect("NamespaceId space exhausted")
-    };
+    let next_id_raw = namespace_next_id(wtxn)?;
 
     write_namespace_row(wtxn, NamespaceId::from(next_id_raw), name, now_unix_nanos)?;
     Ok(NamespaceId::from(next_id_raw))
 }
 
-/// Seed the reserved `brain` system namespace at id `0`. Idempotent —
-/// a no-op once the row exists. Called during system-schema bootstrap so
-/// every shard has the system namespace present from byte zero.
-pub fn seed_system_namespace(
-    wtxn: &WriteTransaction,
-    now_unix_nanos: u64,
-) -> Result<(), NamespaceOpError> {
-    if namespace_lookup_by_name_wtxn(wtxn, SYSTEM_SCHEMA_NAMESPACE)?.is_some() {
-        return Ok(());
-    }
-    write_namespace_row(
+fn namespace_next_id(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
+    let next = next_u32(
         wtxn,
-        NamespaceId::SYSTEM,
-        SYSTEM_SCHEMA_NAMESPACE,
-        now_unix_nanos,
-    )
+        NAMESPACE_ID_CURSOR_TABLE,
+        |wtxn| -> Result<u32, NamespaceOpError> {
+            Ok(wtxn
+                .open_table(NAMESPACES_TABLE)?
+                .last()?
+                .map(|(key, _)| key.value())
+                .unwrap_or(0))
+        },
+    )?;
+    Ok(next.expect("NamespaceId space exhausted"))
 }
 
 fn write_namespace_row(
@@ -144,16 +207,34 @@ mod tests {
     use redb::ReadableDatabase;
 
     #[test]
-    fn system_namespace_seeds_at_zero_and_is_idempotent() {
+    fn system_namespace_resolves_at_zero_without_a_registry_row() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
-
         let wtxn = db.begin_write().unwrap();
-        seed_system_namespace(&wtxn, 1).unwrap();
-        seed_system_namespace(&wtxn, 2).unwrap(); // second call no-ops
+        assert_eq!(
+            namespace_intern_or_get(&wtxn, "brain", 1).unwrap(),
+            NamespaceId::SYSTEM
+        );
+        assert_eq!(
+            namespace_lookup_by_name_wtxn(&wtxn, "brain").unwrap(),
+            Some(NamespaceId::SYSTEM)
+        );
+        assert_eq!(
+            namespace_name_wtxn(&wtxn, NamespaceId::SYSTEM)
+                .unwrap()
+                .as_deref(),
+            Some("brain")
+        );
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
+        assert_eq!(namespace_row(&rtxn, NamespaceId::SYSTEM).unwrap(), None);
+        assert_eq!(
+            redb::ReadableTableMetadata::len(&rtxn.open_table(NAMESPACE_BY_NAME_TABLE).unwrap())
+                .unwrap(),
+            0,
+            "the reserved namespace writes no registry row"
+        );
         assert_eq!(
             namespace_lookup_by_name(&rtxn, "brain").unwrap(),
             Some(NamespaceId::SYSTEM)
@@ -172,7 +253,6 @@ mod tests {
         let db = fresh_db(&dir);
 
         let wtxn = db.begin_write().unwrap();
-        seed_system_namespace(&wtxn, 1).unwrap();
         let acme = namespace_intern_or_get(&wtxn, "acme", 1).unwrap();
         let globex = namespace_intern_or_get(&wtxn, "globex", 1).unwrap();
         let acme_again = namespace_intern_or_get(&wtxn, "acme", 1).unwrap();
@@ -192,5 +272,50 @@ mod tests {
         let id = namespace_intern_or_get(&wtxn, "brain", 1).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(id, NamespaceId::SYSTEM);
+    }
+
+    #[test]
+    fn vector_space_binding_is_idempotent_and_immutable_after_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let space = VectorSpaceRef {
+            identity: "openai:model:384".into(),
+            lanes: 384,
+        };
+        let different = VectorSpaceRef {
+            identity: "openai:other:768".into(),
+            lanes: 768,
+        };
+
+        let id = {
+            let wtxn = db.begin_write().unwrap();
+            let id = namespace_intern_or_get(&wtxn, "acme", 1).unwrap();
+            namespace_bind_vector_space(&wtxn, id, space.clone()).unwrap();
+            namespace_bind_vector_space(&wtxn, id, space.clone()).unwrap();
+            let error = namespace_bind_vector_space(&wtxn, id, different).unwrap_err();
+            assert!(matches!(
+                error,
+                NamespaceOpError::VectorSpaceAlreadyBound {
+                    existing_identity,
+                    requested_identity,
+                } if existing_identity == "openai:model:384"
+                    && requested_identity == "openai:other:768"
+            ));
+            wtxn.commit().unwrap();
+            id
+        };
+
+        let rtxn = db.begin_read().unwrap();
+        let row = namespace_row(&rtxn, id).unwrap().unwrap();
+        assert_eq!(row.vector_space, Some(space));
+    }
+
+    #[test]
+    fn namespace_row_returns_none_for_unknown_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+
+        assert_eq!(namespace_row(&rtxn, NamespaceId::from(999)).unwrap(), None);
     }
 }

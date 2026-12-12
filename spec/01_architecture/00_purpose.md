@@ -1,6 +1,6 @@
 # 01. System Architecture
 
-> **TL;DR.** Brain stores four record types (Memory, Entity, Statement, Relation) for AI agents, with explicit provenance, confidence, and bi-temporal validity. Retrieval fuses semantic, lexical, entity-graph, and temporal signals with weighted rank fusion. One Rust core, one wire protocol, one schema, Apache 2.0. This section frames the system: the three problems it solves, the layered architecture, hardware envelope, non-goals, and the five competitive design wedges every decision protects.
+> **TL;DR.** Brain stores four record types (Memory, Entity, Statement, Relation) for AI agents, with explicit provenance, confidence, and bi-temporal validity. Retrieval fuses three signals — semantic, lexical and entity-graph — with weighted reciprocal rank fusion. One Rust core, one wire protocol, one schema, Apache 2.0. This section frames the system: the three problems it solves, the layered architecture, hardware envelope, non-goals, and the five competitive design wedges every decision protects.
 
 ## Status
 
@@ -16,7 +16,7 @@
 
 The architecture of **Brain — a memory database for AI agents**. This is the foundational specification — every other document in this series builds on the abstractions, terminology, and component boundaries defined here.
 
-Detail specs (02 through 19) define byte layouts, algorithms, protocols, and operational procedures. If a detail spec contradicts this one, the detail spec is wrong unless explicitly amending this one.
+Detail specs (02 through 20) define byte layouts, algorithms, protocols, and operational procedures. Where a detail spec contradicts this one, the **engine** settles it: both are corrected to what the code does, and neither document outranks the implementation.
 
 ### Audience expectations
 
@@ -36,10 +36,12 @@ Brain stores typed memories — facts, preferences, events, entities, and relati
 
 - **Memory** — raw experience text + 384-d embedding (`ENCODE` writes; `RECALL` reads)
 - **Entity** — canonical nouns (Person, Organization, …) with stable identity
-- **Statement** — typed claims about entities (Fact / Preference / Event) with confidence, evidence, and bi-temporal validity (`valid_from`, `valid_to`, `extracted_at`, `record_invalidated_at`)
+- **Statement** — typed claims about entities, with confidence, evidence, and bi-temporal validity (`valid_from`, `valid_to`, `extracted_at`, `record_invalidated_at`). Six built-in kinds — Fact, Preference, Event, Attribute, Relation, Directive — and the set is open: a workspace may declare its own, up to 250 of them
 - **Relation** — typed binary edges between entities with cardinality and provenance
 
-Retrieval fuses semantic, lexical, entity-graph, and temporal signals with weighted rank fusion. One Rust core, one wire protocol, one schema model. Apache 2.0. Embedded / self-hosted / cluster from the same crates.
+Retrieval fuses three signals — semantic, lexical and entity-graph — with weighted reciprocal rank fusion. One Rust core, one wire protocol, one schema model. Apache 2.0.
+
+Brain is a server, self-hosted as a single binary. There is no embedded mode and no cluster mode.
 
 ## Three problems Brain solves
 
@@ -47,9 +49,9 @@ Every agent-memory system in production today fails at one of three things. Brai
 
 ### 1. Extraction produces junk
 
-The standard "save the conversation to a vector DB" pattern stores hash duplicates, hallucinated user profiles, transient small-talk, and feedback-loop contamination alongside durable signal. A 32-day production audit of Mem0 showed 97.8% of stored memories were junk.
+The standard "save the conversation to a vector DB" pattern stores hash duplicates, hallucinated user profiles, transient small-talk, and feedback-loop contamination alongside durable signal.
 
-Brain's three-tier extractor pipeline (pattern → GLiNER classifier → LLM with prompt cache) rejects 80-90% of naive candidates before they touch storage. The five-tier supersession ladder (Tier 0 exact match through Tier 4 LLM judge) catches conflicts at write time, not query time.
+Brain answers that with a three-tier extractor pipeline (pattern → classifier → LLM with prompt cache) whose **design goal** is to reject the large majority of naive candidates before they touch storage — see [11. Extractors](../11_extractors/00_purpose.md) for the target and what has actually been measured. Conflicts are resolved at write time rather than query time: a statement kind that is single-valued and non-temporal supersedes the prior current row for its key, so a new address displaces the old one as part of the write.
 
 ### 2. Flat text loses temporal and relational signal
 
@@ -64,7 +66,7 @@ LongMemEval (ICLR 2025) shows existing systems achieve only 5-65% accuracy on te
 - **Pinecone serverless** meters per-segment access.
 - **Letta** requires its hosted runtime to use the agent framework.
 
-Brain ships **embedded** (in-process), **self-hosted** (single binary), and **cluster** (multi-node, when needed) from the same Apache 2.0 crates. Every feature in the spec is in the open codebase.
+Brain ships **self-hosted** — one Apache 2.0 binary you run yourself, with no hosted runtime required and no feature gated behind a tier. Every feature in the spec is in the open codebase.
 
 ## What this document covers
 
@@ -80,7 +82,7 @@ Brain ships **embedded** (in-process), **self-hosted** (single binary), and **cl
 - **Wire-format byte layouts.** Defined in [04. Wire Protocol](../04_wire_protocol/00_purpose.md).
 - **On-disk storage formats.** Defined in [08. Storage: Arena & WAL](../08_storage/00_purpose.md) and [10. Metadata + Graph Store](../10_metadata/00_purpose.md).
 - **Cognitive operation semantics in depth.** Defined in [05. Operations](../05_operations/00_purpose.md).
-- **Concurrency and epoch model.** Defined in [14. Concurrency](../14_concurrency/00_purpose.md).
+- **Concurrency and the publication model.** Defined in [14. Concurrency + Publication Model](../14_concurrency/00_purpose.md).
 - **Failure-mode procedures.** Defined in [18. Failure Recovery](../18_failure_recovery/00_purpose.md).
 
 ## Audience
@@ -96,11 +98,11 @@ Two voices mixed throughout:
 - **Third-person factual** ("Brain uses…", "Brain accepts…") for rationale, design discussion, trade-off analysis.
 - **Third-person normative** ("the server MUST…", "implementations SHOULD…") for requirements that bind implementations.
 
-Requirements follow [RFC 2119 conventions](https://www.rfc-editor.org/rfc/rfc2119). Code identifiers in `monospace`. Concept names in **bold** when first introduced. Cross-references to other docs use *NN. Document Title*; cross-references within this section use [`file.md`](file.md).
+Requirements follow [RFC 2119 conventions](https://www.rfc-editor.org/rfc/rfc2119). Code identifiers in `monospace`. Concept names in **bold** when first introduced. Cross-references to other docs use *NN. Document Title*; cross-references within this section are relative links to the file, written as ``[`01_problem.md`](01_problem.md)``.
 
 ## Release status
 
-Brain is **pre-release (v0.1.0)**. No external users. The wire protocol, redb tables, and schema model are in flux until the v1.0 release; the release gate is the combined acceptance suite at [`../19_benchmarks/06_complete_acceptance.md`](../19_benchmarks/06_complete_acceptance.md).
+Brain is **pre-release**. No external users. The shipped version is the workspace `version` in the root `Cargo.toml`. The wire protocol, redb tables, and schema model are in flux until the v1.0 release; the release gate is the combined acceptance suite at [`../19_benchmarks/06_complete_acceptance.md`](../19_benchmarks/06_complete_acceptance.md).
 
 ---
 

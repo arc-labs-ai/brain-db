@@ -21,6 +21,7 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::schema_version::{
     SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE, VALIDATOR_VERSION,
 };
+use crate::tables::scope::{space_chain, DeclScope};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -98,9 +99,7 @@ fn item_key(item: &SchemaItem) -> (u8, &str) {
 }
 
 /// Union of `active` and `incoming`, preserving `active`'s order and letting
-/// `incoming` win on a same-kind/same-name collision. A conflicting
-/// redefinition is already rejected by the upload pre-flight, so "wins" here
-/// only ever resolves an identical re-declaration.
+/// `incoming` win on a same-kind/same-name collision.
 fn merge_schema_items(active: &Schema, incoming: &Schema) -> Vec<SchemaItem> {
     let incoming_keys: std::collections::HashSet<(u8, String)> = incoming
         .items
@@ -123,22 +122,21 @@ fn merge_schema_items(active: &Schema, incoming: &Schema) -> Vec<SchemaItem> {
     out
 }
 
-/// Whether `namespace`'s active source already declares every item in
-/// `schema`.
+/// Whether the document `space` currently resolves to already names every
+/// item in `schema` — the test for "this upload would change nothing".
 ///
-/// The upload pre-flight classifies a document against the INTERNED
-/// definitions, so a document can be entirely "idempotent" while the stored
-/// source is missing those declarations — which is how a narrowed source
-/// became unrecoverable: re-uploading the full schema was classified as a
-/// no-op and never rewrote the source. Gating the no-op on this check as well
-/// means a re-upload heals the source instead of being skipped, while an
-/// unchanged re-upload still costs nothing.
+/// The comparison must be made against the scope the upload will land at. A
+/// space that inherits the tenant's document and re-uploads it unchanged is
+/// still a no-op; one that uploads a different document is not.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn active_source_covers(
     rtxn: &ReadTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
     schema: &Schema,
 ) -> Result<bool, SchemaStoreError> {
-    let Some(active) = active_schema_ast(rtxn, namespace)? else {
+    let Some(active) = active_schema_ast(rtxn, scope)? else {
         return Ok(schema.items.is_empty());
     };
     let have: std::collections::HashSet<(u8, String)> = active
@@ -155,35 +153,51 @@ pub fn active_source_covers(
     }))
 }
 
-/// Decode the active schema AST for `namespace`, or `None` when it has no
-/// active version or the row fails to decode.
+/// Decode the schema AST `space` resolves to: its own active document when
+/// it has one, otherwise the namespace-wide one.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn active_schema_ast(
     rtxn: &ReadTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
 ) -> Result<Option<Schema>, SchemaStoreError> {
-    Ok(schema_active_row(rtxn, namespace)?.and_then(|row| decode_source(namespace, &row)))
+    let namespace = scope.namespace();
+    Ok(schema_active_row(rtxn, scope)?.and_then(|row| decode_source(namespace, &row)))
 }
 
-/// Write-transaction counterpart to [`active_schema_ast`], for the apply and
-/// recovery paths that read inside their own wtxn.
+/// The active schema AST for one scope, resolved narrowest-first.
+///
+/// A space with its own document gets that document; a space that uploaded
+/// none gets the tenant's. Without the fallback a space would appear to have
+/// no schema at all the moment the dimension existed.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn active_schema_ast_wtxn(
     wtxn: &WriteTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
 ) -> Result<Option<Schema>, SchemaStoreError> {
-    let version = {
-        let active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-        let v = active.get(&namespace)?.map(|g| g.value());
-        v
-    };
-    let Some(version) = version else {
-        return Ok(None);
-    };
-    let row = {
-        let versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
-        let r = versions.get(&(namespace, version))?.map(|g| g.value());
-        r
-    };
-    Ok(row.and_then(|row| decode_source(namespace, &row)))
+    let (namespace, space) = (scope.namespace(), scope.space_id());
+    for sp in space_chain(space) {
+        let version = {
+            let active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+            let v = active.get(&(namespace, sp))?.map(|g| g.value());
+            v
+        };
+        let Some(version) = version else {
+            continue;
+        };
+        let row = {
+            let versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+            let r = versions.get(&(namespace, sp, version))?.map(|g| g.value());
+            r
+        };
+        if let Some(schema) = row.and_then(|row| decode_source(namespace, &row)) {
+            return Ok(Some(schema));
+        }
+    }
+    Ok(None)
 }
 
 fn decode_source(namespace: &str, row: &SchemaVersionRow) -> Option<Schema> {
@@ -205,16 +219,22 @@ fn decode_source(namespace: &str, row: &SchemaVersionRow) -> Option<Schema> {
     }
 }
 
-/// Type names an additive upload to `namespace` may reference without
-/// re-declaring: the namespace's own active schema plus the system `brain`
-/// schema.
+/// The names `space` may reference without re-declaring them.
+///
+/// The system schema is always consulted at the base: built-ins belong to
+/// the deployment, not to any one space.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn declared_context_wtxn(
     wtxn: &WriteTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
 ) -> Result<DeclaredContext, SchemaStoreError> {
     let mut ctx = DeclaredContext::default();
-    for ns in [namespace, SYSTEM_SCHEMA_NAMESPACE] {
-        if let Some(schema) = active_schema_ast_wtxn(wtxn, ns)? {
+    // The system namespace is always read at the base: built-ins belong to
+    // the deployment, not to any one space.
+    for sc in [scope, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE)] {
+        if let Some(schema) = active_schema_ast_wtxn(wtxn, sc)? {
             collect_into(&schema, &mut ctx);
         }
     }
@@ -222,13 +242,18 @@ pub fn declared_context_wtxn(
 }
 
 /// Read-transaction counterpart to [`declared_context_wtxn`].
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn declared_context(
     rtxn: &ReadTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
 ) -> Result<DeclaredContext, SchemaStoreError> {
     let mut ctx = DeclaredContext::default();
-    for ns in [namespace, SYSTEM_SCHEMA_NAMESPACE] {
-        if let Some(schema) = active_schema_ast(rtxn, ns)? {
+    // The system namespace is always read at the base: built-ins belong to
+    // the deployment, not to any one space.
+    for sc in [scope, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE)] {
+        if let Some(schema) = active_schema_ast(rtxn, sc)? {
             collect_into(&schema, &mut ctx);
         }
     }
@@ -260,36 +285,43 @@ fn collect_into(schema: &Schema, ctx: &mut DeclaredContext) {
 pub fn schema_upload(
     wtxn: &WriteTransaction,
     validated: &ValidatedSchema,
+    space: [u8; 16],
     now_unix_nanos: u64,
 ) -> Result<u32, SchemaStoreError> {
-    schema_upload_with_mode(wtxn, validated, now_unix_nanos, SourceMode::Merge)
+    schema_upload_with_mode(wtxn, validated, space, now_unix_nanos, SourceMode::Merge)
 }
 
 /// [`schema_upload`] with an explicit [`SourceMode`]. `Merge` is the additive
 /// `SCHEMA_UPLOAD` contract; `Replace` is for `SCHEMA_REPLACE` and
 /// `SCHEMA_DROP`, which deliberately narrow the namespace.
+/// `space` is the scope this document is uploaded AT: the all-zero base for
+/// the tenant's namespace-wide schema, or a real space for an overlay
+/// only that space sees. See [`apply_schema_definitions`].
 pub fn schema_upload_with_mode(
     wtxn: &WriteTransaction,
     validated: &ValidatedSchema,
+    space: [u8; 16],
     now_unix_nanos: u64,
     mode: SourceMode,
 ) -> Result<u32, SchemaStoreError> {
     let schema = validated.as_schema();
     let namespace = schema.namespace.clone();
-    let new_version = next_version_in(wtxn, &namespace)?;
+    let new_version = next_version_in(wtxn, &namespace, space)?;
 
     // What gets PERSISTED is the merged document; what gets APPLIED below is
     // the uploaded one. Applying the merge too would re-intern every
     // already-declared item on every upload for no gain.
     let stored: Schema = match mode {
         SourceMode::Replace => schema.clone(),
-        SourceMode::Merge => match active_schema_ast_wtxn(wtxn, &namespace)? {
-            Some(active) => Schema {
-                items: merge_schema_items(&active, schema),
-                ..schema.clone()
-            },
-            None => schema.clone(),
-        },
+        SourceMode::Merge => {
+            match active_schema_ast_wtxn(wtxn, DeclScope::space(&namespace, space))? {
+                Some(active) => Schema {
+                    items: merge_schema_items(&active, schema),
+                    ..schema.clone()
+                },
+                None => schema.clone(),
+            }
+        }
     };
 
     let source =
@@ -305,16 +337,16 @@ pub fn schema_upload_with_mode(
 
     {
         let mut versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
-        versions.insert(&(namespace.as_str(), new_version), &row)?;
+        versions.insert(&(namespace.as_str(), space, new_version), &row)?;
     }
     {
         let mut active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-        active.insert(&namespace.as_str(), &new_version)?;
+        active.insert(&(namespace.as_str(), space), &new_version)?;
     }
 
     // Fan out new + changed definitions into the existing
     // entity_type / predicate / relation_type intern paths.
-    apply_schema_definitions(wtxn, validated, new_version, now_unix_nanos)?;
+    apply_schema_definitions(wtxn, validated, space, new_version, now_unix_nanos)?;
 
     // The OUTSIDE_ACTIVE_SCHEMA flag-sweep runs **outside** this
     // wtxn — the writer's post-commit fan-out enqueues a
@@ -331,9 +363,20 @@ pub fn schema_upload_with_mode(
     Ok(new_version)
 }
 
-fn next_version_in(wtxn: &WriteTransaction, namespace: &str) -> Result<u32, SchemaStoreError> {
+/// The next version number for one declaration scope.
+///
+/// Counted per `(namespace, space)`, so a space's first upload is version 1
+/// even when the namespace base is already at 7. Sharing one counter would
+/// make a space's version numbers jump whenever the tenant uploaded, and the
+/// WAL's `(namespace, space, version)` idempotency key is only meaningful if
+/// the number identifies a document within its own scope.
+fn next_version_in(
+    wtxn: &WriteTransaction,
+    namespace: &str,
+    space: [u8; 16],
+) -> Result<u32, SchemaStoreError> {
     let active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let guard = active.get(&namespace)?;
+    let guard = active.get(&(namespace, space))?;
     let current: Option<u32> = guard.map(|g| g.value());
     drop(active);
     match current {
@@ -350,47 +393,284 @@ fn next_version_in(wtxn: &WriteTransaction, namespace: &str) -> Result<u32, Sche
 // Reads.
 // ---------------------------------------------------------------------------
 
-/// Fetch a specific version of a namespace's schema. Returns
-/// `Ok(None)` if the row doesn't exist.
+/// One exact `(namespace, space, version)` row.
+///
+/// Exact, not chained: this answers "does this scope already hold this
+/// version", which is the WAL's idempotency question. Chaining would let a
+/// space-scoped replay be skipped because the namespace base happened to
+/// hold the same version number, and the space's schema would silently never
+/// apply.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn schema_get(
     rtxn: &ReadTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
     version: u32,
 ) -> Result<Option<SchemaVersionRow>, SchemaStoreError> {
+    let (namespace, space) = (scope.namespace(), scope.space_id());
     let versions = rtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
-    let guard = versions.get(&(namespace, version))?;
+    let guard = versions.get(&(namespace, space, version))?;
     Ok(guard.map(|g| g.value()))
 }
 
-/// Fetch the active version number for a namespace.
-pub fn schema_active(
-    rtxn: &ReadTransaction,
-    namespace: &str,
+/// Write-transaction counterpart to [`schema_active`].
+///
+/// A write path has to ask inside its own txn: resolving the version from a
+/// separate read txn would read a snapshot taken before the write, so an
+/// upload and a statement in the same transaction could disagree about
+/// which document is active.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
+pub fn schema_active_wtxn(
+    wtxn: &WriteTransaction,
+    scope: DeclScope<'_>,
 ) -> Result<Option<u32>, SchemaStoreError> {
-    let active = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let guard = active.get(&namespace)?;
-    Ok(guard.map(|g| g.value()))
+    let (namespace, space) = (scope.namespace(), scope.space_id());
+    let active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    for sp in space_chain(space) {
+        if let Some(v) = active.get(&(namespace, sp))?.map(|g| g.value()) {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
 }
 
-/// Fetch the active version's row in a single call.
-pub fn schema_active_row(
+/// The active version declared by exactly one scope.
+///
+/// Distinct from [`schema_active`]: a caller that needs to know WHICH
+/// scope supplied a version cannot use the chained read, because it hands
+/// back a number without saying where it came from.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
+pub fn schema_active_exact(
     rtxn: &ReadTransaction,
-    namespace: &str,
-) -> Result<Option<SchemaVersionRow>, SchemaStoreError> {
-    let Some(v) = schema_active(rtxn, namespace)? else {
+    scope: DeclScope<'_>,
+) -> Result<Option<u32>, SchemaStoreError> {
+    let (namespace, space) = (scope.namespace(), scope.space_id());
+    let active = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let got = active.get(&(namespace, space))?.map(|g| g.value());
+    Ok(got)
+}
+
+/// The nearest scope with an active schema, or `None` when neither has one.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
+pub fn declaring_scope(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<[u8; 16]>, SchemaStoreError> {
+    let (namespace, space) = (scope.namespace(), scope.space_id());
+    for sp in space_chain(space) {
+        if schema_active_exact(rtxn, DeclScope::space(namespace, sp))?.is_some() {
+            return Ok(Some(sp));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum EffectiveSchemaError {
+    #[error(transparent)]
+    Store(#[from] SchemaStoreError),
+
+    #[error("invalid schema AST for {namespace:?}, version {version}: {source}")]
+    Decode {
+        namespace: String,
+        space: [u8; 16],
+        version: u32,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("schema AST for {namespace:?}, version {version}, declares namespace {found:?}")]
+    ForeignNamespace {
+        namespace: String,
+        found: String,
+        version: u32,
+    },
+}
+
+pub struct EffectiveSchema {
+    schema: Schema,
+    rows: EffectiveSchemaRows,
+}
+
+enum EffectiveSchemaRows {
+    Base(SchemaVersionRow),
+    Overlay {
+        base: Option<SchemaVersionRow>,
+        overlay: SchemaVersionRow,
+    },
+}
+
+impl EffectiveSchema {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub fn base_row(&self) -> Option<&SchemaVersionRow> {
+        match &self.rows {
+            EffectiveSchemaRows::Base(base) => Some(base),
+            EffectiveSchemaRows::Overlay { base, .. } => base.as_ref(),
+        }
+    }
+
+    pub fn overlay_row(&self) -> Option<&SchemaVersionRow> {
+        match &self.rows {
+            EffectiveSchemaRows::Base(_) => None,
+            EffectiveSchemaRows::Overlay { overlay, .. } => Some(overlay),
+        }
+    }
+
+    pub fn reported_row(&self) -> &SchemaVersionRow {
+        match &self.rows {
+            EffectiveSchemaRows::Base(base) => base,
+            EffectiveSchemaRows::Overlay { overlay, .. } => overlay,
+        }
+    }
+}
+
+/// Active namespace declarations with same-kind, same-name space declarations
+/// taking precedence.
+///
+/// # Errors
+/// Propagates store failures and refuses ASTs that fail to decode or declare a
+/// different namespace.
+pub fn effective_schema(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<EffectiveSchema>, EffectiveSchemaError> {
+    let base_scope = DeclScope::base(scope.namespace());
+    let base = read_active_source_strict(rtxn, base_scope)?;
+    let overlay = if scope.space_id() == base_scope.space_id() {
+        None
+    } else {
+        read_active_source_strict(rtxn, scope)?
+    };
+
+    Ok(match (base, overlay) {
+        (Some((schema, base)), None) => Some(EffectiveSchema {
+            schema,
+            rows: EffectiveSchemaRows::Base(base),
+        }),
+        (None, Some((schema, overlay))) => Some(EffectiveSchema {
+            schema,
+            rows: EffectiveSchemaRows::Overlay {
+                base: None,
+                overlay,
+            },
+        }),
+        (Some((base_schema, base)), Some((overlay_schema, overlay))) => Some(EffectiveSchema {
+            schema: Schema {
+                items: merge_schema_items(&base_schema, &overlay_schema),
+                namespace: overlay_schema.namespace,
+                source: None,
+            },
+            rows: EffectiveSchemaRows::Overlay {
+                base: Some(base),
+                overlay,
+            },
+        }),
+        (None, None) => None,
+    })
+}
+
+fn read_active_source_strict(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<(Schema, SchemaVersionRow)>, EffectiveSchemaError> {
+    let Some(version) = schema_active_exact(rtxn, scope)? else {
         return Ok(None);
     };
-    schema_get(rtxn, namespace, v)
+    let Some(row) = schema_get(rtxn, scope, version)? else {
+        return Ok(None);
+    };
+    Ok(Some((decode_source_strict(scope, &row)?, row)))
 }
 
-/// All versions for a namespace, **newest first**.
+fn decode_source_strict(
+    scope: DeclScope<'_>,
+    row: &SchemaVersionRow,
+) -> Result<Schema, EffectiveSchemaError> {
+    let namespace = scope.namespace();
+    let schema: Schema =
+        serde_json::from_slice(&row.source).map_err(|source| EffectiveSchemaError::Decode {
+            namespace: namespace.to_owned(),
+            space: scope.space_id(),
+            version: row.version,
+            source,
+        })?;
+    if schema.namespace != namespace {
+        return Err(EffectiveSchemaError::ForeignNamespace {
+            namespace: namespace.to_owned(),
+            found: schema.namespace,
+            version: row.version,
+        });
+    }
+    Ok(schema)
+}
+
+/// The active version for one scope, resolved narrowest-first.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
+pub fn schema_active(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<u32>, SchemaStoreError> {
+    let (namespace, space) = (scope.namespace(), scope.space_id());
+    let active = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    for sp in space_chain(space) {
+        if let Some(v) = active.get(&(namespace, sp))?.map(|g| g.value()) {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+/// The active version row `space` resolves to.
+///
+/// The version number is resolved through the scope chain, and the row is
+/// then read from the scope that supplied it — reading it back at `space`
+/// would miss the row whenever the version came from the namespace base.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
+pub fn schema_active_row(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<Option<SchemaVersionRow>, SchemaStoreError> {
+    let namespace = scope.namespace();
+    let Some(sp) = declaring_scope(rtxn, scope)? else {
+        return Ok(None);
+    };
+    let declaring = DeclScope::space(namespace, sp);
+    let Some(v) = schema_active_exact(rtxn, declaring)? else {
+        return Ok(None);
+    };
+    schema_get(rtxn, declaring, v)
+}
+
+/// All versions for one `(namespace, space)` scope, **newest first**.
+///
+/// Scoped rather than chained: this is a history listing, and splicing the
+/// tenant's versions into a space's history would present documents the space
+/// never uploaded as its own.
+///
+/// # Errors
+/// Propagates a schema-store read failure.
 pub fn schema_list(
     rtxn: &ReadTransaction,
-    namespace: &str,
+    scope: DeclScope<'_>,
 ) -> Result<Vec<SchemaVersionRow>, SchemaStoreError> {
+    let (namespace, space) = (scope.namespace(), scope.space_id());
     let versions = rtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
-    let lo = (namespace, 0u32);
-    let hi = (namespace, u32::MAX);
+    let lo = (namespace, space, 0u32);
+    let hi = (namespace, space, u32::MAX);
     let mut out = Vec::new();
     for entry in versions.range(lo..=hi)? {
         let (_k, v) = entry?;
@@ -400,14 +680,21 @@ pub fn schema_list(
     Ok(out)
 }
 
-/// All namespaces with at least one active schema.
+/// All namespaces with at least one active schema, in any scope.
+///
+/// De-duplicated: a namespace whose base and two spaces each have a document
+/// is one namespace, and callers use this to enumerate tenants.
 pub fn schema_namespaces(rtxn: &ReadTransaction) -> Result<Vec<String>, SchemaStoreError> {
     let active = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for entry in active.iter()? {
         let (k, _v) = entry?;
-        out.push(k.value().to_string());
+        let (ns, _space) = k.value();
+        if out.last().map(String::as_str) != Some(ns) {
+            out.push(ns.to_string());
+        }
     }
+    out.dedup();
     Ok(out)
 }
 
@@ -418,12 +705,48 @@ pub fn schema_namespaces(rtxn: &ReadTransaction) -> Result<Vec<String>, SchemaSt
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::tables::scope::RowScope;
+    use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+    use crate::tables::scope::{RowScope, SPACE_BASE};
     use brain_protocol::schema::{parse_schema, validate};
     use redb::{Database, ReadableDatabase};
 
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    /// Evidence memories reside in the statement's namespace and space.
+    fn seed_evidence_memory(
+        wtxn: &redb::WriteTransaction,
+        id: brain_core::MemoryId,
+    ) -> brain_core::MemoryId {
+        let scope = test_scope();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            brain_core::SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            0,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
     }
 
     fn open_db(dir: &tempfile::TempDir) -> Database {
@@ -437,6 +760,247 @@ mod tests {
     fn validated(src: &str) -> ValidatedSchema {
         let schema = parse_schema(src).expect("parse");
         validate(&schema).expect("validate")
+    }
+
+    // ── Per-scope schema versions ─────────────────────────────────────────
+    //
+    // A document is uploaded AT a scope. Keyed by namespace alone, two
+    // spaces' uploads overwrote each other's active pointer while their
+    // registry rows stayed separate, so the document and the registry
+    // disagreed about what a space had declared.
+
+    const SP_A: [u8; 16] = [0xA1; 16];
+    const SP_B: [u8; 16] = [0xB2; 16];
+
+    fn up_at(db: &Database, v: &ValidatedSchema, space: [u8; 16]) -> u32 {
+        let wtxn = db.begin_write().unwrap();
+        let ver = schema_upload(&wtxn, v, space, 1).unwrap();
+        wtxn.commit().unwrap();
+        ver
+    }
+
+    const BASE_P1: &str = "namespace acme
+        define predicate p1 { kind: Fact object: Value<text> description: \"base\" }";
+    const OVERLAY_P2: &str = "namespace acme
+        define predicate p2 { kind: Fact object: Value<text> }";
+    const OVERLAY_P1: &str = "namespace acme
+        define predicate p1 { kind: Fact object: Value<text> description: \"overlay\" }";
+
+    #[test]
+    fn effective_schema_reads_base_for_base_and_spaces_without_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        assert_eq!(up_at(&db, &validated(BASE_P1), SPACE_BASE), 1);
+        let rtxn = db.begin_read().unwrap();
+        for scope in [DeclScope::base("acme"), DeclScope::space("acme", SP_B)] {
+            let effective = effective_schema(&rtxn, scope).unwrap().unwrap();
+            assert_eq!(
+                effective.schema().items,
+                parse_schema(BASE_P1).unwrap().items
+            );
+            assert_eq!(effective.reported_row().version, 1);
+            assert!(std::ptr::eq(
+                effective.reported_row(),
+                effective.base_row().unwrap()
+            ));
+            assert!(effective.overlay_row().is_none());
+        }
+    }
+
+    #[test]
+    fn effective_schema_combines_scopes_and_prefers_overlay_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        assert_eq!(up_at(&db, &validated(OVERLAY_P2), SP_A), 1);
+        assert_eq!(up_at(&db, &validated(BASE_P1), SPACE_BASE), 1);
+        let scope = DeclScope::space("acme", SP_A);
+        let effective = effective_schema(&db.begin_read().unwrap(), scope)
+            .unwrap()
+            .unwrap();
+        let mut expected = parse_schema(BASE_P1).unwrap().items;
+        expected.extend(parse_schema(OVERLAY_P2).unwrap().items);
+        assert_eq!(effective.schema().items, expected);
+
+        assert_eq!(up_at(&db, &validated(OVERLAY_P1), SP_A), 2);
+        let effective = effective_schema(&db.begin_read().unwrap(), scope)
+            .unwrap()
+            .unwrap();
+        let mut expected = parse_schema(OVERLAY_P2).unwrap().items;
+        expected.extend(parse_schema(OVERLAY_P1).unwrap().items);
+        assert_eq!(effective.schema().items, expected);
+        assert_eq!(effective.base_row().unwrap().version, 1);
+        assert_eq!(effective.reported_row().version, 2);
+        assert!(std::ptr::eq(
+            effective.reported_row(),
+            effective.overlay_row().unwrap()
+        ));
+    }
+
+    fn seed_base_source(db: &Database, source: Vec<u8>) {
+        let wtxn = db.begin_write().unwrap();
+        {
+            let row = SchemaVersionRow {
+                namespace: "acme".into(),
+                version: 1,
+                uploaded_at_unix_nanos: 0,
+                source,
+                source_text: None,
+                validator_version: VALIDATOR_VERSION,
+            };
+            let mut versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE).unwrap();
+            versions.insert(&("acme", SPACE_BASE, 1), &row).unwrap();
+            let mut active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE).unwrap();
+            active.insert(&("acme", SPACE_BASE), &1).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn effective_schema_refuses_invalid_base_even_with_an_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &validated(OVERLAY_P2), SP_A);
+        let scope = DeclScope::space("acme", SP_A);
+
+        seed_base_source(&db, b"not JSON".to_vec());
+        assert!(matches!(
+            effective_schema(&db.begin_read().unwrap(), scope),
+            Err(EffectiveSchemaError::Decode {
+                namespace,
+                space: SPACE_BASE,
+                version: 1,
+                ..
+            }) if namespace == "acme"
+        ));
+
+        let source = serde_json::to_vec(&Schema {
+            namespace: "foreign".into(),
+            ..Schema::default()
+        })
+        .unwrap();
+        seed_base_source(&db, source);
+        assert!(matches!(
+            effective_schema(&db.begin_read().unwrap(), scope),
+            Err(EffectiveSchemaError::ForeignNamespace {
+                namespace,
+                found,
+                version: 1,
+            }) if namespace == "acme" && found == "foreign"
+        ));
+    }
+
+    #[test]
+    fn versions_count_per_scope_not_per_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        assert_eq!(up_at(&db, &acme_schema_v1(), SPACE_BASE), 1);
+        assert_eq!(up_at(&db, &acme_schema_v1(), SPACE_BASE), 2);
+        // A space's first document is version 1, not 3: the number has to
+        // identify a document within its own scope for the WAL's
+        // (namespace, space, version) key to mean anything.
+        assert_eq!(up_at(&db, &acme_schema_v1(), SP_A), 1);
+        assert_eq!(up_at(&db, &acme_schema_v1(), SP_A), 2);
+        assert_eq!(up_at(&db, &acme_schema_v1(), SP_B), 1);
+    }
+
+    #[test]
+    fn two_spaces_do_not_overwrite_each_others_active_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        up_at(&db, &acme_schema_v1(), SP_A);
+        up_at(&db, &acme_schema_v1(), SP_A);
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::space("acme", SP_A)).unwrap(),
+            Some(2)
+        );
+    }
+
+    /// A space that uploaded nothing sees the tenant's document, which is
+    /// what keeps an overlay additive rather than isolating.
+    #[test]
+    fn a_space_without_a_document_falls_back_to_the_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::space("acme", SP_B)).unwrap(),
+            Some(1)
+        );
+    }
+
+    /// The WAL's idempotency check asks whether THIS scope already holds the
+    /// version. Chained, it would find the namespace base's version 1 and
+    /// skip a space's replay, and that space's schema would never apply.
+    #[test]
+    fn an_exact_get_does_not_confuse_a_spaces_version_with_the_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+
+        let rtxn = db.begin_read().unwrap();
+        assert!(
+            schema_get(&rtxn, DeclScope::base("acme"), 1)
+                .unwrap()
+                .is_some(),
+            "the base holds version 1"
+        );
+        assert!(
+            schema_get(&rtxn, DeclScope::space("acme", SP_A), 1)
+                .unwrap()
+                .is_none(),
+            "the space does not, and must not inherit the base's row — a \
+             replay for the space would otherwise be skipped"
+        );
+    }
+
+    /// A history listing is per scope: splicing the tenant's versions into a
+    /// space's history would present documents it never uploaded as its own.
+    #[test]
+    fn a_history_listing_stays_within_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        up_at(&db, &acme_schema_v1(), SP_A);
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            schema_list(&rtxn, DeclScope::base("acme")).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            schema_list(&rtxn, DeclScope::space("acme", SP_A))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            schema_list(&rtxn, DeclScope::space("acme", SP_B))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// One tenant with documents in several scopes is still one namespace.
+    #[test]
+    fn namespaces_are_listed_once_however_many_scopes_they_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        up_at(&db, &acme_schema_v1(), SPACE_BASE);
+        up_at(&db, &acme_schema_v1(), SP_A);
+        up_at(&db, &acme_schema_v1(), SP_B);
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(schema_namespaces(&rtxn).unwrap(), vec!["acme".to_string()]);
     }
 
     fn acme_schema_v1() -> ValidatedSchema {
@@ -472,13 +1036,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let wtxn = db.begin_write().unwrap();
-        let v = schema_upload(&wtxn, &acme_schema_v1(), 1_700_000_000_000_000_000).unwrap();
+        let v = schema_upload(
+            &wtxn,
+            &acme_schema_v1(),
+            crate::tables::scope::SPACE_BASE,
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
         assert_eq!(v, 1);
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(1));
-        assert!(schema_get(&rtxn, "acme", 1).unwrap().is_some());
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(1)
+        );
+        assert!(schema_get(&rtxn, DeclScope::base("acme"), 1)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -487,22 +1062,41 @@ mod tests {
         let db = open_db(&dir);
         {
             let wtxn = db.begin_write().unwrap();
-            schema_upload(&wtxn, &acme_schema_v1(), 1).unwrap();
+            schema_upload(
+                &wtxn,
+                &acme_schema_v1(),
+                crate::tables::scope::SPACE_BASE,
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let v2 = {
             let wtxn = db.begin_write().unwrap();
-            let v = schema_upload(&wtxn, &acme_schema_v2(), 2).unwrap();
+            let v = schema_upload(
+                &wtxn,
+                &acme_schema_v2(),
+                crate::tables::scope::SPACE_BASE,
+                2,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             v
         };
         assert_eq!(v2, 2);
 
         let rtxn = db.begin_read().unwrap();
-        assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(2));
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(2)
+        );
         // v1 still readable.
-        assert!(schema_get(&rtxn, "acme", 1).unwrap().is_some());
-        assert!(schema_get(&rtxn, "acme", 2).unwrap().is_some());
+        assert!(schema_get(&rtxn, DeclScope::base("acme"), 1)
+            .unwrap()
+            .is_some());
+        assert!(schema_get(&rtxn, DeclScope::base("acme"), 2)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -510,8 +1104,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let rtxn = db.begin_read().unwrap();
-        assert!(schema_get(&rtxn, "acme", 7).unwrap().is_none());
-        assert_eq!(schema_active(&rtxn, "acme").unwrap(), None);
+        assert!(schema_get(&rtxn, DeclScope::base("acme"), 7)
+            .unwrap()
+            .is_none());
+        assert_eq!(schema_active(&rtxn, DeclScope::base("acme")).unwrap(), None);
     }
 
     #[test]
@@ -520,11 +1116,11 @@ mod tests {
         let db = open_db(&dir);
         for (i, s) in [acme_schema_v1(), acme_schema_v2()].iter().enumerate() {
             let wtxn = db.begin_write().unwrap();
-            schema_upload(&wtxn, s, i as u64).unwrap();
+            schema_upload(&wtxn, s, crate::tables::scope::SPACE_BASE, i as u64).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
-        let list = schema_list(&rtxn, "acme").unwrap();
+        let list = schema_list(&rtxn, DeclScope::base("acme")).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].version, 2);
         assert_eq!(list[1].version, 1);
@@ -536,12 +1132,18 @@ mod tests {
         let db = open_db(&dir);
         for s in [acme_schema_v1(), acme_schema_v2(), crm_schema()] {
             let wtxn = db.begin_write().unwrap();
-            schema_upload(&wtxn, &s, 1).unwrap();
+            schema_upload(&wtxn, &s, crate::tables::scope::SPACE_BASE, 1).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
-        assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(2));
-        assert_eq!(schema_active(&rtxn, "crm").unwrap(), Some(1));
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("crm")).unwrap(),
+            Some(1)
+        );
         let nss = schema_namespaces(&rtxn).unwrap();
         assert!(nss.contains(&"acme".to_string()));
         assert!(nss.contains(&"crm".to_string()));
@@ -552,13 +1154,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let db = open_db(&dir);
-            let wtxn = db.begin_write().unwrap();
-            schema_upload(&wtxn, &acme_schema_v1(), 1).unwrap();
+            let wtxn = crate::StatementWriteTransaction::begin(&db, None).unwrap();
+            schema_upload(
+                &wtxn,
+                &acme_schema_v1(),
+                crate::tables::scope::SPACE_BASE,
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let db = Database::open(dir.path().join("test.redb")).unwrap();
         let rtxn = db.begin_read().unwrap();
-        assert_eq!(schema_active(&rtxn, "acme").unwrap(), Some(1));
+        assert_eq!(
+            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
+            Some(1)
+        );
     }
 
     #[test]
@@ -574,7 +1185,7 @@ mod tests {
         use crate::schema::apply::flag_statements_outside_schema;
         use crate::schema::predicate::{predicate_intern_or_get, predicates_active_for_schema};
         use crate::statement::crud::statement_create;
-        use crate::tables::statement::{statement_flags, STATEMENTS_TABLE};
+        use crate::tables::statement::{statement_flags, OpenStatementRows};
         use brain_core::{EntityId, ExtractorId, MemoryId, SessionId, StatementId, StatementKind};
         use brain_core::{
             EvidenceEntry, EvidenceRef, Statement, StatementObject, StatementValue, SubjectRef,
@@ -589,15 +1200,15 @@ mod tests {
         // write a statement for each.
         let subject = EntityId::new();
         let (sid_inside, sid_outside) = {
-            let wtxn = db.begin_write().unwrap();
+            let wtxn = crate::StatementWriteTransaction::begin(db, None).unwrap();
             // Ensure the subject exists.
-            use crate::entity::ops::entity_put;
+            use crate::entity::ops::entity_put_named;
             use brain_core::Entity;
             let now = 0u64;
-            entity_put(
+            entity_put_named(
                 &wtxn,
+                &crate::tables::entity_mention::fixture_entity_keys(),
                 test_scope(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     subject,
                     brain_core::EntityTypeId(1),
@@ -605,15 +1216,24 @@ mod tests {
                     "anchor".into(),
                     now,
                 ),
+                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
             )
             .unwrap();
 
-            let p_in = predicate_intern_or_get(&wtxn, "acme", "prefers", 0, 0).unwrap();
-            let p_out = predicate_intern_or_get(&wtxn, "acme", "ghost", 0, 0).unwrap();
+            let p_in =
+                predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "prefers", 0, 0).unwrap();
+            let p_out =
+                predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "ghost", 0, 0).unwrap();
+            let evidence_memory =
+                seed_evidence_memory(&wtxn, MemoryId::pack(1, SessionId::DEFAULT.into(), 0));
             let mk_stmt = |pid| {
                 let id = StatementId::new();
                 let evidence_entry = EvidenceEntry::from_parts(
-                    MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                    evidence_memory,
+                    brain_core::SourceGroup::from_group_id(1),
                     1.0,
                     0,
                     ExtractorId::default(),
@@ -624,6 +1244,9 @@ mod tests {
                     SubjectRef::Entity(subject),
                     pid,
                     StatementObject::Value(StatementValue::Text("x".into())),
+                    brain_core::Polarity::Affirmed,
+                    brain_core::TrustTier::Observed,
+                    brain_core::WriterChannel::first_party(1),
                     0.9,
                     EvidenceRef::inline_from_slice(&[evidence_entry]),
                     ExtractorId::default(),
@@ -658,12 +1281,18 @@ mod tests {
         // hasn't run yet.
         {
             let wtxn = db.begin_write().unwrap();
-            schema_upload(&wtxn, &acme_schema_v2(), 0).unwrap();
+            schema_upload(
+                &wtxn,
+                &acme_schema_v2(),
+                crate::tables::scope::SPACE_BASE,
+                0,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         {
             let rtxn = db.begin_read().unwrap();
-            let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let t = rtxn.open_statement_rows().unwrap();
             let inside_pre = t.get(&sid_inside.to_bytes()).unwrap().unwrap().value();
             let outside_pre = t.get(&sid_outside.to_bytes()).unwrap().unwrap().value();
             assert!(
@@ -683,16 +1312,16 @@ mod tests {
         // out-of-vocab gains the flag.
         let active = {
             let rtxn = db.begin_read().unwrap();
-            predicates_active_for_schema(&rtxn, "acme", 1).unwrap()
+            predicates_active_for_schema(&rtxn, DeclScope::base("acme"), 1).unwrap()
         };
         {
-            let wtxn = db.begin_write().unwrap();
+            let wtxn = crate::StatementWriteTransaction::begin(db, None).unwrap();
             flag_statements_outside_schema(&wtxn, "acme", &active).unwrap();
             wtxn.commit().unwrap();
         }
 
         let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let t = rtxn.open_statement_rows().unwrap();
         let inside = t.get(&sid_inside.to_bytes()).unwrap().unwrap().value();
         let outside = t.get(&sid_outside.to_bytes()).unwrap().unwrap().value();
         assert!(
@@ -712,11 +1341,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let wtxn = db.begin_write().unwrap();
-        schema_upload(&wtxn, &acme_schema_v2(), 42).unwrap();
+        schema_upload(
+            &wtxn,
+            &acme_schema_v2(),
+            crate::tables::scope::SPACE_BASE,
+            42,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let row = schema_active_row(&rtxn, "acme").unwrap().unwrap();
+        let row = schema_active_row(&rtxn, DeclScope::base("acme"))
+            .unwrap()
+            .unwrap();
         assert_eq!(row.version, 1);
         assert_eq!(row.namespace, "acme");
         assert_eq!(row.uploaded_at_unix_nanos, 42);
@@ -749,14 +1386,15 @@ mod additive_merge_tests {
 
     fn upload(db: &Database, v: &ValidatedSchema, mode: SourceMode) -> u32 {
         let wtxn = db.begin_write().unwrap();
-        let ver = schema_upload_with_mode(&wtxn, v, 1, mode).expect("upload");
+        let ver = schema_upload_with_mode(&wtxn, v, crate::tables::scope::SPACE_BASE, 1, mode)
+            .expect("upload");
         wtxn.commit().unwrap();
         ver
     }
 
     fn stored_item_names(db: &Database, namespace: &str) -> Vec<String> {
         let rtxn = db.begin_read().unwrap();
-        let schema = active_schema_ast(&rtxn, namespace)
+        let schema = active_schema_ast(&rtxn, DeclScope::base(namespace))
             .expect("read")
             .expect("active schema");
         let mut names: Vec<String> = schema
@@ -830,11 +1468,12 @@ mod additive_merge_tests {
 
         let rtxn = db.begin_read().unwrap();
         assert!(
-            active_source_covers(&rtxn, "acme", two_types().as_schema()).unwrap(),
+            active_source_covers(&rtxn, DeclScope::base("acme"), two_types().as_schema()).unwrap(),
             "an unchanged re-upload is a true no-op"
         );
         assert!(
-            !active_source_covers(&rtxn, "acme", one_other_type().as_schema()).unwrap(),
+            !active_source_covers(&rtxn, DeclScope::base("acme"), one_other_type().as_schema())
+                .unwrap(),
             "a document carrying a new declaration is not covered"
         );
     }
@@ -852,7 +1491,7 @@ mod additive_merge_tests {
 
         let rtxn = db.begin_read().unwrap();
         assert!(
-            !active_source_covers(&rtxn, "acme", two_types().as_schema()).unwrap(),
+            !active_source_covers(&rtxn, DeclScope::base("acme"), two_types().as_schema()).unwrap(),
             "the full schema is NOT covered by the narrowed source, so re-uploading it writes"
         );
     }
@@ -879,7 +1518,7 @@ mod additive_merge_tests {
         );
 
         let rtxn = db.begin_read().unwrap();
-        let ctx = declared_context(&rtxn, "acme").expect("context");
+        let ctx = declared_context(&rtxn, DeclScope::base("acme")).expect("context");
         assert!(
             validate_with(&incremental, &ctx).is_ok(),
             "validated against the schema it merges into, the reference resolves"
@@ -894,10 +1533,19 @@ mod additive_merge_tests {
         upload(&db, &two_types(), SourceMode::Merge);
 
         let rtxn = db.begin_read().unwrap();
-        let other = declared_context(&rtxn, "crm").expect("context");
+        let other = declared_context(&rtxn, DeclScope::base("crm")).expect("context");
         assert!(
             !other.entity_types.iter().any(|n| n == "Person"),
             "acme's declarations must not be visible to crm"
         );
     }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

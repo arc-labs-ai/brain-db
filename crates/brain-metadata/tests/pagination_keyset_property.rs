@@ -46,6 +46,8 @@
 //! Each case opens a fresh redb tempfile and batches its inserts into one
 //! write txn, so case counts stay modest.
 
+use brain_metadata::DeclScope;
+use brain_metadata::RelationAttribution;
 use std::collections::BTreeSet;
 
 use brain_core::{
@@ -54,7 +56,7 @@ use brain_core::{
     StatementValue, SubjectRef, TombstoneReason,
 };
 use brain_metadata::{
-    entity_put, normalize_name, predicate_intern, relation_create, relation_list_from_page,
+    entity_put_named, normalize_name, predicate_intern, relation_create, relation_list_from_page,
     relation_list_to_page, relation_tombstone, relation_type_intern, statement_create,
     statement_list_page, statement_supersede, statement_tombstone, MetadataDb, RelationListFilter,
     RelationPage, RowScope, StatementListCursor, StatementListFilter, StatementPage,
@@ -89,10 +91,10 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 fn put_entity(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope,
-        SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -100,6 +102,10 @@ fn put_entity(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
             normalize_name(name),
             T0,
         ),
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        T0,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -114,7 +120,7 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> PredicateId {
     let wtxn = db.write_txn().unwrap();
     let id = predicate_intern(
         &wtxn,
-        "test",
+        DeclScope::base("test"),
         name,
         Some(StatementKind::Fact),
         /* object: Value */ 2u8,
@@ -137,6 +143,9 @@ fn fact(subject: EntityId, pred: PredicateId, object: &str, confidence: f32) -> 
         SubjectRef::Entity(subject),
         pred,
         StatementObject::Value(StatementValue::Text(object.into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         confidence,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -331,7 +340,7 @@ proptest! {
         // objects → all current, none superseded).
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for (i, (pi, conf)) in rows.iter().enumerate() {
                 let s = fact(subject, preds[*pi], &format!("o{i}"), *conf);
                 let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();
@@ -385,15 +394,15 @@ proptest! {
 
         let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for (i, conf) in confs.iter().enumerate() {
                 // Distinct subject per row so every Fact stays current.
                 let subj = {
                     let id = EntityId::new();
-                    entity_put(
+                    entity_put_named(
                         &wtxn,
+                        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                         scope,
-                        SessionId::DEFAULT,
                         &Entity::new_active(
                             id,
                             EntityType::PERSON_ID,
@@ -401,6 +410,10 @@ proptest! {
                             normalize_name(&format!("s{i}")),
                             T0,
                         ),
+                        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                        SessionId::DEFAULT,
+                        brain_core::MemoryId::from_raw(1),
+                        T0,
                     )
                     .unwrap();
                     id
@@ -470,7 +483,7 @@ proptest! {
         // n cumulative Facts, all current.
         let mut created: Vec<StatementId> = Vec::with_capacity(n);
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for i in 0..n {
                 let s = fact(subject, pred, &format!("o{i}"), 0.9);
                 created.push(statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap());
@@ -509,7 +522,7 @@ proptest! {
         match mutation {
             MidMutation::Supersede => {
                 let replacement = fact(subject, pred, "REPLACEMENT", 0.9);
-                let wtxn = db.write_txn().unwrap();
+                let wtxn = db.statement_write_txn().unwrap();
                 let rid = statement_supersede(
                     &wtxn,
                     scope,
@@ -524,7 +537,7 @@ proptest! {
                 expected.insert(rid.to_bytes());
             }
             MidMutation::Tombstone => {
-                let wtxn = db.write_txn().unwrap();
+                let wtxn = db.statement_write_txn().unwrap();
                 statement_tombstone(&wtxn, victim, TombstoneReason::UserRequest, T0).unwrap();
                 wtxn.commit().unwrap();
                 // Tombstoned + uncollected → excluded (include_tombstoned=false).
@@ -578,7 +591,7 @@ proptest! {
         let rtype = {
             let wtxn = db.write_txn().unwrap();
             let id = relation_type_intern(
-                &wtxn, "test", "linked", None, None, Cardinality::ManyToMany, false, 1, "", T0,
+                &wtxn, DeclScope::base("test"), "linked", None, None, Cardinality::ManyToMany, false, 1, "", T0,
             )
             .unwrap();
             wtxn.commit().unwrap();
@@ -590,19 +603,23 @@ proptest! {
         {
             let wtxn = db.write_txn().unwrap();
             let a = EntityId::new();
-            entity_put(
+            entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 scope,
-                SessionId::DEFAULT,
                 &Entity::new_active(a, EntityType::PERSON_ID, "anchor".into(), normalize_name("anchor"), T0),
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                T0,
             )
             .unwrap();
             for i in 0..n {
                 let peer = EntityId::new();
-                entity_put(
+                entity_put_named(
                     &wtxn,
+                    &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                     scope,
-                    SessionId::DEFAULT,
                     &Entity::new_active(
                         peer,
                         EntityType::PERSON_ID,
@@ -610,6 +627,10 @@ proptest! {
                         normalize_name(&format!("peer{i}")),
                         T0,
                     ),
+                    Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                    SessionId::DEFAULT,
+                    brain_core::MemoryId::from_raw(1),
+                    T0,
                 )
                 .unwrap();
                 // Outgoing → anchor is `from`; incoming → anchor is `to`.
@@ -617,7 +638,7 @@ proptest! {
                 let r = Relation::new_root(
                     RelationId::new(), rtype, from, to, 0.9, vec![], ExtractorId::from(0), T0, false,
                 );
-                let id = relation_create(&wtxn, scope, SessionId::DEFAULT, &r, T0).unwrap();
+                let id = relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::DEFAULT, &r, T0).unwrap();
                 expected.insert(id.to_bytes());
             }
             wtxn.commit().unwrap();
@@ -652,7 +673,7 @@ proptest! {
         let rtype = {
             let wtxn = db.write_txn().unwrap();
             let id = relation_type_intern(
-                &wtxn, "test", "linked", None, None, Cardinality::ManyToMany, false, 1, "", T0,
+                &wtxn, DeclScope::base("test"), "linked", None, None, Cardinality::ManyToMany, false, 1, "", T0,
             )
             .unwrap();
             wtxn.commit().unwrap();
@@ -664,19 +685,23 @@ proptest! {
         {
             let wtxn = db.write_txn().unwrap();
             let a = EntityId::new();
-            entity_put(
+            entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 scope,
-                SessionId::DEFAULT,
                 &Entity::new_active(a, EntityType::PERSON_ID, "anchor".into(), normalize_name("anchor"), T0),
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                T0,
             )
             .unwrap();
             for i in 0..n {
                 let peer = EntityId::new();
-                entity_put(
+                entity_put_named(
                     &wtxn,
+                    &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                     scope,
-                    SessionId::DEFAULT,
                     &Entity::new_active(
                         peer,
                         EntityType::PERSON_ID,
@@ -684,12 +709,16 @@ proptest! {
                         normalize_name(&format!("peer{i}")),
                         T0,
                     ),
+                    Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+                    SessionId::DEFAULT,
+                    brain_core::MemoryId::from_raw(1),
+                    T0,
                 )
                 .unwrap();
                 let r = Relation::new_root(
                     RelationId::new(), rtype, a, peer, 0.9, vec![], ExtractorId::from(0), T0, false,
                 );
-                created.push(relation_create(&wtxn, scope, SessionId::DEFAULT, &r, T0).unwrap());
+                created.push(relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::DEFAULT, &r, T0).unwrap());
             }
             wtxn.commit().unwrap();
             anchor = a;
@@ -782,7 +811,7 @@ proptest! {
         let mut a_ids: Vec<StatementId> = Vec::with_capacity(na);
         let mut b_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             for i in 0..na {
                 let s = fact(subj_a, pred, &format!("a{i}"), 0.9);
                 a_ids.push(statement_create(&wtxn, sa, SessionId::DEFAULT, &s, T0).unwrap());
@@ -862,7 +891,7 @@ fn deterministic_walk_reaches_past_the_old_1000_ceiling() {
     let total = 1050usize; // strictly past the former 1000-row window.
     let mut expected: BTreeSet<[u8; 16]> = BTreeSet::new();
     {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         for i in 0..total {
             let s = fact(subject, pred, &format!("o{i}"), 0.9);
             let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();

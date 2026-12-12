@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+use brain_core::{validate_namespace_name, NAMESPACE_NAME_MAX_LEN};
+
 use crate::schema::ast::{
     AttrType, AttributeDecl, CardinalityAst, ExtractorDef, ExtractorField, ExtractorKindAst,
     ExtractorTarget, KindDef, LiteralValue, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
@@ -60,6 +62,7 @@ pub enum ValidationErrorCode {
     UnresolvedTypeRef,
     PredicateKindObjectMismatch,
     RelationCardinalitySymmetricInvalid,
+    RelationHierarchyTierTooLow,
     ExtractorMissingRequired,
     ExtractorDuplicateField,
     ExtractorInvalidConfig,
@@ -74,14 +77,9 @@ pub enum ValidationErrorCode {
 // ---------------------------------------------------------------------------
 
 const RESERVED_NAMESPACE: &str = "brain";
-const NAMESPACE_MAX_LEN: usize = 32;
 const ATTRIBUTE_NAME_MAX_LEN: usize = 64;
-/// Upper bound on a declared type name (entity_type / predicate /
-/// relation_type / extractor). These names are interned as redb keys, so
-/// an unbounded name would let a caller write a multi-megabyte key. Set
-/// above the attribute-name cap (64) to leave room for descriptive
-/// compound names while still bounding the key.
-const TYPE_NAME_MAX_LEN: usize = 128;
+/// Maximum number of Unicode code points in a declared schema name.
+pub const SCHEMA_NAME_MAX_LEN: usize = 64;
 const ANY_TYPE_LITERAL: &str = "Any";
 
 // ---------------------------------------------------------------------------
@@ -226,12 +224,11 @@ fn check_namespace(schema: &Schema, errors: &mut ValidationErrors, mode: Validat
         });
         return;
     }
-    if !is_lower_snake_ident(&schema.namespace) || schema.namespace.len() > NAMESPACE_MAX_LEN {
+    if validate_namespace_name(&schema.namespace).is_err() {
         errors.push(ValidationError {
             code: ValidationErrorCode::NamespaceInvalidIdentifier,
             message: format!(
-                "namespace {:?} must match `[a-z][a-z0-9_]*` and be ≤{NAMESPACE_MAX_LEN} chars",
-                schema.namespace
+                "namespace must match `[a-z0-9][a-z0-9_-]*` and be at most {NAMESPACE_NAME_MAX_LEN} bytes"
             ),
             source_span: None,
         });
@@ -341,20 +338,82 @@ fn resolves_to_entity(name: &str, entity_names: &[&str]) -> bool {
     name == ANY_TYPE_LITERAL || entity_names.contains(&name)
 }
 
-/// Bound a declared item's own name: reject empty names and names past
-/// [`TYPE_NAME_MAX_LEN`]. `item_label` is the DSL keyword (`entity_type`,
-/// `predicate`, …) used in the error message.
-fn check_type_name(name: &str, item_label: &str, errors: &mut ValidationErrors) {
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidSchemaName {
+    #[error("must not be empty")]
+    Empty,
+    #[error("must contain at most {SCHEMA_NAME_MAX_LEN} characters")]
+    TooLong,
+    #[error("must not contain ':', whitespace, or control characters")]
+    PredicateSeparator,
+    #[error("must start with a letter or digit")]
+    PredicateStart,
+    #[error("may contain only letters, digits, '_', or '-'")]
+    PredicateCharacter,
+    #[error("must start with [a-z]")]
+    RelationTypeStart,
+    #[error("must match [a-z][a-z0-9_]*")]
+    RelationTypeCharacter,
+}
+
+/// Require a non-empty schema name of at most [`SCHEMA_NAME_MAX_LEN`] Unicode code points.
+pub fn validate_schema_name(name: &str) -> Result<(), InvalidSchemaName> {
     if name.is_empty() {
+        return Err(InvalidSchemaName::Empty);
+    }
+    if name.chars().count() > SCHEMA_NAME_MAX_LEN {
+        return Err(InvalidSchemaName::TooLong);
+    }
+    Ok(())
+}
+
+/// Require a predicate name to start with a Unicode alphanumeric character
+/// and continue with Unicode alphanumerics, underscores, or hyphens.
+pub fn validate_predicate_name(name: &str) -> Result<(), InvalidSchemaName> {
+    validate_schema_name(name)?;
+    for (index, c) in name.chars().enumerate() {
+        if c == ':' || c.is_whitespace() || c.is_control() {
+            return Err(InvalidSchemaName::PredicateSeparator);
+        }
+        if !c.is_alphanumeric() {
+            if index == 0 {
+                return Err(InvalidSchemaName::PredicateStart);
+            }
+            if c != '_' && c != '-' {
+                return Err(InvalidSchemaName::PredicateCharacter);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Require a relation type name to match `[a-z][a-z0-9_]*`.
+pub fn validate_relation_type_name(name: &str) -> Result<(), InvalidSchemaName> {
+    validate_schema_name(name)?;
+    if !name.as_bytes()[0].is_ascii_lowercase() {
+        return Err(InvalidSchemaName::RelationTypeStart);
+    }
+    if !is_lower_snake_ident(name) {
+        return Err(InvalidSchemaName::RelationTypeCharacter);
+    }
+    Ok(())
+}
+
+fn check_type_name(
+    name: &str,
+    item_label: &str,
+    validation: Result<(), InvalidSchemaName>,
+    errors: &mut ValidationErrors,
+) {
+    if let Err(err) = validation {
+        let code = if matches!(err, InvalidSchemaName::TooLong) {
+            ValidationErrorCode::NameTooLong
+        } else {
+            ValidationErrorCode::NameInvalidIdentifier
+        };
         errors.push(ValidationError {
-            code: ValidationErrorCode::NameInvalidIdentifier,
-            message: format!("{item_label} name must not be empty"),
-            source_span: None,
-        });
-    } else if name.len() > TYPE_NAME_MAX_LEN {
-        errors.push(ValidationError {
-            code: ValidationErrorCode::NameTooLong,
-            message: format!("{item_label} name {name:?} exceeds {TYPE_NAME_MAX_LEN} bytes"),
+            code,
+            message: format!("{item_label} name {name:?} {err}"),
             source_span: None,
         });
     }
@@ -368,7 +427,12 @@ fn check_entity_attributes(
     entity: &crate::schema::ast::EntityTypeDef,
     errors: &mut ValidationErrors,
 ) {
-    check_type_name(&entity.name, "entity_type", errors);
+    check_type_name(
+        &entity.name,
+        "entity_type",
+        validate_schema_name(&entity.name),
+        errors,
+    );
     for attr in &entity.attributes {
         check_attribute_decl(attr, &entity.name, errors);
     }
@@ -445,7 +509,12 @@ fn default_matches_attr_type(default: &LiteralValue, attr: &AttrType) -> bool {
 // ---------------------------------------------------------------------------
 
 fn check_predicate(pred: &PredicateDef, entity_names: &[&str], errors: &mut ValidationErrors) {
-    check_type_name(&pred.name, "predicate", errors);
+    check_type_name(
+        &pred.name,
+        "predicate",
+        validate_predicate_name(&pred.name),
+        errors,
+    );
 
     // Type ref resolution for Entity<...>.
     if let ObjectTypeDecl::Entity { entity_type } = &pred.object {
@@ -552,7 +621,12 @@ fn check_kind(k: &KindDef, errors: &mut ValidationErrors) {
 // ---------------------------------------------------------------------------
 
 fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut ValidationErrors) {
-    check_type_name(&rel.name, "relation_type", errors);
+    check_type_name(
+        &rel.name,
+        "relation_type",
+        validate_relation_type_name(&rel.name),
+        errors,
+    );
 
     if !resolves_to_entity(&rel.from_type, entity_names) {
         errors.push(ValidationError {
@@ -589,6 +663,23 @@ fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut Val
             source_span: None,
         });
     }
+    // A hierarchy edge changes how truth resolves for the whole namespace, so
+    // the declaration must come from a tier that is allowed to: `asserted` or
+    // `curated`. An end user's observation that "Berlin is in France" must not
+    // be able to alter contradiction semantics for every space in the tenant.
+    if let Some(tier) = rel.hierarchy {
+        if !tier.admits_hierarchy() {
+            errors.push(ValidationError {
+                code: ValidationErrorCode::RelationHierarchyTierTooLow,
+                message: format!(
+                    "relation_type {:?}: `hierarchy` requires tier asserted or curated, not {}",
+                    rel.name,
+                    tier.as_str()
+                ),
+                source_span: None,
+            });
+        }
+    }
     for prop in &rel.properties {
         check_attribute_decl(prop, &rel.name, errors);
     }
@@ -604,7 +695,12 @@ fn check_extractor(
     relation_names: &[&str],
     errors: &mut ValidationErrors,
 ) {
-    check_type_name(&ext.name, "extractor", errors);
+    check_type_name(
+        &ext.name,
+        "extractor",
+        validate_schema_name(&ext.name),
+        errors,
+    );
 
     // Target ref resolution.
     match &ext.target {
@@ -866,10 +962,11 @@ mod tests {
         let mut s = base_schema();
         s.items.push(SchemaItem::Predicate(PredicateDef {
             subject: None,
-            name: "p".repeat(TYPE_NAME_MAX_LEN + 1),
+            name: "p".repeat(SCHEMA_NAME_MAX_LEN + 1),
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -888,6 +985,7 @@ mod tests {
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -906,6 +1004,7 @@ mod tests {
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -955,6 +1054,7 @@ mod tests {
             kind: StatementKindAst::Preference,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -977,6 +1077,7 @@ mod tests {
                 kind: StatementKindAst::Fact,
                 object: ObjectTypeDecl::Any,
                 stateful: None,
+                volatile: false,
                 description: None,
                 retention: None,
             }));

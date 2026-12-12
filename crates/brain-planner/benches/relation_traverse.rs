@@ -1,13 +1,11 @@
-//! Performance gate for the unified edge layer.
+//! Performance measurements for the unified edge layer.
 //!
 //! Validates that collapsing the substrate `edges_out`/`edges_in`
 //! tables and the typed-relation `relations`/`by_from`/`by_to` tables
-//! into one `EDGES_TABLE` + sidecar did not regress the
-//! `RELATION_TRAVERSE` latency below targets:
-//!
-//! - depth=1 : p50 ≤ 5  ms
-//! - depth=2 : p50 ≤ 15 ms
-//! - depth=3 : p50 ≤ 30 ms
+//! into one `EDGES_TABLE` + sidecar. The benchmark reports p50 measurements
+//! and leaves regression detection to Criterion's machine-local baselines;
+//! an absolute latency gate would describe the benchmark machine rather than
+//! the implementation.
 //!
 //! Also validates that the no-schema memory-anchored walk
 //! (`walk_memory_edges`, exercised when no typed relations are
@@ -21,20 +19,23 @@
 //!
 //! Run: `cargo bench -p brain-planner --bench relation_traverse`.
 
+use brain_metadata::DeclScope;
 use std::time::{Duration, Instant};
 
 use brain_core::{
     EdgeKind, EdgeKindRef, EntityId, ExtractorId, MemoryId, NodeRef, RelationId, RelationTypeId,
 };
-use brain_core::{Entity, EntityType, Relation};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_core::{EntityType, Relation};
+use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::relation::ops::relation_create;
 use brain_metadata::relation::traversal::{traverse, TraversalConfig, TraversalDirection};
 use brain_metadata::tables::edge::{
     derived_by, link, origin, walk_outgoing, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE,
     EDGES_TABLE,
 };
+use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::MetadataDb;
+use brain_metadata::RelationAttribution;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use tempfile::TempDir;
 
@@ -46,12 +47,6 @@ const N_ENTITIES: usize = 1000;
 const N_TYPED_RELATIONS: usize = 5000;
 const N_MEMORIES: usize = 1000;
 const N_SUBSTRATE_EDGES: usize = 5000;
-
-// p50 targets in milliseconds.
-const P50_TARGET_MS_D1: f64 = 5.0;
-const P50_TARGET_MS_D2: f64 = 15.0;
-const P50_TARGET_MS_D3: f64 = 30.0;
-const P50_TARGET_MS_SUBSTRATE: f64 = 5.0; // Substrate walk should match depth=1 target.
 
 const T0: u64 = 1_700_000_000_000_000_000;
 
@@ -68,12 +63,16 @@ struct EntityFixture {
 
 fn build_entity_fixture() -> EntityFixture {
     let dir = TempDir::new().expect("tempdir");
-    let db = MetadataDb::open(dir.path().join("md.redb")).expect("open db");
+    let db = MetadataDb::open(dir.path().join("md.redb"))
+        .expect("open db")
+        .with_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
 
     // Use the seeded `brain:related_to` plus two ad-hoc types.
     let related_to: RelationTypeId = {
         let rtxn = db.read_txn().expect("read_txn");
-        brain_metadata::relation_type_lookup_by_qname(&rtxn, "brain", "related_to")
+        brain_metadata::relation_type_lookup_by_qname(&rtxn, DeclScope::base("brain"), "related_to")
             .expect("lookup")
             .expect("seeded")
             .id
@@ -84,8 +83,10 @@ fn build_entity_fixture() -> EntityFixture {
     use brain_metadata::relation::types::relation_type_intern_or_get;
     let (rt_b, rt_c) = {
         let wtxn = db.write_txn().expect("write_txn");
-        let b = relation_type_intern_or_get(&wtxn, "brain", "follows", 0, T0).expect("intern_b");
-        let c = relation_type_intern_or_get(&wtxn, "brain", "cites", 0, T0).expect("intern_c");
+        let b = relation_type_intern_or_get(&wtxn, DeclScope::base("brain"), "follows", 0, T0)
+            .expect("intern_b");
+        let c = relation_type_intern_or_get(&wtxn, DeclScope::base("brain"), "cites", 0, T0)
+            .expect("intern_c");
         wtxn.commit().expect("commit");
         (b, c)
     };
@@ -98,14 +99,21 @@ fn build_entity_fixture() -> EntityFixture {
         for i in 0..N_ENTITIES {
             let id = EntityId::new();
             let name = format!("e_{i}");
-            let e = Entity::new_active(
+            entity_put(
+                &wtxn,
+                db.entity_keys().expect("fixture keys"),
+                __ts(),
                 id,
                 EntityType::PERSON_ID,
-                name.clone(),
-                normalize_name(&name),
-                T0,
-            );
-            entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).expect("entity_put");
+                &MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    brain_core::SessionId::DEFAULT,
+                    MemoryId::from(0u128),
+                    T0,
+                    &name,
+                ),
+            )
+            .expect("entity_put");
             entities.push(id);
         }
         wtxn.commit().expect("commit");
@@ -144,7 +152,14 @@ fn build_entity_fixture() -> EntityFixture {
             // Cardinality conflicts silently auto-supersede or error;
             // both are fine for the bench fixture (we just want
             // realistic row counts).
-            let _ = relation_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &r, T0);
+            let _ = relation_create(
+                &wtxn,
+                __ts(),
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &r,
+                T0,
+            );
         }
         wtxn.commit().expect("commit");
     }
@@ -221,8 +236,8 @@ fn build_memory_fixture() -> MemoryFixture {
 }
 
 // ---------------------------------------------------------------------------
-// p50 helpers — direct timing so we can assert against the latency target
-// even when criterion is invoked without the statistical-summary mode.
+// p50 helpers — direct timing so the measured values are visible even when
+// Criterion's statistical summary is not being inspected.
 // ---------------------------------------------------------------------------
 
 fn measure_p50<F: FnMut()>(mut f: F, samples: usize) -> Duration {
@@ -241,7 +256,7 @@ fn measure_p50<F: FnMut()>(mut f: F, samples: usize) -> Duration {
 }
 
 // ---------------------------------------------------------------------------
-// Benches + perf-gate assertions.
+// Benches and direct measurements.
 // ---------------------------------------------------------------------------
 
 fn bench_relation_traverse_depths(c: &mut Criterion) {
@@ -269,7 +284,6 @@ fn bench_relation_traverse_depths(c: &mut Criterion) {
         current_only: true,
     };
 
-    // Depth-1 perf gate.
     let p50_d1 = measure_p50(
         || {
             let rtxn = fx.db.read_txn().expect("read_txn");
@@ -322,40 +336,9 @@ fn bench_relation_traverse_depths(c: &mut Criterion) {
     );
 
     eprintln!("RELATION_TRAVERSE p50 actuals:");
-    eprintln!(
-        "  depth=1 : {:.3} ms (target ≤ {:.1} ms)",
-        duration_ms(p50_d1),
-        P50_TARGET_MS_D1
-    );
-    eprintln!(
-        "  depth=2 : {:.3} ms (target ≤ {:.1} ms)",
-        duration_ms(p50_d2),
-        P50_TARGET_MS_D2
-    );
-    eprintln!(
-        "  depth=3 : {:.3} ms (target ≤ {:.1} ms)",
-        duration_ms(p50_d3),
-        P50_TARGET_MS_D3
-    );
-
-    assert!(
-        duration_ms(p50_d1) <= P50_TARGET_MS_D1,
-        "depth=1 p50 {:.3} ms exceeds target {} ms",
-        duration_ms(p50_d1),
-        P50_TARGET_MS_D1,
-    );
-    assert!(
-        duration_ms(p50_d2) <= P50_TARGET_MS_D2,
-        "depth=2 p50 {:.3} ms exceeds target {} ms",
-        duration_ms(p50_d2),
-        P50_TARGET_MS_D2,
-    );
-    assert!(
-        duration_ms(p50_d3) <= P50_TARGET_MS_D3,
-        "depth=3 p50 {:.3} ms exceeds target {} ms",
-        duration_ms(p50_d3),
-        P50_TARGET_MS_D3,
-    );
+    eprintln!("  depth=1 : {:.3} ms", duration_ms(p50_d1));
+    eprintln!("  depth=2 : {:.3} ms", duration_ms(p50_d2));
+    eprintln!("  depth=3 : {:.3} ms", duration_ms(p50_d3));
 
     // Also feed criterion for the standard statistical summary so a
     // future operator can graph the trend.
@@ -410,9 +393,8 @@ fn bench_relation_traverse_depths(c: &mut Criterion) {
 }
 
 /// Memory-anchor walk on a memory-only fixture (no typed relations
-/// declared). Verifies that `walk_memory_edges` (now backed
-/// by the unified `EDGES_TABLE`) hasn't regressed against the depth=1
-/// target.
+/// declared). Reports the latency of `walk_memory_edges` (now backed by the
+/// unified `EDGES_TABLE`).
 fn bench_substrate_walk(c: &mut Criterion) {
     let fx = build_memory_fixture();
     let mut idx = 0usize;
@@ -427,17 +409,7 @@ fn bench_substrate_walk(c: &mut Criterion) {
         128,
     );
 
-    eprintln!(
-        "SUBSTRATE walk_outgoing p50 actual: {:.3} ms (target ≤ {:.1} ms)",
-        duration_ms(p50),
-        P50_TARGET_MS_SUBSTRATE,
-    );
-    assert!(
-        duration_ms(p50) <= P50_TARGET_MS_SUBSTRATE,
-        "substrate walk p50 {:.3} ms exceeds target {} ms",
-        duration_ms(p50),
-        P50_TARGET_MS_SUBSTRATE,
-    );
+    eprintln!("SUBSTRATE walk_outgoing p50: {:.3} ms", duration_ms(p50),);
 
     let mut idx_c = 0usize;
     c.bench_function("substrate_walk_outgoing", |b| {

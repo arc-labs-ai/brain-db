@@ -10,35 +10,38 @@ Removes orphaned edges — edges whose source or target memory no longer exists.
 
 ### 1.1 The problem
 
-When a memory is reclaimed (after FORGET + grace), its edges in `edges_out` and `edges_in` are deleted. But edges from other memories that pointed to it (in `edges_in`) and edges from it to others (in `edges_out`) — wait, let me re-read.
+Edges are stored in both directions, in `EDGES_TABLE` and `EDGES_REVERSE_TABLE`. Slot reclamation deletes only the rows **keyed at** the reclaimed memory:
 
-Actually, edges are stored bidirectionally. When memory M is reclaimed:
-- Entries in `edges_out[M, *, *]` are deleted (M's outgoing edges).
-- Entries in `edges_in[M, *, *]` are deleted (M's incoming edges).
+- `EDGES_OUT` where `source = M` — M's outgoing edges.
+- `EDGES_IN` where `target = M` — M's incoming edges.
 
-But the *paired* entries (where M is mentioned but isn't the indexing key) need separate cleanup:
-- `edges_in[X, kind, M]` — X had an incoming edge from M; not deleted by M's reclamation.
-- `edges_out[X, kind, M]` — X had an outgoing edge to M; not deleted by M's reclamation.
+The paired entries, where M appears but is not the indexing key, survive:
 
-These dangling references are what the edge scrub worker handles.
+- `EDGES_OUT[X, kind, M]` — X alive, target M gone.
+- `EDGES_IN[X, kind, M]` — X alive, source M gone.
+
+Those dangling rows are what the edge scrub worker removes. When it finds one, it removes the mirror in the other direction in the same write transaction.
 
 ### 1.2 The cycle
 
-Every 30 minutes:
+Every 30 minutes (`[workers] edge_scrub_interval_sec`):
 
-1. Iterate `edges_out` (and `edges_in`) in batches.
-2. For each edge, check both endpoints exist (in the `memories` table).
-3. If an endpoint doesn't exist, the edge is orphaned — delete it.
+1. Walk the tables, checking each row's source and target against `MEMORIES_TABLE`.
+2. If either endpoint is gone, delete the row and its mirror in the same write transaction.
+
+The two tables are walked differently, and the asymmetry is deliberate: `EDGES_OUT` is **cursor-driven across cycles**, resuming where the last cycle stopped, while `EDGES_IN` gets a full pass every cycle. Once slot reclamation has done its job `EDGES_IN` is the smaller of the two, so a second cursor would buy little. The cursor is in-process and lost on restart, which is harmless — deleting an already-deleted row is a no-op.
+
+A cycle is bounded by `batch_size` (5 000) and `max_runtime` (5 s), both code defaults.
 
 ### 1.3 Cost
 
-For 8M edges total: each cycle iterates a batch (~10K edges), checks 20K memory IDs (one per endpoint). ~100 ms of work per cycle.
+Per row the work is up to two `MEMORIES_TABLE` point lookups. A cycle's cost is bounded by `batch_size` and `max_runtime`; a full pass over `EDGES_OUT` takes as many cycles as the table needs at 5 000 rows each, while `EDGES_IN` is fully covered every cycle.
 
-A full pass through all edges takes ~3 hours (if running every 30 min with 10K-batch).
+No figure has been measured.
 
 ### 1.4 Optimization
 
-The reclamation worker could pre-compute which edges to scrub when it reclaims a memory. This would make scrub more efficient. Not currently implemented; the periodic full-scan is simpler.
+Pre-computing the scrub set at reclamation time — the reclaim worker recording which paired rows it orphaned — would remove the scan entirely. It is a design goal, not shipped; the periodic walk is smaller and needs no extra state.
 
 ---
 
@@ -48,166 +51,139 @@ Verifies and corrects denormalized counters.
 
 ### 2.1 The problem
 
-Brain has denormalized counts in some places:
+Brain denormalizes `MemoryMetadata.edges_out_count` and `edges_in_count` — a memory's edge counts, maintained by the mutations that create and delete edges. Bugs or partial recoveries could let them drift from the edge tables.
 
-- `MemoryMetadata.edges_out_count`, `edges_in_count` — per-memory edge counts.
-- `ContextMetadata.memory_count` — per-context memory count.
-- Per-shard total counts (in cluster metadata).
-
-These are updated by mutations. Bugs or partial recoveries might cause drift.
+**That pair is all this worker reconciles.** `SessionMetadata.memory_count`, space-level counters and per-shard totals are not touched: there is no sessions table, no space admin op and no cluster layer for them to be reconciled against. Extending the worker to them is a design goal, not shipped.
 
 ### 2.2 The cycle
 
-Daily (configurable):
+Hourly (`[workers] counter_reconciliation_interval_sec`, default 3 600):
 
-1. For a sample of memories, recompute edges_out_count and edges_in_count from the edge tables.
-2. Compare to stored count; correct if different.
-3. Same for context counts.
-4. Same for shard-wide totals.
+1. Walk `MEMORIES_TABLE` above an in-process cursor.
+2. For each row, recompute `edges_out_count` and `edges_in_count` from the edge tables.
+3. Compare against the stored counts and correct any that differ.
 
-The worker doesn't iterate all memories — that would be expensive. Instead it samples (e.g., 1000 memories per day) and corrects discrepancies.
+**This is a cursor walk, not a sample.** There is no sampling and no random selection: the cursor advances each cycle and wraps at the end of the table, so the whole table is covered eventually and in key order.
+
+The cycle is bounded by `batch_size` and `max_runtime` (30 s). `batch_size` for this worker **defaults to 1**, so a default deployment checks one memory per hour — the walk is deliberately a trickle, because drift is expected to be absent and the check exists to catch a bug rather than to keep a hot counter honest. An operator who wants real coverage raises the cadence; the batch size is a code default with no key.
 
 ### 2.3 The drift detection
 
-If discrepancies are common (more than ~0.1% of samples), the worker logs an alert. This indicates a likely bug worth investigating.
+A corrected row is a fixed bug symptom, not a routine event: in normal operation the drift rate is zero. There is no percentage threshold and no alert — the signal is `brain_worker_processed_total{worker="counter_reconcile"}` rising at all, together with the worker's trace output.
 
-In normal operation, drifts should be very rare (zero or near-zero).
+Any nonzero rate is worth investigating.
 
 ### 2.4 The cost
 
-Per sampled memory: ~100 µs for the recount. 1000 memories per day: 100 ms total. Negligible.
+Per memory the work is two edge-table scans. At the default batch of one row per hour the cost is immaterial; `max_runtime` (30 s) bounds the cycle whatever the batch size. No figure has been measured.
 
 ---
 
-## 3. Statistics Update Worker
+## 3. Embedder Cache Eviction
 
-Refreshes the per-shard statistics that operators monitor.
+Age-prunes the embedder's cue cache (recall queries with cached embeddings).
 
-### 3.1 The stats
+**The worker is a no-op in every deployment today.** Read §3.4 before relying on anything here.
 
-Per shard:
+### 3.1 The cache
 
-- `memory_count` — total active memories.
-- `tombstone_count` — tombstoned memories.
-- `tombstone_ratio` — tombstones / (active + tombstoned).
-- `arena_used_bytes` — arena slots in use.
-- `arena_capacity_bytes` — arena slots total.
-- `wal_size_bytes` — current WAL on-disk size.
-- `metadata_size_bytes` — metadata redb file size.
-- `oldest_memory_age` — age of the oldest memory.
-- `newest_memory_age` — age of the newest.
+The cue cache (described in [07.03 Caching](../07_embedding/03_caching.md)) maps `(text, model_fp) → vector`. It is an LRU on `brain_embed::CachingDispatcher`, bounded by entry count: `[embedder] cache_size`, 10 000 in `config/dev.toml`, validated ≥ 1 at boot.
 
-These are exposed via metrics and `ADMIN_STATS`.
+### 3.2 What the worker adds
 
-### 3.2 The cycle
+The LRU already evicts by size on each access. This worker is the **age**-based prune on top of it: entries older than `DEFAULT_CACHE_MAX_AGE` (7 days) are removed whether or not the cache is near its size bound, so a long-lived entry nobody uses does not hold a slot.
 
-Every 5 minutes:
+### 3.3 The cycle
 
-1. Query each table for counts.
-2. Read filesystem for file sizes.
-3. Update the in-memory stats cache.
+Every 60 seconds (`[workers] embedder_cache_eviction_interval_sec`) — not hourly:
 
-The cache is what `ADMIN_STATS` reads. Without the cache, every stats request would do these queries — expensive.
+1. Call `prune_older_than(max_age)` on the injected `CacheEvictionSource`.
+2. Report the number of entries pruned.
 
-### 3.3 The cost
+### 3.4 The source is disabled
 
-Per cycle: ~50 ms of metadata queries plus ~5 ms of filesystem stat calls.
+The worker is wired to `DisabledCacheEvictionSource`, whose `prune_older_than` returns `Disabled`. **Nothing is pruned, on any deployment.**
 
-For latency-critical stats, the cache may be stale by up to 5 minutes. For monitoring purposes, that's fine.
+Two things are missing, and both are outside this worker: `brain_embed`'s `CachingDispatcher` exposes no `prune_older_than`, and `OpsContext.executor.embedder` is an `Arc<dyn Dispatcher>` with no way to reach the cache through the trait. Until both land, the worker ticks every minute and returns zero.
+
+The consequence is bounded rather than alarming: the LRU's size bound still holds, so the cache cannot grow without limit — it simply keeps stale entries that the age prune would have dropped. A real eviction source is a design goal, not shipped.
+
+This is the same pluggable-seam shape as the WAL-retention and snapshot workers, both of which *do* have a live source injected.
 
 ---
 
-## 4. Embedder Cache Eviction
+## 4. There is no cluster worker
 
-Manages the embedder's cue cache (recall queries with cached embeddings).
+Brain is a single-node server. Clustering, replication and failover are **not shipped and not planned** — see [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md).
 
-### 4.1 The cache
-
-The cue cache (described in [04.05 Caching](../07_embedding/03_caching.md)) maps `(text, model_fp) → vector`. It's an LRU cache, default size 10K entries.
-
-### 4.2 The eviction worker
-
-LRU is automatic on each access. But:
-
-- Stale entries (very old) might consume memory without being useful.
-- The worker periodically prunes entries older than 7 days.
-
-### 4.3 The cycle
-
-Hourly:
-
-1. Iterate the cache.
-2. Remove entries with `last_used > 7 days ago`.
-
-Cost: trivial.
+There is therefore no heartbeat worker, no node-failure detector, no rebalancer and no cluster-wide stats collector, and no `WorkerKind` variant reserved for one. Every one of the 32 workers is per-shard.
 
 ---
 
-## 5. Cluster Health Worker (Future)
+## 5. Snapshot Worker
 
-For distributed deployments, a worker that monitors cluster health.
+**On by default, hourly.** An hourly snapshot bounds the WAL replay the next restart has to do, which is why it is not opt-in.
 
-Not currently implemented.
+### 5.1 The cycle
 
-### 5.1 What it would do
+Every hour (`[workers] snapshot_interval_sec`, default 3 600):
 
-- Check shard liveness (heartbeat).
-- Detect failed nodes.
-- Trigger rebalancing if needed.
-- Report cluster-wide stats.
+1. Take a snapshot through the injected `SnapshotSource`.
+2. Apply the retention policy, deleting older snapshots but never dropping below `MIN_SNAPSHOTS_KEPT = 1`.
 
-Deployments are single-node today; cluster health is N/A. Tracked for a future major version.
+A shard whose HNSW is empty is skipped, so an idle shard does not write redundant `CHECKPOINT` records every hour.
 
----
+### 5.2 What a snapshot contains
 
-## 6. Snapshot Worker (Optional)
+Partial, and the gap matters for restore expectations: `ShardSnapshotSource` persists **the memory HNSW graph** (`SharedHnsw::save_snapshot`), which is what gives a fast index cold-start. Full-shard orchestration — the arena plus metadata-redb plus WAL-tail reflink bundle, its `manifest.json`, and the checkpoint-then-copy sequencing — is **not wired**. A snapshot is an index accelerator, not a backup.
 
-If automated periodic snapshots are configured, a worker that triggers them.
+Deployments that want real backups use external tooling against the data directory. That remains the recommendation.
 
-### 6.1 The cycle
+### 5.3 Configuration
 
-Every N hours (configurable; e.g., every 6 hours):
-
-1. Trigger a checkpoint.
-2. Trigger a snapshot creation (writes the current state to disk).
-3. Apply retention policy (delete old snapshots).
-
-### 6.2 Configuration
+One key, and it sets the cadence:
 
 ```toml
-[workers.snapshot]
-enabled = false                # Off by default
-interval = "6h"
-retention_count = 7            # Keep last 7 snapshots
-retention_max_age = "30d"
+[workers]
+snapshot_interval_sec = 3600
 ```
 
-Snapshots are heavyweight; many deployments prefer external backup tooling. Brain's built-in snapshot worker is a convenience.
+There is **no `[workers.snapshot]` section** — no `enabled`, no `retention_count`, no `retention_max_age`. Writing one fails boot under `deny_unknown_fields`. The retention policy and `MIN_SNAPSHOTS_KEPT` are code defaults.
+
+An operator who wants snapshots off pauses the worker: `POST /v1/workers/snapshot/stop`. On-demand snapshots and restore are admin routes — `POST /v1/snapshots`, `GET /v1/snapshots`, `POST /v1/snapshots/{id}/restore`, `DELETE /v1/snapshots/{id}` — and are independent of this worker.
 
 ---
 
-## 7. The "all workers" list
+## 6. The "all workers" list
 
-A complete list of workers Brain ships today:
+Twelve of the 32 `WorkerKind` variants belong to the **substrate maintenance** family. The other twenty are in [`00_purpose.md`](00_purpose.md) and [`06_typed_graph_workers.md`](06_typed_graph_workers.md).
 
-1. Decay (`workers.decay`).
-2. Access boost (`workers.access_boost`).
-3. Consolidation (`workers.consolidation`).
-4. index maintenance (`workers.hnsw_maintenance`).
-5. Idempotency cleanup (`workers.idempotency_cleanup`).
-6. Slot reclamation (`workers.slot_reclamation`).
-7. WAL retention (`workers.wal_retention`).
-8. Edge scrub (`workers.edge_scrub`).
-9. Counter reconciliation (`workers.counter_reconciliation`).
-10. Statistics update (`workers.statistics_update`).
-11. Embedder cache eviction (`workers.embedder_cache_eviction`).
-12. (Optional) Snapshot (`workers.snapshot`).
+Each row's key is the one `[workers]` cadence key that governs it. There is no `[workers.<name>]` section for any of them, and no `enabled` key for any of them:
 
-All run per-shard; no global-cluster workers exist today.
+| Worker | Registry name | Cadence key | Default |
+|---|---|---|---|
+| Decay | `decay` | `decay_interval_sec` | 3 600 |
+| Access boost | `access_boost` | **none** | 10 s, a property of the build |
+| Consolidation | `consolidation` | `consolidation_interval_sec` | 300 |
+| HNSW maintenance | `hnsw_maintenance` | `hnsw_maintenance_interval_sec` | 300 |
+| Space graph warming | `space_graph_warm` | `space_graph_warm_interval_sec` | 30 |
+| Idempotency cleanup | `idempotency_cleanup` | `idempotency_cleanup_interval_sec` | 3 600 |
+| Slot reclamation | `slot_reclamation` | `slot_reclamation_interval_sec` | 600 |
+| WAL retention | `wal_retention` | `wal_retention_interval_sec` | 60 |
+| Edge scrub | `edge_scrub` | `edge_scrub_interval_sec` | 1 800 |
+| Counter reconciliation | `counter_reconcile` | `counter_reconciliation_interval_sec` | 3 600 |
+| Embedder cache eviction | `embedder_cache_evict` | `embedder_cache_eviction_interval_sec` | 60 |
+| Snapshot | `snapshot` | `snapshot_interval_sec` | 3 600 |
+
+Eleven of the twelve workers have cadence keys. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`. The keys for `counter_reconcile` and `embedder_cache_evict` are `counter_reconciliation_interval_sec` and `embedder_cache_eviction_interval_sec`, respectively.
+
+All run per-shard. No server-global or cluster worker exists (§4).
+
+In a default deployment, consolidation has no summarizer backend, embedder cache eviction uses a disabled source (§3.4), and the recall branches of HNSW maintenance lack recall estimates.
 
 ---
 
-## 8. The "should you add a worker?" question
+## 7. The "should you add a worker?" question
 
 When considering a new worker, ask:
 

@@ -1,64 +1,39 @@
-//! End-to-end wire test for namespace-wide RECALL (Phase C: cross-shard
-//! fan-out + global merge).
+//! Native TCP RECALL is scoped to one effective space, including in transactions.
 //!
-//! A namespace's spaces are spread across shards. A namespace-wide RECALL
-//! (`scope = Namespace`) must therefore fan out to EVERY shard, gather each
-//! shard's raw candidate pool, merge them, and shape once — returning the
-//! caller's memories across ALL its spaces (even those living on other shards)
-//! and NEVER another tenant's. This drives that path through the real server:
-//! two shards, two `acme` spaces deliberately placed on different shards, plus
-//! a `globex` tenant that must never surface.
-//!
-//! The default (`scope = Space`) recall is unchanged — it stays pinned to the
-//! calling key's own space and is served by a single shard.
+//! Each key's space is created before it is written to, as every memory
+//! operation requires. The tenants share one shard on real key material, so
+//! the isolation asserted is the logical (namespace, space) scope.
 
 #![cfg(target_os = "linux")]
 
+use std::net::SocketAddr;
+
+use brain_metadata::api_keys::bits;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthOkPayload, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{
-    EncodeRequest, RecallRequest, RecallScopeWire, RequestBody,
+    EncodeRequest, RecallRequest, RecallScopeWire, RequestBody, SpaceCreateRequest,
+    TxnAbortRequest, TxnBeginRequest,
 };
-use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::Frame;
+use brain_protocol::envelope::response::{ErrorCodeWire, ErrorResponse, ResponseBody};
+use brain_protocol::{ActAs, Frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
+use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Wire helpers
@@ -91,7 +66,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
@@ -99,22 +74,60 @@ async fn round_trip(
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, None),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
+    assert_eq!(resp.header.stream_id_u32(), stream_id);
+    assert_ne!(
+        resp.header.flags_u8() & FLAG_EOS,
+        0,
+        "expected a terminal response"
+    );
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
 }
 
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code
+                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
+}
+
 async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload {
     let hello = HelloPayload {
-        client_id: "ns-wide-recall-tester".into(),
+        client_id: "space-recall-tester".into(),
         supported_versions: vec![brain_protocol::VERSION],
         capabilities: HelloCapabilities {
             streaming: true,
@@ -160,11 +173,28 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
     AuthOkPayload::decode(&auth_ok.payload).expect("decode AuthOk")
 }
 
+/// Create the space this connection's key is bound to.
+async fn create_space(client: &mut TcpStream, stream_id: u32) {
+    let response = round_trip(
+        client,
+        stream_id,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
+}
+
 async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -194,35 +224,39 @@ fn recall_request(cue: &str, scope: RecallScopeWire) -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
-/// Re-issue RECALL until `done(&frame)` holds or a deadline passes. The lexical
-/// lane is populated by the async text-indexer on a commit cadence — and under a
-/// namespace-wide fan-out each shard indexes independently — so a recall fired
-/// immediately after ENCODE can race indexing on some shards. Polling until the
-/// expected cross-shard result is present (not merely non-empty) makes the test
-/// robust to per-shard indexing lag. Each attempt mints a fresh request_id so
-/// RECALL idempotency never pins an early partial result.
-async fn recall_until<F>(
+async fn seed(addr: SocketAddr, token: &[u8], text: &str) -> (TcpStream, AuthOkPayload, u128) {
+    let mut client = TcpStream::connect(addr).await.expect("connect");
+    let auth = handshake_authok(&mut client, token).await;
+    create_space(&mut client, 99).await;
+    let memory_id = encode(&mut client, 1, text).await;
+    (client, auth, memory_id)
+}
+
+/// Retry while the asynchronous lexical index catches up with the encode ACK.
+async fn assert_scoped_recall(
     client: &mut TcpStream,
-    stream_id: u32,
-    cue: &str,
-    scope: RecallScopeWire,
-    done: F,
-) -> brain_protocol::RecallResponseFrame
-where
-    F: Fn(&brain_protocol::RecallResponseFrame) -> bool,
-{
+    mut stream_id: u32,
+    auth: &AuthOkPayload,
+    expected_id: u128,
+    expected_text: &str,
+) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let (opcode, body) = round_trip(
             client,
             stream_id,
-            RequestBody::Recall(recall_request(cue, scope)),
+            RequestBody::Recall(recall_request(CUE, RecallScopeWire::Space)),
         )
         .await;
         assert_eq!(
@@ -233,212 +267,134 @@ where
         let ResponseBody::Recall(frame) = body else {
             panic!("expected RecallResp");
         };
-        if done(&frame) || std::time::Instant::now() >= deadline {
-            return frame;
+
+        assert!(
+            frame
+                .memories
+                .iter()
+                .all(|item| item.memory_id == expected_id
+                    && item.space_id == auth.space_id
+                    && item.text == expected_text),
+            "recall exposed a row outside the authenticated space: {:?}",
+            frame.memories,
+        );
+        if !frame.memories.is_empty() {
+            assert_eq!(frame.memories.len(), 1);
+            return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected the owned memory"
+        );
+        stream_id += 2;
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 }
 
-fn has_text(frame: &brain_protocol::RecallResponseFrame, needle: &str) -> bool {
-    frame.memories.iter().any(|m| m.text.contains(needle))
+async fn assert_wide_recall_refused(
+    client: &mut TcpStream,
+    stream_id: u32,
+    txn_id: Option<[u8; 16]>,
+) {
+    let mut req = recall_request(CUE, RecallScopeWire::Namespace);
+    req.txn_id = txn_id;
+    let error = recall_error(client, stream_id, req).await;
+    assert_eq!(error.code, ErrorCodeWire::InvalidArgument as u16);
+    assert_eq!(error.message, "recall requires exactly one space");
 }
 
-/// Find two space ids that hash to DIFFERENT shards under `n_shards`, so an
-/// `acme` namespace genuinely straddles shards and the fan-out is exercised.
-fn two_spaces_on_distinct_shards(n_shards: u16) -> ([u8; 16], [u8; 16]) {
-    let first = *uuid::Uuid::now_v7().as_bytes();
-    let first_shard = routing::hash_space_to_shard(brain_core::SpaceId::from(first), n_shards);
-    loop {
-        let candidate = *uuid::Uuid::now_v7().as_bytes();
-        let shard = routing::hash_space_to_shard(brain_core::SpaceId::from(candidate), n_shards);
-        if shard != first_shard {
-            return (first, candidate);
-        }
-    }
+async fn recall_error(client: &mut TcpStream, stream_id: u32, req: RecallRequest) -> ErrorResponse {
+    let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(error) = body else {
+        panic!("expected Error, got {body:?}");
+    };
+    error
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+const CUE: &str = "quarterly vault phrase";
 
-/// Namespace-wide RECALL returns a tenant's memories across ALL its spaces —
-/// including spaces on other shards — and never another tenant's, while the
-/// default space-scoped RECALL stays pinned to the calling key's own space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn namespace_wide_recall_spans_shards_never_crosses_namespace() {
-    let server = start(2).await; // two shards → an acme space per shard
+async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
+    support_harness::install_multi_namespace_bounds();
+    let data_dir = TempDir::new().expect("data dir");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let addr = server.data_plane_addr;
+    let foreign_namespace = "globex";
 
-    let (space_a1, space_a2) = two_spaces_on_distinct_shards(2);
-    let space_b = *uuid::Uuid::now_v7().as_bytes();
+    let new_space = || *uuid::Uuid::now_v7().as_bytes();
+    let own_space = new_space();
+    let acme_key = server.mint_with_may_act(
+        "acme",
+        own_space,
+        bits::FULL | bits::ACT_AS,
+        vec!["acme".into()],
+    );
+    let sibling_key = server.mint("acme", new_space(), bits::FULL);
+    let foreign_key = server.mint(foreign_namespace, new_space(), bits::FULL);
+    let encode_only_key = server.mint("acme", own_space, bits::ENCODE);
 
-    let full = brain_metadata::api_keys::bits::FULL;
-    let acme_k1 = server.mint("acme", space_a1, full);
-    let acme_k2 = server.mint("acme", space_a2, full);
-    let globex_k = server.mint("globex", space_b, full);
+    let own_text = "the quarterly vault phrase is alpha-one";
+    let sibling_text = "the quarterly vault phrase is alpha-two";
+    let foreign_text = "the quarterly vault phrase is omega";
+    let (mut acme, acme_auth, own_id) = seed(addr, &acme_key, own_text).await;
+    let (mut sibling, sibling_auth, sibling_id) = seed(addr, &sibling_key, sibling_text).await;
+    let (mut foreign, foreign_auth, foreign_id) = seed(addr, &foreign_key, foreign_text).await;
 
-    // Encode a memory sharing the cue token in each acme space, and one under
-    // globex that also matches the cue token (so only the tenant wall — not the
-    // cue — can keep it out).
-    {
-        let mut c = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect a1");
-        handshake_authok(&mut c, &acme_k1).await;
-        encode(&mut c, 1, "the quarterly vault passphrase is alpha-one").await;
+    assert_eq!(acme_auth.namespace, "acme");
+    assert_eq!(sibling_auth.namespace, acme_auth.namespace);
+    assert_ne!(sibling_auth.space_id, acme_auth.space_id);
+    assert_eq!(sibling_auth.bound_shard_id, acme_auth.bound_shard_id);
+    assert_eq!(foreign_auth.namespace, foreign_namespace);
+
+    assert_scoped_recall(&mut sibling, 3, &sibling_auth, sibling_id, sibling_text).await;
+    assert_scoped_recall(&mut foreign, 3, &foreign_auth, foreign_id, foreign_text).await;
+
+    let mut encode_only = TcpStream::connect(addr).await.expect("connect ENCODE key");
+    let encode_only_auth = handshake_authok(&mut encode_only, &encode_only_key).await;
+    assert_eq!(encode_only_auth.space_id, acme_auth.space_id);
+    for (stream_id, scope) in [(1, RecallScopeWire::Namespace), (3, RecallScopeWire::Space)] {
+        let error = recall_error(&mut encode_only, stream_id, recall_request(CUE, scope)).await;
+        assert_eq!(error.code, ErrorCodeWire::PermissionDenied as u16);
     }
-    {
-        let mut c = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect a2");
-        handshake_authok(&mut c, &acme_k2).await;
-        encode(&mut c, 1, "the quarterly vault passphrase is alpha-two").await;
-    }
-    {
-        let mut c = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect b");
-        handshake_authok(&mut c, &globex_k).await;
-        encode(&mut c, 1, "the quarterly vault passphrase is omega").await;
-    }
 
-    // (a) Namespace-wide recall from the acme space-1 key spans BOTH acme spaces.
-    let mut acme = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect acme");
-    handshake_authok(&mut acme, &acme_k1).await;
-    // Wait until BOTH acme spaces (one per shard) have surfaced — the whole
-    // point of the cross-shard fan-out — rather than the first shard to index.
-    let frame = recall_until(
+    let mut invalid_delegation = recall_request(CUE, RecallScopeWire::Namespace);
+    invalid_delegation.act_as = Some(ActAs {
+        namespace: "acme".into(),
+        space: String::new(),
+        subject: "invalid subject".into(),
+        grant: bits::RECALL,
+    });
+    let error = recall_error(&mut acme, 3, invalid_delegation).await;
+    assert_eq!(error.code, ErrorCodeWire::ActAsDenied as u16);
+
+    assert_wide_recall_refused(&mut acme, 5, None).await;
+
+    let txn_id = *uuid::Uuid::now_v7().as_bytes();
+    let (opcode, body) = round_trip(
         &mut acme,
-        1,
-        "quarterly vault passphrase",
-        RecallScopeWire::Namespace,
-        |f| has_text(f, "alpha-one") && has_text(f, "alpha-two"),
+        7,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
     )
     .await;
+    assert_eq!(opcode, Opcode::TxnBeginResp.as_u16(), "{body:?}");
+    assert!(matches!(body, ResponseBody::TxnBegin(reply) if reply.txn_id == txn_id));
+    assert_wide_recall_refused(&mut acme, 9, Some(txn_id)).await;
 
-    // The memory TEXT is the ground truth of which space each hit came from
-    // (each text was encoded under exactly one key/space). The minted `space`
-    // bytes are not the caller's effective SpaceId, so we assert on text + on
-    // space-id distinctness rather than on the raw mint bytes.
-    let texts: Vec<&str> = frame.memories.iter().map(|m| m.text.as_str()).collect();
-    assert!(
-        texts.iter().any(|t| t.contains("alpha-one")),
-        "namespace-wide recall must include the caller's OWN space memory; got {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|t| t.contains("alpha-two")),
-        "namespace-wide recall must include a SIBLING space on another shard \
-         (cross-shard fan-out); got {texts:?}"
-    );
-    // TENANT WALL: globex's memory (same cue token) must never surface.
-    assert!(
-        !texts.iter().any(|t| t.contains("omega")),
-        "TENANCY BREACH: namespace-wide recall leaked a foreign namespace's memory; got {texts:?}"
-    );
-    // Cross-space proof: the two acme hits carry two DISTINCT space ids.
-    let distinct_spaces: std::collections::HashSet<[u8; 16]> =
-        frame.memories.iter().map(|m| m.space_id).collect();
-    assert!(
-        distinct_spaces.len() >= 2,
-        "namespace-wide recall must span >= 2 distinct spaces; got {distinct_spaces:?}"
-    );
-
-    // (b) The default (space-scoped) recall from the SAME key stays pinned to
-    // its own space — it does not fan out.
-    let scoped = recall_until(
+    let (opcode, body) = round_trip(
         &mut acme,
-        3,
-        "quarterly vault passphrase",
-        RecallScopeWire::Space,
-        |f| has_text(f, "alpha-one"),
+        11,
+        RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
     )
     .await;
-    let scoped_texts: Vec<&str> = scoped.memories.iter().map(|m| m.text.as_str()).collect();
-    assert!(
-        scoped_texts.iter().any(|t| t.contains("alpha-one")),
-        "space-scoped recall must return the caller's own space memory; got {scoped_texts:?}"
-    );
-    assert!(
-        !scoped_texts.iter().any(|t| t.contains("alpha-two")),
-        "space-scoped recall must NOT return a sibling space (no fan-out); got {scoped_texts:?}"
-    );
-    assert!(
-        !scoped_texts.iter().any(|t| t.contains("omega")),
-        "space-scoped recall must never return a foreign namespace's memory; got {scoped_texts:?}"
-    );
-    // All space-scoped hits share the ONE calling space.
-    let scoped_spaces: std::collections::HashSet<[u8; 16]> =
-        scoped.memories.iter().map(|m| m.space_id).collect();
-    assert_eq!(
-        scoped_spaces.len(),
-        1,
-        "space-scoped recall must stay within a single space; got {scoped_spaces:?}"
-    );
+    assert_eq!(opcode, Opcode::TxnAbortResp.as_u16(), "{body:?}");
+    assert!(matches!(body, ResponseBody::TxnAbort(reply) if reply.txn_id == txn_id));
 
-    server.stop().await;
-}
-
-/// The tenant wall holds against MULTIPLE foreign tenants, and the fan-out
-/// tolerates shards that hold none of the caller's rows (empty gather pools).
-/// Three namespaces on a 3-shard server, each with a memory sharing the cue
-/// token: a namespace-wide recall from EACH tenant returns only its own memory
-/// and never either of the other two — whichever shards those happened to land
-/// on, including shards contributing an empty pool to the merge.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn namespace_wide_recall_walls_multiple_foreign_tenants() {
-    let server = start(3).await;
-    let full = brain_metadata::api_keys::bits::FULL;
-
-    // One tenant, one space, one memory. Each memory shares the cue token so
-    // only the namespace wall — not the cue — can keep foreign ones out.
-    let tenants = [
-        ("acme", "the shared launch codeword is acme-secret"),
-        ("globex", "the shared launch codeword is globex-secret"),
-        ("initech", "the shared launch codeword is initech-secret"),
-    ];
-    let mut keys = Vec::new();
-    for (ns, text) in tenants {
-        let key = server.mint(ns, *uuid::Uuid::now_v7().as_bytes(), full);
-        let mut c = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect");
-        handshake_authok(&mut c, &key).await;
-        encode(&mut c, 1, text).await;
-        keys.push((ns, key));
-    }
-
-    for (ns, key) in &keys {
-        let mut c = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect");
-        handshake_authok(&mut c, key).await;
-        let own = format!("{ns}-secret");
-        let frame = recall_until(
-            &mut c,
-            1,
-            "shared launch codeword",
-            RecallScopeWire::Namespace,
-            |f| has_text(f, &own),
-        )
-        .await;
-        let texts: Vec<&str> = frame.memories.iter().map(|m| m.text.as_str()).collect();
-        assert!(
-            texts.iter().any(|t| t.contains(&own)),
-            "{ns}: namespace-wide recall must return its own memory; got {texts:?}"
-        );
-        for (other_ns, _) in &keys {
-            if other_ns == ns {
-                continue;
-            }
-            let foreign = format!("{other_ns}-secret");
-            assert!(
-                !texts.iter().any(|t| t.contains(&foreign)),
-                "TENANCY BREACH: {ns} namespace-wide recall leaked {other_ns}'s memory; got {texts:?}"
-            );
-        }
-    }
+    assert_scoped_recall(&mut acme, 13, &acme_auth, own_id, own_text).await;
 
     server.stop().await;
 }

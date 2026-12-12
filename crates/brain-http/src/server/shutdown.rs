@@ -1,14 +1,12 @@
 //! Graceful shutdown wiring.
 //!
-//! Two-part design:
+//! [`ShutdownSignal`] is observed by the accept loop and by long-
+//! running handlers. It wraps [`tokio::sync::Notify`] so multiple
+//! awaiters are notified at once.
 //!
-//! 1. [`ShutdownSignal`] — observed by the accept loop and by long-
-//!    running handlers. Wraps [`tokio::sync::Notify`] so multiple
-//!    awaiters can be notified at once.
-//! 2. [`hyper_util::server::graceful::GracefulShutdown`] — tracks
-//!    in-flight connection futures so the accept loop can wait for
-//!    them to drain after the signal fires. Held internally by
-//!    [`crate::server::accept::run`]; not exposed.
+//! The signal only stops the accept loop. Draining in-flight
+//! connections is [`crate::server::accept::run`]'s own
+//! [`tokio::task::JoinSet`]; nothing here tracks connections.
 //!
 //! Callers obtain a `(handle, signal)` pair from [`channel`]. The
 //! handle triggers shutdown; the signal is cloned into the accept

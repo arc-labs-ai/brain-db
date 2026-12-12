@@ -3,48 +3,126 @@
 //! A memory's write produces derived artifacts across several stages — the
 //! embedding vector (sync), the stored metadata row (sync), the typed-graph
 //! rows (async extractor), the derived `SimilarTo` / `FollowedBy` edges
-//! (async auto_edge / temporal_edge), the analyzed lexical terms (async
-//! text-indexer), and the hypothetical questions (async HyPE). Only the
-//! vector's *embedding* and the graph/edge *rows* survive in their native
-//! tables; the analyzed terms and the HyPE question text are otherwise
-//! discarded once indexed/embedded. This module keeps a friendly,
-//! denormalized copy of the whole set in one redb table (`MEMORY_ARTIFACTS`,
-//! value = JSON of [`EncodeStageArtifact`]) so `MEMORY_INSPECT` can show any
-//! memory's full write story later, not just the one just written via the
-//! live ENCODE trace.
+//! (async auto_edge / temporal_edge), and the analyzed lexical terms (async
+//! text-indexer). Only the vector's *embedding* and the graph/edge *rows*
+//! survive in their native tables; the analyzed terms are otherwise discarded
+//! once indexed. This module keeps a friendly, denormalized copy of that set
+//! in one redb table (`MEMORY_ARTIFACTS`, value = JSON of
+//! [`EncodeStageArtifact`]) so `MEMORY_INSPECT` can show any memory's full
+//! write story later, not just the one just written via the live ENCODE trace.
+//!
+//! ## The embedding is not in the bundle
+//!
+//! The bundle omits the embedding. Its vector lives in the space's sealed frames;
+//! a metadata pointer selects its row. Inspect hydrates the vector from that frame.
+//! Key destruction makes the frame unreadable; sealed bytes remain until compaction.
 //!
 //! ## Incremental population, no lost update
 //!
 //! The bundle is built up by several producers at different times:
-//! - **sync** (apply, on the ack txn): vector + record, piggybacked on the
-//!   memory-row write so it costs no extra transaction on the ack path.
+//! - **sync** (apply, on the ack txn): the record + analyzed terms,
+//!   piggybacked on the memory-row write so it costs no extra transaction on
+//!   the ack path.
 //! - **async** (background workers, off the ack path): the extractor merges
-//!   the graph, `auto_edge` / `temporal_edge` merge the derived edges, the
-//!   text-indexer merges the analyzed terms, HyPE merges the generated
-//!   questions.
+//!   the graph, `auto_edge` / `temporal_edge` merge the derived edges.
 //!
-//! Every producer uses [`merge_memory_artifact`] — a read-modify-write inside
-//! a single redb write txn. redb's exclusive write lock serializes concurrent
-//! producers on the shard, so a later merge never clobbers an earlier one's
-//! fields; each touches only its own portion of the bundle. The extractor and
-//! the two edge workers additionally share one field (`graph`) rather than
-//! each getting their own — see [`merge_edge_links`] for how they avoid
-//! clobbering each other there.
+//! Every async producer uses [`merge_memory_artifact`] — a read-modify-write
+//! inside a single redb write txn. redb's exclusive write lock serializes
+//! concurrent producers on the shard, so a later merge never clobbers an
+//! earlier one's fields; each touches only its own portion of the bundle. The
+//! extractor and the two edge workers additionally share one field (`graph`)
+//! rather than each getting their own — see [`merge_edge_links`] for how they
+//! avoid clobbering each other there. The sync producer is the exception: it
+//! writes the row outright, because it runs under a freshly reserved memory id
+//! where no bundle can exist yet (see [`put_sync_artifact`]).
 
 use brain_core::MemoryId;
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::memory_payload::{self, MemoryKeying};
+use brain_metadata::{MetadataDb, SubjectDataKeys};
 use brain_protocol::envelope::response::{
     EncodeGraphEdge, EncodeGraphNode, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord,
 };
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::ReadableTable;
+use redb::WriteTransaction;
+
+use crate::apply::{RedbFault, StorageFault};
+
+/// Failures while persisting or reading a memory's durable artifact bundle.
+///
+/// Each redb-backed variant carries the value redb returned rather than its
+/// rendered text, so a caller can classify the failure for retry through
+/// [`RedbFault`] instead of parsing a message. `context` names the table and
+/// the operation that produced it ("open memory_artifacts", "vector write"),
+/// which is what an operator reads in a log.
+#[derive(Debug, thiserror::Error)]
+pub enum ArtifactError {
+    #[error("{context}: {source}")]
+    Table {
+        context: &'static str,
+        #[source]
+        source: redb::TableError,
+    },
+    #[error("{context}: {source}")]
+    Storage {
+        context: &'static str,
+        #[source]
+        source: redb::StorageError,
+    },
+    #[error("{context}: {source}")]
+    Transaction {
+        context: &'static str,
+        #[source]
+        source: redb::TransactionError,
+    },
+    #[error("{context}: {source}")]
+    Commit {
+        context: &'static str,
+        #[source]
+        source: redb::CommitError,
+    },
+    #[error("{context}: {source}")]
+    Serialize {
+        context: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("graph enrichment: {0}")]
+    Enrichment(String),
+    /// The bundle could not be sealed or opened. Coarse by design (**I5**): a
+    /// destroyed subject key, a tampered row and a payload bound to another
+    /// row are one value to a caller.
+    #[error("artifact payload: {0}")]
+    Payload(String),
+}
+
+impl RedbFault for ArtifactError {
+    fn storage_fault(&self) -> StorageFault {
+        match self {
+            Self::Table { source, .. } => source.storage_fault(),
+            Self::Storage { source, .. } => source.storage_fault(),
+            Self::Transaction { source, .. } => source.storage_fault(),
+            Self::Commit { source, .. } => source.storage_fault(),
+            // This bundle is owned by the engine; a value that cannot be
+            // serialized fails identically on every attempt and indicates a
+            // deterministic implementation defect.
+            Self::Serialize { .. } => StorageFault::Misuse,
+            // The enrichment reader's taxonomy is not visible here, so an
+            // unclassified failure remains retryable rather than abandoning
+            // durable work on a potentially transient cause.
+            Self::Enrichment(_) => StorageFault::Transient,
+            // A key that is absent or destroyed answers the same way on every
+            // retry, and a retry that eventually "succeeded" would mean the
+            // payload landed in the clear. Misuse, so the work is abandoned
+            // rather than looped.
+            Self::Payload(_) => StorageFault::Misuse,
+        }
+    }
+}
 
 /// Edge kinds the extractor stage owns. It always recomputes the *full*
 /// current committed entity/statement/relation graph on every call (via
-/// [`crate::handlers::recall::fetch_enrichment_for`]), so its merge fully
+/// [`crate::graph_enrichment::fetch_enrichment_for`]), so its merge fully
 /// replaces edges of these kinds — but must leave edges of every other kind
 /// (the `auto_edge` / `temporal_edge` derived edges, which share the same
 /// bundle field) untouched.
@@ -54,91 +132,95 @@ const EXTRACTOR_EDGE_KINDS: [&str; 2] = ["statement", "relation"];
 /// current bundle (default when absent), applies `f`, writes it back. Commits
 /// atomically with whatever else the caller's txn is doing; concurrent
 /// producers are serialized by redb's write lock, so no field is lost.
+///
+/// The embedding is not stored in this bundle. The wire type's `vector` field is
+/// hydrated from a frame at read time, so any vector set by `f` is cleared before
+/// persistence.
 pub fn merge_memory_artifact<F>(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
     memory_id: [u8; 16],
     f: F,
-) -> Result<(), String>
+) -> Result<(), ArtifactError>
 where
     F: FnOnce(&mut EncodeStageArtifact),
 {
-    let mut table = wtxn
-        .open_table(MEMORY_ARTIFACTS_TABLE)
-        .map_err(|e| format!("open memory_artifacts: {e}"))?;
-    // The get-guard is a temporary bound only for this expression, so it is
-    // dropped before `table.insert` needs exclusive access below.
-    let mut bundle: EncodeStageArtifact = table
-        .get(&memory_id)
-        .map_err(|e| format!("artifact read: {e}"))?
-        .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok())
+    let id = MemoryId::from_be_bytes(memory_id);
+    // The whole bundle is opened and re-sealed, because a ciphertext has no
+    // field to rewrite in place. A bundle that exists and does not open
+    // refuses the merge rather than being replaced by one built from a
+    // default — a destroyed subject key must not look like a memory that had
+    // produced no artifacts.
+    let opened = memory_payload::open_artifacts_in_write(wtxn, keys, id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    let mut bundle: EncodeStageArtifact = opened
+        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
         .unwrap_or_default();
     f(&mut bundle);
+    // Structural, not documented-and-hoped-for: whatever `f` did, the stored
+    // bundle carries no embedding. A vector set here would be silently
+    // unreadable, which is a far worse failure than refusing to keep it.
+    bundle.vector.clear();
     prune_dangling_edges(&mut bundle);
-    let json = serde_json::to_string(&bundle).map_err(|e| format!("artifact serialize: {e}"))?;
-    table
-        .insert(&memory_id, json.as_str())
-        .map_err(|e| format!("artifact write: {e}"))?;
+    let json = serde_json::to_string(&bundle).map_err(|source| ArtifactError::Serialize {
+        context: "artifact serialize",
+        source,
+    })?;
+    memory_payload::put_artifacts_self_scoped(wtxn, keys, id, json.as_bytes())
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
 }
 
-/// Delete a memory's artifact bundle (FORGET cascade). A missing row is a
-/// no-op success — FORGET is lenient, and a memory that never produced a
-/// bundle is indistinguishable from one whose bundle is already gone.
-pub fn delete_memory_artifact(wtxn: &WriteTransaction, memory_id: [u8; 16]) -> Result<(), String> {
-    let mut table = wtxn
-        .open_table(MEMORY_ARTIFACTS_TABLE)
-        .map_err(|e| format!("open memory_artifacts: {e}"))?;
-    table
-        .remove(&memory_id)
-        .map_err(|e| format!("artifact remove: {e}"))?;
-    // The raw vector is embedding-at-rest too — drop it alongside the
-    // bundle so a reclaim / hard-forget leaves nothing behind.
-    let mut vt = wtxn
-        .open_table(MEMORY_VECTORS_TABLE)
-        .map_err(|e| format!("open memory_vectors: {e}"))?;
-    vt.remove(&memory_id)
-        .map_err(|e| format!("vector remove: {e}"))?;
-    Ok(())
-}
-
-/// Encode an embedding as the flat little-endian `f32` byte run the
-/// `memory_vectors` table stores.
-fn vector_to_le_bytes(vector: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vector.len() * 4);
-    for f in vector {
-        bytes.extend_from_slice(&f.to_le_bytes());
-    }
-    bytes
-}
-
-/// Write the **sync** portion (vector + record + analyzed keyword terms) into
-/// the bundle inside the apply write txn. Called from
-/// [`crate::apply::memory::apply_upsert_memory`] so these fields commit
-/// atomically with the memory row at zero extra transaction cost on the ack
-/// path. The async producers fill the rest (graph / hype) later via
-/// [`merge_memory_artifact`].
-pub fn put_sync_artifact(
+/// Delete a memory's artifact bundle and vector pointer in
+/// the caller's transaction (FORGET cascade). Missing entries are no-ops.
+///
+/// Removing the pointer leaves the row's sealed vector bytes in its frame
+/// until compaction rewrites it. Erasure guarantees key destruction, not
+/// overwriting those bytes.
+pub fn delete_memory_artifact(
     wtxn: &WriteTransaction,
     memory_id: [u8; 16],
-    vector: Vec<f32>,
+) -> Result<(), ArtifactError> {
+    let id = MemoryId::from_be_bytes(memory_id);
+    memory_payload::remove_artifacts(wtxn, id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    brain_metadata::memory_vector_pointer_remove(wtxn, id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    Ok(())
+}
+
+/// Store the record and analyzed keyword terms in the memory's artifact bundle.
+/// Commits with its memory row; background producers merge the graph later.
+pub fn put_sync_artifact(
+    wtxn: &WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
+    memory_id: [u8; 16],
     record: EncodeStageRecord,
     keyword_fields: Vec<EncodeStageKeywordField>,
-) -> Result<(), String> {
-    // Fast by-id vector store: the raw LE-`f32` run, resolved on the hot
-    // recall path (`get_artifact_vector`) with a single point lookup +
-    // decode — no JSON parse of the whole (graph-bearing) bundle.
-    {
-        let mut vt = wtxn
-            .open_table(MEMORY_VECTORS_TABLE)
-            .map_err(|e| format!("open memory_vectors: {e}"))?;
-        vt.insert(&memory_id, vector_to_le_bytes(&vector).as_slice())
-            .map_err(|e| format!("vector write: {e}"))?;
-    }
-    merge_memory_artifact(wtxn, memory_id, |bundle| {
-        bundle.vector = vector;
-        bundle.record = Some(record);
-        bundle.keyword_fields = keyword_fields;
-    })
+) -> Result<(), ArtifactError> {
+    // Written whole rather than merged. Every producer of a `UpsertMemory`
+    // phase reserves a fresh memory id first, so at apply time this id has no
+    // bundle and no async producer has run against it — a read-modify-write
+    // here would read `None` and merge nothing, on every single write.
+    let bundle = EncodeStageArtifact {
+        record: Some(record),
+        keyword_fields,
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&bundle).map_err(|source| ArtifactError::Serialize {
+        context: "artifact serialize",
+        source,
+    })?;
+    memory_payload::put_artifacts_keyed(
+        wtxn,
+        keys,
+        keying,
+        MemoryId::from_be_bytes(memory_id),
+        json.as_bytes(),
+    )
+    .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    Ok(())
 }
 
 /// Analyze `text` into the exact lexical terms the `memory_text` index will
@@ -169,24 +251,6 @@ pub fn analyze_memory_keywords(text: &str) -> Vec<EncodeStageKeywordField> {
     }]
 }
 
-/// Merge the generated hypothetical questions produced by the HyPE worker.
-/// Opens its own write txn (HyPE runs off the ack path).
-pub fn merge_hype_questions(
-    metadata: &MetadataDb,
-    memory_id: MemoryId,
-    questions: Vec<String>,
-) -> Result<(), String> {
-    let wtxn = metadata
-        .write_txn()
-        .map_err(|e| format!("hype merge write_txn: {e}"))?;
-    merge_memory_artifact(&wtxn, memory_id.to_be_bytes(), |bundle| {
-        bundle.hype_questions = questions;
-    })?;
-    wtxn.commit()
-        .map_err(|e| format!("hype merge commit: {e}"))?;
-    Ok(())
-}
-
 /// Assemble the typed-graph portion of the bundle by reading back the
 /// committed graph for `memory_id`, then merge it in. Called by the extractor
 /// worker **after** its graph commit, so the read sees the entities /
@@ -204,35 +268,52 @@ pub fn merge_hype_questions(
 pub fn merge_graph_from_committed(
     metadata: &MetadataDb,
     memory_id: MemoryId,
-) -> Result<usize, String> {
+) -> Result<usize, ArtifactError> {
     let (graph, unresolved) = {
         let rtxn = metadata
             .read_txn()
-            .map_err(|e| format!("graph merge read_txn: {e}"))?;
+            .map_err(|source| ArtifactError::Transaction {
+                context: "graph merge read_txn",
+                source,
+            })?;
         let Some(scope) = memory_scope(&rtxn, memory_id)? else {
             // Memory row gone (e.g. hard-forgotten between commit and merge):
             // nothing to enrich, and the bundle was purged with the row.
             return Ok(0);
         };
-        let enr = crate::handlers::recall::fetch_enrichment_for(&[memory_id], scope, None, &rtxn)
-            .map_err(|e| format!("graph enrichment: {e}"))?;
+        let keys = metadata
+            .entity_keys()
+            .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
+        let enr =
+            crate::graph_enrichment::fetch_enrichment_for(&[memory_id], scope, None, &rtxn, keys)
+                .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
         enrichment_to_graph_counted(enr.into_iter().next())
     };
 
     let wtxn = metadata
         .write_txn()
-        .map_err(|e| format!("graph merge write_txn: {e}"))?;
-    merge_memory_artifact(&wtxn, memory_id.to_be_bytes(), |bundle| {
-        let existing = bundle.graph.take().unwrap_or_default();
-        bundle.graph = Some(replace_owned_edges(
-            existing,
-            &EXTRACTOR_EDGE_KINDS,
-            graph.nodes,
-            graph.edges,
-        ));
+        .map_err(|source| ArtifactError::Transaction {
+            context: "graph merge write_txn",
+            source,
+        })?;
+    merge_memory_artifact(
+        &wtxn,
+        metadata.subject_keys(),
+        memory_id.to_be_bytes(),
+        |bundle| {
+            let existing = bundle.graph.take().unwrap_or_default();
+            bundle.graph = Some(replace_owned_edges(
+                existing,
+                &EXTRACTOR_EDGE_KINDS,
+                graph.nodes,
+                graph.edges,
+            ));
+        },
+    )?;
+    wtxn.commit().map_err(|source| ArtifactError::Commit {
+        context: "graph merge commit",
+        source,
     })?;
-    wtxn.commit()
-        .map_err(|e| format!("graph merge commit: {e}"))?;
     Ok(unresolved)
 }
 
@@ -266,7 +347,7 @@ pub fn merge_edge_links(
     memory_id: MemoryId,
     edge_kind: &str,
     links: &[(MemoryId, MemoryId, f32)],
-) -> Result<(), String> {
+) -> Result<(), ArtifactError> {
     if links.is_empty() {
         return Ok(());
     }
@@ -274,10 +355,20 @@ pub fn merge_edge_links(
     let (nodes, edges) = {
         let rtxn = metadata
             .read_txn()
-            .map_err(|e| format!("edge merge read_txn: {e}"))?;
-        let texts = rtxn
-            .open_table(TEXTS_TABLE)
-            .map_err(|e| format!("open texts: {e}"))?;
+            .map_err(|source| ArtifactError::Transaction {
+                context: "edge merge read_txn",
+                source,
+            })?;
+        // Self-scoped, like `merge_graph_from_committed`: an edge cycle runs
+        // post-commit across every namespace store and holds no caller scope,
+        // so the memory row is the authority on the scope its text is sealed
+        // under. A memory this store does not own is a `NoRow` refusal, which
+        // is what makes "try each store until one succeeds" correct.
+        let Some(scope) = memory_scope(&rtxn, memory_id)? else {
+            return Ok(());
+        };
+        let texts = brain_metadata::TextReader::open(&rtxn, metadata.subject_keys(), scope)
+            .map_err(|e| ArtifactError::Payload(e.to_string()))?;
 
         let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
         let mut nodes = Vec::new();
@@ -285,13 +376,13 @@ pub fn merge_edge_links(
             for id in [*from, *to] {
                 let key = id.to_be_bytes();
                 if seen.insert(key) {
+                    // A node whose text does not open refuses the merge: a
+                    // blank display name would put an erased subject's node
+                    // in the bundle looking like a memory with no text.
                     let name = texts
-                        .get(&key)
-                        .ok()
-                        .flatten()
-                        .and_then(|g| std::str::from_utf8(g.value()).ok().map(str::to_string))
-                        .map(|s| memory_text_preview(&s))
-                        .unwrap_or_default();
+                        .get_string(id)
+                        .map_err(|e| ArtifactError::Payload(e.to_string()))?
+                        .map(|s| memory_text_preview(&s));
                     nodes.push(EncodeGraphNode {
                         id: key,
                         name,
@@ -318,13 +409,23 @@ pub fn merge_edge_links(
 
     let wtxn = metadata
         .write_txn()
-        .map_err(|e| format!("edge merge write_txn: {e}"))?;
-    merge_memory_artifact(&wtxn, memory_id.to_be_bytes(), |bundle| {
-        let existing = bundle.graph.take().unwrap_or_default();
-        bundle.graph = Some(append_owned_edges(existing, nodes, edges));
+        .map_err(|source| ArtifactError::Transaction {
+            context: "edge merge write_txn",
+            source,
+        })?;
+    merge_memory_artifact(
+        &wtxn,
+        metadata.subject_keys(),
+        memory_id.to_be_bytes(),
+        |bundle| {
+            let existing = bundle.graph.take().unwrap_or_default();
+            bundle.graph = Some(append_owned_edges(existing, nodes, edges));
+        },
+    )?;
+    wtxn.commit().map_err(|source| ArtifactError::Commit {
+        context: "edge merge commit",
+        source,
     })?;
-    wtxn.commit()
-        .map_err(|e| format!("edge merge commit: {e}"))?;
     Ok(())
 }
 
@@ -390,24 +491,27 @@ fn memory_text_preview(text: &str) -> String {
 }
 
 /// Read a memory's durable write-artifact bundle, if one exists. Used by the
-/// traced ENCODE path to fold the durable keyword terms + HyPE questions + the
+/// traced ENCODE path to fold the durable keyword terms + the
 /// settled graph back into the live trace, so `trace = true` returns the same
 /// complete picture `MEMORY_INSPECT` would (at the cost of waiting for the
 /// async producers — the caller polls this until the bundle is complete).
 pub fn read_memory_artifact(
     metadata: &MetadataDb,
+    scope: brain_metadata::RowScope,
     memory_id: MemoryId,
-) -> Result<Option<EncodeStageArtifact>, String> {
+) -> Result<Option<EncodeStageArtifact>, ArtifactError> {
     let rtxn = metadata
         .read_txn()
-        .map_err(|e| format!("artifact read_txn: {e}"))?;
-    let table = rtxn
-        .open_table(MEMORY_ARTIFACTS_TABLE)
-        .map_err(|e| format!("open memory_artifacts: {e}"))?;
-    Ok(table
-        .get(&memory_id.to_be_bytes())
-        .map_err(|e| format!("artifact read: {e}"))?
-        .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok()))
+        .map_err(|source| ArtifactError::Transaction {
+            context: "artifact read_txn",
+            source,
+        })?;
+    let artifacts = brain_metadata::ArtifactReader::open(&rtxn, metadata.subject_keys(), scope)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    Ok(artifacts
+        .get(memory_id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?
+        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok()))
 }
 
 /// Whether this memory's bundle still holds extractor-owned graph edges
@@ -426,7 +530,17 @@ pub fn read_memory_artifact(
 /// case still costs no write txn.
 #[must_use]
 pub fn artifact_holds_extractor_graph(metadata: &MetadataDb, memory_id: MemoryId) -> bool {
-    match read_memory_artifact(metadata, memory_id) {
+    // Self-scoped, like `merge_graph_from_committed`: the gate runs
+    // post-commit inside the extractor, which holds no caller scope, and the
+    // memory row is the authority on the scope its bundle is sealed under.
+    let scope = match metadata.read_txn() {
+        Ok(rtxn) => match memory_scope(&rtxn, memory_id) {
+            Ok(Some(s)) => s,
+            _ => return false,
+        },
+        Err(_) => return false,
+    };
+    match read_memory_artifact(metadata, scope, memory_id) {
         Ok(Some(bundle)) => bundle.graph.is_some_and(|g| {
             g.edges
                 .iter()
@@ -439,96 +553,30 @@ pub fn artifact_holds_extractor_graph(metadata: &MetadataDb, memory_id: MemoryId
     }
 }
 
-/// Read just a memory's stored write-time embedding vector by id, under a
-/// caller-provided read txn. Returns `None` when the row is absent or the
-/// stored vector isn't the expected dimension.
-///
-/// This is the LIVE by-id vector store, written on the ENCODE ack path by
-/// [`put_sync_artifact`] — unlike the memory-mapped arena (populated only
-/// by WAL recovery on shard restart), it is present for a memory encoded
-/// in the current run. Consumers needing a memory's vector by id
-/// (single-space brute-force recall, consolidation clustering, rebuild
-/// sources) must resolve it here, not from the arena.
-///
-/// Fast path: the dedicated `memory_vectors` table — a single point
-/// lookup + little-endian decode, no JSON. Fallback: the JSON artifact
-/// bundle, for rows written before the raw table existed.
-#[must_use]
-pub fn get_artifact_vector(
-    rtxn: &ReadTransaction,
-    memory_id: [u8; 16],
-) -> Option<[f32; brain_embed::VECTOR_DIM]> {
-    // Fast path — raw LE-f32 bytes, no bundle parse.
-    if let Ok(vt) = rtxn.open_table(MEMORY_VECTORS_TABLE) {
-        if let Some(g) = vt.get(&memory_id).ok().flatten() {
-            let bytes = g.value();
-            if bytes.len() == brain_embed::VECTOR_DIM * 4 {
-                let mut v = [0.0_f32; brain_embed::VECTOR_DIM];
-                for (slot, chunk) in v.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
-                    *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                }
-                return Some(v);
-            }
-        }
-    }
-    // Fallback — older rows whose vector lives only in the JSON bundle.
-    let table = rtxn.open_table(MEMORY_ARTIFACTS_TABLE).ok()?;
-    let bundle: EncodeStageArtifact = table
-        .get(&memory_id)
-        .ok()
-        .flatten()
-        .and_then(|g| serde_json::from_str(g.value()).ok())?;
-    if bundle.vector.len() != brain_embed::VECTOR_DIM {
-        return None;
-    }
-    let mut v = [0.0_f32; brain_embed::VECTOR_DIM];
-    v.copy_from_slice(&bundle.vector);
-    Some(v)
-}
-
 /// Read a memory's `(namespace, space)` scope from its metadata row.
 /// `None` when the row is absent (forgotten / never existed).
 fn memory_scope(
     rtxn: &redb::ReadTransaction,
     memory_id: MemoryId,
-) -> Result<Option<brain_metadata::RowScope>, String> {
+) -> Result<Option<brain_metadata::RowScope>, ArtifactError> {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     let table = rtxn
         .open_table(MEMORIES_TABLE)
-        .map_err(|e| format!("open memories: {e}"))?;
-    Ok(table
+        .map_err(|source| ArtifactError::Table {
+            context: "open memories",
+            source,
+        })?;
+    let scope = table
         .get(&memory_id.to_be_bytes())
-        .map_err(|e| format!("memory read: {e}"))?
+        .map_err(|source| ArtifactError::Storage {
+            context: "memory read",
+            source,
+        })?
         .map(|g| {
             let m = g.value();
             brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
-        }))
-}
-
-/// Deterministic synthetic node id for a literal-object statement edge:
-/// `blake3("encode_graph_literal:" || source_entity_id || predicate ||
-/// literal_text)` truncated to the leading 16 bytes. The same fact —
-/// same subject, predicate, and literal text — always hashes to the same
-/// id, so inspecting the same write's graph twice (or the same literal
-/// value appearing on more than one statement in one write) converges on
-/// one node rather than minting a fresh one each time.
-///
-/// Shared by both graph renderers — the live ENCODE trace
-/// (`encode_artifacts_to_graph`) and the durable bundle
-/// ([`enrichment_to_graph`]) — so one fact carries one literal node id no
-/// matter which path surfaced it.
-pub(crate) fn literal_node_id(source: &[u8; 16], predicate: &str, literal_text: &str) -> [u8; 16] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"encode_graph_literal:");
-    hasher.update(source);
-    hasher.update(b"\0");
-    hasher.update(predicate.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(literal_text.as_bytes());
-    let digest = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&digest.as_bytes()[..16]);
-    id
+        });
+    Ok(scope)
 }
 
 /// Convert one memory's [`GraphEnrichment`](brain_protocol::envelope::response::GraphEnrichment)
@@ -575,7 +623,7 @@ fn prune_dangling_edges(bundle: &mut EncodeStageArtifact) {
 }
 
 #[cfg(test)]
-pub(crate) fn enrichment_to_graph(
+pub fn enrichment_to_graph(
     enr: Option<brain_protocol::envelope::response::GraphEnrichment>,
 ) -> EncodeStageGraph {
     enrichment_to_graph_counted(enr).0
@@ -583,7 +631,7 @@ pub(crate) fn enrichment_to_graph(
 
 /// [`enrichment_to_graph`] plus the number of edges skipped because an
 /// entity endpoint did not resolve to a node.
-pub(crate) fn enrichment_to_graph_counted(
+fn enrichment_to_graph_counted(
     enr: Option<brain_protocol::envelope::response::GraphEnrichment>,
 ) -> (EncodeStageGraph, usize) {
     let Some(enr) = enr else {
@@ -602,20 +650,22 @@ pub(crate) fn enrichment_to_graph_counted(
         })
         .collect();
 
-    // Canonical-name → node id, for wiring edge endpoints back to nodes.
+    // Canonical-name → node id, for wiring edge endpoints back to nodes. Only
+    // named entities are keyed: an unnamed one has no name to be found by, and
+    // keying it under a stand-in would wire every unnamed endpoint to it.
     let id_by_name: std::collections::HashMap<&str, [u8; 16]> = enr
         .entities
         .iter()
-        .map(|e| (e.name.as_str(), e.id))
+        .filter_map(|e| e.name.as_deref().map(|name| (name, e.id)))
         .collect();
-    let lookup = |name: &str| -> Option<[u8; 16]> { id_by_name.get(name).copied() };
+    let lookup = |name: Option<&str>| -> Option<[u8; 16]> { id_by_name.get(name?).copied() };
 
     let mut seen_literals: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut edges: Vec<EncodeGraphEdge> = Vec::new();
     // Statements (subject → object via predicate); a non-entity object is a
     // literal value and gets its own synthetic node.
     for s in &enr.statements {
-        let Some(source) = lookup(&s.subject_name) else {
+        let Some(source) = lookup(s.subject_name.as_deref()) else {
             unresolved += 1;
             continue;
         };
@@ -649,7 +699,13 @@ pub(crate) fn enrichment_to_graph_counted(
         let target = match entity_target {
             Some(id) => id,
             None => {
-                let lit_id = literal_node_id(&source, &s.predicate, &s.object_label);
+                // A literal always carries its label; one without is a
+                // statement this enrichment cannot render.
+                let Some(label) = s.object_label.as_deref() else {
+                    unresolved += 1;
+                    continue;
+                };
+                let lit_id = crate::graph_literal::literal_node_id(&source, &s.predicate, label);
                 if seen_literals.insert(lit_id) {
                     nodes.push(EncodeGraphNode {
                         id: lit_id,
@@ -672,7 +728,9 @@ pub(crate) fn enrichment_to_graph_counted(
     }
     // Typed relations (from → to via relation-type predicate).
     for r in &enr.relations {
-        let (Some(source), Some(target)) = (lookup(&r.from_name), lookup(&r.to_name)) else {
+        let (Some(source), Some(target)) =
+            (lookup(r.from_name.as_deref()), lookup(r.to_name.as_deref()))
+        else {
             unresolved += 1;
             continue;
         };
@@ -705,7 +763,9 @@ pub fn sync_record(
     text_len: u32,
 ) -> EncodeStageRecord {
     EncodeStageRecord {
-        memory_id,
+        // The parameter is the redb key (big-endian bytes); the wire carries
+        // the id itself.
+        memory_id: u128::from_be_bytes(memory_id),
         kind: kind_byte,
         salience,
         created_at_unix_nanos,
@@ -719,39 +779,222 @@ pub fn sync_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::db::MetadataReopenCause;
+    use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use brain_protocol::envelope::response::{
         EncodeStageArtifact, EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
     };
+    use redb::ReadableTable;
     use tempfile::TempDir;
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(fixture_keys()));
         (dir, db)
+    }
+
+    fn fixture_keys() -> brain_metadata::InMemoryEntityKeys {
+        brain_metadata::tables::entity_mention::fixture_entity_keys()
+    }
+
+    /// The memory row a bundle belongs to.
+    ///
+    /// A bundle is a payload under the memory's own subject's data key, so
+    /// there is no bundle without a row to name that subject. Every fixture
+    /// here therefore writes one first — which is the write path's own rule,
+    /// not a test convenience.
+    fn seed_row(wtxn: &WriteTransaction, id: [u8; 16], subject: Option<brain_metadata::SubjectId>) {
+        use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+        let mid = MemoryId::from_be_bytes(id);
+        let row = MemoryMetadata::new_active(
+            mid,
+            brain_core::NamespaceId::SYSTEM,
+            brain_core::SpaceId::from([0u8; 16]),
+            brain_core::SessionId::from(0),
+            mid.slot(),
+            mid.version(),
+            subject.map(|s| MemorySubject::new(s).expect("not the knowledge base")),
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0u8; 16],
+            0.5,
+            0,
+            1_000,
+        );
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id, row)
+            .unwrap();
+    }
+
+    /// `seed_row` under the fixture subject, so the bundle is really sealed.
+    fn seed_sealed_row(wtxn: &WriteTransaction, id: [u8; 16]) {
+        seed_row(
+            wtxn,
+            id,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        );
+    }
+
+    fn keying_for(wtxn: &WriteTransaction, id: [u8; 16]) -> brain_metadata::MemoryKeying {
+        brain_metadata::tables::memory_payload::keying_of_row_in_write(
+            wtxn,
+            MemoryId::from_be_bytes(id),
+        )
+        .unwrap()
     }
 
     fn read_bundle(db: &MetadataDb, id: [u8; 16]) -> Option<EncodeStageArtifact> {
         let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
-        table
-            .get(&id)
-            .unwrap()
-            .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok())
+        brain_metadata::ArtifactReader::open(
+            &rtxn,
+            db.subject_keys(),
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]),
+        )
+        .unwrap()
+        .get(MemoryId::from_be_bytes(id))
+        .unwrap()
+        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
     }
 
+    /// The fail-open audit, artifact merge.
+    ///
+    /// `merge_memory_artifact` read the stored bundle with
+    /// `.and_then(|g| serde_json::from_str(..).ok()).unwrap_or_default()`.
+    /// With the bundle sealed, a destroyed subject key would have produced an
+    /// `Err` the `.ok()` swallowed, the merge would have started from
+    /// `EncodeStageArtifact::default()`, and the next write would have
+    /// REPLACED an erased subject's ciphertext with a fresh bundle under a
+    /// key that no longer exists — losing the only record that the row was
+    /// ever sealed.
     #[test]
-    fn sync_write_then_read_roundtrips_vector_record_keywords() {
+    fn a_bundle_that_does_not_open_refuses_the_merge_instead_of_starting_from_default() {
+        let (_dir, mut db) = open_db();
+        let id = [0x4Du8; 16];
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            seed_sealed_row(&wtxn, id);
+            put_sync_artifact(
+                &wtxn,
+                Some(&fixture_keys()),
+                &keying_for(&wtxn, id),
+                id,
+                sync_record(id, 1, 0.5, 100, 0, 1, 4),
+                vec![],
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert!(
+            read_bundle(&db, id).is_some(),
+            "a live key reads the bundle"
+        );
+
+        let mut erased = fixture_keys();
+        erased.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+        db.set_entity_keys(std::sync::Arc::new(erased));
+
+        let erased_keys = {
+            let mut k = fixture_keys();
+            k.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+            k
+        };
+        let wtxn = db.write_txn().unwrap();
+        let err = merge_memory_artifact(&wtxn, Some(&erased_keys), id, |b| {
+            b.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["this must not land".into()],
+            }];
+        })
+        .expect_err("a bundle that will not open must refuse the merge");
+        assert!(
+            matches!(err, ArtifactError::Payload(_)),
+            "the refusal is the payload's, not a storage fault: {err}"
+        );
+        drop(wtxn);
+
+        // And nothing was overwritten: the ciphertext is still there, so the
+        // row is still provably sealed under a destroyed key.
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            matches!(
+                rtxn.open_table(MEMORY_ARTIFACTS_TABLE)
+                    .unwrap()
+                    .get(&id)
+                    .unwrap()
+                    .expect("the row survives")
+                    .value(),
+                brain_metadata::MemoryPayload::Subject(_)
+            ),
+            "a refused merge leaves the original ciphertext in place"
+        );
+    }
+
+    /// And the read side refuses too, rather than answering `Ok(None)` —
+    /// which is the answer a memory that produced no bundle gives, and the
+    /// one `MEMORY_INSPECT` renders as an empty-artifact success.
+    #[test]
+    fn read_memory_artifact_refuses_a_bundle_that_does_not_open() {
+        let (_dir, mut db) = open_db();
+        let id = [0x4Eu8; 16];
+        let mid = MemoryId::from_be_bytes(id);
+        let scope =
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]);
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            seed_sealed_row(&wtxn, id);
+            put_sync_artifact(
+                &wtxn,
+                Some(&fixture_keys()),
+                &keying_for(&wtxn, id),
+                id,
+                sync_record(id, 1, 0.5, 100, 0, 1, 4),
+                vec![],
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert!(read_memory_artifact(&db, scope, mid).unwrap().is_some());
+
+        let mut erased = fixture_keys();
+        erased.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+        db.set_entity_keys(std::sync::Arc::new(erased));
+
+        let err = read_memory_artifact(&db, scope, mid)
+            .expect_err("an unreadable bundle must refuse, not read as absent");
+        assert!(matches!(err, ArtifactError::Payload(_)), "{err}");
+    }
+
+    /// The sync bundle carries the record and terms, with no embedded vector.
+    #[test]
+    fn sync_write_keeps_the_embedding_out_of_the_bundle() {
         let (_dir, db) = open_db();
         let id = [7u8; 16];
-        let record = sync_record(id, 1, 0.5, 100, 0, 3, 12);
+        let record = sync_record(id, 1, 0.5, 100, 0, brain_embed::VECTOR_DIM as u32, 12);
         let keywords = analyze_memory_keywords("The Quick Brown Fox");
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vec![0.1, 0.2, 0.3], record, keywords).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            record,
+            keywords,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let b = read_bundle(&db, id).expect("bundle present");
-        assert_eq!(b.vector, vec![0.1, 0.2, 0.3]);
+        assert!(
+            b.vector.is_empty(),
+            "the bundle must not carry a copy of the embedding"
+        );
         assert_eq!(b.record.as_ref().unwrap().kind, 1);
         assert_eq!(b.record.as_ref().unwrap().text_len, 12);
         assert_eq!(b.keyword_fields.len(), 1);
@@ -759,106 +1002,81 @@ mod tests {
     }
 
     #[test]
-    fn get_artifact_vector_reads_raw_table_and_delete_clears_it() {
-        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
-        let (_dir, db) = open_db();
-        let id = [9u8; 16];
-        let mut vector = vec![0.0f32; brain_embed::VECTOR_DIM];
-        vector[0] = 0.5;
-        vector[brain_embed::VECTOR_DIM - 1] = -0.25;
-        let record = sync_record(id, 0, 1.0, 1, 0, brain_embed::VECTOR_DIM as u32, 4);
-
-        let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vector.clone(), record, Vec::new()).unwrap();
-        wtxn.commit().unwrap();
-
-        // The raw table row exists and is exactly VECTOR_DIM * 4 bytes.
-        {
-            let rtxn = db.read_txn().unwrap();
-            let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            let got = vt.get(&id).unwrap().expect("raw vector row present");
-            assert_eq!(got.value().len(), brain_embed::VECTOR_DIM * 4);
-        }
-        // get_artifact_vector resolves it via the raw fast path.
-        {
-            let rtxn = db.read_txn().unwrap();
-            let v = get_artifact_vector(&rtxn, id).expect("vector resolves");
-            assert!((v[0] - 0.5).abs() < f32::EPSILON);
-            assert!((v[brain_embed::VECTOR_DIM - 1] + 0.25).abs() < f32::EPSILON);
-        }
-        // delete_memory_artifact clears both the bundle and the raw row.
-        let wtxn = db.write_txn().unwrap();
-        delete_memory_artifact(&wtxn, id).unwrap();
-        wtxn.commit().unwrap();
-        {
-            let rtxn = db.read_txn().unwrap();
-            assert!(
-                get_artifact_vector(&rtxn, id).is_none(),
-                "vector gone after delete"
-            );
-            let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            assert!(vt.get(&id).unwrap().is_none(), "raw row removed");
-        }
-    }
-
-    #[test]
-    fn get_artifact_vector_falls_back_to_json_bundle_when_raw_absent() {
-        // A row whose vector lives only in the JSON bundle (seeded via
-        // merge_memory_artifact, or written before the raw table existed)
-        // must still resolve — via the fallback path.
-        let (_dir, db) = open_db();
-        let id = [11u8; 16];
-        let mut vector = vec![0.0f32; brain_embed::VECTOR_DIM];
-        vector[1] = 0.75;
-        let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| b.vector = vector.clone()).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let v = get_artifact_vector(&rtxn, id).expect("fallback resolves from bundle");
-        assert!((v[1] - 0.75).abs() < f32::EPSILON);
-    }
-
-    #[test]
     fn later_merge_preserves_earlier_fields() {
         // The incremental design: a graph merge must not clobber the sync
-        // vector/record an earlier producer wrote.
+        // record an earlier producer wrote.
         let (_dir, db) = open_db();
         let id = [9u8; 16];
-        let record = sync_record(id, 0, 0.5, 1, 0, 2, 4);
+        let record = sync_record(id, 0, 0.5, 1, 0, brain_embed::VECTOR_DIM as u32, 4);
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vec![1.0, 2.0], record, Vec::new()).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            record,
+            Vec::new(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |bundle| {
-            bundle.hype_questions = vec!["who?".to_string()];
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |bundle| {
+            bundle.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["who".into()],
+            }];
         })
         .unwrap();
         wtxn.commit().unwrap();
 
         let b = read_bundle(&db, id).expect("bundle present");
-        assert_eq!(b.vector, vec![1.0, 2.0], "sync vector survived the merge");
         assert!(b.record.is_some(), "sync record survived the merge");
-        assert_eq!(b.hype_questions, vec!["who?".to_string()]);
+        assert_eq!(b.keyword_fields[0].terms, vec!["who".to_string()]);
     }
 
     #[test]
-    fn delete_removes_the_bundle() {
+    fn delete_removes_the_bundle_without_a_vector_pointer() {
         let (_dir, db) = open_db();
         let id = [3u8; 16];
         let record = sync_record(id, 0, 0.5, 1, 0, 1, 1);
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vec![1.0], record, Vec::new()).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            record,
+            Vec::new(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         assert!(read_bundle(&db, id).is_some());
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(id))
+                    .unwrap()
+                    .is_none(),
+            );
+        }
 
         let wtxn = db.write_txn().unwrap();
         delete_memory_artifact(&wtxn, id).unwrap();
         wtxn.commit().unwrap();
         assert!(read_bundle(&db, id).is_none(), "bundle purged");
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(id))
+                    .unwrap()
+                    .is_none(),
+            );
+        }
 
         // Deleting an absent bundle is a no-op success (FORGET leniency).
         let wtxn = db.write_txn().unwrap();
@@ -875,12 +1093,20 @@ mod tests {
         assert_eq!(fields[0].terms.len(), 1, "duplicate terms deduped");
     }
 
+    /// A memory and its text. The row comes first because a text is a payload
+    /// under the memory's own subject's data key, and the row is the only
+    /// thing that names that subject — so a text with no row is unreadable by
+    /// construction, not merely untidy.
     fn put_text(db: &MetadataDb, id: [u8; 16], text: &str) {
         let wtxn = db.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&id, text.as_bytes()).unwrap();
-        }
+        seed_sealed_row(&wtxn, id);
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            Some(&fixture_keys()),
+            MemoryId::from_be_bytes(id),
+            text.as_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -908,7 +1134,10 @@ mod tests {
             .find(|n| n.id == target)
             .expect("target node present");
         assert_eq!(target_node.kind, "memory");
-        assert_eq!(target_node.name, "Priya joined Stripe last year.");
+        assert_eq!(
+            target_node.name.as_deref(),
+            Some("Priya joined Stripe last year.")
+        );
 
         assert_eq!(graph.edges.len(), 1);
         let edge = &graph.edges[0];
@@ -959,7 +1188,8 @@ mod tests {
         // Extractor-shaped write: goes through the same replace-only-owned-
         // kinds path `merge_graph_from_committed` uses.
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, mid, |bundle| {
+        seed_sealed_row(&wtxn, mid);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), mid, |bundle| {
             let existing = bundle.graph.take().unwrap_or_default();
             bundle.graph = Some(replace_owned_edges(
                 existing,
@@ -974,13 +1204,13 @@ mod tests {
                 vec![
                     EncodeGraphNode {
                         id: mid,
-                        name: "m".to_string(),
+                        name: Some("m".to_string()),
                         kind: "memory".to_string(),
                         type_qname: String::new(),
                     },
                     EncodeGraphNode {
                         id: other,
-                        name: "Acme Corp".to_string(),
+                        name: Some("Acme Corp".to_string()),
                         kind: "entity".to_string(),
                         type_qname: "brain:Org".to_string(),
                     },
@@ -1028,14 +1258,15 @@ mod tests {
         // Re-running the extractor merge (recomputing its full current
         // graph) must not drop the similar_to edge auto_edge added.
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, mid, |bundle| {
+        seed_sealed_row(&wtxn, mid);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), mid, |bundle| {
             let existing = bundle.graph.take().unwrap_or_default();
             bundle.graph = Some(replace_owned_edges(
                 existing,
                 &EXTRACTOR_EDGE_KINDS,
                 vec![EncodeGraphNode {
                     id: other,
-                    name: "Acme Corp".to_string(),
+                    name: Some("Acme Corp".to_string()),
                     kind: "entity".to_string(),
                     type_qname: "brain:Org".to_string(),
                 }],
@@ -1073,15 +1304,15 @@ mod tests {
         GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: priya_id(),
-                name: "Priya".into(),
+                name: Some("Priya".into()),
                 type_qname: "brain:person".into(),
             }],
             statements: vec![EnrichedStatement {
                 object_entity_id: None,
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "favorite_color".into(),
-                object_label: "blue".into(),
+                object_label: Some("blue".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
             }],
@@ -1095,15 +1326,15 @@ mod tests {
         GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: priya_id(),
-                name: "trello-clone-v7".into(),
+                name: Some("trello-clone-v7".into()),
                 type_qname: "CloneEnv".into(),
             }],
             statements: vec![EnrichedStatement {
                 id: [3u8; 16],
-                subject_name: "trello-clone-v7".into(),
+                subject_name: Some("trello-clone-v7".into()),
                 predicate: "mirror:clone_status".into(),
                 // Stored as Value(Text(...)) — hence no entity id.
-                object_label: "trello-clone-v7".into(),
+                object_label: Some("trello-clone-v7".into()),
                 object_entity_id: None,
                 confidence: 0.92,
                 event_at_unix_nanos: None,
@@ -1130,7 +1361,7 @@ mod tests {
             .find(|n| n.id == edge.target)
             .expect("target node present");
         assert_eq!(target.kind, "literal");
-        assert_eq!(target.name, "trello-clone-v7");
+        assert_eq!(target.name.as_deref(), Some("trello-clone-v7"));
     }
 
     #[test]
@@ -1143,20 +1374,20 @@ mod tests {
             entities: vec![
                 EnrichedEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EnrichedEntity {
                     id: other,
-                    name: "Acme".into(),
+                    name: Some("Acme".into()),
                     type_qname: "brain:organization".into(),
                 },
             ],
             statements: vec![EnrichedStatement {
                 id: [4u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "works_at".into(),
-                object_label: "Acme".into(),
+                object_label: Some("Acme".into()),
                 object_entity_id: Some(other),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
@@ -1179,14 +1410,14 @@ mod tests {
         let enr = GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: priya_id(),
-                name: "Priya".into(),
+                name: Some("Priya".into()),
                 type_qname: "brain:person".into(),
             }],
             statements: vec![EnrichedStatement {
                 id: [5u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "works_at".into(),
-                object_label: "Offstage Ltd".into(),
+                object_label: Some("Offstage Ltd".into()),
                 object_entity_id: Some(absent),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
@@ -1201,7 +1432,7 @@ mod tests {
             .find(|n| n.id == absent)
             .expect("a node must be minted for the off-enrichment entity");
         assert_eq!(target.kind, "entity");
-        assert_eq!(target.name, "Offstage Ltd");
+        assert_eq!(target.name.as_deref(), Some("Offstage Ltd"));
     }
 
     #[test]
@@ -1213,7 +1444,7 @@ mod tests {
             .iter()
             .find(|n| n.kind == "literal")
             .expect("a literal node must be synthesized for the literal-object statement");
-        assert_eq!(literal_node.name, "blue");
+        assert_eq!(literal_node.name.as_deref(), Some("blue"));
         assert_eq!(literal_node.type_qname, "");
         assert_ne!(
             literal_node.id, [0u8; 16],
@@ -1280,12 +1511,12 @@ mod tests {
             entities: vec![
                 EnrichedEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EnrichedEntity {
                     id: [3u8; 16],
-                    name: "senior engineer".into(),
+                    name: Some("senior engineer".into()),
                     type_qname: "brain:role".into(),
                 },
             ],
@@ -1294,9 +1525,9 @@ mod tests {
                 // object's id. Leaving it `None` would describe a literal.
                 object_entity_id: Some([3u8; 16]),
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "role".into(),
-                object_label: "senior engineer".into(),
+                object_label: Some("senior engineer".into()),
                 confidence: 0.95,
                 event_at_unix_nanos: None,
             }],
@@ -1319,28 +1550,28 @@ mod tests {
         let enr = GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: [4u8; 16],
-                name: "Northwind".into(),
+                name: Some("Northwind".into()),
                 type_qname: "Organization".into(),
             }],
             statements: vec![EnrichedStatement {
                 object_entity_id: None,
                 id: [5u8; 16],
-                subject_name: "someone beyond the entity cap".into(),
+                subject_name: Some("someone beyond the entity cap".into()),
                 predicate: "brain:role".into(),
-                object_label: "lead".into(),
+                object_label: Some("lead".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
             }],
             relations: vec![
                 EnrichedRelation {
-                    from_name: "space:da6ce18abcb75e7bacc022e44956b287".into(),
+                    from_name: Some("space:da6ce18abcb75e7bacc022e44956b287".into()),
                     predicate: "brain:works_at".into(),
-                    to_name: "Northwind".into(),
+                    to_name: Some("Northwind".into()),
                 },
                 EnrichedRelation {
-                    from_name: "Northwind".into(),
+                    from_name: Some("Northwind".into()),
                     predicate: "brain:joined".into(),
-                    to_name: "Nobody Mentioned".into(),
+                    to_name: Some("Nobody Mentioned".into()),
                 },
             ],
         };
@@ -1362,20 +1593,20 @@ mod tests {
             entities: vec![
                 EnrichedEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EnrichedEntity {
                     id: [4u8; 16],
-                    name: "Northwind".into(),
+                    name: Some("Northwind".into()),
                     type_qname: "Organization".into(),
                 },
             ],
             statements: Vec::new(),
             relations: vec![EnrichedRelation {
-                from_name: "Priya".into(),
+                from_name: Some("Priya".into()),
                 predicate: "brain:works_at".into(),
-                to_name: "Northwind".into(),
+                to_name: Some("Northwind".into()),
             }],
         };
         let (graph, unresolved) = enrichment_to_graph_counted(Some(enr));
@@ -1417,7 +1648,7 @@ mod tests {
 
         let node = |i: [u8; 16], name: &str| EncodeGraphNode {
             id: i,
-            name: name.to_string(),
+            name: Some(name.to_string()),
             kind: "entity".to_string(),
             type_qname: String::new(),
         };
@@ -1431,7 +1662,8 @@ mod tests {
         };
 
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.graph = Some(EncodeStageGraph {
                 nodes: vec![node(priya, "Priya Sharma"), node(updates, "async updates")],
                 edges: vec![
@@ -1468,15 +1700,20 @@ mod tests {
         let a = [3u8; 16];
         let nil = [0u8; 16];
 
-        // Simulate the old writer: put a dangling edge in directly.
+        // Simulate the old writer: put a dangling edge in directly. The row
+        // names no subject, so the bundle's legal variant is the unattributed
+        // one — which is what makes writing it straight into the table a
+        // faithful stand-in for a producer that predates the seal.
         let wtxn = db.write_txn().unwrap();
+        seed_row(&wtxn, id, None);
+        let keying = keying_for(&wtxn, id);
         {
             let mut table = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
             let bundle = EncodeStageArtifact {
                 graph: Some(EncodeStageGraph {
                     nodes: vec![EncodeGraphNode {
                         id: a,
-                        name: "A".into(),
+                        name: Some("A".into()),
                         kind: "entity".into(),
                         type_qname: String::new(),
                     }],
@@ -1492,22 +1729,39 @@ mod tests {
                 ..Default::default()
             };
             let json = serde_json::to_string(&bundle).unwrap();
-            table.insert(&id, json.as_str()).unwrap();
+            // The row names no subject, so the bundle seals under the
+            // space-level payload key. Written through `seal` rather than as
+            // a plaintext value, because there is no plaintext variant.
+            table
+                .insert(
+                    &id,
+                    brain_metadata::tables::memory_payload::seal(
+                        Some(&fixture_keys()),
+                        &keying,
+                        brain_metadata::MemoryPayloadClass::Artifacts,
+                        json.as_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
         }
         wtxn.commit().unwrap();
         assert_eq!(read_bundle(&db, id).unwrap().graph.unwrap().edges.len(), 1);
 
-        // Any later write — here one that only sets HyPE — repairs it.
+        // Any later write — here one that only sets keyword terms — repairs it.
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
-            b.hype_questions = vec!["what does A do?".into()];
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
+            b.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["a".into()],
+            }];
         })
         .unwrap();
         wtxn.commit().unwrap();
 
         let after = read_bundle(&db, id).unwrap();
         assert!(after.graph.unwrap().edges.is_empty(), "stale edge pruned");
-        assert_eq!(after.hype_questions.len(), 1, "the actual write landed");
+        assert_eq!(after.keyword_fields.len(), 1, "the actual write landed");
     }
 
     #[test]
@@ -1515,8 +1769,12 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [13u8; 16];
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
-            b.hype_questions = vec!["q".into()];
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
+            b.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["q".into()],
+            }];
         })
         .unwrap();
         wtxn.commit().unwrap();
@@ -1545,7 +1803,7 @@ mod tests {
             .into_iter()
             .map(|id| EncodeGraphNode {
                 id,
-                name: "n".to_string(),
+                name: Some("n".to_string()),
                 kind: "entity".to_string(),
                 type_qname: String::new(),
             })
@@ -1566,10 +1824,12 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [4u8; 16];
         let wtxn = db.write_txn().unwrap();
+        seed_sealed_row(&wtxn, id);
         put_sync_artifact(
             &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
             id,
-            vec![0.1],
             sync_record(id, 1, 0.5, 100, 0, 1, 4),
             vec![],
         )
@@ -1587,7 +1847,8 @@ mod tests {
             let (_dir, db) = open_db();
             let id = [5u8; 16];
             let wtxn = db.write_txn().unwrap();
-            merge_memory_artifact(&wtxn, id, |b| {
+            seed_sealed_row(&wtxn, id);
+            merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
                 b.graph = Some(EncodeStageGraph {
                     nodes: edge_endpoints(),
                     edges: vec![edge_of_kind(kind)],
@@ -1612,7 +1873,8 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [6u8; 16];
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.graph = Some(EncodeStageGraph {
                 nodes: edge_endpoints(),
                 edges: vec![edge_of_kind("similar_to"), edge_of_kind("followed_by")],
@@ -1634,7 +1896,8 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [8u8; 16];
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.graph = Some(EncodeStageGraph {
                 nodes: edge_endpoints(),
                 edges: vec![
@@ -1648,7 +1911,8 @@ mod tests {
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             let existing = b.graph.take().unwrap_or_default();
             b.graph = Some(replace_owned_edges(
                 existing,
@@ -1667,5 +1931,52 @@ mod tests {
             &db,
             MemoryId::from_be_bytes(id)
         ));
+    }
+
+    #[test]
+    fn artifact_errors_preserve_fault_kind_and_context() {
+        let cases = [
+            (
+                ArtifactError::Storage {
+                    context: "artifact read",
+                    source: redb::StorageError::Corrupted("x".into()),
+                },
+                StorageFault::Corrupted,
+            ),
+            (
+                ArtifactError::Storage {
+                    context: "vector write",
+                    source: redb::StorageError::ValueTooLarge(1 << 32),
+                },
+                StorageFault::ValueTooLarge,
+            ),
+            (
+                ArtifactError::Table {
+                    context: "open memory_artifacts",
+                    source: redb::TableError::TableDoesNotExist("T".into()),
+                },
+                StorageFault::Misuse,
+            ),
+            (
+                ArtifactError::Storage {
+                    context: "artifact remove",
+                    source: redb::StorageError::DatabaseClosed,
+                },
+                StorageFault::ReopenRequired(MetadataReopenCause::DatabaseClosed),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.storage_fault(), expected);
+        }
+
+        let serialize = ArtifactError::Serialize {
+            context: "artifact serialize",
+            source: serde_json::from_str::<String>("{").unwrap_err(),
+        };
+        assert_eq!(serialize.storage_fault(), StorageFault::Misuse);
+        assert!(serialize.to_string().contains("artifact serialize"));
+
+        let enrichment = ArtifactError::Enrichment("reader failed".into());
+        assert_eq!(enrichment.storage_fault(), StorageFault::Transient);
     }
 }

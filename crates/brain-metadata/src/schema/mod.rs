@@ -3,6 +3,8 @@
 
 pub mod apply;
 pub mod declared;
+pub mod hierarchy;
 pub mod kind;
 pub mod predicate;
+pub mod qnames;
 pub mod store;

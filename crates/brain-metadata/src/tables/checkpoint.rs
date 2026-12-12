@@ -68,7 +68,7 @@ pub struct CheckpointMeta {
     pub metadata_version_at_checkpoint: u64,
 
     /// Unix nanoseconds at the moment the checkpoint worker began
-    /// step 1 of (the `CHECKPOINT_BEGIN` write).
+    /// step 1 (the `CHECKPOINT_BEGIN` write).
     pub started_at_unix_nanos: u64,
 
     /// Unix nanoseconds at the moment the checkpoint worker finished
@@ -149,6 +149,21 @@ pub fn latest(
         }
         None => Ok(None),
     }
+}
+
+/// The highest `durable_lsn` any recorded checkpoint promises, or 0 when no
+/// checkpoint has completed. This is the point recovery resumes from: it
+/// never regresses while rows survive, whatever order checkpoint ids were
+/// assigned in.
+pub fn max_durable_lsn(
+    table: &ReadOnlyTable<u64, CheckpointMeta>,
+) -> Result<u64, redb::StorageError> {
+    let mut highest = 0u64;
+    for entry in table.iter()? {
+        let (_id, value) = entry?;
+        highest = highest.max(value.value().durable_lsn);
+    }
+    Ok(highest)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -243,6 +258,41 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
         assert!(latest(&t).unwrap().is_none());
+    }
+
+    #[test]
+    fn max_durable_lsn_on_empty_table_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        {
+            let _t = wtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+        assert_eq!(max_durable_lsn(&t).unwrap(), 0);
+    }
+
+    #[test]
+    fn max_durable_lsn_ignores_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let mut id_five = sample(5);
+        id_five.durable_lsn = 500;
+        let mut id_one = sample(1);
+        id_one.durable_lsn = 900;
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+            t.insert(&5u64, &id_five).unwrap();
+            t.insert(&1u64, &id_one).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+        assert_eq!(latest(&t).unwrap().unwrap().checkpoint_id, 5);
+        assert_eq!(max_durable_lsn(&t).unwrap(), 900);
     }
 
     #[test]

@@ -5,13 +5,14 @@
 //! `audit_by_*` / `audit_recent_*` are MVCC-safe (`&ReadTransaction`).
 
 use brain_core::{AuditId, MemoryId};
-use redb::{ReadTransaction, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::audit::{
     extraction_status, ExtractionAudit, ResolutionAudit, ENTITY_RESOLUTION_AUDIT_TABLE,
     EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE, EXTRACTOR_AUDIT_BY_MEMORY_TABLE,
     EXTRACTOR_AUDIT_BY_TIME_TABLE, EXTRACTOR_AUDIT_TABLE, OUTPUTS_CAP,
 };
+use crate::tables::scope::RowScope;
 
 #[derive(thiserror::Error, Debug)]
 pub enum AuditOpError {
@@ -64,8 +65,8 @@ pub fn audit_write(wtxn: &WriteTransaction, audit: &ExtractionAudit) -> Result<(
 }
 
 /// Write one entity-resolution audit row into
-/// [`ENTITY_RESOLUTION_AUDIT_TABLE`]. The key is the row's UUIDv7
-/// `audit_id`, which keeps the table time-ordered.
+/// [`ENTITY_RESOLUTION_AUDIT_TABLE`]. The key names the owning scope and the
+/// row's UUIDv7 `audit_id`, so a space erase reaches every resolution row.
 ///
 /// Caller commits the same `wtxn` that performed the audited mutation
 /// (e.g. the entity tombstone) so the audit and the state change land
@@ -73,10 +74,18 @@ pub fn audit_write(wtxn: &WriteTransaction, audit: &ExtractionAudit) -> Result<(
 /// [`audit_write`] (which targets the extraction log).
 pub fn resolution_audit_write(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     audit: &ResolutionAudit,
 ) -> Result<(), AuditOpError> {
     let mut t = wtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE)?;
-    t.insert(&audit.audit_id_bytes, audit)?;
+    t.insert(
+        &(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            audit.audit_id_bytes,
+        ),
+        audit,
+    )?;
     Ok(())
 }
 

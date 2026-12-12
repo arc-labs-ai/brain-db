@@ -1,20 +1,13 @@
-//! Edge-case coverage for the relation-type identifier validator
-//! plus the implicit-write cardinality default. Mirrors
-//! `predicate_edge_cases.rs` for the relation-type side.
+//! Relation-type identifier validation and implicit cardinality defaults.
 //!
-//! Resolutions in force:
-//! - Validator stays ASCII-only `[a-z][a-z0-9_]*` (unicode REJECTED).
-//! - `NAME_MAX_LEN = 64` (64 accepted, 65 rejected).
-//! - Special chars rejected.
-//! - Implicit `relation_type_intern_or_get` MUST default cardinality
-//!   to `ManyToMany` so schemaless writes never trip the
-//!   auto-supersession / CardinalityViolation path.
+//! Namespaces match `[a-z0-9][a-z0-9_-]*` and contain at most 64 bytes.
 
-use brain_core::Cardinality;
+use brain_core::{Cardinality, NAMESPACE_NAME_MAX_LEN};
 use brain_metadata::relation::types::{
     relation_type_intern_or_get, relation_type_lookup_by_qname, RelationTypeOpError,
-    NAMESPACE_MAX_LEN, NAME_MAX_LEN,
 };
+use brain_metadata::DeclScope;
+use brain_protocol::schema::validator::SCHEMA_NAME_MAX_LEN;
 use redb::ReadableDatabase;
 
 fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
@@ -33,13 +26,14 @@ fn assert_invalid(err: RelationTypeOpError) {
 
 #[test]
 fn name_at_max_len_is_accepted() {
-    assert_eq!(NAME_MAX_LEN, 64);
+    assert_eq!(SCHEMA_NAME_MAX_LEN, 64);
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let name: String = "a".repeat(NAME_MAX_LEN);
-    let id = relation_type_intern_or_get(&wtxn, "acme", &name, 0, 0).expect("64 chars accepted");
+    let name: String = "a".repeat(SCHEMA_NAME_MAX_LEN);
+    let id = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), &name, 0, 0)
+        .expect("64 chars accepted");
     wtxn.commit().unwrap();
     assert_eq!(id.raw(), 1);
 }
@@ -50,21 +44,21 @@ fn name_one_over_max_len_is_rejected() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let name: String = "a".repeat(NAME_MAX_LEN + 1);
-    let err = relation_type_intern_or_get(&wtxn, "acme", &name, 0, 0).unwrap_err();
+    let name: String = "a".repeat(SCHEMA_NAME_MAX_LEN + 1);
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), &name, 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
 #[test]
 fn namespace_at_max_len_is_accepted() {
-    assert_eq!(NAMESPACE_MAX_LEN, 32);
+    assert_eq!(NAMESPACE_NAME_MAX_LEN, 64);
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let ns: String = "a".repeat(NAMESPACE_MAX_LEN);
-    let id =
-        relation_type_intern_or_get(&wtxn, &ns, "x", 0, 0).expect("32-char namespace accepted");
+    let ns: String = "a".repeat(NAMESPACE_NAME_MAX_LEN);
+    let id = relation_type_intern_or_get(&wtxn, DeclScope::base(&ns), "x", 0, 0)
+        .expect("maximum-length namespace accepted");
     wtxn.commit().unwrap();
     assert_eq!(id.raw(), 1);
 }
@@ -75,8 +69,8 @@ fn namespace_one_over_max_len_is_rejected() {
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
 
-    let ns: String = "a".repeat(NAMESPACE_MAX_LEN + 1);
-    let err = relation_type_intern_or_get(&wtxn, &ns, "x", 0, 0).unwrap_err();
+    let ns: String = "a".repeat(NAMESPACE_NAME_MAX_LEN + 1);
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base(&ns), "x", 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
@@ -89,7 +83,7 @@ fn empty_namespace_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "", "x", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base(""), "x", 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
@@ -98,7 +92,7 @@ fn empty_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "acme", "", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "", 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
@@ -111,7 +105,9 @@ fn unicode_letter_in_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "acme", "reports_to\u{0301}", 0, 0).unwrap_err();
+    let err =
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "reports_to\u{0301}", 0, 0)
+            .unwrap_err();
     assert_invalid(err);
 }
 
@@ -120,7 +116,8 @@ fn unicode_first_char_in_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "acme", "\u{00DF}rel", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "\u{00DF}rel", 0, 0)
+        .unwrap_err();
     assert_invalid(err);
 }
 
@@ -129,7 +126,8 @@ fn emoji_in_namespace_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "ac\u{1F600}me", "x", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("ac\u{1F600}me"), "x", 0, 0)
+        .unwrap_err();
     assert_invalid(err);
 }
 
@@ -142,7 +140,8 @@ fn colon_in_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "acme", "rep:to", 0, 0).unwrap_err();
+    let err =
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "rep:to", 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
@@ -151,7 +150,8 @@ fn hyphen_in_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "acme", "reports-to", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "reports-to", 0, 0)
+        .unwrap_err();
     assert_invalid(err);
 }
 
@@ -160,7 +160,8 @@ fn whitespace_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "acme", "reports to", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "reports to", 0, 0)
+        .unwrap_err();
     assert_invalid(err);
 }
 
@@ -169,20 +170,22 @@ fn uppercase_first_char_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "Acme", "x", 0, 0).unwrap_err();
+    let err = relation_type_intern_or_get(&wtxn, DeclScope::base("Acme"), "x", 0, 0).unwrap_err();
     assert_invalid(err);
-    let err = relation_type_intern_or_get(&wtxn, "acme", "Reports", 0, 0).unwrap_err();
+    let err =
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "Reports", 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
 #[test]
-fn leading_digit_is_rejected() {
+fn leading_digit_namespace_is_accepted_and_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let err = relation_type_intern_or_get(&wtxn, "9acme", "x", 0, 0).unwrap_err();
-    assert_invalid(err);
-    let err = relation_type_intern_or_get(&wtxn, "acme", "9reports", 0, 0).unwrap_err();
+    relation_type_intern_or_get(&wtxn, DeclScope::base("1acme"), "x", 0, 0)
+        .expect("digit-leading namespace is accepted");
+    let err =
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "9reports", 0, 0).unwrap_err();
     assert_invalid(err);
 }
 
@@ -195,16 +198,17 @@ fn same_name_different_namespaces_are_independent_types() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let a = relation_type_intern_or_get(&wtxn, "acme", "reports_to", 0, 0).unwrap();
-    let b = relation_type_intern_or_get(&wtxn, "crm", "reports_to", 0, 0).unwrap();
+    let a =
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "reports_to", 0, 0).unwrap();
+    let b = relation_type_intern_or_get(&wtxn, DeclScope::base("crm"), "reports_to", 0, 0).unwrap();
     wtxn.commit().unwrap();
     assert_ne!(a, b);
 
     let rtxn = db.begin_read().unwrap();
-    let a_row = relation_type_lookup_by_qname(&rtxn, "acme", "reports_to")
+    let a_row = relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme"), "reports_to")
         .unwrap()
         .unwrap();
-    let b_row = relation_type_lookup_by_qname(&rtxn, "crm", "reports_to")
+    let b_row = relation_type_lookup_by_qname(&rtxn, DeclScope::base("crm"), "reports_to")
         .unwrap()
         .unwrap();
     assert_eq!(a_row.id, a);
@@ -225,11 +229,11 @@ fn implicit_intern_defaults_to_many_to_many() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let _ = relation_type_intern_or_get(&wtxn, "acme", "follows", 0, 0).unwrap();
+    let _ = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "follows", 0, 0).unwrap();
     wtxn.commit().unwrap();
 
     let rtxn = db.begin_read().unwrap();
-    let rt = relation_type_lookup_by_qname(&rtxn, "acme", "follows")
+    let rt = relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme"), "follows")
         .unwrap()
         .expect("row exists");
     assert_eq!(rt.cardinality, Cardinality::ManyToMany);
@@ -244,13 +248,14 @@ fn implicit_intern_is_idempotent_and_keeps_default_cardinality() {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     let wtxn = db.begin_write().unwrap();
-    let id1 = relation_type_intern_or_get(&wtxn, "acme", "follows", 0, 0).unwrap();
-    let id2 = relation_type_intern_or_get(&wtxn, "acme", "follows", 7, 100).unwrap();
+    let id1 = relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "follows", 0, 0).unwrap();
+    let id2 =
+        relation_type_intern_or_get(&wtxn, DeclScope::base("acme"), "follows", 7, 100).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(id1, id2);
 
     let rtxn = db.begin_read().unwrap();
-    let rt = relation_type_lookup_by_qname(&rtxn, "acme", "follows")
+    let rt = relation_type_lookup_by_qname(&rtxn, DeclScope::base("acme"), "follows")
         .unwrap()
         .unwrap();
     assert_eq!(rt.cardinality, Cardinality::ManyToMany);

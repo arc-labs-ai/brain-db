@@ -92,109 +92,114 @@ async fn do_scrub_cycle(
     if cfg.batch_size == 0 {
         return Ok(0);
     }
-    let metadata = ctx.ops.executor.metadata.clone();
     let started = Instant::now();
+    let mut grand_total_removed = 0usize;
+    for metadata in ctx.ops.executor.stores.sweep_targets() {
+        // ── Step A: collect orphans from EDGES_OUT above cursor. ────
+        let start_cursor = worker.out_cursor.lock().clone();
+        let out_orphans = collect_orphans_out(
+            &metadata,
+            start_cursor,
+            cfg.batch_size,
+            &started,
+            cfg.max_runtime,
+        )?;
 
-    // ── Step A: collect orphans from EDGES_OUT above cursor. ────
-    let start_cursor = worker.out_cursor.lock().clone();
-    let out_orphans = collect_orphans_out(
-        &metadata,
-        start_cursor,
-        cfg.batch_size,
-        &started,
-        cfg.max_runtime,
-    )?;
-
-    // ── Step B: delete EDGES_OUT orphans + their mirrors. ───────
-    let mut total_removed = 0usize;
-    if !out_orphans.victims.is_empty() {
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Ops(format!("scrub out wtxn: {e:?}")))?;
-        {
-            let mut out = wtxn
-                .open_table(EDGES_TABLE)
-                .map_err(|e| WorkerError::Ops(format!("open EDGES: {e:?}")))?;
-            let mut rev = wtxn
-                .open_table(EDGES_REVERSE_TABLE)
-                .map_err(|e| WorkerError::Ops(format!("open EDGES_REVERSE: {e:?}")))?;
-            for key in &out_orphans.victims {
-                let fwd_bytes = key.encode();
-                let rev_key = EdgeKey {
-                    from: key.to,
-                    kind: key.kind,
-                    to: key.from,
-                    disambiguator: key.disambiguator,
-                };
-                let rev_bytes = rev_key.encode();
-                out.remove(fwd_bytes.as_slice())
-                    .map_err(|e| WorkerError::Ops(format!("EDGES remove: {e:?}")))?;
-                rev.remove(rev_bytes.as_slice())
-                    .map_err(|e| WorkerError::Ops(format!("EDGES_REVERSE mirror remove: {e:?}")))?;
-                total_removed += 1;
-            }
-        }
-        wtxn.commit()
-            .map_err(|e| WorkerError::Ops(format!("scrub out commit: {e:?}")))?;
-    }
-
-    // Advance / wrap cursor based on step A's scan progress.
-    {
-        let mut cursor = worker.out_cursor.lock();
-        *cursor = if out_orphans.scanned_to_end {
-            None
-        } else {
-            out_orphans.last_scanned
-        };
-    }
-
-    // Yield between phases (mutex never held across .await).
-    glommio::executor().yield_if_needed().await;
-
-    // ── Step C: full pass over EDGES_IN; catch orphans where the
-    //    source is dead. ──────────────────────────────────────────
-    if !ctx.is_shutdown() && started.elapsed() < cfg.max_runtime {
-        let in_orphans = collect_orphans_in(&metadata, cfg.batch_size, &started, cfg.max_runtime)?;
-        if !in_orphans.victims.is_empty() {
+        // ── Step B: delete EDGES_OUT orphans + their mirrors. ───────
+        let mut total_removed = 0usize;
+        if !out_orphans.victims.is_empty() {
             let wtxn = metadata
                 .write_txn()
-                .map_err(|e| WorkerError::Ops(format!("scrub in wtxn: {e:?}")))?;
+                .map_err(|e| WorkerError::Ops(format!("scrub out wtxn: {e:?}")))?;
             {
-                let mut rev = wtxn
-                    .open_table(EDGES_REVERSE_TABLE)
-                    .map_err(|e| WorkerError::Ops(format!("open EDGES_REVERSE: {e:?}")))?;
                 let mut out = wtxn
                     .open_table(EDGES_TABLE)
                     .map_err(|e| WorkerError::Ops(format!("open EDGES: {e:?}")))?;
-                for key in &in_orphans.victims {
-                    // `key` is keyed from the reverse table perspective
-                    // (from = victim's target, to = victim's source).
-                    let rev_bytes = key.encode();
-                    let fwd_key = EdgeKey {
+                let mut rev = wtxn
+                    .open_table(EDGES_REVERSE_TABLE)
+                    .map_err(|e| WorkerError::Ops(format!("open EDGES_REVERSE: {e:?}")))?;
+                for key in &out_orphans.victims {
+                    let fwd_bytes = key.encode();
+                    let rev_key = EdgeKey {
                         from: key.to,
                         kind: key.kind,
                         to: key.from,
                         disambiguator: key.disambiguator,
                     };
-                    let fwd_bytes = fwd_key.encode();
-                    rev.remove(rev_bytes.as_slice())
-                        .map_err(|e| WorkerError::Ops(format!("EDGES_REVERSE remove: {e:?}")))?;
+                    let rev_bytes = rev_key.encode();
                     out.remove(fwd_bytes.as_slice())
-                        .map_err(|e| WorkerError::Ops(format!("EDGES mirror remove: {e:?}")))?;
+                        .map_err(|e| WorkerError::Ops(format!("EDGES remove: {e:?}")))?;
+                    rev.remove(rev_bytes.as_slice()).map_err(|e| {
+                        WorkerError::Ops(format!("EDGES_REVERSE mirror remove: {e:?}"))
+                    })?;
                     total_removed += 1;
                 }
             }
             wtxn.commit()
-                .map_err(|e| WorkerError::Ops(format!("scrub in commit: {e:?}")))?;
+                .map_err(|e| WorkerError::Ops(format!("scrub out commit: {e:?}")))?;
         }
-    }
 
-    trace!(
-        removed = total_removed,
-        cycle_ms = started.elapsed().as_millis() as u64,
-        "edge scrub cycle"
-    );
-    Ok(total_removed)
+        // Advance / wrap cursor based on step A's scan progress.
+        {
+            let mut cursor = worker.out_cursor.lock();
+            *cursor = if out_orphans.scanned_to_end {
+                None
+            } else {
+                out_orphans.last_scanned
+            };
+        }
+
+        // Yield between phases (mutex never held across .await).
+        glommio::executor().yield_if_needed().await;
+
+        // ── Step C: full pass over EDGES_IN; catch orphans where the
+        //    source is dead. ──────────────────────────────────────────
+        if !ctx.is_shutdown() && started.elapsed() < cfg.max_runtime {
+            let in_orphans =
+                collect_orphans_in(&metadata, cfg.batch_size, &started, cfg.max_runtime)?;
+            if !in_orphans.victims.is_empty() {
+                let wtxn = metadata
+                    .write_txn()
+                    .map_err(|e| WorkerError::Ops(format!("scrub in wtxn: {e:?}")))?;
+                {
+                    let mut rev = wtxn
+                        .open_table(EDGES_REVERSE_TABLE)
+                        .map_err(|e| WorkerError::Ops(format!("open EDGES_REVERSE: {e:?}")))?;
+                    let mut out = wtxn
+                        .open_table(EDGES_TABLE)
+                        .map_err(|e| WorkerError::Ops(format!("open EDGES: {e:?}")))?;
+                    for key in &in_orphans.victims {
+                        // `key` is keyed from the reverse table perspective
+                        // (from = victim's target, to = victim's source).
+                        let rev_bytes = key.encode();
+                        let fwd_key = EdgeKey {
+                            from: key.to,
+                            kind: key.kind,
+                            to: key.from,
+                            disambiguator: key.disambiguator,
+                        };
+                        let fwd_bytes = fwd_key.encode();
+                        rev.remove(rev_bytes.as_slice()).map_err(|e| {
+                            WorkerError::Ops(format!("EDGES_REVERSE remove: {e:?}"))
+                        })?;
+                        out.remove(fwd_bytes.as_slice())
+                            .map_err(|e| WorkerError::Ops(format!("EDGES mirror remove: {e:?}")))?;
+                        total_removed += 1;
+                    }
+                }
+                wtxn.commit()
+                    .map_err(|e| WorkerError::Ops(format!("scrub in commit: {e:?}")))?;
+            }
+        }
+
+        trace!(
+            removed = total_removed,
+            cycle_ms = started.elapsed().as_millis() as u64,
+            "edge scrub cycle"
+        );
+        grand_total_removed = grand_total_removed.saturating_add(total_removed);
+    }
+    Ok(grand_total_removed)
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +255,7 @@ fn collect_orphans_out(
     let mut scanned = 0usize;
 
     for entry in out
-        .range::<&[u8]>(from_bytes.as_slice()..)
+        .range(from_bytes.as_slice()..)
         .map_err(|e| WorkerError::Ops(format!("EDGES range: {e:?}")))?
     {
         let (key, _) = entry.map_err(|e| WorkerError::Ops(format!("EDGES row: {e:?}")))?;

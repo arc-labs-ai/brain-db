@@ -1,6 +1,9 @@
 # 05.03 Read Pipeline
 
-The read-side cognitive primitives: RECALL (similarity search), PLAN (graph paths from start to goal), and REASON (supporting and contradicting evidence). These all start from a vector lookup and then differ in how they traverse the edge graph.
+The read-side cognitive primitives: RECALL (the primary read), PLAN (graph paths from start to goal), and REASON (supporting and contradicting evidence). These all start from a vector lookup and then differ in how they traverse the edge graph.
+
+Every latency number in this file is a **design target**. No read percentile has
+been measured; do not publish one as though it had been.
 
 ## RECALL
 
@@ -13,73 +16,182 @@ second client read verb; RECALL returns the answer as a membership shape
 ### 1. Semantic contract
 
 ```
-RECALL(cue_text, agent_id, filter, max_results, ...) → RecallAnswer
+RECALL(cue_text, space_id, filter, max_results, ...) → RecallAnswer
 ```
 
 Brain runs a single pipeline on every request:
 
 ```
-RECALL → validate → embed cue → fan out to three retrievers
-       (semantic / lexical / graph, all always-wired)
-       → RRF fusion (k=60)
-       → filter chain (tombstone, kind, context, temporal,
-         confidence, salience, supersession)
-       → metadata enrichment from redb
-       → cross-encoder rerank (always-on when the model is loaded)
+RECALL → validate → embed cue → lexical + ANN retrieval
+       → memory-to-memory graph expansion when `include_graph` is set
+         (seeded from top direct hits)
+       → claim lookup when `resolved_cell` declares a cell
+       → overlay the transaction's buffered writes when `txn_id` is set
+       → RRF fusion (k=30) → filter chain → limit
+       → hydrate from the pinned generation
        → membership: keep the answer set inside a relevance band,
          shape by cardinality → Single / Many / None
        → wire response
 ```
 
-The three retrievers are mandatory shard wiring — they are never `None`. The
-cross-encoder rerank runs on every read whenever the model is loaded; there is
-no request flag. The only control is the deploy-time `config.rerank.enabled`
-load gate — when the operator opts out, no model loads and the pipeline returns
-RRF-only ordering (no error). Schema declarations do not gate any stage of this
-pipeline. They only narrow what `STATEMENT_CREATE` / `RELATION_CREATE` and
-predicate-aware filters accept.
+Exact-space RECALL runs lexical and ANN lanes by default. The memory-to-memory
+edge graph lane runs only when `include_graph` is true. Claim lookup uses the
+caller-declared `resolved_cell`; the engine does not infer subjects or cells
+from cue text. A request using `scope = Namespace` is refused: exact-space
+RECALL is pinned to one `(namespace, space, generation)` snapshot.
+
+Graph-reached memories that no direct lane found rank after direct hits; their
+ids appear in `trace.assembly.graph_only_demoted`. Claim results are returned in
+`claims`, not as a retriever lane. RRF uses the exact-space plan's fixed k=30.
+The default request runs lexical and ANN lanes only.
+
+**The rerank is a load gate, not a request flag.** There is no rerank field on
+`RecallRequest`, so there is nothing for a caller to opt into and no
+capability-refusal code to return. The one control is deploy-time
+`[rerank] enabled`, which **defaults to `false`** in both `config/dev.toml` and
+`config/docker.toml`. The shipped pipeline is therefore RRF-only — and more than
+disabled: **no cross-encoder model ships in the image at all**, so
+`enabled = true` with nothing on disk is a **fatal boot error**; the shard
+refuses to start rather than fall back to RRF behind the operator's back.
+`MemoryResult.rerank_score` is `None` and `RecallTrace.rerank` is `None` on every
+read from a default deployment.
+
+Schema declarations do not gate any stage of this pipeline. They only narrow
+what `STATEMENT_CREATE` / `RELATION_CREATE` and predicate-aware filters
+accept.
 
 Crucially, membership is computed over the **full filtered candidate pool**, not
 a fixed top-K window. The relevance band (not a count) decides which memories
 belong to the answer; `max_results` is only a safety ceiling on how many members
 are returned, never the criterion that shapes the answer.
 
-### Recall scope — space (default) vs namespace-wide
+### Recall scope — exact space only
 
-RECALL carries a `scope` selector:
+RECALL reads one exact `(namespace, space, generation)` snapshot. `Space` is
+the wire default. `Namespace` scope is refused because this read path never
+widens its snapshot across spaces.
 
-```rust
-enum RecallScope { Space, Namespace }   // wire default: Space
-```
+### Exact-space resident RECALL trace
 
-- **`Space`** (default, unchanged): the request is served by the single shard the
-  caller's `(namespace, space)` hashes to (`shard_for_space`), and the pipeline
-  above runs once on that shard.
-- **`Namespace`**: the request spans **every space in the caller's own namespace**.
-  Because a namespace's spaces hash across shards (shared-nothing shards, each with
-  its own indexes), the connection layer **fans the RECALL out to all shards in
-  parallel**; each shard runs the retrieval pipeline with its scope filter widened
-  from `(namespace, space)` to `namespace_id` only (all spaces it holds), and
-  returns **raw scored candidates** (per-lane scores, not yet shaped). The router
-  then **globally merges** the per-shard pools (RRF), and the membership / precision
-  shaping runs **once over the merged pool** — so `Single`/`Many`/`None` and the
-  precision decision are computed globally, not per shard.
+The resident trace reports two populations. Retriever diagnostics count
+predicate evaluations and rejections before fusion, and the semantic lane
+also counts confidence rejections. Each lane reports its full candidate count
+and samples up to 64 candidates in lane rank order, with IDs and scores and
+empty text. Semantic space reads report the measured frame and row counts.
 
-Authorization reuses the existing `RECALL` permission: a key that may RECALL may
-request `scope = Namespace`. **Tenant-isolation invariant (non-negotiable):** a
-namespace-wide RECALL returns only rows of the caller's own `namespace_id`. Each
-shard's filter pins `namespace_id`, and the router never merges across namespaces —
-`scope = Namespace` can never surface another tenant's data. `act_as` still selects
-the effective identity; the namespace-wide span is over the *effective* namespace.
+The lexical retriever's `status_detail` carries the whole plan even when the
+lexical retriever is skipped. The lane detail comes first, followed by
+` | operators=v1` and one space-separated record for each planned operator.
+An executed record has the form
+`name:estimate:rows,candidates,elapsed_us,bytes,fanout`. A planned operator
+that did not run uses `name:estimate:skipped`. An empty plan has no records.
+The estimate is the physical plan's row estimate, written as `exact(N)`,
+`estimated(N)` or `unknown`.
 
-`max_results` remains a global safety ceiling on the merged answer; each shard is
-additionally bounded to a per-shard top-K during fan-out so the merge cost stays
-proportional to one shard's work, not the whole corpus.
+Records appear in lexical access, lexical filter, semantic access, semantic
+filter, graph expansion, rank, transaction overlay, limit, hydrate and claim
+lookup order, omitting operators absent from the plan. Their names are
+`lexical-access`, `lexical-filter`, `semantic-access`, `semantic-filter`,
+`graph-expand`, `single-lane-rrf` or `fuse`, `txn-overlay`, `limit`, `hydrate`
+and `claim-lookup`. `fuse` covers every ranked lane, the graph lane included.
+Graph expansion reports edge entries read and memories reached. The
+transaction overlay reports buffered entries and the fused candidates it
+covered, and its elapsed time is the overlay work inside the lexical and
+semantic lanes. A claim lane runs beside the ranked pipeline: claim lookup
+reports the cell index rows read and the live claims it returned.
+Access reports inspected work and emitted candidates. Lexical access rows
+combine the source rows inspected for postings rebuild and the posting
+entries visited during lookup, also listed individually as `source_rows`
+and `posting_entries` in the lane detail when the lane runs. Filter candidates
+are predicate calls and rows are accepted calls, including repeated postings
+for the same memory. Rank, Limit and Hydrate report input candidates and
+output rows. Hydrate also reports payload bytes and returned edges in the
+fanout count.
+
+Elapsed time is in whole microseconds. A measured stage may have zero rows,
+zero candidates or an elapsed value that rounds to zero. Fused predicate time
+is measured at the callback and excluded from its access record. Rank time
+includes lane ordering and RRF. Total latency is independently measured wall
+time plus embedding, including diagnostic overhead. The carrier adds no
+timings to that total. Diagnostic integers saturate at the unsigned 64-bit
+ceiling, with the existing 32-bit structured counts saturating to their
+own width. The retriever statuses, candidate samples, and structured fields
+keep their existing meanings.
+
+The filter chain starts with the fused population. Exact-space execution
+applies no post-fusion predicates, so the six filter stages report the fused
+count and empty drop lists. Limit reports its measured survivor count and
+every dropped ID in fused order, tagged with its item kind. Fusion reports
+every fused ID in that same order with its RRF score and raw contributing
+lane scores. Both lists are bounded by the admitted candidate ceilings.
+Rerank is explicitly unapplied with zero candidates, zero latency and empty
+orders. With tracing disabled the response omits the trace.
+
+### Exact-space resident RECALL
+
+An authorized generation can execute an empty plan or Hydrate over Limit
+over ranked lanes. Ranking uses single-lane RRF for one lane and binary
+RRF for two, with k=30. The lanes are generation postings and an exact
+vector scan, optionally with a row filter. A unary ranking ceiling must
+cover its input lane's candidate ceiling.
+(`crates/brain-planner/src/query/lower.rs:58–181`,
+`crates/brain-planner/src/retrieval/fusion/logic.rs:25`,
+`crates/brain-planner/src/executor/resident_exact_recall.rs:232–247`)
+
+A requested hit limit of zero selects 50. Values above 1000 select 1000.
+The vector scan admits at most 4096 source rows. The lexical lane admits
+at most 65,536 candidates and both lanes together admit at most 69,632
+candidates before Limit. Hydration admits 8 MiB of response text and 4096
+returned memory edges in total.
+(`crates/brain-ops/src/handlers/recall.rs:99–109,985–990`,
+`crates/brain-planner/src/recall_limits.rs:1–5`)
+
+An uncovered postings rebuild admits at most 131,072 source rows, 64 MiB
+of source text, 8 MiB per document, and 1,048,576 distinct document-term
+insertions. Coverage is committed with the complete postings replacement.
+A postings scan admits 262,144 steps, charging both term probes and
+posting entries. Edge hydration examines at most 16,384 raw outgoing
+index entries across the request, including entries excluded from the
+memory-only response.
+(`crates/brain-planner/src/executor/resident_space_postings.rs:21–24,117–222`,
+`crates/brain-planner/src/executor/resident_exact_recall.rs:604–647`)
+
+Work-ceiling refusal ends the stream with one `RateLimited` (`0x0073`)
+error and zero hits. The HTTP mapping is 429 `rate_limited`. Internal
+plan and lowering failures use `Internal` (`0x0080`).
+(`crates/brain-ops/src/handlers/recall.rs:330–353`,
+`crates/brain-ops/src/error.rs:361–373`,
+`crates/brain-server/src/network/dispatch.rs:1385`,
+`crates/brain-protocol/src/shared/enums.rs:534–544`,
+`../brain-edge/src/error/mod.rs:142`)
+
+The shard dispatcher sets a single 30-second deadline for resident RECALL at
+dispatch, before queueing the request on the shard. Cue preparation and worker
+entry share that budget. Binding and execution receive the same expiry instant.
+(`crates/brain-server/src/shard/mod.rs:2265–2278,6381–6388`,
+`crates/brain-server/src/shard/space_operations.rs:1344–1368`,
+`crates/brain-planner/src/executor/query_context.rs:18–33`,
+`crates/brain-ops/src/handlers/recall.rs:425–455`)
+
+During execution, expiry or cancellation stops work at the next checkpoint.
+Expiry ends the stream with one terminal native ERROR frame carrying
+`QueryTimeout` (`0x0160`, `Unavailable`) and zero result hits. Cancellation
+ends the stream with `Cancelled` (`0x0085`) and zero result hits.
+(`crates/brain-planner/src/executor/resident_exact_recall.rs:781–842`,
+`crates/brain-server/src/network/dispatch.rs:1398–1399`,
+`crates/brain-server/src/network/dispatch.rs:3404–3436`)
+
+When brain-edge receives the native timeout, `POST /v1/recall` returns HTTP
+503 with error code `engine.unavailable` and omits `engine_code`
+(`../brain-edge/src/error/mod.rs:166,236–240`). Its independent HTTP
+request timeout defaults to 30 seconds (`BRAIN_EDGE_REQUEST_TIMEOUT_SECS`)
+and can return HTTP 408 first
+(`../brain-edge/src/config/mod.rs:122`, `../brain-edge/src/lib.rs:135–138`).
 
 ### MEMORY_LIST — enumeration, not search
 
 `MEMORY_LIST` (`0x0027`) is a distinct read *kind*: a non-ranked, paginated
-enumeration of the caller's `(namespace, agent)` memories in a stable order. It
+enumeration of the caller's `(namespace, space)` memories in a stable order. It
 does **not** run the retrieval pipeline — no cue, no embedding, no RRF, no
 rerank, no relevance suppression. Where RECALL answers *"what is relevant to this
 query"*, MEMORY_LIST answers *"what is stored here"*: it walks the tenant-scoped
@@ -88,18 +200,18 @@ cursor (seek pagination, never offset — page N costs the same as page 1 and pa
 are stable under concurrent writes). Filters (kind, tombstone state, created-time
 range, salience range) are applied during the scan; changing any filter or the
 sort invalidates an in-flight cursor (`stale_cursor`). It never crosses the
-`(namespace, agent)` boundary and never aggregates or counts the whole pool.
+`(namespace, space)` boundary and never aggregates or counts the whole pool.
 
 ### GRAPH_FETCH — typed-graph export, not search
 
 `GRAPH_FETCH` (`0x0163`) is the enumeration analogue for the *typed graph*: a
-non-ranked, paginated export of the caller's `(namespace, agent)` entities and
+non-ranked, paginated export of the caller's `(namespace, space)` entities and
 the edges between them, shaped as a node/edge set a graph-explorer UI renders
 directly. Like MEMORY_LIST it does **not** run the retrieval pipeline. It
 paginates over the subject-anchored statement index — the one typed-graph index
-that is `(namespace, agent)`-prefixed — and *derives* the entity set from
+that is `(namespace, space)`-prefixed — and *derives* the entity set from
 traversal (statement subjects/objects, plus the relation and mention neighbours
-of those entities) rather than a dedicated per-agent entity index; a
+of those entities) rather than a dedicated per-space entity index; a
 fully-isolated entity therefore does not surface. The default layer is the
 concept map (entity nodes + `Relation`/`Fact` edges); `include_statements` adds
 value-object statement nodes and `include_memories` adds source-memory nodes
@@ -107,7 +219,7 @@ with `Mentions` edges. The cursor is opaque and signed over the layer toggles.
 Because an entity can be reached on more than one page, the response guarantees
 **completeness, not disjointness**: every node/edge appears in at least one page,
 may repeat across pages, and carries a stable 16-byte id so the client dedups by
-id. It never crosses the `(namespace, agent)` boundary.
+id. It never crosses the `(namespace, space)` boundary.
 
 ### MEMORY_INSPECT — one memory's write story, not search
 
@@ -122,16 +234,16 @@ The response carries `found`, the `memory_id`, the `text`, and an
 `EncodeStageArtifact` bundle with the same shape the live ENCODE trace uses for
 its per-stage `artifact`: the embedding `vector`, the stored `record` (kind,
 salience, times, dims, text length), the analyzed `keyword_fields` (the exact
-terms the `memory_text` index matches on), the generated `hype_questions`, and
-the typed `graph` (nodes + edges). The bundle is persisted in the
-`memory_artifacts` table (§10.9a) and populated incrementally: the sync fields
-(vector, record, keywords) are present the instant the write acks; the graph and
-HyPE fields fill in as the async workers settle. A memory whose async stages
+terms the `memory_text` index matches on), and the typed `graph` (nodes + edges). The bundle is persisted in the
+`memory_artifacts` table (§10.9a) — except the vector, which is read from
+`memory_vectors`, its one durable home — and populated incrementally: the sync
+fields (record, keywords) are present the instant the write acks; the graph
+fills in as the async workers settle. A memory whose async stages
 have not yet run therefore returns `found = true` with those fields still empty
 — the same "how far along is this write" signal the ENCODE trace's drain window
 exposes, but readable for any memory at any later time.
 
-Scope is enforced by the memory's own `(namespace, agent)` owner: a
+Scope is enforced by the memory's own `(namespace, space)` owner: a
 `memory_id` owned by another tenant reads as `found = false`, indistinguishable
 from a missing one — an id never leaks cross-tenant. Requires the `RECALL`
 capability bit. A hard-forgotten or reclaimed memory returns `found = false`;
@@ -155,57 +267,91 @@ The query. Embedded with the same model used for stored memories.
 
 The cue can be a single word, a sentence, a longer document — whatever the agent thinks is a useful query. Note that very short cues may be ambiguous and produce broad results; very long cues are truncated by the embedder.
 
-#### agent_id
+#### space_id
 
-The owning agent. Returns are scoped to this agent's memories.
+The owning space. Returns are scoped to this space's memories.
 
-**Under `act_as` the scope is the effective agent.** When the request carries the `act_as` field (a trusted service principal reading on behalf of a tenant agent; defined in [`../04_wire_protocol/04_handshake.md`](../04_wire_protocol/04_handshake.md) §"Per-request identity (`act_as`)"), the `agent_filter` isolation scopes to the **effective** `(namespace, agent_id)` named in `act_as`, never to the connection principal. A `RECALL` under `act_as` therefore returns the **effective identity's** memories only — never the service principal's own, and never any other tenant's. The isolation boundary follows the effective identity for every read, exactly as the write path stamps rows with it.
+**Under `act_as` the scope is the effective agent.** When the request carries the `act_as` field (a trusted service principal reading on behalf of a tenant agent; defined in [`../04_wire_protocol/04_handshake.md`](../04_wire_protocol/04_handshake.md) §"Per-request identity (`act_as`)"), the `space_filter` isolation scopes to the **effective** `(namespace, space_id)` named in `act_as`, never to the connection principal. A `RECALL` under `act_as` therefore returns the **effective identity's** memories only — never the service principal's own, and never any other tenant's. The isolation boundary follows the effective identity for every read, exactly as the write path stamps rows with it.
 
 #### max_results
 
 A **safety ceiling** on how many members a `Many` answer may carry — not a
 ranking knob and not the criterion that shapes the answer. `0` ⇒ server default;
-an explicit value caps the returned member count. Max 1000. The answer's shape
+an explicit value caps the returned member count. A value above
+`MAX_RECALL_RESULTS` = 1000 is **clamped, never refused**
+(`crates/brain-ops/src/handlers/recall.rs:56,372-373`), so a caller cannot read
+the returned count as "that is all there is". The answer's shape
 (Single / Many / None) comes from the relevance band over the full candidate
 pool (§3), never from this number.
 
 #### filter
 
-A `RecallFilter`:
+The filter is not a nested struct on the wire — the request carries each
+dimension as its own field, so a client sets only what it means and the server
+never has to tell an absent filter from an empty one:
 
-```rust
-struct RecallFilter {
-    kind: Option<MemoryKind>,         // Episodic / Semantic / Consolidated
-    contexts: Option<Vec<ContextRef>>,// Limit to specific contexts
-    min_salience: Option<f32>,
-    max_age: Option<Duration>,
-    fingerprint_match: bool,          // Default true; same model only
-    tags: Option<Vec<String>>,        // Custom tags from metadata
-    custom: Vec<FilterRule>,          // Arbitrary metadata filters
-}
-```
+| Field | Default | Meaning |
+|---|---|---|
+| `kind_filter: Option<Vec<MemoryKind>>` | `None` | restrict to specific kinds |
+| `session_filter: Option<Vec<SessionId>>` | `None` | restrict to specific sessions; `None` spans the space |
+| `salience_floor: f32` | `0.0` | minimum salience |
+| `age_bound_unix_nanos: Option<u64>` | `None` | event-time lower bound |
+| `as_of_record_time_unix_nanos: Option<u64>` | `None` | bi-temporal record-time anchor (§"time travel") |
+| `confidence_threshold: f32` | `0.0` | drop results below this calibrated confidence |
 
-Most filters are optional; defaults are permissive.
+Each list is capped at 1024 entries. There are **no `tags` and no `custom`
+filter rules**: memories carry no client-defined tag set and no arbitrary
+metadata map, so there is nothing for such a filter to match. Structured
+attributes belong on entities and statements, which the typed-graph LIST ops
+query directly.
+
+There is likewise no `fingerprint_match` toggle. A shard serves one embedding
+model; a memory stamped with a different fingerprint is not comparable against
+the current query vector at all, so excluding it is not a filter the caller
+opts into.
+
+#### subject_name
+
+An optional explicit subject hint. It does not select or resolve a claim cell;
+claim lookup uses only the caller-declared `resolved_cell`. The server never
+mines subjects from the cue.
 
 #### include_text
 
-Whether to return the memory text in the response. Default false.
+Whether to return the memory text in the response. Default false. When unset,
+`MemoryResult.text` is the empty string.
 
-If true, Brain fetches text from the metadata store. Adds ~50 µs per result.
+If true, Brain fetches text from the metadata store in one batched read against
+the `texts` table. Per-member cost is a few microseconds to a few tens of
+microseconds, cache-dependent (§15).
 
-#### include_metadata
+#### include_edges
 
-Whether to include extra metadata fields. Default false.
+Whether each result carries its memory edges. Default false.
 
-#### consistency
+#### include_graph
 
-Either `Eventual` (default) or `ReadAfterWrite`.
+Opt-in memory-to-memory edge expansion, seeded from direct lexical and ANN hits
+and bounded by the exact-space graph limits. Default false; when false, graph
+work does not run. This flag does not request entity, statement, or relation
+enrichment.
 
-With ReadAfterWrite, the recall waits for the most recent writes to be searchable.
+#### trace
 
-#### confidence_min
+Opt-in structured observability (§21). When `true`, the **final** response frame
+carries a populated `RecallTrace`. Zero-cost when false: the pipeline computes
+the data either way but discards it unless asked.
 
-Optional. Filter results with similarity score below this threshold. Useful when the agent only wants strong matches.
+#### txn_id
+
+When set, RECALL overlays that transaction's buffered writes on the pinned
+snapshot. Lexical, ANN, graph, and claim reads observe the transaction's own
+pending encodes, links, and forgets. Without `txn_id`, RECALL reads only the
+pinned generation snapshot.
+
+#### scope
+
+`Space` (the default). `Namespace` is refused; see "Recall scope" above.
 
 ### 3. The response
 
@@ -215,13 +361,15 @@ retrieval-mechanism vocabulary in the response (no "episodic", no "grounded") �
 how the router found the memories is an internal concern the caller never sees.
 
 ```rust
-struct RecallAnswer {
+struct RecallResponseFrame {
     answer_kind: AnswerKind,          // Single | Many | None
-    memories: Vec<RecallResult>,      // 0 for None; see §"Lead vs. retained
+    memories: Vec<MemoryResult>,      // 0 for None; see §"Lead vs. retained
                                        // membership" below for Single/Many —
                                        // the count is NOT always 1 / 2+
-    partial: bool,                    // True if some shards failed
-    total_candidates: usize,          // Pre-filter count (for diagnostics)
+    is_final: bool,
+    cumulative_count: u32,
+    estimated_remaining: Option<u32>,
+    trace: Option<RecallTrace>,       // final frame only, and only with trace: true
 }
 
 enum AnswerKind {
@@ -230,15 +378,41 @@ enum AnswerKind {
     None,                             // no memory answers the cue (explicit absence)
 }
 
-struct RecallResult {
+struct MemoryResult {
     memory_id: MemoryId,
-    score: f32,                       // [-1, 1]; higher = more similar (provenance)
-    text: Option<String>,             // If include_text
-    metadata: Option<MemoryMetadata>, // If include_metadata
-    context_id: ContextId,
+    text: String,                     // empty unless include_text
+    similarity_score: f32,            // raw cosine (provenance)
+    confidence: f32,                  // calibrated, [0, 1]
+    salience: f32,
+    salience_initial: f32,            // what it was written with — decay is the difference
     kind: MemoryKind,
+    space_id: SpaceId,
+    session_id: SessionId,
+    created_at_unix_nanos: u64,
+    occurred_at_unix_nanos: Option<u64>,
+    last_accessed_at_unix_nanos: u64,
+    access_count: u32,                // RECALL hits + explicit gets
+    lsn: u64,                         // "subscribe from when this was written"
+    flags: u32,                       // ACTIVE 0x1, HARD_FORGOTTEN 0x2, CONSOLIDATED 0x4, DEDUP_BACKREF 0x8
+    consolidated_at_unix_nanos: Option<u64>,  // Some only for a worker-produced summary
+    edges_out_count: u32,             // denormalised, always present
+    edges_in_count: u32,              // denormalised, always present
+    contributing_retrievers: Vec<RetrieverName>,  // which lanes surfaced it
+    fused_score: f32,                 // the post-fusion score it was ranked on
+    rerank_score: Option<f32>,        // None unless a cross-encoder scored this hit
+    edges: Option<Vec<EdgeView>>,     // if include_edges
+    graph: Option<GraphEnrichment>,   // typed-graph enrichment; exact-space RECALL leaves it None
 }
 ```
+
+The response is a **frame**, not a single struct: the shape is shared with
+PLAN's and REASON's streamed replies, and a RECALL's answer arrives in one frame
+with `is_final: true`. There is no `partial` flag and no `total_candidates` on
+the wire; the pre-filter pool size is visible only in
+`RecallTrace.filter_chain.before` under `trace: true`.
+
+With `txn_id`, lexical, ANN, and optional graph lanes run over the pinned
+snapshot plus that transaction's buffered writes.
 
 #### The membership band (how the shape is decided)
 
@@ -278,14 +452,14 @@ hijacked the answer with no episodic fallback to catch it).
 The caller-facing contract is therefore:
 
 - **`Single`**: `memories[0]` is the committed answer. Any further entries
-  (`memories[1..]`) are retained relevance-band context, not part of the
+  (`memories[1..]`) are the retained relevance band, not part of the
   answer — present for provenance/fallback, not for display as additional
   results. A client that wants "the answer, nothing else" reads only index 0.
 - **`Many` via an uncommitted band** (no grounded commit fired): every entry in
   `memories` is part of the answer, per the pure-cardinality rule above — this
   is the common case and matches the original contract.
 - **`Many` via a committed enumerated set**: the committed set leads (in
-  committed/recency order); anything appended after it is retained context,
+  committed/recency order); anything appended after it is the retained band,
   not part of the enumerated answer. The wire does not currently carry an
   explicit boundary count between the committed set and the retained tail — a
   client that needs to draw that line precisely should treat this case the
@@ -294,9 +468,9 @@ The caller-facing contract is therefore:
   implemented.
 
 Absence is explicit (`None`, empty list), never a fabricated guess.
-`RecallResult.score` and the other retrieval fields are **provenance** — they
-say why a member surfaced; they are not a ranking the caller is expected to
-re-sort or threshold.
+`MemoryResult.similarity_score`, `fused_score` and `contributing_retrievers` are
+**provenance** — they say why a member surfaced; they are not a ranking the
+caller is expected to re-sort or threshold.
 
 ### 4. Score semantics
 
@@ -310,7 +484,9 @@ Heuristic interpretation:
 - 0.5-0.7: same general area.
 - < 0.5: weakly related.
 
-These aren't strict thresholds; they depend on the model and the corpus. Agents tune `confidence_min` to their use case.
+These aren't strict thresholds; they depend on the model and the corpus. The
+request field that applies a floor is `confidence_threshold`, and it filters on
+calibrated confidence, not on raw cosine.
 
 ### 5. The small-answer case
 
@@ -336,79 +512,123 @@ The response is an empty list, not an error.
 
 ### 7. Filter semantics
 
-Filters are AND-combined:
+For exact-space passage RECALL and QUERY_EXPLAIN, an explicit empty
+`session_filter` is normalized to an omitted filter before cue validation.
+Both forms span all sessions in the effective space. A blank cue still
+requires another supported selector. Nonempty session lists restrict
+matches to the listed sessions and are subject to the existing entry cap.
+
+After request normalization, filters are AND-combined:
 
 ```
 result matches filter ⇔
-  (filter.kind is None or result.kind == filter.kind)
-  AND (filter.contexts is None or result.context in filter.contexts)
-  AND (filter.min_salience is None or result.salience >= filter.min_salience)
-  AND ... 
+  (kind_filter is None     or result.kind    ∈ kind_filter)
+  AND (session_filter is None or result.session ∈ session_filter)
+  AND result.salience ≥ salience_floor
+  AND result.confidence ≥ confidence_threshold
+  AND (age_bound_unix_nanos is None or result.occurred_at ≥ age_bound)
 ```
 
-For OR semantics (e.g., "Episodic or Semantic"), use multiple filters and merge in the agent.
+Each list dimension is already an OR within itself — `kind_filter: [Episodic,
+Semantic]` admits either — so "Episodic or Semantic" is one request, not two
+merged client-side. What is not expressible is an OR *across* dimensions.
 
-### 8. The "fingerprint_match" default
+### 8. Embedding-fingerprint scoping
 
-By default, RECALL returns memories with the current model's fingerprint. Memories from older models are excluded.
-
-This is a safety feature: cross-model similarity isn't meaningful.
-
-To search across models (rarely useful, mostly for debugging or migration), set `fingerprint_match: false`.
+RECALL only ever compares memories carrying the shard's current model
+fingerprint. Cross-model cosine is not meaningful, so this is not a filter the
+caller opts into and there is no flag to relax it. Memories stamped with a
+retired fingerprint become searchable again by migrating them
+(a re-embedding migration, which [`../07_embedding/06_migration.md`](../07_embedding/06_migration.md) specifies and nothing implements), not by widening the query.
 
 ### 9. The "salience" effect
 
-Currently, RECALL returns purely by similarity score. Salience is filtered (if `min_salience` is set) but doesn't directly affect ranking.
+Salience is a **filter**, not a ranking term. `salience_floor` excludes
+memories below the threshold; above it, a more-salient memory does not outrank
+a less-salient one.
 
-A future option (open question): blend salience and similarity in ranking. Not currently implemented.
+Keeping it out of ranking is deliberate. Salience decays on a schedule the
+caller does not control, so folding it into relevance would make the same cue
+return a different order tomorrow for reasons unrelated to the cue.
 
 ### 10. The "recency" effect
 
-Similar: recency (age) is filterable but doesn't affect ranking. Brain doesn't auto-favor recent memories.
+Recency **is** a ranking term, but a deliberately small and conditional one.
 
-If the agent wants recent-favoring, it can:
-- Use `max_age` to filter.
-- Re-rank results in the agent layer.
+- **Additive, at RRF scale.** One top-rank retriever contributes `w / (k + 1)`
+  to `fused_score`. The recency term is
+  `temporal_weight · (1 / (k + 1)) · decay`, so at the default
+  `temporal_weight = 0.5` the freshest possible memory earns at most *half of
+  one* top-rank vote. It is a tie-breaker, never a signal that overrides
+  genuine relevance.
+- **It uses the same `k` the fusion used** — k=30 for exact-space RRF, so a
+  half top-rank vote is `0.5 / 31 ≈ 0.016`.
+  `temporal_weight` is the `temporal` field of `PerRetrieverWeights` — the
+  reserved fourth weight. This boost is the only thing that reads it; there is
+  no temporal retriever for it to weight.
+- **Exponential decay on event time.** `decay = 0.5^(age / half_life)` with a
+  90-day half-life, where `age` is measured from the **event** time
+  (`occurred_at`, falling back to `created_at`) — not write time. A memory
+  dated in the future saturates at full freshness rather than going negative.
+  Ninety days is chosen for episodic memory, where "recent" means
+  weeks-to-months: gentle within a conversation's lifetime, steep enough that
+  a year-old memory stops competing on recency alone.
+- **Gated on a temporal signal.** It is applied only when the query actually
+  cares about time — a temporal expression in the cue, an explicit time filter,
+  or an `as_of` anchor. Applying it unconditionally would quietly penalise
+  timeless facts; "what is my wife's name" has no recent answer.
+- **Folded in after the filter chain and before rerank**, so a fresh memory both
+  enters the rerank window and carries its recency into the rerank blend.
 
-### 11. The "context boost" effect
+Memory hits only. Statements and relations carry their own bi-temporal
+validity, which the filter chain already resolves, and are left untouched. Brain doesn't auto-favor recent memories.
 
-The agent might want to restrict the answer to the current context. Use a single
-RECALL with explicit `contexts: Some([current])` — the filter chain scopes the
-candidate pool before membership runs. The agent does not merge or re-rank result
+A caller that wants a hard recency cut uses `age_bound_unix_nanos` — an
+event-time lower bound on the filter chain — rather than leaning on the boost.
+Re-ranking in the agent layer is not the shape this DB offers (§20).
+
+### 11. The "session boost" effect
+
+The agent might want to restrict the answer to the current session. Use a single
+RECALL with explicit `session_filter: Some([current])` — the filter chain scopes
+the candidate pool before membership runs. The agent does not merge or re-rank result
 lists in its own layer; the DB returns the answer.
 
-### 12. The "across-shard" recall
+### 12. Exact-space routing
 
-For agents whose data spans multiple shards (rare), RECALL fans out:
-
-- Each shard runs its sub-recall in parallel, returning raw scored candidates (not shaped).
-- The router merges the per-shard pools with **global RRF** over each hit's within-shard rank (see the "Recall scope — space vs namespace-wide" section above and [`../13_retrievers/01_rrf_fusion.md`](../13_retrievers/01_rrf_fusion.md)).
-
-The membership answer is computed over the merged global candidate pool.
-
-This is transparent to the agent — it sees a single answer.
+RECALL is served by the one shard owning the exact space and never fans out
+across shards. `Namespace` scope is refused.
 
 ### 13. Latency
 
-For typical workloads (single-shard, no complex filter):
+Design targets for a single-shard read with no complex filter — no RECALL
+percentile has been measured:
 
-- p50: ~10 ms.
-- p99: ~25 ms.
+- p50 target: ~10 ms.
+- p99 target: ~25 ms.
 
-Latency scales with the candidate-pool size the retrievers fan out over and the
-filter complexity, not with a caller-chosen result count — there isn't one. A
-larger answer set (a broad `Many`) costs marginally more to project.
+Latency scales with the candidate pool each lane fans out over and with filter
+complexity, not with a caller-chosen result count — there isn't one.
 
-For cross-shard recalls (2-3 shards): p99 rises to ~30-50 ms.
+**That pool is 200 candidates per lane, or 400 when the query reads as a list /
+aggregation cue, for every query class.** The planner computes
+`clamp(max(limit × 3, profile_hint), MIN_TOP_N = 100, ceiling)`
+(`crates/brain-planner/src/retrieval/planner/logic.rs:37,40,45,237-246`), and
+RECALL hands it `RECALL_CANDIDATE_POOL = 1000` as the limit, so `limit × 3`
+= 3000 always wins and the result always pins to the ceiling. A narrower pool is
+not something a caller can ask for: the floor is 100, and the query class
+chooses only between the 200 and 400 ceilings. A larger answer set (a broad
+`Many`) costs marginally more to project, and nothing more to retrieve.
 
 ### 14. Throughput
 
-A shard handles ~5K-20K RECALLs per second. Limited by:
+Target, not a measurement: ~5K-20K RECALLs per second per shard. Bounded by
 
-- Embedder throughput (with cache, much higher).
-- HNSW search latency.
+- embedder throughput for the cue (much higher on a cache hit — see [`02_write_pipeline.md`](02_write_pipeline.md) §11 for the reference embedding costs), and
+- the lexical and ANN search cost over their bounded candidate pools; optional
+graph and claim work is governed by its request-specific limits.
 
-For higher throughput, scale shards.
+Shards are the unit of parallelism, so higher throughput means more shards.
 
 ### 15. The "include_text=true" cost
 
@@ -419,25 +639,22 @@ Including text fetches each result's text from the metadata store:
 
 For very large texts (~MB each), the response size grows correspondingly.
 
-### 16. The "include_metadata=true" cost
+### 16. The "include_graph=true" cost
 
-Similar to text, but for the extra metadata fields. Usually small (~tens of bytes per memory).
+Setting `include_graph` runs bounded memory-to-memory edge expansion from the
+direct ranked hits. Its work is bounded by the configured graph seed, depth,
+fanout, and edge-entry limits; without the flag, this lane does not run.
 
-### 17. The "tags" filter
+### 17. The "include_edges=true" cost
 
-Tags are agent-defined strings stored in the memory's metadata. Filter:
+One edge-table range scan per result, in both directions. Cheap for ordinary
+memories; proportional to fan-out for a heavily-linked one.
 
-```
-filter.tags = Some(vec!["urgent".to_string(), "personal".to_string()])
-```
+### 18. The "ids-only" default
 
-Returns memories that have ALL the specified tags (intersection). For "any of these tags" (union), make multiple recalls.
-
-Tags are filtered post-search; selective tag filters need higher ef_search (the planner adjusts automatically).
-
-### 18. The "score-only" mode
-
-For agents that want just IDs and scores (no text, no metadata), the default is fine — text and metadata are off by default. The response is small and fast.
+A client that wants just ids and scores does nothing: `include_text`,
+`include_edges` and `include_graph` default to false, so the default
+response is small and fast. Every payload the response can carry is opt-in.
 
 ### 19. The `None` semantics
 
@@ -457,8 +674,9 @@ Brain does not expose a "fetch a broad top-K and re-rank on the agent side"
 pattern — that is the SaaS-search shape this DB rejects. The heavy lifting
 (fusion, rerank, membership) happens server-side at read time; the answer comes
 back already shaped (Single / Many / None). The agent consumes the answer, it
-does not re-sort or threshold a candidate list. `RecallResult.score` is
-provenance, not a ranking the caller is expected to act on.
+does not re-sort or threshold a candidate list. `MemoryResult.similarity_score`
+and `fused_score` are provenance, not a ranking the caller is expected to act
+on.
 
 ### 21. The RECALL trace (`trace: true`)
 
@@ -491,9 +709,12 @@ struct RecallTrace {
 
 #### 21a. Per-retriever candidates
 
-Each of the three always-wired lanes (semantic / lexical / graph) already
-reported its terminal status, latency, and an aggregate `candidate_count`. It
-now also reports the candidates themselves:
+Each lane that runs reports its terminal status, latency, candidate count, and
+configured work limit. The trace includes lexical and semantic (ANN) lanes,
+plus Graph when `include_graph` is set. Claim results are reported in `claims`,
+not as a retriever lane. Assembly records graph-only demotions and
+statement-sourced results where applicable. It also reports sampled candidates
+for lanes that produce ranked items:
 
 ```rust
 struct RecallTraceRetriever {
@@ -572,12 +793,11 @@ between knowing "confidence filtering went from 26 to 25" and knowing
 "confidence filtering dropped memory `<id>`" — the latter is what turns "why
 didn't memory X make the answer" from a guess into a lookup.
 
-**Why the split.** The filter chain (`crates/brain-planner/src/retrieval/filters/logic.rs`)
-runs over the fused set produced by RECALL's three retriever lanes, and that
-set is not Memory-only — the graph lane can surface `Statement`- and
-`Relation`-backed candidates alongside the semantic/lexical lanes' `Memory`
-hits, so every filter step is written generically over the full
-`RankedItemId` union (`Memory` / `Statement` / `Entity` / `Relation`).
+**Why the split.** Exact-space RECALL lanes are lexical, semantic (ANN), and,
+when `include_graph` is set, graph. Graph-reached memories that no direct lane
+found rank after direct hits and their ids are recorded in
+`trace.assembly.graph_only_demoted`. Claim results addressed by `resolved_cell`
+are reported in the response's `claims`, not as a retriever lane.
 `dropped_by_type` / `dropped_by_temporal` / `dropped_by_confidence` /
 `dropped_by_tombstone` stay plain `Vec<WireMemoryId>` because, for RECALL,
 these four steps only ever drop `Memory` items in practice. The remaining
@@ -635,11 +855,10 @@ struct RecallTraceFusionItem {
 `RecallTrace.fusion` has no aggregate-count precedent — nothing in the
 `trace: false`-equivalent counts summarized fusion below the per-retriever
 level at all. On `trace: true`, for each item RRF admitted to the candidate
-pool, `lane_scores` lists which of the three lanes contributed to it and that
-lane's own raw score, so a caller can see that a given fused item was surfaced
-by both semantic (0.81) and graph (0.65) but not lexical, and how that
-combination produced its `rrf_score`. `fusion` is `None` when tracing wasn't
-requested or when fusion produced no items.
+pool, `lane_scores` lists the lanes that contributed and each lane's raw score.
+The trace also reports lane candidate counts and limits, graph-only demotions,
+and statement-sourced items. `fusion` is `None` when tracing was not requested
+or when fusion produced no items.
 
 #### 21e. Why full detail, not counts-only or id-only
 
@@ -659,81 +878,112 @@ The PLAN primitive: find paths through the memory graph from a starting state to
 ### 1. Semantic contract
 
 ```
-PLAN(goal_text, starting_state, agent_id, max_depth, edge_kinds, ...) → Vec<Path>
+PLAN(start, goal, budget, strategy_hint?, session_filter?, request_id?, txn_id?, trace?, act_as?)
+  → stream of PlanResponseFrame
 ```
+
+An exact space refuses PLAN, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
+
+`start` and `goal` are each a `PlanState` — one of
+`ByMemoryId(MemoryId)`, `ByText(String)` or `ByVector { offset, dim }`. There is
+no separate "goal text" field and no `space_id` field: the space comes from the
+connection's identity.
 
 Brain:
 
-1. Embeds the starting state and goal.
-2. Finds memories near the starting state and memories near the goal.
-3. Traverses the edge graph from start side and goal side (bidirectional BFS).
-4. Returns paths where the two sides intersect.
+1. Resolves each endpoint. `ByMemoryId` is used directly. `ByText` runs a small ANN search (K = 5, `ef` = 32) to anchor the endpoint at its nearest memories. `ByVector` reads the bytes off the request frame.
+2. Traverses the edge graph from both sides, alternately expanding the smaller frontier by one hop (bidirectional BFS), scanning `edges_out` forward and `edges_in` backward, filtered to the plan's edge kinds.
+3. Scores each candidate path and emits them score-descending, one frame per path, followed by a terminal frame.
 
 A "path" is a sequence of memories connected by edges, leading from a start memory to a goal memory.
 
 ### 2. The arguments
 
-#### goal_text
+#### start / goal
 
-What the agent is planning toward. A description of the desired end state.
+Each a `PlanState`: `ByMemoryId`, `ByText` or `ByVector`. Both are **required** —
+there is no "use my recent high-salience memories" default, and no implicit
+current state. A caller with no explicit start passes the text it would have
+described.
 
-#### starting_state
+#### budget
 
-What the agent is currently doing or thinking. A description of the present state.
-
-If unspecified, Brain uses recent high-salience memories as starting points (defaulting to the agent's "implicit current state").
-
-#### agent_id
-
-The owning agent. Plans are scoped to this agent's memories and edges.
-
-#### max_depth
-
-How many graph hops to traverse. Default 4; max 10.
-
-Greater depth = more thorough search but more cost. Brain caps at 10 to avoid pathological queries.
-
-#### max_results
-
-How many paths to return. Default 5; max 100.
-
-#### edge_kinds
-
-Which edge types to traverse. Default: `CAUSED, FOLLOWED_BY, DERIVED_FROM, PART_OF`. These are the "actionable" edges that suggest forward movement.
-
-The agent can specify a different list — e.g., `[REFERENCES]` for citation chains.
-
-#### scoring
-
-Optional scoring weights:
+The one cost control, and it carries all three dimensions:
 
 ```rust
-struct PlanScoring {
-    length_weight: f32,        // Default 1.0; longer paths penalized
-    edge_weight_weight: f32,   // Default 1.0; edge weights matter
-    salience_weight: f32,      // Default 0.5; salient memories preferred
+struct PlanBudget {
+    max_steps: u32,              // traversal depth — must be > 0, ≤ max_traversal_depth (10)
+    max_wall_time_ms: u32,
+    max_branches_explored: u32,  // must be > 0, ≤ max_branches_explored (32)
 }
 ```
+
+Both caps are **refusals, not clamps**: `max_steps = 0`, `max_steps > 10`,
+`max_branches_explored = 0` and `max_branches_explored > 32` each come back as
+an invalid-argument error naming the field
+(`crates/brain-planner/src/planner/path.rs:67-101`). The branch ceiling is 32
+because that is the width the hosted surface runs, and because a `trace: true`
+response carries one explored node per branch with that node's untruncated text.
+
+#### strategy_hint
+
+Optional `PlanStrategy`: `Auto` (the default when absent), `AStar`, `Mcts`,
+`AttractorRollout`.
+
+#### session_filter
+
+Optional list of sessions to scope the traversal to.
+
+#### trace
+
+Opt-in structured observability. §19.
+
+#### What PLAN does not carry
+
+No `edge_kinds`: the traversal's edge set is the planner's, fixed at
+`[Caused, FollowedBy]` (`default_plan_edge_kinds`,
+`crates/brain-planner/src/plan/path.rs:76-82`) — **two** kinds, not four. There
+is no request field through which to change it.
+
+No `max_results`: the returned-path cap is `ScoringStep::default().top_n` = 10,
+also the planner's. `max_branches_explored` bounds how many candidate paths the
+traversal accumulates (at least 8), which is a different number.
+
+No `scoring` weights and no `PlanScoring` type: all three score components are
+on, unweighted (§10).
 
 ### 3. The response
 
 ```rust
-struct PlanResponse {
-    paths: Vec<Path>,
-    starting_memories: Vec<MemoryId>,    // What was used as start
-    goal_memories: Vec<MemoryId>,        // What was used as goal
-    confidence: f32,                     // Aggregate confidence
+struct PlanResponseFrame {
+    steps: Vec<PlanStep>,
+    is_final: bool,
+    plan_status: Option<PlanStatus>,     // terminal frame only
+    trace: Option<PlanTrace>,            // terminal frame only, and only with trace: true
 }
 
-struct Path {
-    nodes: Vec<MemoryId>,                // In order from start to goal
-    edges: Vec<EdgeKind>,                // Edge types between nodes
-    score: f32,                          // Higher = better path
-    length: usize,                       // Number of hops
+struct PlanStep {
+    step_index: u32,
+    memory_id: MemoryId,
+    text: String,
+    transition_kind: TransitionKind,
+    confidence: f32,
+    estimated_distance_to_goal: f32,
 }
 ```
 
-Paths are sorted by score, descending.
+**One frame per scored path**, in score-descending order, then exactly one
+terminal frame carrying `plan_status` and `is_final: true`. The terminal frame
+is always emitted — a plan that found nothing is a single terminal frame, so a
+client sees exactly one final frame however much the executor produced.
+
+The response carries neither the resolved start/goal anchor sets nor an
+aggregate confidence: a path's steps are the answer, and each step carries its
+own `confidence` and `estimated_distance_to_goal`. A caller that wants to see
+which memories the endpoints resolved to reads the trace's explored roots
+(§19a).
 
 ### 4. Path semantics
 
@@ -763,25 +1013,23 @@ For typical agent graphs (b≈8, d=4): ~64 nodes explored each way vs ~4000 unid
 
 ### 6. The "no paths found" case
 
-If no path exists within max_depth, the response has empty `paths`:
+If no path exists within `budget.max_steps`, the reply is a single terminal
+frame: `steps: []`, `is_final: true`, and a `plan_status` saying why the search
+ended. There is no error.
 
-- `paths: []`
-- `starting_memories` and `goal_memories` are populated (so the agent can see what was attempted).
-- `confidence: 0.0`.
+To see what was attempted — which memories each endpoint resolved to, and how
+far the BFS got from each — set `trace: true` and read `PlanTrace.explored`
+(§19a). That is the only surface that reports it.
 
-This tells the agent: "I see your start and goal, but I can't connect them in my memory."
+### 7. There is no implicit start
 
-### 7. The "starting_state is empty" case
+`start` is required. Brain does not substitute "the agent's recent high-salience
+memories" for a missing endpoint, and there is no recency window or salience
+top-K behind the op.
 
-When starting_state is unspecified, Brain uses:
-
-```
-top-K most salient recent memories (default K=5, recency window 24h)
-```
-
-This is "what's on the agent's mind right now" — a soft proxy for the agent's current context.
-
-For agents that want explicit control, always pass `starting_state`.
+What a caller does have is a cheap way to express a fuzzy start:
+`PlanState::ByText`, which anchors the endpoint at the five memories nearest the
+text. That is the soft-start shape — explicit, and visible in the trace.
 
 ### 8. The "goal not encoded yet" case
 
@@ -793,14 +1041,18 @@ If no memory is similar to the goal (low scores), the BFS has weak goal anchors.
 
 Edges have a defined direction (see [02.05 Edges](../02_data_model/05_edges.md)):
 
-| Edge kind | Forward semantic |
-|---|---|
-| CAUSED | source led to target |
-| FOLLOWED_BY | source then target |
-| DERIVED_FROM | target derived from source |
-| PART_OF | source is part of target |
-| REFERENCES | source mentions target |
-| ... | ... |
+All eight kinds are directed. PLAN traverses two of them:
+
+| Edge kind | Forward semantic | PLAN traverses |
+|---|---|---|
+| `Caused` | source led to target | yes |
+| `FollowedBy` | source then target | yes |
+| `DerivedFrom` | target derived from source | no |
+| `SimilarTo` | semantically close (symmetric, stored both ways) | no |
+| `Contradicts` | they oppose (symmetric, stored both ways) | no |
+| `Supports` | source supports target's claim | no |
+| `References` | source mentions target | no |
+| `PartOf` | source is part of target | no |
 
 PLAN's forward traversal follows edges in their forward direction; backward traversal goes against. So a path:
 
@@ -816,60 +1068,83 @@ is "A caused B, then B was followed by C". Logical forward sequence.
 ```
 score = length_score × edge_score × salience_score
 
-length_score = 1 / path_length         (shorter is better)
-edge_score = product(edge.weight)      (high-confidence edges matter)
-salience_score = geomean(node.salience) (salient intermediate nodes preferred)
+length_score   = shorter is better
+edge_score     = geometric mean of the path's edge weights
+salience_score = geometric mean of the path's node saliences
 ```
 
-The score is in (0, 1]. Brain returns paths sorted by score.
+All three components are on. `ScoringStep` carries them as three booleans —
+`include_length_score`, `include_edge_weight_score`, `include_salience_score` —
+not as weights, and the planner sets all three `true` on every request. There is
+no request field that turns one off or tilts the mix.
 
-The agent can re-rank in its own layer with custom weights if the default doesn't fit.
+Brain emits paths score-descending and truncates to `top_n` = 10.
 
-### 11. The "best_n_per_endpoint" rule
+### 11. The two caps, and what each one bounds
 
-When multiple paths exist between the same start and goal, Brain returns up to N best (default 3 per start-goal pair). This avoids returning many similar paths.
+There is no per-endpoint-pair rule. Two numbers bound the result, and they do
+different jobs:
 
-For diverse-paths use cases (the agent wants alternatives, not just the best), the agent can request more (`max_results`) and Brain picks across endpoints.
+- `budget.max_branches_explored` (caller-set, ≤ 32) bounds how many **candidate paths the traversal accumulates** — at least 8, whatever the caller passes.
+- `top_n` = 10 (the planner's, not a request field) bounds how many **scored paths are emitted**.
+
+So a traversal can find more meeting points than the stream reports. A caller
+that needs to know which ones the cap dropped sets `trace: true`:
+`PlanTrace.meeting_points` lists every connection the frontiers made, each
+tagged `included_in_result` (§19b).
 
 ### 12. Latency
 
-For typical PLAN with max_depth=4:
+Design targets for `budget.max_steps = 4` — no PLAN percentile has been
+measured:
 
-- p50: ~30-50 ms.
-- p99: ~80-100 ms.
+- p50 target: ~30-50 ms.
+- p99 target: ~80-100 ms.
 
-The latency is dominated by:
-- Two embeddings (start + goal, parallel): ~10 ms.
-- Two RECALLs (parallel): ~10 ms.
-- Graph traversal (~10-20 ms for typical graphs).
+The cost is dominated by:
+- two cue embeddings, for whichever endpoints are `ByText`;
+- two anchor ANN searches (K = 5, `ef` = 32);
+- the bidirectional BFS itself.
 
-For deeper PLAN (max_depth=8): can reach 200+ ms. Brain's cost-budget check (in [12.03 Cost Estimation](../12_query_optimizer/03_cost_estimation.md)) may reject overly-expensive plans.
+At `max_steps = 8` it can reach 200+ ms. Before any of it runs, the planner
+estimates the cost from `(max_steps, max_branches_explored)` and refuses the
+request if the estimate exceeds `PlannerConfig::cost_budget_ms` — 1000.0 by
+default, a compile-time field rather than a TOML key. See
+[12.03 Cost Estimation](../12_query_optimizer/03_cost_estimation.md).
 
-### 13. The "explain" option (superseded)
+### 13. Inspecting a PLAN's internals
 
-This section originally described an `explain=true` option returning the
-intermediate frontier expansions, paths considered but not returned, and a
-per-path scoring breakdown. No such field was ever implemented on
-`PlanRequest`. The real, shipped mechanism for this is the `trace: bool`
-flag — see §19, "The PLAN trace (`trace: true`)" — which returns the full
-BFS-explored node set (both directions) and every meeting point found,
-including ones the `max_paths` cap excluded from the result. Kept here only
-so old references to "the explain option" land somewhere; new integrations
-should read §19 directly.
+`PlanRequest` carries no `explain` field. The mechanism for inspecting a
+PLAN's internals is the `trace: bool` flag — see §19, "The PLAN trace
+(`trace: true`)" — which returns the full BFS-explored node set (both
+directions) and every meeting point found, including ones the `max_paths`
+cap excluded from the result.
 
-### 14. The "actionable edges" default
+### 14. Why the traversal set is `Caused` and `FollowedBy`
 
-The default `edge_kinds: [CAUSED, FOLLOWED_BY, DERIVED_FROM, PART_OF]` are the "actionable" or "forward" edges. They suggest progression.
+Those two are the forward edges: one asserts that the source produced the
+target, the other that the source preceded it in a session. A chain of either
+reads as progression, which is what a plan is.
 
-Other edges (REFERENCES, SIMILAR_TO, SUPPORTS, CONTRADICTS) are more associative; they're not great for planning.
+The other six are associative or structural. `DerivedFrom` and `PartOf` point at
+provenance and composition, not at movement; `SimilarTo` and `References` say two
+memories are about the same thing; `Supports` and `Contradicts` are evidence
+relations, which is REASON's traversal, not PLAN's. Walking them would return
+paths that connect without going anywhere.
 
-For exploratory queries (e.g., "what's related to my goal?"), use REASON instead of PLAN.
+For exploratory queries ("what's related to my goal?"), use REASON.
 
 ### 15. The "stale plan" caveat
 
 A PLAN's results reflect the current state of the graph. If the agent encodes new memories or links between calls, subsequent PLANs may give different results.
 
-Brain doesn't cache PLAN results. Each call sees the current graph (eventual consistency, ~10 ms publication lag).
+Brain doesn't cache PLAN results. Each call reads the current edge rows.
+
+A memory is addressable as soon as its encode acks. An edge takes longer than
+its own commit to become traversable: `LINK` is durable on return and the row is
+committed, but the graph retriever's view of it lags — see
+[`07_consistency.md`](07_consistency.md) §8. An edge a background stage derived
+appears once that stage commits, which its `StageCompleted` event announces.
 
 ### 16. The "self-loop" guard
 
@@ -886,15 +1161,23 @@ This prevents infinite loops in cyclic graphs.
 
 Not technically a failure — the response just has empty `paths`. The agent should handle this gracefully.
 
-#### QueryTooExpensive
+#### `InvalidArgument` (0x0040)
 
-If the planner estimates the PLAN exceeds the cost budget (typically due to high max_depth + dense graph), it returns this error.
+`budget.max_steps` is 0 or above 10, or `budget.max_branches_explored` is 0 or
+above 32. The error names the field. These are refusals, not clamps.
 
-The agent should reduce max_depth or narrow the start/goal.
+#### `QueryOverBudget` (0x0161)
 
-#### Timeout
+The planner's cost estimate from `(max_steps, max_branches_explored)` exceeds
+`PlannerConfig::cost_budget_ms` (1000.0 by default). Refused before the
+traversal runs, so it costs nothing. The caller lowers `max_steps` or
+`max_branches_explored`.
 
-If the traversal takes too long, Brain aborts and returns whatever paths it found so far. The response is marked `partial: true`.
+#### `QueryTimeout` (0x0160)
+
+The traversal exceeded `budget.max_wall_time_ms`. There is no `partial` flag on
+the frame: what the executor found is emitted as ordinary path frames, and the
+terminal frame's `plan_status` is what says the search was cut short.
 
 ### 18. The "PLAN as discovery" use case
 
@@ -976,68 +1259,110 @@ The REASON primitive: find supporting and contradicting memories for a query.
 ### 1. Semantic contract
 
 ```
-REASON(query_text, agent_id, max_supporting, max_contradicting, ...) → ReasonResponse
+REASON(observation, depth, confidence_threshold, max_inferences,
+       budget_wall_time_ms, session_filter?, request_id?, txn_id?, trace?, act_as?)
+  → stream of ReasonResponseFrame
 ```
+
+An exact space refuses REASON, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
+
+`observation` is an `ObservationInput` — `ByMemoryId(MemoryId)` or
+`ByText(String)`. There is no separate query-text field and no `space_id` field.
 
 Brain:
 
-1. Embeds the query text.
-2. Finds memories near the query (the "base set").
-3. From the base set, follows SUPPORTS / DERIVED_FROM edges to find supporting evidence.
-4. From the base set, follows CONTRADICTS edges to find opposing evidence.
-5. Aggregates and returns evidence with scores and confidence.
+1. Resolves the observation. `ByText` embeds and runs an ANN search; `ByMemoryId` starts from that memory.
+2. Walks outward from the base set along `[Supports, DerivedFrom]` for supporting evidence.
+3. Walks outward along `[Contradicts]` for opposing evidence.
+4. Scores and trims each side, and emits inference steps.
 
 ### 2. The arguments
 
-#### query_text
+#### observation
 
-The claim or question. Brain doesn't parse it as a logical proposition — it's just text to embed and lookup.
+The claim or question, as `ByText` or `ByMemoryId`. Brain doesn't parse text as a
+logical proposition — it's text to embed and look up.
 
-#### agent_id
+#### depth
 
-The owning agent. Reasoning is scoped to this agent's memories.
+How many hops the outward walk takes. Must be > 0 and at most
+`max_traversal_depth` = 10; outside that range it is **refused**, not clamped.
 
-#### max_supporting
+#### max_inferences
 
-How many supporting items. Default 5; max 50.
+Bounds how many candidate paths each of the two traversals accumulates — at
+least 8, whatever the caller passes.
 
-#### max_contradicting
+#### confidence_threshold
 
-How many contradicting items. Default 5; max 50.
+Drop evidence scoring below this. Must be in [0, 1].
 
-#### include_text
+#### budget_wall_time_ms
 
-Whether to return memory text in the response. Default true (REASON is meant to be interpretable).
+The traversal's wall-clock bound.
 
-#### confidence_min
+#### session_filter
 
-Optional. Filter out evidence with low individual confidence (similarity score below threshold).
+Optional list of sessions to scope the walk to.
+
+#### trace
+
+Opt-in structured observability. §20.
+
+#### What REASON does not carry
+
+No `max_supporting` / `max_contradicting`: the per-side trim is the planner's
+`AggregationStep`, **5 and 5**, fixed
+(`crates/brain-planner/src/plan/reason.rs:47-55`). `max_inferences` bounds the
+traversal, not the returned sides.
+
+No `include_text`: `InferenceStep` carries a rendered `claim` string
+unconditionally, and the supporting / contradicting sides are id lists. There is
+no text toggle because there is no per-evidence text field to toggle.
+
+No `confidence_min`: the field is `confidence_threshold`, and it filters on the
+evidence score, not on raw cosine.
 
 ### 3. The response
 
 ```rust
-struct ReasonResponse {
-    supporting: Vec<EvidenceItem>,
-    contradicting: Vec<EvidenceItem>,
-    confidence: f32,                 // Aggregate; balance of evidence
-    base_memories: Vec<MemoryId>,    // The seed memories
+struct ReasonResponseFrame {
+    inferences: Vec<InferenceStep>,
+    is_final: bool,
+    reason_status: Option<ReasonStatus>, // terminal frame only
+    trace: Option<ReasonTrace>,          // terminal frame only, and only with trace: true
 }
 
-struct EvidenceItem {
-    memory_id: MemoryId,
-    text: Option<String>,
-    score: f32,                      // Individual confidence (0..1)
-    edge_path: Vec<EdgeKind>,        // How this connects to the query
-    distance: usize,                 // Graph distance from base set
+struct InferenceStep {
+    step_index: u32,
+    claim: String,                       // the rendered claim this step asserts
+    supporting_memories: Vec<MemoryId>,
+    contradicting_memories: Vec<MemoryId>,
+    confidence: f32,
+    inference_kind: InferenceKind,
 }
 ```
+
+Evidence is **per inference step**, not two top-level lists: each step names the
+memories supporting and contradicting its own claim, and carries its own
+`confidence`. There is no `EvidenceItem` type, no top-level aggregate confidence,
+no `base_memories` field, and no per-item `edge_path` or graph distance on the
+wire.
+
+Those last three are trace-only. `ReasonTrace.base.candidates` is the full base
+hit set, `ReasonTrace.walk.considered` names every edge the walk visited with
+its `edge_kind`, `depth` and `from_memory_id`, and
+`ReasonTrace.scoring` un-collapses each surviving item's score into
+`base_similarity × decay × weight_product × alignment` (§20).
 
 ### 4. The "supporting" semantics
 
 A memory is "supporting" if:
 
-- It's directly similar (high score) to the query.
-- AND/OR it's reached from the base set via SUPPORTS or DERIVED_FROM edges.
+- It's in the base set the observation resolved to (directly similar), or
+- it's reached from the base set along a `Supports` or `DerivedFrom` edge — the supporting traversal's two kinds, fixed by `default_supports_edge_kinds` (`crates/brain-planner/src/plan/reason.rs:57-61`).
 
 Both kinds of evidence are returned. Similarity-only support is weaker (just thematic relevance). Edge-traversed support is stronger (explicit assertion).
 
@@ -1045,53 +1370,61 @@ Both kinds of evidence are returned. Similarity-only support is weaker (just the
 
 A memory is "contradicting" if:
 
-- It's reached from the base set via CONTRADICTS edges.
-- OR it's similar in topic but with significantly different content (this is harder to detect; see § 11).
+- It's reached from the base set along a `Contradicts` edge — the contradicting traversal's **only** kind, fixed by `default_contradicts_edge_kinds` (`crates/brain-planner/src/plan/reason.rs:63-67`). The edge is symmetric and stored both ways, so the walk finds it from either end.
+- OR it's similar in topic but with significantly different content (this is harder to detect; see §12).
 
 Brain primarily uses CONTRADICTS edges. Vector-distance-based contradiction is research-grade and not reliable enough.
 
 ### 6. The aggregate confidence
 
-The aggregate `confidence` is roughly:
+Confidence is **per inference step** — `InferenceStep.confidence` — not one
+number for the whole reply. The planner's `AggregationStep` sets
+`include_aggregate_confidence: true`, and the aggregate it describes is
+`supports / (supports + contradicts)`: range [0, 1], where 0.5 means balanced,
+not a signed -1..+1 score.
 
-```
-support_strength = sum(supporting.score)
-contradict_strength = sum(contradicting.score)
+Each step's own confidence is the multiplicative score §17 describes, which the
+trace un-collapses into its four components.
 
-confidence = (support_strength - contradict_strength) / (support_strength + contradict_strength)
-```
-
-Range: -1 (all contradicting) to +1 (all supporting). 0 means balanced.
-
-This is a heuristic. Agents shouldn't use confidence as a hard truth value — it's a hint about the balance of evidence.
+This is a heuristic either way. A caller should not use confidence as a truth
+value — it is a statement about the balance of what is stored.
 
 ### 7. The "base memories" output
 
-The response includes which memories were the seeds:
+The base set — the memories the observation resolved to, which seed both
+traversals — is **not on the response**. It is trace-only:
+`ReasonTrace.base.candidates`, which carries the full hit set `resolve_base`
+produced with each candidate's id, text and score, not just the subset that
+seeded the walk.
 
-- `base_memories`: top similar memories to the query.
-- These are the starting points for evidence traversal.
-
-Agents can use this to verify Brain is reasoning about the right topic.
+A caller that wants to verify Brain is reasoning about the right topic sets
+`trace: true`. There is no cheaper surface for it.
 
 ### 8. The "edge_path" output
 
-For each evidence item, the response shows how it relates to the base:
+How an evidence item relates to the base is trace-only. With `trace: true`,
+each entry in `ReasonTrace.walk.considered` carries its `edge_kind`, its BFS
+`depth` and the `from_memory_id` it was reached through — so the hop chain is
+reconstructible, one edge per entry, rather than shipped as a pre-assembled
+path.
 
-- `[]`: directly similar (no edge traversal).
-- `[SUPPORTS]`: one hop through a SUPPORTS edge.
-- `[DERIVED_FROM, SUPPORTS]`: two hops.
-
-Up to depth 2 by default. Longer paths are weaker evidence.
+The walk's depth is `depth` on the request: required, > 0, at most 10. Longer
+chains are weaker evidence, and each hop multiplies that edge's weight into the
+item's score (§17).
 
 ### 9. Latency
 
-For typical REASON:
+Design targets — no REASON percentile has been measured:
 
-- p50: ~30 ms.
-- p99: ~70 ms.
+- p50 target: ~30 ms.
+- p99 target: ~70 ms.
 
-The latency is similar to PLAN but typically faster because depth is smaller (default 2 vs 4) and edge types are fewer.
+Latency tracks PLAN's and is usually lower for the same `depth`, because each of
+the two walks is one-directional and runs over one or two edge kinds rather than
+a bidirectional frontier. There is no default `depth`: the field is required and
+a 0 is refused, so the caller's own value is what sets the cost. The planner
+estimates it from `(depth, max_inferences)` and refuses over
+`cost_budget_ms` with `QueryOverBudget` before anything runs.
 
 ### 10. The "no contradicting evidence" case
 
@@ -1101,14 +1434,15 @@ If the agent's memory is biased (only one perspective is encoded), REASON's resp
 
 ### 11. The "no support, no contradiction" case
 
-If the query is about something the agent has no memory of:
+If the observation is about something the space has no memory of, the reply is a
+single terminal frame: `inferences: []`, `is_final: true`, and a
+`reason_status`. The agent should read that as "I don't know — I have no memory
+about this".
 
-- `supporting: []`
-- `contradicting: []`
-- `confidence: 0.0`
-- `base_memories: []` (no similar memories found).
-
-The agent should interpret this as "I don't know — I have no memory about this".
+There are no empty `supporting` / `contradicting` lists to inspect, because
+those live inside an inference step and there is no step. To see that the base
+set itself came back empty — as opposed to the walk finding nothing from a real
+base — set `trace: true` and read `ReasonTrace.base.candidates`.
 
 ### 12. The vector-distance contradiction question
 
@@ -1123,36 +1457,40 @@ Brain does not currently do this. CONTRADICTS edges (explicitly created by the a
 
 A future enhancement: integrate with an LLM-based contradiction detector. Brain would generate candidate pairs (query + memory) and let an external LLM judge contradiction. Out of scope at present.
 
-### 13. The "explain" option (superseded)
+### 13. Inspecting a REASON's internals
 
-This section originally described an `explain=true` option returning why
-each evidence item was selected, which edges were traversed, and per-edge
-confidence. No such field was ever implemented on `ReasonRequest`. The real,
-shipped mechanism for this is the `trace: bool` flag — see §20, "The REASON
-trace (`trace: true`)" — which returns the full considered/dropped edge
-walk, the per-item score breakdown (base similarity, decay, weight product,
+`ReasonRequest` carries no `explain` field. The mechanism for inspecting a
+REASON's internals is the `trace: bool` flag — see §20, "The REASON trace
+(`trace: true`)" — which returns the full considered/dropped edge walk, the
+per-item score breakdown (base similarity, decay, weight product,
 alignment), and whether the topic-alignment centroid was computed at all.
-Kept here only so old references to "the explain option" land somewhere;
-new integrations should read §20 directly.
 
 ### 14. The "different from PLAN" semantic
 
 PLAN: "how do I get from A to B?" — finds connections.
 REASON: "what supports/contradicts X?" — finds evidence.
 
-Different goals, similar mechanics (both traverse the graph). The edge sets are different:
+Different goals, similar mechanics (both traverse the graph). The edge sets are
+disjoint, and both are the planner's, not the caller's:
 
-- PLAN: forward edges (CAUSED, FOLLOWED_BY).
-- REASON: associative edges (SUPPORTS, CONTRADICTS, DERIVED_FROM).
+- PLAN: `[Caused, FollowedBy]`, one bidirectional frontier.
+- REASON: `[Supports, DerivedFrom]` for the supporting walk and `[Contradicts]` for the contradicting one, each walking outward only.
 
 ### 15. The "REASON about a memory" pattern
 
-A common pattern: the agent has a specific memory and wants evidence for or against it. Two approaches:
+The agent has a specific memory and wants evidence for or against it. Pass
+`observation: ByMemoryId(that id)`. It is the other half of the
+`ObservationInput` union and it is live — there is nothing to re-embed, and the
+walk starts from that memory directly.
 
-1. Use the memory's text as the query to REASON.
-2. Use REASON-by-id (a future addition; not currently implemented).
+`ByText` remains the shape for a claim that is not yet a memory. Brain embeds it
+and anchors the base set at its nearest memories, which may include a memory
+whose text is the claim.
 
-Currently, the agent passes the memory's text. Brain embeds it and reasons; results may include the memory itself in the base set.
+One consequence of `ByMemoryId`: the topic-alignment centroid is skipped for a
+singleton base set, so the `alignment` term in each item's score is absent. The
+trace reports that explicitly — `ReasonTrace.centroid.computed = false` with a
+`skipped_reason` (§20d).
 
 ### 16. The "confidence is a hint" warning
 
@@ -1168,23 +1506,32 @@ Agents should treat confidence as one input among many, not the final word.
 
 ### 17. The "edge weight" effect
 
-Edges have weights. REASON uses them in scoring:
+Edges have weights, and REASON multiplies them into each item's score alongside
+three other terms — the same four the trace un-collapses (§20c):
 
 ```
-evidence_strength = base_similarity × product(edge.weight along path)
+final_score = base_similarity × decay × weight_product × alignment
+
+base_similarity  cosine of the item to the resolved observation
+decay            age-based attenuation
+weight_product   the product of the edge weights along the walk
+alignment        cosine to the base set's topic centroid, when one was computed
 ```
 
-A high-weight SUPPORTS edge contributes more than a low-weight one. Agents that create edges with calibrated weights get better REASON results.
+A high-weight `Supports` edge therefore contributes more than a low-weight one,
+and an item that is well-connected but off-topic is attenuated by `alignment`
+rather than by the edge terms. Agents that create edges with calibrated weights
+get better REASON results.
 
 ### 18. The "REASON without memories" case
 
-If the agent has zero memories matching the query:
+If nothing matches the observation, the reply is the single terminal frame of
+§11: no inference steps, a `reason_status`, and an empty
+`ReasonTrace.base.candidates` under `trace: true`.
 
-- `base_memories: []`.
-- `supporting: []`, `contradicting: []`.
-- `confidence: 0.0`.
-
-Brain isn't generating evidence — only retrieving. No memories means no reasoning.
+Brain isn't generating evidence — only retrieving. No memories means no
+reasoning, and it says so by returning nothing rather than by returning a
+zero-confidence claim.
 
 ### 19. The "small evidence" case
 
@@ -1203,14 +1550,6 @@ omitted from the wire map in that case. The fast default path (§1-§19 above)
 is unchanged — `resolve_base`, `walk_outward`, `filter_and_trim`, and
 `topic_alignment_factor` already compute this detail internally and discard
 it today; `trace: false` keeps discarding it with zero extra allocation.
-
-> **Note on §13's `explain` option:** §13 above describes an `explain=true`
-> option with similar intent ("why each evidence item was selected, which
-> edges were traversed, per-edge confidence") but no such field exists on the
-> implemented `ReasonRequest` — it was never built under that name. `trace`
-> is the real, shipped mechanism for this; §13 should likely be reconciled
-> or marked superseded by the owner rather than left as a second,
-> unimplemented description of the same capability.
 
 `trace: true` populates `ReasonResponseFrame.trace: Option<ReasonTrace>` on
 the **final** frame only; intermediate streamed `InferenceStep` frames are
@@ -1293,7 +1632,7 @@ struct ReasonTraceScoreBreakdown {
 ```
 
 One entry per surviving evidence item, un-collapsing the multiplicative
-score `topic_alignment_factor` folds into the single `EvidenceItem.score` /
+score `topic_alignment_factor` folds into the single
 `InferenceStep.confidence` value the non-traced response reports. This
 exposes, e.g., that a low final score came from a weak `alignment` term
 rather than a stale `decay` term, without the caller having to guess at the

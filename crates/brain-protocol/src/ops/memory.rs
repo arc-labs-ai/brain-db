@@ -2,14 +2,16 @@
 //! REASON / FORGET.
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
+use crate::shared::enums::ClaimStateWire;
 use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
 };
 
 /// Per-request effective-identity selector carried on data-plane op
-/// requests. When present, the op runs as this `(namespace, space_id)`
-/// on behalf of the authenticated connection principal; when the field
-/// is absent the op runs as the connection's own key-bound identity.
+/// requests. When present, the op runs as this `(namespace, space)` on
+/// behalf of the authenticated connection principal, for the end user named
+/// by `subject`; when the field is absent the op runs as the connection's
+/// own key-bound identity.
 ///
 /// Honored only when the connection principal holds `can_act_as` and
 /// `namespace` lies within its granted `may_act` allowlist — otherwise
@@ -23,22 +25,48 @@ pub struct ActAs {
     pub namespace: String,
     /// Structured, opaque effective-space selector (e.g.
     /// `"support-bot:user123"`). The server derives the 16-byte storage
-    /// `SpaceId = UUIDv5(namespace, space_id)` at request ingress; it is
+    /// `SpaceId = UUIDv5(namespace, space)` at request ingress; it is
     /// never parsed for sub-scopes. An empty string selects the
     /// connection's key-bound space (single-space keys, zero ceremony).
-    pub space_id: String,
-    /// Extra permission bits the delegating principal grants this one
-    /// delegated op, on top of the fixed `STANDARD_SPACE` mask the
-    /// effective identity always receives. Only the delegable bits —
-    /// `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — may be set, and
-    /// only ones the connection principal itself holds; anything else is
-    /// rejected with `ActAsDenied` (a delegator can never grant more than
-    /// it has). `0` (the default) means "no extra rights" — exactly the
-    /// pre-`grant` behaviour.
+    ///
+    /// Named `space`, not `space_id`: `space_id` is the derived 16-byte id
+    /// everywhere else in this protocol, and calling the input string by the
+    /// same name meant the one sentence above had to say both. Two values,
+    /// two names.
+    pub space: String,
+    /// The end user whose rows this op writes, within the effective space.
+    ///
+    /// Opaque to Brain and interpreted only inside `(namespace, space)`, so
+    /// one tenant's subject string can never name another tenant's subject.
+    /// The server derives a stable 16-byte subject id from it and seals this
+    /// op's rows beneath that subject's own data key; erasing the subject
+    /// destroys that key and with it every row sealed under it. A subject is
+    /// a data-partitioning claim, not an authority claim: it widens no
+    /// capability, and the grant below still bounds what the op may do.
+    ///
+    /// Printable ASCII (`0x21..=0x7E`), at most 256 bytes, matched byte for
+    /// byte. A value outside that is refused with `ActAsDenied` rather than
+    /// reshaped to fit, because a reshaped subject names a different end user.
+    ///
+    /// An empty string (omitted on the wire) names no subject: the op is
+    /// filed under the connection's own credential identity, and a delegated
+    /// op carrying none has nothing per-subject to erase.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    /// The capability bits this op runs with. The effective identity receives
+    /// `grant & principal & DELEGABLE` and nothing more, so a selector must
+    /// name every bit its op needs — a grant of `0` conveys no capability at
+    /// all. There is no floor: nothing is ORed in, so a delegated identity is
+    /// never a superset of its delegator. A bit outside the delegable set, or
+    /// one the connection principal does not itself hold, is rejected with
+    /// `ActAsDenied` rather than masked off. `ADMIN` (`1 << 5`) is never
+    /// delegable — it mints and revokes keys, so a delegate holding it could
+    /// issue itself a credential its delegator never authorized — and nor are
+    /// `ACT_AS` (the right to re-delegate) and `LLM_CREDENTIAL` (the
+    /// credential the namespace pays with).
     ///
     /// Wire: omitted from the CBOR map when `0` and defaulted to `0` when
-    /// absent, so a selector without a grant encodes byte-identically to
-    /// the two-field form and old peers interoperate unchanged.
+    /// absent.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub grant: u32,
 }
@@ -58,9 +86,7 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct EncodeRequest {
     pub text: String,
     pub session_id: WireSessionId,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Client-supplied event time — when the memory's content actually
     /// happened, distinct from the server's write time (`created_at`).
@@ -79,13 +105,13 @@ pub struct EncodeRequest {
     ///
     /// - [`WaitMode::Ack`] (the default, omitted on the wire): return as soon
     ///   as the WAL record is durable — the synchronous ack. The async
-    ///   derivation stages (auto-edge / temporal-edge / extractor / HyPE) run
+    ///   derivation stages (auto-edge / temporal-edge / extractor) run
     ///   in the background and flow through SUBSCRIBE; the response carries
     ///   `lsn` + `pending_stages` to follow them, and `trace` is `None`.
     /// - [`WaitMode::Derived`]: block until the async derivation completes,
     ///   then return a populated `trace: EncodeTrace` — the full per-stage
     ///   timeline plus every artifact the write produced (vector, record,
-    ///   keyword terms, HyPE questions, entities / statements / relations /
+    ///   keyword terms, entities / statements / relations /
     ///   graph). Bounded by the shard's trace drain window so a stalled worker
     ///   can't hang the call; stragglers are marked `Timeout` and still land
     ///   in `MEMORY_INSPECT` later.
@@ -170,7 +196,7 @@ pub struct EncodeVectorDirectRequest {
     /// identifier; pass an empty string and the content-hash dedup
     /// path becomes a vector-bytes hash instead.
     pub text: String,
-    /// The L2-normalised embedding (384 floats for the BGE-small v1
+    /// The L2-normalised embedding (`VECTOR_DIM` floats for the stored
     /// fingerprint Brain ships with). Server validates length matches
     /// `brain_embed::VECTOR_DIM` and the norm is within tolerance.
     ///
@@ -192,11 +218,15 @@ pub struct EncodeVectorDirectRequest {
     pub kind: MemoryKindWire,
     pub salience_hint: f32,
     pub edges: Vec<EdgeRequest>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     pub deduplicate: bool,
+    /// Effective identity this direct-vector encode runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// Edge attached to an `ENCODE_REQ`.
@@ -210,12 +240,14 @@ pub struct EdgeRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallRequest {
     pub cue_text: String,
-    /// Optional explicit subject hint for the precise grounded overlay, by
-    /// name. Resolved server-side (cross-type). When empty, the server mines
-    /// subjects from the cue itself. There is no read "mode": recall always
-    /// runs the episodic associative path and overlays a precise grounded
-    /// value when one is named exactly — this field just adds an explicit
-    /// subject candidate to that overlay.
+    /// A subject named by the caller, as a name, to seed the graph lane.
+    ///
+    /// **Rank only.** It is resolved server-side through a name index, which
+    /// can resolve to the wrong entity when two entities share a name, so it
+    /// may raise a candidate and must never address a cell. Declaring the
+    /// cell is [`Self::resolved_cell`], which carries the subject's id.
+    /// Empty when the caller names no subject. The server never mines subjects
+    /// from the cue.
     pub subject_name: String,
     /// Safety cap on returned items (set members / episodic hits). NOT a
     /// ranking knob — the answer's shape comes from the data + kind, never
@@ -234,23 +266,17 @@ pub struct RecallRequest {
     pub kind_filter: Option<Vec<MemoryKindWire>>,
     pub salience_floor: f32,
     pub include_edges: bool,
-    /// When set, each `MemoryResult` carries a populated
-    /// `graph: GraphEnrichment` field listing entities mentioned by
-    /// the memory, statements sourced from it, and typed relations
-    /// incident to those entities. Server-side typed-graph queries;
-    /// if the memory wasn't extracted (no schema declared, no
-    /// extractors registered, or a mention-less memory), the field
-    /// is `None` even when this flag is set.
+    /// When set, RECALL enables bounded memory-to-memory edge expansion
+    /// seeded from direct ranked hits. When unset, the graph lane does not
+    /// run. This does not request entity, statement, or relation enrichment.
     pub include_graph: bool,
     /// When set, each `MemoryResult` carries the memory's stored UTF-8
     /// text. Costs one batched read against the per-shard `texts`
     /// table. When unset, `MemoryResult.text` is the empty string.
     pub include_text: bool,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
-    pub request_id: Option<WireUuid>,
     /// When set, RECALL reads against a snapshot that includes the
     /// txn's pending writes (read-your-writes).
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: RecallTrace` describing each
@@ -269,21 +295,134 @@ pub struct RecallRequest {
     /// key-bound identity.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
-    /// Scope of the recall: the caller's single `(namespace, space)` (default),
-    /// or every space in the caller's namespace — fanned out across shards and
-    /// merged. See `spec/05_operations/03_read_pipeline.md` §"Recall scope".
+    /// RECALL serves one exact `(namespace, space)` scope. `Namespace` scope
+    /// is refused because it would cross the exact-space generation boundary.
     #[serde(default)]
     pub scope: RecallScopeWire,
+    /// The shape the caller asks the answer to take (§5a's `want`).
+    ///
+    /// Honoured, refused, or displaced by the truth state with the state
+    /// named — never approximated, and never silently. `None` (the common
+    /// case, and omitted on the wire) declares no shape and resolves to
+    /// `PASSAGES`, which the response reports as not-declared rather than as
+    /// an inference: the engine never derives a shape from the cue.
+    ///
+    /// `Singular` or `Set` asked for with no `resolved_cell` is refused
+    /// `invalid_argument` with `PASSAGES` named as the alternative in the
+    /// error's details: answering `PASSAGES` instead would be an
+    /// approximation of the shape the caller asked for. `Scalar` resolves
+    /// over the filter set rather than over a cell, so it needs no
+    /// declaration and is refused only on a cue that cannot be filtered,
+    /// with the paged `SET` form named instead.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub want: Option<WantWire>,
+    /// The `(subject, predicate)` cell the question is about, declared by
+    /// the caller.
+    ///
+    /// This is the truth-side address: resolution reads the cell index by
+    /// lookup, so the pair names the claim whose value is the answer.
+    /// `None` (omitted on the wire) declares no cell, and then no claim
+    /// shape is reachable — the answer is `PASSAGES`, which is the honest
+    /// shape for a question the engine could not locate.
+    ///
+    /// Distinct from [`Self::subject_name`], which is a rank-lane seed and
+    /// never addresses a cell.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resolved_cell: Option<ResolvedCell>,
+    /// Keyset cursor into a `SET` answer's claims: empty on the first page,
+    /// then the `claims_next_cursor` the previous response carried. A `SET`
+    /// is complete and paged, never cut by a candidate bound, and
+    /// [`Self::max_results`] bounds the page.
+    #[serde(default)]
+    pub claims_cursor: Vec<u8>,
 }
 
-/// RECALL scope selector. `Space` (default) serves the caller's single space on
-/// its shard; `Namespace` spans every space in the caller's namespace via
-/// cross-shard fan-out + global merge. Never crosses namespaces.
+/// RECALL scope selector. Exact-space resident RECALL accepts `Space` and
+/// refuses `Namespace`; it never widens reads across spaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RecallScopeWire {
     #[default]
     Space,
     Namespace,
+}
+
+/// The `(subject, predicate)` cell a caller declares a question to be about.
+///
+/// Both halves or neither: the cell index is keyed on the pair and is
+/// addressable by the pair alone, so half a declaration addresses nothing.
+/// The engine decides the *value* of the cell and the caller decides *which*
+/// cell — a candidate ranked first does not win on that account.
+///
+/// `kind` is deliberately absent. A kind is a row filter and never a key
+/// column, and a cell may hold rows of several kinds; putting one in the
+/// address would make a declared cell unaddressable.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedCell {
+    /// The subject's resolved entity id. `[0; 16]` declares no subject,
+    /// which leaves the cell unaddressed.
+    #[serde(with = "serde_bytes")]
+    pub subject: WireUuid,
+    /// The canonical `"namespace:name"` predicate qname. Empty declares no
+    /// predicate, which leaves the cell unaddressed.
+    pub predicate: String,
+}
+
+impl ResolvedCell {
+    /// Whether this declaration addresses a cell. A pair missing either half
+    /// addresses nothing, and a claim shape asked for against it is refused.
+    #[must_use]
+    pub fn addresses_a_cell(&self) -> bool {
+        self.subject != [0u8; 16] && !self.predicate.is_empty()
+    }
+}
+
+/// The shape a caller may ask for: `want` in a cue (§5a).
+///
+/// Narrower than [`AnswerShapeWire`] by design. `EMPTY` and `CONTESTED` are
+/// truth states the engine reports and never shapes a caller can request —
+/// asking for them would be asking the engine to find a disagreement rather
+/// than to answer a question — so they are absent here and reachable only as
+/// the state that displaces what was asked for.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum WantWire {
+    /// One claim, with its evidence. Requires a declared cell.
+    Singular = 0,
+    /// Every current claim in the cell, complete and paged by a cursor.
+    /// Requires a declared cell. Honoured as a one-element `SET` when the
+    /// cell turns out to be single-valued, which is not an error.
+    Set = 1,
+    /// A number over the filter set, with the filter stated. Resolves over
+    /// the filter set rather than over a declared cell, and is refused on a
+    /// cue that cannot be filtered, with the paged `SET` form offered.
+    Scalar = 2,
+    /// Bounded memories: the honest shape for a cue that is not
+    /// claim-shaped, and the only shape with a bound. Available on request,
+    /// and what an omitted `want` resolves to.
+    Passages = 3,
+    /// A shape this build cannot name reads as unknown; the request still
+    /// decodes, so the engine refuses a want it does not know rather than
+    /// failing the frame.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+impl WantWire {
+    /// Whether this want names a claim in a cell, and therefore requires a
+    /// declared cell to be addressable at all.
+    #[must_use]
+    pub const fn needs_a_declared_cell(self) -> bool {
+        matches!(self, Self::Singular | Self::Set)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -293,9 +432,7 @@ pub struct PlanRequest {
     pub budget: PlanBudget,
     pub strategy_hint: Option<PlanStrategy>,
     pub session_filter: Option<Vec<WireSessionId>>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
-    pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: PlanTrace` describing every node
@@ -329,9 +466,7 @@ pub struct ReasonRequest {
     pub session_filter: Option<Vec<WireSessionId>>,
     pub max_inferences: u32,
     pub budget_wall_time_ms: u32,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
-    pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: ReasonTrace` describing the full
@@ -354,9 +489,7 @@ pub struct ReasonRequest {
 pub struct ForgetRequest {
     pub memory_id: WireMemoryId,
     pub mode: ForgetMode,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this forget runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -403,6 +536,8 @@ pub enum MemoryListDirWire {
 #[repr(u8)]
 pub enum MemoryListTimeAxisWire {
     Created = 0,
+    /// Refused in v1.0: with no index on a memory's occurred_at, a range
+    /// over it would be a full tenant scan.
     Occurred = 1,
 }
 
@@ -418,6 +553,8 @@ pub enum MemoryListTimeAxisWire {
 /// different result set.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryListRequest {
+    /// Only `Created` is served in v1.0; every other order is refused,
+    /// because the cursor is a keyset over the creation index.
     pub sort: MemoryListSortWire,
     pub dir: MemoryListDirWire,
     /// Page size, validated server-side to `1..=100`.
@@ -441,6 +578,9 @@ pub struct MemoryListRequest {
     /// Inclusive salience ceiling in `[0, 1]`.
     pub salience_max: f32,
     /// Substring/token filter over memory text; empty = no filter.
+    /// Only the empty value is served in v1.0: a non-empty filter is
+    /// refused rather than answered by scanning every text body. RECALL
+    /// is the supported way to find memories by their content.
     pub text_contains: String,
     /// Effective identity this list runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -456,8 +596,7 @@ pub struct MemoryListRequest {
 /// row can show link counts without a second call.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryListItem {
-    #[serde(with = "serde_bytes")]
-    pub memory_id: [u8; 16],
+    pub memory_id: WireMemoryId,
     /// Owner space (16-byte storage key) the row belongs to.
     #[serde(with = "serde_bytes")]
     pub space_id: [u8; 16],
@@ -510,8 +649,7 @@ impl MemoryListResponseFrame {
 /// memory. Single-shot (not paginated): the reply carries the whole bundle.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryInspectRequest {
-    #[serde(with = "serde_bytes")]
-    pub memory_id: [u8; 16],
+    pub memory_id: WireMemoryId,
     /// Effective identity for the read, on behalf of the connection principal.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
@@ -519,15 +657,27 @@ pub struct MemoryInspectRequest {
 
 /// `MEMORY_INSPECT_RESP` — the durable per-memory artifact bundle: what each
 /// write stage produced (embedding vector, redb record, analyzed keyword terms,
-/// write-time HyPE questions, the extracted knowledge graph), plus the memory
+/// the extracted knowledge graph), plus the memory
 /// text. Reuses [`EncodeStageArtifact`] as the bundle shape so the live ENCODE
-/// trace and the stored inspection view are one type. `found = false` (with an
-/// empty `artifact`) when no memory / no bundle exists for the id.
+/// trace and the stored inspection view are one type.
+///
+/// There is no `found` flag. An id with no memory behind it — or one owned by
+/// another `(namespace, space)`, which is deliberately indistinguishable — is
+/// answered with `MemoryNotFound` in the `NotFound` category, as every sibling
+/// read already does. It was the only `found`-style flag in the protocol, and
+/// a client needing a second mechanism for one verb is what was wrong with it.
+///
+/// A memory that exists but whose bundle has not been written yet is still a
+/// success, with an empty `artifact`. That is a different condition from the
+/// memory being absent, and keeping the two apart is the point.
+///
+/// The edge view is bounded per direction, so a memory with an arbitrarily
+/// large edge set is still inspectable; `edge_total_count`, when reported,
+/// and `edges_truncated` tell the caller when the view is partial, and
+/// `GRAPH_FETCH` enumerates the rest.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryInspectResponse {
-    pub found: bool,
-    #[serde(with = "serde_bytes")]
-    pub memory_id: [u8; 16],
+    pub memory_id: WireMemoryId,
     pub text: String,
     pub artifact: EncodeStageArtifact,
     /// Memory↔memory edges anchored at this memory, both directions.
@@ -542,6 +692,27 @@ pub struct MemoryInspectResponse {
     /// response gets an empty list rather than a decode error.
     #[serde(default)]
     pub edges: Vec<MemoryEdgeWire>,
+    /// How many memory↔memory edges are anchored at this memory, both
+    /// directions, counted before the per-direction cap is applied.
+    /// `edges.len()` is smaller than this when the view was cut.
+    ///
+    /// This is an `Option` because an absent total and a total of zero are
+    /// different claims — defaulting an absent total to `0` would tell a
+    /// caller that the memory has no edges when the server simply did not
+    /// say.
+    #[serde(default)]
+    pub edge_total_count: Option<u32>,
+    /// True when `edges` carries only part of the set, because at least one
+    /// direction holds more edges than this verb returns. A caller that needs
+    /// the complete enumeration reads it from `GRAPH_FETCH`, which paginates;
+    /// this verb is a single-shot diagnostic and answers with a bounded view
+    /// plus the count it did not show.
+    ///
+    /// `false` is a safe default here in a way `0` is not for the count:
+    /// silence about truncation means the view is whole, while silence about
+    /// the number of edges does not mean there are zero edges.
+    #[serde(default)]
+    pub edges_truncated: bool,
 }
 
 /// One memory↔memory edge as returned by `MEMORY_INSPECT`.
@@ -572,6 +743,282 @@ pub enum EdgeDirectionWire {
     Outgoing = 0,
     /// The inspected memory is the edge's target.
     Incoming = 1,
+    /// An edge direction this build cannot name reads as unknown; the
+    /// surrounding inspection frame still decodes, so a peer one version
+    /// ahead can describe a direction this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+// ============================================================
+// MEMORY_FEEDBACK — recall feedback
+// ============================================================
+
+/// Most items one `MEMORY_FEEDBACK_REQ` may carry.
+pub const MEMORY_FEEDBACK_MAX_ITEMS: usize = 64;
+
+/// Most current claims one `MEMORY_FEEDBACK_RESP` names in `wrong_claims`.
+pub const MEMORY_FEEDBACK_MAX_WRONG_CLAIMS: usize = 32;
+
+/// What the caller did with one recalled memory.
+///
+/// `Wrong` is a ranking signal, not a correction: the reply names the claims
+/// the memory evidences, and a claim changes only by an explicit
+/// `STATEMENT_SUPERSEDE` or `STATEMENT_RETRACT`. A verdict byte this build
+/// does not name refuses the whole frame, because a misread verdict would
+/// move ranking the wrong way.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum FeedbackVerdictWire {
+    /// The memory contributed to the caller's answer.
+    Used = 0,
+    /// The memory was recalled and not used.
+    NotUsed = 1,
+    /// The memory states something the caller found to be false.
+    Wrong = 2,
+}
+
+/// One memory's verdict inside a [`MemoryFeedbackRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryFeedbackItem {
+    pub memory_id: WireMemoryId,
+    pub verdict: FeedbackVerdictWire,
+    /// The claim the verdict is about, when the caller can name one.
+    #[serde(
+        with = "crate::cbor::opt_byte_array16",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub statement_id: Option<WireUuid>,
+}
+
+/// A feedback frame outside the bounds `MEMORY_FEEDBACK` accepts. A frame
+/// that breaks one is refused whole, at construction and at decode.
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
+pub enum MemoryFeedbackBoundError {
+    #[error("items must name at least one memory")]
+    NoItems,
+    #[error("items carries {count} entries; at most {MEMORY_FEEDBACK_MAX_ITEMS} are accepted")]
+    TooManyItems { count: usize },
+    #[error("memory {memory_id:#x} appears in items more than once")]
+    DuplicateMemory { memory_id: WireMemoryId },
+    #[error(
+        "recorded plus unknown is {count}; at most {MEMORY_FEEDBACK_MAX_ITEMS} items are answered"
+    )]
+    TooManyOutcomes { count: usize },
+    #[error(
+        "wrong_claims carries {count} claims; at most {MEMORY_FEEDBACK_MAX_WRONG_CLAIMS} are named"
+    )]
+    TooManyWrongClaims { count: usize },
+}
+
+/// `MEMORY_FEEDBACK_REQ` — the caller's verdicts on memories a recall
+/// returned. When the envelope carries an idempotency key, a repeat is
+/// answered from the first application’s receipt and counts once.
+///
+/// Holds 1..=[`MEMORY_FEEDBACK_MAX_ITEMS`] items, each naming a distinct
+/// memory. [`MemoryFeedbackRequest::new`] and
+/// the decoder refuse anything else.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    try_from = "MemoryFeedbackRequestFields",
+    into = "MemoryFeedbackRequestFields"
+)]
+pub struct MemoryFeedbackRequest {
+    recall_request_id: Option<WireUuid>,
+    items: Vec<MemoryFeedbackItem>,
+    act_as: Option<ActAs>,
+}
+
+impl MemoryFeedbackRequest {
+    /// Build a feedback request, refusing empty or
+    /// oversized `items`, and a memory named twice.
+    pub fn new(
+        recall_request_id: Option<WireUuid>,
+        items: Vec<MemoryFeedbackItem>,
+        act_as: Option<ActAs>,
+    ) -> Result<Self, MemoryFeedbackBoundError> {
+        if items.is_empty() {
+            return Err(MemoryFeedbackBoundError::NoItems);
+        }
+        if items.len() > MEMORY_FEEDBACK_MAX_ITEMS {
+            return Err(MemoryFeedbackBoundError::TooManyItems { count: items.len() });
+        }
+        let mut ids = [0 as WireMemoryId; MEMORY_FEEDBACK_MAX_ITEMS];
+        let ids = &mut ids[..items.len()];
+        for (slot, item) in ids.iter_mut().zip(&items) {
+            *slot = item.memory_id;
+        }
+        ids.sort_unstable();
+        if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(MemoryFeedbackBoundError::DuplicateMemory { memory_id: pair[0] });
+        }
+        Ok(Self {
+            recall_request_id,
+            items,
+            act_as,
+        })
+    }
+
+    /// The recall whose results this feedback judges, when the caller kept it.
+    #[must_use]
+    pub fn recall_request_id(&self) -> Option<WireUuid> {
+        self.recall_request_id
+    }
+
+    /// The verdicts, one per distinct memory.
+    #[must_use]
+    pub fn items(&self) -> &[MemoryFeedbackItem] {
+        &self.items
+    }
+
+    /// Effective identity this feedback runs as; `None` runs it as the
+    /// connection's own key-bound identity.
+    #[must_use]
+    pub fn act_as(&self) -> Option<&ActAs> {
+        self.act_as.as_ref()
+    }
+}
+
+/// Wire mirror of [`MemoryFeedbackRequest`]; decoding goes through
+/// [`MemoryFeedbackRequest::new`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MemoryFeedbackRequestFields {
+    #[serde(
+        with = "crate::cbor::opt_byte_array16",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    recall_request_id: Option<WireUuid>,
+    items: Vec<MemoryFeedbackItem>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    act_as: Option<ActAs>,
+}
+
+impl TryFrom<MemoryFeedbackRequestFields> for MemoryFeedbackRequest {
+    type Error = MemoryFeedbackBoundError;
+
+    fn try_from(fields: MemoryFeedbackRequestFields) -> Result<Self, Self::Error> {
+        Self::new(fields.recall_request_id, fields.items, fields.act_as)
+    }
+}
+
+impl From<MemoryFeedbackRequest> for MemoryFeedbackRequestFields {
+    fn from(request: MemoryFeedbackRequest) -> Self {
+        Self {
+            recall_request_id: request.recall_request_id,
+            items: request.items,
+            act_as: request.act_as,
+        }
+    }
+}
+
+/// `MEMORY_FEEDBACK_RESP` — what one feedback request recorded.
+///
+/// `recorded` counts the items applied; `unknown` names the memories that
+/// are absent from the caller's `(namespace, space)`, which are not
+/// recorded. Together they answer at most [`MEMORY_FEEDBACK_MAX_ITEMS`]
+/// items. `wrong_claims` names at most
+/// [`MEMORY_FEEDBACK_MAX_WRONG_CLAIMS`] current claims that the `Wrong`
+/// memories evidence, for the caller to supersede or retract.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    try_from = "MemoryFeedbackResponseFields",
+    into = "MemoryFeedbackResponseFields"
+)]
+pub struct MemoryFeedbackResponse {
+    recorded: u32,
+    unknown: Vec<WireMemoryId>,
+    wrong_claims: Vec<WireUuid>,
+    recorded_at_unix_nanos: u64,
+}
+
+impl MemoryFeedbackResponse {
+    /// Build a feedback reply, refusing more answered items than a request
+    /// may carry and more than [`MEMORY_FEEDBACK_MAX_WRONG_CLAIMS`] claims.
+    pub fn new(
+        recorded: u32,
+        unknown: Vec<WireMemoryId>,
+        wrong_claims: Vec<WireUuid>,
+        recorded_at_unix_nanos: u64,
+    ) -> Result<Self, MemoryFeedbackBoundError> {
+        let count = (recorded as usize).saturating_add(unknown.len());
+        if count > MEMORY_FEEDBACK_MAX_ITEMS {
+            return Err(MemoryFeedbackBoundError::TooManyOutcomes { count });
+        }
+        if wrong_claims.len() > MEMORY_FEEDBACK_MAX_WRONG_CLAIMS {
+            return Err(MemoryFeedbackBoundError::TooManyWrongClaims {
+                count: wrong_claims.len(),
+            });
+        }
+        Ok(Self {
+            recorded,
+            unknown,
+            wrong_claims,
+            recorded_at_unix_nanos,
+        })
+    }
+
+    /// Items applied.
+    #[must_use]
+    pub fn recorded(&self) -> u32 {
+        self.recorded
+    }
+
+    /// Memories absent from the caller's space; not recorded.
+    #[must_use]
+    pub fn unknown(&self) -> &[WireMemoryId] {
+        &self.unknown
+    }
+
+    /// Current claims the `Wrong` memories evidence.
+    #[must_use]
+    pub fn wrong_claims(&self) -> &[WireUuid] {
+        &self.wrong_claims
+    }
+
+    /// When the feedback was first applied; a repeat answers the same time.
+    #[must_use]
+    pub fn recorded_at_unix_nanos(&self) -> u64 {
+        self.recorded_at_unix_nanos
+    }
+}
+
+/// Wire mirror of [`MemoryFeedbackResponse`]; decoding goes through
+/// [`MemoryFeedbackResponse::new`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MemoryFeedbackResponseFields {
+    recorded: u32,
+    unknown: Vec<WireMemoryId>,
+    #[serde(with = "crate::cbor::vec_byte_array16")]
+    wrong_claims: Vec<WireUuid>,
+    recorded_at_unix_nanos: u64,
+}
+
+impl TryFrom<MemoryFeedbackResponseFields> for MemoryFeedbackResponse {
+    type Error = MemoryFeedbackBoundError;
+
+    fn try_from(fields: MemoryFeedbackResponseFields) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.recorded,
+            fields.unknown,
+            fields.wrong_claims,
+            fields.recorded_at_unix_nanos,
+        )
+    }
+}
+
+impl From<MemoryFeedbackResponse> for MemoryFeedbackResponseFields {
+    fn from(response: MemoryFeedbackResponse) -> Self {
+        Self {
+            recorded: response.recorded,
+            unknown: response.unknown,
+            wrong_claims: response.wrong_claims,
+            recorded_at_unix_nanos: response.recorded_at_unix_nanos,
+        }
+    }
 }
 
 // ============================================================
@@ -621,14 +1068,22 @@ pub struct EncodeResponse {
     /// when the write triggered no background work (e.g. schemaless
     /// deployment with workers disabled, or a dedup hit).
     pub pending_stages: Vec<StageKind>,
-    /// Whether a user schema is currently declared on the shard the
-    /// write landed on. Lets the client distinguish two structurally
-    /// identical "0 statements, 0 relations" extractor outcomes:
-    /// (a) no schema declares matching predicates — the renderer can
-    /// say so up front, and (b) schema IS declared but the extractor
-    /// couldn't find a sentence with a matching predicate. The
-    /// distinction matters because (a) is a deployment-time
-    /// configuration story and (b) is a per-memory content story.
+    /// Whether a user schema is currently declared for the scope the write
+    /// landed in — the caller's own space when that space declares a
+    /// document, otherwise its tenant namespace. Lets the client
+    /// distinguish two structurally identical "0 statements, 0 relations"
+    /// extractor outcomes: (a) no schema declares matching predicates — the
+    /// renderer can say so up front, and (b) schema IS declared but the
+    /// extractor couldn't find a sentence with a matching predicate. The
+    /// distinction matters because (a) is a deployment-time configuration
+    /// story and (b) is a per-memory content story.
+    ///
+    /// `true` is the positive claim: a vocabulary is declared, and this
+    /// write is extracted against it. A deployment that declared nothing
+    /// reports `false`, as does one whose declarations the engine could not
+    /// read — neither establishes a vocabulary. The reserved `brain`
+    /// namespace declares built-ins rather than a user schema and reports
+    /// `false`.
     pub has_active_schema: bool,
     /// Full synchronous write-analysis trace. Populated only when the
     /// request set `trace = true`; `None` otherwise (and omitted from the
@@ -683,7 +1138,7 @@ pub struct EncodeTraceStage {
     /// audit status, and for a `Timeout`/`Failed` stage the reason.
     pub detail: String,
     /// The concrete data this stage produced — the embedding vector (`embed`),
-    /// the redb metadata row (`persist`), the write-time HyPE questions, the
+    /// the redb metadata row (`persist`), the
     /// analyzed keyword terms (text-index stages), or the extracted knowledge
     /// graph (`extractor`). Present only when the caller set `wait = Derived`
     /// and the stage produced inspectable output; `None` otherwise (and absent
@@ -697,24 +1152,20 @@ pub struct EncodeTraceStage {
 /// `wait = Derived` callers that want to inspect *what each step built* — not
 /// just its latency. This is a per-stage output bag: every field is optional and
 /// each stage populates only the subset it generated (`embed` → `vector`,
-/// `persist` → `record`, the HyPE step → `hype_questions`, a text-index stage →
+/// `persist` → `record`, a text-index stage →
 /// `keyword_fields`, the extractor → `graph`, an edge stage → `graph.edges`).
 /// Empty/absent fields are omitted from the wire map. Reused by
 /// [`MemoryInspectResponse`] so the live ENCODE trace and the stored inspection
 /// view are one type.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeStageArtifact {
-    /// The embedding vector the `embed` stage produced (full width, e.g. 384
+    /// The embedding vector the `embed` stage produced (full width, e.g. `VECTOR_DIM`
     /// `f32`s).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector: Vec<f32>,
     /// The metadata row the `persist` stage committed to redb.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<EncodeStageRecord>,
-    /// Hypothetical questions the write-time HyPE step generated for this memory
-    /// (the alternate phrasings it also embeds so recall can match a question).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hype_questions: Vec<String>,
     /// The analyzed keyword terms a text-index stage derived, per index field —
     /// the actual tokens tantivy will match on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -735,8 +1186,7 @@ pub struct EncodeStageArtifact {
 /// The redb metadata row a `persist` stage wrote — the durable record fields.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeStageRecord {
-    #[serde(with = "serde_bytes")]
-    pub memory_id: [u8; 16],
+    pub memory_id: WireMemoryId,
     /// Memory kind discriminant (as stored).
     pub kind: u8,
     /// Salience the write assigned.
@@ -770,8 +1220,9 @@ pub struct EncodeGraphNode {
     /// literal value node.
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    /// Display name / value.
-    pub name: String,
+    /// Display name / value. `None` for an entity node that is unnamed: a
+    /// renderer chooses its own placeholder rather than reading one here.
+    pub name: Option<String>,
     /// `"entity"`, `"memory"`, or `"literal"`.
     pub kind: String,
     /// For entity nodes, the `"namespace:typename"` (empty otherwise).
@@ -839,6 +1290,11 @@ pub enum EncodeTraceStageStatus {
     /// handler's bounded wait window. Its `StageCompleted` event will
     /// still arrive on SUBSCRIBE later.
     Timeout = 3,
+    /// A trace phase status this build cannot name reads as unknown; the
+    /// surrounding trace frame still decodes, so a peer one version ahead can
+    /// report a status this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// What an ENCODE produced, resolved after the async stages drained. Empty
@@ -864,9 +1320,19 @@ pub struct EncodeTraceArtifacts {
 pub struct EncodeTraceEntity {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub name: String,
-    /// Human-readable `"namespace:typename"` (or bare `"typename"` for the
-    /// default namespace).
+    /// The entity's rendered name; `None` when it is unnamed (no readable
+    /// mention). A renderer that must print something chooses its own
+    /// placeholder.
+    pub name: Option<String>,
+    /// Human-readable `"namespace:typename"` — `"brain:Person"` for a
+    /// built-in, `"acme:Cart"` for a type the tenant declared.
+    ///
+    /// Always qualified. The registry lets a tenant declare a name the system
+    /// schema owns, so the prefix is the only thing separating the two and a
+    /// bare name here would be unattributable. Produced via
+    /// `brain_metadata::EntityTypeQnames`.
+    ///
+    /// Empty only when no type is known (a literal or minted node).
     pub type_qname: String,
 }
 
@@ -875,11 +1341,14 @@ pub struct EncodeTraceEntity {
 pub struct EncodeTraceStatement {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub subject_name: String,
+    /// As [`EnrichedStatement::subject_name`]: `None` when the subject is not
+    /// an entity, or is one that is unnamed or gone.
+    pub subject_name: Option<String>,
     pub predicate: String,
     /// Stringified object — entity canonical name for entity objects,
-    /// formatted scalar for literal objects.
-    pub object_name: String,
+    /// formatted scalar for literal objects. `None` only for an entity object
+    /// that is unnamed or gone.
+    pub object_name: Option<String>,
     pub confidence: f32,
     /// When the statement's EVENT happened, in unix nanos — the reified
     /// Time slot of an Event-kind statement. `None` for a statement with
@@ -895,9 +1364,11 @@ pub struct EncodeTraceStatement {
 /// One relation artifact in an `EncodeTrace`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeTraceRelation {
-    pub source_name: String,
+    /// Each endpoint's rendered name; `None` when that entity is unnamed or
+    /// gone.
+    pub source_name: Option<String>,
     pub predicate: String,
-    pub target_name: String,
+    pub target_name: Option<String>,
 }
 
 /// One index the write landed in.
@@ -918,35 +1389,269 @@ pub struct EncodeTraceDedup {
     pub was_deduplicated: bool,
     /// The memory the write deduplicated against, when
     /// `was_deduplicated`; `None` for a fresh write.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
-    pub matched_memory_id: Option<[u8; 16]>,
+    pub matched_memory_id: Option<WireMemoryId>,
 }
 
-/// The shape of a RECALL answer — pure cardinality, decided by the server's
-/// router from the stored data. A memory database answers with memories:
-/// one, several, or none. There is NO retrieval-mechanism vocabulary here
-/// (no "episodic", no "grounded") — how the router found the memories is an
-/// internal concern the caller never sees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AnswerKindWire {
-    /// One memory is the answer. `memories` has exactly one entry.
-    Single,
-    /// Several memories together are the answer. `memories` has 2+ entries.
-    Many,
-    /// Not available — the substrate has no memory that answers the cue.
-    /// `memories` is empty. Absence is explicit, never a fabricated guess.
-    None,
+/// The shape of a RECALL answer (§5b).
+///
+/// An answer's shape comes from the caller's declaration plus the engine's
+/// truth state, and from nothing else: `K` bounds candidate generation and
+/// never appears in a response, and the engine does not infer which cell a
+/// cue is about. Rank decides which candidates are *considered*; the
+/// resolution ladder decides which value is *returned*, read from the cell
+/// index by lookup rather than from the candidate set. A thinned candidate
+/// set therefore changes an answer's evidence, never its shape.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum AnswerShapeWire {
+    /// One claim with its evidence: the cell holds exactly one claim that is
+    /// current and in force. `claims` carries that one claim.
+    Singular = 0,
+    /// Every current claim in the cell — complete, not sampled, and paged by
+    /// `claims_next_cursor` rather than cut by a candidate bound.
+    Set = 1,
+    /// The cell's value is disputed and no claim in it is current. Every
+    /// contesting claim is in `claims`, each carrying `Contested`, and a
+    /// caller resolves the contest by naming one of them as the survivor.
+    /// Never a choice the engine makes: picking one would be rank deciding
+    /// truth.
+    Contested = 2,
+    /// A number over the filter set, with its filter stated. Resolves over
+    /// the filter set rather than over a declared cell.
+    Scalar = 3,
+    /// Nothing, explicitly: read from the cell index, so it is never a
+    /// retrieval shortfall. `empty_reason` says which of the three reasons
+    /// applies, and a retrieval shortfall cannot produce this shape — a
+    /// declared cell with no candidates answers whatever the index says with
+    /// `evidence_complete` false, and never "there is no such fact".
+    Empty = 4,
+    /// Bounded memories: the cue is not claim-shaped, or the caller asked
+    /// for the corpus. The only shape with a bound, and what an omitted
+    /// `want` resolves to. An empty `PASSAGES` is a question the engine
+    /// could not locate, which is a different answer from `EMPTY`.
+    Passages = 5,
+    /// A shape this build cannot name reads as unknown; the surrounding
+    /// frame still decodes, so a peer one version ahead can report a shape
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
-/// — one streaming RECALL frame. The answer is always memories: the router
-/// returns the one memory, the array of memories, or none — `answer_kind`
-/// carries which. The stored value lives on each memory (text + optional
-/// graph enrichment); there is no separate value channel.
+impl Default for AnswerShapeWire {
+    /// `PASSAGES`, which is what an omitted `want` resolves to and what a
+    /// frame carrying no shape at all can only have been.
+    fn default() -> Self {
+        Self::Passages
+    }
+}
+
+/// Why an `EMPTY` answer is empty. Three reasons, because the engine knows
+/// three different things and a caller branches differently on each.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum EmptyReasonWire {
+    /// No such cell: the index holds nothing at this `(subject, predicate)`.
+    /// Names no state, because no claim was ever there to have one.
+    NoCell = 0,
+    /// The cell exists and no claim in it is current. `emptied_by_state`
+    /// names the state that emptied it.
+    NoCurrentClaim = 1,
+    /// The cell holds a current claim that is not in force at the read's
+    /// world time — a lapsed lease or a future plan. Time eligibility is
+    /// never a stored state, so this reason names time rather than a state
+    /// and `emptied_by_state` is absent.
+    NotInForce = 2,
+    /// A reason this build cannot name reads as unknown; the surrounding
+    /// frame still decodes.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// How the answer's shape came to be the shape it is (§5b, I10).
+///
+/// A requested shape is honoured, refused, or displaced by the truth state
+/// with the state named — never approximated, and never silently. A refusal
+/// is an error response and so never appears here; the two outcomes a frame
+/// can carry are the two below, plus the case where the caller asked for
+/// nothing.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum ShapeDispositionWire {
+    /// The caller declared no `want`, so the shape is `PASSAGES` by the
+    /// omission rule and not by anything the engine worked out about the
+    /// cue. A declared cell does not change this: choosing a shape from the
+    /// cell when the caller declared none would be the engine deriving a
+    /// shape.
+    NotDeclared = 0,
+    /// The caller's `want` was delivered as asked.
+    Honoured = 1,
+    /// The caller's `want` was displaced by the truth state, and `shape`
+    /// names the state that displaced it — asked `SINGULAR`, state
+    /// `CONTESTED`, answered `CONTESTED`.
+    Displaced = 2,
+    /// A disposition this build cannot name reads as unknown; the
+    /// surrounding frame still decodes.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+impl Default for ShapeDispositionWire {
+    /// A frame that says nothing about how its shape was reached declared
+    /// nothing, which is the only reading that does not credit the engine
+    /// with an inference it is forbidden to make.
+    fn default() -> Self {
+        Self::NotDeclared
+    }
+}
+
+/// One claim in a shaped answer — the value the resolution ladder read out
+/// of the cell, not a memory that mentions it.
+///
+/// The subject and predicate are not repeated here: every claim in one
+/// answer comes from the one cell the frame echoes in `cell`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClaimView {
+    /// The claim's statement id. This is the handle `STATEMENT_SUPERSEDE`,
+    /// `STATEMENT_RETRACT`, `STATEMENT_VOID` and
+    /// `STATEMENT_RESOLVE_CONFLICT` name, so a contested answer is
+    /// addressable by the operation that closes it.
+    #[serde(with = "serde_bytes")]
+    pub statement_id: WireUuid,
+    /// Rendered object — the entity's canonical name for an entity object,
+    /// the formatted scalar for a literal.
+    pub object_label: String,
+    /// The object's entity id when the object IS an entity; `None` for a
+    /// literal. `object_label` alone cannot answer "is this an entity?",
+    /// and guessing from the label invents links for a literal whose text
+    /// equals an entity's name.
+    #[serde(default, with = "crate::cbor::opt_byte_array16")]
+    pub object_entity_id: Option<WireUuid>,
+    /// The claim's stored state. `Contested` on every claim of a contested
+    /// cell; `Current` on a `SINGULAR` or `SET` member.
+    #[serde(default)]
+    pub state: ClaimStateWire,
+    /// The claim's trust tier, as a `brain_core::TrustTier` discriminant.
+    /// Every operation that moves a claim's currency requires the highest
+    /// tier present in the cell, so a caller reads these to know whether it
+    /// may close a contest at all.
+    pub tier: u8,
+    /// Reported, and it decides nothing. Confidence is not a rung of the
+    /// resolution ladder: letting it arbitrate would mean the party that
+    /// writes most often wins.
+    pub confidence: f32,
+    /// Start of the claim's world-time validity window. `0` when unbounded.
+    pub valid_from_unix_nanos: u64,
+    /// End of the claim's world-time validity window, exclusive. `0` when
+    /// the claim has no end — a claim with an end in the past is `Current`
+    /// and not in force, which is `EMPTY` with reason `NotInForce` rather
+    /// than a state.
+    pub valid_to_unix_nanos: u64,
+    /// The memories this claim cites as evidence. A caller checks these
+    /// against `memories` to see which of them the answer could not show;
+    /// `evidence_complete` is the engine's own verdict on the same question.
+    pub evidence: Vec<WireMemoryId>,
+}
+
+/// — one streaming RECALL frame.
+///
+/// The frame carries two channels, and the difference between them is the
+/// whole of §5b: `claims` is the **answer** — the value the resolution
+/// ladder read out of the cell — and `memories` is the **evidence** for it.
+/// A `PASSAGES` answer has no claim and the memories are the answer; a
+/// `SINGULAR` answer is one claim plus the memories that evidence it, which
+/// may be several.
+///
+/// `shape`, `shape_disposition`, `empty_reason`, `emptied_by_state` and
+/// `cell` are decided by a cell-index lookup before retrieval runs, so every
+/// frame of one RECALL carries them identically. RECALL answers in one frame
+/// today, so that is a statement about the future rather than a case a
+/// caller meets.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallResponseFrame {
-    /// The answer cardinality the router decided.
-    pub answer_kind: AnswerKindWire,
-    /// The answering memories: 1 for `Single`, 2+ for `Many`, 0 for `None`.
+    /// The shape of this answer. `PASSAGES` when absent from the wire.
+    #[serde(default)]
+    pub shape: AnswerShapeWire,
+    /// Whether the shape was asked for, and whether the truth state
+    /// displaced what was asked for.
+    #[serde(default)]
+    pub shape_disposition: ShapeDispositionWire,
+    /// Which of `EMPTY`'s three reasons applies. `Some` iff `shape` is
+    /// `Empty`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub empty_reason: Option<EmptyReasonWire>,
+    /// The state that emptied the cell. `Some` iff `empty_reason` is
+    /// `NoCurrentClaim`: the other two reasons name no state, because no
+    /// claim was ever there and because time eligibility is not a state.
+    ///
+    /// Never `Contested`. A contested cell presents to the cell index as
+    /// exactly "the cell exists and nothing is current", which is `EMPTY`'s
+    /// own condition, and the contest index is what separates them — when
+    /// the two disagree the contest index wins, so a contested cell answers
+    /// `CONTESTED` and never `EMPTY`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub emptied_by_state: Option<ClaimStateWire>,
+    /// The cell this answer was resolved over, echoed as the engine
+    /// resolved it. `None` when the caller declared no cell, which is
+    /// also the only case in which no claim shape was reachable.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cell: Option<ResolvedCell>,
+    /// The claims the resolution ladder returned: exactly one for
+    /// `SINGULAR`, one page of the complete current set for `SET`, every
+    /// contesting claim for `CONTESTED`, and empty for every other shape.
+    ///
+    /// Read from the cell index, so this list is **not** subject to the
+    /// per-memory graph-enrichment caps and **not** filtered to current
+    /// rows: a `CONTESTED` cell has no current row and every claim in it
+    /// must still be reported.
+    #[serde(default)]
+    pub claims: Vec<ClaimView>,
+    /// Keyset cursor for the next page of a `SET`'s claims. Empty when the
+    /// page is the last one — and `SET` is complete, so an empty cursor
+    /// means the caller has the whole cell.
+    #[serde(default)]
+    pub claims_next_cursor: Vec<u8>,
+    /// Whether every memory the answer's claims cite is present in
+    /// `memories`.
+    ///
+    /// False when a filter, `exclude`, the token budget, the diversity
+    /// penalty or a declining lane removed a row the cell cites — *"this is
+    /// true and I could not show you why"*. The shape never moves because of
+    /// it. For `PASSAGES` the candidate set is itself the evidence, so any
+    /// drop makes it false; for `SCALAR` the count runs over the complete
+    /// filter set, so it is true; for `EMPTY` there is no claim and so
+    /// nothing that could be missing, and it is true. A frame that does not
+    /// carry it asserts nothing, which reads as false.
+    #[serde(default)]
+    pub evidence_complete: bool,
+    /// The memories that evidence the answer. For `PASSAGES` these are the
+    /// answer; for every claim shape they are its provenance.
     pub memories: Vec<MemoryResult>,
     pub is_final: bool,
     pub cumulative_count: u32,
@@ -954,8 +1659,35 @@ pub struct RecallResponseFrame {
     /// Per-stage read-pipeline trace. Populated only on the FINAL frame and
     /// only when the request set `trace = true`; `None` otherwise (and
     /// omitted from the wire map so `trace = false` recalls pay nothing).
+    ///
+    /// Boxed: an untraced frame is the common frame and must not carry the
+    /// footprint of a diagnostic it does not hold. The box is invisible on the
+    /// wire — the encoding is the trace's own.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub trace: Option<RecallTrace>,
+    pub trace: Option<Box<RecallTrace>>,
+}
+
+impl RecallResponseFrame {
+    /// Whether this answer is the explicit "nothing" a cell-index read
+    /// produces, as opposed to a `PASSAGES` answer that happens to carry no
+    /// memories. The two are different answers: only the first says the
+    /// engine looked at a cell and found no current claim, which is the
+    /// distinction a top-K response structurally cannot carry.
+    #[must_use]
+    pub fn is_explicitly_empty(&self) -> bool {
+        self.shape == AnswerShapeWire::Empty
+    }
+
+    /// The claims disputing a contested cell. Empty for every other shape,
+    /// including a `SET` that happens to carry several claims.
+    #[must_use]
+    pub fn contesting_claims(&self) -> &[ClaimView] {
+        if self.shape == AnswerShapeWire::Contested {
+            &self.claims
+        } else {
+            &[]
+        }
+    }
 }
 
 /// Per-stage observability for one RECALL, surfaced on the final frame when
@@ -966,13 +1698,17 @@ pub struct RecallResponseFrame {
 /// narrowed the pool most, and whether the cross-encoder re-sorted the list.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTrace {
-    /// One entry per retriever lane the plan invoked, in plan order.
+    /// One entry per Semantic, Lexical, or Graph lane the plan invoked, in plan order.
+    /// Graph appears only when `include_graph` is set.
     pub retrievers: Vec<RecallTraceRetriever>,
+    /// Semantic read work, one entry per space in first-read order.
+    #[serde(default)]
+    pub space_reads: Vec<RecallTraceSpaceRead>,
     /// Survivor counts after each filter-chain step.
     pub filter_chain: RecallTraceFilterChain,
-    /// The rerank stage's outcome. `None` when the cross-encoder isn't
-    /// loaded on this shard (operator opted out of rerank), so the result
-    /// is RRF-only ordered.
+    /// The post-fusion reorder report. Always `Some` on a traced recall,
+    /// including on a shard that loads no cross-encoder: that shard still
+    /// reorders in this region, and this block is what accounts for it.
     pub rerank: Option<RecallTraceRerank>,
     /// End-to-end wall-time of the retrieval execution, in milliseconds.
     pub total_latency_ms: f64,
@@ -980,12 +1716,304 @@ pub struct RecallTrace {
     /// contributing lane. `None` when trace detail wasn't requested or
     /// fusion produced nothing.
     pub fusion: Option<RecallTraceFusion>,
+    /// What happened between the post-fusion order and the rows handed to
+    /// resolution. Always present on a traced recall: every stage it reports
+    /// runs on every recall, so an empty vector here means that stage removed
+    /// or moved nothing — not that it was skipped.
+    pub assembly: RecallTraceAssembly,
+    /// What resolution did with the assembled rows: the shape outcome, and
+    /// the per-stage ledger of what the answer cites and the caller did not
+    /// receive. Always present on a traced recall; `gaps` empty is the same
+    /// claim `evidence_complete = true` makes on the frame.
+    pub resolution: RecallTraceResolution,
+    /// What the cue cost to turn into vectors before any lane ran. Always
+    /// present on a traced recall.
+    pub embed: RecallTraceEmbed,
+}
+
+/// What one space's semantic read did during RECALL.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceSpaceRead {
+    pub space: [u8; 16],
+    /// Published frame counts when the space read began; absent if unavailable.
+    pub tip: Option<RecallTraceSpaceTip>,
+    pub coverage: RecallTraceCoverage,
+    pub strategy: RecallTraceReadStrategy,
+    /// Frame-scan counters are absent for graph walks without a scan report.
+    pub frames_opened: Option<u64>,
+    pub rows_scored: Option<u64>,
+    pub rows_dropped_dead: Option<u64>,
+    /// Hits across this space's reads, including repeated retrieval passes.
+    pub hits: u64,
+    /// Shared graph walks charge their elapsed time to every participating
+    /// space; these latencies must not be summed across those spaces.
+    pub latency_micros: u64,
+}
+
+/// Published counts in the space's active vector segment.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceSpaceTip {
+    pub frames: u64,
+    pub rows: u64,
+}
+
+/// Resident coverage proved for a space read.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceCoverage {
+    Empty = 0,
+    Covered = 1,
+    Behind = 2,
+    Diverged = 3,
+    /// No coverage proof was available, or the peer reports an unfamiliar value.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// The search used to read a space.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceReadStrategy {
+    Rescore = 0,
+    CodesThenRescore = 1,
+    ResidentHnsw = 2,
+    SharedHnsw = 3,
+    /// Repeated reads of this space used different strategies.
+    Mixed = 4,
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// The cue's embed stage in a traced RECALL.
+///
+/// The cue is embedded twice on a provider that treats the query and passage
+/// sides differently, and once on a provider that does not. Both numbers are
+/// wall-time around the embed call, so a provider-served embed includes its
+/// network time.
+///
+/// Neither number says whether the embed was served from the shard's
+/// embedding cache: the cache's hit counters sit on the caching dispatcher and
+/// not on the `Dispatcher` surface the read path holds.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceEmbed {
+    /// Wall-time of the cue-side embed, in milliseconds. This is the vector
+    /// the graph lane's cue-relevance guard scores against.
+    pub cue_latency_ms: f64,
+    /// Wall-time of the query-side embed, in milliseconds — the vector the
+    /// semantic lane probes with. `0.0` when `query_reused_cue` is set and no
+    /// second embed was issued.
+    pub query_latency_ms: f64,
+    /// Whether the query side reused the cue's vector. True for a provider
+    /// that embeds both sides alike, in which case one embed answers for both.
+    pub query_reused_cue: bool,
+    /// Whether the query-side embed was still open at the deployment's hedge
+    /// delay and sent its one duplicate request. `query_latency_ms` covers
+    /// both requests. Absent from the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_hedge_fired: bool,
+    /// Whether the query vector came from the hedge rather than the first
+    /// request. Never true unless `query_hedge_fired` is. Absent from the
+    /// wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_hedge_won: bool,
+}
+
+/// What happened to the candidate order between the post-fusion capture
+/// ([`RecallTraceRerank::after_order`]) and the rows resolution was handed.
+///
+/// Three stages reorder or remove rows in this region: the cue-relevance guard
+/// demotes graph-only candidates to the tail, the projector maps each fused
+/// item to the memory it answers with, and the caller's own space takes
+/// precedence over the namespace's knowledge space. A row in
+/// `order_into_resolution` that is absent from `after_order` was reached
+/// through a statement hit; a row in `after_order` that is absent here was
+/// removed, and `projector_dropped` or [`RecallTraceResolution::gaps`] names
+/// by what.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceAssembly {
+    /// Graph-reached memories that no direct lane found, ranked after direct
+    /// hits. A demoted candidate may still be returned.
+    pub graph_only_demoted: Vec<WireMemoryId>,
+    /// One entry per returned row that was reached through a statement hit
+    /// rather than through a memory lane. The memory inherits the STATEMENT's
+    /// fused position, so such a row carries a rank no memory-lane score
+    /// explains and is absent from the post-fusion order entirely.
+    pub statement_sourced: Vec<RecallTraceStatementSource>,
+    /// The candidates the projector removed, each with the cause.
+    ///
+    /// These are the removals the answer's gap ledger cannot carry: a
+    /// candidate that is not a memory, or whose memory row is gone, duplicated
+    /// or outside the caller's scope, is not the caller's missing evidence.
+    /// A candidate a post-fusion FILTER removed is missing evidence and
+    /// reaches the caller as a [`RecallTraceResolution::gaps`] entry instead.
+    pub projector_dropped: Vec<RecallTraceProjectorDrop>,
+    /// The order resolution was actually handed, which is the order the
+    /// returned rows are drawn from.
+    pub order_into_resolution: Vec<WireMemoryId>,
+}
+
+/// One returned memory that a statement hit, not a memory lane, surfaced.
+///
+/// RECALL is memory-centric: a statement is provenance and the memory it
+/// evidences is the answer, so a statement hit is replaced by its first
+/// evidence memory. The memory keeps the statement's fused position.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceStatementSource {
+    /// The memory the statement hit was replaced by — the row the caller
+    /// receives.
+    pub memory_id: WireMemoryId,
+    /// The statement that surfaced it. This is the handle `STATEMENT_GET`
+    /// names, so a caller can read the provenance the row came through.
+    #[serde(with = "serde_bytes")]
+    pub statement_id: WireUuid,
+    /// The statement's zero-based position in the fused order the projector
+    /// walked. This is the position the memory inherited.
+    pub fused_rank: u32,
+    /// The statement's fused score, which the returned memory carries as its
+    /// own.
+    pub fused_score: f32,
+}
+
+/// Why the projector removed a candidate. Each variant is a removal the
+/// answer's gap ledger does not report, because none of them is evidence the
+/// caller is missing.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceProjectorDropCause {
+    /// An entity or relation hit. RECALL answers with memories, and these
+    /// carry none.
+    NotMemoryBacked = 0,
+    /// A statement hit whose statement is gone, tombstoned, or carries no
+    /// inline evidence memory, so it names no memory to answer with.
+    StatementHasNoEvidenceMemory = 1,
+    /// The memory was already surfaced by an earlier-ranked hit. Only the
+    /// first appearance is kept, so the answer set holds no duplicate.
+    DuplicateMemory = 2,
+    /// The memory row no longer exists.
+    MemoryRowMissing = 3,
+    /// The memory row is tombstoned. A deleted row is no longer evidence.
+    MemoryTombstoned = 4,
+    /// The row's own `(namespace, space)` owner is outside the caller's read
+    /// scope. The lexical and graph lanes do not push the scope down, so this
+    /// is where a foreign row is refused.
+    OutOfCallerScope = 5,
+    /// A drop cause this build cannot name reads as unknown; the surrounding
+    /// trace still decodes, so a peer one version ahead can report a cause
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// One candidate the projector removed, with the cause.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceProjectorDrop {
+    /// The removed candidate, kind-tagged: the projector drops `Statement`,
+    /// `Entity` and `Relation` items as well as `Memory` ones.
+    pub item: RecallTraceDroppedId,
+    pub cause: RecallTraceProjectorDropCause,
+}
+
+/// How the requested shape fared against the truth state, mirroring the
+/// pipeline-internal `ShapeOutcome` with the displacing state named.
+///
+/// Distinct from the frame's `shape_disposition`, which collapses every
+/// displacement to one value: here the state that displaced the request is on
+/// the wire.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceResolutionOutcome {
+    /// No `want` was declared, so the shape is `PASSAGES` by the omission
+    /// rule. Every RECALL reports this: the RECALL wire carries no predicate,
+    /// so no RECALL can declare a cell.
+    NotDeclared = 0,
+    /// The requested shape is the delivered shape.
+    Honoured = 1,
+    /// The cell index says the value is contested, so no single value exists.
+    DisplacedContested = 2,
+    /// The cell holds no row. Nothing was ever claimed there.
+    DisplacedEmptyNoCell = 3,
+    /// The cell exists and holds no current claim.
+    DisplacedEmptyNoCurrentClaim = 4,
+    /// Every claim in the cell is stored current and none is in force at the
+    /// read instant.
+    DisplacedEmptyNotInForce = 5,
+    /// The cell holds exactly one current claim, so there is nothing to
+    /// enumerate or to dispute.
+    DisplacedOneCurrentClaim = 6,
+    /// The predicate holds several current claims, so one value cannot be
+    /// returned without choosing.
+    DisplacedMultiValued = 7,
+    /// An outcome this build cannot name reads as unknown; the surrounding
+    /// trace still decodes, so a peer one version ahead can report an outcome
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// Which stage removed a row the answer cites, mirroring the
+/// pipeline-internal `DropReason`.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceDropReason {
+    /// A post-fusion filter step — the kind, session, salience, age-bound or
+    /// attribution gate.
+    Filter = 0,
+    /// The caller's `exclude` set subtraction.
+    Exclude = 1,
+    /// The token or cost ceiling.
+    Budget = 2,
+    /// The diversity penalty in assembly.
+    Diversity = 3,
+    /// A lane that declined, timed out or failed, so the row never entered
+    /// the candidate set at all.
+    LaneDeclined = 4,
+    /// A drop reason this build cannot name reads as unknown; the surrounding
+    /// trace still decodes, so a peer one version ahead can report a reason
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// One row the answer cites that the caller did not receive.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceGap {
+    /// The missing row, kind-tagged.
+    pub item: RecallTraceDroppedId,
+    /// Which stage took it. `None` means no stage recorded the removal: the
+    /// lanes never surfaced the row at all, which the per-stage counts say and
+    /// this ledger cannot attribute. An absent reason is therefore an answer,
+    /// not a missing value.
+    pub reason: Option<RecallTraceDropReason>,
+}
+
+/// What resolution did with the assembled rows: the shape outcome and the
+/// per-stage ledger behind `evidence_complete`.
+///
+/// `evidence_complete` on the frame says THAT the answer is short of what it
+/// cites; `gaps` says which rows and which stage took each one.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceResolution {
+    /// How the requested shape fared against the truth state.
+    pub outcome: RecallTraceResolutionOutcome,
+    /// What the answer cites and the caller did not receive. Empty exactly
+    /// when the frame reports `evidence_complete = true`.
+    pub gaps: Vec<RecallTraceGap>,
 }
 
 /// What one retriever lane did during a traced RECALL.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceRetriever {
-    /// Which lane this is (semantic / lexical / graph).
+    /// Semantic, Lexical, or Graph. Graph appears only when `include_graph` is set.
     pub name: RetrieverNameWire,
     /// Terminal status of the lane.
     pub status: RecallTraceRetrieverStatus,
@@ -1014,6 +2042,11 @@ pub enum RecallCandidateKind {
     Statement = 1,
     Entity = 2,
     Relation = 3,
+    /// A candidate kind this build cannot name reads as unknown; the
+    /// surrounding trace frame still decodes, so a peer one version ahead can
+    /// report a kind this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// One retriever-lane candidate surfaced in full-detail trace mode. The
@@ -1026,8 +2059,8 @@ pub struct RecallTraceCandidate {
     pub item_id: WireMemoryId,
     /// How to interpret `item_id`.
     pub kind: RecallCandidateKind,
-    /// A human-readable label for the item — the memory text, entity name, or a
-    /// rendered statement/relation. Full-detail mode only; truncated server-side.
+    /// A memory's text, cut to at most 256 bytes on a character boundary.
+    /// Empty when the memory is no longer active, and for any other kind.
     pub text: String,
     /// This lane's raw score for this item.
     pub score: f32,
@@ -1049,6 +2082,11 @@ pub enum RecallTraceRetrieverStatus {
     /// The lane returned an error and was dropped from fusion.
     /// `status_detail` carries the message.
     Failure = 3,
+    /// A retriever status this build cannot name reads as unknown; the
+    /// surrounding recall trace still decodes, so a peer one version ahead can
+    /// report a status this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// Kind of a [`RecallTraceDroppedId`], disambiguating which id-space the
@@ -1067,6 +2105,11 @@ pub enum RankedItemKindWire {
     Statement = 1,
     Entity = 2,
     Relation = 3,
+    /// A ranked item kind this build cannot name reads as unknown; the
+    /// surrounding trace still decodes, so a peer one version ahead can report
+    /// a kind this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// One id a filter-chain step dropped, tagged with which id-space it came
@@ -1128,22 +2171,37 @@ pub struct RecallTraceFilterChain {
     pub dropped_by_limit: Vec<RecallTraceDroppedId>,
 }
 
-/// Outcome of the cross-encoder rerank stage in a RECALL trace.
+/// The post-fusion reorder report in a RECALL trace.
+///
+/// `before_order` and `after_order` bracket the whole region that reorders
+/// the fused list — recency boost, then cross-encoder rerank, then
+/// diversity — so the pair accounts for every reorder the read pipeline
+/// performs after fusion, on every shard. `applied`, `candidates` and
+/// `latency_ms` report on the cross-encoder stage alone.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceRerank {
-    /// `true` when the cross-encoder ran and re-sorted the fused list;
-    /// `false` when it was loaded but had no candidates with fetchable text
-    /// (RRF order returned unchanged).
+    /// The cross-encoder's own verdict and nothing wider: `true` only when
+    /// it ran and re-sorted the fused list.
+    ///
+    /// `false` does not distinguish a shard that loads no cross-encoder from
+    /// one that loaded it and found no candidate with fetchable text —
+    /// neither moved anything. `GET /v1/capabilities` reports `rerank` for
+    /// whether the shard loads one.
     pub applied: bool,
     /// Number of candidates the cross-encoder scored. `0` when not applied.
     pub candidates: u32,
     /// Rerank wall-time in milliseconds. `0.0` when not applied.
     pub latency_ms: f64,
-    /// Full-detail mode only: the fused (pre-rerank) order, so the client
-    /// can show exactly what the cross-encoder moved.
+    /// Full-detail mode only: the id order entering the post-fusion reorder
+    /// region, captured before the recency boost.
     pub before_order: Vec<WireMemoryId>,
-    /// Full-detail mode only: the post-rerank order, so the client can show
-    /// exactly what the cross-encoder moved.
+    /// Full-detail mode only: the id order leaving the post-fusion reorder
+    /// region, captured after diversity and before the final `limit`
+    /// truncation.
+    ///
+    /// Any difference from `before_order` is a reorder the fused ranks alone
+    /// do not explain. It is not necessarily the cross-encoder's: `applied`
+    /// is what says whether that stage moved anything.
     pub after_order: Vec<WireMemoryId>,
 }
 
@@ -1163,10 +2221,23 @@ pub struct RecallTraceFusionItem {
     pub lane_scores: Vec<(RetrieverNameWire, f32)>,
 }
 
+/// An extracted statement that helped retrieve a memory.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MatchedStatement {
+    /// The rendered subject, predicate, and object.
+    pub text: String,
+    /// The subject spelling cited by the recalled memory.
+    pub subject: String,
+    /// Absolute event time when the statement supplies one.
+    pub event_at_unix_nanos: Option<u64>,
+}
+
+/// A single recalled memory.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryResult {
     pub memory_id: WireMemoryId,
     pub text: String,
+    pub matched_statements: Vec<MatchedStatement>,
     pub similarity_score: f32,
     pub confidence: f32,
     pub salience: f32,
@@ -1208,9 +2279,18 @@ pub struct MemoryResult {
     /// never wired a WAL sink. Lets the client say "subscribe from
     /// the moment this memory was written."
     pub lsn: u64,
-    /// Status flags. ACTIVE = 0x1, HARD_FORGOTTEN = 0x2,
-    /// CONSOLIDATED = 0x4, DEDUP_BACKREF = 0x8 (matches
-    /// `brain_metadata::tables::memory::flags`).
+    /// Status flags: `ACTIVE = 0x1`, `HARD_FORGOTTEN = 0x2`,
+    /// `PINNED = 0x4`, `STALE = 0x8`. Bits `4..=31` are reserved and always
+    /// clear.
+    ///
+    /// `ACTIVE`, `HARD_FORGOTTEN` and `PINNED` are the memory row's stored
+    /// flags; no writer sets `PINNED`. On a recall from a created space,
+    /// `STALE` is decided when the recall runs: it is set when the memory
+    /// evidences at least one claim and every claim it evidences was
+    /// superseded, retracted or voided, and such a memory ranks at half its
+    /// score. A contested claim does not make its evidence stale. Whether a
+    /// row is a consolidation summary is carried by
+    /// `consolidated_at_unix_nanos`, not by a flag bit.
     pub flags: u32,
     /// `Some(t)` when this row was produced by a consolidation
     /// worker (and is therefore a summary, not a raw memory).
@@ -1261,10 +2341,20 @@ pub struct GraphEnrichment {
 pub struct EnrichedEntity {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub name: String,
-    /// Human-readable `"namespace:typename"` (or bare `"typename"` for
-    /// the default namespace). The renderer prints this inline beside
-    /// the entity name.
+    /// The entity's rendered name; `None` when it is unnamed (no readable
+    /// mention). A renderer that must print something chooses its own
+    /// placeholder.
+    pub name: Option<String>,
+    /// Human-readable `"namespace:typename"` — `"brain:Person"` for a
+    /// built-in, `"acme:Cart"` for a type the tenant declared. The renderer
+    /// prints this inline beside the entity name.
+    ///
+    /// Always qualified, and the prefix is load-bearing: the registry lets a
+    /// tenant declare a name the system schema owns, so without it two
+    /// different types render identically and no consumer can attribute the
+    /// extraction. Produced via `brain_metadata::EntityTypeQnames`.
+    ///
+    /// Empty only when no type is known (a literal or minted node).
     pub type_qname: String,
 }
 
@@ -1275,11 +2365,14 @@ pub struct EnrichedEntity {
 pub struct EnrichedStatement {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub subject_name: String,
+    /// The subject entity's rendered name. `None` when the subject is not an
+    /// entity, or is an entity that is unnamed or gone.
+    pub subject_name: Option<String>,
     pub predicate: String,
     /// Stringified object — entity canonical name for entity objects,
-    /// formatted scalar for literal objects.
-    pub object_label: String,
+    /// formatted scalar for literal objects. `None` only for an entity object
+    /// that is unnamed or gone.
+    pub object_label: Option<String>,
     /// The object's entity id when the object IS an entity; `None` for a
     /// literal value.
     ///
@@ -1294,7 +2387,7 @@ pub struct EnrichedStatement {
     ///
     /// Optional on the wire so an older peer that omits it still decodes;
     /// absent means "no entity object", which is the safe reading.
-    #[serde(default, with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(default, with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<[u8; 16]>,
     pub confidence: f32,
     /// When the statement's EVENT happened, in unix nanos — the reified
@@ -1310,9 +2403,11 @@ pub struct EnrichedStatement {
 /// relation type (e.g. `"works_at"`, `"lives_in"`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnrichedRelation {
-    pub from_name: String,
+    /// Each endpoint's rendered name; `None` when that entity is unnamed or
+    /// gone.
+    pub from_name: Option<String>,
     pub predicate: String,
-    pub to_name: String,
+    pub to_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1391,10 +2486,34 @@ pub struct ReasonTrace {
     pub centroid: ReasonTraceCentroid,
 }
 
-/// The base observation's resolved candidate set, before any evidence walk.
+/// The base observation's resolved candidate set, before any evidence walk,
+/// together with the hits the stance pass found could not count towards
+/// either side of the aggregate.
+///
+/// `undetermined` and `unrelated` are what distinguish the two ways a
+/// REASON reaches confidence `0.0` with no evidence listed: the topic is
+/// covered but no agreement could be read, or the space holds nothing on
+/// the topic at all.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReasonTraceBase {
     pub candidates: Vec<ReasonTraceCandidate>,
+    /// Base hits on the observation's topic whose agreement with it could
+    /// not be established, because one of the two texts asserts no state
+    /// the other can agree or disagree with. A caller may conclude that
+    /// the topic is covered here and nothing more — never agreement, and
+    /// never that the topic is unknown.
+    ///
+    /// Ids only: every one appears in `candidates`, which carries its text
+    /// and score. Empty for a `ByMemoryId` observation, whose resolved
+    /// seed IS the observation and so is never classified against it.
+    pub undetermined: Vec<WireMemoryId>,
+    /// Base hits that are not about the observation's topic. They bear on
+    /// nothing the observation claims, so a base set that is entirely
+    /// unrelated means the space holds no evidence on the topic either
+    /// way.
+    ///
+    /// Shares `undetermined`'s id and `ByMemoryId` rules.
+    pub unrelated: Vec<WireMemoryId>,
 }
 
 /// One base-candidate hit surfaced in a REASON trace.
@@ -1512,6 +2631,11 @@ pub enum PlanTraceDirection {
     Forward = 0,
     /// Visited by the backward search, rooted at `goal`.
     Backward = 1,
+    /// A plan traversal direction this build cannot name reads as unknown; the
+    /// surrounding plan trace still decodes, so a peer one version ahead can
+    /// report a direction this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// One node the bidirectional BFS visited, from either direction.
@@ -1561,9 +2685,7 @@ pub struct LinkRequest {
     pub kind: EdgeKindWire,
     /// `[0, 1]` for most kinds; `[-1, 1]` for `Contradicts`.
     pub weight: f32,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this link runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -1580,9 +2702,7 @@ pub struct UnlinkRequest {
     pub source: WireMemoryId,
     pub target: WireMemoryId,
     pub kind: EdgeKindWire,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this unlink runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -1658,7 +2778,8 @@ mod memory_list_tests {
         let mut req = sample_request();
         req.act_as = Some(ActAs {
             namespace: "acme".into(),
-            space_id: "acme:space".into(),
+            space: "acme:space".into(),
+            subject: String::new(),
             grant: 0,
         });
         req.cursor = Vec::new();
@@ -1672,7 +2793,7 @@ mod memory_list_tests {
     fn memory_list_response_round_trips() {
         let frame = MemoryListResponseFrame {
             items: vec![MemoryListItem {
-                memory_id: [0x11; 16],
+                memory_id: u128::from_be_bytes([0x11; 16]),
                 space_id: [0x33; 16],
                 session_id: 0,
                 text: "the sky is blue".into(),
@@ -1718,6 +2839,76 @@ mod memory_list_tests {
 mod serde_smoke {
     use super::*;
 
+    #[test]
+    fn recall_space_read_round_trips_through_the_wire_codec() {
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        let read = RecallTraceSpaceRead {
+            space: [7; 16],
+            tip: Some(RecallTraceSpaceTip {
+                frames: 2,
+                rows: 300,
+            }),
+            coverage: RecallTraceCoverage::Behind,
+            strategy: RecallTraceReadStrategy::Rescore,
+            frames_opened: Some(2),
+            rows_scored: Some(298),
+            rows_dropped_dead: Some(2),
+            hits: 3,
+            latency_micros: 80,
+        };
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceSpaceRead>(&to_cbor_bytes(&read)).unwrap(),
+            read
+        );
+        assert_eq!(to_cbor_bytes(&RecallTraceCoverage::Behind), vec![2]);
+        assert_eq!(to_cbor_bytes(&RecallTraceReadStrategy::Rescore), vec![0]);
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).unwrap(),
+            RecallTraceCoverage::Unknown
+        );
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).unwrap(),
+            RecallTraceReadStrategy::Unknown
+        );
+    }
+
+    /// An older server can omit the edge view entirely, and a newer client
+    /// must still receive the memory and artifact rather than lose the whole
+    /// response to a missing optional view.
+    #[test]
+    fn memory_inspect_response_accepts_older_server_shape() {
+        use crate::codec::opcode::Opcode;
+        use crate::envelope::response::ResponseBody;
+
+        #[derive(serde::Serialize)]
+        struct OlderMemoryInspectResponse {
+            memory_id: WireMemoryId,
+            text: String,
+            artifact: EncodeStageArtifact,
+        }
+
+        let older = OlderMemoryInspectResponse {
+            memory_id: 9,
+            text: "older response".into(),
+            artifact: EncodeStageArtifact::default(),
+        };
+        let bytes = crate::cbor::to_cbor_bytes(&older);
+        let decoded = ResponseBody::decode(Opcode::MemoryInspectResp, &bytes)
+            .expect("a missing edge key must not cost the caller the whole response");
+
+        match decoded {
+            ResponseBody::MemoryInspect(response) => {
+                assert!(response.edges.is_empty());
+                assert_eq!(
+                    response.edge_total_count, None,
+                    "an unreported total must not read as zero edges"
+                );
+                assert!(!response.edges_truncated);
+            }
+            other => panic!("wrong response variant: {other:?}"),
+        }
+    }
+
     // The raw embedding for ENCODE_VECTOR_DIRECT rides the trailing raw
     // section of the frame payload, not the CBOR map. This proves three
     // things at once:
@@ -1742,9 +2933,9 @@ mod serde_smoke {
             kind: MemoryKindWire::Semantic,
             salience_hint: 0.5,
             edges: vec![],
-            request_id: [3u8; 16],
             txn_id: None,
             deduplicate: false,
+            act_as: None,
         };
 
         // Same struct, different vector. Because `vector` is skipped from
@@ -1752,8 +2943,8 @@ mod serde_smoke {
         // what proves the floats are not double-encoded into the map.
         let mut req_other = req.clone();
         req_other.vector = vec![9.0; 32];
-        let cbor_a = crate::codec::cbor::to_cbor_bytes(&req);
-        let cbor_b = crate::codec::cbor::to_cbor_bytes(&req_other);
+        let cbor_a = crate::cbor::to_cbor_bytes(&req);
+        let cbor_b = crate::cbor::to_cbor_bytes(&req_other);
         assert_eq!(
             cbor_a, cbor_b,
             "CBOR prefix must be invariant to vector contents (single-encode)"
@@ -1761,7 +2952,8 @@ mod serde_smoke {
 
         // The raw little-endian f32 trailer bytes must NOT appear inside
         // the CBOR section.
-        let raw = crate::codec::cbor::f32_slice_to_le_bytes(&vector);
+        let mut raw = Vec::new();
+        crate::cbor::append_f32_le(&vector, &mut raw);
         assert!(
             !cbor_a.windows(raw.len()).any(|w| w == raw.as_slice()),
             "CBOR section must not contain the raw f32 vector bytes"
@@ -1799,7 +2991,6 @@ mod serde_smoke {
         let req = EncodeRequest {
             text: "trace me".into(),
             session_id: 3,
-            request_id: [7u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -1842,21 +3033,21 @@ mod serde_smoke {
             artifacts: EncodeTraceArtifacts {
                 entities: vec![EncodeTraceEntity {
                     id: [1u8; 16],
-                    name: "brain".into(),
+                    name: Some("brain".into()),
                     type_qname: "org:project".into(),
                 }],
                 statements: vec![EncodeTraceStatement {
                     id: [2u8; 16],
-                    subject_name: "niraj".into(),
+                    subject_name: Some("niraj".into()),
                     predicate: "org:works_on".into(),
-                    object_name: "brain".into(),
+                    object_name: Some("brain".into()),
                     confidence: 0.9,
                     event_at_unix_nanos: Some(1_767_225_600_000_000_000),
                 }],
                 relations: vec![EncodeTraceRelation {
-                    source_name: "niraj".into(),
+                    source_name: Some("niraj".into()),
                     predicate: "org:member_of".into(),
-                    target_name: "arc-labs".into(),
+                    target_name: Some("arc-labs".into()),
                 }],
                 indexes: vec![EncodeTraceIndex {
                     name: "memory_hnsw".into(),
@@ -1889,5 +3080,203 @@ mod serde_smoke {
         let bytes = body.encode();
         let decoded = ResponseBody::decode(Opcode::EncodeResp, &bytes).expect("decode");
         assert_eq!(decoded, body);
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+    use crate::cbor::to_cbor_bytes;
+    use crate::codec::opcode::Opcode;
+    use crate::envelope::request::RequestBody;
+    use crate::envelope::response::ResponseBody;
+    use crate::error::ProtocolError;
+
+    fn item(memory_id: WireMemoryId, verdict: FeedbackVerdictWire) -> MemoryFeedbackItem {
+        MemoryFeedbackItem {
+            memory_id,
+            verdict,
+            statement_id: None,
+        }
+    }
+
+    fn items(count: usize) -> Vec<MemoryFeedbackItem> {
+        (0..count)
+            .map(|i| item(1000 + i as WireMemoryId, FeedbackVerdictWire::Used))
+            .collect()
+    }
+
+    fn assert_request_refused(fields: &MemoryFeedbackRequestFields, needle: &str) {
+        let bytes = to_cbor_bytes(fields);
+        match RequestBody::decode(Opcode::MemoryFeedbackReq, &bytes) {
+            Err(ProtocolError::MalformedPayload(message)) => {
+                assert!(message.contains(needle), "{message}");
+            }
+            other => panic!("expected a refused frame, got {other:?}"),
+        }
+    }
+
+    fn assert_response_refused(fields: &MemoryFeedbackResponseFields, needle: &str) {
+        let bytes = to_cbor_bytes(fields);
+        match ResponseBody::decode(Opcode::MemoryFeedbackResp, &bytes) {
+            Err(ProtocolError::MalformedPayload(message)) => {
+                assert!(message.contains(needle), "{message}");
+            }
+            other => panic!("expected a refused frame, got {other:?}"),
+        }
+    }
+
+    fn request_fields(items: Vec<MemoryFeedbackItem>) -> MemoryFeedbackRequestFields {
+        MemoryFeedbackRequestFields {
+            recall_request_id: None,
+            items,
+            act_as: None,
+        }
+    }
+
+    #[test]
+    fn feedback_request_round_trips_every_verdict() {
+        let request = MemoryFeedbackRequest::new(
+            Some([9; 16]),
+            vec![
+                item(11, FeedbackVerdictWire::Used),
+                item(12, FeedbackVerdictWire::NotUsed),
+                MemoryFeedbackItem {
+                    memory_id: 13,
+                    verdict: FeedbackVerdictWire::Wrong,
+                    statement_id: Some([3; 16]),
+                },
+            ],
+            Some(ActAs {
+                namespace: "acme".into(),
+                space: "acme:u1".into(),
+                subject: String::new(),
+                grant: 0,
+            }),
+        )
+        .expect("within bounds");
+        let body = RequestBody::MemoryFeedback(request);
+        assert_eq!(body.opcode(), Opcode::MemoryFeedbackReq);
+        let decoded = RequestBody::decode(body.opcode(), &body.encode()).expect("decode");
+        assert_eq!(decoded, body);
+        assert_eq!(
+            crate::envelope::request::act_as_of(&decoded).map(|a| a.namespace.as_str()),
+            Some("acme")
+        );
+    }
+
+    #[test]
+    fn feedback_request_accepts_the_item_ceiling() {
+        let request = MemoryFeedbackRequest::new(None, items(64), None).expect("64");
+        let body = RequestBody::MemoryFeedback(request);
+        let decoded = RequestBody::decode(body.opcode(), &body.encode()).expect("decode");
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn feedback_request_refuses_no_items() {
+        assert_eq!(
+            MemoryFeedbackRequest::new(None, Vec::new(), None),
+            Err(MemoryFeedbackBoundError::NoItems)
+        );
+        assert_request_refused(&request_fields(Vec::new()), "at least one memory");
+    }
+
+    #[test]
+    fn feedback_request_refuses_items_over_the_ceiling() {
+        assert_eq!(
+            MemoryFeedbackRequest::new(None, items(65), None),
+            Err(MemoryFeedbackBoundError::TooManyItems { count: 65 })
+        );
+        assert_request_refused(&request_fields(items(65)), "carries 65 entries");
+    }
+
+    #[test]
+    fn feedback_request_refuses_a_memory_named_twice() {
+        let mut twice = items(3);
+        twice.push(item(1001, FeedbackVerdictWire::Wrong));
+        assert_eq!(
+            MemoryFeedbackRequest::new(None, twice.clone(), None),
+            Err(MemoryFeedbackBoundError::DuplicateMemory { memory_id: 1001 })
+        );
+        assert_request_refused(&request_fields(twice), "more than once");
+    }
+
+    #[test]
+    fn feedback_request_refuses_an_unknown_verdict() {
+        #[derive(serde::Serialize)]
+        struct RawItem {
+            memory_id: WireMemoryId,
+            verdict: u8,
+        }
+        #[derive(serde::Serialize)]
+        struct RawRequest {
+            items: Vec<RawItem>,
+        }
+        let frame = |verdict| {
+            to_cbor_bytes(&RawRequest {
+                items: vec![RawItem {
+                    memory_id: 11,
+                    verdict,
+                }],
+            })
+        };
+        let known = RequestBody::decode(Opcode::MemoryFeedbackReq, &frame(2)).expect("Wrong");
+        let RequestBody::MemoryFeedback(known) = known else {
+            panic!("expected a feedback body");
+        };
+        assert_eq!(known.items()[0].verdict, FeedbackVerdictWire::Wrong);
+        assert!(matches!(
+            RequestBody::decode(Opcode::MemoryFeedbackReq, &frame(3)),
+            Err(ProtocolError::MalformedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn feedback_response_round_trips() {
+        let response =
+            MemoryFeedbackResponse::new(2, vec![99], vec![[4; 16], [5; 16]], 1_700_000_000)
+                .expect("within bounds");
+        let body = ResponseBody::MemoryFeedback(response);
+        assert_eq!(body.opcode(), Opcode::MemoryFeedbackResp);
+        assert_eq!(body.is_final(), None);
+        let decoded = ResponseBody::decode(body.opcode(), &body.encode()).expect("decode");
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn feedback_response_refuses_more_outcomes_than_items() {
+        assert_eq!(
+            MemoryFeedbackResponse::new(64, vec![1], Vec::new(), 0),
+            Err(MemoryFeedbackBoundError::TooManyOutcomes { count: 65 })
+        );
+        assert_response_refused(
+            &MemoryFeedbackResponseFields {
+                recorded: 64,
+                unknown: vec![1],
+                wrong_claims: Vec::new(),
+                recorded_at_unix_nanos: 0,
+            },
+            "recorded plus unknown is 65",
+        );
+    }
+
+    #[test]
+    fn feedback_response_refuses_wrong_claims_over_the_ceiling() {
+        let claims = vec![[4; 16]; 33];
+        assert_eq!(
+            MemoryFeedbackResponse::new(1, Vec::new(), claims.clone(), 0),
+            Err(MemoryFeedbackBoundError::TooManyWrongClaims { count: 33 })
+        );
+        assert_response_refused(
+            &MemoryFeedbackResponseFields {
+                recorded: 1,
+                unknown: Vec::new(),
+                wrong_claims: claims,
+                recorded_at_unix_nanos: 0,
+            },
+            "wrong_claims carries 33 claims",
+        );
+        assert!(MemoryFeedbackResponse::new(1, Vec::new(), vec![[4; 16]; 32], 0).is_ok());
     }
 }

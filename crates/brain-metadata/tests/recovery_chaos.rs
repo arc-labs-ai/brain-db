@@ -16,10 +16,12 @@ use brain_core::{
 };
 use brain_metadata::tables::edge::EDGES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::{MemoryPayload, MemoryPayloadError, MetadataDb, RowScope};
 use brain_storage::arena::file::ArenaFile;
-use brain_storage::recovery::{recover, MetadataSinkError, RecoveryError};
+use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::payload::{
     EncodePayload, LinkPayload, RelationLinkPayload, RelationTombstonePayload, WalPayload,
 };
@@ -72,8 +74,22 @@ impl Env {
             .expect("join");
     }
 
-    fn open_meta(&self) -> MetadataDb {
-        MetadataDb::open(&self.meta_path).expect("open metadata")
+    /// A store with a space-key source and **no payload key source at all**.
+    ///
+    /// The space keys are there because an `Encode` replay touches the
+    /// registry, which mints one. The absence of a payload key source is the
+    /// deliberate half, and it is now load-bearing rather than incidental:
+    /// replay copies a record's sealed text and embedding in without a key,
+    /// so these boots land ciphertext into a store that cannot read a byte of
+    /// it — which is the position **I5** says a store whose key was destroyed
+    /// is in. Attaching a key source here to make a fixture convenient would
+    /// delete that coverage.
+    fn open_meta(&self) -> std::sync::Arc<MetadataDb> {
+        std::sync::Arc::new(
+            MetadataDb::open(&self.meta_path)
+                .expect("open metadata")
+                .with_space_keys(std::sync::Arc::new(brain_metadata::InMemorySpaceKeys::new())),
+        )
     }
 
     fn open_arena(&self) -> ArenaFile {
@@ -129,7 +145,38 @@ fn ent(byte: u8) -> EntityId {
     EntityId::from(b)
 }
 
+/// The scope a record naming tenant `byte` is sealed against, and the scope a
+/// reader has to present to open one: the associated data binds the namespace,
+/// the space and the row id.
+fn record_scope(byte: u8) -> RowScope {
+    RowScope::new(brain_core::NamespaceId::from(u32::from(byte)), aid(byte))
+}
+
+/// The text the fixture seals for tenant `byte`.
+fn chaos_text(byte: u8) -> String {
+    format!("chaos {byte}")
+}
+
+/// One ENCODE record, with its text and embedding **sealed by the fixture**.
+///
+/// The fixture holds a key and the store these records replay into does not,
+/// and that asymmetry is the scenario rather than an oversight: the write
+/// happened on a shard that had keys, and the boot replaying the log may not.
+/// Replay copies the ciphertext either way, which is why it lands.
+///
+/// The record names no subject, so both payloads are under the space-level
+/// payload key — cover and not erasure.
 fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
+    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+        Some(&keys as &dyn brain_metadata::SubjectDataKeys),
+        record_scope(byte),
+        mid(slot, 1),
+        None,
+        &chaos_text(byte),
+        &vec![0.0f32; brain_core::VECTOR_DIM],
+    )
+    .expect("the fixture key source holds the space-level payload key");
     EncodePayload {
         memory_id: mid(slot, 1),
         request_id: rid(byte),
@@ -139,22 +186,80 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: [byte; 16],
-        text: format!("chaos {byte}"),
-        vector: vec![0.0; 384],
+        sealed_text: sealed.sealed_text,
+        text_len: sealed.text_len,
+        sealed_vector: sealed.sealed_vector,
+        vector_dims: sealed.vector_dims,
         edges: Vec::new(),
         request_hash: [byte; 32],
         response_payload: vec![],
         deduplicate: false,
+        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
+        // record only for a write that asked to deduplicate, because replay
+        // can no longer compute one from a sealed text.
+        content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: T0,
+        subject: None,
+        tier: brain_core::TrustTier::Observed as u8,
     }
 }
 
-fn sample_relation_link(rid_byte: u8) -> RelationLinkPayload {
+/// Register the endpoints and the relation type a `RelationLink` replay reads
+/// out of the store, then return the interned type id. A relation create
+/// replays only against a store that already holds both.
+fn seed_relation_prereqs(meta: &MetadataDb) -> RelationTypeId {
+    use brain_core::{Cardinality, Entity, EntityType};
+    use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+    use brain_metadata::relation::types::relation_type_intern;
+    use brain_metadata::{DeclScope, RowScope};
+
+    let scope = RowScope::from_bytes(7, <[u8; 16]>::from(aid(7)));
+    let wtxn = meta.write_txn().unwrap();
+    for byte in [1u8, 2] {
+        let name = format!("endpoint-{byte}");
+        let entity = Entity::new_active(
+            ent(byte),
+            EntityType::PERSON_ID,
+            name.clone(),
+            normalize_name(&name),
+            T0,
+        );
+        entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            T0,
+        )
+        .unwrap();
+    }
+    let ty = relation_type_intern(
+        &wtxn,
+        DeclScope::base("chaos"),
+        "knows",
+        None,
+        None,
+        Cardinality::ManyToMany,
+        false,
+        1,
+        "",
+        T0,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    ty
+}
+
+fn sample_relation_link(rid_byte: u8, ty: RelationTypeId) -> RelationLinkPayload {
     RelationLinkPayload {
         relation_id: relid(rid_byte),
         from: NodeRef::Entity(ent(1)),
         to: NodeRef::Entity(ent(2)),
-        relation_type_id: RelationTypeId::from(7),
+        relation_type_id: ty,
         chain_root: relid(rid_byte),
         confidence: 0.9,
         valid_from_unix_nanos: Some(T0),
@@ -163,7 +268,9 @@ fn sample_relation_link(rid_byte: u8) -> RelationLinkPayload {
         evidence: vec![mid(10, 1), mid(11, 1)],
         extractor_id: 3,
         is_symmetric: false,
-        properties_blob: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        sealed_properties: Vec::new(),
+        subject: None,
+        extracted_at_unix_nanos: T0,
         space_id: aid(7),
         namespace_id: brain_core::NamespaceId::from(7),
         session_id: brain_core::SessionId::DEFAULT,
@@ -199,7 +306,10 @@ fn truncated_relation_link_rejected_prior_records_replay() {
     env.write_wal_records(vec![
         record(WalPayload::Encode(p1.clone()), T0),
         record(WalPayload::Encode(p2.clone()), T0 + 1),
-        record(WalPayload::RelationLink(sample_relation_link(0xA1)), T0 + 2),
+        record(
+            WalPayload::RelationLink(sample_relation_link(0xA1, RelationTypeId::from(7))),
+            T0 + 2,
+        ),
     ]);
     let full_end = env.first_segment_size();
     assert!(
@@ -212,8 +322,8 @@ fn truncated_relation_link_rejected_prior_records_replay() {
     env.truncate_first_segment_to(encodes_end + 8);
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
-    let result = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta);
+    let meta = env.open_meta();
+    let result = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta));
 
     // Recovery treats the truncated tail as "no more records" — the
     // CRC check fails and the reader stops, surfacing a report with
@@ -272,15 +382,16 @@ fn truncated_relation_link_rejected_prior_records_replay() {
 fn complete_relation_link_recovers_atomically() {
     let env = Env::new();
 
-    let rel = sample_relation_link(0xB2);
+    let ty = seed_relation_prereqs(&env.open_meta());
+    let rel = sample_relation_link(0xB2, ty);
     let rid_bytes = rel.relation_id.to_bytes();
 
     env.write_wal_records(vec![record(WalPayload::RelationLink(rel), T0)]);
 
     let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
+    let meta = env.open_meta();
     let (report, _alloc) =
-        recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).expect("recover");
+        recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 1);
 
     let rtxn = meta.read_txn().unwrap();
@@ -312,10 +423,12 @@ fn complete_relation_link_recovers_atomically() {
 fn replay_idempotent_relation_link_no_duplicates() {
     let env = Env::new();
 
-    let rel = sample_relation_link(0xC3);
+    let ty = seed_relation_prereqs(&env.open_meta());
+    let rel = sample_relation_link(0xC3, ty);
     env.write_wal_records(vec![
         record(WalPayload::Encode(encode_payload(20, 5)), T0),
-        record(WalPayload::RelationLink(rel.clone()), T0 + 1),
+        record(WalPayload::Encode(encode_payload(21, 5)), T0 + 1),
+        record(WalPayload::RelationLink(rel.clone()), T0 + 2),
         record(
             WalPayload::Link(LinkPayload {
                 source: NodeRef::Memory(mid(20, 1)),
@@ -323,18 +436,22 @@ fn replay_idempotent_relation_link_no_duplicates() {
                 edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.5,
                 origin: EdgeOrigin::Explicit,
+                // The scope both encoded memories live in — the only tenant
+                // whose link can join them.
+                space_id: aid(5),
+                namespace_id: brain_core::NamespaceId::from(5),
             }),
-            T0 + 2,
+            T0 + 3,
         ),
     ]);
 
     // First recover.
     let counts_after_first = {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        let (report, _) =
-            recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).expect("first recover");
-        assert_eq!(report.records_replayed, 3);
+        let meta = env.open_meta();
+        let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+            .expect("first recover");
+        assert_eq!(report.records_replayed, 4);
 
         let rtxn = meta.read_txn().unwrap();
         let edges = rtxn
@@ -357,6 +474,11 @@ fn replay_idempotent_relation_link_no_duplicates() {
             .count();
         (edges, sidecar, by_ev)
     };
+    assert_eq!(
+        counts_after_first,
+        (2, 1, 2),
+        "one relation edge plus exactly one memory link, one sidecar row, two evidence rows",
+    );
 
     // Second recover on the same metadata file + same WAL. Without
     // a CheckpointEnd in the WAL, durable_lsn stays at 0 and every
@@ -364,10 +486,10 @@ fn replay_idempotent_relation_link_no_duplicates() {
     // the final state must be byte-identical (no duplicate rows).
     {
         let mut arena = env.open_arena();
-        let mut meta = env.open_meta();
-        let (report, _) =
-            recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta).expect("second recover");
-        assert_eq!(report.records_replayed, 3, "all 3 records re-apply");
+        let meta = env.open_meta();
+        let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+            .expect("second recover");
+        assert_eq!(report.records_replayed, 4, "all 4 records re-apply");
     }
 
     let counts_after_second = {
@@ -401,14 +523,15 @@ fn replay_idempotent_relation_link_no_duplicates() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4 — tombstone without sidecar errors as Corruption. Wave 3b
-// promised: "Tombstone replay errors as Corruption if the sidecar is
-// missing." Verify that exact error path through the full recover()
-// pipeline, not just the in-memory sink.
+// Test 4 — a tombstone naming no sidecar is a skip, and the boot completes.
+// The write path refused the tombstone and the WAL already held the record,
+// so the one guarantee that matters is that replay writes no row AND the
+// shard still starts. Verified through the full recover() pipeline, not just
+// the in-memory sink.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tombstone_without_sidecar_errors_as_corruption() {
+fn tombstone_without_sidecar_is_skipped_and_the_boot_completes() {
     let env = Env::new();
 
     let ghost = relid(0xFF);
@@ -418,27 +541,37 @@ fn tombstone_without_sidecar_errors_as_corruption() {
             reason: "no prior create".into(),
             at_unix_nanos: T0,
             space_id: aid(0xAA),
+            namespace_id: brain_core::NamespaceId::from(5),
         }),
         T0,
     )]);
 
-    let mut arena = env.open_arena();
-    let mut meta = env.open_meta();
-    let err = recover(&mut arena, &env.wal_dir, SHARD_UUID, &mut meta)
-        .expect_err("tombstone-without-sidecar must error");
+    {
+        let mut arena = env.open_arena();
+        let meta = env.open_meta();
+        let (report, _alloc) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+            .expect("a refused tombstone must not fail the boot");
+        assert_eq!(report.records_replayed, 1);
+        assert_eq!(report.records_discarded, 0);
 
-    match err {
-        RecoveryError::SinkError {
-            source: MetadataSinkError::Corruption(msg),
-            ..
-        } => {
-            assert!(
-                msg.contains("relation_tombstone") && msg.contains("missing sidecar"),
-                "expected Corruption message mentioning the missing sidecar, got: {msg}",
-            );
-        }
-        other => panic!("expected SinkError::Corruption, got: {other:?}"),
+        let rtxn = meta.read_txn().unwrap();
+        let sidecar = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+        assert!(
+            sidecar.get(&ghost.to_bytes()).unwrap().is_none(),
+            "replay must not invent a row for the relation the write path refused",
+        );
+        assert_eq!(
+            sidecar.iter().unwrap().count(),
+            0,
+            "and must not retire some other relation instead",
+        );
     }
+
+    // The shard accepts the next boot too — the skip is not a one-off
+    // tolerance that a re-replay turns back into a failure.
+    let mut arena = env.open_arena();
+    let meta = env.open_meta();
+    recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("second boot");
 }
 
 // ---------------------------------------------------------------------------
@@ -457,4 +590,146 @@ fn truncation_helper_shrinks_first_segment() {
     env.truncate_first_segment_to(4096);
     let after = env.first_segment_size();
     assert_eq!(after, 4096);
+}
+
+// ---------------------------------------------------------------------------
+// A boot with no payload key.
+//
+// Every test above replays into a store with no payload key source, which was
+// incidental while replay SEALED its payloads — a store with no key wrote
+// none, so there was nothing to say. Now replay COPIES, so the ciphertext
+// lands and the store cannot open it. **I5** puts a store with no key source
+// in the same position as one whose key was destroyed, so this is the one
+// place in this file where that state is the subject rather than the setting.
+// ---------------------------------------------------------------------------
+
+/// A payload whose key is not in the store is **present and refused**, never
+/// absent.
+///
+/// This is the distinction the whole mechanism rests on, and the two answers
+/// are not interchangeable: *the key that opens this is gone* is provable
+/// where *there was never anything here* is indistinguishable from a write
+/// that never happened. §9a asks a later unwrap for the first, so replay
+/// copies a record's ciphertext in rather than skipping it.
+///
+/// Four claims:
+///
+/// - the memory ROW is rebuilt, which §3c requires for every `ENCODE`, and
+///   the boot completes — one unreadable payload must not make a shard
+///   unbootable;
+/// - the text and the embedding are PRESENT, and under the SPACE half of the
+///   key tree, because the record names no subject;
+/// - a READ of either refuses with `NoSpaceKey`, not `Ok(None)`;
+/// - the write-artifact BUNDLE is absent, because it is the one payload class
+///   replay PRODUCES rather than copies and so the one class that still needs
+///   a key it does not have.
+#[test]
+fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
+    let env = Env::new();
+    let byte = 9u8;
+    let id = mid(60, 1);
+    env.write_wal_records(vec![record(
+        WalPayload::Encode(encode_payload(60, byte)),
+        T0,
+    )]);
+
+    let mut arena = env.open_arena();
+    let meta = env.open_meta();
+    let (report, _alloc) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+        .expect("a payload this store cannot read must not fail the boot");
+    assert_eq!(report.records_replayed, 1);
+
+    let rtxn = meta.read_txn().unwrap();
+    assert!(
+        rtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_some(),
+        "the memory row is rebuilt: §3c requires one for every ENCODE",
+    );
+    assert!(
+        matches!(
+            rtxn.open_table(TEXTS_TABLE)
+                .unwrap()
+                .get(&id.to_be_bytes())
+                .unwrap()
+                .expect("the record's text is copied in, not skipped")
+                .value(),
+            MemoryPayload::Space(_)
+        ),
+        "a record naming no subject lands under the space half of the key tree",
+    );
+    assert_eq!(
+        brain_metadata::TextReader::open(&rtxn, meta.subject_keys(), record_scope(byte))
+            .unwrap()
+            .get(id)
+            .err(),
+        Some(MemoryPayloadError::NoSpaceKey),
+        "the read says the key that opens this is gone — not that nothing is \
+         stored, which is the answer that proves nothing",
+    );
+    assert!(
+        brain_metadata::memory_frames::read_memory_frame(&meta, &rtxn, id)
+            .unwrap()
+            .is_none(),
+        "replay cannot create a frame under a destroyed key"
+    );
+    assert!(
+        rtxn.open_table(MEMORY_ARTIFACTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none(),
+        "the write-artifact bundle is the one class replay PRODUCES rather \
+         than copies, so it is the one class a missing key leaves out",
+    );
+}
+/// The stores a replay in this file routes through: ONE store, standing in for
+/// both the shard store and every tenant these fixtures name.
+///
+/// Routing is by the namespace a record's own field names, and these fixtures
+/// name several — tenant 5, tenant 7, a per-byte tenant. All of them resolve to
+/// the single store under test, because what this file asserts is what a replay
+/// RECONSTRUCTS and what it REFUSES, never which file a row lands in. A
+/// one-store fixture is the one place the shard store and a namespace store are
+/// legitimately the same file. The file that asserts the separation is
+/// `restart_reconstruction.rs`, and it routes to real per-namespace stores.
+///
+/// Holds a shared handle rather than opening its own: redb takes an exclusive
+/// lock per file, so the router cannot open a store the test already has open.
+struct OneStore(std::sync::Arc<MetadataDb>);
+
+impl OneStore {
+    fn of(store: &std::sync::Arc<MetadataDb>) -> Self {
+        Self(std::sync::Arc::clone(store))
+    }
+}
+
+impl RecoverySinks for OneStore {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.0.as_ref())
+    }
+
+    fn namespace_sink(
+        &self,
+        _namespace: brain_core::NamespaceId,
+    ) -> Result<std::sync::Arc<dyn MetadataSink>, SinkRouteError> {
+        Ok(std::sync::Arc::clone(&self.0) as std::sync::Arc<dyn MetadataSink>)
+    }
+
+    fn shard_sink(&self) -> std::sync::Arc<dyn MetadataSink> {
+        std::sync::Arc::clone(&self.0) as std::sync::Arc<dyn MetadataSink>
+    }
+
+    fn phase_body_namespace(
+        &self,
+        _record: &brain_storage::wal::payload::PhaseBodyRecord,
+    ) -> Result<brain_core::NamespaceId, SinkRouteError> {
+        // Every namespace resolves to the one store here, so this answer never
+        // chooses a file. Returning the system namespace rather than decoding
+        // the body keeps the fixture independent of a body format it makes no
+        // assertion about.
+        Ok(brain_core::NamespaceId::SYSTEM)
+    }
 }

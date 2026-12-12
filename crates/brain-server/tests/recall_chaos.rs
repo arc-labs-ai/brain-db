@@ -23,43 +23,17 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RecallRequest};
+use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, SpaceCreateRequest};
 use brain_protocol::Frame;
 use brain_protocol::RequestBody;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -84,6 +58,7 @@ where
 }
 
 async fn send_frame(client: &mut TcpStream, frame: Frame) -> std::io::Result<()> {
+    let frame = support_harness::with_request_envelope(frame);
     client.write_all(&frame.encode()).await?;
     client.flush().await
 }
@@ -136,7 +111,6 @@ async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -154,6 +128,25 @@ async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
         resp.header.opcode_u16(),
         Opcode::EncodeResp.as_u16(),
         "encode failed: opcode={}",
+        resp.header.opcode_u16(),
+    );
+}
+
+/// Create the authenticated caller's space; every memory write needs one.
+async fn create_space(client: &mut TcpStream) {
+    let body = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+    });
+    let opcode = body.opcode().as_u16();
+    send_frame(client, Frame::new(opcode, FLAG_EOS, 99, body.encode()))
+        .await
+        .expect("send space create");
+    let resp = read_one_frame(client).await.expect("space create resp");
+    assert_eq!(
+        resp.header.opcode_u16(),
+        Opcode::SpaceCreateResp.as_u16(),
+        "space create failed: opcode={}",
         resp.header.opcode_u16(),
     );
 }
@@ -187,9 +180,14 @@ fn recall_request() -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
@@ -216,11 +214,13 @@ fn recall_request() -> RecallRequest {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_mid_retrieval_recall_completes_within_two_seconds() {
     let outer = tokio::time::timeout(Duration::from_secs(45), async {
-        let server = start(1).await;
+        let data_dir = tempfile::TempDir::new().expect("tmp");
+        let server = start_with_real_keystore(data_dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect");
         complete_handshake(&mut client, &server.token).await;
+        create_space(&mut client).await;
         seed_fixture(&mut client).await;
 
         // Send the retrieval recall but do NOT read the response yet —

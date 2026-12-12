@@ -14,12 +14,21 @@ use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity_type::ENTITY_TYPES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
-use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::{entity_list_by_type, predicate_get, predicate_list, RowScope};
 use redb::{
     Database, MultimapTableHandle, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     TableHandle,
 };
+
+/// The key source this dump reads names through.
+///
+/// A dump of a real corpus must be handed the space's own key source;
+/// this one reads only what a fixture wrote, and renders every other
+/// entity unnamed, which is the honest answer when the key is absent.
+fn entity_keys() -> brain_metadata::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
 
 fn main() {
     let path = std::env::args()
@@ -45,7 +54,7 @@ fn main() {
     );
     count(
         "statements",
-        rtxn.open_table(STATEMENTS_TABLE)
+        rtxn.open_statement_rows()
             .map(|t| t.len().unwrap())
             .unwrap_or(0),
     );
@@ -104,12 +113,15 @@ fn main() {
     for (tid, tname) in &type_rows {
         let ents = entity_list_by_type(
             &rtxn,
+            &entity_keys(),
             RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]),
             EntityTypeId::from(*tid),
         )
         .unwrap_or_default();
         for e in ents {
-            println!("  [{tname}] {}", e.canonical_name);
+            // This dump's own placeholder; the projection carries `None`.
+            let name = e.canonical_name.as_deref().unwrap_or("(unnamed)");
+            println!("  [{tname}] {name}");
         }
     }
 
@@ -120,7 +132,16 @@ fn main() {
         statement_list(&rtxn, dump_scope, &StatementListFilter::default()).expect("statement_list");
     let name_of = |id: brain_core::EntityId| -> String {
         let t = rtxn.open_table(ENTITIES_TABLE).ok();
-        t.and_then(|t| t.get(&id.to_bytes()).ok().flatten().map(|g| g.value().canonical_name))
+        t.and_then(|t| {
+            t.get(&id.to_bytes()).ok().flatten().map(|_| {
+                // The identity row holds no name; the dump renders what
+                // the key source it was given can read off the mentions.
+                brain_metadata::entity_rendered_name(&rtxn, &entity_keys(), id)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| format!("<unnamed {id:?}>"), |n| n.canonical_name)
+            })
+        })
             // An entity id with no row is the space self-entity (first-person
             // facts use `EntityId::from(space_id)` without minting a row, the
             // same identity MATERIALIZE_PROCEDURAL reads) or another unrooted id.
@@ -167,8 +188,8 @@ fn main() {
     };
     let mut seen_rel = std::collections::HashSet::new();
     for (tid, _) in &type_rows {
-        for e in
-            entity_list_by_type(&rtxn, dump_scope, EntityTypeId::from(*tid)).unwrap_or_default()
+        for e in entity_list_by_type(&rtxn, &entity_keys(), dump_scope, EntityTypeId::from(*tid))
+            .unwrap_or_default()
         {
             for r in relation_list_from(&rtxn, dump_scope, e.id, &RelationListFilter::default())
                 .unwrap_or_default()

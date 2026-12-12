@@ -58,8 +58,13 @@ pub struct EntityMention {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatementMention {
-    /// `StatementKind` discriminant. 1=Fact, 2=Preference,
-    /// 3=Event.
+    /// Statement kind on the mention wire: the `brain_core::StatementKind`
+    /// byte plus one. 1=Fact, 2=Preference, 3=Event, 4=Attribute,
+    /// 5=Relation, 6=Directive; 7 or above is a user-declared `Custom`
+    /// kind (`StatementKind::FIRST_CUSTOM_BYTE` is 6). The kind set is
+    /// open, so a consumer must not treat the six built-ins as
+    /// exhaustive. The apply pass decodes this byte back by subtracting
+    /// one, and a 0 decodes as Fact.
     pub kind: u8,
     /// Optional — extractor may not always extract subject inline.
     pub subject_text: Option<String>,
