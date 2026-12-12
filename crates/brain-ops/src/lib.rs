@@ -43,6 +43,7 @@ mod native_write;
 pub mod query_cues;
 pub mod resolution;
 pub mod state;
+pub mod subject_recall;
 #[doc(hidden)]
 pub mod test_support;
 pub mod write;
