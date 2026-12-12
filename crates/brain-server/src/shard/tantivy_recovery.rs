@@ -5,8 +5,9 @@
 //! a namespace are those its registry holds, together with the namespace's
 //! reserved knowledge space.
 //!
-//! Before any index is recovered, the shard's space directories are swept for
-//! derived indexes of spaces that no longer exist (see `derived_sweep`).
+//! Before any index of a namespace is recovered, that namespace's space
+//! directories are swept for derived indexes of spaces that no longer exist
+//! (see `derived_sweep`).
 
 use std::borrow::Cow;
 
@@ -15,7 +16,7 @@ use brain_index::{IndexStatus, SpaceAddress, TantivyRebuildReason};
 use brain_ops::index::text_indexer::{RebuildError, RebuildReport};
 use thiserror::Error;
 
-use super::derived_sweep::{self, SweepError, SweepNamespace, SweepSummary};
+use super::derived_sweep::{SweepError, SweepNamespace, SweepSummary};
 
 #[derive(Debug, Error)]
 pub enum RecoveryError {
@@ -168,43 +169,68 @@ fn reason_text(reason: &TantivyRebuildReason) -> Cow<'static, str> {
     }
 }
 
-/// Sweeps orphaned derived indexes, then recovers both lexical indexes of
-/// every space of every namespace supplied. Callers must supply every
-/// namespace on the shard with its metadata store, opened from its namespace
-/// directory.
-///
-/// An index is opened only to learn its status and is not kept resident: the
-/// registry opens a space's indexes when the space is next read or written,
-/// so a shard with many spaces holds open only the spaces in use.
+/// Lexical recovery of one shard, fed one namespace at a time, so the caller
+/// holds one namespace store open at a time. Each namespace is swept for
+/// orphaned derived indexes, then both lexical indexes of each of its spaces
+/// are recovered. The caller must feed every namespace on the shard before
+/// `finish`.
+pub struct LexicalRecovery<'a> {
+    indexes: &'a brain_index::LexicalIndexes,
+    dirs: &'a dyn brain_index::LexicalDirs,
+    summary: RecoverySummary,
+}
+
+impl<'a> LexicalRecovery<'a> {
+    pub fn new(
+        indexes: &'a brain_index::LexicalIndexes,
+        dirs: &'a dyn brain_index::LexicalDirs,
+    ) -> Self {
+        Self {
+            indexes,
+            dirs,
+            summary: RecoverySummary::new(0, SweepSummary::default()),
+        }
+    }
+
+    pub fn recover_namespace(
+        &mut self,
+        namespace: NamespaceId,
+        store: &brain_metadata::MetadataDb,
+    ) -> Result<(), RecoveryError> {
+        let spaces = namespace_spaces(namespace, store)?;
+        self.summary
+            .sweep
+            .sweep(self.dirs, &SweepNamespace::new(namespace, store, &spaces))?;
+        self.summary.namespaces += 1;
+        for space in spaces {
+            self.summary.spaces += 1;
+            recover_space(
+                self.indexes,
+                self.dirs,
+                SpaceAddress::new(namespace, space),
+                store,
+                &mut self.summary,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> RecoverySummary {
+        self.summary
+    }
+}
+
+/// Recovers the namespaces given, whose stores the caller already holds.
 pub fn recover_tantivy_on_open(
     indexes: &brain_index::LexicalIndexes,
     dirs: &dyn brain_index::LexicalDirs,
     namespaces: &[(NamespaceId, &brain_metadata::MetadataDb)],
 ) -> Result<RecoverySummary, RecoveryError> {
-    let settled = namespaces
-        .iter()
-        .map(|&(namespace, store)| namespace_spaces(namespace, store))
-        .collect::<Result<Vec<_>, _>>()?;
-    let targets: Vec<SweepNamespace<'_>> = namespaces
-        .iter()
-        .zip(&settled)
-        .map(|(&(namespace, store), spaces)| SweepNamespace::new(namespace, store, spaces))
-        .collect();
-    let sweep = derived_sweep::sweep(dirs, &targets)?;
-    let mut summary = RecoverySummary::new(namespaces.len(), sweep);
-    for (&(namespace, store), spaces) in namespaces.iter().zip(settled) {
-        for space in spaces {
-            summary.spaces += 1;
-            recover_space(
-                indexes,
-                dirs,
-                SpaceAddress::new(namespace, space),
-                store,
-                &mut summary,
-            )?;
-        }
+    let mut recovery = LexicalRecovery::new(indexes, dirs);
+    for &(namespace, store) in namespaces {
+        recovery.recover_namespace(namespace, store)?;
     }
-    Ok(summary)
+    Ok(recovery.finish())
 }
 
 /// The spaces of `namespace` whose lexical indexes recovery settles: every

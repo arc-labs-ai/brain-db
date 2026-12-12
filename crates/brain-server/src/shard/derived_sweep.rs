@@ -115,23 +115,20 @@ impl SweepSummary {
             );
         }
     }
-}
 
-/// Sweeps every namespace supplied. A space directory that cannot be removed
-/// is a WARN and the sweep goes on: its content is derived. A namespace
-/// whose placements cannot be read, or whose store is not in its namespace
-/// directory, refuses the sweep.
-pub fn sweep(
-    dirs: &dyn LexicalDirs,
-    namespaces: &[SweepNamespace<'_>],
-) -> Result<SweepSummary, SweepError> {
-    let started = Instant::now();
-    let mut summary = SweepSummary::default();
-    for target in namespaces {
-        sweep_namespace(dirs, target, &mut summary)?;
+    /// Sweeps one namespace into this summary. A shard's summary accumulates
+    /// every namespace's sweep and is logged once. A namespace whose placements
+    /// cannot be read, or whose store is not in its namespace directory, refuses.
+    pub fn sweep(
+        &mut self,
+        dirs: &dyn LexicalDirs,
+        target: &SweepNamespace<'_>,
+    ) -> Result<(), SweepError> {
+        let started = Instant::now();
+        let result = sweep_namespace(dirs, target, self);
+        self.elapsed += started.elapsed();
+        result
     }
-    summary.elapsed = started.elapsed();
-    Ok(summary)
 }
 
 fn sweep_namespace(
