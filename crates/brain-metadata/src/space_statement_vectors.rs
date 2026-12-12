@@ -18,7 +18,7 @@ use redb::{
 use zeroize::Zeroize;
 
 use crate::space_entity_vectors::{SpaceEntityVectorsCorruption, SpaceEntityVectorsError};
-use crate::statement::{render_embed_text, LiveStatement, StatementEligibility};
+use crate::statement::{render_embed_text, StatementEligibility};
 use crate::tables::entity_mention::EntityKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
@@ -318,19 +318,22 @@ pub fn statement_embed_queue(
                 candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
                 continue;
             };
-            let Some(live) = LiveStatement::resolve(&row, scope, |memory| {
-                statement_source(&memories, scope, memory)
-            })?
+            let Some((eligible, memory)) = StatementEligibility::for_embedding(&row, scope) else {
+                candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
+                continue;
+            };
+            let Some(source) = statement_source(&memories, scope, memory)?
+                .filter(|source| eligible.accepts_source(source, memory, scope))
             else {
                 candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
                 continue;
             };
-            let Some(statement) = statement_from_metadata(live.statement()) else {
+            let Some(statement) = statement_from_metadata(&row) else {
                 candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
                 continue;
             };
             match render_embed_text(txn, keys, &statement) {
-                Ok(text) => (text, live.source().subject()),
+                Ok(text) => (text, source.subject()),
                 Err(_) => {
                     candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
                     continue;
@@ -395,9 +398,9 @@ impl StatementEmbedInput {
         after: &StatementMetadata,
         scope: RowScope,
     ) -> bool {
-        StatementEligibility::of(after, scope).is_some()
+        StatementEligibility::for_embedding(after, scope).is_some()
             && before.is_none_or(|before| {
-                StatementEligibility::of(before, scope).is_none()
+                StatementEligibility::for_embedding(before, scope).is_none()
                     || Self::of(before) != Self::of(after)
             })
     }
@@ -429,7 +432,7 @@ impl StatementIndexMaintainer for StatementVectorMaintainer {
                 statement_vector_pointer_drop(txn, scope, id).map_err(storage)?;
                 statement_embed_enqueue(txn, id, after.extracted_at_unix_nanos).map_err(storage)?;
             }
-            Some(after) if StatementEligibility::of(after, scope).is_some() => {}
+            Some(after) if StatementEligibility::for_embedding(after, scope).is_some() => {}
             _ => {
                 statement_embed_dequeue(txn, id).map_err(storage)?;
                 statement_vector_pointer_drop(txn, scope, id).map_err(storage)?;

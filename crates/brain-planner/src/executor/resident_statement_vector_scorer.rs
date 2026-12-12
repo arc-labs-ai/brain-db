@@ -1,6 +1,6 @@
 //! Scores at most the resident statement set's row cap using resident vectors alone.
-//! The projection rechecks liveness with `LiveStatement::resolve`
-//! (resident_exact_recall_statements.rs:397), so a warm set at any revision is usable.
+//! The projection applies record-time eligibility and validates the cited source
+//! (resident_exact_recall_statements.rs:529,561).
 
 use std::sync::Arc;
 

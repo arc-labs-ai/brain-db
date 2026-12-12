@@ -133,7 +133,7 @@ fn encode_marks_no_statement_vector_hint() {
                     .map_err(unavailable)?
                     .unwrap()
                     .value();
-                Ok(StatementEligibility::of(&row, scope).map(|eligible| eligible.source()))
+                Ok(StatementEligibility::for_embedding(&row, scope).map(|(_, memory)| memory))
             })
             .unwrap();
         assert_eq!(source, Some(fixture.memory(1)));
@@ -195,7 +195,7 @@ fn edited_statement_leaves_the_resident_set() {
         )
     };
     let initial = row("Springfield", 0.9);
-    assert!(StatementEligibility::of(&initial, scope).is_some());
+    assert!(StatementEligibility::for_embedding(&initial, scope).is_some());
     commit_row(&db, &initial);
 
     let next = SpaceIdentity::new(

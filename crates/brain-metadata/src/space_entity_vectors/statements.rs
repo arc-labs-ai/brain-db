@@ -5,7 +5,7 @@ use crate::space_statement_vectors::{
     StatementVectorPointer, STATEMENT_POINTER_ROW_LEN, STATEMENT_VECTOR_PLACEMENTS,
     STATEMENT_VECTOR_POINTERS,
 };
-use crate::statement::LiveStatement;
+use crate::statement::StatementEligibility;
 use crate::tables::statement::OpenStatementRows;
 use brain_core::{bounds::MAX_STATEMENT_VECTORS_PER_RECORD, StatementId};
 use zeroize::Zeroizing;
@@ -552,13 +552,15 @@ fn settle_statement(
             .get(&entry.id().to_bytes())?
             .map(|g| g.value());
         let memories = txn.open_table(crate::tables::memory::MEMORIES_TABLE)?;
-        let live = match &row {
-            Some(row) => LiveStatement::resolve(row, scope, |memory| {
-                statement_source(&memories, scope, memory)
-            })?,
+        match row
+            .as_ref()
+            .and_then(|row| StatementEligibility::for_embedding(row, scope))
+        {
+            Some((eligible, memory)) => statement_source(&memories, scope, memory)?
+                .filter(|source| eligible.accepts_source(source, memory, scope))
+                .map(|source| source.subject()),
             None => None,
-        };
-        live.map(|live| live.source().subject())
+        }
     };
     if live.is_none() {
         return withdraw(txn, entry.id());

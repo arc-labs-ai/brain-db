@@ -153,7 +153,7 @@ impl ResidentStatementIndexMaintainer for StatementVectorDirectory {
                     };
                     let scope = row.scope();
                     if after.is_none_or(|after| {
-                        StatementEligibility::of(after, scope).is_none()
+                        StatementEligibility::for_embedding(after, scope).is_none()
                             || StatementEmbedInput::needs_new_vector(change.before(), after, scope)
                     }) {
                         removals

@@ -41,6 +41,25 @@ impl StatementEligibility {
         eligible.then_some(Self(()))
     }
 
+    /// Embedding maintenance requires a non-withdrawn statement with exactly one
+    /// inline citation in scope and no overflow evidence.
+    pub fn for_embedding(
+        statement: &StatementMetadata,
+        scope: RowScope,
+    ) -> Option<(Self, MemoryId)> {
+        if statement.scope() != scope
+            || !has_no_withdrawal(statement)
+            || statement.evidence_overflow_id_bytes.is_some()
+        {
+            return None;
+        }
+        let [source] = statement.evidence_inline.as_slice() else {
+            return None;
+        };
+        let memory = MemoryId::from_be_bytes(source.memory_id_bytes);
+        (memory.namespace().raw() == scope.namespace_id).then_some((Self(()), memory))
+    }
+
     /// Accepts an active row in scope for the exact cited memory.
     pub fn accepts_source(
         &self,
