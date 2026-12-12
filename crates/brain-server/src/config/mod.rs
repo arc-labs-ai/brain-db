@@ -2917,6 +2917,96 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn parsed_statement_vectors(section: &str) -> Config {
+        let base = r#"
+[server]
+listen_addr = "127.0.0.1:7070"
+metrics_addr = "127.0.0.1:9090"
+admin_addr = "127.0.0.1:9091"
+
+[storage]
+data_dir = "fixture"
+
+[shard]
+arena_capacity_bytes = "1MiB"
+wal_segment_size_bytes = "4MiB"
+
+[hnsw]
+m = 16
+ef_construction = 64
+ef_search = 64
+
+[embedder]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+key_env = "BRAIN_TEST_EMBEDDER_KEY"
+"#;
+        toml::from_str(&format!("{base}\n{section}")).unwrap()
+    }
+
+    #[test]
+    fn statement_vectors_width_outside_range_is_refused() {
+        for width in [63, 100, 1032] {
+            let config = parsed_statement_vectors(&format!("[statement_vectors]\nwidth = {width}"));
+            let error = config.validate_post().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "statement_vectors.width must be in 64..=1024 in steps of 8, got {width}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_vectors_batch_outside_range_is_refused() {
+        for batch in [0, 17] {
+            let config =
+                parsed_statement_vectors(&format!("[statement_vectors]\nbatch_size = {batch}"));
+            let error = config.validate_post().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "statement_vectors.batch_size must be in 1..=16, got {batch}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_vectors_defaults_load() {
+        for section in ["", "[statement_vectors]"] {
+            let config = parsed_statement_vectors(section);
+            config.validate_post().unwrap();
+            assert_eq!(config.statement_vectors.width, 256);
+            assert_eq!(config.statement_vectors.batch_size, 16);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statement_vectors_disabled_without_prefix_truncation() {
+        let mut config = parsed_statement_vectors("");
+        let machine = MachineBounds::default();
+        let deployment = StatementVectorDeployment::resolve(
+            &config.embedder,
+            &config.statement_vectors,
+            &machine,
+        );
+        assert!(!deployment.enabled());
+        assert_eq!(deployment.reason, "embedder lacks prefix_truncation");
+
+        let EmbedderConfig::Openai(openai) = &mut config.embedder;
+        openai.prefix_truncation = true;
+        assert!(StatementVectorDeployment::resolve(
+            &config.embedder,
+            &config.statement_vectors,
+            &machine
+        )
+        .enabled());
+    }
+
     fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
             .iter()
