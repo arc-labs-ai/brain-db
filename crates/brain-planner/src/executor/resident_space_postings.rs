@@ -9,7 +9,7 @@ use brain_index::{
     RankedItem,
 };
 use brain_metadata::tables::lexical_postings::{
-    require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
+    has_speaker_postings, require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
 };
 use brain_metadata::{
     lexical_key, LexicalAnalyzer, LexicalPostingsError, LexicalTermKey, PostingsReader, TermDigest,
@@ -177,8 +177,32 @@ impl ResidentSpaceUse {
             speakers,
         } = traversal;
         checkpoint()?;
-        if terms.is_empty() && speakers.is_none_or(SpeakerCue::is_empty) {
-            return Ok(Vec::new());
+        if terms.is_empty() {
+            let Some(speaker_cue) = speakers.filter(|cue| !cue.is_empty()) else {
+                return Ok(Vec::new());
+            };
+            if !has_speaker_postings(source).map_err(ResidentSpaceRecordsError::from)? {
+                let Some(overlay) = overlay else {
+                    return Ok(Vec::new());
+                };
+                // Pending speaker matches have a fixed score independent of the body corpus.
+                let scorer = Bm25Scorer::new(RetrievalTuning::active().bm25, 1.0);
+                let started = counters.as_ref().map(|_| Instant::now());
+                let mut matches = Vec::new();
+                overlay.lexical_candidates(
+                    &mut checkpoint,
+                    (&scorer, &HashMap::new(), Some(speaker_cue)),
+                    accepts,
+                    candidate_ceiling as u64,
+                    &mut matches,
+                    counters.as_deref_mut(),
+                )?;
+                if let (Some(started), Some(work)) = (started, counters) {
+                    work.overlay_elapsed = started.elapsed();
+                }
+                checkpoint()?;
+                return Ok(matches);
+            }
         }
         let rows = memories.len().map_err(ResidentSpaceRecordsError::from)?;
         let (key, postings) = match open_lexical_lane(

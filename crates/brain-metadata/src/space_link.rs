@@ -20,7 +20,8 @@ use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransact
 
 use crate::space_derivation::{memory_obligation, memory_write_root};
 use crate::space_settlement::{
-    apply_transition, ProgressChange, SettlementError, Stage, Transition, WriteKey,
+    apply_transition, has_outstanding_obligation, ProgressChange, SettlementError, Stage,
+    Transition, WriteKey,
 };
 use crate::tables::edge::{
     derived_by, link, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
@@ -934,7 +935,8 @@ fn apply_space_link_batch(
                     root,
                     WriteKey::new(lsn.raw(), member * 4),
                     [0, 0],
-                )?;
+                )
+                .map_err(link_settlement_error)?;
             }
             settlements.push(SourceSettlement {
                 source: planned.source,
@@ -1044,7 +1046,8 @@ fn apply_space_link_batch(
                 root,
                 WriteKey::new(lsn.raw(), member * 4),
                 [similar_written, followed_written],
-            )?;
+            )
+            .map_err(link_settlement_error)?;
         }
         similar_total += similar_written;
         followed_total += followed_written;
@@ -1084,20 +1087,22 @@ fn settle_edge_obligations(
     root: WriteKey,
     operation: WriteKey,
     counts: [u32; 2],
-) -> Result<(), SpaceLinkError> {
+) -> Result<(), SettlementError> {
     for (step, (stage, count)) in [0, 2].into_iter().zip(
         [Stage::AutoEdges, Stage::TemporalEdges]
             .into_iter()
             .zip(counts),
     ) {
         let obligation = memory_obligation(root, source, stage);
+        if !has_outstanding_obligation(txn, root, obligation)? {
+            continue;
+        }
         let start = WriteKey::new(operation.lsn(), operation.member() + step);
         let complete = WriteKey::new(operation.lsn(), operation.member() + step + 1);
         apply_transition(
             txn,
             Transition::new(start, root, ProgressChange::Start(obligation)),
-        )
-        .map_err(link_settlement_error)?;
+        )?;
         apply_transition(
             txn,
             Transition::new(
@@ -1109,8 +1114,7 @@ fn settle_edge_obligations(
                     successors: Vec::new(),
                 },
             ),
-        )
-        .map_err(link_settlement_error)?;
+        )?;
     }
     Ok(())
 }

@@ -64,11 +64,17 @@ impl SpaceDerivationTarget {
     }
 }
 
-/// One queued memory of a space generation, with the plaintext the pipeline reads.
+/// One queued memory of a space generation. Only active memories carry pipeline input.
+/// A stale entry can supply its memory ID and cannot be planned for extraction.
 #[derive(Clone, Debug)]
 pub struct SpaceDerivationInput {
-    speaker: Option<String>,
     memory_id: MemoryId,
+    active: Option<ActiveDerivationInput>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveDerivationInput {
+    speaker: Option<String>,
     text: Arc<str>,
     namespace_name: String,
     session_id: SessionId,
@@ -94,52 +100,77 @@ impl SpaceDerivationInput {
         occurred_at_unix_nanos: Option<u64>,
     ) -> Self {
         Self {
-            speaker: None,
             memory_id,
-            text,
-            namespace_name,
-            session_id,
-            kind,
-            subject,
-            created_at_unix_nanos,
-            occurred_at_unix_nanos,
+            active: Some(ActiveDerivationInput {
+                speaker: None,
+                text,
+                namespace_name,
+                session_id,
+                kind,
+                subject,
+                created_at_unix_nanos,
+                occurred_at_unix_nanos,
+            }),
         }
+    }
+
+    pub fn stale(memory_id: MemoryId) -> Self {
+        Self {
+            memory_id,
+            active: None,
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.active.is_none()
     }
 
     pub fn memory_id(&self) -> MemoryId {
         self.memory_id
     }
 
+    fn active(&self) -> &ActiveDerivationInput {
+        self.active.as_ref().expect("pipeline input is active")
+    }
+
     pub fn with_speaker(mut self, speaker: Option<String>) -> Self {
-        self.speaker = speaker;
+        self.active
+            .as_mut()
+            .expect("pipeline input is active")
+            .speaker = speaker;
         self
     }
 
     pub fn speaker(&self) -> Option<&str> {
-        self.speaker.as_deref()
+        self.active().speaker.as_deref()
     }
 
     pub fn text(&self) -> &Arc<str> {
-        &self.text
+        &self.active().text
     }
 
     pub fn namespace_name(&self) -> &str {
-        &self.namespace_name
+        &self.active().namespace_name
     }
 
     pub fn session_id(&self) -> SessionId {
-        self.session_id
+        self.active().session_id
     }
 
     pub fn kind(&self) -> MemoryKind {
-        self.kind
+        self.active().kind
     }
 
     pub fn subject(&self) -> Option<SubjectId> {
-        self.subject
+        self.active().subject
     }
 
     pub fn require_contributor(&self) -> Result<SubjectId, SpaceDerivationPortError> {
+        if self.is_stale() {
+            return Err(SpaceDerivationPortError::Refused(
+                "stale memory has no extraction input".into(),
+            ));
+        }
         self.subject()
             .ok_or(SpaceDerivationPortError::MissingContributor {
                 memory_id: u128::from(self.memory_id()),
@@ -147,11 +178,11 @@ impl SpaceDerivationInput {
     }
 
     pub fn created_at_unix_nanos(&self) -> u64 {
-        self.created_at_unix_nanos
+        self.active().created_at_unix_nanos
     }
 
     pub fn occurred_at_unix_nanos(&self) -> Option<u64> {
-        self.occurred_at_unix_nanos
+        self.active().occurred_at_unix_nanos
     }
 }
 
@@ -427,6 +458,14 @@ pub trait SpaceDerivationPort {
         &self,
         target: SpaceDerivationTarget,
         settlements: Vec<(MemoryId, DerivationSettlement)>,
+    ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
+    /// Settle the still-inactive prefix of a stale batch, subject to the same
+    /// bounds as a derivation batch. The first reactivated memory and the
+    /// suffix stay queued for another load.
+    fn commit_stale(
+        &self,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
 }
 
@@ -1490,6 +1529,13 @@ mod tests {
             &self,
             _: SpaceDerivationTarget,
             _: Vec<(MemoryId, DerivationSettlement)>,
+        ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+            unreachable!("resolution only searches")
+        }
+        fn commit_stale(
+            &self,
+            _: SpaceDerivationTarget,
+            _: Vec<MemoryId>,
         ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
             unreachable!("resolution only searches")
         }

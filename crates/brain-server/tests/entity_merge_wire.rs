@@ -484,25 +484,49 @@ async fn canonical_name_beats_a_longer_similar_name() {
     server.stop().await;
 }
 
-/// One name held by entities of two types is ambiguous without a type hint,
-/// not a silent pick, and a type hint selects one.
+/// One canonical name identifies the same entity under both types.
 #[tokio::test(flavor = "current_thread")]
-async fn a_shared_name_across_types_without_a_type_hint_is_ambiguous() {
+async fn a_shared_name_across_types_resolves_to_one_entity() {
     const ORGANIZATION_TYPE_ID: u32 = 2;
     let (server, mut client) = start_in_space().await;
 
-    let person = create_person(&mut client, 1, "Jordan").await;
+    let entity_id = create_person(&mut client, 1, "Jordan").await;
     let organization = create_typed(&mut client, 3, ORGANIZATION_TYPE_ID, "Jordan").await;
-    assert_ne!(person, organization);
+    assert_eq!(organization, entity_id);
 
     let r = resolve(&mut client, 5, "Jordan", 0).await;
-    assert_eq!(r.outcome, ResolutionOutcomeWire::Ambiguous, "{r:?}");
-    assert_eq!(r.candidate_ids.len(), 2);
-    assert!(r.candidate_ids.contains(&person) && r.candidate_ids.contains(&organization));
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved, "{r:?}");
+    assert_eq!(r.resolved_entity, entity_id);
+    assert!(r.candidate_ids.is_empty(), "{r:?}");
 
     let r = resolve(&mut client, 7, "Jordan", PERSON_TYPE_ID).await;
     assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
-    assert_eq!(r.resolved_entity, person);
+    assert_eq!(r.resolved_entity, entity_id);
+
+    for (stream_id, entity_type_id) in [(9, PERSON_TYPE_ID), (11, ORGANIZATION_TYPE_ID)] {
+        let (opcode, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::EntityList(EntityListRequest {
+                entity_type_id,
+                name_prefix: "jordan".into(),
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 10,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(opcode, Opcode::EntityListResp.as_u16());
+        let ResponseBody::EntityList(frame) = body else {
+            panic!("expected EntityList, got {body:?}");
+        };
+        assert!(frame.is_final);
+        assert_eq!(frame.items.len(), 1, "type {entity_type_id}: {frame:?}");
+        assert_eq!(frame.items[0].entity.entity_id, entity_id);
+    }
 
     server.stop().await;
 }

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use brain_core::EdgeKind;
 use brain_metadata::SpaceWork;
-use brain_protocol::{ResolutionOutcomeWire, StageKind};
+use brain_protocol::{LifecycleStage, ResolutionOutcomeWire};
 use brain_storage::wal::WalRecordKind;
 
 use brain_server::config;
@@ -205,7 +205,9 @@ async fn a_link_record_synced_before_a_crash_replays_once() {
         svc.create_space(TARGET, SUBJECT).await;
         let mut events = Subscription::open(&server, TARGET).await;
         let a = svc.encode(TARGET, SUBJECT, FIRST).await.memory_id;
-        events.link_events(&[a]).await;
+        let seen = events.link_events(&[a]).await;
+        assert_eq!(only_event(&seen, a, LifecycleStage::AutoEdges).count, 0);
+        assert_eq!(only_event(&seen, a, LifecycleStage::TemporalEdges).count, 0);
         drop(svc);
         server.stop().await;
         a
@@ -282,7 +284,8 @@ async fn a_link_record_synced_before_a_crash_replays_once() {
         .await
         .memory_id;
     let seen = events.link_events(&[c]).await;
-    only_event(&seen, c, StageKind::AutoEdge);
+    assert_eq!(only_event(&seen, c, LifecycleStage::AutoEdges).count, 0);
+    assert_eq!(only_event(&seen, c, LifecycleStage::TemporalEdges).count, 0);
     drop(svc);
     server.stop().await;
     let db = brain_metadata::MetadataDb::open(&records).expect("open records");

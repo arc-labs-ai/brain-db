@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use brain_core::{MemoryId, StatementKind, SubjectRef};
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::ops::space_state::{Known, SpaceStateRequest, SpaceStateResponse};
 use brain_protocol::{ErrorCodeWire, SpaceDeleteRequest};
@@ -112,6 +113,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
         .encode(SPACE, SUBJECT, "a retained memory")
         .await
         .memory_id;
+    let retained_memory = MemoryId::from_raw(source);
     let target = client
         .encode(SPACE, SUBJECT, "a forgotten memory")
         .await
@@ -192,7 +194,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
     assert!(matches!(populated.counts, Known::Exact { value }
         if value.memories == 2 && value.entities == 2 && value.relations == 1
             && value.sessions == before_session.sessions + 1));
-    assert_recount(&records, &populated, 1);
+    assert_recount(&records, &populated, retained_memory, 1);
     let snapshot = open_copy(&records, scratch.path()).expect("open linked generation");
     assert_eq!(
         edges_from(&snapshot, source, brain_core::EdgeKind::Supports),
@@ -211,7 +213,12 @@ async fn space_state_wire_matches_mixed_write_recount() {
     let ResponseBody::StatementSupersede(edited) = response else {
         panic!("{response:?}")
     };
-    assert_recount(&records, &exact_state(&mut client).await, 1);
+    assert_recount(
+        &records,
+        &exact_state(&mut client).await,
+        retained_memory,
+        1,
+    );
 
     let response = client
         .call(RequestBody::StatementTombstone(StatementTombstoneRequest {
@@ -237,13 +244,21 @@ async fn space_state_wire_matches_mixed_write_recount() {
     assert!(matches!(final_state.counts, Known::Exact { value }
         if value.memories == 1 && value.sessions == before_session.sessions));
     server.stop().await;
-    assert_recount(&records, &final_state, 0);
+    assert_recount(&records, &final_state, retained_memory, 0);
 }
 
-fn assert_recount(path: &std::path::Path, state: &SpaceStateResponse, live_statements: u64) {
+fn assert_recount(
+    path: &std::path::Path,
+    state: &SpaceStateResponse,
+    retained_memory: MemoryId,
+    live_claims: u64,
+) {
     use brain_metadata::tables::{
-        entity::ENTITIES_TABLE, memory::MEMORIES_TABLE, relation::RELATION_METADATA_TABLE,
-        session::SESSIONS_TABLE, statement::OpenStatementRows,
+        entity::ENTITIES_TABLE,
+        memory::MEMORIES_TABLE,
+        relation::RELATION_METADATA_TABLE,
+        session::SESSIONS_TABLE,
+        statement::{subject_from_bytes, OpenStatementRows},
         vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
     };
     use brain_protocol::ops::space_state::{SpaceCounts, StoreClassBytes};
@@ -294,16 +309,28 @@ fn assert_recount(path: &std::path::Path, state: &SpaceStateResponse, live_state
             bytes.graph += encoded_size(&row);
         }
     }
-    let mut statements = 0;
+    let mut claims = 0;
+    let mut relation_documents = 0;
     for entry in read.open_statement_rows().unwrap().iter().unwrap() {
         let (_, cell) = entry.unwrap();
         let row = cell.value();
         if row.is_current() && row.is_readable() {
-            statements += 1;
+            match row.kind() {
+                Some(StatementKind::Fact) => claims += 1,
+                Some(StatementKind::Relation) => {
+                    assert_eq!(
+                        subject_from_bytes(row.subject_entity_bytes, row.subject_kind),
+                        Some(SubjectRef::Memory(retained_memory))
+                    );
+                    relation_documents += 1;
+                }
+                kind => panic!("unexpected current statement kind: {kind:?}"),
+            }
             bytes.graph += encoded_size(&row);
         }
     }
-    assert_eq!(statements, live_statements);
+    assert_eq!(claims, live_claims);
+    assert_eq!(relation_documents, 1);
     for entry in read.open_table(SESSIONS_TABLE).unwrap().iter().unwrap() {
         let (_key, _row) = entry.expect("read session");
         counts.sessions += 1;

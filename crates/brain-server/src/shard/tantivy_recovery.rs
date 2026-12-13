@@ -2,8 +2,9 @@
 //!
 //! Opens the two lexical indexes of each space and rebuilds any index that
 //! needs recovery from that space's rows. Startup isolates generations that
-//! require records repair. The spaces of
-//! a namespace are its active placements and its reserved knowledge space.
+//! require records repair and namespaces with missing or malformed generation
+//! custody. A namespace's spaces are its active placements and its reserved
+//! knowledge space.
 //!
 //! Before any index of a namespace is recovered, that namespace's space
 //! directories are swept for derived indexes of spaces that no longer exist
@@ -16,19 +17,19 @@ use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{NamespaceId, SpaceId};
-use brain_crypto::GenerationBindingId;
+use brain_crypto::{GenerationBindingId, KeystoreError};
 use brain_index::{IndexStatus, SpaceAddress, TantivyRebuildReason};
 use brain_metadata::{
     select_active_space, ActiveSpaceSelectionError, MetadataDb, PlacementState,
     SelectedActiveSpace, SpacePlacements,
 };
 use brain_ops::index::text_indexer::{RebuildError, RebuildReport};
-use brain_storage::{NamespaceCatalog, SpaceIdentity};
+use brain_storage::{NamespaceCatalog, NamespacePaths, SpaceIdentity};
 use thiserror::Error;
 
 use super::derived_sweep::{SweepError, SweepNamespace, SweepSummary};
-use super::keys::KeystoreKeySources;
-use super::space_operations::CustodyCache;
+use super::keys::{KeystoreKeySources, NamespaceKeystoreError};
+use super::space_operations::{CustodyCache, CustodyOpenError, NamespaceCustody};
 use super::space_recovery::{StartupRecords, StartupRecordsError, StartupRecordsRecovery};
 
 #[derive(Debug, Error)]
@@ -41,6 +42,12 @@ pub enum RecoveryError {
     StatementsRebuild(#[source] RebuildError),
     #[error("statement records for {space:?}: {detail}")]
     StatementRecords { space: SpaceAddress, detail: String },
+    #[error("generation custody for {space:?}: {source}")]
+    CustodyOpen {
+        space: SpaceAddress,
+        #[source]
+        source: Box<CustodyOpenError>,
+    },
     #[error("statement records for {space:?}: {source}")]
     StatementRecordsOpen {
         space: SpaceAddress,
@@ -114,6 +121,7 @@ pub struct RecoverySummary {
     rebuilt: Vec<RebuiltIndex>,
     repaired_statements: Vec<(SpaceAddress, RebuildReport)>,
     sweep: SweepSummary,
+    custody_faults: Vec<(NamespaceId, Box<CustodyOpenError>)>,
     repair_faults: HashSet<SpaceIdentity>,
     records_repairs: HashSet<SpaceIdentity>,
 }
@@ -128,6 +136,7 @@ impl RecoverySummary {
             rebuilt: Vec::new(),
             repaired_statements: Vec::new(),
             sweep,
+            custody_faults: Vec::new(),
             repair_faults: HashSet::new(),
             records_repairs: HashSet::new(),
         }
@@ -165,10 +174,18 @@ impl RecoverySummary {
         self.repair_faults
     }
 
-    /// Emits the sweep summary, lexical rebuilds, then
-    /// the shard's lexical totals.
+    /// Emits the sweep summary, isolated custody faults, lexical rebuilds,
+    /// and the shard's lexical totals.
     pub fn log(&self) {
         self.sweep.log();
+        for (namespace, source) in &self.custody_faults {
+            tracing::warn!(
+                target: "brain_server::shard",
+                namespace = namespace.raw(),
+                error = %source,
+                "namespace generation custody recovery failed",
+            );
+        }
         let rebuilt = self
             .rebuilt
             .iter()
@@ -267,17 +284,18 @@ impl<'a> RecoveryStatements<'a> {
         let knowledge = SpaceId::from(brain_metadata::knowledge_space(namespace.raw()));
         let control_knowledge = !spaces.contains(&knowledge);
         if control_knowledge {
-            spaces.push(knowledge);
+            // The control knowledge space recovers independently of generation custody.
+            spaces.insert(0, knowledge);
         }
         let dirs = recovery.dirs;
-        let policy = recovery.repair_policy;
+        let policy = recovery.policy;
         let prepare = |space: SpaceAddress| {
             let Some(&generation) = generations.get(&space.space()) else {
                 return Ok(None);
             };
             let records = match policy {
-                RepairPolicy::Refuse => StartupRecords::Clean,
-                RepairPolicy::IsolateGeneration(owner) => {
+                RecoveryPolicy::Refuse => StartupRecords::Clean,
+                RecoveryPolicy::Startup(owner) => {
                     self.reconcile(owner, space, control, &paths, generation)?
                 }
             };
@@ -293,21 +311,28 @@ impl<'a> RecoveryStatements<'a> {
         })
     }
 
+    fn existing_custody(
+        &self,
+        space: SpaceAddress,
+        paths: &NamespacePaths,
+    ) -> Result<NamespaceCustody, RecoveryError> {
+        self.custody
+            .existing(space.namespace(), paths)
+            .map_err(|source| RecoveryError::CustodyOpen {
+                space,
+                source: Box::new(source),
+            })
+    }
+
     fn reconcile(
         &self,
         owner: &StartupRecordsRecovery<'_>,
         space: SpaceAddress,
         control: &MetadataDb,
-        paths: &brain_storage::NamespacePaths,
+        paths: &NamespacePaths,
         generation: SpaceIdentity,
     ) -> Result<StartupRecords, RecoveryError> {
-        let custody = self
-            .custody
-            .existing(space.namespace(), paths)
-            .map_err(|error| RecoveryError::StatementRecords {
-                space,
-                detail: error.to_string(),
-            })?;
+        let custody = self.existing_custody(space, paths)?;
         let selected = self.select(space, control, &custody)?;
         let refused = |source| RecoveryError::StatementRecordsOpen {
             space,
@@ -332,7 +357,7 @@ impl<'a> RecoveryStatements<'a> {
         &self,
         space: SpaceAddress,
         control: &MetadataDb,
-        custody: &super::space_operations::NamespaceCustody,
+        custody: &NamespaceCustody,
     ) -> Result<SelectedActiveSpace, RecoveryError> {
         let refused = |detail| RecoveryError::StatementRecords { space, detail };
         custody
@@ -356,14 +381,10 @@ impl<'a> RecoveryStatements<'a> {
         dirs: &dyn brain_index::LexicalDirs,
         space: SpaceAddress,
         control: &MetadataDb,
-        paths: &brain_storage::NamespacePaths,
+        paths: &NamespacePaths,
     ) -> Result<RebuildReport, RecoveryError> {
         let refused = |detail| RecoveryError::StatementRecords { space, detail };
-        let namespace = space.namespace();
-        let custody = self
-            .custody
-            .existing(namespace, paths)
-            .map_err(|e| refused(e.to_string()))?;
+        let custody = self.existing_custody(space, paths)?;
         let selected = self.select(space, control, &custody)?;
         let PlacementState::Active(active) = selected.placement().state() else {
             return Err(refused("selected placement is not active".into()));
@@ -390,10 +411,20 @@ impl<'a> RecoveryStatements<'a> {
     }
 }
 
+fn missing_or_malformed_custody(error: &CustodyOpenError) -> bool {
+    matches!(
+        error,
+        CustodyOpenError::Keystore(NamespaceKeystoreError::Unopenable {
+            source: KeystoreError::GenerationStateMissing | KeystoreError::StateMalformed { .. },
+            ..
+        })
+    )
+}
+
 #[derive(Clone, Copy)]
-enum RepairPolicy<'a> {
+enum RecoveryPolicy<'a> {
     Refuse,
-    IsolateGeneration(&'a StartupRecordsRecovery<'a>),
+    Startup(&'a StartupRecordsRecovery<'a>),
 }
 
 /// Lexical recovery of one shard, fed one namespace at a time, so the caller
@@ -405,7 +436,7 @@ pub struct LexicalRecovery<'a> {
     indexes: &'a brain_index::LexicalIndexes,
     dirs: &'a dyn brain_index::LexicalDirs,
     summary: RecoverySummary,
-    repair_policy: RepairPolicy<'a>,
+    policy: RecoveryPolicy<'a>,
 }
 
 impl<'a> LexicalRecovery<'a> {
@@ -417,7 +448,7 @@ impl<'a> LexicalRecovery<'a> {
             indexes,
             dirs,
             summary: RecoverySummary::new(0, SweepSummary::default()),
-            repair_policy: RepairPolicy::Refuse,
+            policy: RecoveryPolicy::Refuse,
         }
     }
 
@@ -427,7 +458,7 @@ impl<'a> LexicalRecovery<'a> {
         owner: &'a StartupRecordsRecovery<'a>,
     ) -> Self {
         Self {
-            repair_policy: RepairPolicy::IsolateGeneration(owner),
+            policy: RecoveryPolicy::Startup(owner),
             ..Self::new(indexes, dirs)
         }
     }
@@ -472,11 +503,18 @@ impl<'a> LexicalRecovery<'a> {
             });
             match prepared {
                 Ok(()) => {}
+                Err(RecoveryError::CustodyOpen { source, .. })
+                    if matches!(self.policy, RecoveryPolicy::Startup(_))
+                        && missing_or_malformed_custody(&source) =>
+                {
+                    self.summary.custody_faults.push((namespace, source));
+                    break;
+                }
                 Err(RecoveryError::StatementRecordsOpen {
                     space,
                     generation,
                     source,
-                }) if matches!(self.repair_policy, RepairPolicy::IsolateGeneration(_)) => {
+                }) if matches!(self.policy, RecoveryPolicy::Startup(_)) => {
                     self.summary.repair_faults.insert(generation);
                     tracing::warn!(
                         namespace = space.namespace().raw(),

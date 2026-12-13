@@ -21,6 +21,7 @@ use brain_protocol::Frame;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::{timeout_at, Instant};
 
 use brain_server::metrics;
 use brain_server::network::auth;
@@ -1143,69 +1144,72 @@ async fn assert_history_setup_finished(
     unsub_stream: u32,
 ) {
     let request = RequestBody::Encode(encode_request("written after history setup")).encode();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match encode_once(client, encode_stream, &request).await {
-            Ok(_) => break,
-            Err(error)
-                if (error.code == ErrorCodeWire::StreamLimitExceeded
-                    || error.code == ErrorCodeWire::Overloaded)
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => panic!(
-                "ENCODE not answered after history setup released its request slot: {error:?}"
-            ),
-        }
-    }
-
-    send_frame(
-        client,
-        Frame::new(
-            Opcode::UnsubscribeReq.as_u16(),
-            FLAG_EOS,
-            unsub_stream,
-            RequestBody::Unsubscribe(UnsubscribeRequest {
-                target_stream_id: sub_stream,
-            })
-            .encode(),
-        ),
-    )
-    .await;
-    let mut saw_unsub = false;
-    let mut saw_final_eos = false;
-    let mut skipped = 0;
-    while !(saw_unsub && saw_final_eos) {
-        let frame = read_event_within(client, Duration::from_secs(2))
-            .await
-            .expect("UNSUBSCRIBE_RESP and the final EOS");
-        match frame.header.opcode_u16() {
-            opcode if opcode == Opcode::UnsubscribeResp.as_u16() => {
-                assert_eq!(frame.header.stream_id_u32(), unsub_stream);
-                assert!(!saw_unsub, "one UNSUBSCRIBE_RESP");
-                saw_unsub = true;
-            }
-            opcode if opcode == Opcode::SubscribeEvent.as_u16() => {
-                assert_eq!(frame.header.stream_id_u32(), sub_stream);
-                if frame.header.flags_u8() & FLAG_EOS != 0 {
-                    assert!(!saw_final_eos, "one final EOS");
-                    saw_final_eos = true;
-                } else {
-                    assert!(!saw_final_eos, "no event after the final EOS");
-                    skipped += 1;
-                    assert!(
-                        skipped <= MAX_INTERLEAVED_EVENTS,
-                        "no final EOS after {MAX_INTERLEAVED_EVENTS} subscription events"
-                    );
+    let encode_deadline = Instant::now() + Duration::from_secs(5);
+    timeout_at(encode_deadline, async {
+        loop {
+            match encode_once(client, encode_stream, &request, Some(sub_stream)).await {
+                Ok(_) => break,
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCodeWire::StreamLimitExceeded | ErrorCodeWire::Overloaded
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
+                Err(error) => panic!(
+                    "ENCODE not answered after history setup released its request slot: {error:?}"
+                ),
             }
-            opcode => panic!(
-                "unexpected opcode 0x{opcode:02x} on stream {}",
-                frame.header.stream_id_u32()
-            ),
         }
-    }
+    })
+    .await
+    .expect("ENCODE response within five seconds after releasing history setup");
+
+    let unsubscribe_deadline = Instant::now() + Duration::from_secs(2);
+    timeout_at(unsubscribe_deadline, async {
+        send_frame(
+            client,
+            Frame::new(
+                Opcode::UnsubscribeReq.as_u16(),
+                FLAG_EOS,
+                unsub_stream,
+                RequestBody::Unsubscribe(UnsubscribeRequest {
+                    target_stream_id: sub_stream,
+                })
+                .encode(),
+            ),
+        )
+        .await;
+        let mut saw_unsub = false;
+        let mut saw_final_eos = false;
+        while !(saw_unsub && saw_final_eos) {
+            let frame = read_wire_frame(client).await.expect("unsubscribe frame");
+            match frame.header.stream_id_u32() {
+                stream if stream == unsub_stream => {
+                    assert_eq!(frame.header.opcode_u16(), Opcode::UnsubscribeResp.as_u16());
+                    assert!(!saw_unsub, "one UNSUBSCRIBE_RESP");
+                    saw_unsub = true;
+                }
+                stream if stream == sub_stream => {
+                    if subscription_frame_is_eos(&frame) {
+                        assert!(!saw_final_eos, "one final EOS");
+                        saw_final_eos = true;
+                    } else {
+                        assert!(!saw_final_eos, "no event after the final EOS");
+                    }
+                }
+                stream => panic!("unexpected stream {stream} while unsubscribing"),
+            }
+        }
+    })
+    .await
+    .expect("UNSUBSCRIBE_RESP and the final EOS within two seconds");
+}
+
+fn subscription_frame_is_eos(frame: &Frame) -> bool {
+    assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+    !support_harness::is_subscription_opener(frame) && frame.header.flags_u8() & FLAG_EOS != 0
 }
 
 async fn pause_owner_blocking_workers(
@@ -1480,20 +1484,13 @@ async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
 // similar_to (subscribe-by-similarity)
 // ---------------------------------------------------------------------------
 
-/// Most subscription events `encode_once` skips while waiting for its
-/// response. A history subscription replays two link-stage completions
-/// (`AutoEdge`, `TemporalEdge`) for every memory written before it, and the
-/// longest history here is 128 memories.
-const MAX_INTERLEAVED_EVENTS: usize = 512;
-
 /// Send one ENCODE frame and return its memory id, or the ERROR it was
-/// answered with. Subscription events for other streams on the same
-/// connection, such as a stage completion, are skipped, at most
-/// `MAX_INTERLEAVED_EVENTS` of them.
+/// answered with. Only frames on the expected open subscription may interleave.
 async fn encode_once(
     client: &mut TcpStream,
     stream: u32,
     request: &[u8],
+    sub_stream: Option<u32>,
 ) -> Result<u128, brain_protocol::envelope::error::ErrorResponse> {
     send_frame(
         client,
@@ -1505,26 +1502,22 @@ async fn encode_once(
         ),
     )
     .await;
-    let mut skipped = 0;
     let frame = loop {
-        let frame = read_one_frame(client).await.expect("encode resp");
-        let is_other_subscription_event = frame.header.opcode_u16()
-            == Opcode::SubscribeEvent.as_u16()
-            && frame.header.stream_id_u32() != stream;
-        if !is_other_subscription_event {
+        let frame = read_wire_frame(client).await.expect("encode resp");
+        let frame_stream = frame.header.stream_id_u32();
+        if frame_stream == stream {
             break frame;
         }
-        skipped += 1;
+        assert_eq!(
+            Some(frame_stream),
+            sub_stream,
+            "unexpected stream {frame_stream} while waiting for ENCODE on stream {stream}"
+        );
         assert!(
-            skipped <= MAX_INTERLEAVED_EVENTS,
-            "no ENCODE response on stream {stream} after {MAX_INTERLEAVED_EVENTS} subscription events"
+            !subscription_frame_is_eos(&frame),
+            "subscription stream {frame_stream} ended before UNSUBSCRIBE"
         );
     };
-    assert_eq!(
-        frame.header.stream_id_u32(),
-        stream,
-        "ENCODE response arrived on another stream"
-    );
     let opcode = frame.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(opcode).expect("known opcode"),
@@ -1544,7 +1537,7 @@ async fn encode_once(
 async fn encode_and_get_id(client: &mut TcpStream, stream: u32, text: &str) -> u128 {
     let request = RequestBody::Encode(encode_request(text)).encode();
     for _ in 0..10 {
-        match encode_once(client, stream, &request).await {
+        match encode_once(client, stream, &request, None).await {
             Ok(memory_id) => return memory_id,
             Err(error) if error.code == ErrorCodeWire::Overloaded => {
                 let wait = error

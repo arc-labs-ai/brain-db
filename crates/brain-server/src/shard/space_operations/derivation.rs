@@ -82,10 +82,11 @@ pub struct PendingGraph {
     answer: GraphAnswer,
 }
 
-/// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories' settlements
-/// for one generation, committed as one WAL record.
-pub struct DerivationBatch {
-    settlements: Vec<(MemoryId, DerivationSettlement)>,
+/// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories of one
+/// generation, committed as one WAL record.
+pub enum DerivationBatch {
+    Extracted(Vec<(MemoryId, DerivationSettlement)>),
+    Stale(Vec<MemoryId>),
 }
 
 /// A batch's answer: an outcome per member of the answered prefix, or the
@@ -481,14 +482,31 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         settlements: Vec<(MemoryId, DerivationSettlement)>,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
-        if settlements.is_empty() || settlements.len() > MAX_DERIVATIONS_PER_RECORD {
+        self.commit_derivation_batch(target, DerivationBatch::Extracted(settlements))
+            .await
+    }
+
+    pub async fn commit_stale_derivations(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
+    ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
+        self.commit_derivation_batch(target, DerivationBatch::Stale(ids))
+            .await
+    }
+
+    async fn commit_derivation_batch(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        batch: DerivationBatch,
+    ) -> BatchAnswer {
+        let count = batch.len();
+        if !(1..=MAX_DERIVATIONS_PER_RECORD).contains(&count) {
             return Err(SpaceDerivationPortError::Refused(format!(
-                "a derivation batch holds 1..={MAX_DERIVATIONS_PER_RECORD} memories, not {}",
-                settlements.len()
+                "a derivation batch holds 1..={MAX_DERIVATIONS_PER_RECORD} memories, not {count}"
             )));
         }
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let batch = DerivationBatch { settlements };
         match self.submit(key, batch, JobClass::Background, None).await {
             Ok(answer) => answer,
             Err(error) => Err(self.port_refusal(target, error).await),
@@ -531,8 +549,6 @@ impl SpaceOperations {
             let content = records
                 .memory_content_get(memory_id, read.keys())
                 .map_err(port_unavailable)?;
-            // A queued memory that is no longer active carries no text; its
-            // commit settles the queue row as stale.
             let input = match content {
                 Some((row, text, _)) => SpaceDerivationInput::new(
                     memory_id,
@@ -548,16 +564,7 @@ impl SpaceOperations {
                     row.open_speaker(Some(read.keys()))
                         .map_err(port_unavailable)?,
                 ),
-                None => SpaceDerivationInput::new(
-                    memory_id,
-                    Arc::from(""),
-                    namespace_name.clone(),
-                    SessionId::DEFAULT,
-                    MemoryKind::Episodic,
-                    None,
-                    0,
-                    None,
-                ),
+                None => SpaceDerivationInput::stale(memory_id),
             };
             inputs.push(input);
         }
@@ -790,6 +797,13 @@ impl PendingGraph {
 }
 
 impl DerivationBatch {
+    fn len(&self) -> usize {
+        match self {
+            Self::Extracted(settlements) => settlements.len(),
+            Self::Stale(ids) => ids.len(),
+        }
+    }
+
     /// Check the members in input order, each after the accepted members
     /// before it, and yield the record of the accepted prefix that fits the
     /// record limit. A batch with no accepted member is answered at once.
@@ -805,26 +819,36 @@ impl DerivationBatch {
         let identity = ctx.identity();
         let namespace = ctx.namespace();
         let derived_at = now_unix_nanos()?;
-        let mut answers = Vec::with_capacity(self.settlements.len());
-        let mut members = Vec::with_capacity(self.settlements.len());
+        let mut answers = Vec::with_capacity(self.len());
+        let mut members = Vec::with_capacity(self.len());
+        let (extracted, stale) = match self {
+            Self::Extracted(settlements) => (settlements, Vec::new()),
+            Self::Stale(ids) => (Vec::new(), ids),
+        };
+        let settlements = extracted
+            .into_iter()
+            .map(|(id, settlement)| (id, Some(settlement)))
+            .chain(stale.into_iter().map(|id| (id, None)));
         let mut admit_space_key = false;
-        for (memory_id, settlement) in self.settlements {
+        for (memory_id, settlement) in settlements {
             // A memory forgotten before its drain settles Stale under the
             // space payload key, which is admitted for it when absent.
-            let (subject, session, settlement) =
-                match records.memory_get(memory_id).map_err(unavailable)? {
-                    Some(row) => (row.subject(), row.session(), settlement),
-                    None => {
-                        admit_space_key = true;
-                        (
-                            None,
-                            SessionId::DEFAULT,
-                            DerivationSettlement::Abandoned {
-                                reason: "memory is no longer active".into(),
-                            },
-                        )
-                    }
-                };
+            let active = records.memory_get(memory_id).map_err(unavailable)?;
+            let (subject, session, settlement) = match (active, settlement) {
+                (Some(row), Some(settlement)) => (row.subject(), row.session(), settlement),
+                // A reactivated memory must be reloaded before extraction.
+                (Some(_), None) => break,
+                (None, _) => {
+                    admit_space_key = true;
+                    (
+                        None,
+                        SessionId::DEFAULT,
+                        DerivationSettlement::Abandoned {
+                            reason: "memory is no longer active".into(),
+                        },
+                    )
+                }
+            };
             let derivation = SpaceDerivation::new(
                 identity,
                 namespace,

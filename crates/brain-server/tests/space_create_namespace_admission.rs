@@ -171,7 +171,10 @@ fn encode(namespace: &str, text: &str) -> RequestBody {
         session_id: 0,
         txn_id: None,
         occurred_at_unix_nanos: None,
-        act_as: Some(act_as(namespace)),
+        act_as: Some(ActAs {
+            subject: "fixture-user".to_owned(),
+            ..act_as(namespace)
+        }),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
     })

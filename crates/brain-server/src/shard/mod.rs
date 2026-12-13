@@ -9456,6 +9456,7 @@ mod tests {
         let mut cfg = stub_spawn_config(dir).with_generation_custody(Some(keys));
         cfg.dispatcher = Arc::new(TestStubDispatcher { fingerprint });
         let (handle, joiner) = spawn_shard(0, cfg).expect("spawn with offered model");
+        let caller = caller.delegated(Some(brain_core::SubjectId::from_bytes([9; 16])));
         let encoded = handle
             .dispatch_op(
                 RequestBody::Encode(EncodeRequest {

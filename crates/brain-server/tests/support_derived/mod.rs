@@ -11,7 +11,7 @@
 // helper in it.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,8 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::ops::subscribe::{LifecycleEvent, LifecycleState, SubscriptionJournalEvent};
 use brain_protocol::{
     ActAs, EncodeResponse, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
-    EntityResolveResponse, ErrorCodeWire, EventType, Frame, GraphFetchRequest,
-    GraphFetchResponseFrame, LifecycleStage, StageKind, StageOutcome, StagePayload,
+    EntityResolveResponse, ErrorCodeWire, Frame, GraphFetchRequest, GraphFetchResponseFrame,
+    LifecycleStage,
 };
 use brain_storage::wal::WalRecordKind;
 use redb::ReadableTableMetadata;
@@ -352,18 +352,20 @@ impl Client {
     }
 }
 
-/// One `StageCompleted` event a subscription delivered.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StageEvent {
+const LINK_STAGES: [LifecycleStage; 2] = [LifecycleStage::AutoEdges, LifecycleStage::TemporalEdges];
+
+/// One link obligation's completion and the number of edges it wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkCompletion {
     pub memory: u128,
-    pub kind: StageKind,
-    pub outcome: StageOutcome,
-    pub edges_written: Option<u32>,
+    pub stage: LifecycleStage,
+    pub count: u64,
 }
 
 /// A SUBSCRIBE stream over one space.
 pub struct Subscription {
     stream: TcpStream,
+    completed_links: BTreeSet<(u128, u8)>,
 }
 
 impl Subscription {
@@ -405,49 +407,43 @@ impl Subscription {
             crate::support_harness::is_subscription_opener(&opening),
             "{opening:?}"
         );
-        Self { stream }
+        Self {
+            stream,
+            completed_links: BTreeSet::new(),
+        }
     }
 
-    /// The next `StageCompleted` event, or `None` when none arrives within
-    /// `within`. Any other event is skipped; an error frame fails the test.
-    pub async fn next_stage(&mut self, within: Duration) -> Option<StageEvent> {
-        let until = Instant::now() + within;
-        loop {
-            let left = until.checked_duration_since(Instant::now())?;
-            let frame = tokio::time::timeout(left, read_one_frame(&mut self.stream))
-                .await
-                .ok()?;
-            let opcode = frame.header.opcode_u16();
-            if opcode == Opcode::Error.as_u16() {
-                let body = ResponseBody::decode(Opcode::Error, &frame.payload);
-                panic!("subscription answered an error: {body:?}");
+    /// The next link completion within the deadline. A failed link stage,
+    /// lag, a stream error or a repeated completion fails the test.
+    pub async fn next_stage(&mut self, within: Duration) -> Option<LinkCompletion> {
+        tokio::time::timeout(within, async {
+            loop {
+                let event = self.lifecycle().await;
+                match event.state {
+                    LifecycleState::Completed { obligation, count }
+                        if LINK_STAGES.contains(&obligation.stage) =>
+                    {
+                        let memory = u128::from_be_bytes(obligation.item);
+                        let stage = obligation.stage;
+                        assert!(
+                            self.completed_links.insert((memory, stage as u8)),
+                            "duplicate {stage:?} completion for memory {memory}: {event:?}"
+                        );
+                        return LinkCompletion {
+                            memory,
+                            stage,
+                            count,
+                        };
+                    }
+                    LifecycleState::Failed { stage, .. } if LINK_STAGES.contains(&stage) => {
+                        panic!("link stage failed: {event:?}");
+                    }
+                    _ => {}
+                }
             }
-            if opcode != Opcode::SubscribeEvent.as_u16() {
-                continue;
-            }
-            let Ok(ResponseBody::SubscribeEvent(event)) =
-                ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
-            else {
-                panic!("undecodable subscription event");
-            };
-            if event.event_type != EventType::StageCompleted {
-                continue;
-            }
-            let (Some(kind), Some(outcome)) = (event.stage_kind, event.stage_outcome) else {
-                panic!("a StageCompleted event carries its stage: {event:?}");
-            };
-            let edges_written = match event.stage_payload {
-                Some(StagePayload::AutoEdge(payload)) => Some(payload.edges_written),
-                Some(StagePayload::TemporalEdge(payload)) => Some(payload.edges_written),
-                _ => None,
-            };
-            return Some(StageEvent {
-                memory: event.memory_id,
-                kind,
-                outcome,
-                edges_written,
-            });
-        }
+        })
+        .await
+        .ok()
     }
 
     /// Wait for successful extraction of every requested memory.
@@ -514,20 +510,17 @@ impl Subscription {
         }
     }
 
-    /// The link-stage events of every memory in `memories`, collected until
-    /// each has its AutoEdge and TemporalEdge event. Every link-stage event
-    /// delivered meanwhile is returned, those of other memories included.
-    pub async fn link_events(&mut self, memories: &[u128]) -> Vec<StageEvent> {
+    /// Collect link completions until both stages have completed for every
+    /// requested memory, including any other link completions seen in the wait.
+    pub async fn link_events(&mut self, memories: &[u128]) -> Vec<LinkCompletion> {
         let started = Instant::now();
-        let mut seen = Vec::new();
+        let mut seen: Vec<LinkCompletion> = Vec::new();
         loop {
             let complete = memories.iter().all(|memory| {
-                [StageKind::AutoEdge, StageKind::TemporalEdge]
-                    .iter()
-                    .all(|kind| {
-                        seen.iter()
-                            .any(|e: &StageEvent| e.memory == *memory && e.kind == *kind)
-                    })
+                LINK_STAGES.iter().all(|stage| {
+                    seen.iter()
+                        .any(|event| event.memory == *memory && event.stage == *stage)
+                })
             });
             if complete {
                 return seen;
@@ -538,25 +531,27 @@ impl Subscription {
             let Some(event) = self.next_stage(left).await else {
                 panic!("link stages of {memories:?} never all completed; saw {seen:?}");
             };
-            if matches!(event.kind, StageKind::AutoEdge | StageKind::TemporalEdge) {
-                seen.push(event);
-            }
+            seen.push(event);
         }
     }
 }
 
-/// The one event of `kind` for `memory` among `events`.
-pub fn only_event(events: &[StageEvent], memory: u128, kind: StageKind) -> StageEvent {
-    let matching: Vec<&StageEvent> = events
+/// The one completion of `stage` for `memory` among `events`.
+pub fn only_event(
+    events: &[LinkCompletion],
+    memory: u128,
+    stage: LifecycleStage,
+) -> LinkCompletion {
+    let matching: Vec<_> = events
         .iter()
-        .filter(|e| e.memory == memory && e.kind == kind)
+        .filter(|event| event.memory == memory && event.stage == stage)
         .collect();
     assert_eq!(
         matching.len(),
         1,
-        "one {kind:?} event for {memory}: {events:?}"
+        "one {stage:?} completion for {memory}: {events:?}"
     );
-    matching[0].clone()
+    *matching[0]
 }
 
 // ---------------------------------------------------------------------------

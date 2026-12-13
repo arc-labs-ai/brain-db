@@ -1,6 +1,6 @@
 use super::*;
 use crate::entity::merge::{merge_entity, MergeActor};
-use crate::entity::ops::entity_tombstone;
+use crate::entity::ops::{entity_identity_get, entity_tombstone};
 use crate::statement::statement_get;
 
 fn fact(id: u8, subject: DerivedNode, predicate: &str, object: DerivedObject) -> DerivedStatement {
@@ -82,11 +82,16 @@ fn merged_pair(db: &crate::MetadataDb, first: MemoryId) -> (EntityId, EntityId) 
     )
     .unwrap();
     let (alice, alyss) = (seeded.entities()[0], seeded.entities()[1]);
+    merge_into(db, alice, alyss);
+    (alice, alyss)
+}
+
+fn merge_into(db: &crate::MetadataDb, survivor: EntityId, merged: EntityId) {
     let wtxn = db.statement_write_txn().unwrap();
     merge_entity(
         &wtxn,
-        alice,
-        alyss,
+        survivor,
+        merged,
         0.9,
         "duplicate".into(),
         MergeActor::Space(scope().space_id_bytes),
@@ -95,7 +100,6 @@ fn merged_pair(db: &crate::MetadataDb, first: MemoryId) -> (EntityId, EntityId) 
     )
     .unwrap();
     wtxn.commit().unwrap();
-    (alice, alyss)
 }
 
 /// A memory naming a merged entity is extracted onto the survivor: its
@@ -114,6 +118,7 @@ fn extraction_follows_a_merge_to_the_survivor() {
                 vec![
                     entity(0x43, "brain:Person", "Alyss"),
                     entity(0x44, "brain:Organization", "Acme"),
+                    entity(0x46, "brain:Person", "Alison"),
                 ],
                 vec![fact(
                     0x51,
@@ -138,21 +143,58 @@ fn extraction_follows_a_merge_to_the_survivor() {
     );
     assert!(!queued(&db, memory(2)));
 
-    // A request names its entities explicitly, so it is refused naming the
-    // survivor rather than redirected.
-    let refused = commit(
+    let alison = applied.entities()[2];
+    merge_into(&db, alison, alice);
+
+    // Explicit requests through a merged tag report its stored redirect.
+    for (id, ty) in [(0x45, "brain:Person"), (0x47, "brain:Organization")] {
+        let refused = commit(
+            &db,
+            &request(
+                DerivedGraph::new(vec![entity(id, ty, "Alyss")], vec![], vec![]).unwrap(),
+                1,
+            ),
+            12,
+        );
+        assert!(matches!(
+            refused,
+            Err(SpaceDerivationError::Entity(EntityOpError::Merged { id, into }))
+                if id == alyss && into == alice
+        ));
+    }
+
+    let reused = commit(
         &db,
         &request(
-            DerivedGraph::new(vec![entity(0x45, "brain:Person", "Alyss")], vec![], vec![]).unwrap(),
+            DerivedGraph::new(vec![entity(0x48, "brain:Person", "Acme")], vec![], vec![]).unwrap(),
             1,
         ),
         12,
-    );
-    assert!(matches!(
-        refused,
-        Err(SpaceDerivationError::Entity(EntityOpError::Merged { id, into }))
-            if id == alyss && into == alice
-    ));
+    )
+    .unwrap();
+    assert_eq!(reused.entities(), &[applied.entities()[1]]);
+
+    seed_memory(&db, memory(3), Some(SUBJECT));
+    let followed = commit(
+        &db,
+        &extraction(
+            memory(3),
+            DerivedGraph::new(vec![entity(0x49, "brain:Person", "Alyss")], vec![], vec![]).unwrap(),
+        ),
+        13,
+    )
+    .unwrap();
+    assert_eq!(followed.entities(), &[alison]);
+    let rtxn = db.read_txn().unwrap();
+    for (id, into) in [(alyss, alice), (alice, alison)] {
+        assert_eq!(
+            entity_identity_get(&rtxn, id)
+                .unwrap()
+                .unwrap()
+                .merged_into(),
+            Some(into)
+        );
+    }
 }
 
 /// A merge that ends at a deleted entity leaves that entity out of the

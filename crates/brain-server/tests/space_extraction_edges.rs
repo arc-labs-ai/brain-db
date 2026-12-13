@@ -26,7 +26,7 @@ use brain_protocol::{
     EvidenceRefWire, Frame, GraphFetchRequest, StageKind, StatementListRequest, StatementView,
 };
 use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
-use redb::ReadableTableMetadata;
+use redb::{ReadableTable, ReadableTableMetadata};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -779,38 +779,79 @@ async fn transaction_members_extract_after_commit_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subjectless_encode_derives_no_entities_and_drains() {
+async fn subjectless_delegated_encode_is_refused_and_named_sentinel_drains() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let sentinel = {
+        let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
+        let mut svc = Client::connect(&server).await;
+        svc.create_space(TARGET).await;
+        let (_, response) = svc
+            .call(RequestBody::Encode(EncodeRequest {
+                speaker: None,
+                text: "U. Nobody met V. Anyone on 2024-07-01.".into(),
+                session_id: 0,
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: act_as_subject(TARGET, ""),
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            }))
+            .await;
+        let ResponseBody::Error(error) = response else {
+            panic!("expected delegated ENCODE refusal, got {response:?}");
+        };
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument);
+        let details = error
+            .details
+            .expect("ENCODE refusal has structured details");
+        assert_eq!(details.field.as_deref(), Some("act_as.subject"));
+
+        let sentinel = svc
+            .encode(TARGET, "W. Sentinel arrived on 2024-07-02.")
+            .await;
+        drop(svc);
+        server.stop().await;
+        sentinel
+    };
+
+    let (identity, records) = active_records(data_dir.path(), TARGET);
+    {
+        let db = brain_metadata::MetadataDb::open(&records).expect("open generation records");
+        let txn = db.read_txn().expect("read generation records");
+        let memories = txn
+            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+            .expect("open memories");
+        assert_eq!(
+            memories.len().expect("count memory rows"),
+            1,
+            "the named sentinel is the only stored memory"
+        );
+        assert!(memories
+            .get(memory_bytes(sentinel))
+            .expect("read sentinel row")
+            .is_some());
+    }
+    assert_eq!(queued(&records), 1, "only the named sentinel is queued");
+
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = Client::connect(&server).await;
-    svc.create_space(TARGET).await;
-    let subjectless = svc
-        .encode_as(
-            TARGET,
-            act_as_subject(TARGET, ""),
-            "U. Nobody met V. Anyone on 2024-07-01.",
-            None,
-        )
-        .await
-        .memory_id;
-    // Queue order is memory order, so the sentinel settles after it.
-    svc.encode(TARGET, "W. Sentinel arrived on 2024-07-02.")
-        .await;
     let listed = svc.wait_for_names(TARGET, &["W. Sentinel"]).await;
     assert_eq!(
         names(&listed),
         BTreeSet::from(["W. Sentinel"]),
-        "a write with no subject names no entity"
+        "only the named sentinel contributes an entity"
     );
     drop(svc);
     server.stop().await;
 
-    let (identity, records) = active_records(data_dir.path(), TARGET);
-    assert_eq!(queued(&records), 0, "the subjectless row still drains");
-    let settled = receipt(&records, identity, subjectless).expect("the subjectless memory settles");
-    assert_eq!(settled.counts().entities, 0);
-    assert_eq!(settled.counts().mentions, 0);
-    assert_eq!(settled.counts().relations, 0);
+    assert_eq!(queued(&records), 0, "the sentinel drains");
+    let settled = receipt(&records, identity, sentinel).expect("the sentinel settles");
+    assert!(!settled.is_stale(), "the sentinel extraction is applied");
+    assert_eq!(
+        wal_extractions(data_dir.path()),
+        BTreeMap::from([(sentinel, 1)]),
+        "only the named sentinel reaches extraction settlement"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

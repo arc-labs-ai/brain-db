@@ -1,6 +1,6 @@
 use super::*;
 use crate::entity::duplicates::merge_proposals_of;
-use crate::entity::ops::{entity_identity_get, entity_lookup_by_alias};
+use crate::entity::ops::{entity_get, entity_identity_get, entity_resolve_alias_all_types};
 use crate::statement::statement_get;
 
 const LATER: u64 = AT + 1_000;
@@ -314,7 +314,7 @@ fn retraction_tombstones_matching_current_claims_at_or_below_the_memory_tier() {
 }
 
 #[test]
-fn attach_records_the_spelling_on_a_live_target_and_falls_back_to_the_tag() {
+fn an_unproven_fuzzy_attach_keeps_the_surface_distinct() {
     let (_dir, db, first) = fixture();
     seed_memory(&db, memory(2), Some(SUBJECT));
     let seeded = commit(
@@ -368,24 +368,53 @@ fn attach_records_the_spelling_on_a_live_target_and_falls_back_to_the_tag() {
         11,
     )
     .unwrap();
-    // A live target of the same type takes the spelling; a missing target,
-    // one of another type and the untyped type each resolve by tag.
-    assert_eq!(
-        applied.entities(),
-        &[priya, eid(0x44), eid(0x45), eid(0x46)]
-    );
-    let rtxn = db.read_txn().unwrap();
-    assert!(entity_identity_get(&rtxn, eid(0x43)).unwrap().is_none());
-    let person = entity_identity_get(&rtxn, priya)
-        .unwrap()
-        .unwrap()
-        .entity_type();
-    assert_eq!(
-        entity_lookup_by_alias(&rtxn, &keys(), scope(), person, "priya").unwrap(),
-        vec![priya]
-    );
+    let distinct_ids = [eid(0x43), eid(0x44), eid(0x45), eid(0x46)];
+    assert_eq!(applied.entities(), &distinct_ids);
+    {
+        let rtxn = db.read_txn().unwrap();
+        let keys = keys();
+        let spellings = ["Priya", "Ravi", "Sprocket Labs", "Sprock"];
+        for (id, spelling) in distinct_ids.into_iter().zip(spellings) {
+            let stored = entity_get(&rtxn, &keys, id).unwrap().unwrap();
+            assert_eq!(stored.canonical_name.as_deref(), Some(spelling));
+            assert!(
+                entity_resolve_alias_all_types(&rtxn, &keys, scope(), spelling)
+                    .unwrap()
+                    .is_empty(),
+                "unexpected alias index entry for {spelling}"
+            );
+        }
+        for id in [priya, sprocket] {
+            let original = entity_get(&rtxn, &keys, id).unwrap().unwrap();
+            assert!(original.aliases.is_empty(), "{original:?}");
+        }
+    }
+    for id in [priya, sprocket] {
+        let (_, edges, mention_count, last_seen) = mention_aggregates(&db, id);
+        assert_eq!((edges, mention_count, last_seen), (1, 1, AT));
+    }
+
+    let exact_memory = memory(3);
+    let exact_at = LATER + 1;
+    seed_memory(&db, exact_memory, Some(SUBJECT));
+    let exact = commit(
+        &db,
+        &extraction_at(
+            exact_memory,
+            exact_at,
+            DerivedGraph::new(
+                vec![entity(0x47, "brain:Person", "Priya Nair")],
+                vec![],
+                vec![],
+            )
+            .unwrap(),
+        ),
+        12,
+    )
+    .unwrap();
+    assert_eq!(exact.entities(), &[priya]);
     let (_, edges, mention_count, last_seen) = mention_aggregates(&db, priya);
-    assert_eq!((edges, mention_count, last_seen), (2, 2, LATER));
+    assert_eq!((edges, mention_count, last_seen), (2, 2, exact_at));
 }
 
 #[test]

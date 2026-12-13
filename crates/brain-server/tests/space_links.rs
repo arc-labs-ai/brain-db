@@ -2,12 +2,12 @@
 //!
 //! An ENCODE into a created space queues its memory for links in the
 //! space's generation. The link worker settles each queued memory's two
-//! stages, AutoEdge (`SimilarTo` to memories of the same subject whose
-//! vectors are close) and TemporalEdge (`FollowedBy` from the same subject's
+//! stages, AutoEdges (`SimilarTo` to memories of the same subject whose
+//! vectors are close) and TemporalEdges (`FollowedBy` from the same subject's
 //! previous memory of the session, when it is on the same topic), commits
-//! them as one record per batch, and announces one `StageCompleted` per
-//! stage and memory to the space's subscribers. Edges never cross a space,
-//! a namespace or a subject.
+//! them as one record per batch, and delivers one lifecycle completion with
+//! its edge count per stage and memory to the space's subscribers. Edges
+//! never cross a space, a namespace or a subject.
 //!
 //! Every server here embeds on a keyword fixture: texts that share a keyword
 //! embed to the same unit vector, and texts that do not are orthogonal.
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::EdgeKind;
-use brain_protocol::{StageKind, StageOutcome};
+use brain_protocol::{LifecycleStage, StageKind};
 
 use brain_server::config;
 
@@ -29,7 +29,7 @@ mod support_harness;
 
 use support_derived::{
     active_records, all_memory_edges, edges_from, embed_queue_len, extraction_queue_len,
-    link_queue_len, memory_bytes, only_event, open_copy, Client, Space, StageEvent, Subscription,
+    link_queue_len, memory_bytes, only_event, open_copy, Client, Space, Subscription,
     POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{
@@ -59,24 +59,6 @@ const WIRE_SIMILAR_TO: u8 = 7;
 
 fn keyword_dispatcher() -> Arc<KeywordDispatcher> {
     KeywordDispatcher::new(KEYWORDS, MODEL)
-}
-
-fn edges_written(event: &StageEvent) -> u32 {
-    event
-        .edges_written
-        .expect("a link-stage event reports the edges it wrote")
-}
-
-/// Every link-stage event reports `Ok` exactly when it wrote an edge.
-fn assert_outcomes_match_counts(events: &[StageEvent]) {
-    for event in events {
-        let expected = if edges_written(event) > 0 {
-            StageOutcome::Ok
-        } else {
-            StageOutcome::Empty
-        };
-        assert_eq!(event.outcome, expected, "{event:?}");
-    }
 }
 
 /// The memory-to-memory edges of `space`'s GRAPH_FETCH page: `(from, kind,
@@ -126,30 +108,25 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     let target_memories = [a, b, c, d];
 
     let events = target_events.link_events(&target_memories).await;
-    assert_outcomes_match_counts(&events);
     assert!(
         events.iter().all(|e| target_memories.contains(&e.memory)),
         "the target's subscribers hear only the target's memories: {events:?}"
     );
-    let auto = |m| only_event(&events, m, StageKind::AutoEdge);
-    let temporal = |m| only_event(&events, m, StageKind::TemporalEdge);
+    let auto = |m| only_event(&events, m, LifecycleStage::AutoEdges).count;
+    let temporal = |m| only_event(&events, m, LifecycleStage::TemporalEdges).count;
     // A and B find each other in whichever of them is linked second, or both
     // at once when they share a batch.
-    let pair = (edges_written(&auto(a)), edges_written(&auto(b)));
+    let pair = (auto(a), auto(b));
     assert!(
         matches!(pair, (0, 1) | (1, 0) | (1, 1)),
         "{pair:?} {events:?}"
     );
-    assert_eq!(edges_written(&temporal(a)), 0, "A has no predecessor");
-    assert_eq!(edges_written(&temporal(b)), 1, "A precedes B on one topic");
-    assert_eq!(edges_written(&auto(c)), 0, "nothing else is about lunch");
+    assert_eq!(temporal(a), 0, "A has no predecessor");
+    assert_eq!(temporal(b), 1, "A precedes B on one topic");
+    assert_eq!(auto(c), 0, "nothing else is about lunch");
+    assert_eq!(temporal(c), 0, "B precedes C on another topic");
     assert_eq!(
-        edges_written(&temporal(c)),
-        0,
-        "B precedes C on another topic"
-    );
-    assert_eq!(
-        (edges_written(&auto(d)), edges_written(&temporal(d))),
+        (auto(d), temporal(d)),
         (0, 0),
         "another subject's memories are never linked to the first subject's"
     );
@@ -165,8 +142,8 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     );
     assert_eq!(
         (
-            edges_written(&only_event(&sibling, e, StageKind::AutoEdge)),
-            edges_written(&only_event(&sibling, e, StageKind::TemporalEdge))
+            only_event(&sibling, e, LifecycleStage::AutoEdges).count,
+            only_event(&sibling, e, LifecycleStage::TemporalEdges).count
         ),
         (0, 0),
         "a sibling's memory finds no similar memory or predecessor in the target"
@@ -260,17 +237,20 @@ async fn a_disabled_link_stage_settles_empty() {
     let b = svc.encode(TARGET, SUBJECT, INVOICE_AGAIN).await.memory_id;
 
     let seen = events.link_events(&[a, b]).await;
-    assert_outcomes_match_counts(&seen);
     for memory in [a, b] {
-        let auto = only_event(&seen, memory, StageKind::AutoEdge);
         assert_eq!(
-            (auto.outcome, edges_written(&auto)),
-            (StageOutcome::Empty, 0),
-            "a disabled stage settles Empty"
+            only_event(&seen, memory, LifecycleStage::AutoEdges).count,
+            0,
+            "a disabled stage completes without writing edges"
         );
     }
     assert_eq!(
-        edges_written(&only_event(&seen, b, StageKind::TemporalEdge)),
+        only_event(&seen, a, LifecycleStage::TemporalEdges).count,
+        0,
+        "A has no predecessor"
+    );
+    assert_eq!(
+        only_event(&seen, b, LifecycleStage::TemporalEdges).count,
         1,
         "the enabled stage still links"
     );
@@ -365,10 +345,10 @@ async fn derived_writes_sharing_one_background_seat_lose_no_work() {
         memories.push(svc.encode(TARGET, SUBJECT, &text).await.memory_id);
     }
     let seen = events.link_events(&memories).await;
-    assert_outcomes_match_counts(&seen);
+    assert_eq!(seen.len(), 2 * memories.len(), "{seen:?}");
     for memory in &memories {
-        only_event(&seen, *memory, StageKind::AutoEdge);
-        only_event(&seen, *memory, StageKind::TemporalEdge);
+        only_event(&seen, *memory, LifecycleStage::AutoEdges);
+        only_event(&seen, *memory, LifecycleStage::TemporalEdges);
     }
 
     let records = active_records(data_dir.path(), TARGET, Some(scratch.path())).1;

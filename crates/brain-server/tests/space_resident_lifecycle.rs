@@ -1908,6 +1908,146 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
             }
         }
     }
+    assert_symbolic_speaker_recall(&fixture, &fixture.publish(6));
+}
+
+fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
+    let identity = published.paths.identity();
+    let author = "!!!";
+    let text = "orchard";
+    let authored = recall_id(1);
+    seed_recall_documents(fixture, published, 1..=2, text);
+
+    {
+        let db = fixture.pin(published).open_clean(cache()).unwrap();
+        let txn = db.write_txn().unwrap();
+        let keys = recall_keys(None).unwrap();
+        let scope = brain_metadata::RowScope::new(authored.namespace(), identity.space());
+        let sealed = brain_metadata::recovery::memory::seal_encode_speaker(
+            Some(&keys),
+            scope,
+            authored,
+            None,
+            Some(author),
+        )
+        .unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            let id = authored.to_be_bytes();
+            let row = memories.get(id).unwrap().unwrap().value();
+            memories
+                .insert(id, row.with_sealed_speaker(sealed))
+                .unwrap();
+        }
+        let indexing = brain_metadata::LexicalIndexing::new(&ProcessLexicalAnalyzer, &keys);
+        for _ in 0..2 {
+            indexing
+                .file(
+                    &txn,
+                    LOCAL_NAMESPACE,
+                    identity.space(),
+                    authored,
+                    text,
+                    Some(author),
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let query = RecallFixtureQuery::lexical(author);
+    let assert_match = |result: ExactRecallOutput, id| {
+        let mut hits = result.into_parts().0;
+        assert_eq!(hits.len(), 1);
+        let mut hit = hits.pop().unwrap();
+        assert_eq!(hit.take_speaker().as_deref(), Some(author));
+        let (row, hit_text, rank, _) = hit.into_parts();
+        assert_eq!(row.memory_id(), id);
+        assert_eq!(hit_text, text);
+        assert_recall_contributions(&rank, &[(Retriever::Lexical, 1, 1.0)]);
+    };
+    {
+        let resident = fixture.open(published);
+        let write = resident.try_write(identity).unwrap();
+        let result = query
+            .execute(
+                write.resident(),
+                &query.plan(identity),
+                |_| true,
+                recall_keys,
+            )
+            .unwrap();
+        assert_match(result, authored);
+        drop(write);
+        assert!(resident.begin_close().try_close().is_ok());
+    }
+    {
+        let db = fixture.pin(published).open_clean(cache()).unwrap();
+        let txn = db.write_txn().unwrap();
+        assert_eq!(
+            brain_metadata::remove_lexical_postings(&txn, authored).unwrap(),
+            2
+        );
+        assert_eq!(
+            brain_metadata::remove_lexical_postings(&txn, authored).unwrap(),
+            0
+        );
+        txn.commit().unwrap();
+    }
+
+    let resident = fixture.open(published);
+    let write = resident.try_write(identity).unwrap();
+    let no_keys = |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
+        panic!("speaker recall without durable speaker postings must not acquire keys")
+    };
+    let empty = query
+        .execute(write.resident(), &query.plan(identity), |_| true, no_keys)
+        .unwrap();
+    assert!(empty.into_parts().0.is_empty());
+
+    let query = RecallFixtureQuery {
+        overlay: true,
+        ..query
+    };
+    let plan = query.plan(identity);
+    let pending = recall_id(3);
+    for (speaker, forgotten, matches) in [
+        (author, false, true),
+        ("other", false, false),
+        (author, true, false),
+    ] {
+        let mut row = resident_memory_row(published, pending, 20);
+        row.text_size = text.len().try_into().unwrap();
+        let mut inputs = query.inputs();
+        inputs
+            .overlay_encode(
+                row,
+                text.into(),
+                recall_unit_vector(),
+                Vec::new(),
+                Some(speaker.into()),
+            )
+            .unwrap();
+        if forgotten {
+            inputs.overlay_tombstone(pending).unwrap();
+        }
+        let result = write
+            .resident()
+            .execute_exact_recall(
+                &plan,
+                QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                inputs,
+                |_| true,
+                no_keys,
+                true,
+            )
+            .unwrap();
+        if matches {
+            assert_match(result, pending);
+        } else {
+            assert!(result.into_parts().0.is_empty());
+        }
+    }
 }
 
 fn seed_recall_documents(

@@ -487,6 +487,17 @@ pub fn read_events(
     Ok(EventPage { missed, items })
 }
 
+/// A token is outstanding while it is queued or running for this write.
+pub fn has_outstanding_obligation(
+    txn: &WriteTransaction,
+    write: WriteKey,
+    obligation: Obligation,
+) -> Result<bool, SettlementError> {
+    let obligations = txn.open_table(OBLIGATIONS)?;
+    let outstanding = obligations.get(obligation.key(write.key()))?.is_some();
+    Ok(outstanding)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum WorkState {
     Queued,

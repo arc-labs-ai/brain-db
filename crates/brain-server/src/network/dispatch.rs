@@ -1932,12 +1932,6 @@ mod tests {
         use brain_protocol::ops::subscribe::{SubscribeRequest, SubscriptionFilter};
 
         let topology = test_topology();
-        let mut state = ConnState::new(true);
-        state.phase = ConnPhase::Established {
-            bound_shard: 0,
-            scope: test_scope(),
-        };
-
         let subscribe = SubscribeRequest {
             filter: SubscriptionFilter {
                 session_filter: None,
@@ -1959,21 +1953,37 @@ mod tests {
             grant: 0,
         });
 
-        for (request, expected) in [
-            (RequestBody::Subscribe(subscribe), 0x004D),
+        for (case, permissions, subscribe, expected) in [
             (
-                RequestBody::Subscribe(denied),
-                ErrorCodeWire::from(ErrorCode::ActAsDenied) as u16,
+                "nil scope with RECALL",
+                bits::RECALL,
+                subscribe.clone(),
+                ErrorCodeWire::SpaceRequired,
             ),
+            (
+                "nil scope without RECALL",
+                0,
+                subscribe,
+                ErrorCodeWire::PermissionDenied,
+            ),
+            ("ungranted selector", 0, denied, ErrorCodeWire::ActAsDenied),
         ] {
-            let opcode = request.opcode();
-            let frame = operation_frame(opcode.as_u16(), 5, &request);
-            // Only Subscribe and CancelSubscribe can change the registry.
-            let Action::Inline(response) = dispatch_frame(frame, &mut state, &topology) else {
-                panic!("{opcode:?} should return an inline refusal");
+            let mut state = ConnState::new(true);
+            state.phase = ConnPhase::Established {
+                bound_shard: 0,
+                scope: RequestScope {
+                    permissions,
+                    ..test_scope()
+                },
             };
-            assert_eq!(response.header.stream_id_u32(), 5);
-            assert_eq!(error_code_of(&response), expected, "{opcode:?}");
+            let request = RequestBody::Subscribe(subscribe);
+            let frame = operation_frame(request.opcode().as_u16(), 5, &request);
+            let Action::Inline(response) = dispatch_frame(frame, &mut state, &topology) else {
+                panic!("{case}: expected an inline refusal without starting a subscription");
+            };
+            assert_eq!(response.header.stream_id_u32(), 5, "{case}");
+            assert_eq!(response.header.flags_u8() & FLAG_EOS, FLAG_EOS, "{case}");
+            assert_eq!(error_code_of(&response), expected as u16, "{case}");
         }
     }
 

@@ -16,8 +16,8 @@ use brain_metadata::{
     DerivedRetraction, DerivedStatement, QualifiedName,
 };
 use brain_ops::index::text_indexer::{
-    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalChange,
-    LexicalUpdates, ShardLexicalDirs, StatementTextDispatcher,
+    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalUpdates,
+    ShardLexicalDirs, StatementTextDispatcher,
 };
 use brain_protocol::RetrieverNameWire;
 use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPortError};
@@ -130,6 +130,15 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             fixture.stores.catalog().clone(),
         ));
         let (dispatcher, documents) = StatementTextDispatcher::channel(16);
+        let (shutdown, stopping) = flume::bounded(1);
+        let (_control, controls) = flume::bounded(1);
+        let indexer = spawn_statement_text_indexer_local(
+            Arc::clone(&indexes),
+            documents,
+            CommitPolicy::new(1, Duration::from_secs(60)),
+            stopping,
+            controls,
+        );
         let lexical = LexicalUpdates::new(None, Some(Arc::new(dispatcher)));
         let (wal, drain) = channel_wal_sink();
         let owner = Arc::new(
@@ -140,7 +149,7 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
                 RedbCommittedWatermark::new(),
             )
             .unwrap()
-            .with_lexical_updates(lexical.clone()),
+            .with_lexical_updates(lexical),
         );
         encode(&fixture, &owner, &drain, 1, 1).await;
         encode(&fixture, &owner, &drain, 2, 2).await;
@@ -181,15 +190,6 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             .try_into()
             .expect("one statement document");
         assert_eq!(document.id, claim);
-        lexical
-            .publish(
-                LexicalChange::StatementIndexed {
-                    namespace: fixture.namespace,
-                    document,
-                },
-                None,
-            )
-            .await;
 
         let retracting = DerivedGraph::new(vec![person("Priya Nair")], Vec::new(), Vec::new())
             .unwrap()
@@ -212,17 +212,6 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             panic!("the retracting member commits");
         };
         assert_eq!(retracted.counts().retracted, 1);
-        let (shutdown, stopping) = flume::bounded(1);
-        let (_control, controls) = flume::bounded(1);
-        let indexer = spawn_statement_text_indexer_local(
-            Arc::clone(&indexes),
-            documents,
-            CommitPolicy::new(16, Duration::from_secs(60)),
-            stopping,
-            controls,
-        );
-        shutdown.send(()).unwrap();
-        indexer.await;
 
         let retriever = Arc::new(TantivyLexicalRetriever::new(indexes));
         let postings = retriever
@@ -243,6 +232,8 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             "retraction retains the statement posting"
         );
         assert_eq!(postings[0].id, RankedItemId::Statement(claim));
+        shutdown.send(()).unwrap();
+        indexer.await;
 
         let key = SlotKey::new(fixture.namespace, space).unwrap();
         let read = owner.published(key, None).await.unwrap().read().unwrap();

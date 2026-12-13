@@ -1593,22 +1593,26 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
 }
 
 fn seed_test_namespace(data_dir: &std::path::Path) {
+    seed_namespaces(data_dir, &["test"]);
+}
+
+fn seed_namespaces(data_dir: &std::path::Path, names: &[&str]) {
     let shard_root = data_dir.join("0");
     brain_storage::ensure_dirs(&shard_root).expect("create isolated shard directories");
     let db = brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
         .expect("open isolated namespace registry");
-    let namespace = {
-        let wtxn = db.write_txn().expect("begin namespace seed");
-        let namespace = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "test", 0)
-            .expect("intern test namespace");
-        wtxn.commit().expect("commit namespace seed");
-        namespace
-    };
-    brain_storage::NamespaceCatalog::reconcile(
-        &shard_root,
-        &[(namespace.raw(), "test".to_owned())],
-    )
-    .expect("publish namespace storage address");
+    let wtxn = db.write_txn().expect("begin namespace seed");
+    let namespaces: Vec<_> = names
+        .iter()
+        .map(|&name| {
+            let namespace = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0)
+                .expect("intern fixture namespace");
+            (namespace.raw(), name.to_owned())
+        })
+        .collect();
+    wtxn.commit().expect("commit namespace seed");
+    brain_storage::NamespaceCatalog::reconcile(&shard_root, &namespaces)
+        .expect("publish namespace storage addresses");
 }
 
 fn generation_records_paths(
@@ -2176,8 +2180,16 @@ async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> Res
 #[test]
 fn native_generation_custody_restart() {
     let root = tempfile::tempdir().expect("isolated custody fixture root");
-    let output =
-        std::process::Command::new(std::env::current_exe().expect("integration test executable"))
+    let executable = std::env::current_exe().expect("integration test executable");
+    for (case, cause) in [
+        (
+            "missing",
+            Some("existing generation custody state is missing"),
+        ),
+        ("malformed", Some("is malformed")),
+        ("healthy", None),
+    ] {
+        let output = std::process::Command::new(&executable)
             .args([
                 "--exact",
                 "generation_custody_restart_fixture",
@@ -2185,25 +2197,43 @@ fn native_generation_custody_restart() {
                 "--nocapture",
             ])
             .env("BRAIN_TEST_GENERATION_CUSTODY_ROOT", root.path())
+            .env("BRAIN_TEST_GENERATION_CUSTODY_CASE", case)
             .output()
             .expect("run isolated custody restart fixture");
-    assert!(
-        output.status.success(),
-        "custody fixture exited with {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let events = String::from_utf8(output.stdout).expect("UTF-8 startup events");
-    assert!(
-        events.contains("shard ready"),
-        "restarted shard readiness was not captured"
-    );
-    for fault in [
-        "keystore.unopenable",
-        "not readable by this build",
-        "capability degraded",
-    ] {
-        assert!(!events.contains(fault), "healthy restart emitted {fault}");
+        assert!(
+            output.status.success(),
+            "{case} custody fixture exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = String::from_utf8(output.stdout).expect("UTF-8 startup events");
+        assert!(
+            events.contains("shard ready"),
+            "{case} restarted shard readiness was not captured"
+        );
+        if let Some(cause) = cause {
+            let faults: Vec<_> = events
+                .lines()
+                .filter(|line| line.contains("namespace generation custody recovery failed"))
+                .collect();
+            assert_eq!(faults.len(), 1, "{case}: {events}");
+            let fault = faults[0];
+            assert!(fault.contains("keystore.unopenable"), "{fault}");
+            assert!(fault.contains("spaces.keystore"), "{fault}");
+            assert!(fault.contains(cause), "{fault}");
+            assert!(
+                !events.contains("space records recovery failed"),
+                "{events}"
+            );
+        } else {
+            for fault in [
+                "keystore.unopenable",
+                "not readable by this build",
+                "capability degraded",
+            ] {
+                assert!(!events.contains(fault), "healthy restart emitted {fault}");
+            }
+        }
     }
 }
 
@@ -2213,28 +2243,37 @@ async fn generation_custody_restart_fixture() {
     let root = std::path::PathBuf::from(
         std::env::var_os("BRAIN_TEST_GENERATION_CUSTODY_ROOT").expect("owned custody fixture root"),
     );
+    let case = std::env::var("BRAIN_TEST_GENERATION_CUSTODY_CASE").expect("custody fixture case");
+    let dir = tempfile::tempdir_in(&root).expect("isolated custody case directory");
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        for fault in [
-            GenerationCustodyFault::Missing,
-            GenerationCustodyFault::Malformed,
-        ] {
-            let dir = tempfile::tempdir_in(&root).expect("isolated custody fault directory");
-            assert_generation_custody_refusal(dir.path(), fault).await;
+        match case.as_str() {
+            "missing" => {
+                assert_generation_custody_refusal(dir.path(), GenerationCustodyFault::Missing)
+                    .await;
+            }
+            "malformed" => {
+                assert_generation_custody_refusal(dir.path(), GenerationCustodyFault::Malformed)
+                    .await;
+            }
+            "healthy" => assert_healthy_custody_restart(dir.path()).await,
+            _ => panic!("unknown custody fixture case {case}"),
         }
-        let dir = tempfile::tempdir_in(&root).expect("isolated healthy custody directory");
-        assert_healthy_custody_restart(dir.path()).await;
     })
     .await
     .expect("native custody fixture deadline");
 }
 
-async fn connect_custody_scope(server: &support_harness::Server, space: [u8; 16]) -> TcpStream {
+async fn connect_custody_scope(
+    server: &support_harness::Server,
+    namespace: &str,
+    space: [u8; 16],
+) -> TcpStream {
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect custody scope");
     handshake_as(
         &mut client,
-        &server.mint("test", space, brain_metadata::api_keys::bits::FULL),
+        &server.mint(namespace, space, brain_metadata::api_keys::bits::FULL),
     )
     .await;
     client
@@ -2250,6 +2289,14 @@ async fn assert_custody_memory(client: &mut TcpStream, stream_id: u32, id: u128,
     }
 }
 
+fn capture_custody_startup_events() {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init()
+        .expect("capture startup events in the fixture process");
+}
+
 async fn assert_healthy_custody_restart(root: &std::path::Path) {
     let scopes = [
         ([0x71; 16], "cedar grows on the northern slope"),
@@ -2258,7 +2305,7 @@ async fn assert_healthy_custody_restart(root: &std::path::Path) {
     let server = start_with_real_keystore(root).await;
     let mut ids = Vec::with_capacity(scopes.len());
     for (space, text) in scopes {
-        let mut client = connect_custody_scope(&server, space).await;
+        let mut client = connect_custody_scope(&server, "test", space).await;
         create_space(&mut client, 1).await;
         let id = encode(&mut client, 3, text).await;
         assert_custody_memory(&mut client, 5, id, text).await;
@@ -2271,14 +2318,10 @@ async fn assert_healthy_custody_restart(root: &std::path::Path) {
         .collect();
     assert_ne!(identities[0], identities[1]);
 
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .try_init()
-        .expect("capture startup events in the fixture process");
+    capture_custody_startup_events();
     let server = start_with_real_keystore(root).await;
     for ((space, text), id) in scopes.into_iter().zip(ids) {
-        let mut client = connect_custody_scope(&server, space).await;
+        let mut client = connect_custody_scope(&server, "test", space).await;
         assert_custody_memory(&mut client, 1, id, text).await;
     }
     server.stop().await;
@@ -2296,12 +2339,21 @@ enum GenerationCustodyFault {
 async fn assert_generation_custody_refusal(root: &std::path::Path, fault: GenerationCustodyFault) {
     use std::os::unix::fs::MetadataExt;
 
-    seed_test_namespace(root);
+    support_harness::install_multi_namespace_bounds();
+    seed_namespaces(root, &["test", "healthy"]);
     let original = [0x73; 16];
     let sibling = [0x74; 16];
+    let healthy = [0x75; 16];
+    let other_active = [0x76; 16];
+    let text = "the orchard blooms in early spring";
     let server = start_with_real_keystore(root).await;
-    let mut client = connect_custody_scope(&server, original).await;
+    for space in [original, other_active] {
+        let mut client = connect_custody_scope(&server, "test", space).await;
+        create_space(&mut client, 1).await;
+    }
+    let mut client = connect_custody_scope(&server, "healthy", healthy).await;
     create_space(&mut client, 1).await;
+    let healthy_memory = encode(&mut client, 3, text).await;
     drop(client);
     server.stop().await;
 
@@ -2321,8 +2373,9 @@ async fn assert_generation_custody_refusal(root: &std::path::Path, fault: Genera
         }
     };
 
+    capture_custody_startup_events();
     let server = start_with_real_keystore(root).await;
-    let mut client = connect_custody_scope(&server, original).await;
+    let mut client = connect_custody_scope(&server, "test", original).await;
     assert_custody_storage_refusal(
         round_trip(
             &mut client,
@@ -2336,7 +2389,7 @@ async fn assert_generation_custody_refusal(root: &std::path::Path, fault: Genera
         fault,
     );
     drop(client);
-    let mut client = connect_custody_scope(&server, sibling).await;
+    let mut client = connect_custody_scope(&server, "test", sibling).await;
     assert_custody_storage_refusal(
         round_trip(
             &mut client,
@@ -2350,6 +2403,9 @@ async fn assert_generation_custody_refusal(root: &std::path::Path, fault: Genera
         fault,
     );
     drop(client);
+    let mut client = connect_custody_scope(&server, "healthy", healthy).await;
+    assert_custody_memory(&mut client, 1, healthy_memory, text).await;
+    drop(client);
     server.stop().await;
 
     let after = std::fs::symlink_metadata(&custody);
@@ -2361,6 +2417,7 @@ async fn assert_generation_custody_refusal(root: &std::path::Path, fault: Genera
         assert_eq!(after.ctime(), before.ctime());
         assert_eq!(after.ctime_nsec(), before.ctime_nsec());
         assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(std::fs::read(&custody).unwrap(), [0_u8]);
     } else {
         assert_eq!(after.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }

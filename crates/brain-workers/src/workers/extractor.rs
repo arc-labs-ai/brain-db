@@ -1275,8 +1275,8 @@ async fn run_space_phase(
     report
 }
 
-/// Drain one space's due queue rows within `remaining`, returning how many
-/// rows it took from the cycle budget.
+/// Drain one space's stale and due active queue rows within `remaining`,
+/// returning how many rows it took from the cycle budget.
 #[allow(clippy::too_many_arguments)]
 async fn drain_space(
     worker: &ExtractorWorker,
@@ -1311,6 +1311,32 @@ async fn drain_space(
         .load(target, scan)
         .await
         .map_err(|error| SpaceDrainFailure { used: 0, error })?;
+    let stop = || ctx.is_shutdown() || deadline.expired();
+    let batch_size = micro_batch.clamp(1, MAX_DERIVATIONS_PER_RECORD);
+    let mut used = 0;
+    let mut seen = HashSet::new();
+    let stale: Vec<_> = tracked_inputs
+        .iter()
+        .chain(&inputs)
+        .filter(|input| input.is_stale())
+        .map(SpaceDerivationInput::memory_id)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    for chunk in stale.chunks(batch_size) {
+        let ids = &chunk[..chunk.len().min(remaining - used)];
+        if ids.is_empty() {
+            break;
+        }
+        if stop() {
+            report.deferred += ids.len();
+            return Ok(used);
+        }
+        used += ids.len();
+        commit_stale_batch(worker, ctx, port, target, ids, report)
+            .await
+            .map_err(|error| SpaceDrainFailure { used, error })?;
+    }
+
     let scan_time = now();
     let mut tracked = Vec::new();
     let mut untracked = Vec::new();
@@ -1321,6 +1347,7 @@ async fn drain_space(
             .chain(&inputs)
             .map(SpaceDerivationInput::memory_id)
             .collect();
+        seen.reserve(found.len().saturating_sub(seen.len()));
         for id in ids {
             if !found.contains(&id) {
                 retries.remove(target, id);
@@ -1334,7 +1361,6 @@ async fn drain_space(
                     ));
             }
         }
-        let mut seen = HashSet::with_capacity(found.len());
         let classifier_progress = worker.space_classifier_progress.lock();
         for input in tracked_inputs.iter().chain(&inputs) {
             if !seen.insert(input.memory_id()) {
@@ -1360,11 +1386,9 @@ async fn drain_space(
             .forget_space(target.namespace(), target.space());
         return Ok(0);
     }
-    let stop = || ctx.is_shutdown() || deadline.expired();
     tracked.extend(untracked);
-    let mut used = 0;
     let mut vocabulary = None;
-    for chunk in tracked.chunks(micro_batch.clamp(1, MAX_DERIVATIONS_PER_RECORD)) {
+    for chunk in tracked.chunks(batch_size) {
         if used == remaining {
             break;
         }
@@ -1753,6 +1777,37 @@ type SpaceSettle<'a> = (
     &'a SpaceDerivationInput,
     brain_metadata::DerivationSettlement,
 );
+
+async fn commit_stale_batch(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    port: &dyn SpaceDerivationPort,
+    target: SpaceDerivationTarget,
+    ids: &[MemoryId],
+    report: &mut SpacePhaseReport,
+) -> Result<(), SpaceDerivationPortError> {
+    report.batches += 1;
+    let outcomes = port.commit_stale(target, ids.to_vec()).await?;
+    report.deferred += ids.len().saturating_sub(outcomes.len());
+    for (&id, outcome) in ids.iter().zip(outcomes) {
+        match outcome {
+            DerivationMemberOutcome::Committed(committed) => {
+                settle_committed(worker, ctx, target, id, None, committed, report).await;
+            }
+            DerivationMemberOutcome::Refused(reason) => {
+                report.deferred += 1;
+                warn!(
+                    target: "brain_workers::extractor",
+                    memory_id = %format_args!("{:032x}", u128::from(id)),
+                    space = %target.space().0,
+                    %reason,
+                    "stale extraction settlement refused",
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Commit up to [`MAX_DERIVATIONS_PER_RECORD`] settlements of
 /// one space as one batch.
@@ -16427,6 +16482,14 @@ define kind audit_entry {
                     }
                     Ok(outcomes)
                 })
+            }
+
+            fn commit_stale(
+                &self,
+                _: SpaceDerivationTarget,
+                _: Vec<MemoryId>,
+            ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+                unreachable!("fake queue contains only active memories")
             }
         }
 

@@ -47,6 +47,7 @@ pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], Forw
 // One length per indexed memory and one token total per generation.
 const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
 const TOKEN_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_token_total");
+const SPEAKER_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_speaker_total");
 
 /// The sealed term key. One row, [`SINGLETON_ROW`].
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
@@ -57,6 +58,7 @@ pub const LEXICAL_KEY_ID_TABLE: TableDefinition<'static, u8, [u8; LEXICAL_KEY_ID
     TableDefinition::new("lexical_key_id");
 
 const SINGLETON_ROW: u8 = 0;
+const SPEAKER_MEMBERSHIP: u32 = 0;
 
 /// Bytes in a term key: one data key's worth, from the same generator.
 pub const LEXICAL_TERM_KEY_LEN: usize = brain_crypto::DATA_KEY_LEN;
@@ -400,6 +402,7 @@ pub fn insert_terms(
 
 /// File an exact speaker match outside the body corpus. The zero frequency
 /// records membership without contributing to the document's token count.
+/// The caller aborts the transaction on any error.
 pub fn insert_speaker(
     wtxn: &redb::WriteTransaction,
     id: MemoryId,
@@ -407,14 +410,18 @@ pub fn insert_speaker(
 ) -> Result<(), LexicalPostingsError> {
     let id = id.to_be_bytes();
     let digest = *digest.as_bytes();
-    wtxn.open_multimap_table(LEXICAL_POSTINGS_TABLE)
+    let existed = wtxn
+        .open_multimap_table(LEXICAL_POSTINGS_TABLE)
         .map_err(storage)?
-        .insert(digest, (id, 0))
+        .insert(digest, (id, SPEAKER_MEMBERSHIP))
         .map_err(storage)?;
     wtxn.open_multimap_table(LEXICAL_FORWARD_TABLE)
         .map_err(storage)?
-        .insert(id, (digest, 0))
+        .insert(id, (digest, SPEAKER_MEMBERSHIP))
         .map_err(storage)?;
+    if !existed {
+        update_speaker_total(wtxn, 0, 1)?;
+    }
     Ok(())
 }
 
@@ -436,13 +443,49 @@ pub fn remove_memory(
         .open_multimap_table(LEXICAL_POSTINGS_TABLE)
         .map_err(storage)?;
     let mut removed = 0;
+    let mut speakers_removed = 0;
     for entry in forward.remove_all(id).map_err(storage)? {
         let (digest, count) = entry.map_err(storage)?.value();
-        postings.remove(digest, (id, count)).map_err(storage)?;
-        removed += 1;
+        if postings.remove(digest, (id, count)).map_err(storage)? {
+            removed += 1;
+            speakers_removed += u64::from(count == SPEAKER_MEMBERSHIP);
+        }
+    }
+    if speakers_removed != 0 {
+        update_speaker_total(wtxn, speakers_removed, 0)?;
     }
     update_token_total(wtxn, length, 0)?;
     Ok(removed)
+}
+
+fn update_speaker_total(
+    txn: &redb::WriteTransaction,
+    removed: u64,
+    added: u64,
+) -> Result<(), LexicalPostingsError> {
+    let mut table = txn.open_table(SPEAKER_TOTAL).map_err(storage)?;
+    let count = table
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map_or(0, |row| row.value());
+    let count = count
+        .checked_sub(removed)
+        .and_then(|count| count.checked_add(added))
+        .ok_or(LexicalPostingsError::CorpusStats)?;
+    table.insert(SINGLETON_ROW, count).map_err(storage)?;
+    Ok(())
+}
+
+/// Whether this generation snapshot contains any speaker postings.
+pub fn has_speaker_postings(rtxn: &redb::ReadTransaction) -> Result<bool, LexicalPostingsError> {
+    match rtxn.open_table(SPEAKER_TOTAL) {
+        Ok(table) => Ok(table
+            .get(SINGLETON_ROW)
+            .map_err(storage)?
+            .is_some_and(|row| row.value() != 0)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(storage(error)),
+    }
 }
 
 fn update_token_total(

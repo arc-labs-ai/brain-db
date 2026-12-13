@@ -1951,7 +1951,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     use redb::{ReadableDatabase, ReadableTableMetadata};
 
     let fixture = Fixture::new();
-    let caller = fixture.caller(fixture.first, None);
+    let caller = fixture.first_party_caller(fixture.first);
     let Fixture {
         _root: root,
         stores,
@@ -2101,7 +2101,7 @@ async fn native_memory_routes_require_space() {
     use redb::{ReadableDatabase, ReadableTableMetadata};
 
     let fixture = Fixture::new();
-    let caller = fixture.caller(fixture.first, None);
+    let caller = fixture.first_party_caller(fixture.first);
     let routing_caller = |space_id| {
         use brain_metadata::api_keys::bits::{ADMIN, ENCODE, FORGET, RECALL};
         RequestCaller::from_scope(
@@ -2423,9 +2423,9 @@ async fn native_owner_materialize() {
     use brain_protocol::{MaterializeProceduralRequest, RequestBody, ResponseBody};
 
     let fixture = Fixture::new();
-    let caller = fixture.caller(fixture.first, None);
+    let caller = fixture.first_party_caller(fixture.first);
     let creator = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
-    let sibling = fixture.caller(fixture.sibling, None);
+    let sibling = fixture.first_party_caller(fixture.sibling);
     let Fixture {
         _root: root,
         stores,
@@ -2930,8 +2930,8 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     use std::sync::atomic::Ordering;
 
     let fixture = Fixture::new();
-    let caller = fixture.caller(fixture.first, None);
-    let sibling_caller = fixture.caller(fixture.sibling, None);
+    let caller = fixture.first_party_caller(fixture.first);
+    let sibling_caller = fixture.first_party_caller(fixture.sibling);
     let Fixture {
         _root: root,
         stores,

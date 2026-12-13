@@ -1938,22 +1938,27 @@ fn apply_graph(
             payload,
         };
         let mut held = None;
-        {
-            let mut deleted = false;
-            for &candidate_type in &scope_types {
-                match tag_holder(txn, keys, scope, candidate_type, &entity.spelling)? {
-                    TagHolder::Live(id) => {
-                        held = Some(id);
-                        break;
-                    }
-                    TagHolder::Deleted => deleted = true,
-                    TagHolder::Vacant => {}
+        let mut deleted = false;
+        for &candidate_type in &scope_types {
+            let holder = tag_holder(txn, keys, scope, candidate_type, &entity.spelling)?;
+            let target = match (holder, extraction) {
+                (TagHolder::Direct(id), _) => Some(id),
+                (TagHolder::Merged { id, into }, false) => {
+                    return Err(EntityOpError::Merged { id, into }.into());
                 }
+                (TagHolder::Merged { id, into }, true) => merge_survivor(txn, scope, id, into)?,
+                (TagHolder::Deleted, true) => None,
+                (TagHolder::Vacant | TagHolder::Deleted, _) => continue,
+            };
+            if let Some(id) = target {
+                held = Some(id);
+                break;
             }
-            if held.is_none() && ((extraction && deleted) || retraction_only) {
-                entities.push(None);
-                continue;
-            }
+            deleted = true;
+        }
+        if held.is_none() && (deleted || retraction_only) {
+            entities.push(None);
+            continue;
         }
         let id = match held {
             Some(target) => {
@@ -2387,17 +2392,12 @@ fn retraction_only_entities(graph: &DerivedGraph) -> Vec<bool> {
 
 /// What `spelling`'s name tag under `entity_type` holds in `scope`.
 enum TagHolder {
-    /// The space holds no entity under the tag.
     Vacant,
-    /// The live entity the tag names, or the live survivor its merges end at.
-    Live(EntityId),
-    /// The tag's entity, or the end of its merges, is deleted or not of this
-    /// space.
+    Direct(EntityId),
+    Merged { id: EntityId, into: EntityId },
     Deleted,
 }
 
-/// Resolves `spelling`'s name tag, following merges to their survivor. A
-/// merge chain longer than [`MERGE_REDIRECT_MAX_HOPS`] is a corrupt cycle.
 fn tag_holder(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -2415,20 +2415,38 @@ fn tag_holder(
             tag,
         ))?
         .map(|g| EntityId::from(g.value()));
-    let Some(start) = found else {
+    let Some(id) = found else {
         return Ok(TagHolder::Vacant);
     };
-    let mut current = start;
-    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+    let Some(row) = entity_identity_get_inside_wtxn(txn, id)? else {
+        return Ok(TagHolder::Deleted);
+    };
+    if row.scope() != scope || row.is_tombstoned() {
+        return Ok(TagHolder::Deleted);
+    }
+    Ok(match row.merged_into() {
+        Some(into) => TagHolder::Merged { id, into },
+        None => TagHolder::Direct(id),
+    })
+}
+
+/// Follows the first redirect to a live survivor in the same space.
+fn merge_survivor(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    start: EntityId,
+    mut current: EntityId,
+) -> Result<Option<EntityId>, SpaceDerivationError> {
+    for _ in 0..MERGE_REDIRECT_MAX_HOPS {
         let Some(row) = entity_identity_get_inside_wtxn(txn, current)? else {
-            return Ok(TagHolder::Deleted);
+            return Ok(None);
         };
         if row.scope() != scope || row.is_tombstoned() {
-            return Ok(TagHolder::Deleted);
+            return Ok(None);
         }
         match row.merged_into() {
             Some(into) => current = into,
-            None => return Ok(TagHolder::Live(current)),
+            None => return Ok(Some(current)),
         }
     }
     Err(EntityOpError::MergeRedirectCycle(start).into())
@@ -3480,6 +3498,7 @@ mod tests {
     const NAMESPACE: NamespaceId = NamespaceId(7);
     const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
     const AT: u64 = 1_700_000_000_000_000_000;
+    const GRAPH_RELATION_ID: RelationId = RelationId::from_bytes([0x61; 16]);
 
     fn identity() -> SpaceIdentity {
         SpaceIdentity::new(
@@ -3594,7 +3613,7 @@ mod tests {
                 .unwrap(),
             ],
             vec![DerivedRelation::new(
-                RelationId::from_bytes([0x61; 16]),
+                GRAPH_RELATION_ID,
                 qn("acme:employed_by"),
                 DerivedNode::Derived(0),
                 DerivedNode::Derived(1),
@@ -3672,6 +3691,27 @@ mod tests {
         len_open_table(crate::space_stats::statement_snapshot(
             &db.read_txn().unwrap(),
         ))
+    }
+
+    fn assert_relation_document_row(rtxn: &ReadTransaction, source: MemoryId) -> Statement {
+        let mut hash = blake3::Hasher::new_derive_key("brain:relation-search-document");
+        hash.update(&GRAPH_RELATION_ID.to_bytes());
+        hash.update(&source.to_be_bytes());
+        let mut id = [0; 16];
+        hash.finalize_xof().fill(&mut id);
+        let id = StatementId::from_bytes(id);
+
+        let row = crate::statement::statement_get(rtxn, id).unwrap().unwrap();
+        assert_eq!(row.id, id);
+        assert_eq!(row.kind, StatementKind::Relation);
+        assert_eq!(row.subject, SubjectRef::Memory(source));
+        let predicate = crate::predicate_get(rtxn, row.predicate).unwrap().unwrap();
+        assert_eq!(predicate.name, "relationship_document");
+        assert_eq!(
+            read_space_search_documents(rtxn, scope(), source).unwrap(),
+            [id]
+        );
+        row
     }
 
     #[test]
@@ -4108,10 +4148,12 @@ mod tests {
                 EntityId::from_bytes([0x42; 16])
             ]
         );
-        assert_eq!(applied.relations(), &[RelationId::from_bytes([0x61; 16])]);
-        let documents = applied.clone().into_documents();
-        assert_eq!(documents.len(), 2);
+        assert_eq!(applied.relations(), &[GRAPH_RELATION_ID]);
+        let documents = applied.into_documents();
+        assert_eq!(documents.len(), 3);
         let entity_document = &documents[0];
+        assert_eq!(entity_document.id, StatementId::from_bytes([0x51; 16]));
+        assert_eq!(entity_document.kind, StatementKind::Fact);
         assert_eq!(entity_document.subject_name, "Alice Johnson");
         assert_eq!(entity_document.object_text, "Acme Corporation");
         assert_eq!(entity_document.predicate_name, "works_at");
@@ -4119,6 +4161,7 @@ mod tests {
         assert_eq!(entity_document.space, identity().space());
         let memory_document = &documents[1];
         assert_eq!(memory_document.id, StatementId::from_bytes([0x52; 16]));
+        assert_eq!(memory_document.kind, StatementKind::Event);
         assert!(memory_document.subject_name.is_empty());
         assert_eq!(memory_document.object_text, "a meeting");
         assert_eq!(memory_document.predicate_name, "met");
@@ -4127,10 +4170,22 @@ mod tests {
 
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(len(&db, ENTITY_MENTIONS_TABLE), 2);
-        assert_eq!(statement_len(&db), 2);
+        assert_eq!(statement_len(&db), 3);
         assert_eq!(len(&db, RELATION_METADATA_TABLE), 1);
         assert_eq!(len(&db, EXTRACTION_QUEUE_TABLE), 0);
         let rtxn = db.read_txn().unwrap();
+        let relation_row = assert_relation_document_row(&rtxn, memory_id);
+        let relation_document = &documents[2];
+        assert_eq!(relation_document.id, relation_row.id);
+        assert_eq!(relation_document.kind, StatementKind::Relation);
+        assert_eq!(
+            relation_document.predicate_name,
+            RELATION_DOCUMENT_PREDICATE
+        );
+        assert_eq!(
+            relation_document.predicate_id,
+            u64::from(relation_row.predicate.raw())
+        );
         let mentioned: HashSet<_> = crate::tables::edge::walk_outgoing(
             &rtxn,
             NodeRef::Memory(memory_id),
@@ -4158,10 +4213,9 @@ mod tests {
         assert_eq!(event.subject, SubjectRef::Memory(memory_id));
         assert_eq!(event.event_at_unix_nanos, Some(AT - 10));
         assert_eq!(event.asserted_by, Some(SUBJECT));
-        let relation =
-            crate::relation::ops::relation_get(&rtxn, RelationId::from_bytes([0x61; 16]))
-                .unwrap()
-                .unwrap();
+        let relation = crate::relation::ops::relation_get(&rtxn, GRAPH_RELATION_ID)
+            .unwrap()
+            .unwrap();
         assert_eq!(relation.evidence, vec![memory_id]);
         assert_eq!(
             read_space_derivation_receipt(&rtxn, identity(), derivation.origin()).unwrap(),
@@ -4188,6 +4242,7 @@ mod tests {
             &SpaceDerivationOutcome::ExactRepeat(*first.outcome().receipt())
         );
         assert!(repeat.entities().is_empty());
+        assert!(repeat.into_documents().is_empty());
         let mut other = graph();
         other.entities[0].confidence = 0.5;
         let conflicting = extraction(memory_id, other);
@@ -4198,7 +4253,8 @@ mod tests {
             ))
         ));
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
-        assert_eq!(statement_len(&db), 2);
+        assert_eq!(statement_len(&db), 3);
+        assert_relation_document_row(&db.read_txn().unwrap(), memory_id);
     }
 
     /// A graph whose every confidence is `confidence`, built through the
@@ -4845,8 +4901,10 @@ mod tests {
         let a = commit(&first, &derivation, 21).unwrap();
         let b = commit(&second, &derivation, 21).unwrap();
         assert_eq!(a, b);
+        assert_relation_document_row(&first.read_txn().unwrap(), memory(1));
+        assert_relation_document_row(&second.read_txn().unwrap(), memory(1));
         let (left, right) = (rows(&first), rows(&second));
-        assert!(left[0].len() == 2 && left[10].len() == 2 && left[19].len() == 1);
+        assert!(left[0].len() == 2 && left[10].len() == 3 && left[19].len() == 1);
         assert_eq!(left, right);
     }
 

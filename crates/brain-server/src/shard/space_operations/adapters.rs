@@ -85,4 +85,12 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
         Box::pin(Arc::clone(&self.owner).commit_derivations(target, settlements))
     }
+
+    fn commit_stale(
+        &self,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
+    ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
+        Box::pin(Arc::clone(&self.owner).commit_stale_derivations(target, ids))
+    }
 }

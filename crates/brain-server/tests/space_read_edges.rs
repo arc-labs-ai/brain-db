@@ -41,6 +41,7 @@ const NAMESPACE: &str = "tenant_read_edges";
 const SPACE_A: &str = "space-a";
 const SPACE_B: &str = "space-b";
 const UNCREATED: &str = "space-uncreated";
+const DEFAULT_CONTRIBUTOR: &str = "read-edges-writer";
 const MEMORY_LIST_MAX_LIMIT: u32 = 100;
 const STATEMENT_LIST_MAX_LIMIT: u32 = 1000;
 /// The built-in Person entity type.
@@ -218,11 +219,8 @@ impl Conn {
         }
     }
 
-    async fn encode_as(&mut self, space: &str, subject: &str, text: &str) -> u128 {
-        match self
-            .call(encode_request(act_as_subject(space, subject), text))
-            .await
-        {
+    async fn encode_with_scope(&mut self, act_as: Option<ActAs>, text: &str) -> u128 {
+        match self.call(encode_request(act_as, text)).await {
             (opcode, ResponseBody::Encode(response)) if opcode == Opcode::EncodeResp.as_u16() => {
                 response.memory_id
             }
@@ -230,8 +228,13 @@ impl Conn {
         }
     }
 
+    async fn encode_as(&mut self, space: &str, subject: &str, text: &str) -> u128 {
+        self.encode_with_scope(act_as_subject(space, subject), text)
+            .await
+    }
+
     async fn encode(&mut self, space: &str, text: &str) -> u128 {
-        self.encode_as(space, "", text).await
+        self.encode_as(space, DEFAULT_CONTRIBUTOR, text).await
     }
 
     async fn list(&mut self, req: MemoryListRequest) -> MemoryListResponseFrame {
@@ -253,7 +256,7 @@ impl Conn {
                 memory_id,
                 mode: ForgetMode::Soft,
                 txn_id: None,
-                act_as: act_as(space),
+                act_as: act_as_subject(space, DEFAULT_CONTRIBUTOR),
             }))
             .await;
         assert_eq!(opcode, Opcode::ForgetResp.as_u16(), "{body:?}");
@@ -361,7 +364,7 @@ fn list_request(space: &str, dir: MemoryListDirWire, limit: u32) -> MemoryListRe
         salience_min: 0.0,
         salience_max: 1.0,
         text_contains: String::new(),
-        act_as: act_as(space),
+        act_as: act_as_subject(space, DEFAULT_CONTRIBUTOR),
     }
 }
 
@@ -895,16 +898,21 @@ async fn memory_list_opens_each_subjects_text() {
     let mut svc = Conn::service(&server).await;
     svc.create_space(SPACE_A).await;
     let mut expected = HashMap::new();
+    let mut owner = Conn::space_bound(&server, SPACE_A).await;
     for (subject, text) in [
-        ("alice", "alice prefers green tea"),
-        ("bob", "bob prefers black coffee"),
-        ("", "the space itself remembers the office address"),
-        ("alice", "alice walks to work"),
-        ("carol@example", "carol keeps a vegetable garden"),
+        (Some("alice"), "alice prefers green tea"),
+        (Some("bob"), "bob prefers black coffee"),
+        (None, "the space itself remembers the office address"),
+        (Some("alice"), "alice walks to work"),
+        (Some("carol@example"), "carol keeps a vegetable garden"),
     ] {
-        let id = svc.encode_as(SPACE_A, subject, text).await;
+        let id = match subject {
+            Some(subject) => svc.encode_as(SPACE_A, subject, text).await,
+            None => owner.encode_with_scope(None, text).await,
+        };
         expected.insert(id, text.to_owned());
     }
+    drop(owner);
 
     for reader in ["", "alice", "bob", "dave"] {
         let mut request = list_request(SPACE_A, MemoryListDirWire::Asc, 50);
@@ -923,6 +931,7 @@ async fn memory_list_opens_each_subjects_text() {
 
     // A page boundary between subjects opens each text under its own key.
     let mut paged = list_request(SPACE_A, MemoryListDirWire::Desc, 2);
+    paged.act_as = act_as(SPACE_A);
     let mut cursor = Vec::new();
     let mut seen = HashMap::new();
     loop {
@@ -1018,7 +1027,7 @@ async fn every_read_of_an_uncreated_space_is_space_not_found() {
 
     let missing = svc
         .refused(encode_request(
-            act_as(UNCREATED),
+            act_as_subject(UNCREATED, DEFAULT_CONTRIBUTOR),
             "no generation holds this",
         ))
         .await;

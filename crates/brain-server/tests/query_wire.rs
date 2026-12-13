@@ -8,7 +8,9 @@
 //!
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits;
@@ -25,8 +27,8 @@ use brain_protocol::{
     MemoryKindWire, ObservationInput, PlanBudget, PlanRequest, PlanState, QueryExplainRequest,
     QueryRequest, QueryTraceRequest, ReasonRequest, RecallRequest, RelationCreateRequest,
     RelationListFromRequest, RelationSupersedeRequest, RetrieverSelectionWire, RetrieverWire,
-    SchemaGetRequest, SessionListRequest, SpaceCreateRequest, SpaceListRequest, SubscribeRequest,
-    SubscriptionFilter, TxnBeginRequest, UnsubscribeRequest, WaitMode,
+    SchemaGetRequest, SessionListRequest, SpaceCreateRequest, SpaceListRequest, SpaceStatusRequest,
+    SubscribeRequest, SubscriptionFilter, TxnBeginRequest, UnsubscribeRequest, WaitMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -250,11 +252,11 @@ fn expect_error((opcode, body): (u16, ResponseBody), code: ErrorCodeWire) -> Err
     error
 }
 
+type FileContents = BTreeMap<PathBuf, Vec<u8>>;
+
 /// Every file under `root` with its bytes, by path.
-fn file_contents(
-    root: &std::path::Path,
-) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-    let mut files = std::collections::BTreeMap::new();
+fn file_contents(root: &Path) -> FileContents {
+    let mut files = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir).expect("read generation directory") {
@@ -268,6 +270,30 @@ fn file_contents(
         }
     }
     files
+}
+
+fn snapshot_file_changes(root: &Path, before: &mut FileContents) -> Vec<(&'static str, PathBuf)> {
+    let after = file_contents(root);
+    let relative = |path: &Path| {
+        path.strip_prefix(root)
+            .expect("file under root")
+            .to_path_buf()
+    };
+    let mut changes = Vec::new();
+    for (path, bytes) in before.iter() {
+        match after.get(path) {
+            None => changes.push(("removed", relative(path))),
+            Some(current) if current != bytes => changes.push(("modified", relative(path))),
+            Some(_) => {}
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            changes.push(("added", relative(path)));
+        }
+    }
+    *before = after;
+    changes
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -333,10 +359,13 @@ async fn query_explain_returns_plan_text_without_execution() {
     };
     let generation = brain_storage::SpaceGenerationPaths::new(&shard_root, &paths, identity)
         .expect("generation paths");
+    let root = generation.root();
+    let mut snapshot = file_contents(root);
 
     let server = start_with_real_keystore_drain_disabled(data.path()).await;
     let token = server.mint("test", space.0.into_bytes(), bits::RECALL);
     let mut client = connect(&server, &token).await;
+    let startup_changes = snapshot_file_changes(root, &mut snapshot);
     let (opcode, body) = round_trip(
         &mut client,
         1,
@@ -347,15 +376,32 @@ async fn query_explain_returns_plan_text_without_execution() {
     )
     .await;
     assert_eq!(opcode, Opcode::SpaceListResp.as_u16(), "{body:?}");
+    let catalog_changes = snapshot_file_changes(root, &mut snapshot);
+    assert!(snapshot.contains_key(&generation.records()));
 
-    let before = file_contents(generation.root());
-    assert!(before.contains_key(&generation.records()));
+    let (opcode, body) = round_trip(
+        &mut client,
+        3,
+        RequestBody::SpaceStatus(SpaceStatusRequest { act_as: None }),
+    )
+    .await;
+    assert!(
+        matches!(&body, ResponseBody::SpaceStatus(_)) && opcode == Opcode::SpaceStatusResp.as_u16(),
+        "SPACE_STATUS failed: {opcode:#06x} {body:?}"
+    );
+    let admission_changes = snapshot_file_changes(root, &mut snapshot);
+    assert!(
+        snapshot.contains_key(&generation.records()),
+        "generation records missing after SPACE_STATUS: {admission_changes:?}"
+    );
+
     let mut query = text_only_query("private-cue-explain-sentinel");
     query.limit = 0;
     query.session_filter = Some(vec![73]);
-    let mut stream_ids = (3..).step_by(2);
+    let mut stream_ids = (5..).step_by(2);
     let mut explained = Vec::new();
-    for _ in 0..2 {
+    let mut first_changes = Vec::new();
+    for attempt in 1..=2 {
         let request = explain(query.clone(), None);
         let (opcode, body) = round_trip_admitted(
             &mut client,
@@ -369,6 +415,9 @@ async fn query_explain_returns_plan_text_without_execution() {
             panic!("expected plan text, got {body:?}");
         };
         explained.push(response);
+        if attempt == 1 {
+            first_changes = snapshot_file_changes(root, &mut snapshot);
+        }
     }
     assert_eq!(explained[0], explained[1], "EXPLAIN is a pure read");
     let response = explained.pop().expect("explained plan");
@@ -402,9 +451,15 @@ async fn query_explain_returns_plan_text_without_execution() {
     );
     assert!(!plan.contains("private-cue-explain-sentinel"));
     assert!(!plan.contains("EXECUTION:"));
+    let second_changes = snapshot_file_changes(root, &mut snapshot);
     assert!(
-        file_contents(generation.root()) == before,
-        "EXPLAIN changed the generation's files"
+        first_changes.is_empty() && second_changes.is_empty(),
+        "EXPLAIN changed the generation's files (relative paths):\n\
+         startup and authentication: {startup_changes:?}\n\
+         SPACE_LIST (catalog): {catalog_changes:?}\n\
+         SPACE_STATUS (exact-space admission): {admission_changes:?}\n\
+         first QUERY_EXPLAIN: {first_changes:?}\n\
+         second QUERY_EXPLAIN: {second_changes:?}"
     );
     drop(client);
     server.stop().await;
