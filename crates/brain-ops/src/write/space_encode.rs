@@ -183,6 +183,7 @@ mod tests {
 
     fn write(identity: SpaceIdentity, namespace: u32, request: RequestId, slot: u64) -> Write {
         let phase = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(namespace, slot, 1),
             text: "quarterly garden plans".into(),
             vector: Box::new([0.25; brain_embed::VECTOR_DIM]),
@@ -344,6 +345,7 @@ mod tests {
             ] {
                 let mut invalid = write(identity, PRIMARY, request, 1);
                 let Phase::UpsertMemory {
+                    speaker: None,
                     id: memory_id,
                     arena_slot,
                     ..

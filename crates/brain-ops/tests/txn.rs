@@ -253,6 +253,7 @@ impl Fixture {
 
 fn encode_req(text: &str, txn: Option<[u8; 16]>) -> EncodeRequest {
     EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 42,
         txn_id: txn,

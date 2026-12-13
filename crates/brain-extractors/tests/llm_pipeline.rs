@@ -115,6 +115,7 @@ fn memory(text: &str) -> Memory {
 
 fn memory_in(text: &str, space: SpaceId, occurred_at_unix_nanos: Option<u64>) -> Memory {
     Memory {
+        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space,
         session_id: SessionId(0),

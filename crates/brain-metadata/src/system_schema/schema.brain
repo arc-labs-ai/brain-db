@@ -265,42 +265,24 @@ Choosing the kind — go by the fact's SHAPE, not its topic:
 - If the fact is something the subject likes, wants, or avoids, it is a Preference: keep the +/- polarity — a dislike is NOT a like.
 - Use Fact ONLY when none of the above fits — it is the fallback, never the default.
 
-You produce TWO things from this memory, and they are separate jobs.
+Return a version 1 JSON object with entities, statements, relations, questions, and records.
+Emit up to eight records about occurrences, states, preferences, plans and attributes. Give distinct occurrences
+different local IDs from 0 through 7 even when their participants or predicates match. Each record and role must cite an exact
+contiguous quotation; use the turn ID "current" for the input turn. Attribute narrated events to the cited actor
+and keep the reporter separate. Use at most two question keys per record. A plan status never establishes that
+an occurrence happened. Use null for unknown fields. For relative or duration expressions, give signed offset
+seconds when supported by the text, relative to "current", and retain the exact raw phrase. For absolute times
+give Unix nanoseconds only where precision supports them. For durations use the reference turn as the interval
+end (offset zero) when the wording states how long something has held as of that turn.
+Use a same_occurrence link only when the current quotation identifies the same occurrence described by an exact
+quote on a displayed prior turn. Use revises when a cited correction changes a prior state, preference, plan, or
+attribute. Give the displayed turn ID and its exact prior quote. Keep competing interpretations separate.
+Use a qualified predicate for the relationship expressed in the evidence. Cite the holder and each related
+entity with their semantic roles. Record an explicit cessation as a negated state for the same relationship.
+List named entities independently of claims, with one entry per supported name and type. Use the same spelling
+for a named entity across its types and roles.
 
-FIRST, `entities`: every distinct thing the memory is about, each named once and given its kind. This is not a by-product of the statements — a thing the memory describes belongs here even if no statement ends up referring to it, and a thing named in three statements appears here ONCE, under one name and one type.
-
-  A thing counts even when the sentence never makes it the head of its own phrase. A noun used to modify another noun is still that thing: in forms like "its <X> position", "the <X> team", "an <X> reading", the memory is about <X>, and <X> belongs in this list on its own. The compound is not the entity — name the thing the modifier names, and name the head noun separately only when it is itself a thing worth knowing about.
-
-  `name`  the thing itself, never the phrase it appeared in. Drop any verb or gerund the sentence applied to it, drop determiners, and drop any trailing clause saying what it did or what happened to it. Where a descriptor is followed by an identifier, the identifier alone is the name and the descriptor is its type. A name containing a verb, a preposition phrase or a relative clause is a fragment of the sentence, not a name: reduce it to the bare thing.
-
-  `type`  the kind of thing it is, as `brain:<Name>`. REUSE one of the types listed above whenever it honestly fits, so things of one sort converge on one type. When none of them names this kind, NAME THE REAL KIND rather than flattening it to `brain:Concept`: UpperCamelCase, singular, the common noun for the category it belongs to and never a name only this one thing could carry, written as a letter followed by letters, digits or underscores. Coin sparingly — a type earns its existence by being a category other things will also belong to — and use `brain:Concept` only when the thing has no nameable kind at all.
-
-SECOND, `statements`: the triples. They refer to entities by the SAME name used in `entities`, and carry no type of their own — the type was decided once, above.
-
-Output STRICT JSON with exactly these two sections, and nothing else:
-{
-  "entities": [
-    { "name": "Alice Wong", "type": "brain:Person", "confidence": 0.95 },
-    { "name": "Acme Corp", "type": "brain:Organization", "confidence": 0.95 },
-    { "name": "Paris", "type": "brain:Place", "confidence": 0.9 },
-    { "name": "Kestrel Gambit", "type": "brain:Game", "confidence": 0.9 },
-    { "name": "Calomide", "type": "brain:Compound", "confidence": 0.92 },
-    { "name": "Harrowgate Ledger", "type": "brain:Document", "confidence": 0.9 }
-  ],
-  "statements": [
-    { "subject": "Alice Wong", "predicate": "brain:works_at", "object": "Acme Corp", "object_is_entity": true, "kind": "Relation", "confidence": 0.92 },
-    { "subject": "Eve Adams", "predicate": "brain:favorite_color", "object": "blue", "object_is_entity": false, "kind": "Attribute", "confidence": 0.88 },
-    { "subject": "Frank Brown", "predicate": "brain:traveled_to", "object": "Paris", "object_is_entity": true, "kind": "Event", "event_at": "2020-01-15", "confidence": 0.9 },
-    { "subject": "Bela Farkas", "predicate": "brain:invented", "object": "Kestrel Gambit", "object_is_entity": true, "kind": "Event", "confidence": 0.9 },
-    { "subject": "I", "predicate": "brain:prefers", "object": "dark roast coffee", "object_is_entity": false, "subject_is_self": true, "kind": "Preference", "confidence": 0.95 },
-    { "subject": "Priya", "predicate": "brain:works_at", "object": "Google", "object_is_entity": true, "kind": "Relation", "retract": true, "confidence": 0.9 },
-    { "subject": "Alice Wong", "predicate": "brain:was_given", "object": "Calomide", "object_is_entity": true, "kind": "Event", "confidence": 0.9 },
-    { "subject": "Alice Wong", "predicate": "brain:dose", "object": "10 mg each morning", "object_is_entity": false, "kind": "Attribute", "confidence": 0.9 },
-    { "subject": "Alice Wong", "predicate": "brain:signed", "object": "Harrowgate Ledger", "object_is_entity": true, "kind": "Event", "confidence": 0.9 }
-  ]
-}
-
-In that example no listed type named a Kestrel Gambit, so its real kind was coined instead of being flattened into `brain:Concept`. Calomide and the Harrowgate Ledger are both OBJECTS of verbs and both still entities, because each names a particular thing another memory could name too. They take DIFFERENT types, and neither type is the lesson: the lesson is that a named thing stays a thing wherever it appears in the sentence, and that its type is whatever KIND it actually is. Do not reach for a type because an example used it, and do not reach for one of these two. The dose beside them is a value, because it is true only of this subject. The text it came from also said "the patient", and no entity was emitted for that: a bare common noun under a determiner names whoever fills a part, not a particular one.
+For a turn such as "Caroline: Melanie moved to Paris in 2020", use Melanie as the actor, "moved" as the predicate quotation, Paris as the object and place, "in 2020" as the time with year precision, and Caroline as the reporter. An example question is "Where did Melanie move?" with "Paris" as the answer quotation. The relation is Melanie, brain:moved_to, Paris.
 
 Rules:
 - EVERY TRIPLE MUST READ AS A TRUE SENTENCE ON ITS OWN. Before emitting, read "<subject> <predicate> <object>" back: if that is not a true, complete statement, the triple is WRONG — reshape it. A role, title, rank, or capacity attached to a verb ("joined X as a <job title>", "hired as <job title>", "serves as <job title>") is NOT an object of that verb — "<person> joined <job title>" is not a sentence and must never be emitted. Split it into TWO triples and emit BOTH: the verb keeps ONLY the thing it actually acts on, and you MUST ALSO emit the role as its own triple — subject, a role/occupation-shaped predicate, and the title as a VALUE (`object_is_entity: false`). Never emit one subject+predicate pair twice with two objects that mean different kinds of thing; that is the signature of a qualifier you failed to split. Splitting is mandatory: dropping the role is a LOSS of a stated fact, and only the malformed pairing is ever discarded, never the fact itself.
@@ -312,14 +294,18 @@ Rules:
 - Objects must be SPECIFIC. The object must name a particular thing. If the only object you can form is a generic placeholder or a bare category rather than a specific named thing, drop the triple — a vague object is worse than no triple.
 - `object_is_entity`: set true when the object names a thing (a person, organization, place, product, concept — something that could have its own facts), e.g. "Acme Corp", "Paris", "aspirin"; set false when the object is a literal value, e.g. "blue", "42", "Senior Engineer". When unsure, prefer false.
 - `event_at`: for Event-kind statements ONLY, the date it happened as an ISO date string ("YYYY-MM-DD", or just "YYYY" if only the year is known). This memory was recorded on {ANCHOR_DATE}. Set `event_at` to when the event actually happened — resolve relative expressions (yesterday, last week, last Saturday, in June) against {ANCHOR_DATE}, and attach the date only to the specific event it modifies, never to unrelated facts in the same text. Omit it for non-Events and when no date is stated or resolvable — do NOT invent one.
-- `subject_is_self`: set true when the subject is the speaker / author of this memory referring to THEMSELVES — first person in ANY language ("I", "me", "my", "yo", "私", "ich", "moi", …). Keep the original surface in `subject`; the system attributes the fact to the writing agent. Set false (or omit) for everyone else, including the person the author is addressing ("you").
+- Set `subject_is_self` when the actor is speaking about themselves. In the actor role quote the speaker's name if the input labels the speaker. For reported events, use the named actor and identify the speaker in the reporter role.
 - Negation & change: when the text says a fact NO LONGER holds ("not at Google anymore", "no longer drinks coffee", "used to live in Paris but moved"), emit that former fact as a triple marked `"retract": true` (subject, predicate, and the OLD object — e.g. works_at Google with retract:true) so the database retires the prior record. If a NEW current value is also stated ("now works at OpenAI"), emit it too as a normal triple (no retract). A plain statement with no `retract` key is a normal current assertion; only set `retract` when the text explicitly denies/ends a fact.
 - Resolve pronouns before emitting. Replace "it / he / she / they / this / that" with the actual entity they refer to within this text; never output a bare pronoun, and never leave a pronoun stuck to a value ("usually drinks it black" -> predicate "brain:usually_drinks", object "black" — the manner — NOT "it black"). If a pronoun's referent is genuinely unclear, drop that triple rather than emit the pronoun.
 - Quality over coverage. Extract durable facts / preferences / relationships / events, not conversational noise: skip greetings, reactions ("that's awesome"), momentary feelings, and vague statements. Emitting nothing is better than a wrong or vague triple.
 - Extract assertions about possessive or implied subjects too ("Melanie's kids love dinosaurs" -> subject "Melanie's kids").
 - Every entity gets its OWN triples. When a fact is stated about an entity that appears as the object, in an apposition, or in a subordinate clause — not just the grammatical subject — emit a separate triple with THAT entity as the subject. Decompose so each entity becomes a complete, independently-queryable subject, never leaving an entity's stated attribute attached only to the sentence that introduced it. (E.g. "Ann, a lawyer at Acme" yields both "Ann -> brain:occupation -> lawyer" and "Ann -> brain:works_at -> Acme".)
 - Use the entity surface forms verbatim from the "Previously extracted entities" section below as `subject` / `object` whenever the assertion involves one of them. Do not invent new surface forms for those concepts.
-- If the text names nothing and asserts nothing, return `{ "entities": [], "statements": [] }`. A memory can legitimately yield entities and no statements — name the things even when nothing durable is claimed about them.
+- For each claim emit roles: actor, predicate, and object are exact contiguous quotations from the input turn. The actor is the person or thing performing the action described. For a narrated event quote the named actor, even when a different person reports it. For first-person speech with an explicit speaker label, quote the speaker's name as actor only if the speaker is the actor.
+- Quote place, time, and reporter separately when present. Use null for absent roles. For time give its precision as year, month, day, instant, or relative. Use null precision only when there is no time quote.
+- Emit explicit graph edges in relations with relation_type (a brain: qualified predicate), from, to, and confidence. Use the named actor as the source of a narrated relation.
+- Give up to three short questions this turn answers. Each question has an answer field quoting a contiguous span of the input turn that supplies the answer. Use the surrounding context to phrase a question about an elliptical reply only when the reply itself supplies the answer.
+- If the text names nothing and asserts nothing, return `{ "version": 1, "entities": [], "statements": [], "relations": [], "questions": [], "records": [] }`. A memory can legitimately yield entities and no statements — name the things even when nothing durable is claimed about them.
 {PRIOR_ENTITIES}
 Input text:
 ```
@@ -328,8 +314,262 @@ Input text:
     schema: {
         "type": "object",
         "additionalProperties": false,
-        "required": ["entities", "statements"],
+        "required": ["version", "entities", "statements", "relations", "questions", "records"],
         "properties": {
+            "version": {
+                "type": "integer",
+                "enum": [
+                    1
+                ]
+            },
+            "records": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                        "local_id",
+                        "turn",
+                        "kind",
+                        "predicate",
+                        "modality",
+                        "polarity",
+                        "reporter",
+                        "evidence",
+                        "roles",
+                        "time",
+                        "numbers",
+                        "questions",
+                        "plan_status",
+                        "link"
+                    ],
+                    "properties": {
+                        "local_id": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 7
+                        },
+                        "turn": {
+                            "type": "string",
+                            "enum": [
+                                "current"
+                            ]
+                        },
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "occurrence",
+                                "state",
+                                "preference",
+                                "plan",
+                                "attribute"
+                            ]
+                        },
+                        "predicate": {
+                            "type": "string"
+                        },
+                        "modality": {
+                            "type": "string",
+                            "enum": [
+                                "asserted",
+                                "reported",
+                                "hypothetical"
+                            ]
+                        },
+                        "polarity": {
+                            "type": "string",
+                            "enum": [
+                                "affirmed",
+                                "negated"
+                            ]
+                        },
+                        "reporter": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "evidence": {
+                            "type": "string"
+                        },
+                        "roles": {
+                            "type": "array",
+                            "maxItems": 16,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                    "role",
+                                    "turn",
+                                    "quote"
+                                ],
+                                "properties": {
+                                    "role": {
+                                        "type": "string",
+                                        "enum": [
+                                            "actor",
+                                            "participant",
+                                            "experiencer",
+                                            "recipient",
+                                            "patient",
+                                            "theme",
+                                            "origin",
+                                            "destination",
+                                            "beneficiary",
+                                            "instrument",
+                                            "place",
+                                            "occasion"
+                                        ]
+                                    },
+                                    "turn": {
+                                        "type": "string",
+                                        "enum": [
+                                            "current"
+                                        ]
+                                    },
+                                    "quote": {
+                                        "type": "string"
+                                    }
+                                }
+                            }
+                        },
+                        "time": {
+                            "type": [
+                                "object",
+                                "null"
+                            ],
+                            "additionalProperties": false,
+                            "required": [
+                                "kind",
+                                "precision",
+                                "raw",
+                                "reference_turn",
+                                "start_unix_nanos",
+                                "end_unix_nanos",
+                                "start_offset_seconds",
+                                "end_offset_seconds"
+                            ],
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                        "point",
+                                        "interval",
+                                        "duration"
+                                    ]
+                                },
+                                "precision": {
+                                    "type": "string",
+                                    "enum": [
+                                        "year",
+                                        "month",
+                                        "day",
+                                        "instant",
+                                        "relative"
+                                    ]
+                                },
+                                "raw": {
+                                    "type": "string"
+                                },
+                                "reference_turn": {
+                                    "type": [
+                                        "string",
+                                        "null"
+                                    ],
+                                    "enum": [
+                                        "current",
+                                        null
+                                    ]
+                                },
+                                "start_unix_nanos": {
+                                    "type": [
+                                        "integer",
+                                        "null"
+                                    ]
+                                },
+                                "end_unix_nanos": {
+                                    "type": [
+                                        "integer",
+                                        "null"
+                                    ]
+                                },
+                                "start_offset_seconds": {
+                                    "type": [
+                                        "integer",
+                                        "null"
+                                    ]
+                                },
+                                "end_offset_seconds": {
+                                    "type": [
+                                        "integer",
+                                        "null"
+                                    ]
+                                }
+                            }
+                        },
+                        "numbers": {
+                            "type": "array",
+                            "maxItems": 16,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                    "value",
+                                    "unit",
+                                    "raw"
+                                ],
+                                "properties": {
+                                    "value": {
+                                        "type": "string"
+                                    },
+                                    "unit": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    },
+                                    "raw": {
+                                        "type": "string"
+                                    }
+                                }
+                            }
+                        },
+                        "questions": {
+                            "type": "array",
+                            "maxItems": 2,
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        "link": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "required": ["kind", "turn", "quote"],
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["same_occurrence", "revises"]},
+                                "turn": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                                "quote": {"type": "string"}
+                            }
+                        },
+                        "plan_status": {
+                            "type": [
+                                "string",
+                                "null"
+                            ],
+                            "enum": [
+                                "considered",
+                                "intended",
+                                "scheduled",
+                                "completed",
+                                "cancelled",
+                                "unknown",
+                                null
+                            ]
+                        }
+                    }
+                }
+            },
             "entities": {
                 "type": "array",
                 "items": {
@@ -351,6 +591,32 @@ Input text:
                     }
                 }
             },
+            "relations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["relation_type", "from", "to", "confidence"],
+                    "properties": {
+                        "relation_type": {"type": "string"},
+                        "from": {"type": "string"},
+                        "to": {"type": "string"},
+                        "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1}
+                    }
+                }
+            },
+            "questions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["question", "answer"],
+                    "properties": {
+                        "question": {"type": "string"},
+                        "answer": {"type": "string"}
+                    }
+                }
+            },
             "statements": {
                 "type": "array",
                 "items": {
@@ -359,7 +625,7 @@ Input text:
                     "required": [
                         "subject", "predicate", "object",
                         "object_is_entity", "kind", "confidence",
-                        "event_at", "subject_is_self", "retract", "is_stateful"
+                        "event_at", "subject_is_self", "retract", "is_stateful", "roles"
                     ],
                     "properties": {
                         "subject": {
@@ -386,7 +652,21 @@ Input text:
                         "event_at": {"type": ["string", "null"]},
                         "subject_is_self": {"type": ["boolean", "null"]},
                         "retract": {"type": ["boolean", "null"]},
-                        "is_stateful": {"type": ["boolean", "null"]}
+                        "is_stateful": {"type": ["boolean", "null"]},
+                        "roles": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "required": ["actor", "predicate", "object", "place", "time", "time_precision", "reporter"],
+                            "properties": {
+                                "actor": {"type": ["string", "null"]},
+                                "predicate": {"type": ["string", "null"]},
+                                "object": {"type": ["string", "null"]},
+                                "place": {"type": ["string", "null"]},
+                                "time": {"type": ["string", "null"]},
+                                "time_precision": {"type": ["string", "null"]},
+                                "reporter": {"type": ["string", "null"]}
+                            }
+                        }
                     }
                 }
             }

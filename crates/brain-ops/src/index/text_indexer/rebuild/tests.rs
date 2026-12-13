@@ -336,6 +336,55 @@ fn rebuild_memory_text_indexes_the_memory_text_alone() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn rebuild_statements_indexes_a_memory_anchored_event() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = fresh_metadata(dir.path());
+    let memory = put_memory(
+        &mut metadata,
+        1,
+        "The meeting was on March 1.",
+        MemoryKind::Episodic,
+    );
+    let predicate = intern_predicate(&mut metadata, "brain", "occurred_at");
+    let at = 1_709_251_200_000_000_000_u64;
+    let mut event = Statement::new_root(
+        StatementId::new(),
+        StatementKind::Event,
+        SubjectRef::Memory(memory),
+        predicate,
+        StatementObject::Value(StatementValue::Text(at.to_string())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
+        0.9,
+        EvidenceRef::default(),
+        ExtractorId::from(0),
+        at,
+        1,
+    );
+    event.event_at_unix_nanos = Some(at);
+    let wtxn = metadata
+        .statement_write_txn()
+        .expect("statement transaction");
+    statement_create(&wtxn, __ts(), SessionId::DEFAULT, &event, at).expect("create event");
+    wtxn.commit().expect("commit event");
+
+    let dirs = lexical_dirs(&dir);
+    let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild statements");
+    assert_eq!(report.rows_processed, 1);
+    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open rebuilt index");
+    assert!(matches!(startup.statements_status, IndexStatus::Ready));
+    assert_eq!(
+        count_text_hits(
+            &startup.lexical.statements.index,
+            "object_text",
+            &at.to_string()
+        ),
+        1
+    );
+}
+
+#[test]
 fn rebuild_statements_full_round_trip() {
     let dir = TempDir::new().expect("tempdir");
     let mut metadata = fresh_metadata(dir.path());

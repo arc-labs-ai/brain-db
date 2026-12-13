@@ -228,6 +228,7 @@ async fn encode_with_request_id(
 
 fn encode_request(text: &str, _request_id: [u8; 16]) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
@@ -246,6 +247,7 @@ async fn encode_in_transaction(
     txn_id: [u8; 16],
 ) -> (u128, u64) {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: Some(txn_id),

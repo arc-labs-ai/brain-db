@@ -71,6 +71,14 @@ Ten fields, in that order.
 Buckets at 0.1 resolution match the §00 binding and keep the
 index small without losing useful filter granularity.
 
+Exact-space question and relationship documents use this layout. Their
+`object_text` contains the question or the searchable relationship text, and
+`predicate_name` identifies the document family. Both resolve through the source
+memory's evidence and liveness checks. When FORGET withdraws that source, its
+search records are removed from the lexical index. A generation rebuild excludes
+withdrawn question and relationship documents. Questions also use the statement
+vector index.
+
 ### Index schema and analyzer identity
 
 The reader compares the actual Tantivy schema with the configured schema and
@@ -254,3 +262,7 @@ rebuilt. The shard then serves lexical reads against an empty index
 without complaining. Restoring a shard without its `*.tantivy/`
 directories therefore needs an explicit rebuild, and restoring them
 is the cheaper path.
+
+Occurrence search records use the memory-subject statement projection. Their
+object text contains bounded occurrence evidence and its question keys. The
+source turn owns their lexical and statement-vector lifecycle.

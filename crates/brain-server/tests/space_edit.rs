@@ -262,6 +262,7 @@ async fn create_space(client: &mut TcpStream) {
 
 async fn encode(client: &mut TcpStream, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
 
@@ -1201,7 +1202,7 @@ async fn subscribe(server: &support_harness::Server, space: [u8; 16]) -> TcpStre
             memory_ids: None,
         },
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 1000,
         act_as: None,
     };

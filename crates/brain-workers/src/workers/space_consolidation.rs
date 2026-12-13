@@ -799,7 +799,9 @@ async fn run_consolidation_pass(
                 );
             }
             SpaceEnd::Failed(
-                SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_),
+                SpaceDerivationPortError::Refused(_)
+                | SpaceDerivationPortError::Unavailable(_)
+                | SpaceDerivationPortError::MissingContributor { .. },
             ) => {
                 let delay_ms = retry.borrow_mut().fault(target, now);
                 report.faults += 1;

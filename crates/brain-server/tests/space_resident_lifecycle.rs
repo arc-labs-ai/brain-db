@@ -772,6 +772,7 @@ fn resident_encode_payload(
         identity,
         RESIDENT_ENCODE_REQUEST,
         EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: RequestId::from([42; 16]),
             space_id,
@@ -1983,6 +1984,7 @@ fn file_fixture_postings(
             published.paths.identity().space(),
             id,
             text,
+            None,
         )
         .unwrap();
 }
@@ -2713,7 +2715,7 @@ fn exact_recall_without_include_graph_is_unchanged() {
 }
 
 #[test]
-fn exact_recall_graph_budget_refuses() {
+fn exact_recall_graph_budget_truncates() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let identity = published.paths.identity();
@@ -2745,11 +2747,14 @@ fn exact_recall_graph_budget_refuses() {
         include_graph: true,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
-        assert!(
-            matches!(error, ResidentSpaceRecordsError::SearchBudget { resource: "graph fanout", limit } if limit == GRAPH_FANOUT as u64)
-        );
-    });
+    let metrics = query
+        .execute(operation, &query.plan(identity), |_| true, recall_keys)
+        .expect("bounded graph walk returns a page")
+        .into_parts()
+        .1
+        .expect("graph metrics");
+    assert_eq!(metrics.graph_only().len(), GRAPH_FANOUT);
+    assert_eq!(metrics.diagnostics().graph_truncations, 1);
 }
 
 #[test]
@@ -2846,7 +2851,7 @@ fn overlay_recall_matches_post_commit_ranking() {
         let mut row = resident_memory_row(&published, id, 20);
         row.text_size = text.len() as u32;
         inputs
-            .overlay_encode(row, text.to_owned(), vector, Vec::new())
+            .overlay_encode(row, text.to_owned(), vector, Vec::new(), None)
             .unwrap();
     }
     inputs.overlay_tombstone(recall_id(3)).unwrap();
@@ -2942,7 +2947,7 @@ fn overlay_bm25_stats_leave_committed_stats_unchanged() {
         let mut row = resident_memory_row(&published, recall_id(slot), 20);
         row.text_size = text.len().try_into().unwrap();
         inputs
-            .overlay_encode(row, text.into(), recall_unit_vector(), Vec::new())
+            .overlay_encode(row, text.into(), recall_unit_vector(), Vec::new(), None)
             .unwrap();
     }
     for slot in [1, 3, 7] {
@@ -3024,7 +3029,7 @@ fn overlay_recall_interrupts_without_partial_results() {
         row.text_size = 7;
         row.embedding_model_fp = [3; 16];
         inputs
-            .overlay_encode(row, "orchard".into(), vector, Vec::new())
+            .overlay_encode(row, "orchard".into(), vector, Vec::new(), None)
             .unwrap();
     }
     let resident = fixture.open(&published);
@@ -3074,7 +3079,7 @@ fn overlay_recall_sees_buffered_encode_link_unlink_forget() {
     row.text_size = text.len() as u32;
     let mut inputs = query.inputs();
     inputs
-        .overlay_encode(row, text.to_owned(), vector, Vec::new())
+        .overlay_encode(row, text.to_owned(), vector, Vec::new(), None)
         .unwrap();
     inputs.overlay_tombstone(tombstoned).unwrap();
     let resident = fixture.open(&published);
@@ -3121,6 +3126,7 @@ fn overlay_recall_graph_follows_pending_link() {
             "unmatched graph peer".into(),
             recall_unit_vector(),
             Vec::new(),
+            None,
         )
         .unwrap();
     inputs
@@ -3197,6 +3203,7 @@ fn overlay_recall_graph_follows_pending_link() {
             "pending inline peer".into(),
             recall_unit_vector(),
             vec![(EdgeKind::References, seed, 0.7)],
+            None,
         )
         .unwrap();
     let hits = query
@@ -3297,7 +3304,7 @@ fn overlay_recall_graph_drops_unlinked_and_tombstoned() {
 }
 
 #[test]
-fn overlay_recall_graph_budget_refuses() {
+fn overlay_recall_graph_budget_truncates() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let identity = published.paths.identity();
@@ -3339,12 +3346,14 @@ fn overlay_recall_graph_budget_refuses() {
     let resident = fixture.open(&published);
     let operation_write = resident.try_write(identity).unwrap();
     let operation = operation_write.resident();
-    let result = query.execute_with_inputs(operation, &query.plan(identity), inputs);
-    assert_records_refusal(result, |error| {
-        assert!(
-            matches!(error, ResidentSpaceRecordsError::SearchBudget { resource: "graph fanout", limit } if limit == GRAPH_FANOUT as u64)
-        );
-    });
+    let metrics = query
+        .execute_with_inputs(operation, &query.plan(identity), inputs)
+        .expect("bounded graph walk returns a page")
+        .into_parts()
+        .1
+        .expect("graph metrics");
+    assert_eq!(metrics.graph_only().len(), GRAPH_FANOUT);
+    assert_eq!(metrics.diagnostics().graph_truncations, 1);
     drop(operation_write);
     drop(resident);
 
@@ -3366,7 +3375,7 @@ fn overlay_recall_graph_budget_refuses() {
         let mut row = resident_memory_row(&published, id, 20);
         row.text_size = 4;
         edge_inputs
-            .overlay_encode(row, "peer".into(), recall_unit_vector(), Vec::new())
+            .overlay_encode(row, "peer".into(), recall_unit_vector(), Vec::new(), None)
             .unwrap();
         edge_inputs
             .overlay_link(seed, EdgeKind::References, id, 0.5)
@@ -3415,6 +3424,7 @@ fn overlay_recall_refuses_committed_id() {
             "orchard again".into(),
             recall_unit_vector(),
             Vec::new(),
+            None,
         )
         .unwrap();
     let resident = fixture.open(&published);
@@ -3484,7 +3494,7 @@ fn overlay_recall_pending_link_duplicate_counts_once() {
 }
 
 #[test]
-fn overlay_recall_graph_edge_entry_limit_refuses() {
+fn overlay_recall_graph_edge_entry_limit_truncates() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let identity = published.paths.identity();
@@ -3510,7 +3520,7 @@ fn overlay_recall_graph_edge_entry_limit_refuses() {
         let mut row = resident_memory_row(&published, id, 20);
         row.text_size = 4;
         inputs
-            .overlay_encode(row, "peer".into(), recall_unit_vector(), Vec::new())
+            .overlay_encode(row, "peer".into(), recall_unit_vector(), Vec::new(), None)
             .unwrap();
         inputs
             .overlay_link(seed, EdgeKind::References, id, 0.5)
@@ -3519,16 +3529,14 @@ fn overlay_recall_graph_edge_entry_limit_refuses() {
     let resident = fixture.open(&published);
     let operation_write = resident.try_write(identity).unwrap();
     let operation = operation_write.resident();
-    let result = query.execute_with_inputs(operation, &query.plan(identity), inputs);
-    assert_records_refusal(result, |error| {
-        assert!(matches!(
-            error,
-            ResidentSpaceRecordsError::SearchBudget {
-                resource: "graph edge entry",
-                limit: 2
-            }
-        ));
-    });
+    let metrics = query
+        .execute_with_inputs(operation, &query.plan(identity), inputs)
+        .expect("bounded graph walk returns a page")
+        .into_parts()
+        .1
+        .expect("graph metrics");
+    assert_eq!(metrics.graph_only().len(), 2);
+    assert_eq!(metrics.diagnostics().graph_truncations, 1);
 }
 
 #[test]
@@ -6695,7 +6703,7 @@ fn graph_fixture_with_peers(fixture: &Fixture, published: &Published, peers: u64
 }
 
 #[test]
-fn exact_recall_graph_plan_edge_bound_refuses_with_and_without_metrics() {
+fn exact_recall_graph_plan_edge_bound_truncates_with_and_without_metrics() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let identity = published.paths.identity();
@@ -6709,22 +6717,25 @@ fn exact_recall_graph_plan_edge_bound_refuses_with_and_without_metrics() {
         ..RecallFixtureQuery::lexical("orchard")
     };
     let plan = with_graph_rows(query, identity, 2);
-    for (caller_limit, refused_at) in [(64, 2_u64), (1, 1)] {
+    for (caller_limit, peers) in [(64, 2), (1, 1)] {
         for capture_trace in [false, true] {
-            let result = operation.execute_exact_recall(
-                &plan,
-                QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
-                query.inputs().with_graph_edge_entries(caller_limit),
-                |_| true,
-                recall_keys,
-                capture_trace,
-            );
-            assert_records_refusal(result, |error| {
-                assert!(
-                    matches!(error, ResidentSpaceRecordsError::SearchBudget { resource: "graph edge entry", limit } if limit == refused_at),
-                    "trace {capture_trace}: {error:?}"
-                );
-            });
+            let (hits, metrics) = operation
+                .execute_exact_recall(
+                    &plan,
+                    QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                    query.inputs().with_graph_edge_entries(caller_limit),
+                    |_| true,
+                    recall_keys,
+                    capture_trace,
+                )
+                .expect("bounded graph walk returns a page")
+                .into_parts();
+            assert_eq!(hits.len(), 1 + peers);
+            assert_eq!(metrics.is_some(), capture_trace);
+            if let Some(metrics) = metrics {
+                assert_eq!(metrics.graph_only().len(), peers);
+                assert_eq!(metrics.diagnostics().graph_truncations, 1);
+            }
         }
     }
 }
@@ -6744,15 +6755,14 @@ fn exact_recall_graph_fanout_comes_from_the_plan() {
         limit: 8,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
-        assert!(matches!(
-            error,
-            ResidentSpaceRecordsError::SearchBudget {
-                resource: "graph fanout",
-                limit: 1
-            }
-        ));
-    });
+    let metrics = query
+        .execute(operation, &query.plan(identity), |_| true, recall_keys)
+        .expect("bounded graph walk returns a page")
+        .into_parts()
+        .1
+        .expect("graph metrics");
+    assert_eq!(metrics.graph_only().len(), 1);
+    assert_eq!(metrics.diagnostics().graph_truncations, 1);
     let wide = RecallFixtureQuery {
         graph_fanout: 2,
         ..query
@@ -6764,6 +6774,7 @@ fn exact_recall_graph_fanout_comes_from_the_plan() {
         .1
         .unwrap();
     assert_eq!(metrics.graph_only().len(), 2);
+    assert_eq!(metrics.diagnostics().graph_truncations, 0);
 }
 
 fn hit_edges(output: ExactRecallOutput, id: MemoryId) -> (Vec<(EdgeKind, MemoryId, f32)>, u64) {
@@ -6824,6 +6835,7 @@ fn overlay_recall_lists_pending_symmetric_edge_from_target() {
                 "orchard target".into(),
                 recall_unit_vector(),
                 Vec::new(),
+                None,
             )
             .unwrap();
         inputs.overlay_link(anchor, kind, target, weight).unwrap();
@@ -7312,6 +7324,7 @@ mod stats_crash {
         )
         .with_operation_key(REQUEST);
         let request = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "one durable memory across the stats crash".into(),
             session_id: 0,
             txn_id: None,
@@ -7830,6 +7843,7 @@ mod native_encode_owner {
     fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> (EncodeRequest, [u8; 16]) {
         (
             EncodeRequest {
+                speaker: None,
                 text: text.into(),
                 session_id: 0,
                 txn_id,

@@ -253,6 +253,7 @@ impl LlmExtractor {
         model: &str,
         memory_id: brain_core::MemoryId,
         memory_text: &str,
+        speaker: Option<&str>,
         prior_entities: &[&EntityMention],
         extractor_context: Option<&ExtractorContext>,
         declared_entity_types: Option<&str>,
@@ -276,7 +277,7 @@ impl LlmExtractor {
             declared_kinds,
             anchor_date,
         );
-        let (user_body, stats) = render_prompt_with_context(
+        let (mut user_body, mut stats) = render_prompt_with_context(
             &prompt,
             memory_text,
             prior_entities,
@@ -290,6 +291,8 @@ impl LlmExtractor {
         // ephemeral prompt cache. The per-call body lives in the user
         // message and is never cached — that's the surface area that
         // carries the bounded inferential context.
+        append_turn_speaker(&mut user_body, speaker);
+        stats.approx_input_tokens = approx_tokens_of(&user_body);
         let request = LlmRequest {
             model: model.to_string(),
             system_blocks: build_extractor_system_blocks(inner.examples.as_ref()),
@@ -325,6 +328,7 @@ impl LlmExtractor {
         inner: &LlmExtractorInner,
         memory_id: brain_core::MemoryId,
         memory_text: &str,
+        speaker: Option<&str>,
         prior_entities: &[&EntityMention],
         extractor_context: Option<&ExtractorContext>,
         declared_entity_types: Option<&str>,
@@ -339,7 +343,7 @@ impl LlmExtractor {
             declared_kinds,
             anchor_date,
         );
-        let (body, _stats) = render_prompt_with_context(
+        let (mut body, _stats) = render_prompt_with_context(
             &prompt,
             memory_text,
             prior_entities,
@@ -347,6 +351,7 @@ impl LlmExtractor {
             0,
             memory_id,
         );
+        append_turn_speaker(&mut body, speaker);
         body
     }
 
@@ -365,7 +370,15 @@ impl LlmExtractor {
     /// memory text so the function is total.
     #[must_use]
     pub fn cache_input_hash(&self, ctx: &ExtractionContext<'_>, mem: &Memory) -> [u8; 32] {
-        let text = mem.text.as_deref().unwrap_or("");
+        self.cache_input_hash_for(ctx, mem, mem.text.as_deref().unwrap_or(""))
+    }
+
+    fn cache_input_hash_for(
+        &self,
+        ctx: &ExtractionContext<'_>,
+        mem: &Memory,
+        text: &str,
+    ) -> [u8; 32] {
         let space: [u8; 16] = mem.space.into();
         let Some(inner) = self.inner.as_ref() else {
             return hash_prompt_context(space, ctx.schema_version, text);
@@ -381,6 +394,7 @@ impl LlmExtractor {
             inner,
             mem.id,
             text,
+            mem.speaker.as_deref(),
             &prior_entities,
             extractor_context,
             ctx.declared_entity_types,
@@ -389,6 +403,89 @@ impl LlmExtractor {
             anchor_date.as_deref(),
         );
         hash_prompt_context(space, ctx.schema_version, &body)
+    }
+
+    fn project_turn(
+        &self,
+        parsed: &Value,
+        mem: &Memory,
+        turn: &str,
+        offset: usize,
+        id_base: u16,
+    ) -> Vec<ExtractedItem> {
+        use brain_metadata::{CandidateRefusal, SourceSpan, MAX_DERIVED_QUESTIONS};
+
+        let mut items = self.project_value(parsed);
+        project_occurrences(parsed, mem, turn, self.id.raw(), &mut items);
+        if parsed.get("questions").is_none() {
+            return items;
+        }
+        items.retain(|item| !matches!(item, ExtractedItem::StatementMention(_)));
+        let statements = parsed.get("statements").and_then(Value::as_array);
+        for candidate in statements.into_iter().flatten() {
+            match project_role_claim(candidate, turn, mem.speaker.as_deref(), self.id.raw()) {
+                Ok(claim) if claim.confidence() >= self.confidence_threshold => items.push(claim),
+                Ok(_) => {}
+                Err(reason) => tracing::debug!(%reason, "extracted claim refused"),
+            }
+        }
+        let questions = parsed.get("questions").and_then(Value::as_array);
+        let mut retained = std::collections::HashSet::new();
+        for candidate in questions.into_iter().flatten() {
+            if retained.len() >= MAX_DERIVED_QUESTIONS {
+                break;
+            }
+            let project = || -> Result<_, CandidateRefusal> {
+                let question = candidate
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| text.len() > 1 && text.len() <= 256 && text.ends_with('?'))
+                    .ok_or(CandidateRefusal::InvalidQuestion)?;
+                let quote = candidate
+                    .get("answer")
+                    .and_then(Value::as_str)
+                    .ok_or(CandidateRefusal::InvalidQuote)?;
+                Ok((question, SourceSpan::locate(turn, quote)?))
+            };
+            match project() {
+                Ok((question, answer)) if retained.insert(question) => {
+                    items.push(ExtractedItem::AnsweredQuestion {
+                        text: question.to_owned(),
+                        answer,
+                        extractor_id: self.id.raw(),
+                    });
+                }
+                Ok(_) => {}
+                Err(reason) => tracing::debug!(%reason, "extracted question refused"),
+            }
+        }
+        if offset != 0 {
+            items.retain_mut(|item| {
+                let result = match item {
+                    ExtractedItem::RoleClaim(claim) => {
+                        claim.1.shift(offset).map(|span| claim.1 = span)
+                    }
+                    ExtractedItem::AnsweredQuestion { answer, .. } => {
+                        answer.shift(offset).map(|span| *answer = span)
+                    }
+                    ExtractedItem::Occurrence { assertion, .. } => assertion
+                        .as_ref()
+                        .clone()
+                        .in_batch(offset, id_base)
+                        .map(|record| **assertion = record),
+                    _ => Ok(()),
+                };
+                match result {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        tracing::debug!(%reason, "extraction span refused");
+                        false
+                    }
+                }
+            });
+        }
+        items
     }
 
     fn project_value(&self, parsed: &Value) -> Vec<ExtractedItem> {
@@ -825,11 +922,12 @@ fn format_recent_context_section(neighbors: &[&NeighborMemory], now_unix_nanos: 
         let rel = relative_time_hint(now_unix_nanos, n.created_at_unix_nanos);
         let body = truncate_chars(&n.text, NEIGHBOR_TEXT_CHAR_CAP_IN_PROMPT);
         s.push_str(&format!(
-            "{}. (similarity={:.2}, {}) \"{}\"\n",
+            "{}. (similarity={:.2}, {}) \"{}\" [turn={:032x}]\n",
             i + 1,
             n.similarity_score,
             rel,
-            body
+            body,
+            u128::from(n.memory_id)
         ));
     }
     s.push('\n');
@@ -1402,6 +1500,229 @@ fn project_statement_open(v: &Value, extractor_id: u32) -> Option<ExtractedItem>
     }))
 }
 
+fn append_turn_speaker(body: &mut String, speaker: Option<&str>) {
+    use std::fmt::Write as _;
+
+    if let Some(speaker) = speaker {
+        write!(
+            body,
+            "\n\nTurn speaker: {speaker:?}. Use this author as the reporter. Quote first-person roles from the turn verbatim. A narrated event keeps its named actor."
+        ).expect("writing to a String is infallible");
+    }
+}
+
+fn project_occurrences(
+    parsed: &Value,
+    mem: &Memory,
+    turn: &str,
+    extractor_id: u32,
+    items: &mut Vec<ExtractedItem>,
+) {
+    use brain_metadata::{CandidateRefusal, OccurrenceAssertion, OccurrenceRole, SourceSpan};
+    if parsed.get("version").and_then(Value::as_u64) != Some(1) {
+        return;
+    }
+    let Some(records) = parsed.get("records").and_then(Value::as_array) else {
+        return;
+    };
+    let mut ids = std::collections::HashSet::new();
+    for record in records.iter().take(brain_metadata::MAX_OCCURRENCE_RECORDS) {
+        let project = || {
+            if record.get("turn").and_then(Value::as_str) != Some("current") {
+                return Err(CandidateRefusal::InvalidShape);
+            }
+            let mut fields = record.clone();
+            fields["time"] = match record.get("time").filter(|time| !time.is_null()) {
+                Some(time) => occurrence_time(time, mem)?,
+                None => Value::Null,
+            };
+            let candidate: brain_metadata::OccurrenceCandidate =
+                serde_json::from_value(fields).map_err(|_| CandidateRefusal::InvalidShape)?;
+            let roles = record
+                .get("roles")
+                .and_then(Value::as_array)
+                .ok_or(CandidateRefusal::InvalidRole)?;
+            let roles = roles
+                .iter()
+                .take(brain_metadata::MAX_OCCURRENCE_ROLES)
+                .filter_map(|entry| {
+                    let cite = || {
+                        if entry.get("turn").and_then(Value::as_str) != Some("current") {
+                            return Err(CandidateRefusal::InvalidRole);
+                        }
+                        let role: OccurrenceRole = serde_json::from_value(entry["role"].clone())
+                            .map_err(|_| CandidateRefusal::InvalidRole)?;
+                        let quote = entry["quote"]
+                            .as_str()
+                            .ok_or(CandidateRefusal::InvalidQuote)?;
+                        Ok((role, SourceSpan::locate(turn, quote)?))
+                    };
+                    match cite() {
+                        Ok(role) => Some(role),
+                        Err(reason) => {
+                            tracing::debug!(%reason, "occurrence role refused");
+                            None
+                        }
+                    }
+                })
+                .collect();
+            if candidate.local_id >= 8 {
+                return Err(CandidateRefusal::InvalidShape);
+            }
+            let assertion = OccurrenceAssertion::cite(candidate, turn, roles)?
+                .with_speaker(mem.speaker.as_deref());
+            if let Some(link) = record.get("link").filter(|link| !link.is_null()) {
+                match occurrence_link(link) {
+                    Ok(citation) => return Ok(assertion.with_link(citation)),
+                    Err(reason) => tracing::debug!(%reason, "occurrence link refused"),
+                }
+            }
+            Ok(assertion)
+        };
+        match project() {
+            Ok(assertion) if ids.insert(assertion.local_id()) => {
+                items.push(ExtractedItem::Occurrence {
+                    assertion: Box::new(assertion),
+                    extractor_id,
+                })
+            }
+            Ok(_) => {}
+            Err(reason) => tracing::debug!(%reason, "occurrence assertion refused"),
+        }
+    }
+}
+
+fn occurrence_link(
+    link: &Value,
+) -> Result<brain_metadata::OccurrenceCitation, brain_metadata::CandidateRefusal> {
+    use brain_metadata::{CandidateRefusal, OccurrenceCitation};
+    let source = link["turn"]
+        .as_str()
+        .filter(|turn| turn.len() == 32)
+        .and_then(|turn| u128::from_str_radix(turn, 16).ok())
+        .map(brain_core::MemoryId::from_raw)
+        .ok_or(CandidateRefusal::InvalidRole)?;
+    let quote = link["quote"]
+        .as_str()
+        .filter(|quote| !quote.trim().is_empty())
+        .ok_or(CandidateRefusal::InvalidQuote)?;
+    let kind =
+        serde_json::from_value(link["kind"].clone()).map_err(|_| CandidateRefusal::InvalidRole)?;
+    Ok(OccurrenceCitation {
+        kind,
+        source: source.to_be_bytes(),
+        quote: quote.to_owned(),
+    })
+}
+
+fn occurrence_time(time: &Value, mem: &Memory) -> Result<Value, brain_metadata::CandidateRefusal> {
+    let reference = time["reference_turn"].as_str() == Some("current");
+    let anchor = reference
+        .then(|| {
+            mem.occurred_at_unix_nanos
+                .filter(|nanos| *nanos != 0)
+                .or_else(|| {
+                    mem.created_at_unix_ms
+                        .checked_mul(1_000_000)
+                        .filter(|nanos| *nanos != 0)
+                })
+        })
+        .flatten();
+    let resolve = |absolute: &Value, offset: &Value| {
+        if let Some(offset) = offset.as_i64() {
+            let nanos = offset.checked_mul(1_000_000_000)?;
+            return anchor?.checked_add_signed(nanos);
+        }
+        if reference
+            || time["precision"].as_str() == Some("relative")
+            || time["kind"].as_str() == Some("duration")
+        {
+            return None;
+        }
+        absolute.as_u64()
+    };
+    let start = resolve(&time["start_unix_nanos"], &time["start_offset_seconds"]);
+    let end = resolve(&time["end_unix_nanos"], &time["end_offset_seconds"]);
+    if matches!((start, end), (Some(start), Some(end)) if start > end) {
+        return Err(brain_metadata::CandidateRefusal::InvalidPrecision);
+    }
+    Ok(serde_json::json!({
+        "kind": time["kind"],
+        "precision": time["precision"],
+        "raw": time["raw"],
+        "reference_turn": reference.then_some(mem.id.to_be_bytes()),
+        "reference_unix_nanos": anchor,
+        "start_unix_nanos": start,
+        "end_unix_nanos": end,
+    }))
+}
+
+fn project_role_claim(
+    candidate: &Value,
+    turn: &str,
+    speaker: Option<&str>,
+    extractor_id: u32,
+) -> Result<ExtractedItem, brain_metadata::CandidateRefusal> {
+    use brain_metadata::{CandidateRefusal, ClaimRoles, QualifiedName, SourceSpan, TimePrecision};
+
+    let Some(ExtractedItem::StatementMention(mut claim)) =
+        project_statement_open(candidate, extractor_id)
+    else {
+        return Err(CandidateRefusal::InvalidRole);
+    };
+    let name =
+        QualifiedName::parse(&claim.predicate_qname).map_err(|_| CandidateRefusal::InvalidRole)?;
+    brain_core::validate_namespace_name(name.namespace())
+        .map_err(|_| CandidateRefusal::InvalidRole)?;
+    brain_protocol::schema::validator::validate_predicate_name(name.name())
+        .map_err(|_| CandidateRefusal::InvalidRole)?;
+
+    let roles = candidate
+        .get("roles")
+        .ok_or(CandidateRefusal::InvalidRole)?;
+    let optional = |key| match roles.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(quote)) => SourceSpan::locate(turn, quote).map(Some),
+        _ => Err(CandidateRefusal::InvalidRole),
+    };
+    let required = |key| optional(key)?.ok_or(CandidateRefusal::InvalidRole);
+    let actor = required("actor")?;
+    let predicate = required("predicate")?;
+    let object = required("object")?;
+    let place = optional("place")?;
+    let reporter = optional("reporter")?;
+    let time = match (optional("time")?, roles.get("time_precision")) {
+        (None, Some(Value::Null)) => None,
+        (Some(span), Some(Value::String(precision))) => {
+            let precision = match precision.as_str() {
+                "year" => TimePrecision::Year,
+                "month" => TimePrecision::Month,
+                "day" => TimePrecision::Day,
+                "instant" => TimePrecision::Instant,
+                "relative" => TimePrecision::Relative,
+                _ => return Err(CandidateRefusal::InvalidPrecision),
+            };
+            Some((span, precision))
+        }
+        _ => return Err(CandidateRefusal::InvalidPrecision),
+    };
+    let claim_roles = ClaimRoles::new(actor, predicate, object, place, time, reporter);
+    claim.subject_text = Some(
+        claim_roles
+            .actor_name(turn, speaker)
+            .ok_or(CandidateRefusal::InvalidRole)?
+            .to_owned(),
+    );
+    claim.subject_is_self = false;
+    claim.object_text = Some(
+        object
+            .text(turn)
+            .ok_or(CandidateRefusal::InvalidRole)?
+            .to_owned(),
+    );
+    Ok(ExtractedItem::RoleClaim(Box::new((claim, claim_roles))))
+}
+
 /// Project a relation entry from the structured-output shape
 /// `{ "relations": [...] }`. Reads the relation_type qname directly
 /// off the LLM's emission.
@@ -1471,6 +1792,57 @@ impl Extractor for LlmExtractor {
     }
 
     fn run<'a>(&'a self, ctx: &'a ExtractionContext<'a>, mem: &'a Memory) -> ExtractionFuture<'a> {
+        const BATCH_BYTES: usize = 16 * 1024;
+        let text = mem.text.as_deref().unwrap_or("");
+        let occurrence_schema = self
+            .inner
+            .as_ref()
+            .and_then(|inner| inner.response_schema.as_ref())
+            .is_some_and(|schema| schema.raw().pointer("/properties/records").is_some());
+        if !occurrence_schema || text.len() <= BATCH_BYTES {
+            return self.run_turn(ctx, mem, text, 0, 0);
+        }
+        Box::pin(async move {
+            let started = ctx.now_unix_nanos;
+            let mut merged = ExtractionResult::success(Vec::new(), started, started);
+            let mut offset = 0;
+            let mut id_base = 0u16;
+            while offset < text.len() {
+                let end = text.floor_char_boundary((offset + BATCH_BYTES).min(text.len()));
+                let mut batch = self
+                    .run_turn(ctx, mem, &text[offset..end], offset, id_base)
+                    .await;
+                merged.cost_micro_usd = merged.cost_micro_usd.saturating_add(batch.cost_micro_usd);
+                if batch.status != ExtractionStatus::Success {
+                    return batch.with_cost(merged.cost_micro_usd);
+                }
+                merged.items.append(&mut batch.items);
+                offset = end;
+                let Some(next) = id_base.checked_add(8) else {
+                    return ExtractionResult::failure(
+                        "extraction input exceeds batch limit",
+                        started,
+                        started,
+                    )
+                    .with_cost(merged.cost_micro_usd)
+                    .with_failure_class(ExtractionFailureClass::Permanent);
+                };
+                id_base = next;
+            }
+            merged
+        })
+    }
+}
+
+impl LlmExtractor {
+    fn run_turn<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mem: &'a Memory,
+        text: &'a str,
+        offset: usize,
+        id_base: u16,
+    ) -> ExtractionFuture<'a> {
         Box::pin(async move {
             let started = ctx.now_unix_nanos;
             let Some(inner) = self.inner.as_ref() else {
@@ -1527,7 +1899,6 @@ impl Extractor for LlmExtractor {
             };
             let client = credential.client.clone();
 
-            let text = mem.text.as_deref().unwrap_or("");
             // Cache key hashes the full materialized prompt context (text +
             // anchor date + declared types/kinds + candidate predicates +
             // prior entities + bounded neighbor/summary context), the active
@@ -1535,7 +1906,11 @@ impl Extractor for LlmExtractor {
             // only the text would serve a stale/wrong extraction whenever any
             // of those changed — and would leak one tenant's extraction to
             // another for byte-identical text.
-            let input_hash = self.cache_input_hash(ctx, mem);
+            let input_hash = if text.len() == mem.text.as_deref().map_or(0, str::len) {
+                self.cache_input_hash(ctx, mem)
+            } else {
+                self.cache_input_hash_for(ctx, mem, text)
+            };
             let model_id_hash = client.model_id_hash();
             let extractor_id_raw = self.id.raw();
             // The cache is reached only for a memory whose row names a subject:
@@ -1571,7 +1946,7 @@ impl Extractor for LlmExtractor {
                 if let Some(response_blob) = read.into_hit() {
                     return match decode_cached(&response_blob) {
                         Ok(parsed) => {
-                            let items = self.project_value(&parsed);
+                            let items = self.project_turn(&parsed, mem, text, offset, id_base);
                             ExtractionResult::success(items, started, started)
                         }
                         Err(e) => ExtractionResult::failure(
@@ -1613,6 +1988,7 @@ impl Extractor for LlmExtractor {
                 client.model(),
                 mem.id,
                 text,
+                mem.speaker.as_deref(),
                 &prior_entities,
                 extractor_context,
                 ctx.declared_entity_types,
@@ -1648,6 +2024,12 @@ impl Extractor for LlmExtractor {
             let mut total_tokens: u64 = 0;
 
             // ----- 3. First LLM call -------------------------------------------
+            tracing::debug!(
+                extractor_id = extractor_id_raw,
+                memory_id = %format_args!("{:032x}", u128::from(mem.id)),
+                attempt = 1,
+                "extraction model call"
+            );
             let resp1 = match client.complete(request.clone()).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1716,6 +2098,11 @@ impl Extractor for LlmExtractor {
                         .with_cost(cost_micro)
                         .with_failure_class(ExtractionFailureClass::Permanent);
                     }
+                    Err(error) if schema.raw().pointer("/properties/records").is_some() => {
+                        return ExtractionResult::failure(error.to_string(), started, started)
+                            .with_cost(cost_micro)
+                            .with_failure_class(ExtractionFailureClass::Permanent);
+                    }
                     Err(err1) => {
                         tracing::debug!(
                             target: "brain_extractors::llm",
@@ -1748,6 +2135,12 @@ impl Extractor for LlmExtractor {
                                 err1.model_feedback()
                             ),
                         });
+                        tracing::debug!(
+                            extractor_id = extractor_id_raw,
+                            memory_id = %format_args!("{:032x}", u128::from(mem.id)),
+                            attempt = 2,
+                            "extraction model call"
+                        );
                         let resp2 = match client.complete(request).await {
                             Ok(r) => r,
                             Err(e) => {
@@ -1857,7 +2250,7 @@ impl Extractor for LlmExtractor {
             }
 
             // ----- 6. Project to ExtractedItem[] -------------------------------
-            let items = self.project_value(&parsed);
+            let items = self.project_turn(&parsed, mem, text, offset, id_base);
             ExtractionResult::success(items, started, started).with_cost(cost_micro)
         })
     }

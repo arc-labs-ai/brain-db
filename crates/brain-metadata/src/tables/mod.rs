@@ -50,6 +50,64 @@ pub mod text;
 pub mod vector_pointer;
 pub mod worker_checkpoints;
 
+/// An invalid archive at a specific durable table address.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid stored row in {table} at key {key}: {source}")]
+pub struct StoredRowDecodeError {
+    table: &'static str,
+    key: String,
+    #[source]
+    source: rkyv::rancor::Error,
+}
+
+impl StoredRowDecodeError {
+    fn new(table: &'static str, key: &[u8], source: rkyv::rancor::Error) -> Self {
+        Self {
+            table,
+            key: format!("{key:02x?}"),
+            source,
+        }
+    }
+}
+
+/// Preserve the archive's redb type identity while reading its raw bytes.
+#[derive(Debug)]
+pub struct ArchiveBytes<V>(std::marker::PhantomData<V>);
+
+impl<V: redb::Value> redb::Value for ArchiveBytes<V> {
+    type SelfType<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
+    type AsBytes<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
+
+    fn fixed_width() -> Option<usize> {
+        V::fixed_width()
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+    where
+        Self: 'a,
+    {
+        data
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+    where
+        Self: 'a,
+        Self: 'b,
+    {
+        value
+    }
+
+    fn type_name() -> redb::TypeName {
+        V::type_name()
+    }
+}
+
 /// Boilerplate `redb::Value` impl for an rkyv-archived struct.
 ///
 /// Each value type in the phase bodies uses the same encoding
@@ -292,6 +350,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     crate::space_work_hint::materialize_work_pending_table(wtxn)?;
     crate::space_repair_journal::materialize_space_repair_intent(wtxn)?;
     crate::space_session_index::materialize_space_session_index(wtxn)?;
+    crate::space_exchange::materialize_tables(wtxn)?;
+    session::materialize_session_ordinals(wtxn)?;
     crate::space_entity_vectors::materialize_space_entity_vector_tables(wtxn)?;
     crate::space_statement_vectors::materialize_space_statement_vector_tables(wtxn)?;
     Ok(())

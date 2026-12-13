@@ -22,7 +22,7 @@ use brain_planner::query::{
     AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse, GraphExpand, Hydrate,
     LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorMetrics, PhysicalPlan,
     PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan, SpacePlanContext, SpaceStats,
-    EXACT_RECALL_BUDGET,
+    EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -32,9 +32,9 @@ use brain_protocol::envelope::request::{MemoryKindWire, RecallRequest, RecallSco
 use brain_protocol::envelope::response::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryResult, RankedItemKindWire,
     RecallResponseFrame, RecallTrace, RecallTraceAssembly, RecallTraceCandidate,
-    RecallTraceCoverage, RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed,
-    RecallTraceFilterChain, RecallTraceFusion, RecallTraceFusionItem, RecallTraceGap,
-    RecallTraceReadStrategy, RecallTraceRerank, RecallTraceResolution,
+    RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason, RecallTraceDroppedId,
+    RecallTraceEmbed, RecallTraceFilterChain, RecallTraceFusion, RecallTraceFusionItem,
+    RecallTraceGap, RecallTraceReadStrategy, RecallTraceRerank, RecallTraceResolution,
     RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
     RecallTraceSpaceRead, RecallTraceStatementSource,
 };
@@ -63,10 +63,6 @@ pub const DEFAULT_RECALL_RESULTS: u32 = 50;
 /// `HashSet` for the post-filter pass. The bound is generous — far above any
 /// legitimate scoping need.
 pub const MAX_RECALL_FILTER_ENTRIES: usize = 1024;
-
-// Graph expansion walks one hop and reads at most this many edges per seed.
-const GRAPH_DEPTH: usize = 1;
-const GRAPH_FANOUT: usize = 200;
 
 /// A claim request: the caller-declared cell, the claim shape asked for and,
 /// for a paged `SET`, where the previous page ended.
@@ -285,6 +281,7 @@ pub struct ResidentRecall {
     cue_embed: CueEmbedReport,
     statement_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
     statement_lanes: StatementLanes<'static>,
+    occurrence_names: Option<Arc<brain_metadata::GenerationReadKeys>>,
     statement_candidates: StatementCandidateLimit,
 }
 
@@ -500,9 +497,15 @@ impl ResidentRecall {
             query_vector,
             cue_embed,
             statement_retriever: None,
+            occurrence_names: None,
             statement_lanes: StatementLanes::default(),
             statement_candidates: ctx.planner_ctx.config.statement_candidates,
         })
+    }
+
+    pub fn with_occurrence_names(mut self, keys: Arc<brain_metadata::GenerationReadKeys>) -> Self {
+        self.occurrence_names = Some(keys);
+        self
     }
 
     pub fn with_statement_search(
@@ -637,7 +640,14 @@ impl ResidentRecall {
             req.confidence_threshold,
         )
         .read_at(now)
+        .with_occurrence_scope(
+            self.occurrence_names
+                .as_deref()
+                .map(|keys| keys as &dyn brain_metadata::NameTagKey),
+            req.as_of_record_time_unix_nanos,
+        )
         .with_salience_floor(req.salience_floor)
+        .with_text(req.include_text)
         .with_diversity_threshold(self.diversity_threshold)
         .with_statement_lanes(self.statement_lanes, self.statement_candidates);
         if let Some(retriever) = self.statement_retriever.as_deref() {
@@ -691,6 +701,8 @@ impl ResidentRecall {
         for mut hit in matches {
             let (matched_statements, statement_supported) = hit.take_statement_support();
             let weight = hit.weight();
+            let exchange = hit.take_exchange();
+            let speaker = hit.take_speaker();
             let (row, text, ranking, edges) = hit.into_parts();
             let kind = row
                 .kind()
@@ -712,9 +724,11 @@ impl ResidentRecall {
             }
             ids.push(ranking.id);
             memories.push(MemoryResult {
+                speaker,
                 memory_id: row.memory_id().raw(),
                 text,
                 matched_statements,
+                exchange,
                 similarity_score: similarity,
                 confidence: similarity,
                 salience: weight.salience_now(),
@@ -943,6 +957,8 @@ struct ResidentTraceStages<'a> {
     semantic: Option<ResidentTraceLane<'a>>,
     graph: Option<ResidentTraceLane<'a>>,
     graph_only: &'a [RankedItemId],
+    diagnostics: Option<&'a RecallTraceDiagnostics>,
+    occurrence: brain_protocol::ops::memory::RecallTraceOccurrence,
     fusion: Option<OperatorMetrics>,
     limit: Option<OperatorMetrics>,
     fusion_details: &'a [FusedItem],
@@ -968,6 +984,8 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             semantic: metrics.semantic().map(ResidentTraceLane::from),
             graph,
             graph_only: metrics.graph_only(),
+            diagnostics: Some(metrics.diagnostics()),
+            occurrence: *metrics.occurrence(),
             fusion: metrics.fusion(),
             limit: metrics.limit(),
             fusion_details: metrics.fusion_details(),
@@ -1128,6 +1146,8 @@ fn resident_recall_trace(
         ));
     }
     Some(Box::new(RecallTrace {
+        occurrence: stages.occurrence,
+        diagnostics: stages.diagnostics.cloned().unwrap_or_default(),
         retrievers,
         space_reads: stages
             .semantic
@@ -1172,7 +1192,7 @@ fn resident_recall_trace(
         total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + cue_embed.ms,
         fusion,
         assembly: RecallTraceAssembly {
-            graph_only_demoted: memory_ids_wire(stages.graph_only),
+            graph_only: memory_ids_wire(stages.graph_only),
             statement_sourced: stages.statement_sources.to_vec(),
             projector_dropped: Vec::new(),
             order_into_resolution: memory_ids_wire(ids),
@@ -1278,7 +1298,6 @@ fn normalize_recall(req: &mut RecallRequest, claim_addressed: bool) -> Result<()
     if req.max_results > MAX_RECALL_RESULTS {
         req.max_results = MAX_RECALL_RESULTS;
     }
-    req.include_text = true;
     if let Some(ref ctxs) = req.session_filter {
         if ctxs.len() > MAX_RECALL_FILTER_ENTRIES {
             return Err(OpError::InvalidRequest(format!(
@@ -1890,7 +1909,9 @@ pub mod tests {
     /// Minimal memory result for testing response encoding.
     fn mr_min(id: u128) -> MemoryResult {
         MemoryResult {
+            speaker: None,
             matched_statements: Vec::new(),
+            exchange: Vec::new(),
             memory_id: id,
             text: String::new(),
             similarity_score: 0.0,
@@ -2213,6 +2234,8 @@ pub mod tests {
                 posting_entries: 0,
             }),
             graph_only: &[reached],
+            diagnostics: None,
+            occurrence: Default::default(),
             fusion: None,
             limit: None,
             fusion_details: &[],
@@ -2237,7 +2260,7 @@ pub mod tests {
         assert_eq!(graph.candidate_count, 1);
         assert_eq!(graph.candidates[0].item_id, MemoryId::pack(1, 2, 1).raw());
         assert_eq!(
-            trace.assembly.graph_only_demoted,
+            trace.assembly.graph_only,
             vec![MemoryId::pack(1, 2, 1).raw()]
         );
 
@@ -2248,6 +2271,8 @@ pub mod tests {
             semantic: None,
             graph: None,
             graph_only: &[],
+            diagnostics: None,
+            occurrence: Default::default(),
             fusion: None,
             limit: None,
             fusion_details: &[],
@@ -2264,7 +2289,7 @@ pub mod tests {
         )
         .unwrap();
         assert_eq!(trace.retrievers.len(), 2);
-        assert!(trace.assembly.graph_only_demoted.is_empty());
+        assert!(trace.assembly.graph_only.is_empty());
     }
 
     #[test]
@@ -2313,6 +2338,8 @@ pub mod tests {
             lexical: None,
             graph: None,
             graph_only: &[],
+            diagnostics: None,
+            occurrence: Default::default(),
             semantic: Some(ResidentTraceLane {
                 operator: measured(84, over_wire_count, 4),
                 candidate_limit: 80,
@@ -2814,6 +2841,7 @@ pub mod tests {
             query_vector: Some(([1; 16], [0.5; brain_embed::VECTOR_DIM])),
             cue_embed: CueEmbedReport::default(),
             statement_retriever: Some(Arc::new(NoStatements)),
+            occurrence_names: None,
             statement_lanes: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
         };
@@ -2897,6 +2925,7 @@ pub mod tests {
             query_vector: None,
             cue_embed: CueEmbedReport::default(),
             statement_retriever: Some(Arc::new(NoStatements)),
+            occurrence_names: None,
             statement_lanes: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
         }

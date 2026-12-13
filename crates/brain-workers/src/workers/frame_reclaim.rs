@@ -876,6 +876,7 @@ mod tests {
 
     fn upsert(n: u64) -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, n, 0),
             text: format!("memory {n}"),
             vector: Box::new([n as f32 / 16.0; VECTOR_DIM]),

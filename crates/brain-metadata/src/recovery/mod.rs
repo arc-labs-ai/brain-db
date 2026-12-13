@@ -872,6 +872,7 @@ mod tests {
         )
         .expect("the fixture key source holds the space-level payload key");
         EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: rid(byte),
             space_id: scope.space(),

@@ -101,6 +101,7 @@ fn consolidated_memory(
         WriteId::from_request(request, space),
         space,
         Phase::UpsertMemory {
+            speaker: None,
             id: memory,
             text: "a summary of both memories".into(),
             vector: Box::new([0.4; brain_core::VECTOR_DIM]),

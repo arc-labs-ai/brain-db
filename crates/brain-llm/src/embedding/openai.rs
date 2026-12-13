@@ -127,6 +127,20 @@ impl OpenAiEmbeddings {
     pub fn endpoint(&self) -> &EmbedEndpoint {
         &self.endpoint
     }
+
+    /// Encode an embeddings request for the probe's requested width.
+    pub fn body_at_width(&self, texts: &[&str], dimensions: u32) -> Result<Vec<u8>, EmbedError> {
+        serde_json::to_vec(&EmbeddingsRequest {
+            model: self.endpoint.model(),
+            input: texts,
+            dimensions,
+            encoding_format: "base64",
+        })
+        .map_err(|e| EmbedError::ProviderDecode {
+            provider: PROVIDER_OPENAI,
+            detail: format!("embeddings request serialise: {e}"),
+        })
+    }
 }
 
 impl std::fmt::Debug for OpenAiEmbeddings {
@@ -171,16 +185,7 @@ impl EmbeddingProvider for OpenAiEmbeddings {
     }
 
     fn body(&self, texts: &[&str]) -> Result<Vec<u8>, EmbedError> {
-        serde_json::to_vec(&EmbeddingsRequest {
-            model: self.endpoint.model(),
-            input: texts,
-            dimensions: self.endpoint.dimensions(),
-            encoding_format: "base64",
-        })
-        .map_err(|e| EmbedError::ProviderDecode {
-            provider: PROVIDER_OPENAI,
-            detail: format!("embeddings request serialise: {e}"),
-        })
+        self.body_at_width(texts, self.endpoint.dimensions())
     }
 
     /// One row per `data` entry, ordered by the endpoint's own `index`, with

@@ -130,6 +130,7 @@ fn session_delete(space: Space, session: u64, hard: bool) -> RequestBody {
 
 fn encode_request(space: Space, subject: &str, session: u64, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: session,
         txn_id: None,

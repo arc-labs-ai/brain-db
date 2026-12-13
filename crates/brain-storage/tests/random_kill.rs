@@ -112,6 +112,7 @@ fn gen_record(rng: &mut u64, slot: u64) -> WalRecord {
     let r4 = rng_next(rng);
 
     let payload = EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: MemoryId::pack(FIXTURE_NAMESPACE, slot, 1),
         request_id: RequestId::from(bytes16_from(r1)),
         space_id: SpaceId::from(bytes16_from(r2)),

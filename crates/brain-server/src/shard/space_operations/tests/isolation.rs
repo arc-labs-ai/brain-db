@@ -53,6 +53,7 @@ fn owner_with(
         RedbCommittedWatermark::new(),
         bounds,
         None,
+        Default::default(),
         super::super::stats_rebuild::test_executor(),
         None,
     )

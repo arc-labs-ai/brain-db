@@ -80,7 +80,9 @@ fn base_frame() -> RecallResponseFrame {
 
 fn memory() -> MemoryResult {
     MemoryResult {
+        speaker: None,
         matched_statements: Vec::new(),
+        exchange: Vec::new(),
         memory_id: 7u128,
         text: "deploy with just deploy".into(),
         similarity_score: 0.5,

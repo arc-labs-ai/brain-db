@@ -659,6 +659,7 @@ fn space_transaction_member(
                 WriteId::from_request(request_id, identity.space()),
                 identity.space(),
                 Phase::UpsertMemory {
+                    speaker: encode.speaker.clone(),
                     id: encode.memory_id,
                     text: encode.text.clone(),
                     vector: Box::new(encode.vector),

@@ -233,6 +233,7 @@ impl Client {
         txn_id: Option<[u8; 16]>,
     ) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id,

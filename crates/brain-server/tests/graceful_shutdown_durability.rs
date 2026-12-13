@@ -203,6 +203,7 @@ async fn create_space(client: &mut TcpStream) {
 /// memory_id.
 async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
@@ -504,6 +505,7 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
         create_space(&mut client).await;
 
         let burst_request = |i: u32| EncodeRequest {
+            speaker: None,
             text: format!("burst drain memory number {i} sentinel phrase zebra{i}"),
             session_id: 0,
             txn_id: None,

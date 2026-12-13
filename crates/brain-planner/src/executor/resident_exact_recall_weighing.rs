@@ -1,7 +1,5 @@
-//! Bounded weighing of one recall's fused candidates. The page cutoff uses
-//! only ordinary hits because a summary can be redundant. The graph seed
-//! cutoff uses every weighed direct hit. Diversity requires fully weighed
-//! candidates because it can promote any novel hit onto the page.
+//! Bounded weighing of one recall's fused candidates. Diversity requires
+//! fully weighed candidates because it can promote any novel hit onto the page.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -73,37 +71,30 @@ enum Visit {
     Weighed,
 }
 
-/// One recall's fused candidates as weighing reaches them: direct candidates
-/// first, then graph-only candidates, each run in fused order.
+/// One recall's candidates in fused score order.
 pub struct BoundedWeighing {
     items: Vec<FusedItem>,
     ids: Vec<MemoryId>,
     visits: Vec<Visit>,
     positions: HashMap<MemoryId, usize>,
-    direct: usize,
     cursor: usize,
     weighed: Vec<usize>,
     page: TopScores,
-    seeds: TopScores,
     summaries: ConsolidatedHits,
     weights: HashMap<MemoryId, RecallWeight>,
     exhaustive: bool,
 }
 
 impl BoundedWeighing {
-    /// Weighing for a page of `limit` hits whose graph walk, if any, starts
-    /// from the best `seeds` direct hits.
-    pub fn new(limit: usize, seeds: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
             items: Vec::new(),
             ids: Vec::new(),
             visits: Vec::new(),
             positions: HashMap::new(),
-            direct: 0,
             cursor: 0,
             weighed: Vec::new(),
             page: TopScores::new(limit),
-            seeds: TopScores::new(seeds),
             summaries: ConsolidatedHits::default(),
             weights: HashMap::new(),
             exhaustive: false,
@@ -116,60 +107,14 @@ impl BoundedWeighing {
         self
     }
 
-    /// Weighs the direct candidates `ranks`, in fused order, as far as the
-    /// page and the graph seeds need.
-    pub fn weigh_direct(
+    /// Weighs candidates in fused order as far as the page requires.
+    pub fn weigh_candidates(
         &mut self,
         reads: &mut impl CandidateReads,
         ranks: Vec<FusedItem>,
     ) -> RecallResult<()> {
         self.append(reads, ranks)?;
-        self.direct = self.items.len();
         self.settle(reads)
-    }
-
-    /// The best `count` weighed direct hits, ties in fused order.
-    pub fn seeds(&self, count: usize) -> Vec<MemoryId> {
-        let mut direct: Vec<usize> = self
-            .weighed
-            .iter()
-            .copied()
-            .filter(|at| *at < self.direct)
-            .collect();
-        direct.sort_by(|left, right| {
-            self.items[*right]
-                .fused_score
-                .total_cmp(&self.items[*left].fused_score)
-                .then(left.cmp(right))
-        });
-        direct
-            .into_iter()
-            .take(count)
-            .map(|at| self.ids[at])
-            .collect()
-    }
-
-    /// Whether `memory` is a direct candidate.
-    pub fn is_direct(&self, memory: MemoryId) -> bool {
-        self.positions
-            .get(&memory)
-            .is_some_and(|at| *at < self.direct)
-    }
-
-    /// Joins candidates reached only by graph expansion. `ranked` turns the
-    /// lowest weighed direct score into their fused candidates, best first.
-    pub fn weigh_graph(
-        &mut self,
-        reads: &mut impl CandidateReads,
-        ranked: impl FnOnce(f64) -> Vec<FusedItem>,
-    ) -> RecallResult<()> {
-        self.seeds = TopScores::new(0);
-        let direct_complete = self.is_complete();
-        self.append(reads, ranked(self.lowest_direct()))?;
-        if direct_complete {
-            self.settle(reads)?;
-        }
-        Ok(())
     }
 
     /// Candidates the recall keeps: every one not under the salience floor.
@@ -226,26 +171,16 @@ impl BoundedWeighing {
         Ok(())
     }
 
-    /// The score a candidate must reach to enter the page or the seeds;
-    /// `None` while either still has room.
+    /// The score a candidate must reach to enter a full page.
     fn bar(&self) -> Option<f64> {
         if self.exhaustive {
             return None;
         }
-        Some(self.page.bar()?.min(self.seeds.bar()?))
+        self.page.bar()
     }
 
     fn below_bar(&self, score: f64) -> bool {
         self.bar().is_some_and(|bar| score < bar)
-    }
-
-    /// Whether every candidate is weighed or dropped.
-    fn is_complete(&self) -> bool {
-        self.cursor == self.items.len()
-            && !self
-                .visits
-                .iter()
-                .any(|visit| matches!(visit, Visit::Deferred))
     }
 
     fn settle(&mut self, reads: &mut impl CandidateReads) -> RecallResult<()> {
@@ -285,9 +220,6 @@ impl BoundedWeighing {
         self.weights.insert(id, weight);
         let score = self.items[at].fused_score;
         self.weighed.push(at);
-        if at < self.direct {
-            self.seeds.push(score);
-        }
         if summary {
             if let Some(sources) = reads.sources(id)? {
                 self.summaries.note(id, sources);
@@ -296,15 +228,6 @@ impl BoundedWeighing {
             self.page.push(score);
         }
         Ok(())
-    }
-
-    fn lowest_direct(&self) -> f64 {
-        self.weighed
-            .iter()
-            .filter(|at| **at < self.direct)
-            .map(|at| self.items[*at].fused_score)
-            .min_by(f64::total_cmp)
-            .unwrap_or(0.0)
     }
 }
 

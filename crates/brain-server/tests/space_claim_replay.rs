@@ -217,6 +217,7 @@ fn test_namespace_paths(data_dir: &std::path::Path) -> brain_storage::NamespaceP
 
 async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

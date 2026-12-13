@@ -64,6 +64,7 @@ fn subject_encode(
         WriteId::from_request(request, space),
         space,
         Phase::UpsertMemory {
+            speaker: None,
             id: memory,
             text: SIBLING_TEXT.into(),
             vector: Box::new([0.5; brain_core::VECTOR_DIM]),

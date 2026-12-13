@@ -136,6 +136,8 @@ pub enum Opcode {
     EmbedCredentialDeleteResp = 0x00FC,
     SpaceStateReq = 0x007D,
     SpaceStateResp = 0x00FD,
+    SpaceStatusReq = 0x0060,
+    SpaceStatusResp = 0x00E0,
     ReceiptLookupReq = 0x007E,
     ReceiptLookupResp = 0x00FE,
 
@@ -353,6 +355,8 @@ impl Opcode {
             0x00FC => Self::EmbedCredentialDeleteResp,
             0x007D => Self::SpaceStateReq,
             0x00FD => Self::SpaceStateResp,
+            0x0060 => Self::SpaceStatusReq,
+            0x00E0 => Self::SpaceStatusResp,
             0x007E => Self::ReceiptLookupReq,
             0x00FE => Self::ReceiptLookupResp,
 
@@ -631,6 +635,8 @@ mod tests {
         (0x00FC, Opcode::EmbedCredentialDeleteResp),
         (0x007D, Opcode::SpaceStateReq),
         (0x00FD, Opcode::SpaceStateResp),
+        (0x0060, Opcode::SpaceStatusReq),
+        (0x00E0, Opcode::SpaceStatusResp),
         (0x007E, Opcode::ReceiptLookupReq),
         (0x00FE, Opcode::ReceiptLookupResp),
         // Errors

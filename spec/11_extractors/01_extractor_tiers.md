@@ -719,6 +719,15 @@ Per `target`:
 
 Items below `confidence_threshold` are skipped.
 
+The system extraction response includes role quotations for each claim and up
+to three questions with answer quotations. The extractor retains a valid
+response envelope when individual candidates fail schema validation. It checks
+quotations against the original turn and refuses an individual malformed
+candidate with a typed reason. A reported event names its actor in the actor
+role and its speaker in the reporter role. Questions and relations are emitted
+by the same extraction request. The existing statement embedding worker batches
+accepted question text with other eligible statement inputs.
+
 ### 25. LLM determinism
 
 Per [`./00_purpose.md`](./00_purpose.md):
@@ -917,3 +926,18 @@ Cost: typically one Claude Haiku call per Tier 2 hit. Cache hits on the role + s
   (`approx_input_tokens` uses `chars / 4`).
 - Local LLM backends.
 - `STATEMENT_ADD_EVIDENCE` for richer per-call confidence.
+
+### Occurrence extraction
+
+The system LLM extractor requests version 1 records alongside its entity,
+claim, relation and turn-question projections. Each 16 KiB UTF-8 batch uses
+one completion on a cache miss. Large turns split in source order at UTF-8
+boundaries. Returned ranges are rebased to the source turn. Each batch supplies
+up to eight local record IDs and each record supplies at most two question keys.
+A source derivation retains up to eight accepted records in input order.
+
+Record and role citations name the current turn. The provider schema restricts
+those IDs and apply validates each role quotation independently. A refused
+role leaves the other cited roles available. A relative time uses the cited
+turn's time and retains its raw phrase when it has no resolvable anchor. A link
+proposal cites a displayed prior turn by ID and exact quotation.

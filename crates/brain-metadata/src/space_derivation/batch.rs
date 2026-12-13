@@ -11,7 +11,7 @@ use brain_core::NamespaceId;
 use brain_storage::{wal::Lsn, SpaceIdentity};
 
 use super::{
-    advance_next_lsn, apply_space_derivation_in_txn, SpaceDerivation, SpaceDerivationApplied,
+    advance_next_lsn, apply_space_derivation_member, SpaceDerivation, SpaceDerivationApplied,
     SpaceDerivationError, SpaceDerivationInvalid,
 };
 use crate::entity::ops::EntityOpError;
@@ -28,7 +28,7 @@ pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
 
 /// The LSN a check applies under. A check is rolled back, so its receipts
 /// never persist; the committed LSN is known only once the record is logged.
-const CHECK_LSN: Lsn = Lsn(1);
+pub const CHECK_LSN: Lsn = Lsn(1);
 
 /// Checks every member in order inside `db_txn`, each against the rows the
 /// earlier members wrote. The caller rolls `db_txn` back.
@@ -72,7 +72,13 @@ pub fn commit_space_derivations(
     let mut applied = Vec::with_capacity(derivations.len());
     for (index, derivation) in derivations.iter().enumerate() {
         require_batch_member(&derivations[..index], owner(&derivations[0]), derivation)?;
-        applied.push(apply_space_derivation_in_txn(&txn, derivation, keys, lsn)?);
+        applied.push(apply_space_derivation_member(
+            &txn,
+            derivation,
+            keys,
+            lsn,
+            Some(index as u32),
+        )?);
     }
     advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
@@ -160,7 +166,7 @@ fn check_members(
         .map(|(index, derivation)| {
             let earlier = members[..index].iter().copied();
             require_batch_member(earlier, batch, derivation)?;
-            apply_space_derivation_in_txn(db_txn, derivation, keys, CHECK_LSN)
+            apply_space_derivation_member(db_txn, derivation, keys, CHECK_LSN, None)
         })
         .collect()
 }

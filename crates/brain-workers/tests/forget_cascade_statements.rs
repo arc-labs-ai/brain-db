@@ -193,6 +193,7 @@ fn seed_statement(
 
 fn upsert_memory(writer: &RealWriterHandle, id: MemoryId) {
     let phase = Phase::UpsertMemory {
+        speaker: None,
         id,
         text: format!("memory-{}", id.slot()),
         vector: Box::new([0.0f32; VECTOR_DIM]),

@@ -46,7 +46,9 @@ use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
 use crate::space_session_index::SessionIndexRead;
 use crate::system_schema::{seed_system_schema, SystemSchemaError};
-use crate::tables::checkpoint::{max_durable_lsn, CHECKPOINTS_TABLE};
+use crate::tables::checkpoint::max_durable_lsn;
+#[cfg(test)]
+use crate::tables::checkpoint::CHECKPOINTS_TABLE;
 use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
 
 #[cfg(target_os = "linux")]
@@ -457,6 +459,9 @@ pub enum StoreAdmission {
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataDbError {
     #[error(transparent)]
+    StoredRow(#[from] crate::tables::StoredRowDecodeError),
+
+    #[error(transparent)]
     Admission(#[from] StoreAdmission),
 
     #[error("metadata cache size {requested} bytes exceeds its grant of {granted} bytes")]
@@ -500,8 +505,7 @@ pub enum MetadataDbError {
 
 fn load_durable_lsn(db: &impl ReadableDatabase) -> Result<u64, MetadataDbError> {
     let txn = db.begin_read()?;
-    let table = txn.open_table(CHECKPOINTS_TABLE)?;
-    Ok(max_durable_lsn(&table)?)
+    max_durable_lsn(&txn)
 }
 
 impl MetadataDb {

@@ -50,9 +50,20 @@ mod schema_extractor_kind;
 pub mod space;
 mod space_claim;
 mod space_derivation;
+mod space_occurrence;
+pub use space_occurrence::{
+    has_occurrence_index, occurrence_distinct, occurrence_holder_dimensions,
+    occurrence_named_entity, occurrence_peers, occurrence_postings, occurrence_seeds,
+    occurrence_validity, OccurrenceAssertion, OccurrenceCandidate, OccurrenceCitation,
+    OccurrenceKind, OccurrenceLinkKind, OccurrenceModality, OccurrenceNumber, OccurrencePage,
+    OccurrencePeer, OccurrencePeers, OccurrencePolarity, OccurrencePosting, OccurrenceProjection,
+    OccurrenceRole, OccurrenceSeed, OccurrenceTime, OccurrenceValidity, PlanStatus, TemporalKind,
+    MAX_OCCURRENCE_LOOKUP, MAX_OCCURRENCE_RECORDS, MAX_OCCURRENCE_ROLES,
+};
 pub mod space_edit;
 mod space_encode_receipt;
 mod space_entity_vectors;
+mod space_exchange;
 mod space_forget_cascade;
 mod space_link;
 mod space_placement;
@@ -60,6 +71,7 @@ mod space_repair_journal;
 mod space_retirement;
 pub mod space_schema;
 mod space_session_index;
+mod space_settlement;
 mod space_statement_vectors;
 pub mod space_stats;
 #[cfg(target_os = "linux")]
@@ -259,7 +271,11 @@ pub use space_derivation::{
     MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
     MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
-pub use space_derivation::{extraction_entity_verdicts, retraction_matches};
+pub use space_derivation::{
+    extraction_entity_verdicts, read_space_search_documents, retraction_matches, CandidateRefusal,
+    ClaimRoles, SourceSpan, TimePrecision, MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE,
+    QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
+};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
@@ -312,6 +328,11 @@ pub use space_retirement::{
     SpaceRetirementError,
 };
 pub use space_session_index::{select_session_forget, session_memories_first_n};
+pub use space_settlement::{
+    apply_transition, initialize_settlement, read_events, read_status, EventPage, Failure,
+    FailureCause, JournalItem, MissedEvents, Obligation, ProgressChange, SettlementError,
+    SpaceSettlement, Stage, StageCounts, Transition, WriteEvent, WriteKey,
+};
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,
     statement_embed_token, statement_vector_count, statement_vector_revision,

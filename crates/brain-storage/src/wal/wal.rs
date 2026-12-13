@@ -270,9 +270,7 @@ impl Wal {
         self.inner.borrow().next_lsn
     }
 
-    /// The LSN the next `append` will assign. Subscribe uses this as the
-    /// cutover point `T`: records `[from_lsn, T-1]` are replayed from the
-    /// WAL, records `[T, ∞)` arrive via the live event bus.
+    /// The LSN the next `append` will assign.
     #[must_use]
     pub fn current_tail_lsn(&self) -> u64 {
         self.inner.borrow().next_lsn
@@ -282,9 +280,6 @@ impl Wal {
     /// oldest segment under retention. If the WAL is empty (no segments
     /// at all), returns `next_lsn` so callers see a coherent "nothing
     /// before this point" answer.
-    ///
-    /// Subscribe rejects `from_lsn < oldest_available_lsn()` with
-    /// `SubscriptionLsnTooOld`.
     pub fn oldest_available_lsn(&self) -> Result<u64, WalError> {
         let inner = self.inner.borrow();
         let reader = WalReader::open(&inner.dir, inner.shard_uuid)?;

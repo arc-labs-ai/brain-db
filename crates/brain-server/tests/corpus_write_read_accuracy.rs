@@ -192,6 +192,7 @@ async fn encode_round_trip(
     text: &str,
 ) -> (u16, Option<u128>) {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

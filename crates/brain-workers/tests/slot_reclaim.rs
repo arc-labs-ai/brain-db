@@ -505,6 +505,7 @@ fn forget_stamps_tombstoned_at_unix_nanos() {
         let fix = build_fixture();
         // Real ENCODE → real FORGET via dispatcher.
         let encode = EncodeRequest {
+            speaker: None,
             text: "doomed".into(),
             session_id: 1,
             txn_id: None,
@@ -552,6 +553,7 @@ fn forget_replay_does_not_overwrite_stamp() {
     glommio_run(|| async {
         let fix = build_fixture();
         let encode = EncodeRequest {
+            speaker: None,
             text: "doomed-twice".into(),
             session_id: 1,
             txn_id: None,

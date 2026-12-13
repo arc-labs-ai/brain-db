@@ -4,7 +4,10 @@
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use brain_index::{tantivy_shard::tokenizer::lexical_terms, RankedItem};
+use brain_index::{
+    tantivy_shard::{tokenizer::lexical_terms, SpeakerCue},
+    RankedItem,
+};
 use brain_metadata::tables::lexical_postings::{
     require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
 };
@@ -123,6 +126,7 @@ pub struct LexicalTraversal<'a, C> {
     checkpoint: C,
     counters: Option<&'a mut LexicalCounters>,
     overlay: Option<&'a RecallTxnOverlay>,
+    speakers: Option<&'a SpeakerCue>,
 }
 
 impl<'a, C> LexicalTraversal<'a, C> {
@@ -132,7 +136,12 @@ impl<'a, C> LexicalTraversal<'a, C> {
             checkpoint,
             counters: None,
             overlay: None,
+            speakers: None,
         }
+    }
+
+    pub fn with_speakers(self, speakers: Option<&'a SpeakerCue>) -> Self {
+        Self { speakers, ..self }
     }
 
     pub fn with_overlay(self, overlay: &'a RecallTxnOverlay) -> Self {
@@ -165,9 +174,10 @@ impl ResidentSpaceUse {
             mut checkpoint,
             mut counters,
             overlay,
+            speakers,
         } = traversal;
         checkpoint()?;
-        if terms.is_empty() {
+        if terms.is_empty() && speakers.is_none_or(SpeakerCue::is_empty) {
             return Ok(Vec::new());
         }
         let rows = memories.len().map_err(ResidentSpaceRecordsError::from)?;
@@ -223,29 +233,46 @@ impl ResidentSpaceUse {
             .map_or_else(|| corpus.stats(), |view| view.stats);
         let scorer = Bm25Scorer::new(RetrievalTuning::active().bm25, stats.average_length());
         let mut overlay_terms = HashMap::new();
-        for term in terms {
+        let probes = terms.into_iter().map(|term| (term, false)).chain(
+            speakers
+                .into_iter()
+                .flat_map(SpeakerCue::aliases)
+                .map(|name| (name, true)),
+        );
+        for (term, speaker) in probes {
             lookup()?;
-            let digest = key.as_ref().map(|key| key.digest(term));
+            let digest = key.as_ref().map(|key| {
+                if speaker {
+                    key.speaker_digest(term)
+                } else {
+                    key.digest(term)
+                }
+            });
             let term_postings = digest
                 .as_ref()
                 .map(|digest| postings.term_postings(digest))
                 .transpose()
                 .map_err(ResidentSpaceRecordsError::from)?;
-            let df = term_postings
-                .as_ref()
-                .map_or(0, |postings| postings.document_frequency());
-            let df = match &overlay_corpus {
-                Some(view) => view
-                    .document_frequency(term, digest.as_ref(), df)
-                    .map_err(ResidentSpaceRecordsError::from)?,
-                None => df,
+            let idf = if speaker {
+                0.0
+            } else {
+                let df = term_postings
+                    .as_ref()
+                    .map_or(0, |postings| postings.document_frequency());
+                let df = match &overlay_corpus {
+                    Some(view) => view
+                        .document_frequency(term, digest.as_ref(), df)
+                        .map_err(ResidentSpaceRecordsError::from)?,
+                    None => df,
+                };
+                let idf = stats
+                    .inverse_document_frequency(df)
+                    .map_err(ResidentSpaceRecordsError::from)?;
+                if overlay.is_some() {
+                    overlay_terms.insert(term, idf);
+                }
+                idf
             };
-            let idf = stats
-                .inverse_document_frequency(df)
-                .map_err(ResidentSpaceRecordsError::from)?;
-            if overlay.is_some() {
-                overlay_terms.insert(term, idf);
-            }
             let Some(term_postings) = term_postings else {
                 continue;
             };
@@ -283,7 +310,13 @@ impl ResidentSpaceUse {
                             entry.insert((scorer.length_norm(length), 0.0))
                         }
                     };
-                    *score += scorer.term_score(idf, frequency, *length_norm);
+                    if speaker {
+                        if *score == 0.0 {
+                            *score = 1.0;
+                        }
+                    } else {
+                        *score += scorer.term_score(idf, frequency, *length_norm);
+                    }
                 }
             }
         }
@@ -295,7 +328,7 @@ impl ResidentSpaceUse {
             let started = counters.as_ref().map(|_| Instant::now());
             overlay.lexical_candidates(
                 &mut checkpoint,
-                (&scorer, &overlay_terms),
+                (&scorer, &overlay_terms, speakers),
                 accepts,
                 candidate_ceiling as u64,
                 &mut ranked_matches,

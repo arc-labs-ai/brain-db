@@ -31,6 +31,7 @@ fn memory_id_is_routable_after_packing() {
 #[test]
 fn memory_can_be_constructed() {
     let m = Memory {
+        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),

@@ -587,14 +587,6 @@ pub struct OpenaiEmbedderConfig {
     #[serde(default = "default_embedder_dimensions")]
     pub dimensions: u32,
 
-    /// Declares that the bound model was trained so a normalized prefix of
-    /// its output is itself an embedding. `false` disables statement vectors.
-    ///
-    /// See [Reducing embedding dimensions](https://developers.openai.com/api/docs/guides/embeddings#reducing-embedding-dimensions)
-    /// and [Kusupati et al. (2022), arXiv:2205.13147](https://arxiv.org/abs/2205.13147).
-    #[serde(default, skip_serializing)]
-    pub prefix_truncation: bool,
-
     /// Environment variable holding this endpoint's key.
     ///
     /// Exactly one of this and `key_file` must be set. Neither names a secret:
@@ -1430,42 +1422,23 @@ impl Default for StatementVectorsConfig {
 
 #[cfg(target_os = "linux")]
 pub struct StatementVectorDeployment {
-    enabled: bool,
     width: StatementVectorWidth,
     batch_size: NonZeroUsize,
     permits: NonZeroUsize,
-    reason: &'static str,
 }
 
 #[cfg(target_os = "linux")]
 impl StatementVectorDeployment {
     /// Resolve the deployment from config that has passed load validation.
     #[must_use]
-    pub fn resolve(
-        embedder: &EmbedderConfig,
-        config: &StatementVectorsConfig,
-        machine: &MachineBounds,
-    ) -> Self {
-        let EmbedderConfig::Openai(openai) = embedder;
-        let enabled = openai.prefix_truncation;
+    pub fn resolve(config: &StatementVectorsConfig, machine: &MachineBounds) -> Self {
         Self {
-            enabled,
             width: StatementVectorWidth::new(config.width)
                 .expect("validated statement vector width"),
             batch_size: NonZeroUsize::new(config.batch_size)
                 .expect("validated statement vector batch size"),
             permits: StatementVectorBounds::for_machine(machine).permits(),
-            reason: if enabled {
-                "prefix_truncation"
-            } else {
-                "embedder lacks prefix_truncation"
-            },
         }
-    }
-
-    #[must_use]
-    pub fn enabled(&self) -> bool {
-        self.enabled
     }
 
     #[must_use]
@@ -1485,11 +1458,9 @@ impl StatementVectorDeployment {
 
     pub fn log_boot(&self) {
         tracing::info!(
-            enabled = self.enabled,
             width = self.width.get(),
             batch_size = self.batch_size.get(),
             permits = self.permits.get(),
-            reason = self.reason,
             "statement vector lane"
         );
     }
@@ -2348,10 +2319,6 @@ fn coercion_reference() -> toml::Value {
     let mut reference = toml::Value::try_from(&cfg).expect("invariant: Config serializes to TOML");
     let schema = serde_json::to_value(&cfg).expect("invariant: Config serializes to JSON");
     admit_unset_optionals(&mut reference, &schema);
-    reference["embedder"]
-        .as_table_mut()
-        .expect("embedder table")
-        .insert("prefix_truncation".into(), toml::Value::Boolean(false));
     reference.as_table_mut().expect("config table").insert(
         "statement_vectors".into(),
         toml::Value::try_from(&cfg.statement_vectors)
@@ -2587,7 +2554,6 @@ impl Config {
                 base_url: "https://api.openai.com/v1".into(),
                 model: "text-embedding-3-small".into(),
                 dimensions: default_embedder_dimensions(),
-                prefix_truncation: false,
                 key_env: Some("BRAIN_EMBED_OPENAI_KEY".into()),
                 key_file: None,
             }),
@@ -2871,7 +2837,7 @@ impl Config {
 mod tests {
     use super::*;
 
-    fn parsed_statement_vectors(section: &str) -> Config {
+    fn parse_statement_vectors(section: &str) -> Result<Config, toml::de::Error> {
         let base = r#"
 [server]
 listen_addr = "127.0.0.1:7070"
@@ -2896,7 +2862,11 @@ base_url = "https://api.openai.com/v1"
 model = "text-embedding-3-small"
 key_env = "BRAIN_TEST_EMBEDDER_KEY"
 "#;
-        toml::from_str(&format!("{base}\n{section}")).unwrap()
+        toml::from_str(&format!("{base}\n{section}"))
+    }
+
+    fn parsed_statement_vectors(section: &str) -> Config {
+        parse_statement_vectors(section).unwrap()
     }
 
     #[test]
@@ -2938,27 +2908,40 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         }
     }
 
+    #[test]
+    fn statement_vectors_refuse_removed_prefix_truncation_key() {
+        let error = parse_statement_vectors("prefix_truncation = true")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown field `prefix_truncation`"),
+            "{error}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn statement_vectors_disabled_without_prefix_truncation() {
-        let mut config = parsed_statement_vectors("");
-        let machine = MachineBounds::default();
+    fn statement_vectors_resolve_default_width_without_opt_in() {
+        let config = parsed_statement_vectors("");
+        config.validate_post().unwrap();
         let deployment = StatementVectorDeployment::resolve(
-            &config.embedder,
             &config.statement_vectors,
-            &machine,
+            &MachineBounds::default(),
         );
-        assert!(!deployment.enabled());
-        assert_eq!(deployment.reason, "embedder lacks prefix_truncation");
+        assert_eq!(deployment.width().get(), 256);
+    }
 
-        let EmbedderConfig::Openai(openai) = &mut config.embedder;
-        openai.prefix_truncation = true;
-        assert!(StatementVectorDeployment::resolve(
-            &config.embedder,
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_preset_resolves_256_wide_statement_vectors() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        let (config, _) = Config::load_with_env(path, &HashMap::new()).expect("load Docker preset");
+        let deployment = StatementVectorDeployment::resolve(
             &config.statement_vectors,
-            &machine
-        )
-        .enabled());
+            &MachineBounds::default(),
+        );
+
+        assert_eq!(deployment.width().get(), 256);
     }
 
     fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -3665,7 +3648,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             base_url: base_url.to_owned(),
             model: "text-embedding-3-small".to_owned(),
             dimensions: brain_embed::VECTOR_DIM as u32,
-            prefix_truncation: false,
             key_env: Some("BRAIN_EMBED_OPENAI_KEY".to_owned()),
             key_file: None,
         }

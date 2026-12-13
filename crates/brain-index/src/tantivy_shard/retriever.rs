@@ -5,7 +5,7 @@
 //! Per-shard wiring is the server's responsibility (see
 //! `brain-server::shard::spawn`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -53,6 +53,8 @@ pub struct LexicalQuery {
     /// `LexicalScope::StatementText` treats each term as literal text.
     /// `LexicalScope::MemoryText` escapes query syntax and splits words at apostrophes.
     pub terms: Vec<String>,
+    /// Original cue for exact speaker-name matching in the memory scope.
+    pub speaker_cue: Option<String>,
     /// Each clause is an exact-adjacency phrase; AND-ed against
     /// the `terms` set.
     pub phrase_clauses: Vec<Vec<String>>,
@@ -288,7 +290,7 @@ impl TantivyLexicalRetriever {
             reloaded_gen.store(current_gen, Ordering::Release);
         }
         let searcher = reader.searcher();
-        let q = build_query(query, handle, scope)?;
+        let q = build_query(query, handle, &searcher, scope)?;
         let collector = TopDocs::with_limit(config.top_k.max(1)).order_by_score();
 
         let hits = searcher
@@ -386,6 +388,7 @@ fn validate_filters_for_scope(
 fn build_query(
     query: &LexicalQuery,
     handle: &IndexHandle,
+    searcher: &Searcher,
     scope: LexicalScope,
 ) -> Result<Box<dyn Query>, LexicalError> {
     let schema = handle.index.schema();
@@ -412,11 +415,40 @@ fn build_query(
         &query.phrase_clauses,
         matches!(scope, LexicalScope::StatementText),
     );
+    let mut matches = Vec::new();
     if !text_input.is_empty() {
         let parsed = qp
             .parse_query(&text_input)
             .map_err(|e| LexicalError::QueryParseFailed(e.to_string()))?;
-        clauses.push((Occur::Must, parsed));
+        matches.push((Occur::Should, parsed));
+    }
+    if matches!(scope, LexicalScope::MemoryText) && query.phrase_clauses.is_empty() {
+        if let Some(cue) = &query.speaker_cue {
+            let field = schema
+                .get_field("speaker")
+                .map_err(|e| LexicalError::Internal(format!("speaker field: {e}")))?;
+            let cue = super::SpeakerCue::new(cue);
+            let mut known = HashSet::new();
+            for alias in cue.aliases() {
+                if known.contains(alias) {
+                    continue;
+                }
+                let term = Term::from_field_text(field, alias);
+                let frequency = searcher
+                    .doc_freq(&term)
+                    .map_err(|error| LexicalError::Internal(format!("speaker term: {error}")))?;
+                if frequency > 0 {
+                    known.insert(alias);
+                    matches.push((
+                        Occur::Should,
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                    ));
+                }
+            }
+        }
+    }
+    if !matches.is_empty() {
+        clauses.push((Occur::Must, Box::new(BooleanQuery::new(matches))));
     }
 
     // ----- Filters ----------------------------------------------------------

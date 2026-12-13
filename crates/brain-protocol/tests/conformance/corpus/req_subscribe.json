@@ -58,7 +58,27 @@
       ]
     },
     "include_history": true,
-    "from_lsn": 4096,
+    "from_cursor": {
+      "generation": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "position": 4096
+    },
     "max_inflight": 64,
     "act_as": {
       "namespace": "tenant-acme",

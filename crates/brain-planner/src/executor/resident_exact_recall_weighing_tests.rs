@@ -121,7 +121,7 @@ fn fused(id: MemoryId, score: f64) -> FusedItem {
     }
 }
 
-/// Graph-only candidates as the recall ranks them: behind `lowest`, by hop.
+/// Low-scoring graph candidates for the weighting fixtures.
 fn graph_ranks(graph: &[(MemoryId, usize)], lowest: f64) -> Vec<FusedItem> {
     graph
         .iter()
@@ -204,19 +204,29 @@ fn bounded(
     graph: Option<&[(MemoryId, usize)]>,
     limit: usize,
 ) -> (Page, Vec<MemoryId>, HashMap<MemoryId, RecallWeight>) {
-    let seed_count = if graph.is_some() { GRAPH_SEEDS } else { 0 };
-    let mut weighing = BoundedWeighing::new(limit, seed_count);
-    let ranks = direct
+    let mut weighing = BoundedWeighing::new(limit);
+    let mut ranks: Vec<_> = direct
         .iter()
         .map(|(id, score)| fused(*id, *score))
         .collect();
-    weighing.weigh_direct(snapshot, ranks).unwrap();
-    let seeds = weighing.seeds(GRAPH_SEEDS);
+    let mut weighted: Vec<_> = direct
+        .iter()
+        .filter_map(|&(id, score)| {
+            snapshot
+                .full_weight(id)
+                .map(|weight| fused(id, score * weight.factor()))
+        })
+        .collect();
+    order_weighted(&mut weighted);
+    let seeds = page(&weighted, GRAPH_SEEDS)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     if let Some(graph) = graph {
-        weighing
-            .weigh_graph(snapshot, |lowest| graph_ranks(graph, lowest))
-            .unwrap();
+        let lowest = weighted.last().map_or(0.0, |item| item.fused_score);
+        ranks.extend(graph_ranks(graph, lowest));
     }
+    weighing.weigh_candidates(snapshot, ranks).unwrap();
     let (ranks, weights) = weighing.finish(|| Ok(())).unwrap();
     (page(&ranks, limit), seeds, weights)
 }

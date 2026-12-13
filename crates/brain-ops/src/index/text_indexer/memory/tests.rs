@@ -167,6 +167,67 @@ fn count_hits(index: &tantivy::Index, query_text: &str) -> usize {
 }
 
 #[test]
+fn speaker_field_does_not_change_text_statistics() {
+    use brain_index::{
+        LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItemId,
+        TantivyLexicalRetriever,
+    };
+
+    run_in_glommio(|| async {
+        let (_dir, indexes, _) = fresh_shard();
+        let (dispatcher, task) = spawn_drain(
+            indexes.clone(),
+            CommitPolicy::new(2, Duration::from_secs(60)),
+        );
+        let author = MemoryId::pack(0, 1, 0);
+        let other = MemoryId::pack(0, 2, 0);
+        for (id, speaker) in [(author, Some("álice quinn".into())), (other, None)] {
+            dispatcher
+                .dispatch(MemoryTextOp::Upsert {
+                    id,
+                    text: "conversation at the aquarium".into(),
+                    speaker,
+                    questions: Vec::new(),
+                    space: home_space(),
+                    kind: MemoryKind::Episodic,
+                    created_at_unix_ms: 0,
+                    session: 0,
+                })
+                .await
+                .expect("write lexical document");
+        }
+        drop(dispatcher);
+        task.await;
+
+        let retriever = TantivyLexicalRetriever::new(indexes);
+        let search = |terms: &[&str]| {
+            retriever
+                .retrieve(
+                    NS,
+                    &[home_space()],
+                    &LexicalQuery {
+                        terms: brain_index::tantivy_shard::tokenizer::lexical_query_terms(
+                            &terms.join(" "),
+                        ),
+                        speaker_cue: Some(terms.join(" ")),
+                        ..Default::default()
+                    },
+                    LexicalScope::MemoryText,
+                    &LexicalRetrieverConfig::default(),
+                )
+                .expect("search memory text")
+        };
+        let body_hits = search(&["aquarium"]);
+        assert_eq!(body_hits.len(), 2);
+        assert_eq!(body_hits[0].score, body_hits[1].score);
+        let speaker_hits = search(&["Who", "is", "ÁLICE", "Quinn?"]);
+        assert_eq!(speaker_hits.len(), 1);
+        assert_eq!(speaker_hits[0].id, RankedItemId::Memory(author));
+        assert!(search(&["Quinn"]).is_empty());
+    });
+}
+
+#[test]
 fn dispatch_upsert_then_query_returns_hit() {
     run_in_glommio(|| async {
         let (_dir, indexes, handle) = fresh_shard();
@@ -177,6 +238,7 @@ fn dispatch_upsert_then_query_returns_hit() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 7, 0),
                 text: "ticket ACME-1247 broke production".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -215,6 +277,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "the passage contains only ordinary prose".into(),
+                speaker: None,
                 questions: vec!["Which nebula has the unusual designation?".into()],
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -235,6 +298,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "the passage contains only ordinary prose".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -276,6 +340,7 @@ fn forget_removes_doc() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "hello world".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -330,6 +395,7 @@ fn hard_forget_purges_text_from_segments() {
             .dispatch(MemoryTextOp::Upsert {
                 id: secret,
                 text: "confidential plaintext alphaword".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -342,6 +408,7 @@ fn hard_forget_purges_text_from_segments() {
             .dispatch(MemoryTextOp::Upsert {
                 id: keep,
                 text: "public record betaword".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -391,6 +458,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
             .dispatch(MemoryTextOp::Upsert {
                 id: drop_me,
                 text: "recoverable gammaword".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -403,6 +471,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
             .dispatch(MemoryTextOp::Upsert {
                 id: keep,
                 text: "retained deltaword".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -447,6 +516,7 @@ fn commit_by_time_flushes_below_n() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "elapsed timeout flushes".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -483,6 +553,7 @@ fn commit_by_count_flushes_at_n() {
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, slot, 0),
                     text: format!("batchword{slot}"),
+                    speaker: None,
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -526,6 +597,7 @@ fn commit_payload_survives_reopen() {
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, 1, 0),
                     text: "payload survives".into(),
+                    speaker: None,
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -562,6 +634,7 @@ fn dispatching_without_drain_eventually_blocks() {
         let op = || MemoryTextOp::Upsert {
             id: MemoryId::pack(0, 1, 0),
             text: "x".into(),
+            speaker: None,
             questions: Vec::new(),
             space: home_space(),
             kind: MemoryKind::Episodic,
@@ -608,6 +681,7 @@ fn upsert_round_trips_metadata_fields() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "round trip the stored fields".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
@@ -667,6 +741,7 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "the launch retrospective covered staffing".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
@@ -834,6 +909,7 @@ fn end_to_end_indexer_to_retriever() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "ticket ACME-1247 reproduces under load".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -916,6 +992,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
                         "the quarterly planning meeting covered roadmap and staffing {nonce} \
                          and the team agreed on next steps for item {i}"
                     ),
+                    speaker: None,
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -1027,6 +1104,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1089,6 +1167,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 3, 0),
                 text: "gamma".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1167,6 +1246,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1183,6 +1263,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 2, 0),
                 text: "gamma".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: other.space(),
                 kind: MemoryKind::Episodic,
@@ -1231,6 +1312,7 @@ fn a_write_in_one_space_is_indexed_there_and_invisible_from_another() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "the zeppelin hangar inventory".into(),
+                speaker: None,
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
@@ -1323,6 +1405,7 @@ fn purge_space_removes_the_space_index_directory() {
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, slot, 0),
                     text: text.into(),
+                    speaker: None,
                     questions: Vec::new(),
                     space,
                     kind: MemoryKind::Episodic,

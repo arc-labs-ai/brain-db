@@ -17,9 +17,8 @@
 //!
 //! Three outcomes, the same three the LLM credential plane's `VERIFY` draws:
 //! the call worked, the credential was refused, or nothing was learned. The
-//! distinction that matters is the third: a throttle or an upstream fault says
-//! nothing about the key, and condemning one for a transient would take a
-//! healthy deployment down on a provider's bad minute.
+//! A throttle or an upstream fault leaves the credential and endpoint
+//! capabilities unverified.
 //!
 //! A 200 that cannot be the response this declaration asked for — the wrong
 //! lane count, or a magnitude no embedding has — is a refusal rather than a
@@ -40,7 +39,10 @@
 use std::time::{Duration, Instant};
 
 use crate::embedding::dispatcher::EmbeddingProvider;
-use crate::embedding::identity::{SpaceAgreement, VectorSpaceReference, IDENTITY_PROBE_INPUTS};
+use crate::embedding::identity::{
+    row_cosine, SpaceAgreement, VectorSpaceReference, IDENTITY_PROBE_INPUTS,
+};
+use crate::embedding::openai::OpenAiEmbeddings;
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
 
 /// Largest magnitude a correctly decoded row may have, and the reciprocal of
@@ -84,8 +86,7 @@ pub enum KeyCheck {
     /// it, and the deployment must not start.
     Rejected(String),
     /// Nothing was learned. The endpoint was unreachable, throttled, or
-    /// faulted upstream — none of which says anything about the credential, so
-    /// the provider is accepted unverified.
+    /// faulted upstream, leaving the credential and capabilities unverified.
     Inconclusive(String),
 }
 
@@ -95,20 +96,39 @@ struct Answer {
     round_trip: Duration,
 }
 
-/// Embed [`IDENTITY_PROBE_INPUTS`] once and check the shape of what came
-/// back.
-///
-/// `Err` is the verdict the whole probe takes: nothing below is transient
-/// except where the variant says so.
+enum AnswerFailure {
+    Rejected(String),
+    Inconclusive(String),
+}
+
+impl AnswerFailure {
+    fn into_verdict(self) -> KeyCheck {
+        match self {
+            Self::Rejected(detail) => KeyCheck::Rejected(detail),
+            Self::Inconclusive(detail) => KeyCheck::Inconclusive(detail),
+        }
+    }
+
+    fn into_detail(self) -> String {
+        match self {
+            Self::Rejected(detail) | Self::Inconclusive(detail) => detail,
+        }
+    }
+}
+
+/// Embed the probe inputs once and validate the shape of the answer.
 async fn one_answer<P: EmbeddingProvider>(
     provider: &P,
     transport: &dyn EmbedTransport,
-) -> Result<Answer, KeyCheck> {
+    inputs: &[&str],
+    asked: usize,
+    body: Result<Vec<u8>, brain_embed::EmbedError>,
+) -> Result<Answer, AnswerFailure> {
     let name = provider.provider();
-    let body = match provider.body(&IDENTITY_PROBE_INPUTS) {
+    let body = match body {
         Ok(body) => body,
         Err(e) => {
-            return Err(KeyCheck::Inconclusive(format!(
+            return Err(AnswerFailure::Inconclusive(format!(
                 "the probe request could not be built: {e}"
             )));
         }
@@ -124,7 +144,7 @@ async fn one_answer<P: EmbeddingProvider>(
     let response = match transport.post(request).await {
         Ok(response) => response,
         Err(e) => {
-            return Err(KeyCheck::Inconclusive(format!(
+            return Err(AnswerFailure::Inconclusive(format!(
                 "`{name}` could not be reached, so its credential is unverified: {e}"
             )));
         }
@@ -134,20 +154,20 @@ async fn one_answer<P: EmbeddingProvider>(
     match response.status {
         200..=299 => {}
         401 | 403 => {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` rejected this deployment's embedding credential with HTTP \
                  {}; the configured key source holds a key this endpoint does not accept",
                 response.status
             )));
         }
         429 => {
-            return Err(KeyCheck::Inconclusive(format!(
+            return Err(AnswerFailure::Inconclusive(format!(
                 "`{name}` throttled the probe with HTTP 429, which says nothing about the \
-                 credential; the endpoint is accepted unverified"
+                 credential"
             )));
         }
         300..=399 => {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` answered HTTP {} — a redirect, which is not followed. Following one \
                  would re-send this deployment's credential to whatever host the `Location` \
                  named, a host no operator declared. Configure that host as the `base_url`.",
@@ -155,14 +175,14 @@ async fn one_answer<P: EmbeddingProvider>(
             )));
         }
         500..=599 => {
-            return Err(KeyCheck::Inconclusive(format!(
+            return Err(AnswerFailure::Inconclusive(format!(
                 "`{name}` answered HTTP {} to the probe, which says nothing about the \
-                 credential; the endpoint is accepted unverified",
+                 credential",
                 response.status
             )));
         }
         status => {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` answered HTTP {status} to an embeddings request for model `{}`: {}",
                 provider.model(),
                 String::from_utf8_lossy(&response.body)
@@ -173,39 +193,38 @@ async fn one_answer<P: EmbeddingProvider>(
     let rows = match provider.decode(&response.body) {
         Ok(rows) => rows,
         Err(e) => {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` answered HTTP {} but not the embeddings shape this decode reads: {e}",
                 response.status
             )));
         }
     };
-    if rows.len() != IDENTITY_PROBE_INPUTS.len() {
-        return Err(KeyCheck::Rejected(format!(
+    if rows.len() != inputs.len() {
+        return Err(AnswerFailure::Rejected(format!(
             "`{name}` answered {} rows to a {}-input embeddings request; a response whose \
              rows do not match its inputs would store every memory's vector against another \
              memory's text",
             rows.len(),
-            IDENTITY_PROBE_INPUTS.len()
+            inputs.len()
         )));
     }
 
-    let asked = provider.dimensions() as usize;
     for row in &rows {
         if row.len() != asked {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` was asked for {asked} lanes and answered {}; this endpoint does not \
                  honour `dimensions`, and every row it returns would be refused by the arena",
                 row.len()
             )));
         }
         if let Some(bad) = row.iter().find(|v| !v.is_finite()) {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` returned a non-finite lane ({bad}) in the probe row"
             )));
         }
         let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
         if !(norm > 1.0 / PLAUSIBLE_NORM_LIMIT && norm < PLAUSIBLE_NORM_LIMIT) {
-            return Err(KeyCheck::Rejected(format!(
+            return Err(AnswerFailure::Rejected(format!(
                 "`{name}` returned a row of magnitude {norm}, which no embedding has; the rows \
                  this endpoint serves are not the byte order this decode reads, and normalising \
                  them would store plausible nonsense"
@@ -237,13 +256,15 @@ pub async fn probe_endpoint<P: EmbeddingProvider>(
             "`{name}` resolved no embedding credential, so no request was sent"
         ));
     }
-    let first = match one_answer(provider, transport).await {
+    let inputs = &IDENTITY_PROBE_INPUTS;
+    let asked = provider.dimensions() as usize;
+    let first = match one_answer(provider, transport, inputs, asked, provider.body(inputs)).await {
         Ok(answer) => answer,
-        Err(verdict) => return verdict,
+        Err(failure) => return failure.into_verdict(),
     };
-    let second = match one_answer(provider, transport).await {
+    let second = match one_answer(provider, transport, inputs, asked, provider.body(inputs)).await {
         Ok(answer) => answer,
-        Err(verdict) => return verdict,
+        Err(failure) => return failure.into_verdict(),
     };
 
     let first_space = match VectorSpaceReference::measure(&first.rows) {
@@ -284,6 +305,79 @@ pub async fn probe_endpoint<P: EmbeddingProvider>(
         already_normalised,
         round_trip: second.round_trip,
         vector_space: second_space,
+    })
+}
+
+/// Minimum cosine at which the retained prefix and direct short embedding
+/// represent the same direction.
+const STATEMENT_PREFIX_COSINE_FLOOR: f64 = 0.999;
+
+/// A measured statement prefix that agrees with the direct short embedding.
+pub struct StatementPrefixAgreement {
+    cosine: f64,
+}
+
+impl StatementPrefixAgreement {
+    #[must_use]
+    pub fn cosine(&self) -> f64 {
+        self.cosine
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StatementPrefixProbeError {
+    #[error("model `{model}` could not verify its {full_width}-wide embedding at statement width {statement_width}: {detail}")]
+    Unavailable {
+        model: String,
+        full_width: usize,
+        statement_width: u16,
+        detail: String,
+    },
+    #[error("model `{model}` disagrees at statement width {statement_width} with the prefix of its {full_width}-wide embedding: cosine {cosine:.9}, required at least {STATEMENT_PREFIX_COSINE_FLOOR}")]
+    Mismatch {
+        model: String,
+        full_width: usize,
+        statement_width: u16,
+        cosine: f64,
+    },
+}
+
+/// Verify one fixed input from the full-width startup probe at statement width.
+pub async fn probe_statement_prefix(
+    provider: &OpenAiEmbeddings,
+    transport: &dyn EmbedTransport,
+    full: &VectorSpaceReference,
+    statement_width: u16,
+) -> Result<StatementPrefixAgreement, StatementPrefixProbeError> {
+    let unavailable = |detail| StatementPrefixProbeError::Unavailable {
+        model: provider.model().to_owned(),
+        full_width: full.lanes(),
+        statement_width,
+        detail,
+    };
+    let width = usize::from(statement_width);
+    let prefix = full.rows()[0]
+        .get(..width)
+        .ok_or_else(|| unavailable("statement width exceeds full width".to_owned()))?;
+    let inputs = &IDENTITY_PROBE_INPUTS[..1];
+    let short = one_answer(
+        provider,
+        transport,
+        inputs,
+        width,
+        provider.body_at_width(inputs, u32::from(statement_width)),
+    )
+    .await
+    .map_err(|failure| unavailable(failure.into_detail()))?;
+    let cosine = row_cosine(prefix, &short.rows[0]);
+    if cosine.is_finite() && cosine >= STATEMENT_PREFIX_COSINE_FLOOR {
+        return Ok(StatementPrefixAgreement { cosine });
+    }
+    Err(StatementPrefixProbeError::Mismatch {
+        model: provider.model().to_owned(),
+        full_width: full.lanes(),
+        statement_width,
+        cosine,
     })
 }
 

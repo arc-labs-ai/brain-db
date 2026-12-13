@@ -9,11 +9,16 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, SubjectId};
 use brain_crypto::SealedSecret;
-use brain_metadata::{GenerationPayloadKey, MentionKeyError, RowAad, SubjectDataKeys};
+use brain_metadata::{
+    Failure, FailureCause, GenerationPayloadKey, MentionKeyError, RowAad, Stage, SubjectDataKeys,
+};
+use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::capabilities::space_schema_namespaces;
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_planner::executor::StatementVectorAdmission;
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
+use brain_protocol::ops::space_state::{SpaceStatusFailure, SpaceStatusResponse};
+use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
 use brain_protocol::{
     MemoryInspectRequest, MemoryInspectResponse, QueryExplainRequest, QueryExplainResponse,
 };
@@ -90,6 +95,31 @@ impl SubjectDataKeys for ReadPayloadKey {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
         self.0.open_space_payload(aad, sealed)
+    }
+}
+
+fn status_failure(failure: Failure) -> SpaceStatusFailure {
+    let write = failure.write();
+    let stage = match failure.stage() {
+        Stage::Extraction => LifecycleStage::Extraction,
+        Stage::EntityResolution => LifecycleStage::EntityResolution,
+        Stage::StatementIndexing => LifecycleStage::StatementIndexing,
+        Stage::LexicalPublication => LifecycleStage::LexicalPublication,
+        Stage::StatementVectors => LifecycleStage::StatementVectors,
+        Stage::AutoEdges => LifecycleStage::AutoEdges,
+        Stage::TemporalEdges => LifecycleStage::TemporalEdges,
+    };
+    let cause = match failure.cause() {
+        FailureCause::PermanentProviderFailure => LifecycleFailureCause::PermanentProviderFailure,
+        FailureCause::RetryExhausted => LifecycleFailureCause::RetryExhausted,
+        FailureCause::PublicationFailed => LifecycleFailureCause::PublicationFailed,
+        FailureCause::InvalidData => LifecycleFailureCause::InvalidData,
+    };
+    SpaceStatusFailure {
+        write_lsn: write.lsn(),
+        member: write.member(),
+        stage,
+        cause,
     }
 }
 
@@ -183,6 +213,41 @@ impl SpaceOperations {
                 })
             })
             .await
+    }
+
+    pub async fn space_status(
+        self: Arc<Self>,
+        caller: RequestCaller,
+    ) -> Result<SpaceStatusResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "SPACE_STATUS")?;
+        let key = self.slot_key(&caller).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        blocking_storage(move || {
+            read.records().with_scoped_snapshot(unavailable, |txn, _| {
+                let status = brain_metadata::read_status(txn).map_err(unavailable)?;
+                let vectors = status.counts(Stage::StatementVectors);
+                Ok(SpaceStatusResponse {
+                    accepted_write_lsn: status.accepted_write_lsn(),
+                    settled_through_lsn: status.settled_through_lsn(),
+                    settled: status.settled(),
+                    extraction_pending: status.counts(Stage::Extraction).pending(),
+                    entity_resolution_pending: status.counts(Stage::EntityResolution).pending(),
+                    statement_indexing_pending: status.counts(Stage::StatementIndexing).pending(),
+                    lexical_publication_pending: status.counts(Stage::LexicalPublication).pending(),
+                    statement_vectors_queued: vectors.queued(),
+                    statement_vectors_in_flight: vectors.running(),
+                    auto_edges_pending: status.counts(Stage::AutoEdges).pending(),
+                    temporal_edges_pending: status.counts(Stage::TemporalEdges).pending(),
+                    failed_writes: status.failed_writes(),
+                    first_failure: status.first_failure().map(status_failure),
+                    latest_failure: status.latest_failure().map(status_failure),
+                })
+            })
+        })
+        .await
     }
 
     /// Serve a memory, claim, graph, session or schema read from the caller's
@@ -379,17 +444,19 @@ impl SpaceOperations {
                         )
                     };
                     let result = query.and_then(|query| {
-                        query.execute_recorded(
-                            &reader,
-                            deadline,
-                            txn_context,
-                            |subject| {
-                                #[cfg(feature = "wal-crash-test-hooks")]
-                                tracing::debug!("recall worker key lookup");
-                                keys.payload_key(subject).map(ReadPayloadKey)
-                            },
-                            &mut stages,
-                        )
+                        query
+                            .with_occurrence_names(Arc::clone(keys))
+                            .execute_recorded(
+                                &reader,
+                                deadline,
+                                txn_context,
+                                |subject| {
+                                    #[cfg(feature = "wal-crash-test-hooks")]
+                                    tracing::debug!("recall worker key lookup");
+                                    keys.payload_key(subject).map(ReadPayloadKey)
+                                },
+                                &mut stages,
+                            )
                     });
                     #[cfg(feature = "wal-crash-test-hooks")]
                     tracing::debug!(

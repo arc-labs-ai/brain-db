@@ -26,17 +26,17 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
+use brain_core::{StatementKind, SubjectRef};
 use brain_index::{
     build_analyzer, memory_text_schema, schema_payload_json, statements_schema, LexicalScope,
     SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_BACKUP_SUFFIX, TANTIVY_REBUILD_SUFFIX,
 };
 use brain_metadata::tables::entity::ENTITIES_TABLE;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{decode_memory_row, RAW_MEMORIES_TABLE};
 use brain_metadata::tables::predicate::PREDICATES_TABLE;
 use brain_metadata::tables::statement::{decode_object, OpenStatementRows};
 use brain_metadata::tables::text::TEXTS_TABLE;
-use brain_metadata::MetadataDb;
+use brain_metadata::{MetadataDb, SpaceStatementDocument};
 use redb::ReadableTable;
 use tantivy::{Index, IndexWriter, TantivyDocument, TantivyError};
 use thiserror::Error;
@@ -60,6 +60,8 @@ pub enum RebuildError {
     Tantivy(#[from] TantivyError),
     #[error("metadata: {0}")]
     Metadata(String),
+    #[error(transparent)]
+    StoredRow(#[from] brain_metadata::tables::StoredRowDecodeError),
     #[error("lexical directory: {0}")]
     Directory(#[from] brain_index::LexicalOpenError),
 }
@@ -98,6 +100,9 @@ fn iterate_memories(
     let text_field = schema
         .get_field("text")
         .map_err(|e| RebuildError::Metadata(format!("text: {e}")))?;
+    let speaker_field = schema
+        .get_field("speaker")
+        .map_err(|e| RebuildError::Metadata(format!("speaker: {e}")))?;
     let kind_field = schema
         .get_field("kind")
         .map_err(|e| RebuildError::Metadata(format!("kind: {e}")))?;
@@ -112,7 +117,7 @@ fn iterate_memories(
         .read_txn()
         .map_err(|e| RebuildError::Metadata(format!("read_txn: {e}")))?;
     let memories = rtxn
-        .open_table(MEMORIES_TABLE)
+        .open_table(RAW_MEMORIES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open MEMORIES_TABLE: {e}")))?;
     let texts = rtxn
         .open_table(TEXTS_TABLE)
@@ -131,14 +136,14 @@ fn iterate_memories(
         .map_err(|e| RebuildError::Metadata(format!("memories iter: {e}")))?
     {
         let (key, value) = entry.map_err(|e| RebuildError::Metadata(format!("row read: {e}")))?;
-        let meta = value.value();
+        let key_bytes = key.value();
+        let meta = decode_memory_row(key_bytes, value.value())?;
         if !meta.is_active()
             || meta.namespace_id != namespace_id
             || meta.space_id_bytes != space_id_bytes
         {
             continue;
         }
-        let key_bytes = key.value();
         let text_guard = texts
             .get(&key_bytes)
             .map_err(|e| RebuildError::Metadata(format!("text get: {e}")))?;
@@ -158,11 +163,15 @@ fn iterate_memories(
             &text_guard.value(),
         )
         .map_err(|e| RebuildError::Metadata(format!("text unreadable: {e}")))?;
-        let text = String::from_utf8_lossy(&opened).into_owned();
-
+        let speaker = meta
+            .open_speaker(subject_keys)
+            .map_err(|error| RebuildError::Metadata(format!("speaker unreadable: {error}")))?;
         let mut doc = TantivyDocument::default();
         doc.add_bytes(memory_id_field, &key_bytes);
-        doc.add_text(text_field, &text);
+        doc.add_text(text_field, String::from_utf8_lossy(&opened).as_ref());
+        if let Some(speaker) = speaker {
+            doc.add_text(speaker_field, &speaker);
+        }
         doc.add_u64(kind_field, u64::from(meta.kind));
         doc.add_u64(created_at_field, meta.created_at_unix_nanos / 1_000_000);
         doc.add_u64(session_field, meta.session_id);
@@ -180,10 +189,9 @@ fn iterate_memories(
 }
 
 /// Rebuild one space's statement-text index. Iterates `STATEMENTS_TABLE`
-/// (scoped rows with a searchable record-time interval) and joins against `ENTITIES_TABLE` (subject
-/// canonical_name) + `PREDICATES_TABLE` (predicate name), then projects the
-/// row to the lexical-index schema. `metadata` is the store of the space's
-/// namespace; the swap at the end touches no other space's documents.
+/// (scoped rows with a searchable record-time interval), resolving predicate
+/// names and any entity names needed for lexical projection. `metadata` is the
+/// namespace store. The swap at the end touches only this space's documents.
 pub fn rebuild_statements(
     dirs: &dyn brain_index::LexicalDirs,
     space: SpaceAddress,
@@ -334,25 +342,23 @@ fn iterate_statements(
             .entity_keys()
             .map_err(|e| RebuildError::Metadata(format!("entity keys: {e}")))?;
 
-        // Subject canonical_name: only for resolved Entity subjects.
-        // SubjectRef::Pending statements are skipped (no canonical
-        // name to index against).
-        let subject_canonical_name = match decode_subject(&stmt) {
-            SubjectRef::Entity(_) => {
-                let id = brain_core::EntityId::from(stmt.subject_entity_bytes);
-                let rendered = brain_metadata::entity::ops::entity_rendered_name(&rtxn, keys, id)
-                    .map_err(|e| RebuildError::Metadata(format!("entity name: {e}")))?;
-                // An unnamed entity — every mention archived or sealed under
-                // a destroyed key — has no subject string to index against,
-                // so its statements stay out of the lexical index.
-                let Some(name) = rendered else {
-                    continue;
-                };
-                name.canonical_name
-            }
-            // Memory + Pending subjects have no entity canonical name to
-            // index against — skip them from the statement text index.
-            SubjectRef::Memory(_) | SubjectRef::Pending(_) => continue,
+        let object = decode_object(&stmt.object_blob);
+        let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
+            decode_subject(&stmt),
+            object.as_ref(),
+            |entity| {
+                brain_metadata::entity::ops::entity_rendered_name(&rtxn, keys, entity)
+                    .map(|name| name.map(|name| name.canonical_name))
+            },
+            |entity| {
+                Ok(super::statement::object_entity_name_for_index(
+                    &rtxn, keys, entity,
+                ))
+            },
+        )
+        .map_err(|e| RebuildError::Metadata(format!("entity name: {e}")))?
+        else {
+            continue;
         };
 
         let predicate_record = predicates
@@ -368,15 +374,25 @@ fn iterate_statements(
             continue;
         };
         let predicate = pred_guard.value();
+        if stmt.subject_kind == brain_metadata::tables::statement::subject_kind_byte::MEMORY
+            && predicate.namespace == "brain"
+            && matches!(
+                predicate.name.as_str(),
+                brain_metadata::QUESTION_PREDICATE
+                    | brain_metadata::RELATION_DOCUMENT_PREDICATE
+                    | brain_metadata::OCCURRENCE_DOCUMENT_PREDICATE
+            )
+            && !brain_metadata::statement::has_no_withdrawal(&stmt)
+        {
+            continue;
+        }
         let predicate_name = predicate.name.clone();
-
-        let object_text = object_text_from_blob(&stmt.object_blob, &rtxn, keys);
 
         let kind = StatementKind::from_u8(stmt.kind);
 
         let mut doc = TantivyDocument::default();
         doc.add_bytes(statement_id_field, &stmt.statement_id_bytes);
-        doc.add_text(subject_name_field, &subject_canonical_name);
+        doc.add_text(subject_name_field, &subject_name);
         doc.add_text(predicate_name_field, &predicate_name);
         doc.add_u64(predicate_id_field, u64::from(stmt.predicate_id));
         doc.add_text(object_text_field, &object_text);
@@ -409,32 +425,6 @@ fn decode_subject(row: &brain_metadata::tables::statement::StatementMetadata) ->
             row.subject_entity_bytes,
         ))),
         _ => SubjectRef::Pending(brain_core::AuditId::from(row.subject_entity_bytes)),
-    }
-}
-
-fn object_text_from_blob(
-    blob: &[u8],
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
-) -> String {
-    let Some(object) = decode_object(blob) else {
-        return String::new();
-    };
-    match object {
-        StatementObject::Value(StatementValue::Text(s)) => s,
-        StatementObject::Value(StatementValue::Integer(n)) => n.to_string(),
-        StatementObject::Value(StatementValue::Float(f)) => f.to_string(),
-        StatementObject::Value(StatementValue::Bool(b)) => b.to_string(),
-        StatementObject::Value(StatementValue::UnixNanos(n)) => n.to_string(),
-        StatementObject::Value(StatementValue::Blob(_)) => String::new(),
-        StatementObject::Entity(id) => {
-            brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
-                .ok()
-                .flatten()
-                .map(|n| n.canonical_name)
-                .unwrap_or_default()
-        }
-        StatementObject::Memory(_) | StatementObject::Statement(_) => String::new(),
     }
 }
 

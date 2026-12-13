@@ -298,6 +298,7 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
             WriteId::from_request(request, first.space()),
             first.space(),
             Phase::UpsertMemory {
+                speaker: None,
                 id: unindexed,
                 text: TEXT.into(),
                 vector: Box::new([0.0; VECTOR_DIM]),

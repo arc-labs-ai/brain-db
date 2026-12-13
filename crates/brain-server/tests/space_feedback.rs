@@ -170,6 +170,7 @@ impl Client {
 
     async fn encode(&mut self, text: &str) -> u128 {
         let request = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,

@@ -1042,3 +1042,27 @@ path.
 ---
 
 *Continue to [`03_substrate_tables.md`](03_substrate_tables.md) for memory metadata, edge, session, idempotency, and text storage details.*
+
+### Occurrence metadata
+
+The generation holds sealed occurrence assertions keyed by source turn and
+local ID. A separate header records the assertion's evidence range, role
+bindings and temporal bounds for citation validation. Forward and incoming
+link indexes record same-occurrence and revision edges. Revisions are ordered
+by validity start.
+
+The role index orders distinct canonical occurrences by entity, role,
+predicate, validity start and occurrence ID inside a generation. Membership
+rows identify the source assertions that support each posting. Source-ordered
+reverse keys drive withdrawal.
+
+The distinct index uses the holder entity, its role, the predicate and an
+optional object type as its dimension within a generation. Object types come
+from the extracted type set of the other bound entities. Occurrence members
+use canonical occurrence IDs. State members use the canonical IDs of the
+related entities. Each member retains its supporting assertion versions.
+A cited revision withdraws the superseded assertion's contribution. Removing
+the last such revision restores the contribution if its source survives.
+The stored counter and the member page are read from the same generation
+snapshot. A distinct page is complete only when it contains the entire
+dimension. Bounded posting and peer reads mark a consumed budget as incomplete.

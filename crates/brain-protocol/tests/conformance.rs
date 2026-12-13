@@ -58,7 +58,10 @@ use brain_protocol::ops::embed_credential::{
     EmbedCredentialGetResponse, EmbedCredentialPutRequest, EmbedCredentialPutResponse,
     EmbedCredentialView,
 };
-use brain_protocol::ops::memory::{MatchedStatement, MemoryResult};
+use brain_protocol::ops::memory::{
+    MatchedStatement, MemoryResult, RecallTraceDiagnostics, RecallTraceScore,
+    RecallTraceScorerPromotion,
+};
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
@@ -422,6 +425,7 @@ fn sample_welcome() -> WelcomePayload {
 
 fn sample_encode() -> EncodeRequest {
     EncodeRequest {
+        speaker: None,
         text: "the sky is blue".into(),
         session_id: 1,
         txn_id: None,
@@ -436,6 +440,7 @@ fn sample_encode() -> EncodeRequest {
 /// the impersonation wire path from a trusted service principal.
 fn sample_encode_act_as() -> EncodeRequest {
     EncodeRequest {
+        speaker: None,
         text: "on behalf of a tenant".into(),
         session_id: 1,
         txn_id: None,
@@ -1218,6 +1223,7 @@ fn sample_subscribe_event_stage() -> SubscriptionEvent {
                 error_message: String::new(),
             },
         )),
+        journal: None,
     }
 }
 
@@ -1236,6 +1242,7 @@ fn sample_subscribe_event() -> SubscriptionEvent {
         stage_kind: None,
         stage_outcome: None,
         stage_payload: None,
+        journal: None,
     }
 }
 
@@ -1259,10 +1266,14 @@ fn corpus() -> Vec<Case> {
     cases.push(req_case("req_auth", RequestBody::Auth(auth.clone()), &auth));
 
     // ---- Memory substrate requests ----
+    let encode = EncodeRequest {
+        speaker: Some("alice".into()),
+        ..sample_encode()
+    };
     cases.push(req_case(
         "req_encode",
-        RequestBody::Encode(sample_encode()),
-        &sample_encode(),
+        RequestBody::Encode(encode.clone()),
+        &encode,
     ));
     // ENCODE opting into the synchronous write-analysis trace.
     let encode_trace = EncodeRequest {
@@ -1664,6 +1675,7 @@ fn corpus() -> Vec<Case> {
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
         memories: vec![MemoryResult {
+            speaker: Some("alice".into()),
             memory_id: mid(),
             text: "Ana likes coffee".into(),
             similarity_score: 0.0,
@@ -1676,6 +1688,24 @@ fn corpus() -> Vec<Case> {
             last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: vec![RetrieverNameWire::Statement],
+            exchange: vec![
+                brain_protocol::ExchangeMember {
+                    memory_id: mid() - 1,
+                    text: "What does Ana like?".into(),
+                    occurred_at_unix_nanos: Some(7),
+                    created_at_unix_nanos: 0,
+                    speaker: Some("Bo".into()),
+                    matched: false,
+                },
+                brain_protocol::ExchangeMember {
+                    memory_id: mid(),
+                    text: "Ana likes coffee".into(),
+                    occurred_at_unix_nanos: None,
+                    created_at_unix_nanos: 0,
+                    speaker: None,
+                    matched: true,
+                },
+            ],
             matched_statements: vec![MatchedStatement {
                 text: "Ana likes coffee".into(),
                 subject: "Ana".into(),
@@ -1793,6 +1823,29 @@ fn corpus() -> Vec<Case> {
         cumulative_count: 0,
         estimated_remaining: Some(0),
         trace: Some(Box::new(RecallTrace {
+            occurrence: brain_protocol::ops::memory::RecallTraceOccurrence {
+                seeds: 2,
+                admissions: 1,
+                visited: 9,
+                cap: Some(brain_protocol::ops::memory::RecallTraceOccurrenceCap::Peers),
+            },
+            diagnostics: RecallTraceDiagnostics {
+                lexical_terms: vec!["kettl".to_owned()],
+                scorer_promotions: vec![RecallTraceScorerPromotion {
+                    scorer: "claim:lexical".to_owned(),
+                    memory_ids: vec![mid()],
+                }],
+                scores: vec![RecallTraceScore {
+                    memory_id: mid(),
+                    before_weight: 0.5,
+                    after_weight: Some(0.25),
+                    rank_before_diversity: Some(0),
+                    rank_after_diversity: Some(1),
+                }],
+                graph_seed_ids: vec![mid() + 1],
+                graph_peer_ids: vec![mid()],
+                graph_truncations: 1,
+            },
             retrievers: vec![
                 RecallTraceRetriever {
                     name: RetrieverNameWire::Semantic,
@@ -1848,7 +1901,7 @@ fn corpus() -> Vec<Case> {
             fusion: None,
             space_reads: Vec::new(),
             assembly: RecallTraceAssembly {
-                graph_only_demoted: vec![mid()],
+                graph_only: vec![mid()],
                 statement_sourced: vec![RecallTraceStatementSource {
                     memory_id: mid(),
                     statement_id: SID,
@@ -2805,6 +2858,23 @@ fn corpus() -> Vec<Case> {
         };
         cases.push(resp_case(name, ResponseBody::Error(err.clone()), &err));
     }
+
+    let missing_subject = ErrorResponse {
+        code: ErrorCodeWire::from(ErrorCode::InvalidArgument),
+        category: ErrorCategoryWire::from(ErrorCategory::Validation),
+        message: "invalid request: delegated ENCODE requires act_as.subject".into(),
+        details: Some(ErrorDetails {
+            field: Some("act_as.subject".into()),
+            expected: Some("non-empty subject".into()),
+            actual: None,
+        }),
+        retry_after_ms: None,
+    };
+    cases.push(resp_case(
+        "resp_error_encode_missing_subject",
+        ResponseBody::Error(missing_subject.clone()),
+        &missing_subject,
+    ));
 
     // Dedicated ActAsDenied case: a per-request-identity denial, distinct
     // from the generic PermissionDenied authorization error above.
@@ -4272,7 +4342,10 @@ fn corpus() -> Vec<Case> {
             memory_ids: Some(vec![LINK_SRC, LINK_DST]),
         },
         include_history: true,
-        from_lsn: Some(4_096),
+        from_cursor: Some(brain_protocol::SubscriptionCursor {
+            generation: [1; 16],
+            position: 4_096,
+        }),
         max_inflight: 64,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
@@ -4296,12 +4369,13 @@ fn corpus() -> Vec<Case> {
         RequestBody::Unsubscribe(unsubscribe_req),
         &unsubscribe_req,
     ));
-    // `final_lsn` is the resume point a client feeds back into
-    // `SubscribeRequest::from_lsn`; it is deliberately *not* equal to the
-    // 4_096 that fixture carries, so the two aren't confusable.
+    // The final cursor is the resume point a client feeds back into SUBSCRIBE.
     let unsubscribe_resp = UnsubscribeResponse {
         target_stream_id: 11,
-        final_lsn: 4_211,
+        final_cursor: Some(brain_protocol::SubscriptionCursor {
+            generation: [1; 16],
+            position: 4_211,
+        }),
     };
     cases.push(resp_case(
         "resp_unsubscribe",

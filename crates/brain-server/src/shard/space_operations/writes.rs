@@ -981,11 +981,12 @@ pub fn finish(
     pending: PendingWrite,
     outcome: Result<Lsn, WalSinkError>,
 ) -> Finished {
+    let restores_source = matches!(&pending, PendingWrite::Restore(..));
     let memory_change = pending
         .memory_transition()
         .filter(|_| outcome.is_ok())
         .map(|transition| (ctx.vectors().begin_memory_change(), transition));
-    let finished = match pending {
+    let mut finished = match pending {
         PendingWrite::Encode(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
@@ -1132,6 +1133,15 @@ pub fn finish(
             }
         }
     };
+    if let Effect::Applied { lexical, .. } = &mut finished.effect {
+        let changes = derived_source_lexical_changes(ctx, lexical, restores_source);
+        match changes {
+            Ok(changes) => lexical.extend(changes),
+            Err(error) => {
+                tracing::warn!(%error, "derived source lexical changes could not be loaded")
+            }
+        }
+    }
     if let (Some((change, transition)), Effect::Applied { lexical, .. }) =
         (memory_change, &finished.effect)
     {
@@ -1142,6 +1152,62 @@ pub fn finish(
         change.finish(retired, matches!(transition, MemoryTransition::Invalidate));
     }
     finished
+}
+
+fn derived_source_lexical_changes(
+    ctx: &LaneCtx<'_>,
+    changes: &[LexicalChange],
+    restores_source: bool,
+) -> Result<Vec<LexicalChange>, String> {
+    let mut sources = changes
+        .iter()
+        .filter_map(|change| match change {
+            LexicalChange::MemoryForgotten { id, space, .. } => Some((*id, *space, false)),
+            LexicalChange::MemoryRefreshed { id, space } => Some((*id, *space, true)),
+            LexicalChange::MemoryWritten { id, space, .. } if restores_source => {
+                Some((*id, *space, true))
+            }
+            _ => None,
+        })
+        .peekable();
+    if sources.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let namespace = ctx.namespace();
+    ctx.records().with_scoped_snapshot(
+        |error| error.to_string(),
+        |txn, scope| {
+            let mut documents = Vec::new();
+            for (memory, space, refresh) in sources {
+                let ids = brain_metadata::read_space_search_documents(txn, scope, memory)
+                    .map_err(|error| error.to_string())?;
+                for id in ids {
+                    if refresh {
+                        if let Some(document) =
+                            brain_ops::index::text_indexer::statement::space_statement_document(
+                                txn,
+                                scope,
+                                ctx.keys(),
+                                id,
+                            )?
+                        {
+                            documents.push(LexicalChange::StatementIndexed {
+                                namespace,
+                                document,
+                            });
+                        }
+                    } else {
+                        documents.push(LexicalChange::StatementRemoved {
+                            namespace,
+                            space,
+                            id,
+                        });
+                    }
+                }
+            }
+            Ok(documents)
+        },
+    )
 }
 
 fn attach<T, P, O>(

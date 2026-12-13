@@ -91,7 +91,7 @@ pub mod worker_status;
 pub use cpu_profile::{ActiveCpuProfile, CpuProfile, CpuProfileError, PendingCpuProfile};
 pub use rebuild::RebuildTarget;
 pub use space_operations::{
-    KeyDestruction, RegistrySample, SpaceRequeueOutcome, SpaceRequeueReport,
+    KeyDestruction, RegistrySample, SlotRead, SpaceRequeueOutcome, SpaceRequeueReport,
     SpaceSubjectEraseOutcome, SpaceSubjectErasure, StatementVectorDirectory,
     StatementVectorSettings, StatementVectorShard,
 };
@@ -158,18 +158,16 @@ use tracing::{debug, error, info, warn, Instrument as _};
 // Request type.
 // ---------------------------------------------------------------------------
 
+type SubscriptionReadTask = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+type SubscriptionReadJob =
+    Box<dyn FnOnce(Arc<space_operations::SpaceOperations>) -> SubscriptionReadTask + Send>;
+
 enum ShardRequest {
     /// Trivial round-trip. The shard replies with `()`.
-    Ping { reply_tx: Sender<()> },
-    /// Read a live memory's stored vector within its namespace and space.
-    GetMemoryVector {
-        /// Owning namespace, so the lookup can pick that tenant's store
-        /// instead of searching every store for a first match.
-        namespace: String,
-        space: brain_core::SpaceId,
-        memory_id: brain_core::MemoryId,
-        reply_tx: Sender<Option<[f32; VECTOR_DIM]>>,
+    Ping {
+        reply_tx: Sender<()>,
     },
+    SubscriptionRead(SubscriptionReadJob),
     /// Allocate a fresh slot. Returns `(slot_idx, slot_version)`.
     AllocSlot {
         reply_tx: Sender<Result<(u64, SlotVersion), ShardOpError>>,
@@ -190,7 +188,9 @@ enum ShardRequest {
         reply_tx: worker_status::Reply,
     },
     /// Registered worker names, independent of pending-depth collection.
-    RegisteredWorkerNames { reply_tx: Sender<Vec<&'static str>> },
+    RegisteredWorkerNames {
+        reply_tx: Sender<Vec<&'static str>>,
+    },
     /// Attach a disabled CPU sampling event to this executor thread.
     OpenCpuProfile {
         reply_tx: Sender<Result<PendingCpuProfile, CpuProfileError>>,
@@ -232,7 +232,9 @@ enum ShardRequest {
     },
     /// Snapshot the HNSW index counts. Used by the admin `/metrics`
     /// path to emit `brain_hnsw_*` families.
-    HnswSnapshot { reply_tx: Sender<HnswCounts> },
+    HnswSnapshot {
+        reply_tx: Sender<HnswCounts>,
+    },
     #[cfg(feature = "telemetry")]
     DrainSpans {
         buffer: Vec<brain_telemetry::SpanRecord>,
@@ -250,7 +252,9 @@ enum ShardRequest {
     },
     /// Sample the space registry's slots, counters and lane timings. Used by
     /// the admin `/metrics` path to emit the `brain_space_*` families.
-    SpaceRegistrySample { reply_tx: Sender<RegistrySample> },
+    SpaceRegistrySample {
+        reply_tx: Sender<RegistrySample>,
+    },
     /// Measure the durable extraction (derivation) backlog from the
     /// shard's namespace stores. Used by metrics and the debug snapshot.
     /// A sample includes whether it covers the whole namespace catalog.
@@ -1282,20 +1286,16 @@ impl ShardSpawnConfig {
         change_limit: usize,
         max_resident: usize,
     ) -> Self {
-        self.statement_vectors = if deployment.enabled() {
-            let settings = StatementVectorSettings::new(
-                deployment.width(),
-                deployment.batch_size(),
-                deployment.permits(),
-            )
-            .expect("validated at config load");
-            let directory = Arc::new(StatementVectorDirectory::new(max_resident));
-            base_transactional.push(Arc::new(brain_metadata::StatementVectorMaintainer));
-            base_resident.push(directory.clone());
-            Some(Arc::new(StatementVectorShard::new(directory, settings)))
-        } else {
-            None
-        };
+        let settings = StatementVectorSettings::new(
+            deployment.width(),
+            deployment.batch_size(),
+            deployment.permits(),
+        )
+        .expect("validated at config load");
+        let directory = Arc::new(StatementVectorDirectory::new(max_resident));
+        base_transactional.push(Arc::new(brain_metadata::StatementVectorMaintainer));
+        base_resident.push(directory.clone());
+        self.statement_vectors = Some(Arc::new(StatementVectorShard::new(directory, settings)));
         self.with_statement_maintainers(Arc::new(brain_metadata::StatementMaintainers::new(
             base_transactional,
             base_resident,
@@ -1738,8 +1738,12 @@ pub enum ShardError {
     #[error("audit query failed: {0}")]
     AuditQuery(String),
 
-    #[error("memory HNSW startup recovery failed: {0}")]
-    MemoryIndexRecovery(#[source] brain_workers::RebuildError),
+    #[error("shard {shard_id} memory HNSW startup recovery failed: {source}")]
+    MemoryIndexRecovery {
+        shard_id: ShardId,
+        #[source]
+        source: brain_workers::RebuildError,
+    },
 
     /// The shard's space registry could not be sized from its bounds.
     #[error("space registry startup failed: {0}")]
@@ -2149,29 +2153,26 @@ impl ShardHandle {
         Ok(())
     }
 
-    /// Read the memory's stored vector within the given namespace and space.
-    /// Returns `Ok(None)` when the memory is missing, inactive, in another
-    /// space, or has no readable stored vector.
-    pub async fn get_memory_vector(
+    pub async fn subscription_read<T: Send + 'static>(
         &self,
-        namespace: &str,
-        space: brain_core::SpaceId,
-        memory_id: brain_core::MemoryId,
-    ) -> Result<Option<[f32; VECTOR_DIM]>, ShardError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
+        caller: brain_ops::RequestCaller,
+        read: impl FnOnce(SlotRead) -> Result<T, brain_ops::OpError> + Send + 'static,
+    ) -> Result<T, brain_ops::OpError> {
+        let unavailable = || brain_ops::OpError::NamespaceStorageUnavailable {
+            detail: "subscription owner is disconnected".into(),
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job: SubscriptionReadJob = Box::new(move |spaces| {
+            Box::pin(dispatch_reply(reply_tx, true, "SUBSCRIBE", async move {
+                let admitted = spaces.subscription_read(&caller).await?;
+                brain_ops::dispatch::blocking_storage(move || read(admitted)).await
+            }))
+        });
         self.tx
-            .send_async(ShardRequest::GetMemoryVector {
-                namespace: namespace.to_owned(),
-                space,
-                memory_id,
-                reply_tx,
-            })
+            .send_async(ShardRequest::SubscriptionRead(job))
             .await
-            .map_err(|_| ShardError::ShardDisconnected)?;
-        reply_rx
-            .recv_async()
-            .await
-            .map_err(|_| ShardError::ShardDisconnected)
+            .map_err(|_| unavailable())?;
+        reply_rx.await.map_err(|_| unavailable())?
     }
 
     /// Ask the shard's allocator for a fresh slot. Returns the slot
@@ -3064,27 +3065,32 @@ impl QuarantineLiftJob {
                             }
                             Err(error) => return Err(error.to_string()),
                         }
-                        let held_replayed = space_recovery::replay_held_namespace(
-                            &restore_stores,
-                            custody,
-                            &ShardPaths::at(&restore_root),
-                            shard_uuid,
-                            id,
-                            address,
-                            resident,
-                        )
-                        .map_err(|error| error.to_string())?;
+                        let (held_replayed, records_repairs) =
+                            space_recovery::replay_held_namespace(
+                                &restore_stores,
+                                Arc::clone(&custody),
+                                &ShardPaths::at(&restore_root),
+                                shard_uuid,
+                                id,
+                                address,
+                                resident,
+                            )
+                            .map_err(|error| error.to_string())?;
                         let store = restore_stores.get(id).map_err(|error| error.to_string())?;
                         let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(
                             restore_stores.catalog().clone(),
                         );
-                        let summary = tantivy_recovery::recover_tantivy_on_open(
-                            &lexical_indexes,
-                            &dirs,
-                            &[(id, store.as_ref())],
-                        )
-                        .map_err(|error| error.to_string())?;
-                        summary.log();
+                        let source = tantivy_recovery::RecoveryStatements::new(
+                            restore_stores.catalog(),
+                            Some(custody),
+                        );
+                        let mut recovery =
+                            tantivy_recovery::LexicalRecovery::new(&lexical_indexes, &dirs)
+                                .with_records_repairs(records_repairs);
+                        source
+                            .recover(&mut recovery, id, store.as_ref())
+                            .map_err(|error| error.to_string())?;
+                        recovery.finish().log();
                         quarantine::HeldRecords::remove(&namespace)
                             .map_err(|error| error.to_string())?;
                         Ok(Some(held_replayed))
@@ -3459,71 +3465,6 @@ impl Shard {
             embedder: self.ops.executor.embedder.clone(),
             hnsw_shared: self.hnsw_shared.clone(),
         }
-    }
-
-    /// Read the memory's stored vector within the given namespace and space.
-    /// Returns `None` when the memory is missing, inactive, in another space,
-    /// or has no readable stored vector.
-    async fn memory_vector_for(
-        &self,
-        namespace: String,
-        space: brain_core::SpaceId,
-        memory_id: brain_core::MemoryId,
-    ) -> Option<[f32; VECTOR_DIM]> {
-        use brain_metadata::memory_frames::MemoryFrameReader;
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
-        use brain_metadata::RowScope;
-
-        let stores = self.ops.executor.stores.clone();
-        let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let namespace_id = {
-                        let shard_rtxn = stores.shared().read_txn().ok()?;
-                        brain_metadata::namespace::namespace_lookup_by_name(&shard_rtxn, &namespace)
-                            .ok()
-                            .flatten()?
-                    };
-                    let store = stores.get(namespace_id).ok()?;
-                    let rtxn = store.read_txn().ok()?;
-                    let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
-                    let row = table.get(memory_id.to_be_bytes()).ok().flatten()?.value();
-                    // Space wall + liveness: a subscriber may only anchor similarity
-                    // on a live memory its own (effective) space owns.
-                    if !row.is_active() || row.space_id_bytes != space.0.into_bytes() {
-                        return None;
-                    }
-
-                    let reader = MemoryFrameReader::new(
-                        &store,
-                        &rtxn,
-                        RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-                    );
-                    let error = match reader.get_of_row(&row) {
-                        Ok(Some(vector)) => return Some(vector),
-                        Ok(None) => None,
-                        Err(error) => Some(error),
-                    };
-                    let memory_id = memory_id.raw();
-                    if let Some(error) = error {
-                        tracing::warn!(
-                            target: "brain_server::shard",
-                            memory_id = %format_args!("{memory_id:032x}"),
-                            error = %error,
-                            "anchor memory has no stored vector",
-                        );
-                    } else {
-                        tracing::warn!(
-                            target: "brain_server::shard",
-                            memory_id = %format_args!("{memory_id:032x}"),
-                            "anchor memory has no stored vector",
-                        );
-                    }
-                    None
-                })
-            })
-            .await
     }
 
     /// Read one page of the historical audit tables under a single redb
@@ -4874,6 +4815,7 @@ struct ShardBootSummary {
     lexical_indexes: usize,
     lexical_initialised: usize,
     lexical_rebuilt: usize,
+    space_records_repaired: usize,
     wal_replayed: u64,
     wal_skipped: u64,
     wal_discarded: u64,
@@ -4909,6 +4851,7 @@ impl ShardBootSummary {
         self.lexical_indexes = recovery.index_count();
         self.lexical_initialised = recovery.initialised_count();
         self.lexical_rebuilt = recovery.rebuilt_count();
+        self.space_records_repaired = recovery.records_repaired_count();
     }
 
     fn record_runtime(&mut self, memory_hnsw: usize, workers: usize) {
@@ -4949,6 +4892,7 @@ impl ShardBootSummary {
             lexical_indexes = self.lexical_indexes,
             lexical_initialised = self.lexical_initialised,
             lexical_rebuilt = self.lexical_rebuilt,
+            space_records_repaired = self.space_records_repaired,
             wal_replayed = self.wal_replayed,
             wal_skipped = self.wal_skipped,
             wal_discarded = self.wal_discarded,
@@ -5262,7 +5206,7 @@ fn spawn_shard_with_bounds(
         .max_resident(),
     )
     .unwrap_or(NonZeroUsize::MIN);
-    let (report, allocator, reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
+    let (report, allocator, mut reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
         &mut arena,
         paths.clone(),
         shard_uuid,
@@ -5293,6 +5237,7 @@ fn spawn_shard_with_bounds(
     summary.record_wal(report.as_ref(), next_lsn_after_recovery);
     summary.record_arena(&arena, &allocator);
 
+    let mut records_repairs = reconciled_wal.take_records_repairs();
     if let Some(custody) = cfg.generation_custody.clone() {
         for (id, address) in quarantine.intact_holds() {
             let Ok(ticket) = quarantine.begin_lift(id) else {
@@ -5307,16 +5252,17 @@ fn spawn_shard_with_bounds(
                 address,
                 resident,
             )
-            .and_then(|count| {
+            .and_then(|(count, repairs)| {
                 let namespace = stores
                     .catalog()
                     .lookup(id)
                     .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
                 quarantine::HeldRecords::remove(&namespace)?;
-                Ok(count)
+                Ok((count, repairs))
             });
             match replayed {
-                Ok(count) => {
+                Ok((count, repairs)) => {
+                    records_repairs.extend(repairs);
                     quarantine.finish_lift(ticket, count);
                 }
                 Err(error) => quarantine.abort_lift(ticket, &error.to_string()),
@@ -5325,13 +5271,10 @@ fn spawn_shard_with_bounds(
     }
     quarantine.report().log();
 
-    // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
+    // ---- 4b. Lexical registry + recovery --------------------------------
     //
-    // Lexical retrieval is a core capability. A shard that can't open or
-    // recover a space's lexical indexes can't serve recalls correctly,
-    // so spawn refuses rather than silently flipping to a degraded mode.
-    // This runs outside the Glommio executor closure so the error bubbles
-    // through `spawn_shard`'s `Result`.
+    // Reconcile active records before recovering their lexical indexes.
+    // Generations whose records cannot open stay unavailable.
     let lexical_dirs =
         brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
     let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes(lexical_dirs.clone());
@@ -5342,12 +5285,21 @@ fn spawn_shard_with_bounds(
             source: tantivy_recovery::RecoveryError::Stores(reason),
         }
     })?;
-    let mut recovery =
-        crate::shard::tantivy_recovery::LexicalRecovery::new(&lexical_indexes, &lexical_dirs);
+    let startup_records = reconciled_wal.startup_records(&stores)?;
+    let mut recovery = tantivy_recovery::LexicalRecovery::for_startup(
+        &lexical_indexes,
+        &lexical_dirs,
+        &startup_records,
+    )
+    .with_records_repairs(records_repairs);
     let mut failed: Option<tantivy_recovery::RecoveryError> = None;
     let visited = rebuild::TenantStores::visit(&tenant_stores, &mut |namespace, store| {
-        recovery
-            .recover_namespace(namespace, store.as_ref())
+        let source = tantivy_recovery::RecoveryStatements::new(
+            stores.catalog(),
+            cfg.generation_custody.clone(),
+        );
+        source
+            .recover(&mut recovery, namespace, store.as_ref())
             .map_err(|error| {
                 let text = error.to_string();
                 failed = Some(error);
@@ -5363,6 +5315,7 @@ fn spawn_shard_with_bounds(
     let lexical_recovery = recovery.finish();
     summary.record_lexical(&lexical_recovery);
     lexical_recovery.log();
+    let lexical_repair_faults = lexical_recovery.into_repair_faults();
     // One retriever over the same registry the indexer workers write
     // through, so the read path and the rebuild path share one view of every
     // namespace's indexes.
@@ -5968,6 +5921,7 @@ fn spawn_shard_with_bounds(
                 redb_committed_watermark.clone(),
                 space_registry_bounds,
                 Some(reconciled_wal),
+                lexical_repair_faults,
                 stats_scans.clone(),
                 Some(
                     Arc::clone(&quarantine) as Arc<dyn brain_planner::executor::context::StoreGate>
@@ -6290,7 +6244,10 @@ fn spawn_shard_with_bounds(
                     snapshot_dir
                 }
                 Err(error) => {
-                    let _ = shard_ready_tx.send(Err(ShardError::MemoryIndexRecovery(error)));
+                    let _ = shard_ready_tx.send(Err(ShardError::MemoryIndexRecovery {
+                        shard_id,
+                        source: error,
+                    }));
                     return;
                 }
             };
@@ -7018,19 +6975,9 @@ async fn shard_main_loop(
                     debug!("Ping reply dropped (caller gone)");
                 }
             }
-            ShardRequest::GetMemoryVector {
-                namespace,
-                space,
-                memory_id,
-                reply_tx,
-            } => {
-                if reply_tx.is_disconnected() {
-                    continue;
-                }
-                let vector = shard.memory_vector_for(namespace, space, memory_id).await;
-                if reply_tx.send_async(vector).await.is_err() {
-                    debug!("GetMemoryVector reply dropped (caller gone)");
-                }
+            ShardRequest::SubscriptionRead(job) => {
+                let spaces = Arc::clone(&shard.space_operations);
+                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || job(spaces)).await;
             }
             ShardRequest::AllocSlot { reply_tx } => {
                 // Borrow mutably for the duration of the (synchronous)
@@ -7652,6 +7599,12 @@ async fn shard_main_loop(
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::SpaceState(response),
+                                    )),
+                                brain_ops::OwnerRequest::SpaceStatus(_) => space_operations
+                                    .space_status(caller)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SpaceStatus(response),
                                     )),
                                 brain_ops::OwnerRequest::ReceiptLookup(request) => {
                                     let scope = receipt_scope.expect("receipt lookup resolves its scope");
@@ -9506,6 +9459,7 @@ mod tests {
         let encoded = handle
             .dispatch_op(
                 RequestBody::Encode(EncodeRequest {
+                    speaker: None,
                     text: text.into(),
                     session_id: 1,
                     txn_id: None,
@@ -11852,6 +11806,7 @@ mod tests {
         )
         .expect("seal the fixture text under its memory and tenant binding");
         let payload = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: [1u8; 16].into(),
             space_id: SpaceId::default(),

@@ -72,6 +72,7 @@
     "evidence_complete": true,
     "memories": [
       {
+        "speaker": "alice",
         "memory_id": 33059591799037110662230,
         "text": "Ana likes coffee",
         "matched_statements": [
@@ -79,6 +80,24 @@
             "text": "Ana likes coffee",
             "subject": "Ana",
             "event_at_unix_nanos": 7
+          }
+        ],
+        "exchange": [
+          {
+            "memory_id": 33059591799037110662229,
+            "text": "What does Ana like?",
+            "occurred_at_unix_nanos": 7,
+            "created_at_unix_nanos": 0,
+            "speaker": "Bo",
+            "matched": false
+          },
+          {
+            "memory_id": 33059591799037110662230,
+            "text": "Ana likes coffee",
+            "occurred_at_unix_nanos": null,
+            "created_at_unix_nanos": 0,
+            "speaker": null,
+            "matched": true
           }
         ],
         "similarity_score": 0.0,

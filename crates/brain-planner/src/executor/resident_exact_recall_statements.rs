@@ -10,7 +10,12 @@ use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, mention_key_of_by_memory, MentionKeyError, MentionPayload,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use brain_metadata::tables::statement::{decode_object, EvidenceEntryRow, OpenStatementRows};
+use brain_metadata::tables::statement::{
+    decode_object, subject_kind_byte, EvidenceEntryRow, OpenStatementRows,
+};
+use brain_metadata::{
+    OCCURRENCE_DOCUMENT_PREDICATE, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
+};
 use brain_protocol::MatchedStatement;
 
 use crate::executor::claim_text::{claim_object_display, fact_text};
@@ -19,6 +24,56 @@ use crate::recall_limits::{STATEMENT_DECODED_CITATIONS, STATEMENT_EVIDENCE_LOOKU
 use super::*;
 
 pub type StatementEvidencePair = (StatementId, MemoryId);
+
+/// One fusion ranking over the source memories promoted by statement scorers.
+#[derive(Default)]
+pub struct ClaimEvidenceRanking {
+    sources: HashMap<MemoryId, ClaimSourceRank>,
+}
+
+struct ClaimSourceRank {
+    best_rank: u32,
+    scorers: usize,
+    score: f32,
+}
+
+impl ClaimEvidenceRanking {
+    /// Each scorer supplies at most one promotion per memory, in rank order.
+    pub fn add(&mut self, matches: Vec<RankedItem>) -> RecallResult<()> {
+        for item in matches {
+            let RankedItemId::Memory(memory) = item.id else {
+                return Err(QueryExecutionError::InvalidRecallPlan);
+            };
+            let source = self.sources.entry(memory).or_insert(ClaimSourceRank {
+                best_rank: item.rank,
+                scorers: 0,
+                score: item.score,
+            });
+            source.scorers += 1;
+            if item.rank < source.best_rank {
+                source.best_rank = item.rank;
+                source.score = item.score;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_ranked(self) -> Vec<RankedItem> {
+        let mut sources: Vec<_> = self.sources.into_iter().collect();
+        sources.sort_unstable_by_key(|(id, source)| {
+            (source.best_rank, std::cmp::Reverse(source.scorers), *id)
+        });
+        sources
+            .into_iter()
+            .map(|(id, source)| RankedItem {
+                id: RankedItemId::Memory(id),
+                rank: source.best_rank,
+                score: source.score,
+                snippet: None,
+            })
+            .collect()
+    }
+}
 
 #[derive(Default)]
 pub struct StatementMatches {
@@ -530,6 +585,20 @@ where
         else {
             continue;
         };
+        let search_document = if statement.subject_kind == subject_kind_byte::MEMORY {
+            let predicate = predicate_get(txn, PredicateId::from(statement.predicate_id))
+                .map_err(index_error)?
+                .ok_or_else(|| index_error("statement predicate missing"))?;
+            predicate.namespace == "brain"
+                && matches!(
+                    predicate.name.as_str(),
+                    QUESTION_PREDICATE
+                        | RELATION_DOCUMENT_PREDICATE
+                        | OCCURRENCE_DOCUMENT_PREDICATE
+                )
+        } else {
+            false
+        };
         cited.clear();
         let Some(memory) = StatementEvidenceAllowance::first_source(
             &admitted.evidence,
@@ -560,9 +629,11 @@ where
                 if row.is_some_and(|row| {
                     eligible.accepts_source(&row, memory, scope) && accepts(&row)
                 }) {
-                    result.by_memory.entry(memory).or_default().push(id);
-                    if capture_trace {
-                        result.support.push((id, memory));
+                    if !search_document {
+                        result.by_memory.entry(memory).or_default().push(id);
+                        if capture_trace {
+                            result.support.push((id, memory));
+                        }
                     }
                     Ok(Some(memory))
                 } else {
@@ -711,6 +782,39 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_claim_scorers_give_one_vote_and_preserve_claim_only_recall() {
+        let claim = RankedItemId::Memory(MemoryId::pack(1, 1, 1));
+        let direct = RankedItemId::Memory(MemoryId::pack(1, 2, 1));
+        let rank_one = |id| RankedItem {
+            id,
+            rank: 1,
+            score: 1.0,
+            snippet: None,
+        };
+        let mut evidence = ClaimEvidenceRanking::default();
+        for _ in 0..3 {
+            evidence.add(vec![rank_one(claim)]).unwrap();
+        }
+
+        let fused = fuse_rrf(
+            &[
+                (Retriever::Semantic, vec![rank_one(direct)]),
+                (Retriever::Lexical, vec![rank_one(direct)]),
+                (Retriever::Statement, evidence.into_ranked()),
+            ],
+            30,
+            &PerRetrieverWeights::default(),
+        );
+        let claim_hit = fused
+            .iter()
+            .find(|item| item.id == claim)
+            .expect("claim-only hit");
+        assert_eq!(claim_hit.contributing.len(), 1);
+        assert!((claim_hit.fused_score - 1.0 / 31.0).abs() < f64::EPSILON);
+        assert_eq!(fused[0].id, direct);
+    }
 
     struct UnusedScorer;
 

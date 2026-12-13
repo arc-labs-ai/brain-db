@@ -657,11 +657,26 @@ pub fn visit_memory_incident_edges<E>(
     txn: &ReadTransaction,
     id: MemoryId,
     map_error: impl Fn(EdgeOpError) -> E,
-    mut checkpoint: impl FnMut() -> Result<(), E>,
-    mut visit: impl FnMut(bool, EdgeKind, MemoryId, [u8; DISAMBIGUATOR_LEN]) -> Result<(), E>,
+    checkpoint: impl FnMut() -> Result<(), E>,
+    visit: impl FnMut(bool, EdgeKind, MemoryId, [u8; DISAMBIGUATOR_LEN]) -> Result<(), E>,
 ) -> Result<(), E> {
+    visit_memory_incident_edges_bounded(txn, id, map_error, checkpoint, usize::MAX, visit)
+        .map(|_| ())
+}
+
+/// Visit at most `limit` index entries, including entries with other endpoint types.
+/// Returns the number visited and whether another entry was available.
+pub fn visit_memory_incident_edges_bounded<E>(
+    txn: &ReadTransaction,
+    id: MemoryId,
+    map_error: impl Fn(EdgeOpError) -> E,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+    limit: usize,
+    mut visit: impl FnMut(bool, EdgeKind, MemoryId, [u8; DISAMBIGUATOR_LEN]) -> Result<(), E>,
+) -> Result<(usize, bool), E> {
     const CHECKPOINT_INTERVAL: usize = 64;
 
+    let mut visited = 0;
     let anchor = NodeRef::Memory(id);
     let (lo, hi) = range_bounds(anchor, None);
     let edge_error = |error| map_error(EdgeOpError::from(error));
@@ -674,6 +689,10 @@ pub fn visit_memory_incident_edges<E>(
             .map_err(edge_error)?;
         for (index, entry) in range.enumerate() {
             let (key, _) = entry.map_err(edge_error)?;
+            if visited == limit {
+                return Ok((visited, true));
+            }
+            visited += 1;
             if index % CHECKPOINT_INTERVAL == 0 {
                 checkpoint()?;
             }
@@ -685,7 +704,7 @@ pub fn visit_memory_incident_edges<E>(
             }
         }
     }
-    Ok(())
+    Ok((visited, false))
 }
 
 /// Memory-only outgoing walk. Returns up to `limit` `(EdgeKind, MemoryId,

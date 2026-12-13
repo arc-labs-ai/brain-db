@@ -66,6 +66,7 @@ pub const LEXICAL_KEY_ID_LEN: usize = 16;
 
 const LEXICAL_KEY_PURPOSE: &str = "brain:lexical-term-key";
 const TERM_DIGEST_DOMAIN: &[u8] = b"brain:lexical-term";
+const SPEAKER_DIGEST_DOMAIN: &[u8] = b"brain:lexical-speaker";
 
 /// The term key one generation's digests are computed under.
 ///
@@ -95,8 +96,18 @@ impl LexicalTermKey {
     /// as a different one by shifting bytes between fields.
     #[must_use]
     pub fn digest(&self, term: &str) -> TermDigest {
+        self.digest_in(TERM_DIGEST_DOMAIN, term)
+    }
+
+    /// The digest of an exact normalized speaker name.
+    #[must_use]
+    pub fn speaker_digest(&self, speaker: &str) -> TermDigest {
+        self.digest_in(SPEAKER_DIGEST_DOMAIN, speaker)
+    }
+
+    fn digest_in(&self, domain: &[u8], term: &str) -> TermDigest {
         let mut h = blake3::Hasher::new_keyed(&self.material);
-        h.update(TERM_DIGEST_DOMAIN);
+        h.update(domain);
         h.update(&(term.len() as u64).to_be_bytes());
         h.update(term.as_bytes());
         TermDigest(*h.finalize().as_bytes())
@@ -384,6 +395,26 @@ pub fn insert_terms(
         update_token_total(wtxn, previous.unwrap_or(0), length)?;
         lengths.insert(id, length).map_err(storage)?;
     }
+    Ok(())
+}
+
+/// File an exact speaker match outside the body corpus. The zero frequency
+/// records membership without contributing to the document's token count.
+pub fn insert_speaker(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+    digest: TermDigest,
+) -> Result<(), LexicalPostingsError> {
+    let id = id.to_be_bytes();
+    let digest = *digest.as_bytes();
+    wtxn.open_multimap_table(LEXICAL_POSTINGS_TABLE)
+        .map_err(storage)?
+        .insert(digest, (id, 0))
+        .map_err(storage)?;
+    wtxn.open_multimap_table(LEXICAL_FORWARD_TABLE)
+        .map_err(storage)?
+        .insert(id, (digest, 0))
+        .map_err(storage)?;
     Ok(())
 }
 

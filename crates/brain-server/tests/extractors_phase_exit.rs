@@ -135,6 +135,7 @@ async fn round_trip(
 
 fn encode_request(text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

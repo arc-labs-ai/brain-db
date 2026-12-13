@@ -29,6 +29,7 @@ pub fn apply_upsert_memory(
     let Phase::UpsertMemory {
         id,
         text,
+        speaker,
         vector,
         kind,
         salience,
@@ -61,7 +62,17 @@ pub fn apply_upsert_memory(
         text.len() as u32,
         *created_at_unix_nanos,
     )
-    .with_occurred_at(*occurred_at_unix_nanos);
+    .with_occurred_at(*occurred_at_unix_nanos)
+    .with_sealed_speaker(
+        brain_metadata::recovery::memory::seal_encode_speaker(
+            Some(subject_keys),
+            brain_metadata::RowScope::new(write.namespace, write.space_id),
+            *id,
+            *subject,
+            speaker.as_deref(),
+        )
+        .map_err(|error| ApplyError::Metadata(error.to_string()))?,
+    );
     // The dedup index digest: a keyed BLAKE3 of the content hash under the
     // `(space, subject)` partition's own MAC key (§4c r1), minted on that
     // partition's first indexed write. A bare content hash would be a
@@ -317,7 +328,7 @@ pub fn apply_tombstone_memory(
     // recovery replay (crates/brain-metadata apply_forget), which already
     // stamps the same fields, so a crash mid-forget replays identically.
     if matches!(mode, crate::write::phase::TombstoneMode::Hard) {
-        row.flags |= brain_metadata::tables::memory::flags::HARD_FORGOTTEN;
+        row.set_flag(brain_metadata::tables::memory::flags::HARD_FORGOTTEN, true);
         row.forgot_at_unix_nanos = Some(*at_unix_nanos);
     }
 
@@ -563,6 +574,7 @@ mod tests {
 
     fn fixture_phase(id: MemoryId) -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id,
             text: "hello world".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -1216,7 +1228,10 @@ mod tests {
             for id in [soft_id, hard_id] {
                 let mut p = fixture_phase(id);
                 if let Phase::UpsertMemory {
-                    id: pid, vector, ..
+                    speaker: None,
+                    id: pid,
+                    vector,
+                    ..
                 } = &mut p
                 {
                     *pid = id;
@@ -1574,6 +1589,7 @@ mod tests {
 
     fn stats_upsert(slot: u64, kind: MemoryKind, session: u64, day: u64) -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id: stats_id(slot),
             text: format!("stats memory {slot}"),
             vector: Box::new([0.0_f32; VECTOR_DIM]),

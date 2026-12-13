@@ -244,6 +244,7 @@ fn fixture_payload(
         identity,
         NATIVE_REQUEST,
         EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: writer_id,
             space_id: identity.space(),

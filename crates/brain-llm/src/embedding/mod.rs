@@ -52,5 +52,8 @@ pub use identity::{
     IDENTITY_COSINE_FLOOR, IDENTITY_PROBE_INPUTS,
 };
 pub use openai::OpenAiEmbeddings;
-pub use probe::{probe_endpoint, KeyCheck, ProbedCapabilities};
+pub use probe::{
+    probe_endpoint, probe_statement_prefix, KeyCheck, ProbedCapabilities, StatementPrefixAgreement,
+    StatementPrefixProbeError,
+};
 pub use transport::{EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, ReqwestTransport};

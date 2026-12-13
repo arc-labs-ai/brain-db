@@ -11,8 +11,7 @@
 //! - **A delegated write names the end user its selector names.** `act_as`
 //!   carries a subject, and the row is filed under the id derived from it
 //!   inside that `(namespace, space)` — the identity whose data key seals it
-//!   and whose erasure destroys it. A selector naming no end user leaves the
-//!   row with no subject and nothing per-subject to erase.
+//!   and whose erasure destroys it. ENCODE refuses a selector naming no end user.
 //! - "**The knowledge-base subject is not a default.** … An all-zero subject
 //!   is refused rather than accepted as 'unset'."
 //!
@@ -78,6 +77,7 @@ fn caller(fix: &PublishedSpace, subject: SubjectId) -> RequestCaller {
 
 fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 42,
         txn_id: None,
@@ -163,36 +163,23 @@ fn a_second_writers_encode_is_filed_under_a_different_subject() {
     })
 }
 
-/// A delegated selector that names no end user leaves the row with no
-/// subject — and §12a: "delegated `ENCODE` is `OBSERVED` by construction",
-/// because a channel that recorded what was said has not vouched for it.
-///
-/// The memory is still written. What is refused is the attribution, and with
-/// it the typed-graph half of its extraction: there is no identity to seal a
-/// spelling under, and filing every end user's spellings under the delegating
-/// credential would put one identity on all of them.
 #[test]
-fn a_delegated_encode_naming_no_subject_files_none_and_is_observed() {
+fn a_delegated_encode_naming_no_subject_is_refused() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let prepared = prepare_as(
-            &fix,
-            caller(&fix, FIXTURE_SUBJECT).delegated(None),
-            4,
-            "a delegated memory",
-        )
-        .await;
-        assert_eq!(
-            prepared.subject().map(MemorySubject::subject),
-            None,
-            "a delegation that names no end user must carry no subject rather than the \
-             delegating credential's"
+        let ctx = fix.context_for(fix.space(SPACE));
+        let result = ValidatedNativeEncode::new(
+            encode_req("a delegated memory"),
+            &caller(&fix, FIXTURE_SUBJECT)
+                .delegated(None)
+                .with_operation_key([4; 16]),
+            &ctx.planner_ctx,
         );
-        assert_eq!(
-            prepared.tier(),
-            brain_core::TrustTier::Observed,
-            "a delegated ENCODE is OBSERVED by construction (§12a)"
-        );
+        assert!(matches!(
+            result,
+            Err(brain_ops::error::OpError::InvalidField { field, .. })
+                if field == "act_as.subject"
+        ));
     })
 }
 

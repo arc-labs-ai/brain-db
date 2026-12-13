@@ -4,8 +4,9 @@
 //! An extraction record also carries what the planner decided against the
 //! slot's snapshot, so replay re-executes it without searching again:
 //!
-//! - each entity's [`FuzzyVerdict`]: attach the spelling to a live entity,
-//!   propose merging the tag-resolved entity with candidates, or neither;
+//! - each entity's [`FuzzyVerdict`]: propose merging the tag-resolved
+//!   entity with candidates, or resolve by surface alone;
+//! - claim role spans and question answer spans in the source turn;
 //! - [`DerivedRetraction`]s: cells whose matching current claims the memory
 //!   withdraws, tombstoned as [`TombstoneReason::ExtractorRetraction`].
 
@@ -41,19 +42,25 @@ use crate::schema::predicate::{predicate_id_by_qname, predicate_intern_or_get, P
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_entity_vectors::entity_embed_enqueue;
 use crate::space_schema::{space_predicate_rule, SpacePredicateRule};
+use crate::space_settlement::{
+    apply_transition, FailureCause, Obligation, ProgressChange, SettlementError, Stage, Transition,
+    WriteKey,
+};
 use crate::statement::{
-    pack_evidence_ids, statement_create, statement_tombstone, StatementOpError,
+    pack_evidence_ids, statement_create, statement_tombstone, write_statement_rows,
+    StatementOpError,
 };
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::edge::{
     derived_by, link, origin as edge_origin, zero_disambiguator, EdgeData, EdgeOpError,
     EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
-use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE};
+use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE};
 use crate::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, RowAad,
     SubjectDataKeys, SubjectId,
 };
+use crate::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope, TypeScope};
@@ -85,6 +92,12 @@ const RETRACTION_CELL_ROWS: usize = 512;
 const MAX_REQUEST_EVIDENCE: usize = 8;
 const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
+type DerivationSourceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+const DERIVED_SOURCES: TableDefinition<DerivationSourceKey, &[u8]> =
+    TableDefinition::new("__space_derivation_sources");
+const RELATION_SOURCE: u8 = 0;
+const QUESTION_SOURCE: u8 = 1;
+const CLAIM_SOURCE: u8 = 2;
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
 const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 1;
 const BODY_PURPOSE: &str = "brain:space-derivation";
@@ -100,6 +113,10 @@ const ORIGIN_REQUEST: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceDerivationInvalid {
+    #[error("invalid occurrence projection")]
+    Occurrence,
+    #[error("invalid derived question")]
+    Question,
     #[error("derivation requires a user namespace")]
     SystemNamespace,
     #[error("derivation time must be nonzero")]
@@ -213,6 +230,10 @@ pub enum SpaceDerivationError {
     RelationType(#[from] RelationTypeOpError),
     #[error("extraction queue: {0}")]
     Queue(#[from] ExtractionQueueError),
+    #[error("derivation settlement: {0}")]
+    Settlement(#[source] SettlementError),
+    #[error("derivation statement vectors: {0}")]
+    StatementVectors(#[source] crate::SpaceEntityVectorsError),
     #[error("edge operation: {0}")]
     Edge(#[from] EdgeOpError),
     #[error("redb table: {0}")]
@@ -226,6 +247,181 @@ pub enum SpaceDerivationError {
 // ---------------------------------------------------------------------------
 // Value types.
 // ---------------------------------------------------------------------------
+
+/// A byte range in the original UTF-8 turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceSpan {
+    start: u32,
+    end: u32,
+}
+
+impl SourceSpan {
+    pub fn locate(turn: &str, quote: &str) -> Result<Self, CandidateRefusal> {
+        if quote.trim().is_empty() || quote.len() > MAX_DERIVED_TEXT_BYTES {
+            return Err(CandidateRefusal::InvalidQuote);
+        }
+        let start = turn.find(quote).ok_or(CandidateRefusal::QuoteAbsent)?;
+        let end = u32::try_from(start + quote.len()).map_err(|_| CandidateRefusal::InvalidQuote)?;
+        let start = u32::try_from(start).map_err(|_| CandidateRefusal::InvalidQuote)?;
+        Ok(Self { start, end })
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    pub fn shift(self, offset: usize) -> Result<Self, CandidateRefusal> {
+        let offset = u32::try_from(offset).map_err(|_| CandidateRefusal::InvalidQuote)?;
+        Ok(Self {
+            start: self
+                .start
+                .checked_add(offset)
+                .ok_or(CandidateRefusal::InvalidQuote)?,
+            end: self
+                .end
+                .checked_add(offset)
+                .ok_or(CandidateRefusal::InvalidQuote)?,
+        })
+    }
+
+    pub fn text(self, turn: &str) -> Option<&str> {
+        (self.start < self.end)
+            .then(|| turn.get(self.start as usize..self.end as usize))
+            .flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CandidateRefusal {
+    #[error("candidate violates the extraction schema")]
+    InvalidShape,
+    #[error("missing or malformed role")]
+    InvalidRole,
+    #[error("quotation is empty or exceeds the byte limit")]
+    InvalidQuote,
+    #[error("quotation is absent from the source turn")]
+    QuoteAbsent,
+    #[error("invalid temporal precision")]
+    InvalidPrecision,
+    #[error("invalid question")]
+    InvalidQuestion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TimePrecision {
+    Year,
+    Month,
+    Day,
+    Instant,
+    Relative,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaimRoles {
+    actor: SourceSpan,
+    predicate: SourceSpan,
+    object: SourceSpan,
+    place: Option<SourceSpan>,
+    time: Option<(SourceSpan, TimePrecision)>,
+    reporter: Option<SourceSpan>,
+}
+
+/// Bind first-person singular citations to the author of their turn.
+pub fn bind_turn_speaker<'a>(quote: &'a str, speaker: Option<&'a str>) -> &'a str {
+    if speaker.is_some()
+        && ["i", "me", "my", "mine", "myself"]
+            .iter()
+            .any(|pronoun| quote.trim().eq_ignore_ascii_case(pronoun))
+    {
+        speaker.unwrap_or(quote)
+    } else {
+        quote
+    }
+}
+
+impl ClaimRoles {
+    pub fn new(
+        actor: SourceSpan,
+        predicate: SourceSpan,
+        object: SourceSpan,
+        place: Option<SourceSpan>,
+        time: Option<(SourceSpan, TimePrecision)>,
+        reporter: Option<SourceSpan>,
+    ) -> Self {
+        Self {
+            actor,
+            predicate,
+            object,
+            place,
+            time,
+            reporter,
+        }
+    }
+
+    pub fn actor_name<'a>(self, turn: &'a str, speaker: Option<&'a str>) -> Option<&'a str> {
+        self.actor
+            .text(turn)
+            .map(|quote| bind_turn_speaker(quote, speaker))
+    }
+
+    pub fn actor(self) -> SourceSpan {
+        self.actor
+    }
+    pub fn predicate(self) -> SourceSpan {
+        self.predicate
+    }
+    pub fn object(self) -> SourceSpan {
+        self.object
+    }
+    pub fn place(self) -> Option<SourceSpan> {
+        self.place
+    }
+    pub fn time(self) -> Option<(SourceSpan, TimePrecision)> {
+        self.time
+    }
+    pub fn reporter(self) -> Option<SourceSpan> {
+        self.reporter
+    }
+
+    pub fn shift(self, offset: usize) -> Result<Self, CandidateRefusal> {
+        Ok(Self::new(
+            self.actor.shift(offset)?,
+            self.predicate.shift(offset)?,
+            self.object.shift(offset)?,
+            self.place.map(|span| span.shift(offset)).transpose()?,
+            self.time
+                .map(|(span, precision)| span.shift(offset).map(|span| (span, precision)))
+                .transpose()?,
+            self.reporter.map(|span| span.shift(offset)).transpose()?,
+        ))
+    }
+
+    pub fn validate(self, turn: &str) -> Result<(), CandidateRefusal> {
+        [
+            Some(self.actor),
+            Some(self.predicate),
+            Some(self.object),
+            self.place,
+            self.time.map(|(span, _)| span),
+            self.reporter,
+        ]
+        .into_iter()
+        .flatten()
+        .try_for_each(|span| {
+            span.text(turn)
+                .filter(|text| !text.trim().is_empty() && text.len() <= MAX_DERIVED_TEXT_BYTES)
+                .map(|_| ())
+                .ok_or(CandidateRefusal::InvalidQuote)
+        })
+    }
+}
+
+pub const OCCURRENCE_DOCUMENT_PREDICATE: &str = "occurrence_record";
+pub const QUESTION_PREDICATE: &str = "answered_question";
+pub const RELATION_DOCUMENT_PREDICATE: &str = "relationship_document";
+pub const MAX_DERIVED_QUESTIONS: usize = 3;
 
 /// `namespace:name`, both halves non-empty, at most `MAX_DERIVED_TEXT_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -385,6 +581,8 @@ pub struct DerivedStatement {
     extractor_id: ExtractorId,
     is_stateful: bool,
     event_at_unix_nanos: Option<u64>,
+    roles: Option<ClaimRoles>,
+    answer: Option<SourceSpan>,
 }
 
 impl DerivedStatement {
@@ -414,7 +612,7 @@ impl DerivedStatement {
         match &object {
             DerivedObject::Text(text) => require_text(text)?,
             DerivedObject::Node(DerivedNode::Memory) => {
-                return Err(SpaceDerivationInvalid::MemoryObject)
+                return Err(SpaceDerivationInvalid::MemoryObject);
             }
             DerivedObject::Node(node) => require_node(*node)?,
         }
@@ -428,7 +626,83 @@ impl DerivedStatement {
             extractor_id,
             is_stateful,
             event_at_unix_nanos,
+            roles: None,
+            answer: None,
         })
+    }
+
+    pub fn with_roles(mut self, roles: ClaimRoles) -> Self {
+        self.roles = Some(roles);
+        self
+    }
+
+    pub fn roles(&self) -> Option<ClaimRoles> {
+        self.roles
+    }
+
+    pub fn answer_span(&self) -> Option<SourceSpan> {
+        self.answer
+    }
+
+    pub fn occurrence_document(
+        id: StatementId,
+        assertion: &crate::OccurrenceAssertion,
+        turn: &str,
+        extractor: ExtractorId,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        let evidence = assertion
+            .evidence()
+            .text(turn)
+            .ok_or(SpaceDerivationInvalid::Occurrence)?;
+        let predicate = QualifiedName::parse("brain:occurrence_record")?;
+        let mut text = assertion.questions().join(" ");
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let summary = format!("{}: {evidence}", assertion.predicate());
+        let carry = MAX_DERIVED_TEXT_BYTES.saturating_sub(text.len());
+        text.push_str(&summary[..summary.floor_char_boundary(summary.len().min(carry))]);
+        Self::new(
+            id,
+            StatementKind::Fact,
+            DerivedNode::Memory,
+            predicate,
+            DerivedObject::Text(text),
+            1.0,
+            extractor,
+            false,
+            None,
+        )
+    }
+
+    fn is_occurrence_document(&self) -> bool {
+        self.subject == DerivedNode::Memory
+            && self.predicate.namespace() == SYSTEM_SCHEMA_NAMESPACE
+            && self.predicate.name() == OCCURRENCE_DOCUMENT_PREDICATE
+    }
+
+    pub fn question(
+        id: StatementId,
+        question: String,
+        answer: SourceSpan,
+        extractor: ExtractorId,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if question.len() <= 1 || question.len() > 256 || !question.ends_with('?') {
+            return Err(SpaceDerivationInvalid::Question);
+        }
+        let mut statement = Self::new(
+            id,
+            StatementKind::Fact,
+            DerivedNode::Memory,
+            QualifiedName::parse("brain:answered_question")?,
+            DerivedObject::Text(question),
+            1.0,
+            extractor,
+            false,
+            None,
+        )?;
+        statement.answer = Some(answer);
+        Ok(statement)
     }
 
     pub fn id(&self) -> StatementId {
@@ -560,7 +834,7 @@ impl DerivedRetraction {
         match &object {
             DerivedObject::Text(text) => require_text(text)?,
             DerivedObject::Node(DerivedNode::Memory) => {
-                return Err(SpaceDerivationInvalid::MemoryObject)
+                return Err(SpaceDerivationInvalid::MemoryObject);
             }
             DerivedObject::Node(node) => require_node(*node)?,
         }
@@ -598,6 +872,7 @@ pub struct DerivedGraph {
     statements: Vec<DerivedStatement>,
     relations: Vec<DerivedRelation>,
     retractions: Vec<DerivedRetraction>,
+    occurrences: Vec<Vec<u8>>,
 }
 
 impl DerivedGraph {
@@ -608,7 +883,27 @@ impl DerivedGraph {
     ) -> Result<Self, SpaceDerivationInvalid> {
         for (what, len, limit) in [
             ("entities", entities.len(), MAX_DERIVED_ENTITIES),
-            ("statements", statements.len(), MAX_DERIVED_STATEMENTS),
+            (
+                "statements",
+                statements
+                    .iter()
+                    .filter(|s| s.answer.is_none() && !s.is_occurrence_document())
+                    .count(),
+                MAX_DERIVED_STATEMENTS,
+            ),
+            (
+                "questions",
+                statements.iter().filter(|s| s.answer.is_some()).count(),
+                MAX_DERIVED_QUESTIONS,
+            ),
+            (
+                "occurrence documents",
+                statements
+                    .iter()
+                    .filter(|s| s.is_occurrence_document())
+                    .count(),
+                crate::MAX_OCCURRENCE_RECORDS,
+            ),
             ("relations", relations.len(), MAX_DERIVED_RELATIONS),
         ] {
             if len > limit {
@@ -638,6 +933,7 @@ impl DerivedGraph {
             statements,
             relations,
             retractions: Vec::new(),
+            occurrences: Vec::new(),
         })
     }
 
@@ -681,11 +977,39 @@ impl DerivedGraph {
         Ok(())
     }
 
+    pub fn with_occurrences(
+        mut self,
+        projections: Vec<crate::OccurrenceProjection>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if projections.len() > crate::MAX_OCCURRENCE_RECORDS {
+            return Err(SpaceDerivationInvalid::TooMany {
+                what: "occurrence assertions",
+                limit: crate::MAX_OCCURRENCE_RECORDS,
+            });
+        }
+        let mut ids = HashSet::new();
+        for projection in projections {
+            if !ids.insert(projection.assertion().local_id()) {
+                return Err(SpaceDerivationInvalid::DuplicateId);
+            }
+            for &(_, ordinal) in projection.bindings() {
+                if usize::from(ordinal) >= self.entities.len() {
+                    return Err(SpaceDerivationInvalid::NodeOutOfRange { ordinal });
+                }
+            }
+            self.occurrences.push(
+                serde_json::to_vec(&projection).map_err(|_| SpaceDerivationInvalid::Occurrence)?,
+            );
+        }
+        Ok(self)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
             && self.statements.is_empty()
             && self.relations.is_empty()
             && self.retractions.is_empty()
+            && self.occurrences.is_empty()
     }
     pub fn entities(&self) -> &[DerivedEntity] {
         &self.entities
@@ -846,6 +1170,11 @@ impl SpaceDerivation {
                 if !extraction && !graph.statements.is_empty() {
                     return Err(SpaceDerivationInvalid::EvidenceCount);
                 }
+                if !extraction && !graph.occurrences.is_empty() {
+                    return Err(SpaceDerivationInvalid::ExtractionOnly {
+                        what: "occurrences",
+                    });
+                }
                 if !extraction && !graph.retractions.is_empty() {
                     return Err(SpaceDerivationInvalid::ExtractionOnly {
                         what: "retractions",
@@ -999,6 +1328,39 @@ pub struct SpaceStatementDocument {
     pub session_id: u64,
 }
 
+impl SpaceStatementDocument {
+    /// Project the subject and object fields of an exact-space lexical document.
+    /// Memory subjects have no subject name.
+    pub fn project_text<E>(
+        subject: SubjectRef,
+        object: Option<&StatementObject>,
+        subject_name: impl FnOnce(EntityId) -> Result<Option<String>, E>,
+        object_name: impl FnOnce(EntityId) -> Result<Option<String>, E>,
+    ) -> Result<Option<(String, String)>, E> {
+        let subject_name = match subject {
+            SubjectRef::Entity(id) => match subject_name(id)? {
+                Some(name) => name,
+                None => return Ok(None),
+            },
+            SubjectRef::Memory(_) => String::new(),
+            SubjectRef::Pending(_) => return Ok(None),
+        };
+        let object_text = match object {
+            Some(StatementObject::Entity(id)) => object_name(*id)?.unwrap_or_default(),
+            Some(StatementObject::Value(value)) => match value {
+                StatementValue::Text(text) => text.clone(),
+                StatementValue::Integer(n) => n.to_string(),
+                StatementValue::Float(n) => n.to_string(),
+                StatementValue::Bool(b) => b.to_string(),
+                StatementValue::UnixNanos(n) => n.to_string(),
+                StatementValue::Blob(_) => String::new(),
+            },
+            _ => String::new(),
+        };
+        Ok(Some((subject_name, object_text)))
+    }
+}
+
 /// Durable binding between a derivation origin and what its record applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceDerivationReceipt {
@@ -1093,6 +1455,70 @@ impl SpaceDerivationApplied {
 // Apply.
 // ---------------------------------------------------------------------------
 
+const FAILED_MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
+    TableDefinition::new("__space_settlement_failed_memory_writes");
+const MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
+    TableDefinition::new("__space_settlement_memory_writes");
+
+#[cfg(target_os = "linux")]
+pub fn admit_memory_write(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+    lsn: Lsn,
+    member: u32,
+) -> Result<(), SettlementError> {
+    use redb::ReadableTableMetadata;
+
+    let first_lsn = txn
+        .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?
+        .get(())?
+        .is_none_or(|next| next.value() <= 1);
+    if first_lsn && txn.open_table(MEMORIES_TABLE)?.is_empty()? {
+        crate::space_settlement::initialize_settlement(txn)?;
+    }
+    let root = WriteKey::new(lsn.raw(), member);
+    let obligations = [Stage::Extraction, Stage::AutoEdges, Stage::TemporalEdges]
+        .map(|stage| memory_obligation(root, memory_id, stage));
+    apply_transition(
+        txn,
+        Transition::new(
+            root,
+            root,
+            ProgressChange::Accept {
+                obligations: obligations.into(),
+            },
+        ),
+    )?;
+    txn.open_table(MEMORY_WRITES)?
+        .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))?;
+    Ok(())
+}
+
+pub fn memory_write_root(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<Option<WriteKey>, SettlementError> {
+    Ok(txn
+        .open_table(MEMORY_WRITES)?
+        .get(memory_id.to_be_bytes())?
+        .map(|row| {
+            let (lsn, member) = row.value();
+            WriteKey::new(lsn, member)
+        }))
+}
+
+pub fn memory_obligation(root: WriteKey, memory_id: MemoryId, stage: Stage) -> Obligation {
+    Obligation::new(stage, memory_id.to_be_bytes(), root.lsn())
+}
+
+fn derivation_settlement_error(error: SettlementError) -> SpaceDerivationError {
+    match error {
+        SettlementError::Table(error) => error.into(),
+        SettlementError::Storage(error) => error.into(),
+        other => SpaceDerivationError::Settlement(other),
+    }
+}
+
 /// Applies the record, advances the generation's next LSN past `lsn`, and
 /// commits `txn` as one atomic step. A refusal commits nothing.
 pub fn commit_space_derivation(
@@ -1101,7 +1527,7 @@ pub fn commit_space_derivation(
     keys: &dyn EntityKeys,
     lsn: Lsn,
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
-    let applied = apply_space_derivation_in_txn(&txn, derivation, keys, lsn)?;
+    let applied = apply_space_derivation_member(&txn, derivation, keys, lsn, Some(0))?;
     advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(applied)
@@ -1124,6 +1550,18 @@ pub fn apply_space_derivation_in_txn(
     derivation: &SpaceDerivation,
     keys: &dyn EntityKeys,
     lsn: Lsn,
+) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
+    // The planner's speculative apply uses CHECK_LSN and aborts its transaction.
+    let member = (lsn != batch::CHECK_LSN).then_some(0);
+    apply_space_derivation_member(txn, derivation, keys, lsn, member)
+}
+
+fn apply_space_derivation_member(
+    txn: &StatementWriteTransaction,
+    derivation: &SpaceDerivation,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+    member: Option<u32>,
 ) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
     if lsn.raw() == 0 {
         return Err(SpaceDerivationError::MissingLsn);
@@ -1160,11 +1598,26 @@ pub fn apply_space_derivation_in_txn(
         counts: DerivedCounts::default(),
         stale: false,
     };
+    let progress = match (member, derivation.origin) {
+        (Some(member), DerivationOrigin::Extraction { memory_id }) => {
+            memory_write_root(txn, memory_id)
+                .map_err(derivation_settlement_error)?
+                .map(|root| DerivationProgress {
+                    root,
+                    memory_id,
+                    operation: WriteKey::new(lsn.raw(), member * 8),
+                })
+        }
+        _ => None,
+    };
     let source = match derivation.origin {
         DerivationOrigin::Extraction { memory_id } => {
             let row = active_memory(txn, scope, memory_id)?;
             let Some(row) = row else {
                 extraction_queue_remove(txn, memory_id)?;
+                if let Some(progress) = progress {
+                    progress.complete(txn, Stage::Extraction, 0, 0, Vec::new())?;
+                }
                 receipt.stale = true;
                 write_receipt(txn, key, receipt)?;
                 return Ok(SpaceDerivationApplied::settled(
@@ -1194,6 +1647,9 @@ pub fn apply_space_derivation_in_txn(
     if let Some((memory_id, _)) = source {
         extraction_queue_remove(txn, memory_id)?;
     }
+    if let Some(progress) = progress {
+        progress.apply(txn, &derivation.settlement, &rows)?;
+    }
     receipt.counts = rows.counts;
     write_receipt(txn, key, receipt)?;
     Ok(SpaceDerivationApplied {
@@ -1203,6 +1659,139 @@ pub fn apply_space_derivation_in_txn(
         retracted: rows.retracted,
         documents: rows.documents,
     })
+}
+
+struct DerivationProgress {
+    root: WriteKey,
+    memory_id: MemoryId,
+    operation: WriteKey,
+}
+
+impl DerivationProgress {
+    fn record(
+        &self,
+        txn: &WriteTransaction,
+        step: u32,
+        change: ProgressChange,
+    ) -> Result<(), SpaceDerivationError> {
+        let operation = WriteKey::new(self.operation.lsn(), self.operation.member() + step);
+        apply_transition(txn, Transition::new(operation, self.root, change))
+            .map_err(derivation_settlement_error)
+    }
+
+    fn complete(
+        &self,
+        txn: &WriteTransaction,
+        stage: Stage,
+        step: u32,
+        count: u64,
+        successors: Vec<Obligation>,
+    ) -> Result<(), SpaceDerivationError> {
+        let obligation = memory_obligation(self.root, self.memory_id, stage);
+        self.record(txn, step, ProgressChange::Start(obligation))?;
+        self.record(
+            txn,
+            step + 1,
+            ProgressChange::Complete {
+                obligation,
+                count,
+                successors,
+            },
+        )
+    }
+
+    fn apply(
+        &self,
+        txn: &WriteTransaction,
+        settlement: &DerivationSettlement,
+        rows: &GraphRows,
+    ) -> Result<(), SpaceDerivationError> {
+        if let DerivationSettlement::Abandoned { .. } = settlement {
+            let obligation = memory_obligation(self.root, self.memory_id, Stage::Extraction);
+            self.record(txn, 0, ProgressChange::Start(obligation))?;
+            self.record(
+                txn,
+                1,
+                ProgressChange::Fail {
+                    obligation,
+                    cause: FailureCause::RetryExhausted,
+                },
+            )?;
+            let item = self.memory_id.to_be_bytes();
+            txn.open_table(FAILED_MEMORY_WRITES)?
+                .insert(item, (self.root.lsn(), self.root.member()))?;
+            txn.open_table(MEMORY_WRITES)?.remove(item)?;
+            return Ok(());
+        }
+
+        let mut publications = Vec::new();
+        if !rows.documents.is_empty() || !rows.retracted.is_empty() {
+            publications.push(Obligation::new(
+                Stage::LexicalPublication,
+                self.memory_id.to_be_bytes(),
+                self.operation.lsn(),
+            ));
+        }
+        let mut running_vectors = Vec::new();
+        let mut seen = HashSet::with_capacity(rows.statements.len());
+        for id in rows.statements.iter().filter(|id| seen.insert(**id)) {
+            let token = crate::space_statement_vectors::statement_embed_token(txn, *id)
+                .map_err(derivation_statement_vector_error)?;
+            if let Some(token) = token {
+                let entry = Obligation::new(Stage::StatementVectors, id.to_bytes(), token);
+                if crate::space_statement_vectors::associate_write(txn, self.root, entry)
+                    .map_err(derivation_statement_vector_error)?
+                {
+                    running_vectors.push(entry);
+                }
+                publications.push(entry);
+            }
+        }
+        self.complete(
+            txn,
+            Stage::Extraction,
+            0,
+            1,
+            vec![memory_obligation(
+                self.root,
+                self.memory_id,
+                Stage::EntityResolution,
+            )],
+        )?;
+        self.complete(
+            txn,
+            Stage::EntityResolution,
+            2,
+            u64::from(rows.counts.entities),
+            vec![memory_obligation(
+                self.root,
+                self.memory_id,
+                Stage::StatementIndexing,
+            )],
+        )?;
+        self.complete(
+            txn,
+            Stage::StatementIndexing,
+            4,
+            u64::from(rows.counts.statements),
+            publications,
+        )?;
+        for entry in running_vectors {
+            crate::space_statement_vectors::start_associated_write(txn, self.root, entry)
+                .map_err(derivation_statement_vector_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn derivation_statement_vector_error(
+    error: crate::SpaceEntityVectorsError,
+) -> SpaceDerivationError {
+    match error {
+        crate::SpaceEntityVectorsError::Table(error) => error.into(),
+        crate::SpaceEntityVectorsError::Storage(error) => error.into(),
+        other => SpaceDerivationError::StatementVectors(other),
+    }
 }
 
 /// Reads a derivation receipt only when its owner matches `identity`.
@@ -1224,11 +1813,67 @@ pub fn read_space_derivation_receipt(
 
 #[derive(Default)]
 struct GraphRows {
+    statements: Vec<StatementId>,
     entities: Vec<EntityId>,
     relations: Vec<RelationId>,
     retracted: Vec<StatementId>,
     documents: Vec<SpaceStatementDocument>,
     counts: DerivedCounts,
+}
+
+/// Search record IDs derived from this source, including withdrawn records.
+pub fn read_space_search_documents(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<Vec<StatementId>, SpaceDerivationError> {
+    if memory.namespace().raw() != scope.namespace_id {
+        return Ok(Vec::new());
+    }
+    let table = match txn.open_table(DERIVED_SOURCES) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let memory = memory.to_be_bytes();
+    let start = (scope.namespace_id, scope.space_id_bytes, memory, [0; 16]);
+    let end = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory,
+        [u8::MAX; 16],
+    );
+    let mut ids = Vec::new();
+    for entry in table.range(start..=end)? {
+        let (key, value) = entry?;
+        match value.value().first().copied() {
+            Some(RELATION_SOURCE | QUESTION_SOURCE) => {
+                ids.push(StatementId::from_bytes(key.value().3));
+            }
+            Some(CLAIM_SOURCE) => {}
+            _ => return Err(SpaceDerivationCorruption::BodyEncoding.into()),
+        }
+    }
+    Ok(ids)
+}
+
+fn write_derivation_source(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    statement: StatementId,
+    record: &[u8],
+) -> Result<(), SpaceDerivationError> {
+    txn.open_table(DERIVED_SOURCES)?.insert(
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory.to_be_bytes(),
+            statement.to_bytes(),
+        ),
+        record,
+    )?;
+    Ok(())
 }
 
 fn apply_graph(
@@ -1256,14 +1901,20 @@ fn apply_graph(
         .map(|(_, row)| row.tier())
         .transpose()
         .map_err(|_| StatementOpError::InvalidArgument("evidence memory tier is unreadable"))?;
-    let untyped = if graph
-        .entities
-        .iter()
-        .any(|e| matches!(e.resolution, FuzzyVerdict::Attach(_)))
-    {
-        untyped_type_id(txn, scope)?
+    let scope_types = if !graph.entities.is_empty() {
+        let mut ids = Vec::new();
+        let table = txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+        for (namespace, space) in TypeScope::space(scope.namespace_id, scope.space_id_bytes).chain()
+        {
+            for entry in table.range((namespace, space, "")..=(namespace, space, "\u{10FFFF}"))? {
+                ids.push(EntityTypeId::from(entry?.1.value()));
+            }
+        }
+        ids.sort_unstable_by_key(|id| id.raw());
+        ids.dedup();
+        ids
     } else {
-        None
+        Vec::new()
     };
 
     let retraction_only = retraction_only_entities(graph);
@@ -1286,39 +1937,24 @@ fn apply_graph(
             recorded_at_unix_nanos,
             payload,
         };
-        // An attach whose target is no longer a live entity of this type in
-        // this space, or whose type is the untyped one, resolves by tag.
-        let attach_to = match entity.resolution {
-            FuzzyVerdict::Attach(target)
-                if Some(entity_type) != untyped
-                    && live_entity_of_type(txn, scope, entity_type, target)? =>
-            {
-                Some(target)
-            }
-            _ => None,
-        };
-        // An extraction, and an entity only retractions name, resolve by tag
-        // through any merge to its survivor. An entity only retractions name
-        // is resolved, never created: when the space holds none under its tag
-        // it is left out, and the retractions naming it withdraw nothing. A
-        // tag whose merge ends at a deleted entity leaves the entity out, and
-        // the statements and relations naming it are dropped. A request
-        // resolves by tag without following a merge, so it is refused naming
-        // the survivor.
-        let held = match attach_to {
-            Some(target) => Some(target),
-            None if extraction || retraction_only => {
-                match tag_holder(txn, keys, scope, entity_type, &entity.spelling)? {
-                    TagHolder::Live(id) => Some(id),
-                    TagHolder::Vacant if !retraction_only => None,
-                    TagHolder::Vacant | TagHolder::Deleted => {
-                        entities.push(None);
-                        continue;
+        let mut held = None;
+        {
+            let mut deleted = false;
+            for &candidate_type in &scope_types {
+                match tag_holder(txn, keys, scope, candidate_type, &entity.spelling)? {
+                    TagHolder::Live(id) => {
+                        held = Some(id);
+                        break;
                     }
+                    TagHolder::Deleted => deleted = true,
+                    TagHolder::Vacant => {}
                 }
             }
-            None => None,
-        };
+            if held.is_none() && ((extraction && deleted) || retraction_only) {
+                entities.push(None);
+                continue;
+            }
+        }
         let id = match held {
             Some(target) => {
                 entity_mention_record(txn, keys, target, &mention(payload, at))?;
@@ -1333,6 +1969,17 @@ fn apply_graph(
                 &mention(payload, at),
             )?,
         };
+        if !retraction_only {
+            txn.open_table(ENTITY_BY_TYPE_TABLE)?.insert(
+                (
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    entity_type.raw(),
+                    id.to_bytes(),
+                ),
+                (),
+            )?;
+        }
         // Each alias is recorded after the name it aliases, so a new entity
         // renders that name as its canonical one.
         for (alias, after) in entity.aliases.iter().zip(1u64..) {
@@ -1361,6 +2008,87 @@ fn apply_graph(
         DerivedNode::Existing(id) => Some(id),
         DerivedNode::Memory => unreachable!("a memory node is not an entity"),
     };
+
+    if let Some((memory, row)) = source {
+        for encoded in &graph.occurrences {
+            let projection: crate::OccurrenceProjection = serde_json::from_slice(encoded)
+                .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+            let assertion = projection.assertion();
+            let aad = RowAad::new(
+                derivation.identity.namespace().to_string(),
+                format!(
+                    "occurrence/{}/{}/{:032x}/{}",
+                    derivation.identity.space().0,
+                    derivation.identity.generation(),
+                    u128::from(memory),
+                    assertion.local_id()
+                ),
+                "brain:occurrence",
+            );
+            let seal = match derivation.subject {
+                Some(subject) => MentionSeal::Subject(
+                    keys.seal_subject_payload(subject, &aad, encoded)
+                        .map_err(SpaceDerivationError::Seal)?,
+                ),
+                None => MentionSeal::Space(
+                    keys.seal_space_payload(&aad, encoded)
+                        .map_err(SpaceDerivationError::Seal)?,
+                ),
+            };
+            let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&seal)
+                .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+            let roles = projection.bindings().iter().filter_map(|&(role, ordinal)| {
+                let entity = held(DerivedNode::Derived(ordinal))?;
+                let mut entity_types: Vec<_> = graph
+                    .entities
+                    .iter()
+                    .zip(&entities)
+                    .filter(|(_, resolved)| **resolved == Some(entity))
+                    .map(|(extracted, _)| extracted.entity_type().name().to_owned())
+                    .collect();
+                entity_types.sort_unstable();
+                entity_types.dedup();
+                Some(crate::space_occurrence::ResolvedOccurrenceRole {
+                    role,
+                    entity,
+                    entity_types,
+                })
+            });
+            let mut resolved = None;
+            if let Some(citation) = assertion.link() {
+                let target = MemoryId::from_be_bytes(citation.source);
+                if target != memory
+                    && active_memory(txn, scope, target)?.is_some_and(|row| {
+                        row.subject() == derivation.subject
+                            && (citation.kind == crate::OccurrenceLinkKind::Revises
+                                || row.session() != derivation.session)
+                    })
+                {
+                    if let Some(bytes) =
+                        crate::tables::memory_payload::open_text_in_write(txn, Some(keys), target)
+                            .map_err(citation_text_error)?
+                    {
+                        let turn = std::str::from_utf8(&bytes)
+                            .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+                        match citation.resolve(turn) {
+                            Ok(citation) => resolved = Some(citation),
+                            Err(reason) => tracing::debug!(%reason, "occurrence link refused"),
+                        }
+                    }
+                }
+            }
+            crate::space_occurrence::publish(
+                txn,
+                memory,
+                assertion,
+                &sealed,
+                row.occurred_at_unix_nanos
+                    .unwrap_or(row.created_at_unix_nanos),
+                roles,
+                resolved,
+            )?;
+        }
+    }
 
     // Retractions run before the record's own statements, so a claim the
     // memory states is never withdrawn by the same memory.
@@ -1399,6 +2127,7 @@ fn apply_graph(
         }
     }
 
+    let mut statements = Vec::new();
     let mut documents = Vec::new();
     if let (Some((memory_id, _)), Some(tier)) = (source, source_tier) {
         let writer = WriterChannel::first_party(0);
@@ -1450,7 +2179,7 @@ fn apply_graph(
                 derived.kind,
                 subject,
                 predicate,
-                object.clone(),
+                object,
                 Polarity::Affirmed,
                 tier,
                 writer,
@@ -1468,32 +2197,43 @@ fn apply_graph(
             } else {
                 statement.valid_from_unix_nanos = Some(at);
             }
-            let id = statement_create(txn, scope, derivation.session, &statement, at)?;
+            let occurrence_document = derived.is_occurrence_document();
+            let id = if derived.answer.is_some() || occurrence_document {
+                write_statement_rows(txn, scope, derivation.session, &statement)?;
+                statement.id
+            } else {
+                statement_create(txn, scope, derivation.session, &statement, at)?
+            };
+            if derived.roles.is_some() || derived.answer.is_some() || occurrence_document {
+                let kind = if derived.answer.is_some() || occurrence_document {
+                    QUESTION_SOURCE
+                } else {
+                    CLAIM_SOURCE
+                };
+                let mut record = vec![kind];
+                put_claim_sources(&mut record, derived);
+                write_derivation_source(txn, scope, memory_id, id, &record)?;
+            }
+            statements.push(id);
             counts.statements += 1;
-            if let SubjectRef::Entity(subject) = subject {
-                if let Some(subject_name) = entity_name(txn, keys, subject)? {
-                    let object_text = match &derived.object {
-                        DerivedObject::Text(text) => text.clone(),
-                        DerivedObject::Node(_) => match object {
-                            StatementObject::Entity(e) => {
-                                entity_name(txn, keys, e)?.unwrap_or_default()
-                            }
-                            _ => String::new(),
-                        },
-                    };
-                    documents.push(SpaceStatementDocument {
-                        space: derivation.identity.space(),
-                        id,
-                        subject_name,
-                        predicate_id: u64::from(predicate.raw()),
-                        predicate_name: derived.predicate.name().to_owned(),
-                        object_text,
-                        kind: derived.kind,
-                        confidence: derived.confidence,
-                        extracted_at_unix_ms: at / 1_000_000,
-                        session_id: derivation.session.raw(),
-                    });
-                }
+            if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
+                statement.subject,
+                Some(&statement.object),
+                |entity| entity_name(txn, keys, entity),
+                |entity| entity_name(txn, keys, entity),
+            )? {
+                documents.push(SpaceStatementDocument {
+                    space: derivation.identity.space(),
+                    id,
+                    subject_name,
+                    predicate_id: u64::from(predicate.raw()),
+                    predicate_name: derived.predicate.name().to_owned(),
+                    object_text,
+                    kind: derived.kind,
+                    confidence: derived.confidence,
+                    extracted_at_unix_ms: at / 1_000_000,
+                    session_id: derivation.session.raw(),
+                });
             }
         }
     }
@@ -1505,6 +2245,10 @@ fn apply_graph(
                 counts.dropped += 1;
                 continue;
             };
+            if from == to {
+                counts.dropped += 1;
+                continue;
+            }
             let relation_type = relation_type_id(
                 txn,
                 &derived.relation_type,
@@ -1532,12 +2276,85 @@ fn apply_graph(
             relation.valid_to_unix_nanos = derived.valid_to_unix_nanos;
             let attribution = RelationAttribution::Subject { subject, keys };
             let id = relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
+            let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
+            let to_name = entity_name(txn, keys, to)?.unwrap_or_default();
+            let predicate = predicate_intern_or_get(
+                txn,
+                DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, space_bytes),
+                RELATION_DOCUMENT_PREDICATE,
+                lsn.raw(),
+                at,
+            )?;
+            let text = format!(
+                "{from_name} {} {to_name}",
+                derived.relation_type.name().replace('_', " "),
+            );
+            for &memory in &relation.evidence {
+                let row = active_memory(txn, scope, memory)?
+                    .ok_or(SpaceDerivationError::EvidenceNotFound(memory))?;
+                let tier = row.tier().map_err(|_| {
+                    StatementOpError::InvalidArgument("evidence memory tier is unreadable")
+                })?;
+                let session = row.session();
+                let writer = WriterChannel::first_party(0);
+                let evidence = pack_evidence_ids(
+                    txn,
+                    scope,
+                    vec![memory],
+                    writer.source_group(),
+                    derived.confidence,
+                    at,
+                    derived.extractor_id,
+                )?;
+                let mut document_id = [0; 16];
+                let mut hash = blake3::Hasher::new_derive_key("brain:relation-search-document");
+                hash.update(&derived.id.to_bytes());
+                hash.update(&memory.to_be_bytes());
+                hash.finalize_xof().fill(&mut document_id);
+                if txn.open_statement_rows()?.get(&document_id)?.is_some() {
+                    return Err(SpaceDerivationCorruption::IdTaken.into());
+                }
+                let mut document = Statement::new_root(
+                    StatementId::from_bytes(document_id),
+                    StatementKind::Relation,
+                    SubjectRef::Memory(memory),
+                    predicate,
+                    StatementObject::Value(StatementValue::Text(text.clone())),
+                    Polarity::Affirmed,
+                    tier,
+                    writer,
+                    derived.confidence,
+                    evidence,
+                    derived.extractor_id,
+                    at,
+                    1,
+                );
+                document.asserted_by = derivation.subject;
+                document.currency = Currency::Current;
+                document.valid_from_unix_nanos = Some(at);
+                write_statement_rows(txn, scope, session, &document)?;
+                let document_id = document.id;
+                write_derivation_source(txn, scope, memory, document_id, &[RELATION_SOURCE])?;
+                documents.push(SpaceStatementDocument {
+                    space: derivation.identity.space(),
+                    id: document_id,
+                    subject_name: String::new(),
+                    predicate_id: u64::from(predicate.raw()),
+                    predicate_name: RELATION_DOCUMENT_PREDICATE.to_owned(),
+                    object_text: text.clone(),
+                    kind: StatementKind::Relation,
+                    confidence: derived.confidence,
+                    extracted_at_unix_ms: at / 1_000_000,
+                    session_id: session.raw(),
+                });
+            }
             relations.push(id);
             counts.relations += 1;
         }
     }
 
     Ok(GraphRows {
+        statements,
         entities: entities.into_iter().flatten().collect(),
         relations,
         retracted,
@@ -1669,17 +2486,6 @@ fn live_entity_of_type(
                 && row.merged_into().is_none()
         }),
     )
-}
-
-/// The space's untyped entity type, which never takes an attach.
-fn untyped_type_id(
-    txn: &WriteTransaction,
-    scope: RowScope,
-) -> Result<Option<EntityTypeId>, SpaceDerivationError> {
-    let types = TypeScope::space(scope.namespace_id, scope.space_id_bytes);
-    entity_type_lookup(txn, types, FALLBACK_ENTITY_TYPE)
-        .map(|found| found.map(|def| def.id()))
-        .map_err(|e| SpaceDerivationError::Entity(EntityOpError::Table(table_error(e))))
 }
 
 /// Stores a proposal from `entity` to each candidate that is still a live
@@ -1825,6 +2631,26 @@ fn active_memory(
             && r.space_id_bytes == scope.space_id_bytes
             && r.is_active()
     }))
+}
+
+fn citation_text_error(
+    error: crate::tables::memory_payload::MemoryPayloadError,
+) -> SpaceDerivationError {
+    use crate::tables::memory_payload::MemoryPayloadError;
+
+    match error {
+        MemoryPayloadError::Storage(_) => {
+            redb::StorageError::Io(std::io::Error::other(error)).into()
+        }
+        MemoryPayloadError::NoSubjectKey => {
+            SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey)
+        }
+        MemoryPayloadError::NoSpaceKey => SpaceDerivationError::Seal(MentionKeyError::NoSpaceKey),
+        MemoryPayloadError::VariantMismatch | MemoryPayloadError::SubjectUnnamed => {
+            SpaceDerivationError::Seal(MentionKeyError::VariantMismatch)
+        }
+        _ => SpaceDerivationError::Seal(MentionKeyError::Unreadable),
+    }
 }
 
 fn require_unused_ids(
@@ -2154,7 +2980,8 @@ fn decode_receipt(
 const NODE_DERIVED: u8 = 0;
 const NODE_EXISTING: u8 = 1;
 const NODE_MEMORY: u8 = 2;
-const SETTLE_GRAPH: u8 = 0;
+const SETTLE_GRAPH: u8 = 2;
+const SETTLE_OCCURRENCE_GRAPH: u8 = 3;
 const SETTLE_ABANDONED: u8 = 1;
 const OBJECT_TEXT: u8 = 0;
 const OBJECT_NODE: u8 = 1;
@@ -2171,7 +2998,11 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
             put_bytes(&mut out, reason.as_bytes());
         }
         DerivationSettlement::Graph(graph) => {
-            out.push(SETTLE_GRAPH);
+            out.push(if graph.occurrences.is_empty() {
+                SETTLE_GRAPH
+            } else {
+                SETTLE_OCCURRENCE_GRAPH
+            });
             put_len(&mut out, graph.entities.len());
             for e in &graph.entities {
                 out.extend_from_slice(&e.id.to_bytes());
@@ -2196,6 +3027,7 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 out.extend_from_slice(&s.extractor_id.raw().to_be_bytes());
                 out.push(u8::from(s.is_stateful));
                 put_opt(&mut out, s.event_at_unix_nanos);
+                put_claim_sources(&mut out, s);
             }
             put_len(&mut out, graph.relations.len());
             for r in &graph.relations {
@@ -2218,9 +3050,39 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 put_bytes(&mut out, r.predicate.as_str().as_bytes());
                 put_object(&mut out, &r.object);
             }
+            if !graph.occurrences.is_empty() {
+                put_len(&mut out, graph.occurrences.len());
+                for occurrence in &graph.occurrences {
+                    put_bytes(&mut out, occurrence);
+                }
+            }
         }
     }
     out
+}
+
+fn put_claim_sources(out: &mut Vec<u8>, statement: &DerivedStatement) {
+    let put_span = |out: &mut Vec<u8>, span: Option<SourceSpan>| {
+        if let Some(span) = span {
+            out.extend_from_slice(&span.start.to_be_bytes());
+            out.extend_from_slice(&span.end.to_be_bytes());
+        } else {
+            out.extend_from_slice(&[0; 8]);
+        }
+    };
+    out.push(u8::from(statement.roles.is_some()));
+    if let Some(roles) = statement.roles {
+        put_span(out, Some(roles.actor));
+        put_span(out, Some(roles.predicate));
+        put_span(out, Some(roles.object));
+        put_span(out, roles.place);
+        put_span(out, roles.reporter);
+        put_span(out, roles.time.map(|(span, _)| span));
+        if let Some((_, precision)) = roles.time {
+            out.push(precision as u8);
+        }
+    }
+    put_span(out, statement.answer);
 }
 
 fn put_object(out: &mut Vec<u8>, object: &DerivedObject) {
@@ -2295,7 +3157,7 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
         SETTLE_ABANDONED => DerivationSettlement::Abandoned {
             reason: r.string().ok_or_else(corrupt)?,
         },
-        SETTLE_GRAPH => {
+        tag @ (SETTLE_GRAPH | SETTLE_OCCURRENCE_GRAPH) => {
             let mut entities = Vec::new();
             for _ in 0..r.len().ok_or_else(corrupt)? {
                 let id = EntityId::from_bytes(r.array().ok_or_else(corrupt)?);
@@ -2329,7 +3191,7 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                     _ => return Err(corrupt()),
                 };
                 let event_at = r.opt().ok_or_else(corrupt)?;
-                statements.push(DerivedStatement::new(
+                let mut statement = DerivedStatement::new(
                     id,
                     kind,
                     subject,
@@ -2339,7 +3201,62 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                     extractor_id,
                     is_stateful,
                     event_at,
-                )?);
+                )?;
+                let span = |r: &mut Reader<'_>| -> Option<Option<SourceSpan>> {
+                    let start = r.u32()?;
+                    let end = r.u32()?;
+                    match (start, end) {
+                        (0, 0) => Some(None),
+                        (start, end) if start < end => Some(Some(SourceSpan { start, end })),
+                        _ => None,
+                    }
+                };
+                match r.u8() {
+                    Some(0) => {}
+                    Some(1) => {
+                        let actor = span(&mut r).flatten().ok_or_else(corrupt)?;
+                        let predicate = span(&mut r).flatten().ok_or_else(corrupt)?;
+                        let object = span(&mut r).flatten().ok_or_else(corrupt)?;
+                        let place = span(&mut r).ok_or_else(corrupt)?;
+                        let reporter = span(&mut r).ok_or_else(corrupt)?;
+                        let time = match span(&mut r).ok_or_else(corrupt)? {
+                            Some(span) => {
+                                let precision = match r.u8() {
+                                    Some(0) => TimePrecision::Year,
+                                    Some(1) => TimePrecision::Month,
+                                    Some(2) => TimePrecision::Day,
+                                    Some(3) => TimePrecision::Instant,
+                                    Some(4) => TimePrecision::Relative,
+                                    _ => return Err(corrupt()),
+                                };
+                                Some((span, precision))
+                            }
+                            None => None,
+                        };
+                        statement = statement.with_roles(ClaimRoles::new(
+                            actor, predicate, object, place, time, reporter,
+                        ));
+                    }
+                    _ => return Err(corrupt()),
+                }
+                if let Some(answer) = span(&mut r).ok_or_else(corrupt)? {
+                    let DerivedObject::Text(text) = statement.object else {
+                        return Err(corrupt());
+                    };
+                    let question = DerivedStatement::question(id, text, answer, extractor_id)?;
+                    if statement.roles.is_some()
+                        || subject != DerivedNode::Memory
+                        || statement.predicate != question.predicate
+                        || kind != question.kind
+                        || is_stateful
+                        || event_at.is_some()
+                        || confidence != question.confidence
+                    {
+                        return Err(corrupt());
+                    }
+                    statement = question;
+                }
+                statements.push(statement);
             }
             let mut relations = Vec::new();
             for _ in 0..r.len().ok_or_else(corrupt)? {
@@ -2374,9 +3291,22 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                 let object = r.object().ok_or_else(corrupt)?;
                 retractions.push(DerivedRetraction::new(subject, predicate, object)?);
             }
+            let mut occurrences = Vec::new();
+            if tag == SETTLE_OCCURRENCE_GRAPH {
+                let count = r.len().ok_or_else(corrupt)?;
+                if !(1..=crate::MAX_OCCURRENCE_RECORDS).contains(&count) {
+                    return Err(corrupt());
+                }
+                occurrences.reserve(count);
+                for _ in 0..count {
+                    let bytes = r.bytes().ok_or_else(corrupt)?;
+                    occurrences.push(serde_json::from_slice(bytes).map_err(|_| corrupt())?);
+                }
+            }
             DerivationSettlement::Graph(
                 DerivedGraph::new(entities, statements, relations)?
-                    .with_retractions(retractions)?,
+                    .with_retractions(retractions)?
+                    .with_occurrences(occurrences)?,
             )
         }
         _ => return Err(corrupt()),
@@ -3180,16 +4110,20 @@ mod tests {
         );
         assert_eq!(applied.relations(), &[RelationId::from_bytes([0x61; 16])]);
         let documents = applied.clone().into_documents();
-        assert_eq!(
-            documents.len(),
-            1,
-            "only the entity-subject statement is indexed"
-        );
-        assert_eq!(documents[0].subject_name, "Alice Johnson");
-        assert_eq!(documents[0].object_text, "Acme Corporation");
-        assert_eq!(documents[0].predicate_name, "works_at");
-        assert_eq!(documents[0].session_id, 4);
-        assert_eq!(documents[0].space, identity().space());
+        assert_eq!(documents.len(), 2);
+        let entity_document = &documents[0];
+        assert_eq!(entity_document.subject_name, "Alice Johnson");
+        assert_eq!(entity_document.object_text, "Acme Corporation");
+        assert_eq!(entity_document.predicate_name, "works_at");
+        assert_eq!(entity_document.session_id, 4);
+        assert_eq!(entity_document.space, identity().space());
+        let memory_document = &documents[1];
+        assert_eq!(memory_document.id, StatementId::from_bytes([0x52; 16]));
+        assert!(memory_document.subject_name.is_empty());
+        assert_eq!(memory_document.object_text, "a meeting");
+        assert_eq!(memory_document.predicate_name, "met");
+        assert_eq!(memory_document.session_id, 4);
+        assert_eq!(memory_document.space, identity().space());
 
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
         assert_eq!(len(&db, ENTITY_MENTIONS_TABLE), 2);

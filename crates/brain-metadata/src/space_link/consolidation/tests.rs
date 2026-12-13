@@ -100,6 +100,7 @@ fn memory_payload_with(
 ) -> SpaceEncodePayload {
     let id = mem(slot);
     let body = EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: id,
         request_id: request(tag),
         space_id: identity().space(),

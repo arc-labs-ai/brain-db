@@ -694,6 +694,7 @@ mod tests {
         use brain_storage::wal::payload::{EncodePayload, SpaceEncodeStage};
         let expected = receipt(identity(1, 2, 3), 5, 123);
         let body = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: expected.memory_id(),
             request_id: RequestId::from([9; 16]),
             space_id: expected.identity().space(),

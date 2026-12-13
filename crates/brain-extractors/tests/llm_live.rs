@@ -97,6 +97,7 @@ prose.";
 
 fn memory(text: &str) -> Memory {
     Memory {
+        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),
@@ -255,6 +256,12 @@ async fn live_anthropic_extracts_entities_and_relation() {
                 sm.predicate_qname.clone(),
                 sm.object_text.clone().unwrap_or_default(),
             )),
+            ExtractedItem::RoleClaim(claim) => statements.push((
+                claim.0.subject_text.clone().unwrap_or_default(),
+                claim.0.predicate_qname.clone(),
+                claim.0.object_text.clone().unwrap_or_default(),
+            )),
+            ExtractedItem::Occurrence { .. } | ExtractedItem::AnsweredQuestion { .. } => {}
             ExtractedItem::RelationMention(rm) => statements.push((
                 rm.subject_text.clone(),
                 rm.relation_type_qname.clone(),

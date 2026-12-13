@@ -58,7 +58,7 @@ pub use crate::ops::receipt_lookup::ReceiptLookupRequest;
 pub use crate::ops::relation::*;
 pub use crate::ops::session::*;
 pub use crate::ops::space::*;
-pub use crate::ops::space_state::SpaceStateRequest;
+pub use crate::ops::space_state::{SpaceStateRequest, SpaceStatusRequest};
 pub use crate::ops::statement::*;
 pub use crate::ops::subscribe::*;
 pub use crate::ops::txn::*;
@@ -160,6 +160,7 @@ pub enum RequestBody {
     SpaceList(SpaceListRequest),
     ReceiptLookup(ReceiptLookupRequest),
     SpaceState(SpaceStateRequest),
+    SpaceStatus(SpaceStatusRequest),
     SpaceDelete(SpaceDeleteRequest),
     SessionCreate(SessionCreateRequest),
     SessionList(SessionListRequest),
@@ -253,6 +254,7 @@ impl RequestBody {
             Self::SpaceList(_) => Opcode::SpaceListReq,
             Self::ReceiptLookup(_) => Opcode::ReceiptLookupReq,
             Self::SpaceState(_) => Opcode::SpaceStateReq,
+            Self::SpaceStatus(_) => Opcode::SpaceStatusReq,
             Self::SpaceDelete(_) => Opcode::SpaceDeleteReq,
             Self::SessionCreate(_) => Opcode::SessionCreateReq,
             Self::SessionList(_) => Opcode::SessionListReq,
@@ -301,6 +303,7 @@ impl RequestBody {
             | Self::MaterializeProcedural(_)
             | Self::SpaceList(_)
             | Self::SpaceState(_)
+            | Self::SpaceStatus(_)
             | Self::ReceiptLookup(_)
             | Self::SessionList(_)
             | Self::LlmCredentialGet(_)
@@ -393,6 +396,7 @@ impl RequestBody {
             Self::SpaceList(r) => write_cbor(r, buffer),
             Self::ReceiptLookup(r) => write_cbor(r, buffer),
             Self::SpaceState(r) => write_cbor(r, buffer),
+            Self::SpaceStatus(r) => write_cbor(r, buffer),
             Self::SpaceDelete(r) => write_cbor(r, buffer),
             Self::SessionCreate(r) => write_cbor(r, buffer),
             Self::SessionList(r) => write_cbor(r, buffer),
@@ -495,6 +499,7 @@ impl RequestBody {
             Opcode::SpaceListReq => Self::SpaceList(from_cbor_bytes(bytes)?),
             Opcode::ReceiptLookupReq => Self::ReceiptLookup(from_cbor_bytes(bytes)?),
             Opcode::SpaceStateReq => Self::SpaceState(from_cbor_bytes(bytes)?),
+            Opcode::SpaceStatusReq => Self::SpaceStatus(from_cbor_bytes(bytes)?),
             Opcode::SpaceDeleteReq => Self::SpaceDelete(from_cbor_bytes(bytes)?),
             Opcode::SessionCreateReq => Self::SessionCreate(from_cbor_bytes(bytes)?),
             Opcode::SessionListReq => Self::SessionList(from_cbor_bytes(bytes)?),
@@ -530,6 +535,7 @@ impl RequestBody {
 /// use brain_protocol::{act_as_of, RequestBody, EncodeRequest, ActAs, WaitMode};
 ///
 /// let no_override = RequestBody::Encode(EncodeRequest {
+///     speaker: None,
 ///     text: "hi".into(),
 ///     session_id: 0,
 ///     txn_id: None,
@@ -541,6 +547,7 @@ impl RequestBody {
 /// assert!(act_as_of(&no_override).is_none());
 ///
 /// let with_override = RequestBody::Encode(EncodeRequest {
+///     speaker: None,
 ///     text: "hi".into(),
 ///     session_id: 0,
 ///     txn_id: None,
@@ -588,6 +595,7 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::SpaceList(r) => r.act_as.as_ref(),
         RequestBody::ReceiptLookup(r) => r.act_as.as_ref(),
         RequestBody::SpaceState(r) => r.act_as.as_ref(),
+        RequestBody::SpaceStatus(r) => r.act_as.as_ref(),
         RequestBody::SpaceDelete(r) => r.act_as.as_ref(),
         RequestBody::SessionCreate(r) => r.act_as.as_ref(),
         RequestBody::SessionList(r) => r.act_as.as_ref(),
@@ -717,6 +725,7 @@ mod tests {
     #[test]
     fn encode_round_trips() {
         round_trip(RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "hello brain".into(),
             session_id: 1_u64,
             txn_id: Some(sample_uuid(3)),
@@ -730,6 +739,7 @@ mod tests {
     #[test]
     fn encode_round_trips_with_act_as() {
         round_trip(RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "hello brain".into(),
             session_id: 1_u64,
             txn_id: None,
@@ -884,7 +894,10 @@ mod tests {
                 memory_ids: None,
             },
             include_history: true,
-            from_lsn: Some(42),
+            from_cursor: Some(SubscriptionCursor {
+                generation: [1; 16],
+                position: 42,
+            }),
             max_inflight: 16,
             act_as: None,
         }));
@@ -901,7 +914,7 @@ mod tests {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 16,
             act_as: Some(ActAs {
                 namespace: "acme".into(),
@@ -1142,6 +1155,7 @@ mod tests {
         };
 
         let encode = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "x".into(),
             session_id: 0,
             txn_id: None,
@@ -1555,6 +1569,7 @@ mod tests {
     fn act_as_of_returns_none_when_absent_or_unsupported() {
         // Supported op, but no override set.
         let encode = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "x".into(),
             session_id: 0,
             txn_id: None,

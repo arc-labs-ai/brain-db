@@ -1,6 +1,6 @@
 # 04.03 Opcodes
 
-The opcode is a big-endian `u16` in the frame header (bytes 5–6). The high byte is a **namespace** (`0x00` substrate primitives — connection management, cognitive ops, txn, subscribe, admin; `0x01` typed-graph operations — schema, entity, statement, relation, query, extraction admin; `0x02–0xFF` reserved). Within a namespace the low byte's high bit selects direction: low byte `< 0x80` is server-bound (C → S); low byte `≥ 0x80` is client-bound (S → C).
+The opcode is a big-endian `u16` in the frame header (bytes 4–5). The high byte is a **namespace** (`0x00` substrate primitives — connection management, cognitive ops, txn, subscribe, admin; `0x01` typed-graph operations — schema, entity, statement, relation, query, extraction admin; `0x02–0xFF` reserved). Within a namespace the low byte's high bit selects direction: low byte `< 0x80` is server-bound (C → S); low byte `≥ 0x80` is client-bound (S → C).
 
 > The opcode is a `u16` and `flags` is a `u8` (see [`02_wire_format.md`](02_wire_format.md) §1). Substrate opcodes use the low byte; `ENCODE_REQ` is `0x0020`. Typed-graph opcodes use the `0x01xx` namespace; `ENTITY_CREATE` is `0x0130`. The wire version is documented in §"Versioning" below.
 
@@ -51,7 +51,7 @@ The opcode is a big-endian `u16` in the frame header (bytes 5–6). The high byt
 
 | Opcode | Name | Direction | Purpose |
 |---|---|---|---|
-| 0x0030 | `SUBSCRIBE_REQ` | C → S | Subscribe to memory events |
+| 0x0030 | `SUBSCRIBE_REQ` | C → S | Subscribe to lifecycle and live change events in one authorized space |
 | 0x00B0 | `SUBSCRIBE_EVENT` | S → C | Push event matching subscription |
 | 0x0031 | `UNSUBSCRIBE_REQ` | C → S | Stop a subscription |
 | 0x00B1 | `UNSUBSCRIBE_RESP` | S → C | Acknowledgment |
@@ -186,17 +186,24 @@ the op** while derivation resolves credentials at the namespace: a space-scoped
 key would never be used, and accepting one would leave a tenant with a
 credential that silently does nothing.
 
-### 1.6d Space state and receipt lookup
+### 1.6d Space status, space state and receipt lookup
 
 | Opcode | Name | Direction | Purpose |
 |---|---|---|---|
+| 0x0060 | `SPACE_STATUS_REQ` | C → S | Read settlement for the effective space |
+| 0x00E0 | `SPACE_STATUS_RESP` | S → C | Settlement frontier, stage counters and failure records |
 | 0x007D | `SPACE_STATE_REQ` | C → S | Read statistics for the effective space |
 | 0x00FD | `SPACE_STATE_RESP` | S → C | Exact-or-unknown counts and logical bytes, with stats epoch |
 | 0x007E | `RECEIPT_LOOKUP_REQ` | C → S | Look up an operation receipt within the effective space |
 | 0x00FE | `RECEIPT_LOOKUP_RESP` | S → C | Found with original receipt, in flight, or not found |
 
-Both requests require RECALL (`REGISTRY_LIST`) permission. Their body
-maps and response envelopes are defined in [the wire format](02_wire_format.md#9-operation-metadata).
+These requests require RECALL (`REGISTRY_LIST`) permission. SPACE_STATUS
+resolves the exact (namespace, space) from the authenticated key or an
+authorized `act_as` selector. An unknown space returns `InvalidArgument`
+(0x0040, decimal 64), with a message beginning `space not found`. Missing
+space scope returns
+`SpaceRequired` (0x004D), missing RECALL returns `PermissionDenied` (0x0030),
+and invalid delegation returns `ActAsDenied`. See the [body maps and response envelopes](02_wire_format.md#9-operation-metadata).
 
 ### 1.7 Errors
 
@@ -377,7 +384,8 @@ There is no `SCHEMA_NOT_DECLARED` error: the gate is per-type, not per-namespace
 
 Within the substrate namespace (`0x00xx`), the following low-byte ranges are reserved:
 
-- `0x0060–0x006F` and `0x00E0–0x00EF` — retired and reserved. These opcodes MUST NOT be reassigned. The decoder treats them as unknown opcodes (`BadOpcode`). Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
+- `0x0061–0x006F` and `0x00E1–0x00EF` — retired and reserved. These opcodes MUST NOT be reassigned. The decoder treats them as unknown opcodes (`BadOpcode`). Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
+- `0x0060` / `0x00E0` — **allocated** to space status (§1.6d).
 - 0x70–0x75 / 0xF0–0xF5 — **allocated** to the space & session registry (§1.6a).
 - 0x76–0x79 / 0xF6–0xF9 — **allocated** to the tenant LLM provider credential ops (§1.6b).
 - 0x7A–0x7C / 0xFA–0xFC — **allocated** to the tenant embedding credential ops (§1.6c).
@@ -444,14 +452,14 @@ The server emits intermediate frames as results become available; the EOS frame 
 
 ```
 client: SUBSCRIBE_REQ (stream_id=N, EOS)
-server: SUBSCRIBE_EVENT (stream_id=N) [response envelope and subscription open]
-server: SUBSCRIBE_EVENT (stream_id=N) [as events occur]
+server: SUBSCRIBE_EVENT (stream_id=N) [response envelope only]
+server: SUBSCRIBE_EVENT (stream_id=N) [bare event body]
 ...
 
 (eventually:)
 client: UNSUBSCRIBE_REQ (stream_id=M, EOS) referencing stream N
-server: UNSUBSCRIBE_RESP (stream_id=M, EOS)
-server: SUBSCRIBE_EVENT (stream_id=N, EOS) [final stream-end frame]
+server: UNSUBSCRIBE_RESP (stream_id=M, EOS) [response envelope and acknowledgment body]
+server: SUBSCRIBE_EVENT (stream_id=N, EOS) [empty payload]
 ```
 
 The unsubscribe is on a different stream; the original stream's EOS frame is sent when the unsubscribe completes.

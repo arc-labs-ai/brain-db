@@ -208,7 +208,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "kind_filter",
             "salience_floor",
             "include_edges",
-            "include_graph",
             "include_text",
             "txn_id",
             "claims_cursor",
@@ -366,7 +365,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("StatementVoidRequest", &["statement_id", "reason_message"]),
     (
         "SubscribeRequest",
-        &["filter", "include_history", "from_lsn", "max_inflight"],
+        &["filter", "include_history", "from_cursor", "max_inflight"],
     ),
     (
         "SubscriptionFilter",

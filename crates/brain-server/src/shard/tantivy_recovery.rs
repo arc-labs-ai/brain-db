@@ -1,22 +1,35 @@
 //! Tantivy recovery on shard startup.
 //!
-//! Opens the two lexical indexes of every space of every namespace and
-//! rebuilds any index that needs recovery from that space's rows. The spaces of
-//! a namespace are those its registry holds, together with the namespace's
-//! reserved knowledge space.
+//! Opens the two lexical indexes of each space and rebuilds any index that
+//! needs recovery from that space's rows. Startup isolates generations that
+//! require records repair. The spaces of
+//! a namespace are its active placements and its reserved knowledge space.
 //!
 //! Before any index of a namespace is recovered, that namespace's space
 //! directories are swept for derived indexes of spaces that no longer exist
 //! (see `derived_sweep`).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 
+use brain_core::bounds::SlotStoreBounds;
 use brain_core::{NamespaceId, SpaceId};
+use brain_crypto::GenerationBindingId;
 use brain_index::{IndexStatus, SpaceAddress, TantivyRebuildReason};
+use brain_metadata::{
+    select_active_space, ActiveSpaceSelectionError, MetadataDb, PlacementState,
+    SelectedActiveSpace, SpacePlacements,
+};
 use brain_ops::index::text_indexer::{RebuildError, RebuildReport};
+use brain_storage::{NamespaceCatalog, SpaceIdentity};
 use thiserror::Error;
 
 use super::derived_sweep::{SweepError, SweepNamespace, SweepSummary};
+use super::keys::KeystoreKeySources;
+use super::space_operations::CustodyCache;
+use super::space_recovery::{StartupRecords, StartupRecordsError, StartupRecordsRecovery};
 
 #[derive(Debug, Error)]
 pub enum RecoveryError {
@@ -26,6 +39,15 @@ pub enum RecoveryError {
     MemoryRebuild(#[source] RebuildError),
     #[error("statements rebuild: {0}")]
     StatementsRebuild(#[source] RebuildError),
+    #[error("statement records for {space:?}: {detail}")]
+    StatementRecords { space: SpaceAddress, detail: String },
+    #[error("statement records for {space:?}: {source}")]
+    StatementRecordsOpen {
+        space: SpaceAddress,
+        generation: SpaceIdentity,
+        #[source]
+        source: Box<StartupRecordsError>,
+    },
     /// Not every namespace's store could be opened. Recovery must publish an
     /// index for every space on the shard, so one unopenable store is a
     /// refusal rather than a namespace quietly left with no index.
@@ -90,7 +112,10 @@ pub struct RecoverySummary {
     ready: usize,
     initialised: usize,
     rebuilt: Vec<RebuiltIndex>,
+    repaired_statements: Vec<(SpaceAddress, RebuildReport)>,
     sweep: SweepSummary,
+    repair_faults: HashSet<SpaceIdentity>,
+    records_repairs: HashSet<SpaceIdentity>,
 }
 
 impl RecoverySummary {
@@ -101,7 +126,10 @@ impl RecoverySummary {
             ready: 0,
             initialised: 0,
             rebuilt: Vec::new(),
+            repaired_statements: Vec::new(),
             sweep,
+            repair_faults: HashSet::new(),
+            records_repairs: HashSet::new(),
         }
     }
 
@@ -126,22 +154,38 @@ impl RecoverySummary {
     }
 
     pub fn rebuilt_count(&self) -> usize {
-        self.rebuilt.len()
+        self.rebuilt.len() + self.repaired_statements.len()
     }
 
-    /// Emits the shard's derived index sweep summary, one WARN per rebuilt
-    /// index, then one DEBUG line for the shard.
+    pub fn records_repaired_count(&self) -> usize {
+        self.records_repairs.len()
+    }
+
+    pub fn into_repair_faults(self) -> HashSet<SpaceIdentity> {
+        self.repair_faults
+    }
+
+    /// Emits the sweep summary, lexical rebuilds, then
+    /// the shard's lexical totals.
     pub fn log(&self) {
         self.sweep.log();
-        for rebuilt in &self.rebuilt {
+        let rebuilt = self
+            .rebuilt
+            .iter()
+            .map(|index| (index.space, &index.report, reason_text(&index.reason)));
+        let repaired = self
+            .repaired_statements
+            .iter()
+            .map(|(space, report)| (*space, report, "space records repaired".into()));
+        for (space, report, reason) in rebuilt.chain(repaired) {
             tracing::warn!(
                 target: "brain_server::shard",
-                namespace = rebuilt.space.namespace().raw(),
-                space = %rebuilt.space.space().0,
-                scope = ?rebuilt.report.scope,
-                reason = %reason_text(&rebuilt.reason),
-                rows = rebuilt.report.rows_processed,
-                duration_ms = rebuilt.report.duration.as_millis() as u64,
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                scope = ?report.scope,
+                reason = %reason,
+                rows = report.rows_processed,
+                duration_ms = report.duration.as_millis() as u64,
                 "lexical index rebuilt",
             );
         }
@@ -169,6 +213,189 @@ fn reason_text(reason: &TantivyRebuildReason) -> Cow<'static, str> {
     }
 }
 
+/// Statement sources for an exclusively held namespace during recovery.
+pub struct RecoveryStatements<'a> {
+    catalog: &'a NamespaceCatalog,
+    custody: CustodyCache,
+}
+
+impl<'a> RecoveryStatements<'a> {
+    pub fn new(catalog: &'a NamespaceCatalog, keys: Option<Arc<KeystoreKeySources>>) -> Self {
+        Self {
+            catalog,
+            custody: CustodyCache::new(keys),
+        }
+    }
+
+    pub fn recover(
+        &self,
+        recovery: &mut LexicalRecovery<'_>,
+        namespace: NamespaceId,
+        control: &MetadataDb,
+    ) -> Result<(), RecoveryError> {
+        let refused = |detail| RecoveryError::Spaces {
+            namespace: namespace.raw(),
+            detail,
+        };
+        let paths = self
+            .catalog
+            .lookup(namespace)
+            .ok_or_else(|| refused("namespace missing from catalog".into()))?;
+        let placements = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .map_err(|e| refused(e.to_string()))?;
+        let page_rows = NonZeroUsize::new(128).expect("nonzero placement page");
+        let mut after = None;
+        let mut spaces = Vec::new();
+        let mut generations = std::collections::HashMap::new();
+        loop {
+            let (page, next) = placements
+                .catalog_page(after, page_rows)
+                .map_err(|e| refused(e.to_string()))?
+                .into_parts();
+            for placement in page {
+                if matches!(placement.state(), PlacementState::Active(_)) {
+                    let identity = placement.intent().identity();
+                    spaces.push(identity.space());
+                    generations.insert(identity.space(), identity);
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            after = next;
+        }
+        let knowledge = SpaceId::from(brain_metadata::knowledge_space(namespace.raw()));
+        let control_knowledge = !spaces.contains(&knowledge);
+        if control_knowledge {
+            spaces.push(knowledge);
+        }
+        let dirs = recovery.dirs;
+        let policy = recovery.repair_policy;
+        let prepare = |space: SpaceAddress| {
+            let Some(&generation) = generations.get(&space.space()) else {
+                return Ok(None);
+            };
+            let records = match policy {
+                RepairPolicy::Refuse => StartupRecords::Clean,
+                RepairPolicy::IsolateGeneration(owner) => {
+                    self.reconcile(owner, space, control, &paths, generation)?
+                }
+            };
+            Ok(Some((generation, records)))
+        };
+        recovery.recover_namespace(namespace, control, &spaces, prepare, |space| {
+            if control_knowledge && space.space() == knowledge {
+                brain_ops::index::text_indexer::rebuild_statements(dirs, space, control)
+                    .map_err(RecoveryError::StatementsRebuild)
+            } else {
+                self.rebuild(dirs, space, control, &paths)
+            }
+        })
+    }
+
+    fn reconcile(
+        &self,
+        owner: &StartupRecordsRecovery<'_>,
+        space: SpaceAddress,
+        control: &MetadataDb,
+        paths: &brain_storage::NamespacePaths,
+        generation: SpaceIdentity,
+    ) -> Result<StartupRecords, RecoveryError> {
+        let custody = self
+            .custody
+            .existing(space.namespace(), paths)
+            .map_err(|error| RecoveryError::StatementRecords {
+                space,
+                detail: error.to_string(),
+            })?;
+        let selected = self.select(space, control, &custody)?;
+        let refused = |source| RecoveryError::StatementRecordsOpen {
+            space,
+            generation,
+            source: Box::new(source),
+        };
+        let placement = selected.placement();
+        let pin = selected.pin().map_err(|error| match error {
+            ActiveSpaceSelectionError::Records(source) => refused(source.into()),
+            error => RecoveryError::StatementRecords {
+                space,
+                detail: error.to_string(),
+            },
+        })?;
+        let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
+        owner
+            .reconcile(pin, space.namespace(), placement, bounds.page_cache_bytes())
+            .map_err(refused)
+    }
+
+    fn select(
+        &self,
+        space: SpaceAddress,
+        control: &MetadataDb,
+        custody: &super::space_operations::NamespaceCustody,
+    ) -> Result<SelectedActiveSpace, RecoveryError> {
+        let refused = |detail| RecoveryError::StatementRecords { space, detail };
+        custody
+            .write(|keystore, ring| {
+                Ok(select_active_space(
+                    control,
+                    self.catalog,
+                    space.namespace(),
+                    space.space(),
+                    keystore,
+                    ring,
+                    NonZeroU64::MIN,
+                ))
+            })
+            .map_err(|e| refused(e.to_string()))?
+            .map_err(|e| refused(e.to_string()))
+    }
+
+    fn rebuild(
+        &self,
+        dirs: &dyn brain_index::LexicalDirs,
+        space: SpaceAddress,
+        control: &MetadataDb,
+        paths: &brain_storage::NamespacePaths,
+    ) -> Result<RebuildReport, RecoveryError> {
+        let refused = |detail| RecoveryError::StatementRecords { space, detail };
+        let namespace = space.namespace();
+        let custody = self
+            .custody
+            .existing(namespace, paths)
+            .map_err(|e| refused(e.to_string()))?;
+        let selected = self.select(space, control, &custody)?;
+        let PlacementState::Active(active) = selected.placement().state() else {
+            return Err(refused("selected placement is not active".into()));
+        };
+        let binding = GenerationBindingId::from_bytes(active.key_binding())
+            .map_err(|e| refused(e.to_string()))?;
+        let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
+        let generation = selected.identity();
+        let keys = custody
+            .read_keys(generation, binding, bounds.read_keys())
+            .map_err(|e| refused(e.to_string()))?;
+        let records = selected
+            .pin()
+            .map_err(|e| refused(e.to_string()))?
+            .open_clean(bounds.page_cache_bytes())
+            .map_err(|source| RecoveryError::StatementRecordsOpen {
+                space,
+                generation,
+                source: Box::new(source.into()),
+            })?
+            .with_entity_keys(Arc::new(keys));
+        brain_ops::index::text_indexer::rebuild_statements(dirs, space, &records)
+            .map_err(RecoveryError::StatementsRebuild)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RepairPolicy<'a> {
+    Refuse,
+    IsolateGeneration(&'a StartupRecordsRecovery<'a>),
+}
+
 /// Lexical recovery of one shard, fed one namespace at a time, so the caller
 /// holds one namespace store open at a time. Each namespace is swept for
 /// orphaned derived indexes, then both lexical indexes of each of its spaces
@@ -178,6 +405,7 @@ pub struct LexicalRecovery<'a> {
     indexes: &'a brain_index::LexicalIndexes,
     dirs: &'a dyn brain_index::LexicalDirs,
     summary: RecoverySummary,
+    repair_policy: RepairPolicy<'a>,
 }
 
 impl<'a> LexicalRecovery<'a> {
@@ -189,28 +417,77 @@ impl<'a> LexicalRecovery<'a> {
             indexes,
             dirs,
             summary: RecoverySummary::new(0, SweepSummary::default()),
+            repair_policy: RepairPolicy::Refuse,
         }
     }
 
-    pub fn recover_namespace(
+    pub fn for_startup(
+        indexes: &'a brain_index::LexicalIndexes,
+        dirs: &'a dyn brain_index::LexicalDirs,
+        owner: &'a StartupRecordsRecovery<'a>,
+    ) -> Self {
+        Self {
+            repair_policy: RepairPolicy::IsolateGeneration(owner),
+            ..Self::new(indexes, dirs)
+        }
+    }
+
+    pub fn with_records_repairs(mut self, repairs: HashSet<SpaceIdentity>) -> Self {
+        self.summary.records_repairs = repairs;
+        self
+    }
+
+    fn recover_namespace(
         &mut self,
         namespace: NamespaceId,
-        store: &brain_metadata::MetadataDb,
+        store: &MetadataDb,
+        spaces: &[SpaceId],
+        prepare: impl Fn(SpaceAddress) -> Result<Option<(SpaceIdentity, StartupRecords)>, RecoveryError>,
+        rebuild_statements: impl Fn(SpaceAddress) -> Result<RebuildReport, RecoveryError>,
     ) -> Result<(), RecoveryError> {
-        let spaces = namespace_spaces(namespace, store)?;
         self.summary
             .sweep
-            .sweep(self.dirs, &SweepNamespace::new(namespace, store, &spaces))?;
+            .sweep(self.dirs, &SweepNamespace::new(namespace, store, spaces))?;
         self.summary.namespaces += 1;
-        for space in spaces {
+        for &space in spaces {
             self.summary.spaces += 1;
-            recover_space(
-                self.indexes,
-                self.dirs,
-                SpaceAddress::new(namespace, space),
-                store,
-                &mut self.summary,
-            )?;
+            let space = SpaceAddress::new(namespace, space);
+            let prepared = prepare(space).and_then(|records| {
+                let force_statement_rebuild = records.is_some_and(|(identity, records)| {
+                    if matches!(records, StartupRecords::Repaired) {
+                        self.summary.records_repairs.insert(identity);
+                    }
+                    matches!(records, StartupRecords::PendingRepair)
+                        || self.summary.records_repairs.contains(&identity)
+                });
+                recover_space(
+                    self.indexes,
+                    self.dirs,
+                    space,
+                    store,
+                    &rebuild_statements,
+                    force_statement_rebuild,
+                    &mut self.summary,
+                )
+            });
+            match prepared {
+                Ok(()) => {}
+                Err(RecoveryError::StatementRecordsOpen {
+                    space,
+                    generation,
+                    source,
+                }) if matches!(self.repair_policy, RepairPolicy::IsolateGeneration(_)) => {
+                    self.summary.repair_faults.insert(generation);
+                    tracing::warn!(
+                        namespace = space.namespace().raw(),
+                        space = %space.space().0,
+                        generation = %generation.generation(),
+                        error = %source,
+                        "space records recovery failed",
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -221,6 +498,7 @@ impl<'a> LexicalRecovery<'a> {
 }
 
 /// Recovers the namespaces given, whose stores the caller already holds.
+#[cfg(test)]
 pub fn recover_tantivy_on_open(
     indexes: &brain_index::LexicalIndexes,
     dirs: &dyn brain_index::LexicalDirs,
@@ -228,7 +506,17 @@ pub fn recover_tantivy_on_open(
 ) -> Result<RecoverySummary, RecoveryError> {
     let mut recovery = LexicalRecovery::new(indexes, dirs);
     for &(namespace, store) in namespaces {
-        recovery.recover_namespace(namespace, store)?;
+        let spaces = namespace_spaces(namespace, store)?;
+        recovery.recover_namespace(
+            namespace,
+            store,
+            &spaces,
+            |_| Ok(None),
+            |space| {
+                brain_ops::index::text_indexer::rebuild_statements(dirs, space, store)
+                    .map_err(RecoveryError::StatementsRebuild)
+            },
+        )?;
     }
     Ok(recovery.finish())
 }
@@ -261,7 +549,9 @@ fn recover_space(
     indexes: &brain_index::LexicalIndexes,
     dirs: &dyn brain_index::LexicalDirs,
     space: SpaceAddress,
-    store: &brain_metadata::MetadataDb,
+    store: &MetadataDb,
+    rebuild_statements: impl FnOnce(SpaceAddress) -> Result<RebuildReport, RecoveryError>,
+    force_statement_rebuild: bool,
     summary: &mut RecoverySummary,
 ) -> Result<(), RecoveryError> {
     let startup = brain_index::SpaceLexical::open(dirs, space)?;
@@ -274,12 +564,16 @@ fn recover_space(
         brain_ops::index::text_indexer::rebuild_memory_text(dirs, space, store)
             .map_err(RecoveryError::MemoryRebuild)
     })?;
-    let statements = LexicalIndexOutcome::recover(statements_status, || {
-        brain_ops::index::text_indexer::rebuild_statements(dirs, space, store)
-            .map_err(RecoveryError::StatementsRebuild)
-    })?;
     summary.record(space, memory);
-    summary.record(space, statements);
+    if force_statement_rebuild {
+        summary
+            .repaired_statements
+            .push((space, rebuild_statements(space)?));
+    } else {
+        let statements =
+            LexicalIndexOutcome::recover(statements_status, || rebuild_statements(space))?;
+        summary.record(space, statements);
+    }
     Ok(())
 }
 

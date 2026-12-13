@@ -482,13 +482,7 @@ pub struct SubscribeStart {
     /// Used to space-wall the one-time `similar_to` reference-vector
     /// lookup against the owning shard.
     pub space: SpaceId,
-    /// Effective namespace, chosen the same way as `space`: the `act_as`
-    /// target when present, else the connection's own. The reference-vector
-    /// lookup resolves one memory from a bare id, so it needs the owning
-    /// namespace to pick that tenant's store — without it the shard would have
-    /// to search every store and take the first match, which is a cross-tenant
-    /// read once stores are per-namespace.
-    pub namespace: String,
+    pub caller: brain_ops::RequestCaller,
 }
 
 pub enum CancelSubscribe {
@@ -661,63 +655,65 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
         }
     }
 
-    // SUBSCRIBE / UNSUBSCRIBE / CANCEL_STREAM bypass
-    // the shard-dispatch path: they mutate the connection-layer
-    // SubscriptionRegistry rather than fanning a request to brain_ops.
-    let req = match req {
-        RequestBody::Subscribe(sub_req) => {
-            let (effective_space, effective_namespace, target_shard) = match &sub_req.act_as {
-                Some(a) => {
-                    let routing = topology.routing.load_full();
-                    // Ingress hashing: derive the 16-byte effective space from
-                    // the structured string selector (namespace folded into the
-                    // seed). An empty selector means the connection's key-bound
-                    // space. Must match `RequestScope::to_effective_caller`.
-                    let eff = if a.space.is_empty() {
-                        scope.space_id
-                    } else {
-                        SpaceId::derive_from_string(&a.namespace, &a.space)
-                    };
-                    (
-                        eff,
-                        a.namespace.clone(),
-                        pick_target_shard(bound_shard, &routing, Some(a)).unwrap_or(bound_shard),
-                    )
-                }
-                None => (scope.space_id, scope.namespace.clone(), bound_shard),
-            };
-            if effective_space == SpaceId::NIL {
-                return Action::Inline(error_frame_from_op_error(
-                    opcode,
-                    stream_id,
-                    &OpError::SpaceRequired,
-                ));
-            }
-            // Under scoped API-key auth, a subscriber may only receive its
-            // own (effective) space's events. `filter.spaces == None`/empty
-            // means "all spaces" (a cross-tenant leak on a shared shard),
-            // and any id other than the effective space is likewise
-            // forbidden — the SUBSCRIBE analogue of RECALL/QUERY per-space
-            // read isolation. Compared against the EFFECTIVE space (the
-            // act_as target when present) so a `may_act`-permitted caller
-            // can scope a subscription to the identity it's acting as,
-            // never to some third space.
-            if !subscribe_spaces_allowed(effective_space, sub_req.filter.spaces.as_deref()) {
+    if matches!(&req, RequestBody::Subscribe(_)) {
+        let caller = match brain_protocol::act_as_of(&req) {
+            Some(selector)
+                if selector.space.is_empty() && selector.namespace != scope.namespace =>
+            {
                 return Action::Inline(error_frame(
                     stream_id,
-                    ErrorCode::PermissionDenied,
-                    "subscribe: filter.spaces must name only the effective space",
+                    ErrorCode::ActAsDenied,
+                    "subscribe: key-bound space belongs to the connection namespace",
                 ));
             }
-            return Action::Subscribe(SubscribeStart {
-                receipt_id: state.next_refusal_id(topology),
-                stream_id,
-                req: sub_req,
-                target_shard,
-                space: effective_space,
-                namespace: effective_namespace,
-            });
+            Some(selector) => match scope.to_effective_caller(selector, state.connection_id) {
+                Ok(caller) => caller,
+                Err(message) => {
+                    return Action::Inline(error_frame(
+                        stream_id,
+                        ErrorCode::ActAsDenied,
+                        &message,
+                    ));
+                }
+            },
+            None => scope.to_caller(state.connection_id),
+        };
+        if let Err(error) = brain_ops::dispatch::authorize_native_request(&caller, &req) {
+            return Action::Inline(error_frame_from_op_error(opcode, stream_id, &error));
         }
+        let RequestBody::Subscribe(sub_req) = req else {
+            unreachable!();
+        };
+        let effective_space = caller.space_id;
+        if effective_space == SpaceId::NIL {
+            return Action::Inline(error_frame_from_op_error(
+                opcode,
+                stream_id,
+                &OpError::SpaceRequired,
+            ));
+        }
+        // A subscription filter may name only the effective caller's space.
+        if !subscribe_spaces_allowed(effective_space, sub_req.filter.spaces.as_deref()) {
+            return Action::Inline(error_frame(
+                stream_id,
+                ErrorCode::PermissionDenied,
+                "subscribe: filter.spaces must name only the effective space",
+            ));
+        }
+        return Action::Subscribe(SubscribeStart {
+            receipt_id: state.next_refusal_id(topology),
+            stream_id,
+            req: sub_req,
+            target_shard: topology
+                .routing
+                .load()
+                .shard_for_namespace(&caller.namespace),
+            space: effective_space,
+            caller,
+        });
+    }
+
+    let req = match req {
         RequestBody::Unsubscribe(un_req) => {
             return Action::CancelSubscribe(CancelSubscribe::Unsubscribe {
                 receipt_id: state.next_refusal_id(topology),
@@ -1784,6 +1780,7 @@ mod tests {
         let _ = dispatch_frame(build_hello_frame(), &mut state, &topo);
         // Try an ENCODE while still AwaitingAuth.
         let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
+            speaker: None,
             text: "hello".into(),
             session_id: 0,
             txn_id: None,
@@ -1950,7 +1947,7 @@ mod tests {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 1,
             act_as: None,
         };
@@ -1997,6 +1994,7 @@ mod tests {
 
     fn encode_op_frame() -> Frame {
         let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
+            speaker: None,
             text: "hello".into(),
             session_id: 0,
             txn_id: None,
@@ -2447,6 +2445,7 @@ mod tests {
         let mut shards_reached = std::collections::HashSet::new();
         for (stream, sel) in [(11u32, &space_a), (13, &space_b)] {
             let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
+                speaker: None,
                 text: "hello".into(),
                 session_id: 0,
                 txn_id: None,

@@ -29,10 +29,16 @@
 
 use redb::{ReadOnlyTable, ReadableTable, TableDefinition};
 
+use super::ArchiveBytes;
+use crate::MetadataDbError;
+
 /// The `checkpoints` table. Key is the monotonic `checkpoint_id`
 /// ("Monotonic counter"); value is the durable
 /// checkpoint record.
 pub const CHECKPOINTS_TABLE: TableDefinition<'static, u64, CheckpointMeta> =
+    TableDefinition::new("checkpoints");
+
+const RAW_CHECKPOINTS: TableDefinition<'static, u64, ArchiveBytes<CheckpointMeta>> =
     TableDefinition::new("checkpoints");
 
 /// Persisted checkpoint record.
@@ -107,11 +113,7 @@ impl redb::Value for CheckpointMeta {
             std::mem::size_of::<ArchivedCheckpointMeta>(),
             "invalid checkpoint record length"
         );
-        // Archive validation requires alignment; redb returns bytes
-        // at arbitrary alignment, so copy into an AlignedVec first.
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
-        buf.extend_from_slice(data);
-        rkyv::from_bytes::<CheckpointMeta, rkyv::rancor::Error>(&buf)
+        decode_checkpoint(data)
             .expect("CheckpointMeta bytes failed rkyv validation; redb file is corrupt")
     }
 
@@ -148,17 +150,25 @@ pub fn latest(
     }
 }
 
+fn decode_checkpoint(data: &[u8]) -> Result<CheckpointMeta, rkyv::rancor::Error> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+    aligned.extend_from_slice(data);
+    rkyv::from_bytes::<CheckpointMeta, rkyv::rancor::Error>(&aligned)
+}
+
 /// The highest `durable_lsn` any recorded checkpoint promises, or 0 when no
 /// checkpoint has completed. This is the point recovery resumes from: it
 /// never regresses while rows survive, whatever order checkpoint ids were
 /// assigned in.
-pub fn max_durable_lsn(
-    table: &ReadOnlyTable<u64, CheckpointMeta>,
-) -> Result<u64, redb::StorageError> {
+pub fn max_durable_lsn(txn: &redb::ReadTransaction) -> Result<u64, MetadataDbError> {
+    let table = txn.open_table(RAW_CHECKPOINTS)?;
     let mut highest = 0u64;
     for entry in table.iter()? {
-        let (_id, value) = entry?;
-        highest = highest.max(value.value().durable_lsn);
+        let (id, value) = entry?;
+        let row = decode_checkpoint(value.value()).map_err(|source| {
+            super::StoredRowDecodeError::new("checkpoints", &id.value().to_be_bytes(), source)
+        })?;
+        highest = highest.max(row.durable_lsn);
     }
     Ok(highest)
 }
@@ -273,8 +283,7 @@ mod tests {
         }
         wtxn.commit().unwrap();
         let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
-        assert_eq!(max_durable_lsn(&t).unwrap(), 0);
+        assert_eq!(max_durable_lsn(&rtxn).unwrap(), 0);
     }
 
     #[test]
@@ -295,7 +304,7 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
         assert_eq!(latest(&t).unwrap().unwrap().checkpoint_id, 5);
-        assert_eq!(max_durable_lsn(&t).unwrap(), 900);
+        assert_eq!(max_durable_lsn(&rtxn).unwrap(), 900);
     }
 
     #[test]

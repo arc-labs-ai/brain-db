@@ -159,7 +159,8 @@ impl LinkWrite {
 
 impl PendingLinks {
     /// Apply the batch at its synced LSN. An unresolved append or a failed
-    /// apply faults the space.
+    /// apply faults the space. Edge lifecycle transitions commit with the
+    /// edge rows and source queue settlement.
     pub fn finish(
         self,
         ctx: &LaneCtx<'_>,

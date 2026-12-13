@@ -135,6 +135,7 @@ fn space_create(space: &str) -> RequestBody {
 
 fn encode(space: &str, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

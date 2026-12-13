@@ -161,6 +161,369 @@ mod tests {
     use super::*;
     use crate::MAGIC;
 
+    const REQ_SPACE_STATUS_IMPLICIT: &str =
+        "42524e46006080660e23f70000000700000200d762db8f0000000000000000a0a0";
+
+    const REQ_SPACE_STATUS_ACT_AS: &str = concat!(
+        "42524e46006080aaca55480000000700003d00ba8fa7c60000000000000000a0a1666163745f6173a4696e616d657370",
+        "6163656674656e616e74657370616365656e6f746573677375626a65637466726561646572656772616e7402",
+    );
+
+    const RESP_SPACE_STATUS_EMPTY: &str = concat!(
+        "42524e4600e0807a763858000000070001cd00df196b650000000000000000a2717365727665725f726571756573745f",
+        "696450000000000000000000000000000000016772656365697074a7626f701860657370616365501111111111111111",
+        "1111111111111111717365727665725f726571756573745f69645000000000000000000000000000000001687265706c",
+        "61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6bae72616363",
+        "65707465645f77726974655f6c736e0073736574746c65645f7468726f7567685f6c736e0067736574746c6564f57265",
+        "787472616374696f6e5f70656e64696e67007819656e746974795f7265736f6c7574696f6e5f70656e64696e6700781a",
+        "73746174656d656e745f696e646578696e675f70656e64696e6700781b6c65786963616c5f7075626c69636174696f6e",
+        "5f70656e64696e6700781873746174656d656e745f766563746f72735f71756575656400781b73746174656d656e745f",
+        "766563746f72735f696e5f666c6967687400726175746f5f65646765735f70656e64696e67007674656d706f72616c5f",
+        "65646765735f70656e64696e67006d6661696c65645f777269746573006d66697273745f6661696c757265f66e6c6174",
+        "6573745f6661696c757265f6",
+    );
+
+    const RESP_SPACE_STATUS_BOUNDARIES: &str = concat!(
+        "42524e4600e080713aa92d0000000700024e00e8bf75af0000000000000000a2717365727665725f726571756573745f",
+        "696450000000000000000000000000000000016772656365697074a7626f701860657370616365501111111111111111",
+        "1111111111111111717365727665725f726571756573745f69645000000000000000000000000000000001687265706c",
+        "61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6bae72616363",
+        "65707465645f77726974655f6c736e1bffffffffffffffff73736574746c65645f7468726f7567685f6c736e1b002000",
+        "000000000067736574746c6564f47265787472616374696f6e5f70656e64696e67177819656e746974795f7265736f6c",
+        "7574696f6e5f70656e64696e671818781a73746174656d656e745f696e646578696e675f70656e64696e6718ff781b6c",
+        "65786963616c5f7075626c69636174696f6e5f70656e64696e67190100781873746174656d656e745f766563746f7273",
+        "5f71756575656419ffff781b73746174656d656e745f766563746f72735f696e5f666c696768741a0001000072617574",
+        "6f5f65646765735f70656e64696e671b00000001000000007674656d706f72616c5f65646765735f70656e64696e671b",
+        "00200000000000016d6661696c65645f777269746573026d66697273745f6661696c757265a46977726974655f6c736e",
+        "1b0020000000000001666d656d6265721affffffff65737461676504656361757365016e6c61746573745f6661696c75",
+        "7265a46977726974655f6c736e1bffffffffffffffff666d656d62657218186573746167650365636175736502",
+    );
+
+    const SUBSCRIBE_OPEN: &str = concat!(
+        "42524e4600b00002470d380000000700009c00c962440a0000000000000000a2717365727665725f726571756573745f",
+        "696450000000000000000000000000000000016772656365697074a7626f701830657370616365501111111111111111",
+        "1111111111111111717365727665725f726571756573745f69645000000000000000000000000000000001687265706c",
+        "61796564f4697374616765735f7573a068746f74616c5f757300676f7574636f6d65a1646b696e64626f6b",
+    );
+
+    const SUBSCRIBE_ACCEPTED: &str = concat!(
+        "42524e4600b0005072b6b00000000700013100d540284b0000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
+        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
+        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
+        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
+        "1111111111111111111111111111111168706f736974696f6e1b00200000000000016977726974655f6c736e1b002000",
+        "0000000001666d656d6265721affffffff67617474656d707401657374617465a1657374617465686163636570746564",
+    );
+
+    const SUBSCRIBE_STARTED: &str = concat!(
+        "42524e4600b0000c6fb0ff00000007000168004a0ba9cb0000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
+        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
+        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
+        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
+        "1111111111111111111111111111111168706f736974696f6e1b00200000000000026977726974655f6c736e1b002000",
+        "0000000001666d656d6265721affffffff67617474656d707401657374617465a265737461746567737461727465646a",
+        "6f626c69676174696f6ea365737461676500646974656d502222222222222222222222222222222265746f6b656e1bff",
+        "ffffffffffffff",
+    );
+
+    const SUBSCRIBE_COMPLETED: &str = concat!(
+        "42524e4600b00045992def00000007000179005e0dad7a0000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
+        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
+        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
+        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
+        "1111111111111111111111111111111168706f736974696f6e1b00200000000000036977726974655f6c736e1b002000",
+        "0000000001666d656d6265721affffffff67617474656d707401657374617465a365737461746569636f6d706c657465",
+        "646a6f626c69676174696f6ea365737461676500646974656d502222222222222222222222222222222265746f6b656e",
+        "1bffffffffffffffff65636f756e741b0020000000000001",
+    );
+
+    const SUBSCRIBE_LAGGED: &str = concat!(
+        "42524e4600b00031bbcbc40000000700011b002eb700270000000000000000ae6a6576656e745f747970651823696d65",
+        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
+        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
+        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
+        "6f75726e616ca26474797065666c61676765646464617461a366637572736f72a26a67656e65726174696f6e50111111",
+        "1111111111111111111111111168706f736974696f6e1b00200000000000056c66697273745f6d69737365641b002000",
+        "00000000046b6c6173745f6d69737365641b0020000000000005",
+    );
+
+    const SUBSCRIBE_SETTLED: &str = concat!(
+        "42524e4600b0000127a363000000070001300079dfb14d0000000000000000ae6a6576656e745f747970651822696d65",
+        "6d6f72795f6964006a73657373696f6e5f696400647465787460646b696e64006873616c69656e6365f900007474696d",
+        "657374616d705f756e69785f6e616e6f7300636c736e006d67726170685f7061796c6f6164f66c656467655f7061796c",
+        "6f6164f66a73746167655f6b696e64f66d73746167655f6f7574636f6d65f66d73746167655f7061796c6f6164f6676a",
+        "6f75726e616ca26474797065696c6966656379636c656464617461a566637572736f72a26a67656e65726174696f6e50",
+        "1111111111111111111111111111111168706f736974696f6e1b00200000000000066977726974655f6c736e1b002000",
+        "0000000001666d656d6265721affffffff67617474656d707401657374617465a165737461746567736574746c6564",
+    );
+
+    const SUBSCRIBE_EOS: &str = "42524e4600b080174e5c380000000700000000000000000000000000000000";
+
+    fn wire_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("golden byte"))
+            .collect()
+    }
+
+    fn settlement_envelope(op: u16) -> crate::ResponseEnvelope {
+        use crate::receipt::{Receipt, ReceiptOutcome};
+        use crate::{ResponseEnvelope, ServerRequestId};
+
+        let id = ServerRequestId(1);
+        let mut receipt = Receipt::new(op, id, ReceiptOutcome::Ok);
+        receipt.space = Some([0x11; 16]);
+        ResponseEnvelope {
+            server_request_id: id,
+            receipt,
+            trace_id: None,
+        }
+    }
+
+    #[test]
+    fn space_status_wire_contract() {
+        use crate::{
+            ActAs, LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation,
+            LifecycleStage, LifecycleState, Opcode, RequestBody, RequestEnvelope, ResponseBody,
+            ResponseEnvelope, SpaceStatusFailure, SpaceStatusRequest, SpaceStatusResponse,
+            SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+        };
+
+        const STREAM: u32 = 7;
+        const EOS: u8 = 0x80;
+        const BIG: u64 = (1 << 53) + 1;
+
+        for (golden, act_as) in [
+            (REQ_SPACE_STATUS_IMPLICIT, None),
+            (
+                REQ_SPACE_STATUS_ACT_AS,
+                Some(ActAs {
+                    namespace: "tenant".into(),
+                    space: "notes".into(),
+                    subject: "reader".into(),
+                    grant: 2,
+                }),
+            ),
+        ] {
+            let request = RequestBody::SpaceStatus(SpaceStatusRequest { act_as });
+            let envelope = RequestEnvelope::default();
+            let mut payload = Vec::new();
+            envelope
+                .encode_into(&mut payload)
+                .expect("request envelope");
+            request.encode_into(&mut payload);
+            let wire = wire_bytes(golden);
+            assert_eq!(
+                Frame::new(request.opcode().as_u16(), EOS, STREAM, payload).encode(),
+                wire
+            );
+            let (frame, tail) = Frame::decode(&wire).expect("status request frame");
+            assert!(tail.is_empty());
+            assert_eq!(frame.header.opcode_u16(), 0x0060);
+            let (metadata, body) =
+                RequestEnvelope::decode_prefix(&frame.payload).expect("status request metadata");
+            assert_eq!(metadata, envelope);
+            assert_eq!(
+                RequestBody::decode(
+                    Opcode::from_u16(0x0060).expect("status request opcode"),
+                    body
+                )
+                .expect("status request body"),
+                request
+            );
+        }
+
+        let empty = SpaceStatusResponse {
+            accepted_write_lsn: 0,
+            settled_through_lsn: 0,
+            settled: true,
+            extraction_pending: 0,
+            entity_resolution_pending: 0,
+            statement_indexing_pending: 0,
+            lexical_publication_pending: 0,
+            statement_vectors_queued: 0,
+            statement_vectors_in_flight: 0,
+            auto_edges_pending: 0,
+            temporal_edges_pending: 0,
+            failed_writes: 0,
+            first_failure: None,
+            latest_failure: None,
+        };
+        let populated = SpaceStatusResponse {
+            accepted_write_lsn: u64::MAX,
+            settled_through_lsn: BIG - 1,
+            settled: false,
+            extraction_pending: 23,
+            entity_resolution_pending: 24,
+            statement_indexing_pending: 255,
+            lexical_publication_pending: 256,
+            statement_vectors_queued: 65_535,
+            statement_vectors_in_flight: 65_536,
+            auto_edges_pending: 1 << 32,
+            temporal_edges_pending: BIG,
+            failed_writes: 2,
+            first_failure: Some(SpaceStatusFailure {
+                write_lsn: BIG,
+                member: u32::MAX,
+                stage: LifecycleStage::StatementVectors,
+                cause: LifecycleFailureCause::RetryExhausted,
+            }),
+            latest_failure: Some(SpaceStatusFailure {
+                write_lsn: u64::MAX,
+                member: 24,
+                stage: LifecycleStage::LexicalPublication,
+                cause: LifecycleFailureCause::PublicationFailed,
+            }),
+        };
+        let status_opcode = Opcode::from_u16(0x00e0).expect("status response opcode");
+        for (golden, status) in [
+            (RESP_SPACE_STATUS_EMPTY, empty),
+            (RESP_SPACE_STATUS_BOUNDARIES, populated),
+        ] {
+            let response = ResponseBody::SpaceStatus(status);
+            let envelope = settlement_envelope(0x0060);
+            let mut payload = Vec::new();
+            envelope.encode_into(&mut payload);
+            response.encode_into(&mut payload);
+            let mut wire = wire_bytes(golden);
+            assert_eq!(
+                Frame::new(response.opcode().as_u16(), EOS, STREAM, payload).encode(),
+                wire
+            );
+
+            let (frame, tail) = Frame::decode(&wire).expect("status response frame");
+            assert!(tail.is_empty());
+            assert_eq!(frame.header.opcode_u16(), 0x00e0);
+            let (metadata, body) =
+                ResponseEnvelope::decode_prefix(&frame.payload).expect("status response metadata");
+            assert_eq!(metadata, envelope);
+            assert_eq!(
+                ResponseBody::decode(status_opcode, body).expect("status response body"),
+                response
+            );
+            assert!(
+                ResponseBody::decode(status_opcode, &frame.payload).is_err(),
+                "body decoder refuses an envelope prefix"
+            );
+            assert!(
+                ResponseEnvelope::decode_prefix(body).is_err(),
+                "bare status has no response metadata"
+            );
+            assert!(
+                ResponseBody::decode(status_opcode, &body[..body.len() - 1]).is_err(),
+                "truncated status body"
+            );
+            let mut trailing = body.to_vec();
+            trailing.push(0xa0);
+            assert!(
+                ResponseBody::decode(status_opcode, &trailing).is_err(),
+                "trailing CBOR map"
+            );
+
+            let (mut fields, _): (ciborium::Value, _) =
+                crate::cbor::from_cbor_prefix(body).expect("status CBOR map");
+            fields.as_map_mut().expect("status fields")[0].1 = ciborium::Value::Text("0".into());
+            let mut malformed = Vec::new();
+            crate::cbor::write_cbor(&fields, &mut malformed);
+            assert!(
+                ResponseBody::decode(status_opcode, &malformed).is_err(),
+                "text LSN"
+            );
+
+            wire[HEADER_SIZE] ^= 1;
+            assert!(matches!(
+                Frame::decode(&wire),
+                Err(ProtocolError::BadPayloadCrc)
+            ));
+        }
+
+        let cursor = |position| SubscriptionCursor {
+            generation: [0x11; 16],
+            position,
+        };
+        let lifecycle = |position, state| {
+            SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                cursor: cursor(position),
+                write_lsn: BIG,
+                member: u32::MAX,
+                attempt: 1,
+                state,
+            })
+        };
+        let obligation = LifecycleObligation {
+            stage: LifecycleStage::Extraction,
+            item: [0x22; 16],
+            token: u64::MAX,
+        };
+        let events = [
+            (SUBSCRIBE_ACCEPTED, lifecycle(BIG, LifecycleState::Accepted)),
+            (
+                SUBSCRIBE_STARTED,
+                lifecycle(BIG + 1, LifecycleState::Started { obligation }),
+            ),
+            (
+                SUBSCRIBE_COMPLETED,
+                lifecycle(
+                    BIG + 2,
+                    LifecycleState::Completed {
+                        obligation,
+                        count: BIG,
+                    },
+                ),
+            ),
+            (
+                SUBSCRIBE_LAGGED,
+                SubscriptionJournalEvent::Lagged(LaggedEvent {
+                    cursor: cursor(BIG + 4),
+                    first_missed: BIG + 3,
+                    last_missed: BIG + 4,
+                }),
+            ),
+            (
+                SUBSCRIBE_SETTLED,
+                lifecycle(BIG + 5, LifecycleState::Settled),
+            ),
+        ];
+        let subscribe_opcode = Opcode::from_u16(0x00b0).expect("subscription opcode");
+        let envelope = settlement_envelope(0x0030);
+        let mut opening = Vec::new();
+        envelope.encode_into(&mut opening);
+        let mut actual = Frame::new(subscribe_opcode.as_u16(), 0, STREAM, opening).encode();
+        let mut golden = wire_bytes(SUBSCRIBE_OPEN);
+        for (wire, event) in events {
+            let body = ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(event));
+            actual.extend(Frame::new(body.opcode().as_u16(), 0, STREAM, body.encode()).encode());
+            golden.extend(wire_bytes(wire));
+        }
+        actual.extend(Frame::new(subscribe_opcode.as_u16(), EOS, STREAM, Vec::new()).encode());
+        golden.extend(wire_bytes(SUBSCRIBE_EOS));
+        assert_eq!(actual, golden);
+
+        let (opening, mut rest) = Frame::decode(&golden).expect("subscription opening frame");
+        let (metadata, body) = ResponseEnvelope::decode_prefix(&opening.payload)
+            .expect("subscription opening metadata");
+        assert_eq!(metadata, envelope);
+        assert!(body.is_empty());
+        assert!(ResponseBody::decode(subscribe_opcode, &opening.payload).is_err());
+        for (_, event) in events {
+            let (frame, tail) = Frame::decode(rest).expect("subscription event frame");
+            rest = tail;
+            assert!(ResponseEnvelope::decode_prefix(&frame.payload).is_err());
+            assert_eq!(
+                ResponseBody::decode(subscribe_opcode, &frame.payload)
+                    .expect("bare subscription event"),
+                ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(event))
+            );
+        }
+        let (eos, rest) = Frame::decode(rest).expect("subscription EOS frame");
+        assert_eq!(eos.header.flags_u8(), EOS);
+        assert!(eos.payload.is_empty());
+        assert!(rest.is_empty());
+    }
+
     fn sample_frame() -> Frame {
         Frame::new(0x0021, 0, 7, b"hello brain".to_vec())
     }

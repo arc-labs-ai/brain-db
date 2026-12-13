@@ -12,6 +12,7 @@
 //! own repair intent, so slots repair independently. Nothing an open fails on
 //! stays open: its records and custody handle drop with it.
 
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -34,7 +35,9 @@ use super::slot::{PublishedRead, ReadySlot};
 use super::SlotKey;
 #[cfg(feature = "wal-crash-test-hooks")]
 use crate::erasure_access::DestructionSigner as _;
-use crate::shard::space_recovery::{revert_unlogged_retirement, ReconciledSpaceWal};
+use crate::shard::space_recovery::{
+    recover_settlement_claims, revert_unlogged_retirement, ReconciledSpaceWal,
+};
 
 /// Where slots open their generations from: the shard's namespace stores, its
 /// committed WAL frontier, and the startup reconciliation proof when replay
@@ -43,6 +46,7 @@ pub struct SlotSource {
     stores: NamespaceStores,
     watermark: RedbCommittedWatermark,
     reconciled: Option<ReconciledSpaceWal>,
+    lexical_repair_faults: HashSet<SpaceIdentity>,
 }
 
 impl SlotSource {
@@ -51,6 +55,7 @@ impl SlotSource {
             stores,
             watermark,
             reconciled: None,
+            lexical_repair_faults: HashSet::new(),
         }
     }
 
@@ -63,6 +68,11 @@ impl SlotSource {
     /// the WAL prefix `proof` reconciled.
     pub fn with_reconciled_wal(mut self, proof: ReconciledSpaceWal) -> Self {
         self.reconciled = Some(proof);
+        self
+    }
+
+    pub fn with_lexical_repair_faults(mut self, generations: HashSet<SpaceIdentity>) -> Self {
+        self.lexical_repair_faults = generations;
         self
     }
 
@@ -158,10 +168,16 @@ pub fn open_slot(
     revert_unlogged_retirement(&control, paths.uuid(), key.space()).map_err(unavailable)?;
     let selected = select(source, &custody, key)?;
     let identity = selected.pin.identity();
+    if source.lexical_repair_faults.contains(&identity) {
+        return Err(OpenFailure::RepairFault(
+            SpaceRecordsError::RepairRequired.to_string(),
+        ));
+    }
     let (placement, binding) = (selected.placement, selected.binding);
     admit(identity)?;
     let store = bounds.slot_store();
     let records = open_records(source, &custody, key, selected, read_capacity, store)?;
+    recover_settlement_claims(&records, placement)?;
     drop(control);
     let keys = custody
         .read_keys(identity, binding, store.read_keys())

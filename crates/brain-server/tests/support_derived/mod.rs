@@ -25,10 +25,11 @@ use brain_protocol::envelope::request::{
     SubscriptionFilter,
 };
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::subscribe::{LifecycleEvent, LifecycleState, SubscriptionJournalEvent};
 use brain_protocol::{
     ActAs, EncodeResponse, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
     EntityResolveResponse, ErrorCodeWire, EventType, Frame, GraphFetchRequest,
-    GraphFetchResponseFrame, StageKind, StageOutcome, StagePayload,
+    GraphFetchResponseFrame, LifecycleStage, StageKind, StageOutcome, StagePayload,
 };
 use brain_storage::wal::WalRecordKind;
 use redb::ReadableTableMetadata;
@@ -155,10 +156,14 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(server: &Server, namespaces: &[&str]) -> Self {
+        Self::connect_with_token(server, &service_token(server, namespaces)).await
+    }
+
+    pub async fn connect_with_token(server: &Server, token: &[u8]) -> Self {
         let mut stream = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect service principal");
-        handshake(&mut stream, &service_token(server, namespaces)).await;
+        handshake(&mut stream, token).await;
         Self {
             stream,
             next_stream: 1,
@@ -213,6 +218,7 @@ impl Client {
 
     pub async fn encode(&mut self, space: Space, subject: &str, text: &str) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,
@@ -375,7 +381,7 @@ impl Subscription {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 1000,
             act_as: space.act_as("subscriber"),
         };
@@ -446,16 +452,64 @@ impl Subscription {
 
     /// Wait for successful extraction of every requested memory.
     pub async fn wait_for_extraction(&mut self, memories: &[u128]) {
-        let deadline = Instant::now() + POLL_DEADLINE;
+        tokio::time::timeout(POLL_DEADLINE, self.extraction_completed(memories))
+            .await
+            .unwrap_or_else(|_| panic!("extraction did not complete for {memories:?}"));
+    }
+
+    /// Observe committed extraction while other obligations may still be pending.
+    pub async fn extraction_completed(&mut self, memories: &[u128]) {
         let mut pending = memories.to_vec();
         while !pending.is_empty() {
-            let event = self
-                .next_stage(deadline.saturating_duration_since(Instant::now()))
-                .await
-                .unwrap_or_else(|| panic!("extractor stages did not complete for {pending:?}"));
-            if event.kind == StageKind::Extractor && pending.contains(&event.memory) {
-                assert_eq!(event.outcome, StageOutcome::Ok, "{event:?}");
-                pending.retain(|memory| *memory != event.memory);
+            let event = self.lifecycle().await;
+            if let LifecycleState::Completed { obligation, .. } = event.state {
+                if obligation.stage == LifecycleStage::Extraction {
+                    let memory = u128::from_be_bytes(obligation.item);
+                    pending.retain(|id| *id != memory);
+                }
+            }
+        }
+    }
+
+    pub async fn wait_for_settlement(&mut self, lsn: u64) {
+        tokio::time::timeout(POLL_DEADLINE, async {
+            loop {
+                let event = self.lifecycle().await;
+                if event.write_lsn == lsn {
+                    match event.state {
+                        LifecycleState::Settled => return,
+                        LifecycleState::Failed { .. } => panic!("write failed: {event:?}"),
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("write {lsn} did not settle"));
+    }
+
+    async fn lifecycle(&mut self) -> LifecycleEvent {
+        loop {
+            let frame = read_one_frame(&mut self.stream).await;
+            let opcode = frame.header.opcode_u16();
+            if opcode == Opcode::Error.as_u16() {
+                let body = ResponseBody::decode(Opcode::Error, &frame.payload);
+                panic!("subscription answered an error: {body:?}");
+            }
+            if opcode != Opcode::SubscribeEvent.as_u16() {
+                continue;
+            }
+            let Ok(ResponseBody::SubscribeEvent(event)) =
+                ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
+            else {
+                panic!("undecodable subscription event");
+            };
+            match event.journal.as_deref() {
+                Some(SubscriptionJournalEvent::Lifecycle(event)) => return *event,
+                Some(SubscriptionJournalEvent::Lagged(event)) => {
+                    panic!("lifecycle subscription lagged: {event:?}");
+                }
+                None => {}
             }
         }
     }

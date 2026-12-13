@@ -1668,6 +1668,7 @@ mod tests {
         )
         .expect("the fixture store holds the space-level payload key");
         let encode = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: id,
             request_id: request_id(1, slot),
             space_id: space,

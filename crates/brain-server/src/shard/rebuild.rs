@@ -212,22 +212,29 @@ impl NamespaceSweep {
     }
 }
 
+impl NamespaceSweep {
+    pub fn try_visit<E>(
+        &self,
+        mut visit: impl FnMut(brain_core::NamespaceId, &SharedMetadataDb) -> Result<(), E>,
+        open_error: impl Fn(String) -> E,
+    ) -> Result<Swept, E> {
+        let mut swept = Swept::default();
+        for &namespace in &self.namespaces {
+            match self.open(namespace).map_err(&open_error)? {
+                Some(store) => visit(namespace, &store)?,
+                None => swept.quarantined.push(namespace),
+            }
+        }
+        Ok(swept)
+    }
+}
+
 impl TenantStores for NamespaceSweep {
     fn visit(
         &self,
         visit: &mut dyn FnMut(brain_core::NamespaceId, &SharedMetadataDb) -> Result<(), String>,
     ) -> Result<Swept, String> {
-        let mut swept = Swept::default();
-        for &namespace in &self.namespaces {
-            match self.open(namespace)? {
-                Some(store) => {
-                    visit(namespace, &store)?;
-                    drop(store);
-                }
-                None => swept.quarantined.push(namespace),
-            }
-        }
-        Ok(swept)
+        self.try_visit(visit, std::convert::identity)
     }
 }
 

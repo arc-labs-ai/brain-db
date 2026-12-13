@@ -39,7 +39,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brain_core::{MemoryId, SlotIndex, SlotVersion};
 use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
 use brain_metadata::memory_frames::{RebuildFrameError, RebuildFrameReader};
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{decode_memory_row, RAW_MEMORIES_TABLE};
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
 use brain_storage::arena::ArenaFile;
@@ -182,15 +182,21 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                     claimed: &mut std::collections::HashSet<[u8; 16]>,
                     out: &mut RebuildScan<D>,
                     claim: bool|
-         -> Result<(), String> {
-            let rtxn = metadata.read_txn().map_err(|e| format!("read_txn: {e}"))?;
+         -> Result<(), RebuildSourceError> {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
             let table = rtxn
-                .open_table(MEMORIES_TABLE)
-                .map_err(|e| format!("open memories: {e}"))?;
+                .open_table(RAW_MEMORIES_TABLE)
+                .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
             let mut vectors =
                 RebuildFrameReader::new(metadata, &rtxn, self.read_index_budget_bytes);
-            for entry in table.iter().map_err(|e| format!("memories iter: {e}"))? {
-                let (key_guard, row_guard) = entry.map_err(|e| format!("memories row: {e}"))?;
+            for entry in table
+                .iter()
+                .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
+            {
+                let (key_guard, row_guard) =
+                    entry.map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
                 let key = key_guard.value();
                 let authoritative = if claim {
                     claimed.insert(key)
@@ -200,7 +206,12 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 if !authoritative {
                     continue;
                 }
-                let row = row_guard.value();
+                let row = decode_memory_row(key, row_guard.value()).map_err(|source| {
+                    RebuildSourceError::StoredRow {
+                        store: metadata.path().to_owned(),
+                        source,
+                    }
+                })?;
                 // A tombstoned (inactive) or hard-forgotten memory must not
                 // re-enter the searchable graph. This is the durable live-row
                 // filter used by the metadata source.
@@ -232,11 +243,11 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
             }
             Ok(())
         };
-        crate::shard::rebuild::TenantStores::visit(&stores, &mut |_, metadata| {
-            scan(metadata, &mut claimed, &mut out, true)
-        })
-        .map_err(RebuildSourceError::Failed)?;
-        scan(&shard_store, &mut claimed, &mut out, false).map_err(RebuildSourceError::Failed)?;
+        stores.try_visit(
+            |_, metadata| scan(metadata, &mut claimed, &mut out, true),
+            RebuildSourceError::Failed,
+        )?;
+        scan(&shard_store, &mut claimed, &mut out, false)?;
         Ok(out)
     }
 }
@@ -1225,6 +1236,30 @@ mod tests {
 
     // ---- RedbRebuildSource ------------------------------------------------
 
+    #[test]
+    fn corrupt_memory_row_refuses_boot_vector_scan() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let path = brain_storage::ShardPaths::at(&root).metadata_db();
+        let metadata = Arc::new(MetadataDb::open(&path).unwrap());
+        let key = [0xab; 16];
+        let txn = metadata.write_txn().unwrap();
+        {
+            let mut table = txn.open_table(RAW_MEMORIES_TABLE).unwrap();
+            table.insert(key, &[0xff][..]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let source = RedbRebuildSource::<VECTOR_DIM>::new(test_resolver(&metadata), root);
+        let Err(RebuildSourceError::StoredRow { store, source }) = source.snapshot_vectors() else {
+            panic!("the boot scan must return a stored row error");
+        };
+        assert_eq!(store, path);
+        assert!(source.to_string().contains("memories"));
+        assert!(source.to_string().contains(&format!("{key:02x?}")));
+        assert!(std::error::Error::source(&source).is_some());
+    }
+
     /// The runtime rebuild source must enumerate the durable redb store, not
     /// the arena: a memory encoded in the current run has its vector in redb
     /// (written on the ENCODE ack path) but never in the arena (populated only
@@ -1268,9 +1303,6 @@ mod tests {
                 SessionId(1),
                 slot,
                 1,
-                // No contributing end user and no credential chain in a
-                // fixture row: a delegated write names no subject, and the
-                // lowest tier is the one a replay can never raise.
                 None,
                 brain_core::TrustTier::Asserted,
                 MemoryKind::Episodic,
@@ -2364,6 +2396,7 @@ mod tests {
         use brain_storage::wal::payload::{EncodePayload, WalPayload};
 
         let p = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: MemoryId::pack(1, slot, 1),
             request_id: [0u8; 16].into(),
             space_id: SpaceId::default(),

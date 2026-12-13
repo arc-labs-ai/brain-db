@@ -472,6 +472,7 @@ fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> Wal
     )
     .expect("the fixture key source holds the space-level payload key");
     let p = EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: MemoryId::pack(namespace.raw(), slot, 1),
         request_id: RequestId::from([byte; 16]),
         space_id: SpaceId::from([byte; 16]),

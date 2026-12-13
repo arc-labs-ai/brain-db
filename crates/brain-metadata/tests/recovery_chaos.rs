@@ -178,6 +178,7 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
     )
     .expect("the fixture key source holds the space-level payload key");
     EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: mid(slot, 1),
         request_id: rid(byte),
         space_id: aid(byte),

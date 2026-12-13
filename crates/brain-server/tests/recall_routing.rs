@@ -223,6 +223,7 @@ async fn start_active_space() -> (TempDir, Server, TcpStream) {
 
 async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

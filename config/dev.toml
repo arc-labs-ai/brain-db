@@ -107,19 +107,11 @@ kind = "openai"
 # place is refused at startup, naming both hosts: obtain a key from the new
 # host and set it in this table's key source.
 #
-# The vector space is measured from the endpoint's own rows, never declared,
-# and there is no `vector_space` key. The first boot embeds three frozen probe
-# inputs twice, records the rows and binds the arena to a name derived from
-# them; every later boot compares its endpoint's answer against those rows by
-# cosine. The same model on another kernel, at another batch shape or at
-# bfloat16 precision is the same space; another model's rows refuse the boot,
-# naming both spaces.
-#
-# A first boot needs one answered probe. A throttle or an upstream fault on a
-# first boot refuses to start, because an arena bound to a guess accepts
-# another model's vectors for the life of the data set; on a deployment that
-# has already bound a space the endpoint is accepted unverified and the first
-# write finds out.
+# At every boot the endpoint embeds three fixed inputs twice at full width.
+# The first boot records the measured rows and binds the arena to their
+# vector space. Later boots compare the measured rows to that binding.
+# A short-width request also checks that the statement embedding agrees
+# with the full-width prefix. An unavailable or inconsistent probe refuses boot.
 #
 # `dimensions` is the lane width the endpoint is asked to answer in, and it must
 # equal the width the build was compiled for: the arena slot, memory_vectors,

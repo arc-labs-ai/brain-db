@@ -558,3 +558,12 @@ This section verifies:
 - FORGET cascade with all-evidence-gone → relation tombstoned.
 - FORGET cascade with partial evidence → row rewrites with reduced list, `valid_to_unix_nanos` unchanged.
 - The cascade covers relations in the same pass as statements, and reports the tombstoned and evidence-dropped counts.
+
+## Exact-space relationship search records
+
+An accepted edge produces a search record for each cited source memory in the
+generation. Its indexed text contains the subject name, the relation's local
+name and the object name. The record is identified by the derivation edge ID
+and source memory and admits the source through the claim evidence checks in
+recall. FORGET withdraws the corresponding records with their source. The
+generation can replay the edge and its search records from the same derivation.

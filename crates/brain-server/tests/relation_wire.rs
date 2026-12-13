@@ -166,6 +166,7 @@ async fn start_in_space() -> Space {
         &mut client,
         99,
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "the quarterly planning notes were filed".into(),
             session_id: 0,
             txn_id: None,

@@ -50,7 +50,7 @@ pub use crate::ops::receipt_lookup::ReceiptLookupResponse;
 pub use crate::ops::relation::*;
 pub use crate::ops::session::*;
 pub use crate::ops::space::*;
-pub use crate::ops::space_state::SpaceStateResponse;
+pub use crate::ops::space_state::{SpaceStateResponse, SpaceStatusResponse};
 pub use crate::ops::statement::*;
 pub use crate::ops::subscribe::*;
 pub use crate::ops::txn::*;
@@ -166,6 +166,7 @@ pub enum ResponseBody {
     SpaceList(SpaceListResponse),
     ReceiptLookup(ReceiptLookupResponse),
     SpaceState(SpaceStateResponse),
+    SpaceStatus(SpaceStatusResponse),
     SpaceDelete(SpaceDeleteResponse),
     SessionCreate(SessionCreateResponse),
     SessionList(SessionListResponse),
@@ -258,6 +259,7 @@ impl ResponseBody {
             Self::SpaceList(_) => Opcode::SpaceListResp,
             Self::ReceiptLookup(_) => Opcode::ReceiptLookupResp,
             Self::SpaceState(_) => Opcode::SpaceStateResp,
+            Self::SpaceStatus(_) => Opcode::SpaceStatusResp,
             Self::SpaceDelete(_) => Opcode::SpaceDeleteResp,
             Self::SessionCreate(_) => Opcode::SessionCreateResp,
             Self::SessionList(_) => Opcode::SessionListResp,
@@ -374,6 +376,7 @@ impl ResponseBody {
             Self::SpaceList(r) => write_cbor(r, buffer),
             Self::ReceiptLookup(r) => write_cbor(r, buffer),
             Self::SpaceState(r) => write_cbor(r, buffer),
+            Self::SpaceStatus(r) => write_cbor(r, buffer),
             Self::SpaceDelete(r) => write_cbor(r, buffer),
             Self::SessionCreate(r) => write_cbor(r, buffer),
             Self::SessionList(r) => write_cbor(r, buffer),
@@ -470,6 +473,7 @@ impl ResponseBody {
             Opcode::SpaceListResp => Self::SpaceList(from_cbor_bytes(bytes)?),
             Opcode::ReceiptLookupResp => Self::ReceiptLookup(from_cbor_bytes(bytes)?),
             Opcode::SpaceStateResp => Self::SpaceState(from_cbor_bytes(bytes)?),
+            Opcode::SpaceStatusResp => Self::SpaceStatus(from_cbor_bytes(bytes)?),
             Opcode::SpaceDeleteResp => Self::SpaceDelete(from_cbor_bytes(bytes)?),
             Opcode::SessionCreateResp => Self::SessionCreate(from_cbor_bytes(bytes)?),
             Opcode::SessionListResp => Self::SessionList(from_cbor_bytes(bytes)?),
@@ -590,6 +594,8 @@ mod tests {
             claims_next_cursor: Vec::new(),
             evidence_complete: true,
             memories: vec![MemoryResult {
+                speaker: None,
+                exchange: Vec::new(),
                 matched_statements: vec![crate::MatchedStatement {
                     text: "Alice visited the museum".into(),
                     subject: "Alice".into(),
@@ -656,6 +662,8 @@ mod tests {
             cumulative_count: 0,
             estimated_remaining: Some(0),
             trace: Some(Box::new(RecallTrace {
+                occurrence: Default::default(),
+                diagnostics: Default::default(),
                 retrievers: vec![
                     RecallTraceRetriever {
                         name: crate::shared::enums::RetrieverNameWire::Semantic,
@@ -711,7 +719,7 @@ mod tests {
                 fusion: None,
                 space_reads: Vec::new(),
                 assembly: RecallTraceAssembly {
-                    graph_only_demoted: vec![sample_memory_id()],
+                    graph_only: vec![sample_memory_id()],
                     statement_sourced: vec![RecallTraceStatementSource {
                         memory_id: sample_memory_id(),
                         statement_id: [0x5A; 16],
@@ -839,6 +847,7 @@ mod tests {
             stage_kind: None,
             stage_outcome: None,
             stage_payload: None,
+            journal: None,
         }));
     }
 
@@ -846,7 +855,10 @@ mod tests {
     fn unsubscribe_response_round_trips() {
         round_trip(ResponseBody::Unsubscribe(UnsubscribeResponse {
             target_stream_id: 7,
-            final_lsn: 9999,
+            final_cursor: Some(SubscriptionCursor {
+                generation: [1; 16],
+                position: 9999,
+            }),
         }));
     }
 
@@ -1093,6 +1105,7 @@ mod tests {
                 stage_kind: None,
                 stage_outcome: None,
                 stage_payload: None,
+                journal: None,
             })
             .is_final(),
             None

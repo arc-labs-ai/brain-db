@@ -1088,7 +1088,9 @@ impl SpacePhaseReport {
                     "exact-space derivation pending listing failed",
                 );
             }
-            SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
+            SpaceDerivationPortError::Refused(_)
+            | SpaceDerivationPortError::Unavailable(_)
+            | SpaceDerivationPortError::MissingContributor { .. } => {
                 warn!(
                     target: "brain_workers::extractor",
                     %error,
@@ -1114,6 +1116,7 @@ enum SpaceVerdict {
     Deferred,
     /// Stays queued until its transient-failure backoff elapses.
     BackingOff,
+    Fault(SpaceDerivationPortError),
 }
 
 /// Drain up to `budget` queued memories, alternating priority between
@@ -1242,7 +1245,8 @@ async fn run_space_phase(
                         );
                     }
                     error @ (SpaceDerivationPortError::Refused(_)
-                    | SpaceDerivationPortError::Unavailable(_)) => {
+                    | SpaceDerivationPortError::Unavailable(_)
+                    | SpaceDerivationPortError::MissingContributor { .. }) => {
                         let delay_ms = worker.space_backoff.lock().fault(target, now());
                         if delay_ms == FAULT_BACKOFF_BASE_MS {
                             warn!(
@@ -1382,6 +1386,9 @@ async fn drain_space(
                 if used == remaining {
                     break;
                 }
+                input
+                    .require_contributor()
+                    .map_err(|error| SpaceDrainFailure { used, error })?;
                 let id = input.memory_id();
                 match retries.admit(target, id) {
                     Some(SpaceRetry::PendingAbandonment { reason, .. }) => {
@@ -1421,6 +1428,7 @@ async fn drain_space(
         };
         for (input, verdict) in extract.into_iter().zip(verdicts) {
             match verdict {
+                SpaceVerdict::Fault(error) => return Err(SpaceDrainFailure { used, error }),
                 SpaceVerdict::Deferred => report.deferred += 1,
                 SpaceVerdict::BackingOff => report.backing_off += 1,
                 SpaceVerdict::Settle {
@@ -1429,8 +1437,10 @@ async fn drain_space(
                 } => {
                     report.dropped_items = report.dropped_items.saturating_add(dropped);
                     if let brain_metadata::DerivationSettlement::Graph(graph) = &mut settlement {
-                        let resolved =
-                            resolve_planned_entities(port, target, input.subject(), graph).await;
+                        let subject = input
+                            .require_contributor()
+                            .map_err(|error| SpaceDrainFailure { used, error })?;
+                        let resolved = resolve_planned_entities(port, target, subject, graph).await;
                         if let Err(error) = resolved {
                             note_unresolved(target, input.memory_id(), &error);
                         }
@@ -1465,7 +1475,8 @@ fn note_unresolved(
         }
         SpaceDerivationPortError::Refused(_)
         | SpaceDerivationPortError::Unavailable(_)
-        | SpaceDerivationPortError::NoCredential(_) => {
+        | SpaceDerivationPortError::NoCredential(_)
+        | SpaceDerivationPortError::MissingContributor { .. } => {
             warn!(
                 target: "brain_workers::extractor",
                 namespace = target.namespace().raw(),
@@ -1545,6 +1556,7 @@ async fn derive_space_chunk(
     let mems: Vec<CoreMemory> = live
         .iter()
         .map(|input| CoreMemory {
+            speaker: input.speaker().map(str::to_owned),
             id: input.memory_id(),
             space: target.space(),
             session_id: input.session_id(),
@@ -1673,7 +1685,10 @@ fn space_verdict(
             dropped: 0,
         };
     }
-    let planned = plan_space_graph(input, &outcome.items, vocabulary);
+    let planned = match plan_space_graph(input, &outcome.items, vocabulary) {
+        Ok(planned) => planned,
+        Err(error) => return SpaceVerdict::Fault(error),
+    };
     SpaceVerdict::Settle {
         dropped: planned.dropped(),
         settlement: brain_metadata::DerivationSettlement::Graph(planned.into_graph()),
@@ -1740,8 +1755,7 @@ type SpaceSettle<'a> = (
 );
 
 /// Commit up to [`MAX_DERIVATIONS_PER_RECORD`] settlements of
-/// one space as one batch, and fan each committed memory's statements out to
-/// the space's lexical index.
+/// one space as one batch.
 ///
 /// - A refused graph is replaced by an abandonment carrying the refusal, and
 ///   the abandonments go to the owner as a follow-up batch.
@@ -1842,7 +1856,7 @@ async fn commit_space_batch(
 }
 
 /// Record one committed memory: its retry and classifier state are cleared,
-/// its statements reach the lexical index and its stage is announced.
+/// and its extraction outcome is announced.
 async fn settle_committed(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -1864,18 +1878,6 @@ async fn settle_committed(
     let counts = committed.counts();
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
-    for document in committed.into_documents() {
-        ctx.ops
-            .lexical
-            .publish(
-                brain_ops::index::text_indexer::LexicalChange::StatementIndexed {
-                    namespace: target.namespace(),
-                    document,
-                },
-                None,
-            )
-            .await;
-    }
     let (status, reason) = match abandoning {
         Some(reason) => {
             report.abandoned += 1;
@@ -2980,6 +2982,7 @@ fn build_extraction_core_memories(
                 .map(|f| (f.created_ns, f.occurred, f.space, f.session_id, f.kind))
                 .unwrap_or((0, None, SpaceId::NIL, SessionId(0), MemoryKind::Episodic));
             CoreMemory {
+                speaker: None,
                 id: *mid,
                 space,
                 session_id,
@@ -5814,7 +5817,10 @@ fn run_apply_body(
     // without a mention edge).
     for item in &normalized_items {
         match item {
-            ExtractedItem::EntityMention(_) => {}
+            ExtractedItem::EntityMention(_)
+            | ExtractedItem::RoleClaim(_)
+            | ExtractedItem::Occurrence { .. }
+            | ExtractedItem::AnsweredQuestion { .. } => {}
             ExtractedItem::StatementMention(sm) if sm.subject_is_memory => {
                 // Memory-subject temporal mention (the temporal extractor's
                 // resolved date). We DO NOT materialize it as a statement. The
@@ -10428,6 +10434,7 @@ mod tests {
 
     fn make_mem(id_seq: u64, text: &str) -> CoreMemory {
         CoreMemory {
+            speaker: None,
             id: TestMemoryId::pack(0, id_seq, 0),
             space: TestSpaceId::new(),
             session_id: TestSessionId(0),
@@ -12268,6 +12275,7 @@ mod tests {
         // --- Stage 1: the real pattern tier on the real sentence. -----------
         let registry = ExtractorRegistry::new();
         let memory = Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 1),
             space: SpaceId::new(),
             session_id: SessionId(0),
@@ -12499,6 +12507,7 @@ mod tests {
         // The real pattern tier resolves the date off the real sentence.
         let registry = ExtractorRegistry::new();
         let memory = Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 1),
             space: SpaceId::new(),
             session_id: SessionId(0),

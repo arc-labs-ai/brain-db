@@ -18,6 +18,9 @@ use redb::{
 use zeroize::Zeroize;
 
 use crate::space_entity_vectors::{SpaceEntityVectorsCorruption, SpaceEntityVectorsError};
+use crate::space_settlement::{
+    apply_transition, Obligation, ProgressChange, Stage, Transition, WriteKey,
+};
 use crate::statement::{render_embed_text, StatementEligibility};
 use crate::tables::entity_mention::EntityKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -37,6 +40,17 @@ pub const STATEMENT_VECTOR_PLACEMENTS: TableDefinition<PlacementKey, ()> =
     TableDefinition::new("__space_statement_vector_placements");
 pub const STATEMENT_VECTOR_META: TableDefinition<&str, u64> =
     TableDefinition::new("__space_statement_vector_meta");
+
+type VectorToken = ([u8; 16], u64);
+type VectorRoot = (VectorToken, u64, u32);
+const SETTLEMENT_ROOTS: TableDefinition<VectorRoot, ()> =
+    TableDefinition::new("__space_statement_vector_roots");
+const RUNNING: TableDefinition<VectorToken, ()> =
+    TableDefinition::new("__space_statement_vector_running");
+const AWAITING_VISIBILITY: TableDefinition<[u8; 16], u64> =
+    TableDefinition::new("__space_statement_vector_awaiting_visibility");
+const TRANSITION_SEQUENCE: TableDefinition<u64, u32> =
+    TableDefinition::new("__space_statement_vector_transition_sequence");
 
 const NEXT_TOKEN: &str = "next_token";
 const REVISION: &str = "revision";
@@ -133,6 +147,8 @@ pub fn materialize_space_statement_vector_tables(txn: &WriteTransaction) -> Resu
     txn.open_table(STATEMENT_VECTOR_POINTERS)?;
     txn.open_table(STATEMENT_VECTOR_PLACEMENTS)?;
     txn.open_table(STATEMENT_VECTOR_META)?;
+    txn.open_table(AWAITING_VISIBILITY)?;
+    txn.open_table(RUNNING)?;
     Ok(())
 }
 
@@ -142,6 +158,12 @@ pub fn statement_embed_enqueue(
     enqueued_at: u64,
 ) -> Result<u64, SpaceEntityVectorsError> {
     let token = increment_meta(txn, NEXT_TOKEN)?;
+    if let Some(previous) = statement_embed_token(txn, id)? {
+        replace_obligation(txn, id, previous, token)?;
+    }
+    if let Some(previous) = take_visibility(txn, id)? {
+        replace_obligation(txn, id, previous, token)?;
+    }
     let mut row = [0; 16];
     row[..8].copy_from_slice(&token.to_be_bytes());
     row[8..].copy_from_slice(&enqueued_at.to_be_bytes());
@@ -177,7 +199,207 @@ pub fn statement_embed_dequeue(
 }
 
 pub fn statement_embed_queue_len(txn: &ReadTransaction) -> Result<u64, SpaceEntityVectorsError> {
-    Ok(txn.open_table(STATEMENT_EMBED_QUEUE)?.len()?)
+    let queued = txn.open_table(STATEMENT_EMBED_QUEUE)?.len()?;
+    let publishing = txn.open_table(AWAITING_VISIBILITY)?.len()?;
+    queued.checked_add(publishing).ok_or_else(|| {
+        StorageError::Corrupted("statement vector work count overflow".into()).into()
+    })
+}
+
+pub fn associate_write(
+    txn: &WriteTransaction,
+    root: WriteKey,
+    entry: Obligation,
+) -> Result<bool, SpaceEntityVectorsError> {
+    let key = (entry.item(), entry.token());
+    txn.open_table(SETTLEMENT_ROOTS)?
+        .insert((key, root.lsn(), root.member()), ())?;
+    Ok(txn.open_table(RUNNING)?.get(key)?.is_some())
+}
+
+pub fn start_associated_write(
+    txn: &WriteTransaction,
+    root: WriteKey,
+    entry: Obligation,
+) -> Result<(), SpaceEntityVectorsError> {
+    transition(txn, root, ProgressChange::Start(entry))
+}
+
+fn roots(
+    txn: &WriteTransaction,
+    key: VectorToken,
+) -> Result<Vec<WriteKey>, SpaceEntityVectorsError> {
+    let mut roots = Vec::new();
+    let associated = txn.open_table(SETTLEMENT_ROOTS)?;
+    for row in associated.range((key, 0, 0)..=(key, u64::MAX, u32::MAX))? {
+        let (root, _) = row?;
+        let (_, lsn, member) = root.value();
+        roots.push(WriteKey::new(lsn, member));
+    }
+    Ok(roots)
+}
+
+fn transition(
+    txn: &WriteTransaction,
+    root: WriteKey,
+    change: ProgressChange,
+) -> Result<(), SpaceEntityVectorsError> {
+    let mut sequences = txn.open_table(TRANSITION_SEQUENCE)?;
+    let next = sequences.get(root.lsn())?.map_or(0, |row| row.value());
+    if next >= 1 << 30 {
+        return Err(StorageError::Corrupted(
+            "statement vector transition sequence exhausted".into(),
+        )
+        .into());
+    }
+    // Vector maintenance owns the top quarter of member IDs at the root LSN.
+    let operation = WriteKey::new(root.lsn(), u32::MAX - next);
+    apply_transition(txn, Transition::new(operation, root, change))
+        .map_err(|error| StorageError::Corrupted(error.to_string()))?;
+    sequences.insert(root.lsn(), next + 1)?;
+    Ok(())
+}
+
+fn obligation(key: VectorToken) -> Obligation {
+    Obligation::new(Stage::StatementVectors, key.0, key.1)
+}
+
+fn clear_roots(
+    txn: &WriteTransaction,
+    key: VectorToken,
+    roots: &[WriteKey],
+) -> Result<(), SpaceEntityVectorsError> {
+    let mut associated = txn.open_table(SETTLEMENT_ROOTS)?;
+    for root in roots {
+        associated.remove((key, root.lsn(), root.member()))?;
+    }
+    txn.open_table(RUNNING)?.remove(key)?;
+    Ok(())
+}
+
+fn replace_obligation(
+    txn: &WriteTransaction,
+    id: StatementId,
+    previous: u64,
+    replacement: u64,
+) -> Result<(), SpaceEntityVectorsError> {
+    let previous = (id.to_bytes(), previous);
+    let replacement = (id.to_bytes(), replacement);
+    let roots = roots(txn, previous)?;
+    for &root in &roots {
+        transition(
+            txn,
+            root,
+            ProgressChange::Replace {
+                obligation: obligation(previous),
+                replacement: obligation(replacement),
+            },
+        )?;
+    }
+    clear_roots(txn, previous, &roots)?;
+    let mut associated = txn.open_table(SETTLEMENT_ROOTS)?;
+    for root in roots {
+        associated.insert((replacement, root.lsn(), root.member()), ())?;
+    }
+    Ok(())
+}
+
+fn start(
+    txn: &WriteTransaction,
+    key: VectorToken,
+    roots: &[WriteKey],
+    retry: bool,
+) -> Result<(), SpaceEntityVectorsError> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let was_running = txn.open_table(RUNNING)?.get(key)?.is_some();
+    if was_running && !retry {
+        return Ok(());
+    }
+    for &root in roots {
+        if was_running {
+            transition(txn, root, ProgressChange::Retry(obligation(key)))?;
+        }
+        transition(txn, root, ProgressChange::Start(obligation(key)))?;
+    }
+    txn.open_table(RUNNING)?.insert(key, ())?;
+    Ok(())
+}
+
+pub fn finish_obligation(
+    txn: &WriteTransaction,
+    id: StatementId,
+    token: u64,
+    count: u64,
+) -> Result<(), SpaceEntityVectorsError> {
+    let key = (id.to_bytes(), token);
+    let roots = roots(txn, key)?;
+    start(txn, key, &roots, false)?;
+    for &root in &roots {
+        transition(
+            txn,
+            root,
+            ProgressChange::Complete {
+                obligation: obligation(key),
+                count,
+                successors: Vec::new(),
+            },
+        )?;
+    }
+    clear_roots(txn, key, &roots)
+}
+
+pub fn record_stored(
+    txn: &WriteTransaction,
+    id: StatementId,
+    token: u64,
+) -> Result<(), SpaceEntityVectorsError> {
+    let key = (id.to_bytes(), token);
+    let roots = roots(txn, key)?;
+    if !roots.is_empty() {
+        start(txn, key, &roots, false)?;
+        txn.open_table(AWAITING_VISIBILITY)?.insert(key.0, token)?;
+    }
+    Ok(())
+}
+
+fn take_visibility(
+    txn: &WriteTransaction,
+    id: StatementId,
+) -> Result<Option<u64>, SpaceEntityVectorsError> {
+    Ok(txn
+        .open_table(AWAITING_VISIBILITY)?
+        .remove(id.to_bytes())?
+        .map(|row| row.value()))
+}
+
+pub fn pending_visibility(
+    txn: &ReadTransaction,
+    id: StatementId,
+    token: u64,
+) -> Result<Option<u64>, SpaceEntityVectorsError> {
+    Ok(txn
+        .open_table(AWAITING_VISIBILITY)?
+        .get(id.to_bytes())?
+        .map(|row| row.value())
+        .filter(|pending| *pending == token))
+}
+
+pub fn acknowledge_visibility(
+    txn: &WriteTransaction,
+    id: StatementId,
+    token: u64,
+) -> Result<(), SpaceEntityVectorsError> {
+    let pending = txn
+        .open_table(AWAITING_VISIBILITY)?
+        .get(id.to_bytes())?
+        .map(|row| row.value());
+    if pending == Some(token) {
+        finish_obligation(txn, id, token, 1)?;
+        take_visibility(txn, id)?;
+    }
+    Ok(())
 }
 
 pub fn statement_vector_pointer_drop(
@@ -247,6 +469,57 @@ pub fn statement_vector_count(txn: &ReadTransaction) -> Result<u64, SpaceEntityV
 pub enum StatementEmbedCandidate {
     Embed(StatementEmbedRequest),
     Withdrawn { id: StatementId, token: u64 },
+}
+
+impl StatementEmbedCandidate {
+    pub fn has_pending_visibility(txn: &ReadTransaction) -> Result<bool, SpaceEntityVectorsError> {
+        Ok(!txn.open_table(AWAITING_VISIBILITY)?.is_empty()?)
+    }
+
+    /// Requeues a page of interrupted provider claims before publishing the generation.
+    pub fn recover_claims(
+        txn: &WriteTransaction,
+        after: Option<([u8; 16], u64)>,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Option<([u8; 16], u64)>, SpaceEntityVectorsError> {
+        let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        let page = txn
+            .open_table(RUNNING)?
+            .range((lower, std::ops::Bound::Unbounded))?
+            .take(limit.get())
+            .map(|row| row.map(|(key, _)| key.value()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for &key in &page {
+            let id = StatementId::from_bytes(key.0);
+            if statement_embed_token(txn, id)? == Some(key.1) {
+                for root in roots(txn, key)? {
+                    transition(txn, root, ProgressChange::Retry(obligation(key)))?;
+                }
+                txn.open_table(RUNNING)?.remove(key)?;
+            }
+        }
+        Ok(page.last().copied())
+    }
+
+    pub fn claim_batch(
+        txn: WriteTransaction,
+        candidates: Vec<Self>,
+    ) -> Result<Vec<Self>, SpaceEntityVectorsError> {
+        let mut claimed = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let (id, token) = match &candidate {
+                Self::Embed(request) => (request.id(), request.token()),
+                Self::Withdrawn { id, token } => (*id, *token),
+            };
+            if statement_embed_token(&txn, id)? == Some(token) {
+                let key = (id.to_bytes(), token);
+                start(&txn, key, &roots(&txn, key)?, true)?;
+                claimed.push(candidate);
+            }
+        }
+        txn.commit()?;
+        Ok(claimed)
+    }
 }
 
 pub struct StatementEmbedRequest {
@@ -434,7 +707,13 @@ impl StatementIndexMaintainer for StatementVectorMaintainer {
             }
             Some(after) if StatementEligibility::for_embedding(after, scope).is_some() => {}
             _ => {
-                statement_embed_dequeue(txn, id).map_err(storage)?;
+                if let Some(token) = statement_embed_token(txn, id).map_err(storage)? {
+                    statement_embed_dequeue(txn, id).map_err(storage)?;
+                    finish_obligation(txn, id, token, 0).map_err(storage)?;
+                }
+                if let Some(token) = take_visibility(txn, id).map_err(storage)? {
+                    finish_obligation(txn, id, token, 0).map_err(storage)?;
+                }
                 statement_vector_pointer_drop(txn, scope, id).map_err(storage)?;
             }
         }

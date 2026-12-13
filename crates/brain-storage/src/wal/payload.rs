@@ -73,6 +73,8 @@ pub type EmbeddingModelFp = [u8; 16];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodePayload {
+    /// Sealed ENCODE author. Empty when the writer supplied no speaker.
+    pub sealed_speaker: Vec<u8>,
     pub memory_id: MemoryId,
     pub request_id: RequestId,
     pub space_id: SpaceId,
@@ -1335,6 +1337,7 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     put_option_array16(out, p.subject);
     out.push(p.tier);
     put_option_array32(out, p.content_hash);
+    put_sealed(out, &p.sealed_speaker);
 }
 
 fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadError> {
@@ -1343,7 +1346,7 @@ fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadErr
     }
     // Fixed fields include every length prefix and option tag.
     const ROW: usize = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16;
-    const SEALED: usize = 4 + 4 + 4 + 2 + 2;
+    const SEALED: usize = 4 + 4 + 4 + 2 + 2 + 4;
     const REQUEST_AND_METADATA: usize = 32 + 4 + 1 + 1 + 8 + 1 + 1 + 1;
     const EDGE_FIXED_BYTES: usize = 2 * NodeRef::BYTES + 4 + 1;
     let edge_bytes: usize = body
@@ -1361,6 +1364,7 @@ fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadErr
         + edge_bytes
         + optional_bytes)
         .saturating_add(body.sealed_text.len())
+        .saturating_add(body.sealed_speaker.len())
         .saturating_add(body.sealed_vector.len())
         .saturating_add(body.response_payload.len());
     check_space_encode_size(len)?;
@@ -1459,7 +1463,9 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         return Err(WalPayloadError::BadTrustTier(tier));
     }
     let content_hash = read_option_array32(r)?;
+    let sealed_speaker = read_sealed(r)?;
     Ok(EncodePayload {
+        sealed_speaker,
         memory_id,
         request_id,
         space_id,
@@ -1944,6 +1950,7 @@ mod tests {
     fn all_variants() -> Vec<WalPayload> {
         vec![
             WalPayload::Encode(EncodePayload {
+                sealed_speaker: Vec::new(),
                 memory_id: mid(7),
                 request_id: rid(1),
                 space_id: aid(2),
@@ -2254,6 +2261,7 @@ mod tests {
     fn empty_vector_round_trips() {
         // Encode with vector=[] is the "exclude vector" path.
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2287,6 +2295,7 @@ mod tests {
         // detect a same-id-different-params conflict.
         let hash: [u8; 32] = std::array::from_fn(|i| i as u8);
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2322,6 +2331,7 @@ mod tests {
         // to a retried client.
         let body: Vec<u8> = (0..256u16).map(|i| (i & 0xFF) as u8).collect();
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2354,6 +2364,7 @@ mod tests {
     #[test]
     fn truncated_encode_payload_is_rejected() {
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2558,6 +2569,7 @@ mod tests {
             })
             .collect();
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: rid(1),
             space_id: aid(1),
@@ -2590,6 +2602,7 @@ mod tests {
     #[test]
     fn sealed_text_bytes_are_not_interpreted_as_utf8() {
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2712,6 +2725,7 @@ mod tests {
             ),
         ) {
             let p = WalPayload::Encode(EncodePayload {
+                sealed_speaker: Vec::new(),
                 memory_id: mid(1),
                 request_id: rid(0),
                 space_id: aid(0),
@@ -3001,6 +3015,7 @@ mod tests {
     /// any bytes serve — what matters is that they survive the round trip.
     fn encode_payload_fixture() -> EncodePayload {
         EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: MemoryId::pack(1, 1, 1),
             request_id: RequestId::from([1u8; 16]),
             space_id: SpaceId::from([2u8; 16]),
@@ -3154,6 +3169,7 @@ mod tests {
         let (identity, mut body) = space_encode_fixture();
         body.deduplicate = true;
         body.content_hash = Some([0xAB; 32]);
+        body.sealed_speaker = vec![0xAA; 64];
         body.subject = Some([0xCD; 16]);
         body.occurred_at_unix_nanos = Some(42);
         body.created_at_unix_nanos = 43;
@@ -3398,6 +3414,7 @@ mod tests {
         let sealed_text = (0..200u16).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
         let sealed_vector = (0..4112u16).map(|i| (i % 253) as u8).collect::<Vec<u8>>();
         let p = WalPayload::Encode(EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: MemoryId::pack(3, 9, 2),
             request_id: RequestId::from([7u8; 16]),
             space_id: SpaceId::from([8u8; 16]),

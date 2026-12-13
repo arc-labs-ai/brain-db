@@ -42,6 +42,7 @@ fn build_memory(size_bytes: usize) -> Memory {
     }
     text.truncate(size_bytes);
     Memory {
+        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),

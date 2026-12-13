@@ -336,6 +336,7 @@ impl Conn {
 
 fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

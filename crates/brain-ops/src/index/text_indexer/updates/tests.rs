@@ -25,6 +25,7 @@ fn memory() -> MemoryId {
 
 fn upsert_phase() -> Phase {
     Phase::UpsertMemory {
+        speaker: None,
         id: memory(),
         text: "ticket ACME-1247".into(),
         vector: Box::new([0.0; VECTOR_DIM]),
@@ -50,6 +51,7 @@ fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
             id: memory(),
             space: space(),
             text: "ticket ACME-1247".into(),
+            speaker: None,
             questions: Vec::new(),
             kind: MemoryKind::Semantic,
             created_at_unix_ms: 4_000,

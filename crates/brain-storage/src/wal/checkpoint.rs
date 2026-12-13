@@ -174,6 +174,7 @@ mod tests {
     fn encode_record(slot: u64) -> WalRecord {
         let memory_id = MemoryId::pack(FIXTURE_NAMESPACE, slot, 1);
         let p = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: RequestId::from([0u8; 16]),
             space_id: SpaceId::from([0u8; 16]),

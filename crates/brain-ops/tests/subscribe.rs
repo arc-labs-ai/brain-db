@@ -117,7 +117,7 @@ fn sub_req(filter: SubscriptionFilter) -> SubscribeRequest {
     SubscribeRequest {
         filter,
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 100,
         act_as: None,
     }
@@ -808,6 +808,7 @@ mod wal_record_projection {
     fn encode_with_edges_emits_encoded_plus_one_edge_added_per_edge() {
         let sealed = sealed_for(mid(1));
         let p = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(1),
             request_id: RequestId::default(),
             space_id: SpaceId::default(),
@@ -896,6 +897,7 @@ mod wal_record_projection {
     fn a_replayed_encoded_event_carries_no_text_because_the_record_holds_ciphertext() {
         let sealed = sealed_for(mid(9));
         let p = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: mid(9),
             request_id: RequestId::default(),
             space_id: SpaceId::default(),

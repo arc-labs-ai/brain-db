@@ -36,6 +36,7 @@ fn subject_consolidation(
         WriteId::from_request(request, space),
         space,
         Phase::UpsertMemory {
+            speaker: None,
             id: memory,
             text: "a summary of both memories".into(),
             vector: Box::new([0.5; brain_core::VECTOR_DIM]),

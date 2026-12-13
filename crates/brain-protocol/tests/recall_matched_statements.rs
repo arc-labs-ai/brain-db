@@ -8,6 +8,7 @@ use ciborium::Value;
 
 fn hit(memory_id: u128) -> MemoryResult {
     MemoryResult {
+        speaker: None,
         memory_id,
         text: "Ana likes coffee.".into(),
         similarity_score: 0.5,
@@ -21,6 +22,7 @@ fn hit(memory_id: u128) -> MemoryResult {
         edges: None,
         contributing_retrievers: vec![RetrieverNameWire::Lexical],
         matched_statements: Vec::new(),
+        exchange: Vec::new(),
         fused_score: 0.0,
         rerank_score: None,
         salience_initial: 0.5,

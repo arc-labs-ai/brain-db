@@ -64,8 +64,8 @@ pub struct RequestCaller {
     /// `act_as.subject` inside the effective `(namespace, space)`.
     ///
     /// `None` on a first-party caller, which is its own subject, and on a
-    /// delegated caller whose selector named no end user — still legitimate,
-    /// and it simply has nothing per-subject to erase. The connection layer
+    /// delegated caller whose selector names no end user. ENCODE requires
+    /// a delegated caller to name its contributor. The connection layer
     /// is the only writer: a subject is a data-partitioning claim, so it
     /// widens no capability and nothing downstream may invent one.
     pub delegated_subject: Option<brain_core::SubjectId>,
@@ -154,11 +154,7 @@ impl RequestCaller {
     /// `subject`. Called by the connection layer when it materializes the
     /// effective caller.
     ///
-    /// `None` is a delegated request that named no end user: it writes, and
-    /// it has nothing per-subject to erase. The two are set together because
-    /// a delegation and the end user it is for are one fact about the
-    /// request, and a caller marked delegated without its subject files every
-    /// end user's rows under one identity.
+    /// `None` represents a selector that names no end user.
     #[must_use]
     pub fn delegated(mut self, subject: Option<brain_core::SubjectId>) -> Self {
         self.delegated = true;
@@ -698,7 +694,8 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
         RequestBody::MemoryFeedback(_) => (perm_bits::ENCODE, "MEMORY_FEEDBACK"),
 
         // Streaming reads.
-        RequestBody::Subscribe(_) | RequestBody::Unsubscribe(_) | RequestBody::CancelStream(_) => {
+        RequestBody::Subscribe(_) => (perm_bits::RECALL, "SUBSCRIBE"),
+        RequestBody::Unsubscribe(_) | RequestBody::CancelStream(_) => {
             (perm_bits::RECALL, "SUBSCRIBE")
         }
 
@@ -793,6 +790,7 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
         | RequestBody::SessionList(_)
         | RequestBody::SpaceState(_)
         | RequestBody::ReceiptLookup(_) => (perm_bits::RECALL, "REGISTRY_LIST"),
+        RequestBody::SpaceStatus(_) => (perm_bits::RECALL, "SPACE_STATUS"),
         RequestBody::SpaceDelete(_) | RequestBody::SessionDelete(_) => {
             (perm_bits::FORGET, "REGISTRY_DELETE")
         }
@@ -1086,6 +1084,7 @@ mod tests {
 
     fn encode_req() -> RequestBody {
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "hi".into(),
             session_id: 0,
             txn_id: None,
@@ -1248,9 +1247,7 @@ mod tests {
         assert_eq!(caller.mention_subject(), Some(subject));
     }
 
-    /// A delegated write that names no end user still writes; it simply has
-    /// nothing per-subject to erase, and the entity half of its extraction is
-    /// refused downstream rather than filed under the delegating credential.
+    /// A delegated selector without an end user has no contributor.
     #[test]
     fn a_delegated_caller_naming_no_subject_names_none() {
         assert_eq!(full_caller().delegated(None).mention_subject(), None);

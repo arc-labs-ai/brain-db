@@ -337,6 +337,7 @@ fn seal_memory(
         .map_err(unavailable)?;
     let digest = memory_digest(request_id, bare.sources(), &summary.text);
     let phase = Phase::UpsertMemory {
+        speaker: None,
         id: memory_id,
         text: summary.text,
         vector: summary.vector,

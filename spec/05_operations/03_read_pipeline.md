@@ -23,7 +23,7 @@ Brain runs a single pipeline on every request:
 
 ```
 RECALL → validate → embed cue → lexical + ANN retrieval
-       → memory-to-memory graph expansion when `include_graph` is set
+       → one-hop graph scoring over the fused order
          (seeded from top direct hits)
        → claim lookup when `resolved_cell` declares a cell
        → overlay the transaction's buffered writes when `txn_id` is set
@@ -34,16 +34,19 @@ RECALL → validate → embed cue → lexical + ANN retrieval
        → wire response
 ```
 
-Exact-space RECALL runs lexical and ANN lanes by default. The memory-to-memory
-edge graph lane runs only when `include_graph` is true. Claim lookup uses the
-caller-declared `resolved_cell`. Subject statement ranking may use known names
-detected in cue text. A request using `scope = Namespace` is refused: exact-space
-RECALL is pinned to one `(namespace, space, generation)` snapshot.
+Exact-space RECALL runs lexical, ANN, and one-hop memory graph retrieval by
+default. Claim lookup uses the caller-declared `resolved_cell`. Subject
+statement ranking may use known names detected in cue text. Exact-space
+RECALL is pinned to one `(namespace, space, generation)` snapshot and refuses
+namespace scope.
 
-Graph-reached memories that no direct lane found rank after direct hits; their
-ids appear in `trace.assembly.graph_only_demoted`. Claim results are returned in
-`claims`, not as a retriever lane. RRF uses the exact-space plan's fixed k=30.
-The default request runs lexical and ANN lanes only.
+The graph walk starts from up to three highest-ranked fused candidates before
+weighting. Live, visible peers receive half their strongest linked seed's fused
+score. A peer found by a direct lane adds that contribution to its existing
+score. Graph-only peers use the same weighting and diversity pipeline and
+appear in `trace.assembly.graph_only`. The index walk processes at most 200
+entries per seed and obeys the query's edge-entry and fusion candidate ceilings.
+Claim lookup results through `resolved_cell` are returned in `claims`.
 
 **The rerank is a load gate, not a request flag.** There is no rerank field on
 `RecallRequest`, so there is nothing for a caller to opt into and no
@@ -125,7 +128,7 @@ every dropped ID in fused order, tagged with its item kind. Fusion reports
 every fused ID in that same order with its RRF score and raw contributing
 lane scores. Both lists are bounded by the admitted candidate ceilings.
 Rerank is explicitly unapplied with zero candidates, zero latency and empty
-orders. With tracing disabled the response omits the trace.
+orders. The trace's `occurrence` object reports seed records read, admissions, visits including rejected entries, and the cap reached, if any. With tracing disabled the response omits the trace.
 
 ### Exact-space resident RECALL
 
@@ -320,12 +323,25 @@ lookup uses only the caller-declared `resolved_cell`.
 
 #### include_text
 
-Whether to return the memory text in the response. Default false. When unset,
-`MemoryResult.text` is the empty string.
+Controls the text fields of the hit and every exchange member. When false,
+those fields are empty strings.
 
-If true, Brain fetches text from the metadata store in one batched read against
-the `texts` table. Per-member cost is a few microseconds to a few tens of
-microseconds, cache-dependent (§15).
+#### Exchange hydration
+
+After ranking and the result limit, each kept hit carries its exchange in
+session apply order. The matched member is always present and marked. A hit
+written without a session has no session ordinal and its exchange contains
+only the matched member.
+Hydration reads at most two neighbour memory rows in the same generation
+snapshot. Neighbours must be active, in the same session and custody
+subject, and pass the explicit request filters, including event time,
+record time, kind and salience. Transaction tombstones also hide neighbours.
+The hit's rank and the result count are unchanged.
+
+The sum of exchange-member text is capped at 2,048 UTF-8 bytes per hit.
+The matched turn takes its share first, followed by the antecedent and
+reply. Text is truncated on character boundaries. An eligible member
+whose allowance is exhausted still carries its metadata.
 
 #### include_edges
 
@@ -333,10 +349,8 @@ Whether each result carries its memory edges. Default false.
 
 #### include_graph
 
-Opt-in memory-to-memory edge expansion, seeded from direct lexical and ANN hits
-and bounded by the exact-space graph limits. Default false; when false, graph
-work does not run. This flag does not request entity, statement, or relation
-enrichment.
+One-hop memory-to-memory graph scoring is enabled by default.
+Set `include_graph: false` to skip graph scoring.
 
 #### trace
 
@@ -383,6 +397,7 @@ enum AnswerKind {
 struct MemoryResult {
     memory_id: MemoryId,
     text: String,                     // empty unless include_text
+    exchange: Vec<ExchangeMember>,    // ordered source turns with one matched member
     similarity_score: f32,            // raw cosine (provenance)
     confidence: f32,                  // calibrated, [0, 1]
     salience: f32,
@@ -641,11 +656,10 @@ Including text fetches each result's text from the metadata store:
 
 For very large texts (~MB each), the response size grows correspondingly.
 
-### 16. The "include_graph=true" cost
+### 16. Graph scoring cost
 
-Setting `include_graph` runs bounded memory-to-memory edge expansion from the
-direct ranked hits. Its work is bounded by the configured graph seed, depth,
-fanout, and edge-entry limits; without the flag, this lane does not run.
+Graph scoring uses incident-edge index ranges and point lookups for peer
+visibility. Work follows the seed, fan-out and query entry limits.
 
 ### 17. The "include_edges=true" cost
 
@@ -655,8 +669,8 @@ memories; proportional to fan-out for a heavily-linked one.
 ### 18. The "ids-only" default
 
 A client that wants just ids and scores does nothing: `include_text`,
-`include_edges` and `include_graph` default to false, so the default
-response is small and fast. Every payload the response can carry is opt-in.
+`include_edges` default to false. Graph scoring is independent of which payloads
+the response carries.
 
 ### 19. The `None` semantics
 
@@ -706,6 +720,7 @@ struct RecallTrace {
     rerank: Option<RecallTraceRerank>,  // None when no cross-encoder is loaded
     total_latency_ms: f64,
     fusion: Option<RecallTraceFusion>,  // full-detail only; None if fusion produced nothing
+    diagnostics: RecallTraceDiagnostics,
 }
 ```
 
@@ -713,9 +728,8 @@ struct RecallTrace {
 
 Each lane that runs reports its terminal status, latency, candidate count, and
 configured work limit. The trace includes lexical and semantic (ANN) lanes,
-plus Graph when `include_graph` is set. Claim results are reported in `claims`,
-not as a retriever lane. Assembly records graph-only demotions and
-statement-sourced results where applicable. It also reports sampled candidates
+plus Graph when graph scoring runs. Cell lookup results appear in `claims`.
+Assembly records graph-only admissions and statement-sourced results. It also reports sampled candidates
 for lanes that produce ranked items:
 
 ```rust
@@ -795,11 +809,8 @@ between knowing "confidence filtering went from 26 to 25" and knowing
 "confidence filtering dropped memory `<id>`" — the latter is what turns "why
 didn't memory X make the answer" from a guess into a lookup.
 
-**Why the split.** Exact-space RECALL lanes are lexical, semantic (ANN), and,
-when `include_graph` is set, graph. Graph-reached memories that no direct lane
-found rank after direct hits and their ids are recorded in
-`trace.assembly.graph_only_demoted`. Claim results addressed by `resolved_cell`
-are reported in the response's `claims`, not as a retriever lane.
+Exact-space RECALL records graph-only candidate admissions in
+`trace.assembly.graph_only`. Cell lookup results appear in `claims`.
 `dropped_by_type` / `dropped_by_temporal` / `dropped_by_confidence` /
 `dropped_by_tombstone` stay plain `Vec<WireMemoryId>` because, for RECALL,
 these four steps only ever drop `Memory` items in practice. The remaining
@@ -858,7 +869,7 @@ struct RecallTraceFusionItem {
 `trace: false`-equivalent counts summarized fusion below the per-retriever
 level at all. On `trace: true`, for each item RRF admitted to the candidate
 pool, `lane_scores` lists the lanes that contributed and each lane's raw score.
-The trace also reports lane candidate counts and limits, graph-only demotions,
+The trace also reports lane candidate counts and limits, graph-only admissions,
 and statement-sourced items. `fusion` is `None` when tracing was not requested
 or when fusion produced no items.
 

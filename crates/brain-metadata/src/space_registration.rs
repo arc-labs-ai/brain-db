@@ -65,6 +65,8 @@ pub enum SpaceRegistrationError {
     Records(#[from] SpaceRecordsError),
     #[error(transparent)]
     Registry(#[from] registry::RegistryError),
+    #[error(transparent)]
+    Settlement(#[from] crate::space_settlement::SettlementError),
     #[error("registration transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
     #[error("registration table: {0}")]
@@ -406,6 +408,7 @@ fn register(
         spaces.insert(&key, &row)?;
         receipts.insert(&receipt.request_id, receipt.to_bytes().as_slice())?;
     }
+    crate::space_settlement::initialize_settlement(&txn)?;
     before_commit(&txn)?;
     txn.commit()?;
     {

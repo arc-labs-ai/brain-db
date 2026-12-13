@@ -51,6 +51,8 @@ const SUMMARY: &str = "K. Lane reports that the Acme invoice is overdue.";
 
 /// The marker of the consolidation prompt's system block.
 const CONSOLIDATION_PROMPT: &str = "memory consolidation system";
+const EMPTY_EXTRACTION: &str =
+    r#"{"version":1,"records":[],"entities":[],"statements":[],"relations":[],"questions":[]}"#;
 
 /// An OpenAI-dialect chat endpoint on the loopback that records the requests it serves.
 struct FixtureProvider {
@@ -190,8 +192,13 @@ fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) 
     (hinted, queued)
 }
 
-async fn encode_dated(client: &mut Client, text: &str, time: u64) -> u128 {
+async fn encode_dated(
+    client: &mut Client,
+    text: &str,
+    time: u64,
+) -> brain_protocol::EncodeResponse {
     let request = RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
@@ -201,7 +208,7 @@ async fn encode_dated(client: &mut Client, text: &str, time: u64) -> u128 {
         allow_duplicates: false,
     });
     match client.call(request).await {
-        (_, ResponseBody::Encode(response)) => response.memory_id,
+        (_, ResponseBody::Encode(response)) => response,
         (opcode, body) => panic!("dated ENCODE failed: opcode={opcode} {body:?}"),
     }
 }
@@ -210,7 +217,14 @@ async fn encode_dated(client: &mut Client, text: &str, time: u64) -> u128 {
 async fn near_duplicates_consolidate_into_a_dated_summary_and_recall_keeps_evidence() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
-    let provider = FixtureProvider::start(|_| SUMMARY.into()).await;
+    let provider = FixtureProvider::start(|request| {
+        if request.contains(CONSOLIDATION_PROMPT) {
+            SUMMARY.into()
+        } else {
+            EMPTY_EXTRACTION.into()
+        }
+    })
+    .await;
     let server = start_with_real_keystore_and_provider(
         data_dir.path(),
         KeywordDispatcher::new(KEYWORDS, MODEL),
@@ -230,12 +244,20 @@ async fn near_duplicates_consolidate_into_a_dated_summary_and_recall_keeps_evide
     let mut target_events = Subscription::open(&server, TARGET).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
 
-    let a = encode_dated(&mut svc, INVOICE, LATEST).await;
-    let b = encode_dated(&mut svc, INVOICE_AGAIN, EARLIEST).await;
-    let c = svc.encode(TARGET, SUBJECT, LUNCH).await.memory_id;
-    let e = svc.encode(SIBLING, SUBJECT, INVOICE).await.memory_id;
-    target_events.link_events(&[a, b, c]).await;
-    sibling_events.link_events(&[e]).await;
+    let first = encode_dated(&mut svc, INVOICE, LATEST).await;
+    target_events.wait_for_settlement(first.lsn).await;
+    let second = encode_dated(&mut svc, INVOICE_AGAIN, EARLIEST).await;
+    target_events.wait_for_settlement(second.lsn).await;
+    let lunch = svc.encode(TARGET, SUBJECT, LUNCH).await;
+    target_events.wait_for_settlement(lunch.lsn).await;
+    let sibling = svc.encode(SIBLING, SUBJECT, INVOICE).await;
+    sibling_events.wait_for_settlement(sibling.lsn).await;
+    let (a, b, c, e) = (
+        first.memory_id,
+        second.memory_id,
+        lunch.memory_id,
+        sibling.memory_id,
+    );
 
     let shard = &server.handles[0];
     let started = Instant::now();
@@ -343,12 +365,14 @@ async fn near_duplicates_consolidate_into_a_dated_summary_and_recall_keeps_evide
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recall_returns_a_memory_through_its_extracted_statement() {
+    const TURN: &str = "Frank Brown traveled to the planetarium on 2020-01-15.";
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let provider = FixtureProvider::start(|request| {
-        if !request.contains("He thoroughly enjoyed the outing.") {
-            return r#"{"entities":[],"statements":[]}"#.into();
+        if !request.contains(TURN) {
+            return EMPTY_EXTRACTION.into();
         }
         serde_json::json!({
+            "version": 1, "records": [],
             "entities": [{"name": "Frank Brown", "type": "brain:Person", "confidence": 0.99}],
             "statements": [{
                 "subject": "Frank Brown",
@@ -357,8 +381,17 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
                 "object_is_entity": false,
                 "kind": "Event",
                 "event_at": "2020-01-15",
-                "confidence": 0.99
+                "confidence": 0.99,
+                "subject_is_self": false,
+                "retract": false,
+                "is_stateful": false,
+                "roles": {
+                    "actor": "Frank Brown", "predicate": "traveled to", "object": "planetarium",
+                    "place": null, "time": "2020-01-15", "time_precision": "day", "reporter": null
+                }
             }],
+            "relations": [],
+            "questions": [],
         })
         .to_string()
     })
@@ -366,7 +399,7 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
     let server = start_with_real_keystore_and_provider(
         data_dir.path(),
         KeywordDispatcher::new(
-            &[("enjoyed", 0), ("inventory", 1), ("planetarium", 2)],
+            &[("traveled", 0), ("inventory", 1), ("planetarium", 2)],
             MODEL,
         ),
         ProviderKey {
@@ -386,10 +419,7 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
         .await
         .memory_id;
     extraction.wait_for_extraction(&[distractor]).await;
-    let source = client
-        .encode(TARGET, SUBJECT, "He thoroughly enjoyed the outing.")
-        .await
-        .memory_id;
+    let source = client.encode(TARGET, SUBJECT, TURN).await.memory_id;
     extraction.wait_for_extraction(&[source]).await;
     let started = Instant::now();
     loop {
@@ -399,7 +429,7 @@ async fn recall_returns_a_memory_through_its_extracted_statement() {
             .find(|hit| hit.memory_id == source && !hit.matched_statements.is_empty())
         {
             assert_eq!(hits[0].memory_id, source);
-            assert!(!hit.text.contains("planetarium"));
+            assert_eq!(hit.text, TURN);
             assert!(hit
                 .contributing_retrievers
                 .contains(&brain_protocol::RetrieverNameWire::Statement));

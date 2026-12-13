@@ -14,7 +14,7 @@ Every failure here is a property of an endpoint, the credential presented to it,
 
 There is **no retry** inside the dispatcher ([`02_inference_pipeline.md`](02_inference_pipeline.md) §11). An embed is on the write path ahead of the ack, so a retry here would hold the ack open for a backoff rather than telling the client what happened.
 
-**At boot** the same condition is harsher. A first boot that cannot get one answered probe **refuses to start**: an arena bound to a guess accepts another model's vectors forever. A boot on a deployment that has already bound a space accepts the endpoint unverified, logs that at `WARN`, and lets the first write find out ([`02_inference_pipeline.md`](02_inference_pipeline.md) §16).
+**At boot** a throttle or upstream failure that prevents the full-width or statement-width measurement refuses startup. Each boot needs a stable full-width answer and an agreeing statement-width prefix, including when the data directory already holds a vector-space binding ([`02_inference_pipeline.md`](02_inference_pipeline.md) §§15–16).
 
 **Client action.** Treat as transient; retry the operation. The client's retry is the only retry there is.
 

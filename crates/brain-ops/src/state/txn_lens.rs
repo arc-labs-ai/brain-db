@@ -38,6 +38,7 @@ fn overlay_buffer(buf: &TxnBuffer, inputs: &mut ExactRecallInputs<'_>) -> Result
                 encode.text.clone(),
                 encode.vector,
                 Vec::new(),
+                encode.speaker.clone(),
             )
             .map_err(map_overlay_error)?;
     }

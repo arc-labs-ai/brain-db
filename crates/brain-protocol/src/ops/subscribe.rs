@@ -5,10 +5,14 @@ use crate::ops::memory::ActAs;
 use crate::shared::primitives::MemoryKindWire;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscribeRequest {
     pub filter: SubscriptionFilter,
+    /// Start at the beginning of the journal unless an explicit cursor is supplied.
     pub include_history: bool,
-    pub from_lsn: Option<u64>,
+    /// Resume after the supplied exact-generation position.
+    pub from_cursor: Option<SubscriptionCursor>,
+    /// Positive upper bound on the number of journal entries read in one page.
     pub max_inflight: u32,
     /// Effective identity this subscription runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -30,11 +34,8 @@ pub struct SubscriptionFilter {
     /// an unfiltered feed would carry other tenants' events.
     #[serde(with = "crate::cbor::opt_vec_byte_array16")]
     pub spaces: Option<Vec<WireUuid>>,
-    /// Subset of memory ids whose events the subscriber wants. `None`
-    /// or empty = all memories. Lets a client scope a subscription to
-    /// a single in-flight write (e.g. to watch that write's async
-    /// derivation stages complete) without seeing unrelated traffic
-    /// on a busy shard.
+    /// Restrict ordinary business events to these memories. Journal events
+    /// always cover the entire authorized space.
     pub memory_ids: Option<Vec<WireMemoryId>>,
 }
 
@@ -53,7 +54,9 @@ pub struct UnsubscribeRequest {
 // Response payloads
 // ============================================================
 
-use crate::shared::enums::{EventType, StageKind, StageOutcome, StagePayload};
+use crate::shared::enums::{
+    EventType, LifecycleFailureCause, LifecycleStage, StageKind, StageOutcome, StagePayload,
+};
 
 /// Push event for a subscription.
 ///
@@ -88,6 +91,101 @@ pub struct SubscriptionEvent {
     pub stage_kind: Option<StageKind>,
     pub stage_outcome: Option<StageOutcome>,
     pub stage_payload: Option<StagePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<Box<SubscriptionJournalEvent>>,
+}
+
+impl SubscriptionEvent {
+    pub fn from_journal(journal: SubscriptionJournalEvent) -> Self {
+        let event_type = match &journal {
+            SubscriptionJournalEvent::Lifecycle(_) => EventType::Lifecycle,
+            SubscriptionJournalEvent::Lagged(_) => EventType::Lagged,
+        };
+        Self {
+            event_type,
+            memory_id: 0,
+            session_id: 0,
+            text: String::new(),
+            kind: MemoryKindWire::Episodic,
+            salience: 0.0,
+            timestamp_unix_nanos: 0,
+            lsn: 0,
+            graph_payload: None,
+            edge_payload: None,
+            stage_kind: None,
+            stage_outcome: None,
+            stage_payload: None,
+            journal: Some(Box::new(journal)),
+        }
+    }
+}
+
+/// An exclusive resume position in one exact space generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptionCursor {
+    #[serde(with = "serde_bytes")]
+    pub generation: WireUuid,
+    pub position: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SubscriptionJournalEvent {
+    Lifecycle(LifecycleEvent),
+    Lagged(LaggedEvent),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LifecycleEvent {
+    pub cursor: SubscriptionCursor,
+    pub write_lsn: u64,
+    pub member: u32,
+    pub attempt: u64,
+    pub state: LifecycleState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LifecycleState {
+    Accepted,
+    RepairStarted,
+    Queued {
+        obligation: LifecycleObligation,
+    },
+    Started {
+        obligation: LifecycleObligation,
+    },
+    Retrying {
+        obligation: LifecycleObligation,
+    },
+    Completed {
+        obligation: LifecycleObligation,
+        count: u64,
+    },
+    Replaced {
+        obligation: LifecycleObligation,
+        replacement: LifecycleObligation,
+    },
+    Failed {
+        stage: LifecycleStage,
+        cause: LifecycleFailureCause,
+    },
+    Settled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LifecycleObligation {
+    pub stage: LifecycleStage,
+    #[serde(with = "serde_bytes")]
+    pub item: WireUuid,
+    pub token: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LaggedEvent {
+    pub cursor: SubscriptionCursor,
+    pub first_missed: u64,
+    pub last_missed: u64,
 }
 
 /// Side-channel payload carried on an `EdgeAdded` / `EdgeRemoved` /
@@ -139,7 +237,7 @@ pub struct EdgeEventPayload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnsubscribeResponse {
     pub target_stream_id: u32,
-    pub final_lsn: u64,
+    pub final_cursor: Option<SubscriptionCursor>,
 }
 
 // ============================================================

@@ -106,6 +106,7 @@ async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
 
 async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,

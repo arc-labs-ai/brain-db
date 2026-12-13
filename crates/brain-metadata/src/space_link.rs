@@ -18,6 +18,10 @@ use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
 
+use crate::space_derivation::{memory_obligation, memory_write_root};
+use crate::space_settlement::{
+    apply_transition, ProgressChange, SettlementError, Stage, Transition, WriteKey,
+};
 use crate::tables::edge::{
     derived_by, link, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
     EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
@@ -852,7 +856,7 @@ pub fn commit_space_link(
     batch: &SpaceLinkBatch,
     lsn: Lsn,
 ) -> Result<SpaceLinkApplied, SpaceLinkError> {
-    let applied = apply_space_link_in_txn(&txn, batch, lsn)?;
+    let applied = apply_space_link_batch(&txn, batch, lsn, true)?;
     advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(applied)
@@ -869,6 +873,15 @@ pub fn apply_space_link_in_txn(
     txn: &WriteTransaction,
     batch: &SpaceLinkBatch,
     lsn: Lsn,
+) -> Result<SpaceLinkApplied, SpaceLinkError> {
+    apply_space_link_batch(txn, batch, lsn, lsn != CHECK_LSN)
+}
+
+fn apply_space_link_batch(
+    txn: &WriteTransaction,
+    batch: &SpaceLinkBatch,
+    lsn: Lsn,
+    record_progress: bool,
 ) -> Result<SpaceLinkApplied, SpaceLinkError> {
     if lsn.raw() == 0 {
         return Err(SpaceLinkError::MissingLsn);
@@ -905,10 +918,24 @@ pub fn apply_space_link_in_txn(
     let mut consolidation_queued = 0u32;
     let mut settlements = Vec::with_capacity(batch.sources.len());
     let (mut similar_total, mut followed_total) = (0u32, 0u32);
-    for planned in &batch.sources {
+    for (member, planned) in (0u32..).zip(&batch.sources) {
         let queued = queue.remove(planned.source.to_be_bytes())?.is_some();
+        let root = if record_progress && queued {
+            memory_write_root(txn, planned.source).map_err(link_settlement_error)?
+        } else {
+            None
+        };
         let source = active_memory(&memories, scope, planned.source)?;
         let Some(source) = source.filter(|_| queued) else {
+            if let Some(root) = root {
+                settle_edge_obligations(
+                    txn,
+                    planned.source,
+                    root,
+                    WriteKey::new(lsn.raw(), member * 4),
+                    [0, 0],
+                )?;
+            }
             settlements.push(SourceSettlement {
                 source: planned.source,
                 auto: LinkStageOutcome::Empty,
@@ -1010,6 +1037,15 @@ pub fn apply_space_link_in_txn(
                 followed_written = 1;
             }
         }
+        if let Some(root) = root {
+            settle_edge_obligations(
+                txn,
+                planned.source,
+                root,
+                WriteKey::new(lsn.raw(), member * 4),
+                [similar_written, followed_written],
+            )?;
+        }
         similar_total += similar_written;
         followed_total += followed_written;
         settlements.push(SourceSettlement {
@@ -1040,6 +1076,51 @@ pub fn apply_space_link_in_txn(
         settlements,
         consolidation_queued,
     })
+}
+
+fn settle_edge_obligations(
+    txn: &WriteTransaction,
+    source: MemoryId,
+    root: WriteKey,
+    operation: WriteKey,
+    counts: [u32; 2],
+) -> Result<(), SpaceLinkError> {
+    for (step, (stage, count)) in [0, 2].into_iter().zip(
+        [Stage::AutoEdges, Stage::TemporalEdges]
+            .into_iter()
+            .zip(counts),
+    ) {
+        let obligation = memory_obligation(root, source, stage);
+        let start = WriteKey::new(operation.lsn(), operation.member() + step);
+        let complete = WriteKey::new(operation.lsn(), operation.member() + step + 1);
+        apply_transition(
+            txn,
+            Transition::new(start, root, ProgressChange::Start(obligation)),
+        )
+        .map_err(link_settlement_error)?;
+        apply_transition(
+            txn,
+            Transition::new(
+                complete,
+                root,
+                ProgressChange::Complete {
+                    obligation,
+                    count: u64::from(count),
+                    successors: Vec::new(),
+                },
+            ),
+        )
+        .map_err(link_settlement_error)?;
+    }
+    Ok(())
+}
+
+fn link_settlement_error(error: SettlementError) -> SpaceLinkError {
+    match error {
+        SettlementError::Table(error) => error.into(),
+        SettlementError::Storage(error) => error.into(),
+        _ => SpaceLinkCorruption::ReceiptEncoding.into(),
+    }
 }
 
 /// Reads a link receipt only when its owner matches `identity`.

@@ -279,6 +279,7 @@ async fn query_explain_returns_plan_text_without_execution() {
     create_space(&mut client).await;
     let space = SpaceId::from(server.default_space);
     let encode = RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: "Orchard apples ripen in autumn".into(),
         session_id: 73,
         txn_id: None,
@@ -500,6 +501,7 @@ async fn query_explain_and_recall_agree_on_session_filters() {
         (74, "Orchard apples grow on trees"),
     ] {
         let encode = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: text.into(),
             session_id,
             txn_id: None,
@@ -625,6 +627,7 @@ async fn query_explain_enforces_effective_scope() {
         &mut owner,
         3,
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: payload.into(),
             session_id: 0,
             txn_id: None,
@@ -770,6 +773,7 @@ async fn space_refusal_missing_space_families() {
 
     let requests = [
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "rejected record".into(),
             session_id: 0,
             txn_id: None,
@@ -809,7 +813,7 @@ async fn space_refusal_missing_space_families() {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 16,
             act_as: None,
         }),
@@ -859,7 +863,7 @@ async fn space_refusal_delegated_unsubscribe_uses_only_the_local_target() {
             memory_ids: None,
         },
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 16,
         act_as: Some(ActAs {
             namespace: "test".into(),
@@ -934,7 +938,7 @@ async fn space_refusal_delegated_unsubscribe_uses_only_the_local_target() {
                             panic!("expected unsubscribe ACK");
                         };
                         assert_eq!(response.target_stream_id, target);
-                        assert_eq!(response.final_lsn, 0);
+                        assert_eq!(response.final_cursor, None);
                         ack = true;
                     }
                     stream if stream == target => {
@@ -1054,6 +1058,7 @@ async fn space_refusal_relation_properties() {
         &mut owner,
         3,
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "The owner recorded the graph evidence".into(),
             session_id: 0,
             txn_id: None,

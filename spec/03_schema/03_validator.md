@@ -79,6 +79,7 @@ pub enum ValidationErrorCode {
     UnresolvedTypeRef,
     PredicateKindObjectMismatch,
     RelationCardinalitySymmetricInvalid,
+    RelationHierarchyTierTooLow,
     ExtractorMissingRequired,
     ExtractorDuplicateField,
     ExtractorInvalidConfig,

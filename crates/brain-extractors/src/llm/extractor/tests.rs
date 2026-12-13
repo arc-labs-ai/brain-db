@@ -96,6 +96,7 @@ fn entity_target() -> ExtractorTarget {
 
 fn memory(text: &str) -> Memory {
     Memory {
+        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),
@@ -515,6 +516,7 @@ fn build_request_injects_prior_entities_into_prompt() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 1, 0),
         "Alice Wong works at Acme Corp from Bengaluru.",
+        None,
         &prior_refs,
         None,
         None,
@@ -560,6 +562,7 @@ fn build_request_substitutes_anchor_date_placeholder() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 1, 0),
         "Ran a race last Saturday.",
+        None,
         &[],
         None,
         None,
@@ -589,6 +592,7 @@ fn build_request_anchor_date_empty_when_absent() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 1, 0),
         "No date here.",
+        None,
         &[],
         None,
         None,
@@ -634,6 +638,7 @@ fn build_request_with_empty_prior_entities_omits_section() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 2, 0),
         "Plain text.",
+        None,
         &priors,
         None,
         None,
@@ -666,6 +671,7 @@ fn build_request_filters_non_entity_items_from_prior() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 3, 0),
         "Alice met Acme.",
+        None,
         &priors,
         None,
         None,
@@ -756,6 +762,7 @@ fn build_request_splits_into_cached_blocks() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 1, 0),
         "Alice met Bob.",
+        None,
         &[],
         None,
         None,
@@ -826,6 +833,7 @@ fn build_request_without_examples_emits_role_block_only() {
         "claude-haiku-4-5",
         brain_core::MemoryId::pack(0, 1, 0),
         "Hello.",
+        None,
         &[],
         None,
         None,
@@ -1092,6 +1100,7 @@ fn extract_with_context_includes_neighbors_in_prompt() {
         "claude-haiku-4-5",
         mid,
         "Alice approved the design.",
+        None,
         &[],
         Some(&ec),
         None,
@@ -1144,6 +1153,7 @@ fn extract_with_context_drops_summary_when_over_budget() {
         "claude-haiku-4-5",
         mid,
         &memory_text,
+        None,
         &[],
         Some(&ec),
         None,
@@ -1200,6 +1210,7 @@ fn extract_with_context_drops_lowest_similarity_neighbors_when_over_budget() {
         "claude-haiku-4-5",
         mid,
         &memory_text,
+        None,
         &[],
         Some(&ec),
         None,
@@ -1245,6 +1256,7 @@ fn extract_with_context_includes_summary_when_under_budget() {
         "claude-haiku-4-5",
         mid,
         "today",
+        None,
         &[],
         Some(&ec),
         None,
@@ -1271,6 +1283,7 @@ fn extract_with_context_skips_sections_when_context_is_empty() {
         "claude-haiku-4-5",
         mid,
         "first memory ever",
+        None,
         &[],
         Some(&ec),
         None,
@@ -1320,9 +1333,7 @@ fn truncate_chars_caps_long_strings_utf8_safe() {
 
 // ------------------------------------------------------------------
 // The shipped `brain:llm_predicate` extractor's declared response
-// schema — end-to-end check that a missing/malformed "object" field
-// is a genuine schema-validation failure (retry, then clean drop),
-// not a silent `None` that flows unvalidated into projection.
+// schema requires a statement object before projection.
 // ------------------------------------------------------------------
 
 /// Pull the real `schema:` JSON off the system-schema's `llm_predicate`
@@ -1443,168 +1454,175 @@ fn system_schema_llm_predicate_declares_a_response_schema() {
     );
 }
 
-#[test]
-fn system_schema_missing_object_fails_validation_then_retry_recovers() {
-    let schema = system_llm_predicate_schema();
-    // First response: model half-complies, keeps subject+predicate,
-    // silently drops "object" — exactly the failure mode this schema
-    // exists to catch. (OpenAI strict-mode shape: every declared key
-    // present, "object" specifically omitted here to simulate the
-    // real-world half-comply failure this schema guards against.)
-    let bad = r#"{"entities": [{"name": "Priya", "type": "brain:Person", "confidence": 0.9}],
-      "statements": [
-        {"subject": "Priya", "predicate": "brain:manages", "kind": "Relation",
-         "confidence": 0.9, "object_is_entity": false, "event_at": null,
-         "subject_is_self": false, "retract": false, "is_stateful": false}
-    ]}"#;
-    // Second response (the retry): model corrects itself.
-    let good = r#"{"entities": [{"name": "Priya", "type": "brain:Person", "confidence": 0.9}],
-      "statements": [
-        {"subject": "Priya", "predicate": "brain:manages",
-         "object": "the billing platform team",
-         "object_is_entity": false, "kind": "Relation", "confidence": 0.9, "event_at": null,
-         "subject_is_self": false, "retract": false, "is_stateful": false}
-    ]}"#;
-    let client = Arc::new(MockClient::new(
-        "gpt-4o-mini",
-        vec![Ok(ok_response(bad, 100)), Ok(ok_response(good, 100))],
-    ));
+fn predicate_response(include_object: bool) -> String {
+    let mut statement = serde_json::json!({
+        "subject": "Priya", "predicate": "brain:manages",
+        "object": "the billing platform team",
+        "object_is_entity": false, "kind": "Relation", "confidence": 0.9,
+        "event_at": null, "subject_is_self": false, "retract": false, "is_stateful": false,
+        "roles": {
+            "actor": "Priya", "predicate": "manages", "object": "the billing platform team",
+            "place": null, "time": null, "time_precision": null, "reporter": null
+        }
+    });
+    if !include_object {
+        assert!(statement
+            .as_object_mut()
+            .unwrap()
+            .remove("object")
+            .is_some());
+    }
+    serde_json::json!({
+        "version": 1, "entities": [{"name": "Priya", "type": "brain:Person", "confidence": 0.9}],
+        "records": [], "statements": [statement], "relations": [], "questions": []
+    })
+    .to_string()
+}
+
+fn run_predicate_fixture(
+    schema: Value,
+    responses: Vec<Result<LlmResponse, LlmError>>,
+) -> (crate::ExtractionResult, usize) {
+    let client = Arc::new(MockClient::new("gpt-4o-mini", responses));
     let calls = client.calls.clone();
     let ext = build_ext_with_target(client, schema, ExtractorTarget::EntityOrStatement);
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(
-        &ctx(&reg),
+    let registry = ExtractorRegistry::new();
+    let result = futures_lite::future::block_on(ext.run(
+        &ctx(&registry),
         &memory("Priya manages the billing platform team at Stripe."),
     ));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "missing object must trigger exactly one retry call"
-    );
-    assert_eq!(r.status, ExtractionStatus::Success);
-    // Entities project before statements, so the named entity leads.
-    assert_eq!(r.items.len(), 2);
-    match &r.items[1] {
-        ExtractedItem::StatementMention(m) => {
-            assert_eq!(m.object_text.as_deref(), Some("the billing platform team"));
+    (result, calls.load(Ordering::SeqCst))
+}
+
+fn retryable_predicate_fixture() -> (Value, String, String) {
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["statements"],
+        "properties": {
+            "statements": {
+                "type": "array",
+                "items": {"type": "object", "required": ["object"]}
+            }
         }
-        other => panic!("expected statement mention, got {other:?}"),
-    }
-    match &r.items[0] {
-        ExtractedItem::EntityMention(m) => {
+    });
+    (schema, predicate_response(false), predicate_response(true))
+}
+
+#[test]
+fn system_schema_missing_object_fails_without_retry() {
+    let schema = system_llm_predicate_schema();
+    let (valid, calls) = run_predicate_fixture(
+        schema.clone(),
+        vec![Ok(ok_response(&predicate_response(true), 100))],
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(valid.status, ExtractionStatus::Success);
+    assert!(valid
+        .items
+        .iter()
+        .any(|item| matches!(item, ExtractedItem::RoleClaim(_))));
+
+    let (invalid_candidate, calls) = run_predicate_fixture(
+        schema.clone(),
+        vec![Ok(ok_response(&predicate_response(false), 100))],
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(invalid_candidate.status, ExtractionStatus::Success);
+    assert!(matches!(
+        invalid_candidate.items.as_slice(),
+        [ExtractedItem::EntityMention(mention)] if mention.text == "Priya"
+    ));
+    assert_eq!(invalid_candidate.cost_micro_usd, 200);
+
+    let mut invalid_envelope: Value =
+        serde_json::from_str(&predicate_response(true)).expect("fixture payload");
+    invalid_envelope["version"] = serde_json::json!(2);
+    let (invalid, calls) = run_predicate_fixture(
+        schema,
+        vec![Ok(ok_response(&invalid_envelope.to_string(), 100))],
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(invalid.status, ExtractionStatus::Failure);
+    assert!(invalid.items.is_empty());
+    assert!(
+        invalid.status_reason.contains("/properties/version/enum"),
+        "{}",
+        invalid.status_reason
+    );
+    assert_eq!(invalid.cost_micro_usd, 200);
+}
+
+#[test]
+fn missing_object_fails_validation_then_retry_recovers() {
+    let (schema, bad, good) = retryable_predicate_fixture();
+    let (result, calls) = run_predicate_fixture(
+        schema,
+        vec![Ok(ok_response(&bad, 100)), Ok(ok_response(&good, 100))],
+    );
+    assert_eq!(calls, 2);
+    assert_eq!(result.status, ExtractionStatus::Success);
+    assert_eq!(result.items.len(), 2);
+    match &result.items[1] {
+        ExtractedItem::RoleClaim(claim) => {
             assert_eq!(
-                (m.text.as_str(), m.entity_type_qname.as_str()),
-                ("Priya", "brain:Person")
+                claim.0.object_text.as_deref(),
+                Some("the billing platform team")
             );
         }
-        other => panic!("expected entity mention, got {other:?}"),
+        other => panic!("expected role claim, got {other:?}"),
     }
+    assert!(matches!(
+        &result.items[0],
+        ExtractedItem::EntityMention(mention)
+            if mention.text == "Priya" && mention.entity_type_qname == "brain:Person"
+    ));
 }
 
 #[test]
-fn system_schema_missing_object_twice_drops_cleanly_never_fabricates() {
-    let schema = system_llm_predicate_schema();
-    // Both the original call and the retry omit "object" — a genuine,
-    // unrecoverable model failure. The extractor must terminate the
-    // extraction as a clean Failure, never synthesize an empty-object
-    // statement mention.
-    let bad = r#"{"statements": [
-        {"subject": "Priya", "predicate": "brain:manages", "kind": "Relation",
-         "confidence": 0.9, "object_is_entity": false, "event_at": null,
-         "subject_is_self": false, "retract": false, "is_stateful": false}
-    ]}"#;
-    let client = Arc::new(MockClient::new(
-        "gpt-4o-mini",
-        vec![Ok(ok_response(bad, 100)), Ok(ok_response(bad, 100))],
-    ));
-    let calls = client.calls.clone();
-    let ext = build_ext_with_target(client, schema, ExtractorTarget::EntityOrStatement);
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(
-        &ctx(&reg),
-        &memory("Priya manages the billing platform team at Stripe."),
-    ));
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "exactly one retry, no loop"
+fn missing_object_twice_drops_cleanly_never_fabricates() {
+    let (schema, bad, _) = retryable_predicate_fixture();
+    let (result, calls) = run_predicate_fixture(
+        schema,
+        vec![Ok(ok_response(&bad, 100)), Ok(ok_response(&bad, 100))],
     );
-    assert_eq!(r.status, ExtractionStatus::Failure);
+    assert_eq!(calls, 2);
+    assert_eq!(result.status, ExtractionStatus::Failure);
     assert!(
-        r.status_reason.contains("schema validation failed twice"),
-        "status reason should explain the terminal validation failure: {}",
-        r.status_reason
+        result
+            .status_reason
+            .contains("schema validation failed twice"),
+        "{}",
+        result.status_reason
     );
-    assert!(
-        r.items.is_empty(),
-        "a twice-invalid response must yield zero items, never a fabricated empty-object statement"
-    );
+    assert!(result.items.is_empty());
 }
-
-// ----- E1: failed extractions must carry their real provider spend. -----
 
 #[test]
 fn schema_validation_failed_twice_reports_full_cost() {
-    let schema = system_llm_predicate_schema();
-    // Both calls omit "object" → schema fails twice → terminal Failure. Each
-    // `ok_response(_, 100)` bills tokens*2 = 200 µ$, so the two calls that
-    // actually hit the provider spent 400 µ$ total. The failure MUST report
-    // that spend so the recorded cost covers both calls — else a malformed
-    // prompt burns two API calls with nothing recording it.
-    let bad = r#"{"statements": [
-        {"subject": "Priya", "predicate": "brain:manages", "kind": "Relation",
-         "confidence": 0.9, "object_is_entity": false, "event_at": null,
-         "subject_is_self": false, "retract": false, "is_stateful": false}
-    ]}"#;
-    let client = Arc::new(MockClient::new(
-        "gpt-4o-mini",
-        vec![Ok(ok_response(bad, 100)), Ok(ok_response(bad, 100))],
-    ));
-    let ext = build_ext_with_target(client, schema, ExtractorTarget::EntityOrStatement);
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(
-        &ctx(&reg),
-        &memory("Priya manages the billing platform team."),
-    ));
-    assert_eq!(r.status, ExtractionStatus::Failure);
-    assert_eq!(
-        r.cost_micro_usd, 400,
-        "both calls' real spend must ride the failure, not default to 0"
+    let (schema, bad, _) = retryable_predicate_fixture();
+    let (result, _) = run_predicate_fixture(
+        schema,
+        vec![Ok(ok_response(&bad, 100)), Ok(ok_response(&bad, 100))],
     );
+    assert_eq!(result.status, ExtractionStatus::Failure);
+    assert_eq!(result.cost_micro_usd, 400);
 }
 
 #[test]
 fn retry_transport_error_reports_first_call_cost() {
-    let schema = system_llm_predicate_schema();
-    // First call reaches the provider (bills 200 µ$) but fails schema; the
-    // retry errors at transport. The first call's spend already happened, so
-    // the failure must carry 200 µ$ — not 0.
-    let bad = r#"{"statements": [
-        {"subject": "Priya", "predicate": "brain:manages", "kind": "Relation",
-         "confidence": 0.9, "object_is_entity": false, "event_at": null,
-         "subject_is_self": false, "retract": false, "is_stateful": false}
-    ]}"#;
-    let client = Arc::new(MockClient::new(
-        "gpt-4o-mini",
+    let (schema, bad, _) = retryable_predicate_fixture();
+    let (result, _) = run_predicate_fixture(
+        schema,
         vec![
-            Ok(ok_response(bad, 100)),
+            Ok(ok_response(&bad, 100)),
             Err(LlmError::ProviderError {
                 status: 503,
                 message: "upstream down".into(),
             }),
         ],
-    ));
-    let ext = build_ext_with_target(client, schema, ExtractorTarget::EntityOrStatement);
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(
-        &ctx(&reg),
-        &memory("Priya manages the billing platform team."),
-    ));
-    assert_eq!(r.status, ExtractionStatus::Failure);
-    assert_eq!(
-        r.cost_micro_usd, 200,
-        "the first call already billed real spend; it must ride the failure"
     );
+    assert_eq!(result.status, ExtractionStatus::Failure);
+    assert_eq!(result.cost_micro_usd, 200);
 }
 
 // ----- E2: missing confidence is conservative; retracts need explicit conf. --

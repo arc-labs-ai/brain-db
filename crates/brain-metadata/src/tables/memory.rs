@@ -573,6 +573,8 @@ pub struct MemoryMetadata {
     pub namespace_id: u32,
     pub space_id_bytes: [u8; 16],
     pub session_id: u64,
+    session_ordinal: Option<u64>,
+    exchange: Option<crate::space_exchange::Exchange>,
     pub slot_id: u64,
     pub slot_version: u32,
     /// The subject whose content this memory is — the identity whose data
@@ -601,6 +603,7 @@ pub struct MemoryMetadata {
     /// §12a's inheritance rule exists to stop.
     pub tier: u8,
     pub text_size: u32,
+    sealed_speaker: Vec<u8>,
 
     // -- Temporal (unix nanoseconds) --
     pub created_at_unix_nanos: u64,
@@ -686,6 +689,52 @@ impl SourceTimeSpan {
 }
 
 impl MemoryMetadata {
+    pub fn with_sealed_speaker(mut self, sealed: Vec<u8>) -> Self {
+        self.sealed_speaker = sealed;
+        self
+    }
+
+    pub fn sealed_speaker(&self) -> &[u8] {
+        &self.sealed_speaker
+    }
+
+    pub fn open_speaker(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+    ) -> Result<Option<String>, super::memory_payload::MemoryPayloadError> {
+        use super::memory_payload::{open_of_row, MemoryPayloadClass, MemoryPayloadError};
+
+        if self.sealed_speaker.is_empty() {
+            return Ok(None);
+        }
+        let sealed = crate::recovery::memory::decode_sealed_payload(&self.sealed_speaker)?;
+        let plaintext = open_of_row(keys, self, MemoryPayloadClass::Speaker, &sealed)?;
+        let speaker =
+            std::str::from_utf8(&plaintext).map_err(|_| MemoryPayloadError::Unreadable)?;
+        Ok(Some(speaker.to_owned()))
+    }
+    #[must_use]
+    pub fn exchange_neighbours(&self) -> [Option<MemoryId>; 2] {
+        self.exchange
+            .map_or([None; 2], crate::space_exchange::Exchange::neighbours)
+    }
+
+    pub fn exchange(&self) -> Option<crate::space_exchange::Exchange> {
+        self.exchange
+    }
+
+    pub fn set_exchange(&mut self, exchange: Option<crate::space_exchange::Exchange>) {
+        self.exchange = exchange;
+    }
+
+    pub fn session_ordinal(&self) -> Option<u64> {
+        self.session_ordinal
+    }
+
+    pub fn set_session_ordinal(&mut self, ordinal: u64) {
+        self.session_ordinal = Some(ordinal);
+    }
+
     pub fn with_source_time_span(mut self, span: SourceTimeSpan) -> Self {
         self.occurred_at_unix_nanos = Some(span.latest());
         self.source_time_span = Some(span);
@@ -732,10 +781,13 @@ impl MemoryMetadata {
             namespace_id: namespace_id.raw(),
             space_id_bytes: space_id.into(),
             session_id: session_id.raw(),
+            session_ordinal: None,
+            exchange: None,
             slot_id,
             slot_version,
             kind: memory_kind_to_u8(kind),
             text_size,
+            sealed_speaker: Vec::new(),
             created_at_unix_nanos,
             last_accessed_at_unix_nanos: created_at_unix_nanos,
             forgot_at_unix_nanos: None,
@@ -856,6 +908,9 @@ impl MemoryMetadata {
     pub fn set_flag(&mut self, mask: u32, on: bool) {
         if on {
             self.flags |= mask;
+            if mask & flags::HARD_FORGOTTEN != 0 {
+                self.sealed_speaker = Vec::new();
+            }
         } else {
             self.flags &= !mask;
         }
@@ -865,6 +920,28 @@ impl MemoryMetadata {
 // ---------------------------------------------------------------------------
 // redb::Value impl (rkyv-backed; deserialize-on-read).
 // ---------------------------------------------------------------------------
+
+/// Raw archive access for readers that must report corrupt rows.
+pub const RAW_MEMORIES_TABLE: TableDefinition<
+    'static,
+    [u8; 16],
+    super::ArchiveBytes<MemoryMetadata>,
+> = TableDefinition::new("memories");
+
+/// Decode a stored memory with its durable row address.
+pub fn decode_memory_row(
+    key: [u8; 16],
+    bytes: &[u8],
+) -> Result<MemoryMetadata, super::StoredRowDecodeError> {
+    decode_memory(bytes)
+        .map_err(|source| super::StoredRowDecodeError::new("memories", &key, source))
+}
+
+fn decode_memory(bytes: &[u8]) -> Result<MemoryMetadata, rkyv::rancor::Error> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    rkyv::from_bytes::<MemoryMetadata, rkyv::rancor::Error>(&aligned)
+}
 
 impl redb::Value for MemoryMetadata {
     type SelfType<'a> = MemoryMetadata;
@@ -879,14 +956,7 @@ impl redb::Value for MemoryMetadata {
     where
         Self: 'a,
     {
-        // rkyv validation (the `bytecheck` feature, auto-derived in 0.8)
-        // includes an alignment check; redb returns bytes at arbitrary
-        // alignment, so we copy into an AlignedVec first. Corrupt bytes here
-        // indicate a broken redb file (much bigger problem than a single
-        // row), so panic is the right failure mode.
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
-        buf.extend_from_slice(data);
-        rkyv::from_bytes::<MemoryMetadata, rkyv::rancor::Error>(&buf)
+        decode_memory(data)
             .expect("MemoryMetadata bytes failed rkyv validation; redb file is corrupt")
     }
 

@@ -194,6 +194,7 @@ mod tests {
 
     fn sample_phase() -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: "test".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),

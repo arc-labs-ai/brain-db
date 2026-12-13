@@ -18,6 +18,16 @@ pub enum ExtractedItem {
     EntityMention(EntityMention),
     StatementMention(StatementMention),
     RelationMention(RelationMention),
+    RoleClaim(Box<(StatementMention, brain_metadata::ClaimRoles)>),
+    Occurrence {
+        assertion: Box<brain_metadata::OccurrenceAssertion>,
+        extractor_id: u32,
+    },
+    AnsweredQuestion {
+        text: String,
+        answer: brain_metadata::SourceSpan,
+        extractor_id: u32,
+    },
 }
 
 impl ExtractedItem {
@@ -27,6 +37,8 @@ impl ExtractedItem {
             Self::EntityMention(m) => m.confidence,
             Self::StatementMention(m) => m.confidence,
             Self::RelationMention(m) => m.confidence,
+            Self::RoleClaim(claim) => claim.0.confidence,
+            Self::Occurrence { .. } | Self::AnsweredQuestion { .. } => 1.0,
         }
     }
 
@@ -36,6 +48,10 @@ impl ExtractedItem {
             Self::EntityMention(m) => m.extractor_id,
             Self::StatementMention(m) => m.extractor_id,
             Self::RelationMention(m) => m.extractor_id,
+            Self::RoleClaim(claim) => claim.0.extractor_id,
+            Self::Occurrence { extractor_id, .. } | Self::AnsweredQuestion { extractor_id, .. } => {
+                *extractor_id
+            }
         }
     }
 }

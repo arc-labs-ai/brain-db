@@ -51,15 +51,54 @@ impl std::error::Error for SchemaViolation {}
 pub struct ResponseSchema {
     raw: Value,
     validator: JSONSchema,
+    candidates: Vec<(&'static str, JSONSchema)>,
 }
 
 impl ResponseSchema {
     /// Compile an operator-declared schema. `Err` names why it failed.
     pub fn compile(raw: Value) -> Result<Self, String> {
-        let validator = JSONSchema::options()
-            .compile(&raw)
-            .map_err(|e| format!("schema compile failed: {e}"))?;
-        Ok(Self { raw, validator })
+        let compile = |schema: &Value| {
+            JSONSchema::options()
+                .compile(schema)
+                .map_err(|e| format!("schema compile failed: {e}"))
+        };
+        let mut envelope = raw.clone();
+        let mut candidates = Vec::new();
+        if raw
+            .pointer("/properties/statements/items/properties/roles")
+            .is_some()
+            && raw.pointer("/properties/questions/items").is_some()
+        {
+            for section in [
+                "entities",
+                "statements",
+                "relations",
+                "questions",
+                "records",
+            ] {
+                if let Some(mut items) = envelope["properties"]
+                    .get_mut(section)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|section| section.remove("items"))
+                {
+                    if section == "records" {
+                        if let Some(roles) = items
+                            .pointer_mut("/properties/roles")
+                            .and_then(Value::as_object_mut)
+                        {
+                            roles.remove("items");
+                        }
+                    }
+                    candidates.push((section, compile(&items)?));
+                }
+            }
+        }
+        let validator = compile(&envelope)?;
+        Ok(Self {
+            raw,
+            validator,
+            candidates,
+        })
     }
 
     /// Return the raw document for the provider request body.
@@ -88,6 +127,18 @@ impl ResponseSchema {
                     feedback: "unknown validation failure".into(),
                 },
             });
+        }
+        for (section, validator) in &self.candidates {
+            if let Some(items) = parsed.get_mut(*section).and_then(Value::as_array_mut) {
+                items.retain(|item| {
+                    let valid = validator.is_valid(item);
+                    if !valid {
+                        let reason = brain_metadata::CandidateRefusal::InvalidShape;
+                        tracing::debug!(section, %reason, "extracted candidate refused");
+                    }
+                    valid
+                });
+            }
         }
         Ok(parsed)
     }

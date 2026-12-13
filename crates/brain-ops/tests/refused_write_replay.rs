@@ -116,6 +116,7 @@ fn replay_into_fresh_store(
 
 fn memory_upsert_phase(id: MemoryId, arena_slot: u64) -> Phase {
     Phase::UpsertMemory {
+        speaker: None,
         id,
         text: format!("memory {arena_slot}"),
         vector: Box::new([0.0; brain_embed::VECTOR_DIM]),
@@ -1448,6 +1449,7 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
 
 fn upsert_memory_phase(id: brain_core::MemoryId) -> Phase {
     Phase::UpsertMemory {
+        speaker: None,
         id,
         text: format!("memory-{}", id.slot()),
         vector: Box::new([0.0f32; brain_core::VECTOR_DIM]),

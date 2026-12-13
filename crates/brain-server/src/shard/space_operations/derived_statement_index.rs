@@ -8,16 +8,16 @@ use brain_core::bounds::STATEMENT_EMBED_TEXT_MAX_BYTES;
 use brain_core::{RequestId, StatementId, VECTOR_DIM};
 use brain_metadata::{
     check_space_statement_vectors, commit_space_statement_vectors, statement_embed_queue,
-    statement_vector_count, statement_vector_rows, SealedSpaceStatementVectors,
-    SpaceEntityVectorsCorruption, SpaceEntityVectorsError, SpaceEntityVectorsOutcome,
-    SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork, StatementEmbedCandidate,
-    StatementVectorEntry, StatementVectorSettlement,
+    statement_vector_count, statement_vector_revision, statement_vector_rows,
+    SealedSpaceStatementVectors, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
+    SpaceEntityVectorsOutcome, SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork,
+    StatementEmbedCandidate, StatementVectorEntry, StatementVectorSettlement,
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
 use brain_planner::executor::{
-    quantize, reduce, StatementSetState, StatementVectorRow, StatementVectorWidth,
-    StatementWarmStep, WARM_ROWS_PER_STEP,
+    quantize, reduce, StatementSetState, StatementVectorAdmission, StatementVectorRow,
+    StatementVectorWidth, StatementWarmStep, WARM_ROWS_PER_STEP,
 };
 use brain_storage::layout::SpacePaths;
 use brain_storage::wal::payload::SpaceEntityVectorsPayload;
@@ -110,20 +110,44 @@ impl PendingStatementVectors {
         match committed {
             Ok(applied) => {
                 if let Some(revision) = applied.before_revision() {
+                    let mut visible = Vec::new();
                     let rows = self
                         .record
                         .record()
                         .entries()
                         .iter()
                         .zip(applied.settlements())
-                        .filter(|(entry, (id, settlement))| {
-                            entry.id() == *id && *settlement == StatementVectorSettlement::Stored
-                        })
-                        .filter_map(|(entry, _)| {
-                            resident_row(entry.id(), entry.model()?, entry.vector()?, self.width)
+                        .filter_map(|(entry, (id, settlement))| {
+                            if entry.id() != *id || *settlement != StatementVectorSettlement::Stored
+                            {
+                                return None;
+                            }
+                            let model = entry.model()?;
+                            let row = resident_row(*id, model, entry.vector()?, self.width)?;
+                            visible.push((*id, entry.token(), model));
+                            Some(row)
                         })
                         .collect();
-                    ctx.vectors().statements().admit(revision, rows);
+                    let statements = ctx.vectors().statements();
+                    statements.admit(revision, rows);
+                    visible.retain(|&(_, _, model)| {
+                        statements.admission(Some(model)) == StatementVectorAdmission::Admitted
+                    });
+                    if !visible.is_empty() {
+                        let published =
+                            ctx.records()
+                                .commit_usage(ctx.placement(), unavailable, |txn| {
+                                    SpaceStatementVectorsApplied::publish_visible(
+                                        txn,
+                                        visible.into_iter().map(|(id, token, _)| (id, token)),
+                                    )
+                                    .map_err(statement_vectors_error)
+                                });
+                        if let Err(error) = published {
+                            tracing::error!(wal_lsn = lsn.raw(), error = %error, "statement vector publication acknowledgement failed");
+                            return apply_failed(request_id, lsn);
+                        }
+                    }
                 }
                 (
                     Effect::Applied {
@@ -167,7 +191,7 @@ impl SpaceOperations {
         };
         let limit = limit.min(settings.batch_size()).get();
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let (_, read) = match self
+        let (published, read) = match self
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await
@@ -177,7 +201,7 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let load = glommio::executor()
+        let (load, needs_visibility) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let queued =
@@ -189,6 +213,23 @@ impl SpaceOperations {
                     let name = operations
                         .namespace_name(target.namespace())
                         .map_err(port_error)?;
+                    let queued = if queued.is_empty() {
+                        queued
+                    } else {
+                        let writer = published
+                            .records()
+                            .try_write(published.identity())
+                            .map_err(super::use_refusal)
+                            .map_err(port_error)?;
+                        writer.resident().commit_usage(
+                            published.placement(),
+                            port_unavailable,
+                            |txn| {
+                                StatementEmbedCandidate::claim_batch(txn, queued)
+                                    .map_err(port_unavailable)
+                            },
+                        )?
+                    };
                     let mut jobs = Vec::with_capacity(queued.len());
                     let mut withdrawn = Vec::new();
                     for candidate in queued {
@@ -209,14 +250,24 @@ impl SpaceOperations {
                             }
                         }
                     }
-                    Ok::<_, SpaceDerivationPortError>(StatementEmbedLoad::new(
-                        Arc::from(name),
-                        jobs,
-                        withdrawn,
+                    let needs_visibility = jobs.is_empty()
+                        && withdrawn.is_empty()
+                        && read
+                            .records()
+                            .with_scoped_snapshot(port_unavailable, |txn, _| {
+                                StatementEmbedCandidate::has_pending_visibility(txn)
+                                    .map_err(port_unavailable)
+                            })?;
+                    Ok::<_, SpaceDerivationPortError>((
+                        StatementEmbedLoad::new(Arc::from(name), jobs, withdrawn),
+                        needs_visibility,
                     ))
                 })
             })
             .await?;
+        if needs_visibility {
+            Arc::clone(&self).warm_statement_vectors(target).await?;
+        }
         if load.is_empty() {
             if let Err(error) = self
                 .submit(
@@ -337,6 +388,7 @@ impl SpaceOperations {
                             }
                             let mut after = None;
                             let mut skipped = 0;
+                            let mut visible = Vec::new();
                             loop {
                                 let page = match statement_vector_rows(
                                     txn,
@@ -356,15 +408,80 @@ impl SpaceOperations {
                                     .rows()
                                     .iter()
                                     .filter_map(|row| {
-                                        resident_row(row.id(), row.model(), row.vector(), width)
+                                        let resident = resident_row(
+                                            row.id(),
+                                            row.model(),
+                                            row.vector(),
+                                            width,
+                                        )?;
+                                        if let Some(token) = row.pending_token() {
+                                            visible.push((row.id(), token, row.model()));
+                                        }
+                                        Some(resident)
                                     })
                                     .collect();
                                 skipped += page.rows().len() - rows.len();
                                 after = page.next();
+                                let writer = if after.is_none() && !visible.is_empty() {
+                                    let writer = published
+                                        .records()
+                                        .try_write(published.identity())
+                                        .map_err(super::use_refusal)
+                                        .map_err(port_error);
+                                    let current = writer.and_then(|writer| {
+                                        let revision = read.records().with_scoped_snapshot(
+                                            port_unavailable,
+                                            |txn, _| {
+                                                statement_vector_revision(txn)
+                                                    .map_err(port_unavailable)
+                                            },
+                                        )?;
+                                        Ok((writer, revision))
+                                    });
+                                    match current {
+                                        Ok((writer, revision)) if revision == page.revision() => {
+                                            Some(writer)
+                                        }
+                                        Ok(_) => {
+                                            statements.invalidate();
+                                            return Ok(());
+                                        }
+                                        Err(error) => {
+                                            statements.invalidate();
+                                            return Err(error);
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 match statements.absorb_page(rows, after.is_none(), page.revision())
                                 {
                                     StatementWarmStep::Continue => {}
                                     StatementWarmStep::Published { rows } => {
+                                        visible.retain(|&(_, _, model)| {
+                                            statements.admission(Some(model))
+                                                == StatementVectorAdmission::Admitted
+                                        });
+                                        if let Some(writer) = writer.filter(|_| !visible.is_empty())
+                                        {
+                                            let result = writer.resident().commit_usage(
+                                                published.placement(),
+                                                port_unavailable,
+                                                |txn| {
+                                                    SpaceStatementVectorsApplied::publish_visible(
+                                                        txn,
+                                                        visible
+                                                            .into_iter()
+                                                            .map(|(id, token, _)| (id, token)),
+                                                    )
+                                                    .map_err(port_unavailable)
+                                                },
+                                            );
+                                            if let Err(error) = result {
+                                                statements.invalidate();
+                                                return Err(error);
+                                            }
+                                        }
                                         tracing::debug!(
                                             rows,
                                             skipped,

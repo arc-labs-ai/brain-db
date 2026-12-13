@@ -15,7 +15,7 @@
     "name": "req_encode",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 223
+    "payload_len": 237
   },
   {
     "name": "req_encode_trace",
@@ -177,7 +177,7 @@
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 758
+    "payload_len": 1007
   },
   {
     "name": "resp_recall_empty",
@@ -195,7 +195,7 @@
     "name": "resp_recall_trace",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 1310
+    "payload_len": 1635
   },
   {
     "name": "resp_forget",
@@ -744,6 +744,12 @@
     "payload_len": 263
   },
   {
+    "name": "resp_error_encode_missing_subject",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 337
+  },
+  {
     "name": "resp_error_act_as_denied",
     "opcode": "0x00FF",
     "kind": "response",
@@ -1155,7 +1161,7 @@
     "name": "req_subscribe",
     "opcode": "0x0030",
     "kind": "request",
-    "payload_len": 274
+    "payload_len": 315
   },
   {
     "name": "req_unsubscribe",
@@ -1167,7 +1173,7 @@
     "name": "resp_unsubscribe",
     "opcode": "0x00B1",
     "kind": "response",
-    "payload_len": 191
+    "payload_len": 232
   },
   {
     "name": "req_ping",

@@ -11,9 +11,9 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::{
-    EvidenceRefWire, Frame, RecallRequest, RecallResponseFrame, RetrieverNameWire, StageKind,
-    StageOutcome, StatementCreateRequest, StatementKindWire, StatementObjectWire,
-    StatementRetractRequest, StatementSupersedeRequest, StatementValueWire,
+    EvidenceRefWire, Frame, RecallRequest, RecallResponseFrame, RetrieverNameWire,
+    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementRetractRequest,
+    StatementSupersedeRequest, StatementValueWire,
 };
 
 use brain_server::config;
@@ -269,20 +269,9 @@ async fn statement_embedding_batches_without_delaying_settlement() {
         )
         .await;
     }
-    tokio::time::timeout(PROMPT, async {
-        loop {
-            let event = events.next_stage(PROMPT).await.expect("stage completion");
-            if event.memory == evidence && event.kind == StageKind::Extractor {
-                assert!(matches!(
-                    event.outcome,
-                    StageOutcome::Ok | StageOutcome::Empty
-                ));
-                break;
-            }
-        }
-    })
-    .await
-    .expect("extraction settles while statement embeddings are held");
+    tokio::time::timeout(PROMPT, events.extraction_completed(&[evidence]))
+        .await
+        .expect("extraction settles while statement embeddings are held");
     drop(events);
 
     let permits =

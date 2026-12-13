@@ -286,6 +286,7 @@ fn encode_payload(slot: u64, subject: Option<[u8; 16]>) -> EncodePayload {
     )
     .expect("the fixture key source holds both the subject and the space key");
     EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: memory_id(slot),
         request_id: RequestId::from([slot as u8; 16]),
         space_id: SpaceId::from(SPACE),

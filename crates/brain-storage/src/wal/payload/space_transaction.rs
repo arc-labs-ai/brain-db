@@ -1227,6 +1227,7 @@ mod tests {
         sealed_text_len: usize,
     ) -> SpaceEncodePayload {
         let body = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id: MemoryId::pack(namespace_id.raw(), memory_slot, 1),
             request_id: RequestId::from([request_byte; 16]),
             space_id: identity.space(),

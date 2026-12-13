@@ -50,6 +50,7 @@ fn encode_record(slot: u64) -> WalRecord {
     )
     .expect("the fixture key source holds the space-level payload key");
     let payload = EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: MemoryId::pack(1, slot, 1),
         request_id: RequestId::from([0u8; 16]),
         space_id: SpaceId::from([0u8; 16]),

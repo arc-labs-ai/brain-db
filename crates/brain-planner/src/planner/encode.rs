@@ -182,6 +182,7 @@ mod tests {
 
     fn base_request() -> EncodeRequest {
         EncodeRequest {
+            speaker: None,
             text: "hello".into(),
             session_id: 42,
             txn_id: None,

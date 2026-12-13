@@ -113,6 +113,7 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
 
     let id = make_id(slot);
     let phase = Phase::UpsertMemory {
+        speaker: None,
         id,
         text: format!("mem-{slot}"),
         vector: Box::new([0.0_f32; VECTOR_DIM]),

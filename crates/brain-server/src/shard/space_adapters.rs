@@ -177,7 +177,7 @@ impl SpaceStatementVectorPort for SpaceStatementVectorAdapter {
         Box::pin(Arc::clone(&self.owner).statement_vector_targets(limit))
     }
 
-    /// Loads up to `limit` queued statement rows for the target.
+    /// Returns token-fenced claims for the target from its space owner.
     fn load(
         &self,
         target: SpaceDerivationTarget,
@@ -186,7 +186,7 @@ impl SpaceStatementVectorPort for SpaceStatementVectorAdapter {
         Box::pin(Arc::clone(&self.owner).statement_embed_load(target, limit))
     }
 
-    /// Commits a batch and returns the number of vectors stored.
+    /// Applies the claimed tokens through their space owner and returns the number stored.
     fn commit(
         &self,
         target: SpaceDerivationTarget,

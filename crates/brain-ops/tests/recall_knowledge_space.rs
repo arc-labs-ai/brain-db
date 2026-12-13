@@ -111,6 +111,7 @@ fn an_ordinary_write_is_bound_to_its_application_space() {
         let text = "the staging configuration rotates on tuesdays";
         let private = fix.seed_record(writer, seed(text)).raw();
         let request = EncodeRequest {
+            speaker: None,
             text: text.into(),
             session_id: 42,
             txn_id: None,

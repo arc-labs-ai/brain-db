@@ -217,6 +217,7 @@ impl Client {
 
     pub async fn encode(&mut self, space: &str, text: &str) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,
@@ -548,7 +549,11 @@ async fn extraction_fills_the_space_graph() {
         .iter()
         .find(|item| item.memory_id == memory)
         .expect("the memory lists");
-    assert!(listed.entity_count > 0, "the memory mentions its entities");
+    assert_eq!(
+        usize::try_from(listed.entity_count).expect("mention count fits usize"),
+        view.graph_entities.len(),
+        "the contributed memory mentions every entity that its extraction added to the graph"
+    );
 
     drop(svc);
     server.stop().await;

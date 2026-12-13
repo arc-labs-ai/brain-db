@@ -324,3 +324,334 @@ fn assert_recount(path: &std::path::Path, state: &SpaceStateResponse, live_state
         T::as_bytes(row).as_ref().len() as u64
     }
 }
+
+mod settlement {
+    use super::*;
+    use brain_metadata::{
+        api_keys::bits, apply_transition, read_status, FailureCause, MetadataDb, Obligation,
+        ProgressChange, Stage, Transition, WriteKey,
+    };
+    use brain_protocol::ops::space_state::{SpaceStatusRequest, SpaceStatusResponse};
+    use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
+    use brain_protocol::ActAs;
+    use std::path::{Path, PathBuf};
+    use support_harness::{install_multi_namespace_bounds, Server};
+
+    const OTHER: Space = Space::new(NAMESPACE, "other");
+    const REMOTE: Space = Space::new("tenant_other_state", "state");
+
+    async fn start(path: &Path) -> Server {
+        install_multi_namespace_bounds();
+        start_with_real_keystore_drain_disabled(path).await
+    }
+
+    async fn create_generations(path: &Path, spaces: &[Space]) -> Vec<PathBuf> {
+        let server = start(path).await;
+        let mut client = Client::connect(&server, &[NAMESPACE, REMOTE.namespace]).await;
+        for &space in spaces {
+            client.create_space(space, SUBJECT).await;
+            status(&mut client, space.act_as(SUBJECT)).await;
+        }
+        drop(client);
+        server.stop().await;
+        spaces
+            .iter()
+            .map(|&space| support_derived::active_records(path, space, None).1)
+            .collect()
+    }
+
+    fn request(act_as: Option<ActAs>) -> RequestBody {
+        RequestBody::SpaceStatus(SpaceStatusRequest { act_as })
+    }
+
+    async fn status(client: &mut Client, act_as: Option<ActAs>) -> SpaceStatusResponse {
+        let (opcode, body) = client.call(request(act_as)).await;
+        assert_eq!(opcode, 0x00e0, "{body:?}");
+        let ResponseBody::SpaceStatus(status) = body else {
+            panic!("expected SPACE_STATUS, got {body:?}");
+        };
+        status
+    }
+
+    fn obligation(stage: Stage, id: u64) -> Obligation {
+        Obligation::new(stage, u128::from(id).to_be_bytes(), id)
+    }
+
+    fn transition(txn: &redb::WriteTransaction, operation: u64, root: u64, change: ProgressChange) {
+        apply_transition(
+            txn,
+            Transition::new(WriteKey::new(operation, 0), WriteKey::new(root, 0), change),
+        )
+        .expect("apply settlement fixture transition");
+    }
+
+    fn accept(txn: &redb::WriteTransaction, root: u64, obligations: Vec<Obligation>) {
+        transition(txn, root, root, ProgressChange::Accept { obligations });
+    }
+
+    fn transaction(path: &Path, apply: impl FnOnce(&redb::WriteTransaction)) {
+        let db = MetadataDb::open(path).expect("open stopped space records");
+        let txn = db.write_txn().expect("write space records");
+        apply(&txn);
+        txn.commit().expect("commit settlement fixture");
+    }
+
+    fn assert_pending(
+        value: &SpaceStatusResponse,
+        extraction: u64,
+        lexical: u64,
+        queued: u64,
+        running: u64,
+    ) {
+        assert_eq!(
+            (
+                value.extraction_pending,
+                value.lexical_publication_pending,
+                value.statement_vectors_queued,
+                value.statement_vectors_in_flight,
+            ),
+            (extraction, lexical, queued, running),
+            "{value:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_status_never_settles_during_stage_handoff() {
+        let data = tempfile::tempdir().unwrap();
+        let records = create_generations(data.path(), &[SPACE]).await.remove(0);
+        let extraction = obligation(Stage::Extraction, 1);
+        let lexical = obligation(Stage::LexicalPublication, 2);
+        let vector = obligation(Stage::StatementVectors, 3);
+        transaction(&records, |txn| {
+            accept(txn, 1, vec![extraction]);
+            transition(txn, 2, 1, ProgressChange::Start(extraction));
+        });
+
+        let db = MetadataDb::open(&records).unwrap();
+        for (operation, predecessor, successor) in [
+            (3, extraction, Some(lexical)),
+            (5, lexical, Some(vector)),
+            (7, vector, None),
+        ] {
+            let before = db.read_txn().unwrap();
+            let write = db.write_txn().unwrap();
+            transition(
+                &write,
+                operation,
+                1,
+                ProgressChange::Complete {
+                    obligation: predecessor,
+                    count: 1,
+                    successors: successor.into_iter().collect(),
+                },
+            );
+            assert!(!read_status(&db.read_txn().unwrap()).unwrap().settled());
+            write.commit().unwrap();
+            assert!(!read_status(&before).unwrap().settled());
+
+            let after = read_status(&db.read_txn().unwrap()).unwrap();
+            if let Some(next) = successor {
+                assert_eq!(after.counts(next.stage()).queued(), 1);
+                assert!(!after.settled());
+                assert_eq!(after.settled_through_lsn(), 0);
+                let write = db.write_txn().unwrap();
+                transition(&write, operation + 1, 1, ProgressChange::Start(next));
+                write.commit().unwrap();
+                let running = read_status(&db.read_txn().unwrap()).unwrap();
+                assert!(!running.settled());
+                assert_eq!(running.counts(next.stage()).running(), 1);
+            } else {
+                assert!(after.settled());
+                assert_eq!(after.settled_through_lsn(), 1);
+            }
+        }
+        drop(db);
+
+        let server = start(data.path()).await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        let final_status = status(&mut client, SPACE.act_as(SUBJECT)).await;
+        assert!(final_status.settled);
+        assert_eq!(final_status.accepted_write_lsn, 1);
+        assert_eq!(final_status.settled_through_lsn, 1);
+        assert_pending(&final_status, 0, 0, 0, 0);
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_status_counts_survive_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let records = create_generations(data.path(), &[SPACE]).await.remove(0);
+        let extraction = obligation(Stage::Extraction, 1);
+        let lexical = obligation(Stage::LexicalPublication, 2);
+        let vector = obligation(Stage::StatementVectors, 3);
+        let failed = obligation(Stage::Extraction, 4);
+        transaction(&records, |txn| {
+            accept(txn, 1, vec![failed]);
+            accept(txn, 2, vec![extraction, lexical, vector]);
+            transition(txn, 3, 2, ProgressChange::Start(vector));
+            transition(txn, 4, 1, ProgressChange::Start(failed));
+            transition(
+                txn,
+                5,
+                1,
+                ProgressChange::Fail {
+                    obligation: failed,
+                    cause: FailureCause::RetryExhausted,
+                },
+            );
+        });
+
+        let mut previous = None;
+        for _ in 0..2 {
+            let server = start(data.path()).await;
+            let mut client = Client::connect(&server, &[NAMESPACE]).await;
+            let value = status(&mut client, SPACE.act_as(SUBJECT)).await;
+            assert_pending(&value, 1, 1, 0, 1);
+            assert_eq!(value.accepted_write_lsn, 2);
+            assert_eq!(value.settled_through_lsn, 0);
+            assert!(!value.settled);
+            assert_eq!(value.failed_writes, 1);
+            assert_eq!(value.first_failure, value.latest_failure);
+            let failure = value.latest_failure.as_ref().expect("durable failure");
+            assert_eq!(failure.write_lsn, 1);
+            assert_eq!(failure.member, 0);
+            assert_eq!(failure.stage, LifecycleStage::Extraction);
+            assert_eq!(failure.cause, LifecycleFailureCause::RetryExhausted);
+            if let Some(previous) = previous {
+                assert_eq!(value, previous);
+            }
+            previous = Some(value);
+            drop(client);
+            server.stop().await;
+        }
+        transaction(&records, |txn| {
+            transition(txn, 6, 2, ProgressChange::Start(extraction));
+            transition(txn, 7, 2, ProgressChange::Start(lexical));
+            for (operation, obligation) in [(8, extraction), (9, lexical), (10, vector)] {
+                transition(
+                    txn,
+                    operation,
+                    2,
+                    ProgressChange::Complete {
+                        obligation,
+                        count: 1,
+                        successors: Vec::new(),
+                    },
+                );
+            }
+        });
+        let server = start(data.path()).await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        let failed_only = status(&mut client, SPACE.act_as(SUBJECT)).await;
+        assert_pending(&failed_only, 0, 0, 0, 0);
+        assert_eq!(failed_only.failed_writes, 1);
+        assert_eq!(failed_only.settled_through_lsn, 0);
+        assert!(!failed_only.settled);
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_status_is_exact_space_and_bounds_owner_reads() {
+        let data = tempfile::tempdir().unwrap();
+        let records = create_generations(data.path(), &[SPACE, OTHER, REMOTE]).await;
+        transaction(&records[0], |txn| {
+            accept(txn, 1, vec![obligation(Stage::Extraction, 1)]);
+        });
+        transaction(&records[1], |txn| {
+            accept(txn, 2, vec![obligation(Stage::LexicalPublication, 2)]);
+        });
+        let server = start(data.path()).await;
+        let mut client = Client::connect(&server, &[NAMESPACE, REMOTE.namespace]).await;
+        let first = status(&mut client, SPACE.act_as(SUBJECT)).await;
+        let second = status(&mut client, OTHER.act_as(SUBJECT)).await;
+        let remote = status(&mut client, REMOTE.act_as(SUBJECT)).await;
+        assert_pending(&first, 1, 0, 0, 0);
+        assert_pending(&second, 0, 1, 0, 0);
+        assert_pending(&remote, 0, 0, 0, 0);
+        assert_eq!(first.accepted_write_lsn, 1);
+        assert_eq!(second.accepted_write_lsn, 2);
+        assert_eq!(remote.accepted_write_lsn, 0);
+        assert!(!first.settled);
+        assert!(!second.settled);
+        assert!(remote.settled);
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_status_cost_is_independent_of_corpus_size() {
+        let data = tempfile::tempdir().unwrap();
+        let records = create_generations(data.path(), &[SPACE, OTHER]).await;
+        for (path, roots) in records.iter().zip([4, 4096]) {
+            transaction(path, |txn| {
+                for root in 1..=roots {
+                    accept(txn, root, vec![obligation(Stage::Extraction, root)]);
+                }
+            });
+        }
+        let server = start(data.path()).await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        for (space, roots) in [(SPACE, 4), (OTHER, 4096)] {
+            let result = status(&mut client, space.act_as(SUBJECT)).await;
+            assert_pending(&result, roots, 0, 0, 0);
+            assert_eq!(result.accepted_write_lsn, roots);
+            assert_eq!(result.settled_through_lsn, 0);
+            assert!(!result.settled);
+        }
+        server.stop().await;
+    }
+
+    async fn refusal(client: &mut Client, act_as: Option<ActAs>, code: ErrorCodeWire) {
+        let (_, body) = client.call(request(act_as)).await;
+        assert!(
+            matches!(&body, ResponseBody::Error(error) if error.code == code),
+            "{body:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_status_requires_recall_and_refuses_unknown_space() {
+        let data = tempfile::tempdir().unwrap();
+        let server = start(data.path()).await;
+        let mut admin = Client::connect(&server, &[NAMESPACE]).await;
+        admin.create_space(SPACE, SUBJECT).await;
+
+        let mut bound =
+            Client::connect_with_token(&server, &server.mint(NAMESPACE, SPACE.id(), bits::RECALL))
+                .await;
+        assert!(status(&mut bound, None).await.settled);
+        let mut denied =
+            Client::connect_with_token(&server, &server.mint(NAMESPACE, SPACE.id(), bits::ENCODE))
+                .await;
+        refusal(&mut denied, None, ErrorCodeWire::PermissionDenied).await;
+
+        let token = server.mint_with_may_act(
+            "svc",
+            [0; 16],
+            bits::ACT_AS | bits::RECALL | bits::ENCODE,
+            vec![NAMESPACE.into()],
+        );
+        let mut delegated = Client::connect_with_token(&server, &token).await;
+        let mut selector = SPACE.act_as(SUBJECT).unwrap();
+        selector.grant = bits::RECALL;
+        assert!(status(&mut delegated, Some(selector.clone())).await.settled);
+        selector.grant = bits::ENCODE;
+        refusal(
+            &mut delegated,
+            Some(selector.clone()),
+            ErrorCodeWire::PermissionDenied,
+        )
+        .await;
+        selector.grant = bits::RECALL;
+        selector.space = "never-created".into();
+        refusal(
+            &mut delegated,
+            Some(selector.clone()),
+            ErrorCodeWire::InvalidArgument,
+        )
+        .await;
+        let unbound_token = server.mint(NAMESPACE, [0; 16], bits::RECALL);
+        let mut unbound = Client::connect_with_token(&server, &unbound_token).await;
+        refusal(&mut unbound, None, ErrorCodeWire::SpaceRequired).await;
+        server.stop().await;
+    }
+}

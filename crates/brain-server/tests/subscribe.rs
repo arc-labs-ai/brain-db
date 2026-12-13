@@ -13,7 +13,8 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::{
     CancelStreamRequest, CancellationReason, EncodeRequest, EncodeVectorDirectRequest,
     MemoryKindWire, PingRequest, RequestBody, SimilarityFilter, SpaceCreateRequest,
-    SubscribeRequest, SubscriptionFilter, UnsubscribeRequest,
+    SubscribeRequest, SubscriptionCursor, SubscriptionFilter, SubscriptionJournalEvent,
+    UnsubscribeRequest,
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::Frame;
@@ -375,7 +376,7 @@ fn subscribe_request(filter: SubscriptionFilter) -> SubscribeRequest {
     SubscribeRequest {
         filter,
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 100,
         act_as: None,
     }
@@ -383,6 +384,7 @@ fn subscribe_request(filter: SubscriptionFilter) -> SubscribeRequest {
 
 fn encode_request(text: &str) -> EncodeRequest {
     EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
@@ -495,6 +497,7 @@ async fn unsubscribe_emits_final_eos_and_response() {
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
     complete_handshake(&mut client, &server.mint(space_id)).await;
+    create_space(&mut client, 99).await;
 
     let sub_stream = 7u32;
     send_frame(
@@ -556,6 +559,7 @@ async fn cancel_stream_terminates_subscription() {
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
     complete_handshake(&mut client, &server.mint(space_id)).await;
+    create_space(&mut client, 99).await;
 
     let sub_stream = 3u32;
     send_frame(
@@ -609,17 +613,24 @@ async fn cancel_stream_terminates_subscription() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subscribe_from_lsn_past_tail_is_accepted() {
-    // A start position beyond the WAL tail subscribes to live events.
+async fn subscribe_cursor_past_tail_is_refused() {
     let server = start_with_shards(1).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
     complete_handshake(&mut client, &server.mint(space_id)).await;
 
+    create_space(&mut client, 99).await;
+    encode_and_get_id(&mut client, 1, "historical memory").await;
+    let mut history = TcpStream::connect(server.addr).await.expect("history");
+    complete_handshake(&mut history, &server.mint(space_id)).await;
+    let mut cursor = first_history_cursor(&mut history, 3, space_id).await;
+    drop(history);
+    cursor.position = u64::MAX;
+
     let req = SubscribeRequest {
         filter: own_filter(space_id),
         include_history: true,
-        from_lsn: Some(123),
+        from_cursor: Some(cursor),
         max_inflight: 100,
         act_as: None,
     };
@@ -635,17 +646,7 @@ async fn subscribe_from_lsn_past_tail_is_accepted() {
     )
     .await;
 
-    // Should NOT receive an ERROR within a short window. Receiving
-    // nothing (silence) is the expected outcome: replay yields zero
-    // records, then the task awaits the live tail.
-    let maybe = read_event_within(&mut client, Duration::from_millis(300)).await;
-    if let Some(frame) = maybe {
-        assert_ne!(
-            frame.header.opcode_u16(),
-            Opcode::Error.as_u16(),
-            "from_lsn past tail must not error; got an Error frame"
-        );
-    }
+    assert_subscribe_error(&mut client, sub_stream, ErrorCodeWire::InvalidArgument).await;
 
     server.stop().await;
 }
@@ -658,6 +659,7 @@ async fn double_subscribe_with_same_stream_id_errors() {
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
     complete_handshake(&mut client, &server.mint(space_id)).await;
+    create_space(&mut client, 99).await;
 
     let sub_stream = 15u32;
     let req = RequestBody::Subscribe(subscribe_request(own_filter(space_id))).encode();
@@ -693,24 +695,11 @@ async fn double_subscribe_with_same_stream_id_errors() {
 // `cancel_stream_terminates_subscription` tests already cover the
 // registry's contract end-to-end on the wire.)
 
-// ---------------------------------------------------------------------------
-// WAL-replay end-to-end (subscribe --start-lsn). Encodes
-// memories BEFORE the subscriber connects, then subscribes with
-// from_lsn=1 and asserts the historical events arrive — proof that
-// the writer is WAL-recording substrate ops and the connection-layer
-// replay prologue projects them back into SUBSCRIBE_EVENT frames.
-// ---------------------------------------------------------------------------
-
-#[ignore = "space writes publish no subscribe events yet (P2d)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subscribe_from_lsn_replays_historical_encodes() {
+async fn subscribe_cursor_resumes_lifecycle_history() {
     let server = start_with_shards(1).await;
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
-    // 1. ENCODE two memories on a writer connection BEFORE any
-    //    subscriber exists. The live event bus has no listeners, so
-    //    these events are only durable in the WAL — making this a
-    //    real replay test, not a live-tail test in disguise.
     let mut writer = TcpStream::connect(server.addr).await.expect("writer");
     complete_handshake(&mut writer, &server.mint(space_id)).await;
     create_space(&mut writer, 99).await;
@@ -739,9 +728,9 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
     // Give the WAL group commit a moment to fsync.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // 2. Now open a fresh subscriber and request --start-lsn=1.
     let mut sub = TcpStream::connect(server.addr).await.expect("sub");
     complete_handshake(&mut sub, &server.mint(space_id)).await;
+    let cursor = first_history_cursor(&mut writer, 101, space_id).await;
     let sub_stream = 11u32;
     send_frame(
         &mut sub,
@@ -752,7 +741,7 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
             RequestBody::Subscribe(SubscribeRequest {
                 filter: own_filter(space_id),
                 include_history: false,
-                from_lsn: Some(1),
+                from_cursor: Some(cursor),
                 max_inflight: 100,
                 act_as: None,
             })
@@ -761,12 +750,6 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
     )
     .await;
 
-    // 3. Expect at least two SUBSCRIBE_EVENT frames on `sub_stream`
-    //    (the two replayed encodes). The replay path projects the
-    //    WAL records via `EventEnvelope::from_wal_record`, so they
-    //    carry the same shape as live events. Higher read budget +
-    //    longer timeout so the SubscribeResp + framing latency
-    //    doesn't squeeze us out.
     let mut replayed_events = 0;
     for _ in 0..10 {
         let Some(frame) = read_event_within(&mut sub, Duration::from_secs(3)).await else {
@@ -782,6 +765,9 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
             && frame.header.stream_id_u32() == sub_stream
             && frame.header.flags_u8() & FLAG_EOS == 0
         {
+            let delivered = history_event(&frame);
+            assert_eq!(delivered.generation, cursor.generation);
+            assert!(delivered.position > cursor.position);
             replayed_events += 1;
             if replayed_events >= 2 {
                 break;
@@ -796,22 +782,12 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
     server.stop().await;
 }
 
-/// `include_history: true` with no explicit `from_lsn` must replay the
-/// retained WAL history, exactly as `from_lsn: Some(_)` does. Encodes
-/// two memories BEFORE any subscriber exists (so they live only in the
-/// WAL, not a live listener's buffer), then subscribes with
-/// `include_history: true` / `from_lsn: None` and asserts the historical
-/// events arrive. Before `include_history` was wired, the flag was
-/// silently ignored and this subscription would have started at the live
-/// tail, seeing nothing.
-#[ignore = "space writes publish no subscribe events yet (P2d)"]
+/// History without an explicit cursor starts at the beginning of the journal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_include_history_replays_historical_encodes() {
     let server = start_with_shards(1).await;
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
-    // ENCODE two memories with no subscriber attached — durable only in
-    // the WAL, so this exercises replay, not a live-tail path.
     let mut writer = TcpStream::connect(server.addr).await.expect("writer");
     complete_handshake(&mut writer, &server.mint(space_id)).await;
     create_space(&mut writer, 99).await;
@@ -837,8 +813,6 @@ async fn subscribe_include_history_replays_historical_encodes() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Subscribe with include_history=true and NO from_lsn — the flag
-    // alone must trigger retained-history replay.
     let mut sub = TcpStream::connect(server.addr).await.expect("sub");
     complete_handshake(&mut sub, &server.mint(space_id)).await;
     let sub_stream = 11u32;
@@ -851,7 +825,7 @@ async fn subscribe_include_history_replays_historical_encodes() {
             RequestBody::Subscribe(SubscribeRequest {
                 filter: own_filter(space_id),
                 include_history: true,
-                from_lsn: None,
+                from_cursor: None,
                 max_inflight: 100,
                 act_as: None,
             })
@@ -875,6 +849,7 @@ async fn subscribe_include_history_replays_historical_encodes() {
             && frame.header.stream_id_u32() == sub_stream
             && frame.header.flags_u8() & FLAG_EOS == 0
         {
+            assert_eq!(history_event(&frame).position, replayed_events + 1);
             replayed_events += 1;
             if replayed_events >= 2 {
                 break;
@@ -1026,11 +1001,8 @@ async fn subscribe_spaces_filter_isolates_per_space() {
     server.stop().await;
 }
 
-#[ignore = "space writes publish no subscribe events yet (P2d)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
-    // from_lsn=0 means "everything still in the WAL"
-    // says this is not an error.
+async fn subscribe_zero_cursor_replays_first_lifecycle_event() {
     let server = start_with_shards(1).await;
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
@@ -1052,6 +1024,11 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
 
     let mut sub = TcpStream::connect(server.addr).await.expect("sub");
     complete_handshake(&mut sub, &server.mint(space_id)).await;
+    let cursor = first_history_cursor(&mut writer, 101, space_id).await;
+    let cursor = SubscriptionCursor {
+        position: 0,
+        ..cursor
+    };
     let sub_stream = 17u32;
     send_frame(
         &mut sub,
@@ -1062,7 +1039,7 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
             RequestBody::Subscribe(SubscribeRequest {
                 filter: own_filter(space_id),
                 include_history: false,
-                from_lsn: Some(0),
+                from_cursor: Some(cursor),
                 max_inflight: 100,
                 act_as: None,
             })
@@ -1080,6 +1057,9 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
             && frame.header.stream_id_u32() == sub_stream
             && frame.header.flags_u8() & FLAG_EOS == 0
         {
+            let delivered = history_event(&frame);
+            assert_eq!(delivered.generation, cursor.generation);
+            assert_eq!(delivered.position, 1);
             got_event = true;
             break;
         }
@@ -1087,17 +1067,45 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
             let body =
                 ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
                     .expect("decode");
-            panic!("from_lsn=0 must NOT error; got: {body:?}");
+            panic!("zero cursor must be accepted; got: {body:?}");
         }
     }
-    assert!(got_event, "from_lsn=0 should replay the WAL");
+    assert!(got_event, "zero cursor should replay the journal");
 
     server.stop().await;
 }
 
+async fn first_history_cursor(
+    client: &mut TcpStream,
+    stream: u32,
+    space: [u8; 16],
+) -> SubscriptionCursor {
+    send_history_subscribe(client, stream, space).await;
+    let frame = read_event_within(client, Duration::from_secs(3))
+        .await
+        .expect("first historical event");
+    assert_eq!(frame.header.stream_id_u32(), stream);
+    history_event(&frame)
+}
+
+fn history_event(frame: &Frame) -> SubscriptionCursor {
+    let body = ResponseBody::decode(
+        Opcode::SubscribeEvent,
+        support_harness::operation_frame_body(frame),
+    )
+    .expect("decode historical event");
+    let ResponseBody::SubscribeEvent(event) = body else {
+        panic!("expected subscription event: {body:?}");
+    };
+    let Some(SubscriptionJournalEvent::Lifecycle(event)) = event.journal.as_deref() else {
+        panic!("expected lifecycle journal event: {:?}", event.journal);
+    };
+    event.cursor
+}
+
 async fn send_history_subscribe(client: &mut TcpStream, stream_id: u32, space: [u8; 16]) {
     let mut request = subscribe_request(own_filter(space));
-    request.from_lsn = Some(0);
+    request.include_history = true;
     send_frame(
         client,
         Frame::new(
@@ -1200,75 +1208,105 @@ async fn assert_history_setup_finished(
     }
 }
 
-fn single_blocking_worker_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .expect("runtime")
-}
-
-async fn pause_blocking_worker() -> tokio::sync::oneshot::Sender<()> {
-    let (entered, ready) = tokio::sync::oneshot::channel();
-    let (release, resume) = tokio::sync::oneshot::channel();
-    tokio::task::spawn_blocking(move || {
-        entered.send(()).expect("test awaiting worker");
-        let _ = resume.blocking_recv();
-    });
-    ready.await.expect("worker started");
-    release
-}
-
-#[test]
-fn ping_stays_responsive_during_history_subscribe_setup() {
-    single_blocking_worker_runtime().block_on(async {
-        let limits = ConnectionLimits {
-            max_concurrent_requests: 1,
-            ..ConnectionLimits::default()
-        };
-        let server = start_with_shards_and_limits(1, limits).await;
-        let space = *uuid::Uuid::now_v7().as_bytes();
-        let mut client = TcpStream::connect(server.addr).await.expect("connect");
-        complete_handshake(&mut client, &server.mint(space)).await;
-        create_space(&mut client, 299).await;
-        for index in 0..128 {
-            let text = format!("historical entry {index} {}", "history data ".repeat(128));
-            encode_and_get_id(&mut client, 2 * index + 1, &text).await;
-        }
-
-        let release = pause_blocking_worker().await;
-        send_history_subscribe(&mut client, 301, space).await;
-        send_history_subscribe(&mut client, 303, space).await;
-        assert_subscribe_error(&mut client, 303, ErrorCodeWire::StreamLimitExceeded).await;
-
-        send_frame(
-            &mut client,
-            Frame::new(
-                Opcode::Ping.as_u16(),
-                FLAG_EOS,
-                0,
-                RequestBody::Ping(PingRequest {
-                    client_timestamp_unix_nanos: 42,
+async fn pause_owner_blocking_workers(
+    server: &Server,
+    space: [u8; 16],
+) -> Vec<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let caller = brain_ops::RequestCaller::from_scope(
+        brain_core::SpaceId(uuid::Uuid::from_bytes(space)),
+        [0; 16],
+        [0; 16],
+        "test".into(),
+        brain_metadata::api_keys::bits::RECALL,
+    );
+    let mut workers = Vec::new();
+    for _ in 0..brain_server::machine::SHARD_BLOCKING_THREADS {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let owner = server.handles[0].clone();
+        let caller = caller.clone();
+        let job = tokio::spawn(async move {
+            owner
+                .subscription_read(caller, move |_| {
+                    entered.send(()).expect("test awaiting owner worker");
+                    resume.blocking_recv().expect("release owner worker");
+                    Ok(())
                 })
-                .encode(),
-            ),
-        )
-        .await;
-        let pong = read_event_within(&mut client, Duration::from_secs(1))
+                .await
+                .expect("owner read");
+        });
+        tokio::time::timeout(Duration::from_secs(5), ready)
             .await
-            .expect("Pong while history setup is waiting");
-        assert_eq!(pong.header.opcode_u16(), Opcode::Pong.as_u16());
-        assert_eq!(pong.header.stream_id_u32(), 0);
+            .expect("owner worker admission")
+            .expect("owner worker started");
+        workers.push((release, job));
+    }
+    workers
+}
 
+async fn resume_owner_blocking_workers(
+    workers: Vec<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
+) {
+    for (release, job) in workers {
         release.send(()).expect("release worker");
-        assert_history_setup_finished(&mut client, 301, 305, 307).await;
-        drop(client);
-        server.stop().await;
-    });
+        job.await.expect("owner worker finished");
+    }
 }
 
 #[tokio::test]
-async fn subscribe_wal_open_error_releases_stream_and_request_slots() {
+async fn ping_stays_responsive_during_history_subscribe_setup() {
+    let limits = ConnectionLimits {
+        max_concurrent_requests: 1,
+        ..ConnectionLimits::default()
+    };
+    let server = start_with_shards_and_limits(1, limits).await;
+    let space = *uuid::Uuid::now_v7().as_bytes();
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    complete_handshake(&mut client, &server.mint(space)).await;
+    create_space(&mut client, 299).await;
+    for index in 0..128 {
+        let text = format!("historical entry {index} {}", "history data ".repeat(128));
+        encode_and_get_id(&mut client, 2 * index + 1, &text).await;
+    }
+
+    let workers = pause_owner_blocking_workers(&server, space).await;
+    send_history_subscribe(&mut client, 301, space).await;
+    send_history_subscribe(&mut client, 303, space).await;
+    assert_subscribe_error(&mut client, 303, ErrorCodeWire::StreamLimitExceeded).await;
+
+    send_frame(
+        &mut client,
+        Frame::new(
+            Opcode::Ping.as_u16(),
+            FLAG_EOS,
+            0,
+            RequestBody::Ping(PingRequest {
+                client_timestamp_unix_nanos: 42,
+            })
+            .encode(),
+        ),
+    )
+    .await;
+    let pong = read_event_within(&mut client, Duration::from_secs(1))
+        .await
+        .expect("Pong while history setup is waiting");
+    assert_eq!(pong.header.opcode_u16(), Opcode::Pong.as_u16());
+    assert_eq!(pong.header.stream_id_u32(), 0);
+
+    resume_owner_blocking_workers(workers).await;
+    assert_history_setup_finished(&mut client, 301, 305, 307).await;
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn subscribe_cursor_error_releases_stream_and_request_slots() {
     let limits = ConnectionLimits {
         max_concurrent_requests: 1,
         max_concurrent_subscriptions: 1,
@@ -1281,85 +1319,95 @@ async fn subscribe_wal_open_error_releases_stream_and_request_slots() {
     create_space(&mut client, 99).await;
     encode_and_get_id(&mut client, 1, "historical memory").await;
 
-    let malformed = server.handles[0].wal_dir().join("9999999999.wal");
-    std::fs::write(&malformed, []).expect("create malformed WAL segment");
-    send_history_subscribe(&mut client, 3, space).await;
-    assert_subscribe_error(&mut client, 3, ErrorCodeWire::Internal).await;
+    let mut invalid = subscribe_request(own_filter(space));
+    invalid.from_cursor = Some(SubscriptionCursor {
+        generation: [0; 16],
+        position: 0,
+    });
+    send_frame(
+        &mut client,
+        Frame::new(
+            Opcode::SubscribeReq.as_u16(),
+            FLAG_EOS,
+            3,
+            RequestBody::Subscribe(invalid).encode(),
+        ),
+    )
+    .await;
+    assert_subscribe_error(&mut client, 3, ErrorCodeWire::InvalidArgument).await;
 
-    std::fs::remove_file(malformed).expect("remove malformed WAL segment");
     send_history_subscribe(&mut client, 3, space).await;
     assert_history_setup_finished(&mut client, 3, 5, 7).await;
     drop(client);
     server.stop().await;
 }
 
-#[test]
-fn disconnect_ends_pending_history_subscribe() {
-    single_blocking_worker_runtime().block_on(async {
-        let limits = ConnectionLimits {
-            max_concurrent_requests: 1,
-            ..ConnectionLimits::default()
-        };
-        let server = start_with_shards_and_limits(1, limits).await;
-        let space = *uuid::Uuid::now_v7().as_bytes();
-        let mut client = TcpStream::connect(server.addr).await.expect("connect");
-        complete_handshake(&mut client, &server.mint(space)).await;
+#[tokio::test]
+async fn disconnect_ends_pending_history_subscribe() {
+    let limits = ConnectionLimits {
+        max_concurrent_requests: 1,
+        ..ConnectionLimits::default()
+    };
+    let server = start_with_shards_and_limits(1, limits).await;
+    let space = *uuid::Uuid::now_v7().as_bytes();
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    complete_handshake(&mut client, &server.mint(space)).await;
 
-        let release = pause_blocking_worker().await;
-        send_history_subscribe(&mut client, 1, space).await;
-        send_history_subscribe(&mut client, 3, space).await;
-        assert_subscribe_error(&mut client, 3, ErrorCodeWire::StreamLimitExceeded).await;
+    create_space(&mut client, 99).await;
+    let workers = pause_owner_blocking_workers(&server, space).await;
+    send_history_subscribe(&mut client, 1, space).await;
+    send_history_subscribe(&mut client, 3, space).await;
+    assert_subscribe_error(&mut client, 3, ErrorCodeWire::StreamLimitExceeded).await;
 
-        send_frame(
-            &mut client,
-            Frame::new(
-                Opcode::CancelStream.as_u16(),
-                FLAG_EOS,
-                5,
-                RequestBody::CancelStream(CancelStreamRequest {
-                    target_stream_id: 1,
-                    reason: CancellationReason::ClientUnneeded,
-                })
-                .encode(),
-            ),
-        )
-        .await;
-        let mut saw_ack = false;
-        let mut saw_eos = false;
-        for _ in 0..2 {
-            let frame = read_event_within(&mut client, Duration::from_secs(1))
-                .await
-                .expect("pending subscription cancellation");
-            match frame.header.opcode_u16() {
-                opcode if opcode == Opcode::CancelStreamAck.as_u16() => {
-                    assert_eq!(frame.header.stream_id_u32(), 5);
-                    saw_ack = true;
-                }
-                opcode if opcode == Opcode::SubscribeEvent.as_u16() => {
-                    assert_eq!(frame.header.stream_id_u32(), 1);
-                    assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
-                    saw_eos = true;
-                }
-                opcode => panic!("unexpected cancellation opcode {opcode}"),
-            }
-        }
-        assert!(saw_ack && saw_eos);
-
-        send_history_subscribe(&mut client, 7, space).await;
-        send_history_subscribe(&mut client, 9, space).await;
-        assert_subscribe_error(&mut client, 9, ErrorCodeWire::StreamLimitExceeded).await;
-
-        client.shutdown().await.expect("half-close client socket");
-        let mut byte = [0];
-        let count = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+    send_frame(
+        &mut client,
+        Frame::new(
+            Opcode::CancelStream.as_u16(),
+            FLAG_EOS,
+            5,
+            RequestBody::CancelStream(CancelStreamRequest {
+                target_stream_id: 1,
+                reason: CancellationReason::ClientUnneeded,
+            })
+            .encode(),
+        ),
+    )
+    .await;
+    let mut saw_ack = false;
+    let mut saw_eos = false;
+    for _ in 0..2 {
+        let frame = read_event_within(&mut client, Duration::from_secs(1))
             .await
-            .expect("server closes while the WAL worker is paused")
-            .expect("read EOF");
-        assert_eq!(count, 0);
-        release.send(()).expect("release worker");
+            .expect("pending subscription cancellation");
+        match frame.header.opcode_u16() {
+            opcode if opcode == Opcode::CancelStreamAck.as_u16() => {
+                assert_eq!(frame.header.stream_id_u32(), 5);
+                saw_ack = true;
+            }
+            opcode if opcode == Opcode::SubscribeEvent.as_u16() => {
+                assert_eq!(frame.header.stream_id_u32(), 1);
+                assert_ne!(frame.header.flags_u8() & FLAG_EOS, 0);
+                saw_eos = true;
+            }
+            opcode => panic!("unexpected cancellation opcode {opcode}"),
+        }
+    }
+    assert!(saw_ack && saw_eos);
 
-        server.stop().await;
-    });
+    send_history_subscribe(&mut client, 7, space).await;
+    send_history_subscribe(&mut client, 9, space).await;
+    assert_subscribe_error(&mut client, 9, ErrorCodeWire::StreamLimitExceeded).await;
+
+    client.shutdown().await.expect("half-close client socket");
+    let mut byte = [0];
+    let count = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+        .await
+        .expect("server closes while the blocking worker is paused")
+        .expect("read EOF");
+    assert_eq!(count, 0);
+    resume_owner_blocking_workers(workers).await;
+
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1376,6 +1424,7 @@ async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
     let space_id = *uuid::Uuid::now_v7().as_bytes();
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     complete_handshake(&mut client, &server.mint(space_id)).await;
+    create_space(&mut client, 99).await;
 
     // Pending and active subscriptions both count against the cap.
     for stream in [1u32, 3u32] {
@@ -1718,6 +1767,7 @@ async fn subscribe_similar_to_bad_reference_is_rejected() {
     let space_id = *uuid::Uuid::now_v7().as_bytes();
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     complete_handshake(&mut client, &server.mint(space_id)).await;
+    create_space(&mut client, 99).await;
 
     // A reference id that was never encoded → the shard resolves no
     // vector → the subscribe is rejected with InvalidArgument.

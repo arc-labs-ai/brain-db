@@ -52,6 +52,7 @@ pub enum StatementTextOp {
         space: SpaceId,
         id: StatementId,
     },
+    Tracked(TrackedStatementPublication),
     /// Erase the space's statement-text index. Its writer is closed and its
     /// directory removed before the ack, so the space's statements are no
     /// longer searchable and their plaintext is off the disk.
@@ -64,11 +65,45 @@ pub enum StatementTextOp {
     },
 }
 
+/// One exact-space statement publication with a single visibility result.
+#[derive(Debug, Clone)]
+pub struct TrackedStatementPublication {
+    space: brain_index::SpaceAddress,
+    ops: Vec<StatementTextOp>,
+    ack: Sender<Result<(), StatementPublicationError>>,
+}
+
+#[derive(Debug, Error)]
+pub enum StatementPublicationError {
+    #[error("statement text indexing is unavailable")]
+    Unavailable,
+    #[error("statement publication exceeds the derivation batch bound or spans spaces")]
+    InvalidBatch,
+    #[error("statement publication did not receive an acknowledgement")]
+    Interrupted,
+    #[error("statement text write failed: {0}")]
+    Write(#[source] TantivyError),
+    #[error("statement text commit failed")]
+    Commit,
+    #[error("statement text reader could not see the commit: {0}")]
+    Reader(String),
+}
+
+impl TrackedStatementPublication {
+    #[cfg(target_os = "linux")]
+    fn acknowledge(&self, result: Result<(), StatementPublicationError>) {
+        if self.ack.try_send(result).is_err() {
+            tracing::debug!("statement publication acknowledgement receiver dropped");
+        }
+    }
+}
+
 /// The space whose index this op is written to. Carried on every variant:
 /// neither a statement id nor a space id names a namespace.
 #[cfg(target_os = "linux")]
 fn op_space(op: &StatementTextOp) -> brain_index::SpaceAddress {
     match op {
+        StatementTextOp::Tracked(batch) => batch.space,
         StatementTextOp::Upsert {
             namespace, space, ..
         }
@@ -109,6 +144,38 @@ impl StatementTextDispatcher {
             .send_async(op)
             .await
             .map_err(|_| super::IndexerClosed)
+    }
+
+    pub async fn publish_tracked_documents(
+        &self,
+        space: brain_index::SpaceAddress,
+        documents: Vec<brain_metadata::SpaceStatementDocument>,
+    ) -> Result<(), StatementPublicationError> {
+        let max_documents =
+            brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
+        if documents.len() > max_documents
+            || documents
+                .iter()
+                .any(|document| document.space != space.space())
+        {
+            return Err(StatementPublicationError::InvalidBatch);
+        }
+        let ops = documents
+            .into_iter()
+            .map(|document| super::updates::statement_upsert(space.namespace(), document))
+            .collect();
+        let (ack, result) = bounded(1);
+        self.dispatch(StatementTextOp::Tracked(TrackedStatementPublication {
+            space,
+            ops,
+            ack,
+        }))
+        .await
+        .map_err(|_| StatementPublicationError::Unavailable)?;
+        result
+            .recv_async()
+            .await
+            .map_err(|_| StatementPublicationError::Interrupted)?
     }
 }
 
@@ -373,7 +440,23 @@ async fn flush_space(
         })
         .await
     {
-        super::Checkout::Quiesced => return true,
+        super::Checkout::Quiesced => {
+            if let Some(ops) = pending.get_mut(&space) {
+                ops.retain(|op| {
+                    if let StatementTextOp::Tracked(batch) = op {
+                        batch.acknowledge(Err(StatementPublicationError::Interrupted));
+                        *pending_total -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if ops.is_empty() {
+                    pending.remove(&space);
+                }
+            }
+            return true;
+        }
         super::Checkout::NoPermit => {
             tracing::debug!(
                 target: "brain_ops::text_indexer",
@@ -401,7 +484,8 @@ async fn flush_space(
 
     let ops = pending.remove(&space).unwrap_or_default();
     *pending_total = pending_total.saturating_sub(ops.len());
-    let (open, ok) = flush_off_reactor(open, ops).await;
+    let indexes = Arc::clone(writers.indexes());
+    let (open, ok) = flush_off_reactor(open, ops, indexes, space).await;
     if !ok {
         writers.discard(open);
         return false;
@@ -447,23 +531,74 @@ async fn flush_all(
 async fn flush_off_reactor(
     open: super::OpenWriter<StatementFields>,
     ops: Vec<StatementTextOp>,
+    indexes: Arc<brain_index::LexicalIndexes>,
+    space: brain_index::SpaceAddress,
 ) -> (super::OpenWriter<StatementFields>, bool) {
+    let span = tracing::Span::current();
     glommio::executor()
         .spawn_blocking(move || {
-            let mut open = open;
-            for op in &ops {
-                if let Err(err) = apply_op(&mut open.writer, &open.fields, op) {
-                    warn!(
-                        target: "brain_ops::text_indexer",
-                        error = %err,
-                        "statement text indexer write failed; skipping op",
-                    );
+            span.in_scope(|| {
+                let mut open = open;
+                let mut tracked = Vec::new();
+                for op in ops {
+                    if let StatementTextOp::Tracked(batch) = op {
+                        let result = batch
+                            .ops
+                            .iter()
+                            .try_for_each(|op| apply_op(&mut open.writer, &open.fields, op));
+                        if let Err(error) = result {
+                            batch.acknowledge(Err(StatementPublicationError::Write(error)));
+                        } else {
+                            tracked.push(batch);
+                        }
+                    } else if let Err(err) = apply_op(&mut open.writer, &open.fields, &op) {
+                        warn!(
+                            target: "brain_ops::text_indexer",
+                            error = %err,
+                            "statement text indexer write failed; skipping op",
+                        );
+                    }
                 }
-            }
-            let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
-            (open, ok)
+                let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
+                if !tracked.is_empty() {
+                    let visibility =
+                        ok.then(|| reload_statement_reader(&indexes, space, &open.commit_gen));
+                    for batch in tracked {
+                        let result = match &visibility {
+                            Some(Ok(())) => Ok(()),
+                            Some(Err(error)) => {
+                                Err(StatementPublicationError::Reader(error.clone()))
+                            }
+                            None => Err(StatementPublicationError::Commit),
+                        };
+                        batch.acknowledge(result);
+                    }
+                }
+                (open, ok)
+            })
         })
         .await
+}
+
+#[cfg(target_os = "linux")]
+fn reload_statement_reader(
+    indexes: &brain_index::LexicalIndexes,
+    space: brain_index::SpaceAddress,
+    committed_generation: &Arc<AtomicU64>,
+) -> Result<(), String> {
+    let lexical = indexes.get(space).map_err(|error| error.to_string())?;
+    if !Arc::ptr_eq(
+        &lexical.statements.commit_generation_counter(),
+        committed_generation,
+    ) {
+        return Err("statement index was replaced during publication".into());
+    }
+    let reader = lexical
+        .statements
+        .index
+        .reader()
+        .map_err(|error| error.to_string())?;
+    reader.reload().map_err(|error| error.to_string())
 }
 
 fn apply_op(
@@ -475,7 +610,7 @@ fn apply_op(
         StatementTextOp::Upsert { id, .. } | StatementTextOp::Delete { id, .. } => *id,
         // A space erase removes the space's whole index directory and never
         // rides a batch.
-        StatementTextOp::PurgeSpace { .. } => return Ok(()),
+        StatementTextOp::PurgeSpace { .. } | StatementTextOp::Tracked(_) => return Ok(()),
     };
     let id_bytes = statement_id_bytes(id);
     let term = Term::from_field_bytes(fields.statement_id, &id_bytes);
@@ -679,30 +814,57 @@ pub fn space_statement_document(
         return Ok(None);
     }
     let statement = statement_from_metadata(&row).ok_or("statement row could not be decoded")?;
-    let SubjectRef::Entity(subject) = statement.subject else {
-        return Ok(None);
-    };
-    let Some(subject_name) = brain_metadata::entity::ops::entity_get(rtxn, keys, subject)
-        .map_err(|error| error.to_string())?
-        .and_then(|entity| entity.canonical_name)
+    let Some((subject_name, object_text)) = brain_metadata::SpaceStatementDocument::project_text(
+        statement.subject,
+        Some(&statement.object),
+        |entity| {
+            brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, entity)
+                .map(|name| name.map(|name| name.canonical_name))
+        },
+        |entity| Ok(object_entity_name_for_index(rtxn, keys, entity)),
+    )
+    .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
     let predicate = brain_metadata::schema::predicate::predicate_get(rtxn, statement.predicate)
         .map_err(|error| error.to_string())?
         .ok_or("statement predicate is missing")?;
+    if matches!(statement.subject, SubjectRef::Memory(_))
+        && predicate.namespace == "brain"
+        && matches!(
+            predicate.name.as_str(),
+            brain_metadata::QUESTION_PREDICATE
+                | brain_metadata::RELATION_DOCUMENT_PREDICATE
+                | brain_metadata::OCCURRENCE_DOCUMENT_PREDICATE
+        )
+        && !brain_metadata::statement::has_no_withdrawal(&row)
+    {
+        return Ok(None);
+    }
     Ok(Some(brain_metadata::SpaceStatementDocument {
         space: SpaceId::from(row.space_id_bytes),
         id,
         subject_name,
         predicate_id: u64::from(predicate.id.raw()),
         predicate_name: predicate.name,
-        object_text: object_text_for_index(&statement.object, rtxn, keys),
+        object_text,
         kind: statement.kind,
         confidence: statement.confidence,
         extracted_at_unix_ms: statement.extracted_at_unix_nanos / 1_000_000,
         session_id: row.session_id,
     }))
+}
+
+pub fn object_entity_name_for_index(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
+    id: brain_core::EntityId,
+) -> Option<String> {
+    brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
+        .ok()
+        .flatten()
+        .map(|name| name.canonical_name)
 }
 
 /// Project a `StatementObject` to the text representation indexed
@@ -720,11 +882,9 @@ fn object_text_for_index(
     keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
 ) -> String {
     match object {
-        StatementObject::Entity(id) => brain_metadata::entity::ops::entity_get(rtxn, keys, *id)
-            .ok()
-            .flatten()
-            .and_then(|e| e.canonical_name)
-            .unwrap_or_default(),
+        StatementObject::Entity(id) => {
+            object_entity_name_for_index(rtxn, keys, *id).unwrap_or_default()
+        }
         StatementObject::Value(StatementValue::Text(s)) => s.clone(),
         StatementObject::Value(StatementValue::Integer(n)) => n.to_string(),
         StatementObject::Value(StatementValue::Float(f)) => f.to_string(),

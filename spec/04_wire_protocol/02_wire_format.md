@@ -248,12 +248,14 @@ intermediate frames, the final EOS frame, and operation errors.
 
 A successful SUBSCRIBE opens with a SUBSCRIBE_EVENT frame containing
 only the response envelope, with EOS clear. Subsequent change-event
-frames carry only their event bodies.
+frames carry only their event bodies. The subscription EOS has an empty
+payload. UNSUBSCRIBE uses a separate stream and returns a response envelope
+followed by the acknowledgment body.
 
 An ERROR on stream 0, CLIENT_PONG and CANCEL_STREAM_ACK are connection
 or stream-control frames without operation envelopes.
 
-**CBOR rules.** Every struct below is a CBOR map with text-string keys equal to the field names, emitted in the
+**CBOR rules for the envelope and metadata table.** Every struct below is a CBOR map with text-string keys equal to the field names, emitted in the
 order listed, definite lengths, preferred (minimal-length) integer encoding. Decoders accept any key order and refuse
 unknown keys. An absent optional field is omitted, never encoded as null; a
 measured zero is present. 16-byte ids (`idempotency_key`, `trace_id`, `namespace`, `space`, `server_request_id`) are
@@ -308,6 +310,30 @@ model in one request folds into the fourth entry renamed `other`.
   `a3717365727665725f726571756573745f6964505eed000100030000000000000000002a6772656365697074af626f701820696e616d65737061636550111111111111111111111111111111116573706163655022222222222222222222222222222222717365727665725f726571756573745f6964505eed000100030000000000000000002a687265706c61796564f4697374616765735f7573a8000c010302020319034807185f08182909110b0668746f74616c5f75731903f8706d656d6f726965735f7772697474656e016d62797465735f7772697474656e1902006e70726f76696465725f63616c6c73016c656d6265645f746f6b656e73096a63616368655f68697473006c63616368655f6d6973736573016e70726f76696465725f757361676581a3656d6f64656c76746578742d656d62656464696e672d332d736d616c6c6563616c6c73016d70726f6d70745f746f6b656e7309676f7574636f6d65a1646b696e64626f6b6874726163655f6964500af7651916cd43dd8448eb211c80319c`
 - ResponseEnvelope of a refused RECALL (op `0x0021`, same ids, stages queue 10, admit 2, route 1, respond 3, total 16, outcome refused code 64, tracing off):
   `a2717365727665725f726571756573745f6964505eed000100030000000000000000002a6772656365697074a8626f701821696e616d65737061636550111111111111111111111111111111116573706163655022222222222222222222222222222222717365727665725f726571756573745f6964505eed000100030000000000000000002a687265706c61796564f4697374616765735f7573a4000a010202010b0368746f74616c5f757310676f7574636f6d65a2646b696e64677265667573656464636f64651840`
+
+#### SPACE_STATUS body maps
+
+SPACE_STATUS uses version-1 framing with no body version field and no vector
+section. The request body is `{}` for a key-bound caller or
+`{"act_as": {"namespace": "tenant", "space": "research"}}` for a delegated
+caller. The optional `ActAs.grant` is an unsigned 32-bit integer, omitted at
+zero. The body follows the request envelope, so the metadata-free key-bound
+payload is two CBOR empty maps (`a0 a0`).
+
+| Response keys in encoder order | CBOR type |
+|---|---|
+| `accepted_write_lsn`, `settled_through_lsn` | uint, up to 64 bits each |
+| `settled` | bool |
+| `extraction_pending`, `entity_resolution_pending`, `statement_indexing_pending`, `lexical_publication_pending` | uint, up to 64 bits each |
+| `statement_vectors_queued`, `statement_vectors_in_flight` | uint, up to 64 bits each |
+| `auto_edges_pending`, `temporal_edges_pending`, `failed_writes` | uint, up to 64 bits each |
+| `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
+
+A failure map has `write_lsn` (uint64), `member` (uint32), `stage` (uint8),
+and `cause` (uint8). The stage and cause codes are shared with the
+[subscription lifecycle](../05_operations/05_subscribe.md#3-lifecycle-events).
+Integer widths are value bounds. CBOR uses the shortest encoding for the
+actual value. Zero counters are encoded as unsigned zero.
 
 ### 10. The payload layout
 

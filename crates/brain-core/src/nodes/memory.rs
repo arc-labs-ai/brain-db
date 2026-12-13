@@ -50,6 +50,8 @@ impl Default for Salience {
 /// This is the "fully hydrated" view.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Memory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     pub id: MemoryId,
     pub space: SpaceId,
     pub session_id: SessionId,

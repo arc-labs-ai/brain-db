@@ -10,6 +10,11 @@ timings in §11, which are labelled as such.
 
 The ENCODE primitive: store a memory.
 
+Delegated ENCODE requires a non-empty `act_as.subject` naming the contributing
+end user. A missing subject returns `InvalidArgument` (0x0040) with
+`details.field = "act_as.subject"`. Direct ENCODE uses the credential identity
+as the contributor.
+
 ### 1. Semantic contract
 
 ```
@@ -48,6 +53,10 @@ sits in the similarity space.
 
 For text longer than the model's input window, the embedder truncates. The full
 text is still stored; only the embedding is truncated.
+
+#### speaker
+
+Optional turn author. Validate and normalize it before embedding or reserving storage. The WAL carries the sealed speaker into the memory row, including on replay. Lexical indexing includes the name and extraction uses it as the reporter and to resolve first-person roles. Narrated actors retain their own identity.
 
 #### session_id
 
@@ -98,7 +107,7 @@ consolidation worker writes that kind.
 
 #### Content deduplication (text ENCODE)
 
-Text `ENCODE` deduplicates by content as a **DB policy — always on**, not a client flag. Before allocating a slot, Brain consults a per-`(shard, space_id, session_id)` fingerprint index keyed on `BLAKE3(text)` (see [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §"Fingerprint deduplication"). On a hit, the existing `MemoryId` is returned and no new slot, WAL record, or HNSW node is created; `EncodeResponse.was_deduplicated = true`. So re-saving byte-identical text under the same identity and session yields one memory, never a pile of identical rows.
+Text `ENCODE` deduplicates by default. Before allocating a slot, Brain consults the scoped session fingerprint index. The fingerprint covers the text and the normalized speaker when supplied. On a hit the existing `MemoryId` is returned and no new slot or WAL record is created.
 
 This is distinct from `request_id` idempotency (§4), which dedupes exact *replays* by request identity; content dedup dedupes by *content identity*. Genuine near-duplicates that are **not** byte-identical (paraphrases, the same fact re-stated) are not collapsed here.
 
@@ -185,6 +194,17 @@ After ENCODE, Brain has:
 - A WAL record describing the encode.
 
 The text and vector together let Brain serve future queries. The metadata describes what the memory is.
+
+#### Session exchange publication
+
+Applying a new explicitly sessioned memory advances the generation's session
+ordinal, creates its exchange when an eligible previous turn exists, and
+completes the previous turn's exchange. Applying the same WAL in order
+reproduces the ordinals and membership. Exchange membership and reverse
+postings commit with the memory in redb. FORGET invalidates every exchange
+containing the forgotten source in its own write transaction. An affected
+anchor can retain its other immediate neighbour, if present. Exchange
+materialization uses stored metadata and makes no model calls.
 
 ### 6. The "what gets searched" question
 
@@ -1384,3 +1404,29 @@ Opcode `0x0164` (request) / `0x01E4` (response). Typed-graph namespace. See [`..
 ---
 
 *Continue to [`03_read_pipeline.md`](03_read_pipeline.md) for RECALL, PLAN, and REASON.*
+
+## Exact-space source organization
+
+Generation derivation validates the source, canonicalizes normalized entity
+names, and records accepted claims, questions and edges. The synced derivation
+WAL record precedes the transaction that writes the claims, source ranges, type
+memberships and relationship search records. Live apply and replay derive the
+same record IDs and evidence links from that WAL content. The lexical publisher
+indexes the resulting documents within the generation. The statement-vector
+worker consumes the question text through its existing batch queue. When a
+source is forgotten, source evidence withdrawal and lexical removal use that
+source's generation and ID.
+
+### Occurrence publication
+
+Extraction puts source-local assertions and role bindings in the sealed
+derivation body. The generation applies the WAL member before acknowledging
+its publication. The derivation transaction writes assertions, validated
+links, role postings and distinct counts with the derivation receipt.
+A repeat of that member returns its receipt.
+
+The search projection sends bounded occurrence text and question keys through
+the source-memory statement document and embedding paths. FORGET removes the
+source assertions, link dependencies and count contributions in the owner
+transaction. Independently supported reports whose canonical source is
+withdrawn regain source-local identities.

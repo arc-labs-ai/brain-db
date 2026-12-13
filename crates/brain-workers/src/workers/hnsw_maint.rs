@@ -100,6 +100,12 @@ pub enum RebuildSourceError {
     Disabled,
     #[error("rebuild source failed: {0}")]
     Failed(String),
+    #[error("metadata at {store}: {source}")]
+    StoredRow {
+        store: std::path::PathBuf,
+        #[source]
+        source: brain_metadata::tables::StoredRowDecodeError,
+    },
 }
 
 /// One scan of the durable active memory set.

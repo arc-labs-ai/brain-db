@@ -122,3 +122,8 @@ rcgen.workspace = true
 redb.workspace = true
 brain-storage = { path = "../brain-storage" }
 tracing.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "space_exchange_recall"
+harness = false

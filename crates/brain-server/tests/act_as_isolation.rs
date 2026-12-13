@@ -170,6 +170,7 @@ async fn encode_as(
     act_as: Option<ActAs>,
 ) -> u128 {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
@@ -240,11 +241,14 @@ async fn recall_ids_as(
 /// drive ordinary tenant work (encode / recall / forget / link), so they name
 /// the standard set the way a real gateway must.
 fn act_as(namespace: &str, space: &str) -> ActAs {
-    act_as_granting(
-        namespace,
-        space,
-        brain_metadata::api_keys::bits::STANDARD_SPACE,
-    )
+    ActAs {
+        subject: "subject".into(),
+        ..act_as_granting(
+            namespace,
+            space,
+            brain_metadata::api_keys::bits::STANDARD_SPACE,
+        )
+    }
 }
 
 /// Publish `space` in `namespace` on behalf of the delegating connection; a
@@ -307,6 +311,7 @@ async fn encode_in_txn(
     act_as: Option<ActAs>,
 ) -> u128 {
     let req = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: Some(txn_id),
@@ -452,6 +457,7 @@ async fn act_as_without_grant_is_denied() {
     handshake_as(&mut client, &token).await;
 
     let req = EncodeRequest {
+        speaker: None,
         text: "should be rejected before it ever writes".into(),
         session_id: 0,
         txn_id: None,
@@ -573,6 +579,7 @@ async fn act_as_outside_allowlist_is_denied() {
     handshake_as(&mut svc, &svc_token).await;
 
     let req = EncodeRequest {
+        speaker: None,
         text: "target namespace is not in may_act".into(),
         session_id: 0,
         txn_id: None,
@@ -616,6 +623,7 @@ async fn malformed_act_as_space_refuses_write_and_subscribe() {
             .0
             .as_bytes();
         let encode = EncodeRequest {
+            speaker: None,
             text: "malformed delegation must leave no memory".into(),
             session_id: 0,
             txn_id: None,
@@ -633,7 +641,7 @@ async fn malformed_act_as_space_refuses_write_and_subscribe() {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 100,
             act_as: Some(act_as(namespace, &space)),
         };
@@ -735,7 +743,7 @@ async fn subscribe_act_as_receives_target_spaces_events() {
             memory_ids: None,
         },
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 100,
         act_as: Some(act_as("tenant_sub", target_str)),
     };
@@ -823,7 +831,7 @@ async fn subscribe_act_as_without_grant_is_denied() {
             memory_ids: None,
         },
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 100,
         act_as: Some(act_as("tenant_a", "space-a")),
     };
@@ -868,7 +876,7 @@ async fn subscribe_act_as_outside_allowlist_is_denied() {
             memory_ids: None,
         },
         include_history: false,
-        from_lsn: None,
+        from_cursor: None,
         max_inflight: 100,
         act_as: Some(act_as("tenant_x", "space-x")),
     };
@@ -1236,6 +1244,7 @@ async fn a_delegated_identity_never_outranks_its_delegator() {
 
     let encode_as = |selector: ActAs| {
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "delegated write".into(),
             session_id: 0,
             txn_id: None,
@@ -1441,6 +1450,7 @@ async fn act_as_grant_beyond_delegator_is_denied() {
 
     // The same bound applies to non-schema ops carrying a grant.
     let req = EncodeRequest {
+        speaker: None,
         text: "never written".into(),
         session_id: 0,
         txn_id: None,

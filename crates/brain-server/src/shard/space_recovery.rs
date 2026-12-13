@@ -115,6 +115,7 @@ pub struct ReconciledSpaceWal {
     repair_capacity: NonZeroUsize,
     through: Lsn,
     replay_retired_skipped: u64,
+    records_repairs: HashSet<SpaceIdentity>,
 }
 
 impl ReconciledSpaceWal {
@@ -139,38 +140,43 @@ impl ReconciledSpaceWal {
             .max_by_key(|through| through.raw());
         let wal_dir = paths.wal_dir();
         let durable = MetadataSink::durable_lsn(shared.as_ref());
-        let (report, allocator, replay_retired_skipped) = if super::wal_segments_present(&wal_dir)?
-        {
-            if let Some(required) = required.filter(|required| required.raw() > durable) {
-                let mut reader =
-                    WalReader::open(&wal_dir, shard_uuid).map_err(RecoveryError::from)?;
-                let mut found = durable;
-                for record in &mut reader {
-                    found = record.map_err(RecoveryError::from)?.lsn.raw();
-                    if found >= required.raw() {
-                        break;
+        let (report, allocator, replay_retired_skipped, records_repairs) =
+            if super::wal_segments_present(&wal_dir)? {
+                if let Some(required) = required.filter(|required| required.raw() > durable) {
+                    let mut reader =
+                        WalReader::open(&wal_dir, shard_uuid).map_err(RecoveryError::from)?;
+                    let mut found = durable;
+                    for record in &mut reader {
+                        found = record.map_err(RecoveryError::from)?.lsn.raw();
+                        if found >= required.raw() {
+                            break;
+                        }
                     }
+                    require_repair_prefix(Some(required), Lsn(found))?;
                 }
-                require_repair_prefix(Some(required), Lsn(found))?;
-            }
-            let sinks = ShardRecoverySinks::new(stores.clone())
-                .with_holds(Arc::clone(quarantine))
-                .with_space_custody(custody, pending, repair_capacity)?;
-            let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
-            let skipped = match sinks.space {
-                Some(space) => space.finish(stores)?,
-                None => 0,
+                let sinks = ShardRecoverySinks::new(stores.clone())
+                    .with_holds(Arc::clone(quarantine))
+                    .with_space_custody(custody, pending, repair_capacity)?;
+                let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
+                let (skipped, repairs) = match sinks.space {
+                    Some(space) => (space.finish(stores)?, space.records_repairs.into_inner()),
+                    None => (0, HashSet::new()),
+                };
+                (Some(report), allocator, skipped, repairs)
+            } else {
+                if durable != 0 {
+                    return Err(RecoveryError::MissingWalAfterCheckpoint {
+                        durable_lsn: durable,
+                    }
+                    .into());
+                }
+                (
+                    None,
+                    SlotAllocator::rebuild_from_arena(arena),
+                    0,
+                    HashSet::new(),
+                )
             };
-            (Some(report), allocator, skipped)
-        } else {
-            if durable != 0 {
-                return Err(RecoveryError::MissingWalAfterCheckpoint {
-                    durable_lsn: durable,
-                }
-                .into());
-            }
-            (None, SlotAllocator::rebuild_from_arena(arena), 0)
-        };
         quarantine.persist_holds(stores.catalog())?;
         let through = Lsn(report.as_ref().map_or(0, |report| report.next_lsn - 1));
         require_repair_prefix(required, through)?;
@@ -182,6 +188,7 @@ impl ReconciledSpaceWal {
             repair_capacity,
             through,
             replay_retired_skipped,
+            records_repairs,
         };
         Ok((report, allocator, proof))
     }
@@ -192,6 +199,20 @@ impl ReconciledSpaceWal {
 
     pub fn replay_retired_skipped(&self) -> u64 {
         self.replay_retired_skipped
+    }
+
+    pub fn take_records_repairs(&mut self) -> HashSet<SpaceIdentity> {
+        std::mem::take(&mut self.records_repairs)
+    }
+
+    pub fn startup_records<'a>(
+        &self,
+        stores: &'a NamespaceStores,
+    ) -> Result<StartupRecordsRecovery<'a>, SpaceRepairJournalError> {
+        Ok(StartupRecordsRecovery {
+            journal: self.journal(stores)?,
+            through: self.through,
+        })
     }
 
     pub fn journal<'a>(
@@ -223,7 +244,7 @@ pub fn replay_held_namespace(
     namespace: NamespaceId,
     address: NamespaceUuid,
     resident: NonZeroUsize,
-) -> Result<u64, ShardError> {
+) -> Result<(u64, HashSet<SpaceIdentity>), ShardError> {
     let ns_paths = stores
         .catalog()
         .lookup(namespace)
@@ -231,7 +252,7 @@ pub fn replay_held_namespace(
         .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
     let records: Vec<WalRecord> = HeldRecords::load(&ns_paths)?.into_values().collect();
     if records.is_empty() {
-        return Ok(0);
+        return Ok((0, HashSet::new()));
     }
     let view = stores.admitting(namespace);
     let pending = SpaceRepairJournal::new(view.shared(), paths, shard_uuid, resident)?
@@ -245,9 +266,89 @@ pub fn replay_held_namespace(
         resident,
     )?;
     let n = brain_storage::recovery::replay_held(&sinks, &records)?;
-    sinks.space.map(|s| s.finish(&view)).transpose()?;
+    let repairs = match sinks.space {
+        Some(space) => {
+            space.finish(&view)?;
+            space.records_repairs.into_inner()
+        }
+        None => HashSet::new(),
+    };
     debug!(namespace = %address, held_replayed = n, "held WAL records replayed");
-    Ok(n)
+    Ok((n, repairs))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartupRecordsError {
+    #[error(transparent)]
+    Records(#[from] brain_metadata::SpaceRecordsError),
+    #[error(transparent)]
+    Journal(#[from] SpaceRepairJournalError),
+}
+
+pub enum StartupRecords {
+    Clean,
+    PendingRepair,
+    Repaired,
+}
+
+pub struct StartupRecordsRecovery<'a> {
+    journal: SpaceRepairJournal<'a>,
+    through: Lsn,
+}
+
+impl StartupRecordsRecovery<'_> {
+    /// Reconcile a pinned generation before its startup readers may open it.
+    /// Resident admission verifies and completes the durable intent.
+    pub fn reconcile(
+        &self,
+        pin: PublishedSpaceRecords,
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<StartupRecords, StartupRecordsError> {
+        let target = SpaceRepairTarget::from_active(namespace, placement)?;
+        let pending = self.journal.pending_for(target)?;
+        if pending.is_some_and(|intent| intent.target() != target) {
+            return Err(SpaceRepairJournalError::Occupied.into());
+        }
+        match pin.probe_clean(cache_bytes) {
+            Ok(_) if pending.is_some() => Ok(StartupRecords::PendingRepair),
+            Ok(_) => Ok(StartupRecords::Clean),
+            Err(brain_metadata::SpaceRecordsError::RepairRequired) => {
+                self.journal.begin(target, self.through)?;
+                let (db, pin, repaired) = open_replay_records(pin, namespace, cache_bytes)?;
+                drop(db);
+                pin.probe_clean(cache_bytes)?;
+                Ok(if repaired {
+                    StartupRecords::Repaired
+                } else {
+                    StartupRecords::PendingRepair
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+fn open_replay_records(
+    pin: PublishedSpaceRecords,
+    namespace: NamespaceId,
+    cache_bytes: NonZeroUsize,
+) -> Result<(MetadataDb, PublishedSpaceRecords, bool), brain_metadata::SpaceRecordsError> {
+    let started = std::time::Instant::now();
+    let identity = pin.identity();
+    let opened = pin.open_for_replay_with_repair(cache_bytes)?;
+    if opened.2 {
+        tracing::warn!(
+            namespace = namespace.raw(),
+            space = %identity.space().0,
+            generation = %identity.generation(),
+            repair_kind = "redb_allocator_rebuild",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "space records repaired",
+        );
+    }
+    Ok(opened)
 }
 
 /// `found` must reach `required`, the highest bound of any pending repair.
@@ -276,6 +377,7 @@ pub struct SpaceRecovery {
     pending_repair: BTreeMap<SlotKey, SpaceRepairIntent>,
     repair_ranges: RefCell<BTreeMap<SlotKey, RepairRange>>,
     retired_skipped: Cell<u64>,
+    records_repairs: RefCell<HashSet<SpaceIdentity>>,
     erased_skipped: Cell<u64>,
     /// The generations whose replay left out an erased subject's entries.
     left_out_rows: RefCell<HashSet<SpaceIdentity>>,
@@ -353,6 +455,7 @@ impl SpaceRecovery {
             pending_repair: pending,
             repair_ranges: RefCell::new(BTreeMap::new()),
             retired_skipped: Cell::new(0),
+            records_repairs: RefCell::new(HashSet::new()),
             erased_skipped: Cell::new(0),
             left_out_rows: RefCell::new(HashSet::new()),
         })
@@ -424,7 +527,7 @@ impl SpaceRecovery {
     /// A refused range leaves the remaining generations to close on drop.
     /// Records skipped because their generation was retired, and entries
     /// left out because their subject was erased, are reported once.
-    pub fn finish(self, stores: &NamespaceStores) -> Result<u64, RecoveryError> {
+    pub fn finish(&self, stores: &NamespaceStores) -> Result<u64, RecoveryError> {
         let ranges = std::mem::take(&mut *self.repair_ranges.borrow_mut());
         for range in ranges.into_values() {
             self.verify_one_range(stores, &range)?;
@@ -802,12 +905,15 @@ impl SpaceRecovery {
                 return Err(scope("WAL space placement differs from its pending repair"));
             }
         }
-        let (db, pin) = selected
+        let pin = selected
             .pin()
             .map_err(scope)?
-            .with_statement_maintainers(control.statement_maintainers())
-            .open_for_replay(self.cache_bytes)
-            .map_err(unavailable)?;
+            .with_statement_maintainers(control.statement_maintainers());
+        let (db, pin, repaired) =
+            open_replay_records(pin, namespace, self.cache_bytes).map_err(unavailable)?;
+        if repaired {
+            self.records_repairs.borrow_mut().insert(identity);
+        }
         let verify_through = pending.map(SpaceRepairIntent::resolved_through);
         if let Some(through) = verify_through {
             ResidentSpaceRecords::require_engine_resolved_through(&db, through).map_err(scope)?;
@@ -863,6 +969,50 @@ impl ErasedGeneration for ReplayGeneration {
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)
             .map_err(SubjectEraseError::Owner)?;
         step(&self.db, txn)
+    }
+}
+
+/// Recover interrupted claims before the generation's first read is published.
+pub fn recover_settlement_claims(
+    records: &ResidentSpaceRecords,
+    placement: brain_metadata::SpacePlacement,
+) -> Result<(), brain_ops::OpError> {
+    fn refusal(error: impl std::fmt::Display) -> brain_ops::OpError {
+        brain_ops::OpError::NamespaceStorageUnavailable {
+            detail: error.to_string(),
+        }
+    }
+
+    let has_claims = records
+        .try_read(records.identity())
+        .map_err(refusal)?
+        .with_scoped_snapshot(refusal, |txn, _| {
+            let status = brain_metadata::read_status(txn).map_err(refusal)?;
+            Ok(status
+                .counts(brain_metadata::Stage::StatementVectors)
+                .running()
+                != 0)
+        })?;
+    if !has_claims {
+        return Ok(());
+    }
+
+    let page_size = NonZeroUsize::new(32).expect("nonzero claim recovery page");
+    let writer = records.try_write(records.identity()).map_err(refusal)?;
+    let mut after = None;
+    loop {
+        after = writer.resident().commit_usage(placement, refusal, |txn| {
+            let next =
+                brain_metadata::StatementEmbedCandidate::recover_claims(&txn, after, page_size)
+                    .map_err(refusal)?;
+            if next.is_some() {
+                txn.commit().map_err(refusal)?;
+            }
+            Ok(next)
+        })?;
+        if after.is_none() {
+            return Ok(());
+        }
     }
 }
 
@@ -1719,6 +1869,8 @@ fn derivation_refusal(
         | SpaceDerivationError::MissingLsn => MetadataSinkError::ScopeMismatch(detail),
         SpaceDerivationError::Seal(_)
         | SpaceDerivationError::Corruption(_)
+        | SpaceDerivationError::Settlement(_)
+        | SpaceDerivationError::StatementVectors(_)
         | SpaceDerivationError::EvidenceNotFound(_)
         | SpaceDerivationError::EntityNotFound(_)
         | SpaceDerivationError::Entity(_)
@@ -2232,6 +2384,7 @@ mod tests {
                 WriteId::from_request(request, space),
                 space,
                 Phase::UpsertMemory {
+                    speaker: None,
                     id: memory,
                     text: text.into(),
                     vector: Box::new(vector),
@@ -2436,6 +2589,7 @@ mod tests {
                 WriteId::from_request(request, space),
                 space,
                 Phase::UpsertMemory {
+                    speaker: None,
                     id: memory,
                     text: text.into(),
                     vector: Box::new([0.25; brain_core::VECTOR_DIM]),
@@ -4110,6 +4264,7 @@ mod tests {
                             RedbCommittedWatermark::sealed_through(proof.through().raw()),
                             RegistryBounds::for_shard(&bounds, bounds.requests_per_shard),
                             Some(proof),
+                            Default::default(),
                             scans,
                             None,
                         )

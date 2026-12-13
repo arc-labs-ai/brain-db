@@ -65,6 +65,7 @@ fn bytes16(seed: u64) -> [u8; 16] {
 
 fn record(ns: u32, slot: u64) -> WalRecord {
     let payload = EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: MemoryId::pack(ns, slot, 1),
         request_id: RequestId::from(bytes16(slot * 7 + u64::from(ns))),
         space_id: SpaceId::from(bytes16(u64::from(ns) * 1_000_003)),

@@ -125,7 +125,7 @@ pub struct SchemaValidationError {
 
 Every schema response carries `namespace`, because under `act_as` the namespace a request resolved to is not the one the connection is bound to, and a client that cannot see which namespace it just wrote has no way to confirm the delegation landed where it meant.
 
-`SchemaValidationError` carries a stable `code` alongside the human `message`: the message is for an operator, the code is what a client branches on. The codes are the `ValidationErrorCode` set — `NamespaceMissing`, `NamespaceInvalidIdentifier`, `DuplicateDefinition`, `UnresolvedTypeRef`, `PredicateKindObjectMismatch`, `RelationCardinalitySymmetricInvalid`, `ExtractorMissingRequired`, `ExtractorDuplicateField`, `ExtractorInvalidConfig`, `AttributeUniqueOnRefType`, `DefaultIncompatibleWithType`, `NameInvalidIdentifier`, `NameTooLong`.
+`SchemaValidationError` carries a stable `code` alongside the human `message`: the message is for an operator, the code is what a client branches on. The codes are the `ValidationErrorCode` set — `NamespaceMissing`, `NamespaceInvalidIdentifier`, `DuplicateDefinition`, `UnresolvedTypeRef`, `PredicateKindObjectMismatch`, `RelationCardinalitySymmetricInvalid`, `RelationHierarchyTierTooLow`, `ExtractorMissingRequired`, `ExtractorDuplicateField`, `ExtractorInvalidConfig`, `AttributeUniqueOnRefType`, `DefaultIncompatibleWithType`, `NameInvalidIdentifier`, `NameTooLong`.
 
 
 #### Errors

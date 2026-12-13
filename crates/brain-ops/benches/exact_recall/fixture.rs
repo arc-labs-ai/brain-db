@@ -266,6 +266,7 @@ impl SeededSpace {
             WriteId::from_request(request, space),
             space,
             Phase::UpsertMemory {
+                speaker: None,
                 id,
                 text: row_text(slot),
                 vector: Box::new(unit_vector()),

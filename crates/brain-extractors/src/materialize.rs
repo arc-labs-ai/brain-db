@@ -712,6 +712,7 @@ mod tests {
             .expect("materialize seeded pattern extractor");
 
         let mem = brain_core::Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
@@ -906,6 +907,7 @@ mod tests {
         );
         let reg = ExtractorRegistry::new();
         let mem = brain_core::Memory {
+            speaker: None,
             id: brain_core::MemoryId::pack(0, 1, 0),
             space: brain_core::SpaceId::new(),
             session_id: brain_core::SessionId(0),

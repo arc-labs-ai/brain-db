@@ -444,6 +444,7 @@ mod tests {
         let response = dispatch(
             shard,
             RequestBody::Encode(EncodeRequest {
+                speaker: None,
                 text: format!("Memory in {name}"),
                 session_id: 1,
                 txn_id: None,

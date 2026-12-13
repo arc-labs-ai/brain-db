@@ -1145,6 +1145,59 @@ fn close_error_fallback_frame(code: ErrorCode, category: ErrorCategory) -> Frame
 // SUBSCRIBE / UNSUBSCRIBE / CANCEL_STREAM helpers
 // ---------------------------------------------------------------------------
 
+/// Authorized access to one generation for the lifetime of a subscription.
+pub struct SubscriptionOwnerLease {
+    shard: ShardHandle,
+    caller: brain_ops::RequestCaller,
+    identity: brain_storage::SpaceIdentity,
+    opening_tail: u64,
+}
+
+impl SubscriptionOwnerLease {
+    pub fn identity(&self) -> brain_storage::SpaceIdentity {
+        self.identity
+    }
+
+    pub fn opening_tail(&self) -> u64 {
+        self.opening_tail
+    }
+
+    pub async fn read_events(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> Result<brain_metadata::EventPage, brain_ops::OpError> {
+        let identity = self.identity;
+        self.shard
+            .subscription_read(self.caller.clone(), move |read| {
+                if read.records().identity() != identity {
+                    return Err(brain_ops::OpError::InvalidRequest(
+                        "subscribe: space generation changed".into(),
+                    ));
+                }
+                read.records()
+                    .with_scoped_snapshot(subscription_storage_error, |txn, _| {
+                        match brain_metadata::read_events(txn, after, limit) {
+                            Ok(page) => Ok(page),
+                            Err(brain_metadata::SettlementError::CursorAhead) => {
+                                Err(brain_ops::OpError::InvalidRequest(
+                                    "subscribe: cursor is ahead of the journal".into(),
+                                ))
+                            }
+                            Err(error) => Err(subscription_storage_error(error)),
+                        }
+                    })
+            })
+            .await
+    }
+}
+
+fn subscription_storage_error(error: impl std::fmt::Display) -> brain_ops::OpError {
+    brain_ops::OpError::NamespaceStorageUnavailable {
+        detail: error.to_string(),
+    }
+}
+
 async fn handle_subscribe_start(
     start: SubscribeStart,
     slot: SubscriptionSlot,
@@ -1157,34 +1210,56 @@ async fn handle_subscribe_start(
         req,
         target_shard,
         space,
-        namespace,
+        caller,
         receipt_id,
     } = start;
 
-    let similarity_reference = if let Some(sim) = req.filter.similar_to {
-        let unavailable = || {
-            error_frame(
-                stream_id,
-                ErrorCode::ShardUnavailable,
-                "subscribe: target shard unavailable while resolving the similarity reference vector",
+    let refusal = |error: brain_ops::OpError| {
+        error_frame_from_op_error(Opcode::SubscribeReq, stream_id, &error)
+    };
+    let shard = shards.get(usize::from(target_shard)).ok_or_else(|| {
+        error_frame(
+            stream_id,
+            ErrorCode::ShardUnavailable,
+            "subscribe: owner unavailable",
+        )
+    })?;
+    let reference_id = req
+        .filter
+        .similar_to
+        .as_ref()
+        .map(|filter| brain_core::MemoryId::from(filter.reference_memory_id));
+    let (identity, opening_tail, similarity_reference) = shard.subscription_read(caller.clone(), move |read| {
+        let tail = read.records().with_scoped_snapshot(subscription_storage_error, |txn, _| {
+            brain_metadata::read_status(txn)
+                .map(|status| status.event_tail())
+                .map_err(subscription_storage_error)
+        })?;
+        let similarity_reference = if let Some(id) = reference_id {
+            let vector = brain_planner::executor::with_vector_snapshot::<_, brain_planner::executor::SpaceVectorsError>(
+                read.records(),
+                read.keys(),
+                |snapshot| match snapshot.memory(id)? {
+                    Some(row) if row.is_active() => snapshot.memory_vector(&row),
+                    _ => Ok(None),
+                },
             )
+            .map_err(subscription_storage_error)?;
+            Some(vector.ok_or_else(|| brain_ops::OpError::InvalidRequest(
+                "subscribe: filter.similar_to.reference_memory_id does not resolve to a live memory in this space".into(),
+            ))?)
+        } else {
+            None
         };
-        let shard = shards.get(target_shard as usize).ok_or_else(unavailable)?;
-        let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
-        let vector = shard
-            .get_memory_vector(&namespace, space, reference_id)
-            .await
-            .map_err(|_| unavailable())?
-            .ok_or_else(|| {
-                error_frame(
-                    stream_id,
-                    ErrorCode::InvalidArgument,
-                    "subscribe: filter.similar_to.reference_memory_id does not resolve to a live memory in this space",
-                )
-            })?;
-        Some(vector)
-    } else {
-        None
+        Ok((read.records().identity(), tail, similarity_reference))
+    })
+    .await
+    .map_err(refusal)?;
+    let owner = SubscriptionOwnerLease {
+        shard: shard.clone(),
+        caller,
+        identity,
+        opening_tail,
     };
 
     let receipt = brain_protocol::receipt::Receipt::new(
@@ -1204,8 +1279,9 @@ async fn handle_subscribe_start(
     let opening = Frame::new(Opcode::SubscribeEvent.as_u16(), 0, stream_id, payload);
 
     subscriptions
-        .start(
+        .start_authorized(
             slot,
+            owner,
             target_shard,
             &req,
             frame_tx.clone(),
@@ -1277,8 +1353,8 @@ async fn handle_cancel_subscribe(
             bound_space,
         } => {
             let mut frame = match subscriptions.unsubscribe(req.target_stream_id, bound_space) {
-                Ok(final_lsn) => {
-                    build_unsubscribe_response_frame(request_stream_id, &req, final_lsn)
+                Ok(final_cursor) => {
+                    build_unsubscribe_response_frame(request_stream_id, &req, final_cursor)
                 }
                 Err(error) => {
                     error_frame_from_op_error(Opcode::UnsubscribeReq, request_stream_id, &error)

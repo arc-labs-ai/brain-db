@@ -33,6 +33,7 @@ pub enum MemoryTextOp {
     Upsert {
         id: MemoryId,
         text: String,
+        speaker: Option<String>,
         /// The memory's HyPE questions, appended to the indexed body so the
         /// lexical lane matches a cue phrased as a question. Empty at encode
         /// time — HyPE generates them after the write acks and re-upserts.
@@ -186,6 +187,7 @@ pub fn memory_document(
 struct MemoryDocument {
     id: MemoryId,
     text: String,
+    speaker: Option<String>,
     questions: Vec<String>,
     space: SpaceId,
     kind: MemoryKind,
@@ -198,6 +200,7 @@ impl MemoryDocument {
         MemoryTextOp::Upsert {
             id: self.id,
             text: self.text,
+            speaker: self.speaker,
             questions: self.questions,
             space: self.space,
             kind: self.kind,
@@ -211,6 +214,7 @@ impl MemoryDocument {
             id: self.id,
             space: self.space,
             text: self.text,
+            speaker: self.speaker,
             questions: self.questions,
             kind: self.kind,
             created_at_unix_ms: self.created_at_unix_ms,
@@ -252,9 +256,13 @@ fn read_document(
     else {
         return Ok(Err(ReindexOutcome::TextMissing));
     };
+    let speaker = meta
+        .open_speaker(metadata.subject_keys())
+        .map_err(|error| ReindexError::Payload(error.to_string()))?;
     Ok(Ok(MemoryDocument {
         id,
         text,
+        speaker,
         questions,
         space: SpaceId::from(meta.space_id_bytes),
         kind: kind_from_u64(u64::from(meta.kind))?,
@@ -269,6 +277,7 @@ fn read_document(
 struct MemoryFields {
     memory_id: Field,
     text: Field,
+    speaker: Field,
     kind: Field,
     created_at: Field,
     session: Field,
@@ -285,6 +294,7 @@ impl MemoryFields {
         Ok(Self {
             memory_id: get("memory_id")?,
             text: get("text")?,
+            speaker: get("speaker")?,
             kind: get("kind")?,
             created_at: get("created_at")?,
             session: get("session")?,
@@ -621,6 +631,7 @@ fn apply_op(
 
     if let MemoryTextOp::Upsert {
         text,
+        speaker,
         questions,
         kind,
         created_at_unix_ms,
@@ -632,6 +643,9 @@ fn apply_op(
         doc.add_bytes(fields.memory_id, &id_bytes);
         let body = brain_index::expanded_memory_body(text, questions);
         doc.add_text(fields.text, &body);
+        if let Some(speaker) = speaker {
+            doc.add_text(fields.speaker, speaker);
+        }
         doc.add_u64(fields.kind, kind_to_u64(*kind));
         doc.add_u64(fields.created_at, *created_at_unix_ms);
         doc.add_u64(fields.session, *session);

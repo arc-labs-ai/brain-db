@@ -282,6 +282,7 @@ pub fn memory_text_schema() -> Schema {
     // The field holds memory text followed by HyPE questions so BM25 uses one
     // length-normalisation population; tantivy exposes no per-field K1/B.
     sb.add_text_field("text", TEXT);
+    sb.add_text_field("speaker", STRING);
     sb.add_u64_field("kind", INDEXED);
     sb.add_u64_field("created_at", INDEXED | FAST);
     // Context (session/conversation) id — the read-path scope tag that
@@ -290,6 +291,86 @@ pub fn memory_text_schema() -> Schema {
     // for selectivity-driven set ops.
     sb.add_u64_field("session", INDEXED | FAST);
     sb.build()
+}
+
+/// Maximum UTF-8 length of an indexed speaker name.
+pub const MAX_SPEAKER_BYTES: usize = 256;
+
+/// Normalize a speaker name for exact lexical matching.
+pub fn normalize_speaker_name(name: &str) -> String {
+    let folded = fold_speaker_text(name);
+    for article in ["the ", "a ", "an ", "this ", "that "] {
+        if let Some(name) = folded.strip_prefix(article) {
+            return name.to_owned();
+        }
+    }
+    folded
+}
+
+fn fold_speaker_text(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    text.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A cue with its original word order, folded for exact speaker lookup.
+#[derive(Default)]
+pub struct SpeakerCue {
+    text: String,
+    words: Vec<(usize, usize)>,
+}
+
+impl SpeakerCue {
+    pub fn new(cue: &str) -> Self {
+        let text = fold_speaker_text(cue);
+        let mut start = 0;
+        let words = text
+            .split_terminator(' ')
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                let end = start + word.len();
+                let word = (start, end);
+                start = end + 1;
+                word
+            })
+            .collect();
+        Self { text, words }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Enumerate whole-name spans without materializing a list of aliases.
+    pub fn aliases(&self) -> impl Iterator<Item = &str> {
+        use unicode_normalization::char::is_combining_mark;
+
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(move |(i, &(start, _))| {
+                self.words[i..]
+                    .iter()
+                    .take_while(move |&&(_, end)| end - start <= MAX_SPEAKER_BYTES)
+                    .flat_map(move |&(_, end)| {
+                        let span = &self.text[start..end];
+                        let trimmed = span.trim_matches(|ch: char| {
+                            !ch.is_alphanumeric() && !is_combining_mark(ch)
+                        });
+                        std::iter::once(span)
+                            .chain((!trimmed.is_empty() && trimmed != span).then_some(trimmed))
+                    })
+            })
+    }
+
+    pub fn names(&self, speaker: &str) -> bool {
+        self.text.contains(speaker) && self.aliases().any(|alias| alias == speaker)
+    }
 }
 
 /// The lexical body indexed for one memory: its text, followed by the

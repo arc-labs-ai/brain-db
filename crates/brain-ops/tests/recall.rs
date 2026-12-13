@@ -467,23 +467,18 @@ fn recall_zero_max_results_defaults_not_rejected() {
 }
 
 #[test]
-fn recall_returns_text_even_when_include_text_false() {
+fn recall_omits_hit_and_exchange_text_when_include_text_is_false() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        fix.seed("alpha-text-rev0").await;
-        fix.seed("beta-text-rev0").await;
-
+        let id = fix.seed("alpha-text-rev0").await;
         let frame = fix.recall(recall_req("alpha-text-rev0", 2)).await.unwrap();
-        assert!(
-            frame.memories.iter().any(|r| r.text == "alpha-text-rev0"),
-            "recall must return the remembered text even with include_text=false, got {:?}",
-            frame.memories.iter().map(|r| &r.text).collect::<Vec<_>>()
-        );
-        for r in &frame.memories {
-            assert!(
-                !r.text.is_empty(),
-                "every recalled memory must carry its text"
-            );
+        assert!(frame.memories.iter().any(|hit| hit.memory_id == id));
+        for hit in &frame.memories {
+            assert!(hit.text.is_empty());
+            assert_eq!(hit.exchange.len(), 1);
+            assert!(hit.exchange[0].matched);
+            assert_eq!(hit.exchange[0].memory_id, hit.memory_id);
+            assert!(hit.exchange[0].text.is_empty());
         }
     })
 }
@@ -708,7 +703,7 @@ async fn graph_fixture() -> (Fixture, u128, u128) {
 }
 
 #[test]
-fn recall_trace_reports_the_graph_only_candidates_the_guard_demoted() {
+fn recall_trace_reports_graph_only_candidates() {
     run_in_glommio(|| async {
         let (fix, graph_only, lexical_hit) = graph_fixture().await;
         let mut req = recall_req("beta", 5);
@@ -720,20 +715,20 @@ fn recall_trace_reports_the_graph_only_candidates_the_guard_demoted() {
             .trace
             .expect("trace=true must populate the frame trace");
         assert_eq!(
-            trace.assembly.graph_only_demoted,
+            trace.assembly.graph_only,
             vec![graph_only],
-            "the candidate only the graph walk surfaced must be named as demoted",
+            "the candidate only the graph walk surfaced must be named in the assembly",
         );
         let returned: Vec<u128> = frame.memories.iter().map(|m| m.memory_id).collect();
         assert_eq!(
             returned.first(),
             Some(&lexical_hit),
-            "a demoted candidate never holds the head; got {returned:?}",
+            "the seed scores above its single graph contribution; got {returned:?}",
         );
         assert_ne!(
             returned.first(),
             Some(&graph_only),
-            "the demoted candidate must not be returned first",
+            "the graph-only candidate scores below its seed",
         );
     })
 }

@@ -971,6 +971,7 @@ mod budget_tests {
     fn memories() -> [Memory; 3] {
         let space = SpaceId::new();
         ["Alice", "Bob", "Carol"].map(|name| Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             space,
             session_id: SessionId(0),

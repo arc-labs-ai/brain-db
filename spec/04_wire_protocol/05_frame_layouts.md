@@ -27,7 +27,7 @@ The selector field is named `space`, not `space_id`. `space_id` is the derived 1
 | Family | Requests carrying `act_as` |
 |---|---|
 | Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK` |
-| Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SPACE_STATE`, `RECEIPT_LOOKUP`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
+| Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SPACE_STATUS`, `SPACE_STATE`, `RECEIPT_LOOKUP`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
 | Entity | `ENTITY_CREATE`, `ENTITY_GET`, `ENTITY_UPDATE`, `ENTITY_RENAME`, `ENTITY_MERGE`, `ENTITY_UNMERGE`, `ENTITY_RESOLVE`, `ENTITY_LIST`, `ENTITY_TOMBSTONE` |
@@ -41,7 +41,7 @@ It is honored only if the connection principal holds `can_act_as` and `act_as.na
 
 `act_as` is **absent** from these frames: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), the mid-transaction frames (`TXN_COMMIT`, `TXN_ABORT` — the txn is already bound to an identity by `TXN_BEGIN`), and `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is gated by the `ADMIN` permission bit.
 
-**Delegated grant.** `ActAs` carries a third, optional key, `grant: u32` (omitted from the CBOR map when `0`, defaulted to `0` when absent, so a two-key selector is byte-identical to the historical form). A delegated op always runs with the fixed `STANDARD_SPACE` mask; `grant` lets the trusted delegator add the **delegable** bits — `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — for that one op: `effective = STANDARD_SPACE | (grant & delegator_permissions & (SCHEMA_UPLOAD | ADMIN))`. A grant naming any other bit (including `ACT_AS`), or a bit the connection principal does not itself hold, is rejected with `ActAsDenied`. Whether a tenant's role allows schema rights is the delegator's decision; Brain only guarantees the delegator can never hand out more than it holds. (`SUBSCRIBE_REQ`'s `act_as` support has a structural history worth knowing — see the note under §7 below.)
+**Delegated grant.** `ActAs` carries a third, optional key, `grant: u32` (omitted from the CBOR map when `0`, defaulted to `0` when absent, so a two-key selector is byte-identical to the historical form). A delegated op always runs with the fixed `STANDARD_SPACE` mask; `grant` lets the trusted delegator add the **delegable** bits — `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — for that one op: `effective = STANDARD_SPACE | (grant & delegator_permissions & (SCHEMA_UPLOAD | ADMIN))`. A grant naming any other bit (including `ACT_AS`), or a bit the connection principal does not itself hold, is rejected with `ActAsDenied`. Whether a tenant's role allows schema rights is the delegator's decision; Brain only guarantees the delegator can never hand out more than it holds.
 
 ### 1. ENCODE_REQ (0x20)
 
@@ -49,6 +49,7 @@ It is honored only if the connection principal holds `can_act_as` and `act_as.na
 
 ```rust
 struct EncodeRequest {
+    speaker: Option<String>,                 // normalized turn author; omitted when absent
     text: String,
     session_id: SessionId,                   // 8 bytes / u64; 0 = the default session
     txn_id: Option<TxnId>,                   // 16 bytes; if part of a transaction
@@ -67,12 +68,13 @@ enum WaitMode {
 Fields:
 
 - `text` — the content to encode. UTF-8. Maximum length is 1 MiB (`MAX_TEXT_BYTES`), fixed in the build: there is no config key for it. Text that is longer than that, or empty **after a Unicode-whitespace trim** — so `" "` is empty — is rejected with `InvalidArgument` naming the `text` field.
+- `speaker` — optional author of the turn. The supplied and normalized forms must each fit in 256 UTF-8 bytes. Empty names and control characters are refused with an invalid-request error naming `speaker`. Names use entity-name normalization.
 - `session_id` — the session to encode into, an opaque client-chosen `u64`. `0` is the default session. A session is a **soft grouping within a space**, never an isolation boundary; see [`../02_data_model/03_sessions.md`](../02_data_model/03_sessions.md).
 - For an idempotent retry, reuse the envelope’s `idempotency_key`.
 - `txn_id` — if non-None, the encode is buffered as part of the transaction and applied at `TXN_COMMIT`.
 - `occurred_at_unix_nanos` — client-supplied **event time**: when the memory's content actually happened, as opposed to `created_at` (the server's write time). `None` when the client doesn't know it. Lets time-aware clients store the real timeline instead of cramming dates into the text; echoed back on `RECALL` (`MemoryResult.occurred_at_unix_nanos`) and carried durably through the WAL so it survives recovery.
-- `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, BLAKE3(text))`: a repeat of byte-identical text returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` when the same text is a genuinely distinct observation that must coexist — e.g. the same fact re-stated at a different `occurred_at`.
-- `wait` — the single write-completion knob. `Ack` (the wire default, omitted) returns as soon as the WAL record is durable; the async derivation stages (auto-edge / temporal-edge / extractor / HyPE) run in the background and surface through `SUBSCRIBE`, with `lsn` + `pending_stages` on the response to follow them. `Derived` blocks until that derivation completes and returns a populated `trace: EncodeTrace` (§37.1) — the per-stage timeline plus every artifact the write produced. `Derived` is bounded by the shard's trace drain window so a stalled worker cannot hang the call; stragglers are marked `Timeout` and still land in `MEMORY_INSPECT` later.
+- `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, text and normalized speaker)`: a repeat with byte-identical text and the same speaker returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` when the same text is a genuinely distinct observation that must coexist — e.g. the same fact re-stated at a different `occurred_at`.
+- `wait` — the single write-completion knob. `Ack` (the wire default, omitted) returns as soon as the WAL record is durable; the async derivation stages (auto-edge / temporal-edge / extractor / HyPE) run in the background. Use the response `lsn` to identify the write in the SUBSCRIBE lifecycle journal. `Derived` blocks until that derivation completes and returns a populated `trace: EncodeTrace` (§37.1) — the per-stage timeline plus every artifact the write produced. `Derived` is bounded by the shard's trace drain window so a stalled worker cannot hang the call; stragglers are marked `Timeout` and still land in `MEMORY_INSPECT` later.
 
 **API convention:** writes take `wait`; reads take `trace: bool`. They are never both on one op. On a write, waiting and the trace payload are one decision — the only reason to wait for async derivation is to observe it — so one knob controls both. On a read there is no async to wait for, so `trace` is a pure observability toggle with no timing effect.
 
@@ -153,11 +155,11 @@ Fields:
 - `kind_filter` — restrict to specific kinds. None means all kinds.
 - `salience_floor` — minimum salience for inclusion. Default 0.0.
 - `include_edges` — if true, each result carries its memory edges. Default false.
-- `include_graph` — when true, enables bounded memory-to-memory edge expansion seeded from direct ranked hits. Graph-reached memories that no direct lane found rank after direct hits, and their ids appear in `trace.assembly.graph_only_demoted`. When false (the default), the graph lane does not run. It does not request typed entity, statement, or relation enrichment.
+- `include_graph` defaults to true. It enables bounded one-hop graph scoring from the top fused candidates.
 - `resolved_cell` — optional caller-declared `(subject, predicate)` address for claim lookup. The server does not infer the cell from `cue_text` or `subject_name`.
 - `want` and `claims_cursor` — select and page the declared cell's claim answer; claim rows are returned in the response's `claims`, with `cell` and shape fields describing the addressed answer.
 - `txn_id` — when set, lane reads include that transaction's buffered writes over the pinned generation snapshot.
-- `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, `MemoryResult.text` is the empty string.
+- `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, hit and exchange-member text are empty strings.
 - `trace` — opt-in structured observability. When true the **final** response frame carries a populated `trace: RecallTrace` (retriever lanes, filter-chain survivor counts, fusion scores, rerank outcome, total wall-time). Zero-cost when false. Distinct from the debug-only `QUERY_TRACE` op, which returns rendered text.
 
 RECALL does **not** accept a pre-computed cue vector, and has no `include_vectors`: the server embeds `cue_text` itself, and results never carry raw vectors. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` (§2).
@@ -259,9 +261,9 @@ Notes:
 ```rust
 struct SubscribeRequest {
     filter: SubscriptionFilter,
-    include_history: bool,                   // start with snapshot of matching memories
-    from_lsn: Option<u64>,                   // resume from a specific LSN
-    max_inflight: u32,                       // server stops sending after this many unacked events
+    include_history: bool,                   // start at journal position 0 when no cursor is supplied
+    from_cursor: Option<SubscriptionCursor>, // resume strictly after this position
+    max_inflight: u32,                       // positive upper bound on a journal read page
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }
 
@@ -279,14 +281,13 @@ struct SimilarityFilter {
 }
 ```
 
-Notes:
-
-- The subscription's `stream_id` is the one the client allocates for the SUBSCRIBE_REQ frame; all SUBSCRIBE_EVENT frames use the same stream_id.
-- `from_lsn` resumes a previously-disconnected subscription (per-shard LSN).
-- `max_inflight` is per-subscription rate control. The server stops sending events after this many unacked.
-- `spaces` is also an authorization boundary, not just a filter dimension: the server requires it to resolve to exactly the caller's own effective space (the connection principal's space, or — with `act_as` present — the effective identity's space named by `act_as`). Subscribing across spaces is not supported.
-- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
-- `act_as` follows the standard mechanism (§10a of [`04_handshake.md`](04_handshake.md)). With `act_as` absent, the subscription observes the connection's own identity.
+`from_cursor` is a map with `generation` (CBOR byte string of exactly 16
+bytes) and `position` (uint64), or null. The default live start is the
+current journal tail. An explicit cursor takes precedence over
+`include_history`. The space filter must contain only the effective space ID as a 16-byte CBOR
+byte string and have at least one entry. Session, kind, similarity
+and memory filters govern ordinary change events. Lifecycle and lag records
+cover the entire authorized space. See [SUBSCRIBE](../05_operations/05_subscribe.md).
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
 
@@ -581,6 +582,36 @@ and graph measures encoded entity and relation rows. Rebuilding statistics
 report `unknown/rebuilding`. Missing or corrupt statistics report
 `unknown/unavailable`. See the [CBOR layout](02_wire_format.md#9-operation-metadata).
 
+### SPACE_STATUS (0x0060 / 0x00E0)
+
+Read the effective space's settlement snapshot using RECALL. On a
+version-1 connection with a space-bound key, an empty space produces this
+exchange. The notation shows decoded CBOR items in payload order.
+
+```text
+C → S  0x0060  stream=5  EOS
+       RequestEnvelope {}
+       {}
+
+S → C  0x00E0  stream=5  EOS
+       ResponseEnvelope with receipt.op=0x0060 and outcome.kind="ok"
+       {
+         "accepted_write_lsn": 0, "settled_through_lsn": 0, "settled": true,
+         "extraction_pending": 0, "entity_resolution_pending": 0,
+         "statement_indexing_pending": 0, "lexical_publication_pending": 0,
+         "statement_vectors_queued": 0, "statement_vectors_in_flight": 0,
+         "auto_edges_pending": 0, "temporal_edges_pending": 0, "failed_writes": 0,
+         "first_failure": null, "latest_failure": null
+       }
+```
+
+For a selector that resolves to a space that has never been created, the
+reply is `ERROR` (0x00FF) with EOS on stream 5. The response envelope's
+receipt has `op=0x0060` and `outcome={kind: "refused", code: 64}`.
+The following error body has `code=64` and a message beginning `space not found`.
+See [status body encoding](02_wire_format.md#space_status-body-maps) and
+[settlement semantics](../05_operations/05_subscribe.md#4-settlement-and-repair).
+
 ### RECEIPT_LOOKUP (0x007E / 0x00FE)
 
 The request carries optional `act_as` and exactly one lookup selector
@@ -728,10 +759,10 @@ Fields:
 - `space_id` — the space the row was attributed to, echoed so the client can verify routing (particularly under `act_as`).
 - `edges_out_count` — outgoing edges that actually landed. Edges whose targets are missing are dropped silently, so this counts the survivors.
 - `embedding_model_fp` — the embedding-model fingerprint stamped on the row. Identifies the vector space of the stored embedding.
-- `pending_stages` — the background stages this write queued. Each entry will emit a `SUBSCRIBE_EVENT` with `event_type = StageCompleted` once the owning worker commits (§43.2). Empty when the write triggered no background work — a dedup hit, or a deployment with those workers disabled.
+- `pending_stages` — the background stages this write queued. This list is empty when the write triggered no background work. The SUBSCRIBE lifecycle journal reports progress by `write_lsn`, `member` and `attempt`.
 - `has_active_schema` — whether a user schema is declared for the scope the write landed in: the caller's own space when that space declares a document, otherwise its tenant namespace. This is what separates two structurally identical "0 statements, 0 relations" outcomes: *no schema declares matching predicates* (a deployment-configuration story the client can report up front) from *a schema is declared and the extractor found no matching sentence* (a per-memory content story). `true` is the positive claim — a vocabulary is declared and this write is extracted against it. A deployment that declared nothing reports `false`, as does one whose declarations the engine could not read; the reserved `brain` namespace declares built-ins rather than a user schema and reports `false`.
-- `trace` — the full synchronous write-analysis trace, populated only when the request set `wait: Derived`, and omitted from the wire map otherwise so the default path pays nothing. The same per-stage data is available live over `SUBSCRIBE` keyed by `lsn` + `pending_stages`; `trace` is the alternative for a caller that wants the whole timeline back in one response without opening a stream.
-- `lsn` — the WAL log-sequence-number at which this ENCODE was committed, suitable for chaining `encode → subscribe --start-lsn lsn+1`. **A value of `0` is a sentinel meaning "no LSN"** — returned when the request hit the fingerprint dedup index (no fresh WAL record was appended), when an idempotency replay returned a cached response that originated from a dedup hit, or on a deployment with no WAL sink. Clients chaining onto a subscription MUST treat `0` as "subscribe from tail" rather than "subscribe from position 0." Clients SHOULD expose this as an optional, treating `0` as absent.
+- `trace` — the full synchronous write-analysis trace, populated only when the request set `wait: Derived`, and omitted from the wire map otherwise so the default path pays nothing. The SUBSCRIBE lifecycle journal reports durable progress separately.
+- `lsn` — the WAL log-sequence-number at which ENCODE committed. Match it to the journal's `write_lsn` to follow the write, or use it as a SPACE_STATUS watermark. Zero marks a response with no fresh WAL position, such as a fingerprint dedup hit or its idempotency replay.
 
 #### 37.1 `EncodeTrace`
 
@@ -791,7 +822,7 @@ struct EncodeTraceArtifacts {
 }
 ```
 
-`Timeout` is not a failure: it means the stage had not reported by the time the shard's trace drain window closed. The stage keeps running, and its result is visible later through `MEMORY_INSPECT` (§63) or a `StageCompleted` event.
+`Timeout` is not a failure: it means the stage had not reported by the time the shard's trace drain window closed. The stage keeps running, and its result is visible later through `MEMORY_INSPECT` (§63) or the corresponding completion in the lifecycle journal.
 
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 
@@ -835,9 +866,9 @@ struct ClaimView {
 
 | Field | Wire values and meaning |
 |---|---|
-| `shape` | Singular=0 (one current claim in force), Set=1 (current claims, paged), Contested=2 (all contesting claims), Scalar=3 (over the filter set), Empty=4 (an empty cell resolution), Passages=5 (ranked memories), Unknown=255. |
-| `shape_disposition` | NotDeclared=0, Honoured=1, Displaced=2, Unknown=255. |
-| `empty_reason` | Present for Empty. NoCell=0, NoCurrentClaim=1, NotInForce=2, Unknown=255. |
+| `shape` | Singular=0 (one current claim in force), Set=1 (current claims, paged), Contested=2 (all contesting claims), Scalar=3 (over the filter set), Empty=4 (an empty cell resolution), Passages=5 (ranked memories). |
+| `shape_disposition` | NotDeclared=0, Honoured=1, Displaced=2. |
+| `empty_reason` | Present for Empty. NoCell=0, NoCurrentClaim=1, NotInForce=2. |
 | `emptied_by_state` | Present for NoCurrentClaim. Claim states are Current=0, Superseded=1, Contested=2, Stale=3, Unsupported=4, Retracted=5, Voided=6, Unspecified=255. A contested cell resolves as Contested. |
 | `cell` | The resolved subject and predicate, omitted when no cell was declared. |
 | `claims` | One row for Singular, one page for Set, all contesting claims for Contested, and an empty array for other shapes. |
@@ -853,9 +884,11 @@ answer's evidence.
 
 ```rust
 struct MemoryResult {
+    speaker: Option<String>,                 // null when absent
     memory_id: MemoryId,
     text: String,                            // empty unless include_text = true
     matched_statements: Vec<MatchedStatement>,
+    exchange: Vec<ExchangeMember>,
     similarity_score: f32,                   // raw cosine similarity
     confidence: f32,                         // calibrated confidence in [0, 1]
     salience: f32,                           // current salience
@@ -885,6 +918,15 @@ struct MatchedStatement {
     event_at_unix_nanos: Option<u64>,        // absolute statement event time or CBOR null
 }
 
+struct ExchangeMember {
+    memory_id: MemoryId,
+    text: String,
+    occurred_at_unix_nanos: Option<u64>,
+    created_at_unix_nanos: u64,
+    speaker: Option<String>,
+    matched: bool,
+}
+
 struct EdgeView { target: MemoryId, kind: EdgeKind, weight: f32 }
 
 struct GraphEnrichment {
@@ -899,14 +941,33 @@ encoded map. The array is empty when there is no statement evidence. The
 exact-space path projects at most four distinct matched statements per memory
 and can return fewer when its text allowance runs out.
 
+`exchange` is required. It follows `matched_statements` in the encoded map.
+Its one to three members appear in session apply order. Exactly one has
+`matched: true` and the same memory ID as the hit. Unknown event times and
+speaker names are CBOR null. Total nested text is capped at 2,048 UTF-8 bytes
+per hit.
+
 Results never carry raw vectors: there is no `include_vectors` flag, no `vector_offset` / `vector_dim`, and no raw section on a `RECALL_RESP` frame.
 
 #### 39.1 `RecallTrace`
+
+Diagnostics sample up to 64 analyzed terms (256 UTF-8 bytes each), scorers,
+promoted IDs per scorer, score records and graph peer IDs. Each promotion
+group names its evidence family and scorer as `family:scorer`. Evidence
+families are `claim`, `question`, and `relationship`. The subject scorer
+is reported as `claim:subject` when it promotes claim evidence. Seed IDs follow the
+pre-graph fused order and contain at most three entries. Score samples follow
+the post-graph fused order before weighting. The weighted score is null when
+weighting skipped or dropped a candidate. Diversity changes zero-based ranks
+without changing scores. Candidates absent from that stage have null ranks.
+Graph truncations count each seed walk that leaves unread entries and each
+graph-only candidate excluded by the fusion ceiling, independently of sampling.
 
 Returned on the final frame when the request set `trace = true`. It is the read-side counterpart to `ENCODE(wait: derived)`'s `EncodeTrace`, and reports the data the read pipeline already computes internally rather than re-running anything.
 
 ```rust
 struct RecallTrace {
+    occurrence: RecallTraceOccurrence,
     retrievers: Vec<RecallTraceRetriever>,
     space_reads: Vec<RecallTraceSpaceRead>,
     filter_chain: RecallTraceFilterChain,
@@ -916,10 +977,38 @@ struct RecallTrace {
     assembly: RecallTraceAssembly,
     resolution: RecallTraceResolution,
     embed: RecallTraceEmbed,
+    diagnostics: RecallTraceDiagnostics,
+}
+
+struct RecallTraceOccurrence {
+    seeds: u64,                              // seed records read
+    admissions: u64,                         // contributions admitted to fusion
+    visited: u64,                            // includes rejected entries
+    cap: Option<String>,                     // record_seeds | peers | visited | candidates | hydration | deadline
+}
+
+struct RecallTraceDiagnostics {
+    lexical_terms: Vec<String>,
+    scorer_promotions: Vec<RecallTraceScorerPromotion>,
+    scores: Vec<RecallTraceScore>,
+    graph_seed_ids: Vec<MemoryId>,
+    graph_peer_ids: Vec<MemoryId>,
+    graph_truncations: u64,
+}
+struct RecallTraceScorerPromotion {
+    scorer: String,
+    memory_ids: Vec<MemoryId>,
+}
+struct RecallTraceScore {
+    memory_id: MemoryId,
+    before_weight: f64,
+    after_weight: Option<f64>,
+    rank_before_diversity: Option<u32>,
+    rank_after_diversity: Option<u32>,
 }
 
 struct RecallTraceRetriever {
-    name: RetrieverName, is set
+    name: RetrieverNameWire,
     status: RecallTraceRetrieverStatus,      // Success | Skipped | Timeout | Failure
     status_detail: String,                   // why it was skipped or how it failed
     latency_ms: f64,
@@ -941,7 +1030,7 @@ struct RecallTraceSpaceRead {
 struct RecallTraceSpaceTip { frames: u64, rows: u64 }
 
 struct RecallTraceAssembly {
-    graph_only_demoted: Vec<MemoryId>,
+    graph_only: Vec<MemoryId>,
     statement_sourced: Vec<RecallTraceStatementSource>,
     projector_dropped: Vec<RecallTraceProjectorDrop>,
     order_into_resolution: Vec<MemoryId>,
@@ -982,27 +1071,24 @@ struct RecallTraceFusion { items: Vec<RecallTraceFusionItem> }  // { memory_id, 
 struct RecallTraceRerank { applied: bool, candidates: u32, latency_ms: f64, before_order: Vec<MemoryId>, after_order: Vec<MemoryId> }
 ```
 
-Retriever names are Semantic=0, Lexical=1, Graph=2, Statement=3, and
-Unknown=255. The same enum is used in hit contributions and fusion lane
-scores. Graph appears only when `include_graph` is set. Candidate kinds and
-ranked item kinds are Memory=0, Statement=1, Entity=2, Relation=3, and
-Unknown=255. Candidate text is empty for non-memory kinds.
+Retriever names are Semantic=0, Lexical=1, Graph=2, Statement=3. The same
+enum is used in hit contributions and fusion lane scores. Graph appears only when `include_graph` is set. Candidate kinds and
+ranked item kinds are Memory=0, Statement=1, Entity=2, Relation=3. Candidate text is empty for non-memory kinds.
 
-`space_reads` reports semantic read work in first-read order and defaults
-to an empty array when omitted. `assembly.statement_sourced` records the
-statement hit whose fused position the projected memory inherited.
+`space_reads` is required and reports semantic read work in first-read order.
+`assembly.statement_sourced` records the statement hit whose fused position the projected memory inherited.
 `resolution.gaps` records evidence the caller did not receive. Each embed
 hedge flag is omitted when false and defaults to false on decode.
 `query_hedge_won` requires `query_hedge_fired`.
 
 | Trace enum | Wire values |
 |---|---|
-| Retriever status | Success=0, Skipped=1, Timeout=2, Failure=3, Unknown=255. |
-| Space-read coverage | Empty=0, Covered=1, Behind=2, Diverged=3, Unknown=255. |
-| Space-read strategy | Rescore=0, CodesThenRescore=1, ResidentHnsw=2, SharedHnsw=3, Mixed=4, Unknown=255. |
-| Projector drop cause | NotMemoryBacked=0, StatementHasNoEvidenceMemory=1, DuplicateMemory=2, MemoryRowMissing=3, MemoryTombstoned=4, OutOfCallerScope=5, Unknown=255. |
-| Resolution outcome | NotDeclared=0, Honoured=1, DisplacedContested=2, DisplacedEmptyNoCell=3, DisplacedEmptyNoCurrentClaim=4, DisplacedEmptyNotInForce=5, DisplacedOneCurrentClaim=6, DisplacedMultiValued=7, Unknown=255. |
-| Evidence gap reason | Filter=0, Exclude=1, Budget=2, Diversity=3, LaneDeclined=4, Unknown=255. |
+| Retriever status | Success=0, Skipped=1, Timeout=2, Failure=3. |
+| Space-read coverage | Empty=0, Covered=1, Behind=2, Diverged=3, Unavailable=255 (no resident coverage measurement). |
+| Space-read strategy | Rescore=0, CodesThenRescore=1, ResidentHnsw=2, SharedHnsw=3, Mixed=4. |
+| Projector drop cause | NotMemoryBacked=0, StatementHasNoEvidenceMemory=1, DuplicateMemory=2, MemoryRowMissing=3, MemoryTombstoned=4, OutOfCallerScope=5. |
+| Resolution outcome | NotDeclared=0, Honoured=1, DisplacedContested=2, DisplacedEmptyNoCell=3, DisplacedEmptyNoCurrentClaim=4, DisplacedEmptyNotInForce=5, DisplacedOneCurrentClaim=6, DisplacedMultiValued=7. |
+| Evidence gap reason | Filter=0, Exclude=1, Budget=2, Diversity=3, LaneDeclined=4. |
 
 The filter chain reports both survivor counts **and** the ids dropped at each stage, so "why is this memory not in my results?" is answerable from one response instead of a bisect.
 
@@ -1106,12 +1192,13 @@ struct SubscriptionEvent {
     kind: MemoryKind,
     salience: f32,
     timestamp_unix_nanos: u64,
-    lsn: u64,                                // log sequence number; for resumption
+    lsn: u64,                                // ordinary event WAL position
     graph_payload: Option<GraphEventPayload>, // typed-graph body; None for cognitive events
     edge_payload: Option<EdgeEventPayload>,   // edge-change body; set for EdgeAdded/Removed/Superseded
     stage_kind: Option<StageKind>,            // populated only for StageCompleted
     stage_outcome: Option<StageOutcome>,      // populated only for StageCompleted
     stage_payload: Option<StagePayload>,      // populated only for StageCompleted
+    journal: Option<SubscriptionJournalEvent>, // present for Lifecycle and Lagged
 }
 
 #[repr(u8)]
@@ -1145,12 +1232,64 @@ enum EventType {
     EdgeAdded = 31,
     EdgeRemoved = 32,
     EdgeSuperseded = 33,
+    Lifecycle = 34,
+    Lagged = 35,
 }
 ```
 
 Discriminants are explicit and stable: `28` is unassigned, and `RelationTombstoned` sits at `30` rather than beside the other relation events, because both were appended after the earlier variants shipped. Clients MUST treat an unknown discriminant as "ignore this event", not as an error.
 
-When the subscription is unsubscribed, a final frame with the EOS flag is sent. The final frame may carry no events; it just signals end-of-stream.
+A version-1 subscription starts with a metadata-only `0x00B0` frame with
+EOS clear. Each push has EOS clear and carries a bare CBOR event map on
+the same stream. For example, a lag signal on stream 7 can resume at
+position 19 after missing positions 11 through 18. The key is bound to
+space `h'22222222222222222222222222222222'` and the current generation
+is `h'11111111111111111111111111111111'`.
+
+```text
+C → S  0x0030  stream=7  EOS
+       RequestEnvelope {}
+       {
+         "filter": {
+           "session_filter": null, "kinds": null, "similar_to": null,
+           "spaces": [h'22222222222222222222222222222222'], "memory_ids": null
+         },
+         "include_history": false,
+         "from_cursor": {"generation": h'11111111111111111111111111111111', "position": 10},
+         "max_inflight": 32
+       }
+
+S → C  0x00B0  stream=7  EOS clear
+       ResponseEnvelope with receipt.op=0x0030 and outcome.kind="ok"
+
+S → C  0x00B0  stream=7  EOS clear
+       {
+         "event_type": 35, "memory_id": 0, "session_id": 0, "text": "",
+         "kind": 0, "salience": 0.0, "timestamp_unix_nanos": 0, "lsn": 0,
+         "graph_payload": null, "edge_payload": null, "stage_kind": null,
+         "stage_outcome": null, "stage_payload": null,
+         "journal": {"type": "lagged", "data": {
+           "cursor": {"generation": h'11111111111111111111111111111111', "position": 18},
+           "first_missed": 11, "last_missed": 18
+         }}
+       }
+```
+
+A lifecycle event uses the same outer defaults, with `event_type: 34`
+and this example `journal` value for the next retained record:
+
+```text
+{"type": "lifecycle", "data": {
+  "cursor": {"generation": h'11111111111111111111111111111111', "position": 19},
+  "write_lsn": 450, "member": 0, "attempt": 0, "state": {"state": "accepted"}
+}}
+```
+
+If the request instead names another generation, the server replies on
+stream 7 with `ERROR` (0x00FF), EOS, and `InvalidArgument` (code 64).
+
+Ordinary live change frames omit `journal`. The final `0x00B0` frame has
+EOS set and an empty payload. See [lifecycle states and payloads](../05_operations/05_subscribe.md#3-lifecycle-events).
 
 #### 43.1 Typed-graph events
 
@@ -1217,7 +1356,9 @@ struct StageExtractorPayload {
 
 **`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that extraction was skipped because the namespace's LLM credential could not be resolved (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded nothing.
 
-A write triggers at most one `StageCompleted` event per `StageKind` — up to three per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
+The event discriminant and payload definitions remain in the codec.
+Native SUBSCRIBE reports current write progress through the lifecycle journal
+described in §43.
 
 #### 43.3 Edge-change events
 
@@ -1244,11 +1385,14 @@ struct EdgeEventPayload {
 ```rust
 struct UnsubscribeResponse {
     target_stream_id: u32,                   // the stream that was unsubscribed
-    final_lsn: u64,                          // LSN of the last event delivered
+    final_cursor: Option<SubscriptionCursor>, // last journal position queued for delivery
 }
 ```
 
-The response confirms the unsubscribe; the targeted subscription's stream gets a separate EOS frame.
+The response envelope precedes the body, which carries a nullable
+`final_cursor`. Null means no
+journal frame was queued for delivery. The targeted subscription's stream
+gets a separate empty EOS frame.
 
 ### 45. TXN_BEGIN_RESP (0xC0)
 

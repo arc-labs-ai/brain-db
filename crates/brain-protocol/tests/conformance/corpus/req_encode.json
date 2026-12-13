@@ -24,6 +24,7 @@
     ]
   },
   "body": {
+    "speaker": "alice",
     "text": "the sky is blue",
     "session_id": 1,
     "txn_id": null,

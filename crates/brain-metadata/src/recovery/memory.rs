@@ -41,6 +41,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[cfg(target_os = "linux")]
+use crate::space_derivation::admit_memory_write;
+#[cfg(target_os = "linux")]
 use crate::space_session_index::refile_session_memory;
 #[cfg(target_os = "linux")]
 use crate::space_txn_receipt::{
@@ -568,6 +570,15 @@ fn space_encode_memory_row(
             body.tier
         ))
     })?;
+    if !body.sealed_speaker.is_empty() {
+        let scope = RowScope::new(body.namespace_id, body.space_id);
+        let payload = decode_payload_in_scope(&body.sealed_speaker, scope)?;
+        if matches!(payload, MemoryPayload::Subject(_)) != subject.is_some() {
+            return Err(MetadataSinkError::Corruption(
+                "sealed ENCODE speaker does not match the record's subject".into(),
+            ));
+        }
+    }
     Ok(MemoryMetadata::new_active(
         body.memory_id,
         body.namespace_id,
@@ -584,7 +595,8 @@ fn space_encode_memory_row(
         body.created_at_unix_nanos,
     )
     .with_encoded_at_lsn(lsn)
-    .with_occurred_at(body.occurred_at_unix_nanos))
+    .with_occurred_at(body.occurred_at_unix_nanos)
+    .with_sealed_speaker(body.sealed_speaker.clone()))
 }
 
 fn encode_stage_record(body: &EncodePayload, lsn: u64) -> EncodeStageRecord {
@@ -620,7 +632,8 @@ fn verify_transaction_encode(
     let body = record
         .body_for(identity, namespace)
         .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-    let expected_row = space_encode_memory_row(body, lsn.raw())?;
+    let mut expected_row = space_encode_memory_row(body, lsn.raw())?;
+    expected_row.set_flag(flags::HARD_FORGOTTEN, erased);
     let expected = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     let receipt = read_space_encode_receipt(read, identity, namespace, record.native_request_id())
@@ -642,6 +655,7 @@ fn verify_transaction_encode(
             && row.kind == expected_row.kind
             && row.tier == expected_row.tier
             && row.text_size == expected_row.text_size
+            && row.sealed_speaker() == expected_row.sealed_speaker()
             && row.created_at_unix_nanos == expected_row.created_at_unix_nanos
             && row.occurred_at_unix_nanos == expected_row.occurred_at_unix_nanos
             && row.salience_initial == expected_row.salience_initial
@@ -1362,7 +1376,7 @@ impl ForgetTransition {
         row.flags &= !flags::ACTIVE;
         row.tombstoned_at_unix_nanos = Some(self.timestamp_ns);
         if self.erases_payload() {
-            row.flags |= flags::HARD_FORGOTTEN;
+            row.set_flag(flags::HARD_FORGOTTEN, true);
         }
         row.forgot_at_unix_nanos = self.hard_at(row.forgot_at_unix_nanos);
     }
@@ -1609,6 +1623,27 @@ fn keying_before_the_row(
     MemoryKeying::of_row(scope, &row)
 }
 
+/// Seal the supplied turn author under the same scope and subject as its text.
+pub fn seal_encode_speaker(
+    keys: Option<&dyn SubjectDataKeys>,
+    scope: RowScope,
+    memory_id: brain_core::MemoryId,
+    subject: Option<crate::tables::memory::MemorySubject>,
+    speaker: Option<&str>,
+) -> Result<Vec<u8>, MemoryPayloadError> {
+    let Some(speaker) = speaker else {
+        return Ok(Vec::new());
+    };
+    let keying = keying_before_the_row(scope, memory_id, subject)?;
+    let sealed = crate::tables::memory_payload::seal(
+        keys,
+        &keying,
+        MemoryPayloadClass::Speaker,
+        speaker.as_bytes(),
+    )?;
+    Ok(encode_sealed_payload(scope, &sealed))
+}
+
 /// Seal one ENCODE's text and embedding for the WAL record that is about to
 /// carry them.
 ///
@@ -1828,6 +1863,7 @@ impl PublishedSpaceRecords {
                 ))
             }
         }
+        admit_memory_write(txn, body.memory_id, lsn, 0).map_err(transient)?;
         db.apply_new_encode(
             txn,
             lsn.raw(),
@@ -1912,7 +1948,7 @@ impl PublishedSpaceRecords {
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let mut receipts = Vec::with_capacity(transaction.operations().len());
         if commit_status == SpaceTxnReceiptInsert::Inserted {
-            for member in transaction.members() {
+            for (ordinal, member) in (0u32..).zip(transaction.members()) {
                 match member.payload() {
                     SpaceTransactionOperationPayload::Encode(record) => {
                         let keys = keys.ok_or_else(|| {
@@ -1963,6 +1999,8 @@ impl PublishedSpaceRecords {
                         match (status, row_exists) {
                             (SpaceEncodeReceiptInsert::ExactRepeat, true) => receipts.push(receipt),
                             (SpaceEncodeReceiptInsert::Inserted, false) => {
+                                admit_memory_write(&txn, body.memory_id, lsn, ordinal)
+                                    .map_err(transient)?;
                                 db.apply_new_encode(
                                     &txn,
                                     lsn.raw(),
@@ -2179,6 +2217,15 @@ pub fn cascade_space_forget(
     timestamp_ns: u64,
 ) -> Result<(), MetadataSinkError> {
     refile_session_memory(txn, payload.memory_id).map_err(transient)?;
+    if prior == SpaceMemoryState::Active {
+        crate::space_exchange::forget(txn, payload.memory_id)?;
+        crate::space_occurrence::forget(txn, payload.memory_id).map_err(|error| match error {
+            crate::SpaceDerivationError::Corruption(_) => {
+                MetadataSinkError::Corruption(error.to_string())
+            }
+            other => transient(other),
+        })?;
+    }
     let hard = payload.mode == ForgetMode::Hard;
     if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
         apply_space_forget_cascade(
@@ -2191,6 +2238,11 @@ pub fn cascade_space_forget(
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn exchange_storage_error(error: impl std::fmt::Display) -> MetadataSinkError {
+    transient(error)
 }
 
 impl MemoryReplay for MetadataDb {
@@ -2512,8 +2564,18 @@ impl MetadataDb {
                 }
             };
             if let Some(lexical) = target.lexical() {
+                let speaker = mem
+                    .open_speaker(payload_keys)
+                    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                 lexical
-                    .file(wtxn, p.namespace_id.raw(), p.space_id, memory_id, text)
+                    .file(
+                        wtxn,
+                        p.namespace_id.raw(),
+                        p.space_id,
+                        memory_id,
+                        text,
+                        speaker.as_deref(),
+                    )
                     .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
             }
         }
@@ -2731,6 +2793,10 @@ impl MetadataDb {
                     "registry touch: {e}"
                 )));
             }
+        }
+        #[cfg(target_os = "linux")]
+        if memory_is_new && matches!(target, EncodeTarget::Published(..)) {
+            crate::space_exchange::append(wtxn, memory_id)?;
         }
         // Publish the frame only after all row and registry changes can stage.
         if target.requires_live_keys() {
@@ -3342,6 +3408,7 @@ mod tests {
         content_hash: [u8; 32],
     ) -> EncodePayload {
         EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: RequestId::from([request; 16]),
             space_id: space,
@@ -4961,6 +5028,7 @@ mod tests {
         .unwrap();
         let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
         let body = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: RequestId::from([7; 16]),
             space_id: space,
@@ -5024,6 +5092,7 @@ mod tests {
                 identity,
                 RequestId::from([7; 16]),
                 EncodePayload {
+                    sealed_speaker: Vec::new(),
                     memory_id,
                     request_id: RequestId::from([7; 16]),
                     space_id: space,

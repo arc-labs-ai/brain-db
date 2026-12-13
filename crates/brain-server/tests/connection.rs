@@ -824,6 +824,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         &mut client,
         1,
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: WRITE_TEXT.into(),
             session_id: 0,
             txn_id: None,

@@ -4,6 +4,7 @@
 
 #![deny(clippy::await_holding_lock)]
 
+use std::collections::HashSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
@@ -11,9 +12,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::machine::StatsScanExecutor;
-use brain_core::{NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
+use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
 use brain_metadata::tables::memory::MemorySubject;
-use brain_metadata::{PlacementState, SpacePlacement, SpacePlacements};
+use brain_metadata::{
+    apply_transition, Obligation, PlacementState, ProgressChange, SpacePlacement, SpacePlacements,
+    SpaceStatementDocument, Stage, Transition, WriteKey,
+};
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
 use brain_ops::handlers::txn::TxnAuthority;
@@ -27,10 +31,14 @@ use brain_protocol::{
     SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, TxnBeginRequest,
     TxnBeginResponse,
 };
+use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
 use brain_storage::wal::Lsn;
+use brain_storage::SpaceIdentity;
+use brain_workers::workers::DerivationMemberOutcome;
+use redb::ReadableTable;
 #[cfg(test)]
 use {
-    brain_core::{EntityId, ExtractorId, MemoryId, StatementId, StatementKind, SubjectId},
+    brain_core::{EntityId, ExtractorId, StatementId, StatementKind, SubjectId},
     brain_metadata::{DerivationSettlement, DerivedGraph, DerivedNode, GenerationRootKeys},
     brain_ops::write::{Phase, SpaceEncodeIntent},
     brain_protocol::envelope::response::ResponseBody,
@@ -60,6 +68,7 @@ mod payload_keys;
 mod reads;
 mod reasoning;
 mod registry;
+pub use registry::SlotRead;
 mod retire;
 mod schema;
 mod session;
@@ -94,8 +103,8 @@ pub use registry::RegistryBounds;
 pub use registry::RegistrySample;
 pub use registry::SlotKey;
 use registry::{
-    JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotRead, SlotSource,
-    SpaceRegistry, SpaceWorkHints,
+    JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotSource, SpaceRegistry,
+    SpaceWorkHints,
 };
 use retire::RetireJob;
 pub use statement_vectors::{
@@ -213,6 +222,7 @@ impl SpaceOperations {
             watermark,
             RegistryBounds::for_shard(machine, machine.requests_per_shard),
             None,
+            Default::default(),
             None,
             None,
         )
@@ -229,6 +239,7 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
+        lexical_repair_faults: HashSet<SpaceIdentity>,
         stats_scans: Arc<StatsScanExecutor>,
         gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
@@ -239,6 +250,7 @@ impl SpaceOperations {
             watermark,
             bounds,
             reconciled,
+            lexical_repair_faults,
             Some(stats_scans),
             gate,
         )
@@ -252,10 +264,12 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
+        lexical_repair_faults: HashSet<SpaceIdentity>,
         stats_scans: Option<Arc<StatsScanExecutor>>,
         gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
-        let source = SlotSource::new(stores.clone(), watermark.clone());
+        let source = SlotSource::new(stores.clone(), watermark.clone())
+            .with_lexical_repair_faults(lexical_repair_faults);
         let source = match reconciled {
             Some(proof) => source.with_reconciled_wal(proof),
             None => source,
@@ -773,6 +787,20 @@ impl SpaceOperations {
         }
     }
 
+    /// Admit a reader of the authenticated caller's exact generation.
+    pub async fn subscription_read(
+        self: &Arc<Self>,
+        caller: &RequestCaller,
+    ) -> Result<SlotRead, OpError> {
+        caller.require(brain_metadata::api_keys::bits::RECALL, "SUBSCRIBE")?;
+        let key = self.slot_key(caller).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        Ok(read)
+    }
+
     /// The space an authenticated caller addresses: its namespace by name and
     /// its space.
     async fn slot_key(self: &Arc<Self>, caller: &RequestCaller) -> Result<SlotKey, OpError> {
@@ -812,6 +840,8 @@ impl SpaceOperations {
             return;
         };
         let is_encode = matches!(&pending, PendingWrite::Encode(..));
+        let derivation_record = matches!(&pending, PendingWrite::Derivations(..))
+            .then(|| SpaceDerivationPayload::decode(&record.payload));
         let started = Instant::now();
         let outcome = self.wal.append(record).await;
         slot.lane().record_append(started.elapsed());
@@ -820,12 +850,24 @@ impl SpaceOperations {
         self.hold_after_sync(&outcome).await;
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let (held, effect, mut answer) = glommio::executor()
+        let (held, effect, answer) = glommio::executor()
             .spawn_blocking(move || {
-                span.in_scope(|| operations.finish_write(key, held, pending, outcome))
+                span.in_scope(|| match pending {
+                    PendingWrite::Derivations(pending, reply) => {
+                        let ctx = held.ctx(key, operations.write_env());
+                        let (effect, result) = pending.finish(&ctx, outcome);
+                        (held, effect, AppliedReply::Derivations(reply, result))
+                    }
+                    pending => {
+                        let (held, effect, answer) =
+                            operations.finish_write(key, held, pending, outcome);
+                        (held, effect, AppliedReply::Ordinary(answer))
+                    }
+                })
             })
             .await;
-        let identity = held.published.identity();
+        let published = Arc::clone(&held.published);
+        let identity = published.identity();
         drop(held);
         if let Some(stages) = stages.as_mut().filter(|_| appended) {
             stages.apply_finished();
@@ -837,6 +879,36 @@ impl SpaceOperations {
                 self.stats.changed(identity);
                 notifications.publish(&self.hints);
                 self.lexical.publish_all(lexical, None).await;
+                if let AppliedReply::Derivations(_, Ok(Ok(outcomes))) = &answer {
+                    let publication = derivation_record
+                        .ok_or_else(|| "applied derivation has no WAL payload".to_owned())
+                        .and_then(|record| record.map_err(|error| error.to_string()))
+                        .and_then(|record| {
+                            if record.identity() != identity
+                                || record.local_namespace() != published.namespace()
+                            {
+                                return Err("derivation publication has a different owner".into());
+                            }
+                            LexicalPublication::from_applied(&record, outcomes)
+                        });
+                    let result = match publication {
+                        Ok(Some(publication)) => {
+                            self.publish_derivation_lexical(published, lsn, publication)
+                                .await
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(
+                            namespace = key.namespace().raw(),
+                            space = %key.space().0,
+                            wal_lsn = lsn.raw(),
+                            %error,
+                            "statement lexical publication remains pending",
+                        );
+                    }
+                }
                 if let Some(stages) = &mut stages {
                     stages.index_finished();
                 }
@@ -849,10 +921,54 @@ impl SpaceOperations {
                 self.registry.fault_slot(key, &slot, fault);
             }
         }
-        if let Some(stages) = stages {
-            answer.record_encode_stages(stages);
+        match answer {
+            AppliedReply::Ordinary(mut answer) => {
+                if let Some(stages) = stages {
+                    answer.record_encode_stages(stages);
+                }
+                answer.send();
+            }
+            AppliedReply::Derivations(reply, result) => reply.send(result),
         }
-        answer.send();
+    }
+
+    async fn publish_derivation_lexical(
+        &self,
+        published: Arc<PublishedRead>,
+        lsn: Lsn,
+        publication: LexicalPublication,
+    ) -> Result<(), String> {
+        let identity = published.identity();
+        self.lexical
+            .publish_tracked_statements(
+                published.namespace(),
+                identity.space(),
+                publication.documents,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    let writer = published
+                        .records()
+                        .try_write(identity)
+                        .map_err(|error| error.to_string())?;
+                    writer.resident().commit_with_records(
+                        published.placement(),
+                        |error| error.to_string(),
+                        |_, txn| {
+                            for member in publication.members {
+                                member.complete(&txn, lsn)?;
+                            }
+                            txn.commit().map_err(|error| error.to_string())
+                        },
+                    )
+                })
+            })
+            .await
     }
 
     /// Stage `write` under the space's single writer. A write that yields a
@@ -969,6 +1085,109 @@ fn lane_refusal(slot: &Slot<LaneJob>) -> OpError {
         space_retiring()
     } else {
         owner_faulted()
+    }
+}
+
+enum AppliedReply {
+    Ordinary(writes::Answer),
+    Derivations(
+        LaneReply<derivation::BatchAnswer>,
+        Result<derivation::BatchAnswer, OpError>,
+    ),
+}
+
+struct LexicalPublication {
+    documents: Vec<SpaceStatementDocument>,
+    members: Vec<LexicalMember>,
+}
+
+impl LexicalPublication {
+    fn from_applied(
+        record: &SpaceDerivationPayload,
+        outcomes: &[DerivationMemberOutcome],
+    ) -> Result<Option<Self>, String> {
+        let committed = outcomes.iter().filter_map(|outcome| match outcome {
+            DerivationMemberOutcome::Committed(committed) => Some(committed),
+            DerivationMemberOutcome::Refused(_) => None,
+        });
+        let mut publication = Self {
+            documents: Vec::new(),
+            members: Vec::new(),
+        };
+        let mut committed = committed;
+        for (member, entry) in record.entries().iter().enumerate() {
+            let outcome = committed
+                .next()
+                .ok_or("missing applied derivation member")?;
+            let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() else {
+                return Err("extraction batch has a request origin".into());
+            };
+            let documents = outcome.clone().into_documents();
+            if !documents.is_empty() || outcome.counts().retracted > 0 {
+                publication.members.push(LexicalMember {
+                    memory_id,
+                    member: member as u32,
+                    count: documents.len() as u64,
+                });
+                publication.documents.extend(documents);
+            }
+        }
+        if committed.next().is_some() {
+            return Err("extra applied derivation member".into());
+        }
+        Ok((!publication.members.is_empty()).then_some(publication))
+    }
+}
+
+struct LexicalMember {
+    memory_id: MemoryId,
+    member: u32,
+    count: u64,
+}
+
+impl LexicalMember {
+    fn complete(self, txn: &redb::WriteTransaction, lsn: Lsn) -> Result<(), String> {
+        const MEMORY_WRITES: redb::TableDefinition<[u8; 16], (u64, u32)> =
+            redb::TableDefinition::new("__space_settlement_memory_writes");
+
+        let item = self.memory_id.to_be_bytes();
+        let table = txn
+            .open_table(MEMORY_WRITES)
+            .map_err(|error| error.to_string())?;
+        let root = table
+            .get(item)
+            .map_err(|error| error.to_string())?
+            .map(|row| row.value());
+        drop(table);
+        let Some((root_lsn, root_member)) = root else {
+            return Ok(());
+        };
+        let root = WriteKey::new(root_lsn, root_member);
+        let obligation = Obligation::new(Stage::LexicalPublication, item, lsn.raw());
+        // The two final derivation member slots belong to lexical publication.
+        let step = self.member * 8 + 6;
+        apply_transition(
+            txn,
+            Transition::new(
+                WriteKey::new(lsn.raw(), step),
+                root,
+                ProgressChange::Start(obligation),
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+        apply_transition(
+            txn,
+            Transition::new(
+                WriteKey::new(lsn.raw(), step + 1),
+                root,
+                ProgressChange::Complete {
+                    obligation,
+                    count: self.count,
+                    successors: Vec::new(),
+                },
+            ),
+        )
+        .map_err(|error| error.to_string())
     }
 }
 

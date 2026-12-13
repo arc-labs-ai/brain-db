@@ -120,6 +120,7 @@ async fn call(client: &mut TcpStream, stream_id: u32, req: RequestBody) -> (u16,
 
 fn encode(text: String) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text,
         session_id: 0,
         txn_id: None,

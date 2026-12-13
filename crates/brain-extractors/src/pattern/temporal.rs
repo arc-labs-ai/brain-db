@@ -716,6 +716,7 @@ mod tests {
     /// `created_at`.
     fn memory_at(text: &str, occurred_at_unix_nanos: u64) -> Memory {
         Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
@@ -812,6 +813,7 @@ mod tests {
         let reg = ExtractorRegistry::new();
         let ext = TemporalExtractor::new();
         let mem = Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
@@ -834,6 +836,7 @@ mod tests {
         let reg = ExtractorRegistry::new();
         let ext = TemporalExtractor::new();
         let mem = Memory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),

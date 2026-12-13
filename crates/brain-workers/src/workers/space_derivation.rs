@@ -26,10 +26,10 @@ use brain_extractors::{ExtractedItem, RelationMention, StatementMention};
 use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::space_schema::{PredicateDecl, SpaceSchemaDecls};
 use brain_metadata::{
-    normalize_name, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph, DerivedNode,
-    DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement, QualifiedName,
-    SpaceStatementDocument, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS,
-    MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    normalize_name, ClaimRoles, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
+    DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
+    QualifiedName, SpaceStatementDocument, MAX_DERIVED_ENTITIES, MAX_DERIVED_QUESTIONS,
+    MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 
 use super::extractor::{statement_subject_mintable, RETRACT_MIN_CONFIDENCE};
@@ -67,6 +67,7 @@ impl SpaceDerivationTarget {
 /// One queued memory of a space generation, with the plaintext the pipeline reads.
 #[derive(Clone, Debug)]
 pub struct SpaceDerivationInput {
+    speaker: Option<String>,
     memory_id: MemoryId,
     text: Arc<str>,
     namespace_name: String,
@@ -93,6 +94,7 @@ impl SpaceDerivationInput {
         occurred_at_unix_nanos: Option<u64>,
     ) -> Self {
         Self {
+            speaker: None,
             memory_id,
             text,
             namespace_name,
@@ -106,6 +108,15 @@ impl SpaceDerivationInput {
 
     pub fn memory_id(&self) -> MemoryId {
         self.memory_id
+    }
+
+    pub fn with_speaker(mut self, speaker: Option<String>) -> Self {
+        self.speaker = speaker;
+        self
+    }
+
+    pub fn speaker(&self) -> Option<&str> {
+        self.speaker.as_deref()
     }
 
     pub fn text(&self) -> &Arc<str> {
@@ -126,6 +137,13 @@ impl SpaceDerivationInput {
 
     pub fn subject(&self) -> Option<SubjectId> {
         self.subject
+    }
+
+    pub fn require_contributor(&self) -> Result<SubjectId, SpaceDerivationPortError> {
+        self.subject()
+            .ok_or(SpaceDerivationPortError::MissingContributor {
+                memory_id: u128::from(self.memory_id()),
+            })
     }
 
     pub fn created_at_unix_nanos(&self) -> u64 {
@@ -334,6 +352,8 @@ pub enum SpaceDerivationPortError {
     QueueFull { retry_after_ms: u32 },
     #[error("space no longer exists")]
     SpaceGone,
+    #[error("memory {memory_id:032x} is missing a derivation contributor subject")]
+    MissingContributor { memory_id: u128 },
     #[error("space derivation refused: {0}")]
     Refused(String),
     #[error("space derivation unavailable: {0}")]
@@ -452,8 +472,7 @@ impl PlannedSpaceGraph {
 /// - Statements and relations are kept by descending confidence up to their
 ///   caps; their endpoints take entity slots first, and the remaining slots
 ///   go to the most confident unreferenced mentions.
-/// - A memory without a subject keeps only memory-anchored statements with
-///   text objects; the graph then names no entity.
+/// - A memory requires a contributor subject.
 /// - A predicate or relation type resolves through `vocabulary` to the
 ///   space's declaration of its local name; a declared predicate's
 ///   statements are single-valued exactly when the declaration is.
@@ -461,12 +480,13 @@ pub fn plan_space_graph(
     input: &SpaceDerivationInput,
     items: &[ExtractedItem],
     vocabulary: &SpaceVocabulary,
-) -> PlannedSpaceGraph {
-    let mut planner = Planner::new(input.subject().is_some(), vocabulary);
+) -> Result<PlannedSpaceGraph, SpaceDerivationPortError> {
+    input.require_contributor()?;
+    let mut planner = Planner::new(vocabulary);
     for item in items {
-        planner.offer(item);
+        planner.offer(input.text(), input.speaker(), item);
     }
-    planner.finish()
+    Ok(planner.finish(input.text()))
 }
 
 struct MentionCandidate {
@@ -499,6 +519,7 @@ struct StatementCandidate {
     extractor_id: ExtractorId,
     is_stateful: bool,
     event_at_unix_nanos: Option<u64>,
+    roles: Option<ClaimRoles>,
     order: usize,
 }
 
@@ -523,11 +544,12 @@ struct RelationCandidate {
 }
 
 struct Planner<'v> {
-    has_subject: bool,
     vocabulary: &'v SpaceVocabulary,
     mentions: Vec<MentionCandidate>,
     mention_index: HashMap<(String, String), usize>,
     statements: Vec<StatementCandidate>,
+    questions: Vec<DerivedStatement>,
+    occurrences: Vec<(brain_metadata::OccurrenceAssertion, ExtractorId)>,
     retractions: Vec<RetractionCandidate>,
     relations: Vec<RelationCandidate>,
     dropped: u32,
@@ -535,13 +557,14 @@ struct Planner<'v> {
 }
 
 impl<'v> Planner<'v> {
-    fn new(has_subject: bool, vocabulary: &'v SpaceVocabulary) -> Self {
+    fn new(vocabulary: &'v SpaceVocabulary) -> Self {
         Self {
-            has_subject,
             vocabulary,
             mentions: Vec::new(),
             mention_index: HashMap::new(),
             statements: Vec::new(),
+            questions: Vec::new(),
+            occurrences: Vec::new(),
             retractions: Vec::new(),
             relations: Vec::new(),
             dropped: 0,
@@ -549,13 +572,51 @@ impl<'v> Planner<'v> {
         }
     }
 
-    fn offer(&mut self, item: &ExtractedItem) {
+    fn offer(&mut self, turn: &str, speaker: Option<&str>, item: &ExtractedItem) {
         self.order += 1;
         let kept = match item {
             ExtractedItem::EntityMention(m) => {
                 self.offer_entity(&m.entity_type_qname, &m.text, m.confidence)
             }
-            ExtractedItem::StatementMention(m) => self.offer_statement(m),
+            ExtractedItem::StatementMention(m) => self.offer_statement(m, None),
+            ExtractedItem::RoleClaim(claim) => match claim.1.validate(turn).and_then(|()| {
+                if claim.1.actor_name(turn, speaker) == claim.0.subject_text.as_deref()
+                    && claim.1.object().text(turn) == claim.0.object_text.as_deref()
+                {
+                    Ok(())
+                } else {
+                    Err(brain_metadata::CandidateRefusal::InvalidRole)
+                }
+            }) {
+                Ok(()) => self.offer_statement(&claim.0, Some(claim.1)),
+                Err(reason) => {
+                    tracing::debug!(%reason, "extracted claim refused");
+                    false
+                }
+            },
+            ExtractedItem::Occurrence {
+                assertion,
+                extractor_id,
+            } => {
+                if self.occurrences.len() == brain_metadata::MAX_OCCURRENCE_RECORDS
+                    || self
+                        .occurrences
+                        .iter()
+                        .any(|(prior, _)| prior.local_id() == assertion.local_id())
+                {
+                    false
+                } else {
+                    self.occurrences
+                        .push(((**assertion).clone(), ExtractorId::from(*extractor_id)));
+                    true
+                }
+            }
+            ExtractedItem::AnsweredQuestion {
+                text,
+                answer,
+                extractor_id,
+            } => self.offer_question(turn, text, *answer, *extractor_id),
+
             ExtractedItem::RelationMention(m) => self.offer_relation(m),
         };
         if !kept {
@@ -563,8 +624,35 @@ impl<'v> Planner<'v> {
         }
     }
 
+    fn offer_question(
+        &mut self,
+        turn: &str,
+        text: &str,
+        answer: brain_metadata::SourceSpan,
+        extractor: u32,
+    ) -> bool {
+        if self.questions.len() >= MAX_DERIVED_QUESTIONS || answer.text(turn).is_none() {
+            return false;
+        }
+        match DerivedStatement::question(
+            StatementId::new(),
+            text.to_owned(),
+            answer,
+            ExtractorId::from(extractor),
+        ) {
+            Ok(question) => {
+                self.questions.push(question);
+                true
+            }
+            Err(reason) => {
+                tracing::debug!(%reason, "extracted question refused");
+                false
+            }
+        }
+    }
+
     fn offer_entity(&mut self, qname: &str, text: &str, confidence: f32) -> bool {
-        if !self.has_subject || !valid_confidence(confidence) {
+        if !valid_confidence(confidence) {
             return false;
         }
         let Some((spelling, surface)) = surface_of(text) else {
@@ -601,7 +689,7 @@ impl<'v> Planner<'v> {
         true
     }
 
-    fn offer_statement(&mut self, m: &StatementMention) -> bool {
+    fn offer_statement(&mut self, m: &StatementMention, roles: Option<ClaimRoles>) -> bool {
         if m.retract {
             return self.offer_retraction(m);
         }
@@ -620,9 +708,7 @@ impl<'v> Planner<'v> {
             Endpoint::Memory
         } else {
             match m.subject_text.as_deref().and_then(surface_of) {
-                Some((spelling, surface)) if self.has_subject => {
-                    Endpoint::Surface { spelling, surface }
-                }
+                Some((spelling, surface)) => Endpoint::Surface { spelling, surface },
                 _ => return false,
             }
         };
@@ -647,14 +733,14 @@ impl<'v> Planner<'v> {
             extractor_id: ExtractorId::from(m.extractor_id),
             is_stateful,
             event_at_unix_nanos,
+            roles,
             order: self.order,
         });
         true
     }
 
     fn offer_retraction(&mut self, m: &StatementMention) -> bool {
-        if !self.has_subject
-            || m.subject_is_self
+        if m.subject_is_self
             || m.subject_is_memory
             || !valid_confidence(m.confidence)
             || m.confidence < RETRACT_MIN_CONFIDENCE
@@ -683,10 +769,9 @@ impl<'v> Planner<'v> {
         true
     }
 
-    /// An entity surface when the mention names an entity object and the
-    /// memory has a subject, else its trimmed text.
+    /// An entity surface when the mention names an entity object, else its trimmed text.
     fn object_of(&self, m: &StatementMention, object_text: &str) -> Option<ObjectCandidate> {
-        if m.object_is_entity && self.has_subject {
+        if m.object_is_entity {
             let (spelling, surface) = surface_of(object_text)?;
             return Some(ObjectCandidate::Surface { spelling, surface });
         }
@@ -698,7 +783,7 @@ impl<'v> Planner<'v> {
     }
 
     fn offer_relation(&mut self, m: &RelationMention) -> bool {
-        if !self.has_subject || !valid_confidence(m.confidence) {
+        if !valid_confidence(m.confidence) {
             return false;
         }
         let (Ok(emitted), Some((from_spelling, from_surface)), Some((to_spelling, to_surface))) = (
@@ -725,7 +810,7 @@ impl<'v> Planner<'v> {
         true
     }
 
-    fn finish(mut self) -> PlannedSpaceGraph {
+    fn finish(mut self, turn: &str) -> PlannedSpaceGraph {
         // An untyped mention of a surface some typed mention names is that
         // typed entity, not a second Concept.
         let typed_surfaces: std::collections::HashSet<String> = self
@@ -781,8 +866,48 @@ impl<'v> Planner<'v> {
         self.dropped += slots.fill_with_unreferenced();
         let entities = slots.into_entities();
 
+        let mut occurrences = Vec::with_capacity(self.occurrences.len());
+        for (assertion, extractor) in self.occurrences {
+            match DerivedStatement::occurrence_document(
+                StatementId::new(),
+                &assertion,
+                turn,
+                extractor,
+            ) {
+                Ok(document) => derived_statements.push(document),
+                Err(reason) => {
+                    tracing::debug!(%reason, "occurrence search record refused");
+                    self.dropped += 1;
+                    continue;
+                }
+            }
+            occurrences.push(brain_metadata::OccurrenceProjection::new(
+                assertion,
+                turn,
+                |quote| {
+                    let normalized = normalize_name(quote);
+                    let mut matches = entities.iter().enumerate().filter(|(_, entity)| {
+                        normalize_name(entity.spelling()) == normalized
+                            || entity
+                                .aliases()
+                                .iter()
+                                .any(|alias| normalize_name(alias) == normalized)
+                    });
+                    let (index, first) = matches.next()?;
+                    let spelling = normalize_name(first.spelling());
+                    if matches
+                        .any(|(_, candidate)| normalize_name(candidate.spelling()) != spelling)
+                    {
+                        return None;
+                    }
+                    u16::try_from(index).ok()
+                },
+            ));
+        }
+        derived_statements.append(&mut self.questions);
         let graph = DerivedGraph::new(entities, derived_statements, derived_relations)
-            .and_then(|graph| graph.with_retractions(derived_retractions));
+            .and_then(|graph| graph.with_retractions(derived_retractions))
+            .and_then(|graph| graph.with_occurrences(occurrences));
         match graph {
             Ok(graph) => PlannedSpaceGraph {
                 graph,
@@ -923,7 +1048,7 @@ fn build_statement(slots: &mut EntitySlots<'_>, c: StatementCandidate) -> Option
             DerivedNode::Derived(slots.resolve(&spelling, &surface, c.confidence)?),
         ),
     };
-    DerivedStatement::new(
+    let statement = DerivedStatement::new(
         StatementId::new(),
         c.kind,
         subject,
@@ -934,7 +1059,11 @@ fn build_statement(slots: &mut EntitySlots<'_>, c: StatementCandidate) -> Option
         c.is_stateful,
         c.event_at_unix_nanos,
     )
-    .ok()
+    .ok()?;
+    Some(match c.roles {
+        Some(roles) => statement.with_roles(roles),
+        None => statement,
+    })
 }
 
 fn build_retraction(
@@ -986,22 +1115,19 @@ fn surface_of(text: &str) -> Option<(String, String)> {
 }
 
 /// Gives the planned entities of one memory by `subject` the verdicts of the
-/// space's duplicate search, read through `port`, so the record attaches a
-/// spelling to the entity it names or proposes merging with near matches.
+/// space's duplicate search, read through `port`. Near matches can propose
+/// a merge. Surface identity is resolved by the generation writer.
 ///
-/// A graph without entities, or a memory without a subject, is not searched.
+/// A graph without entities is not searched.
 /// When the search fails or answers other than one valid verdict per entity,
 /// the entities stay unresolved and resolve by name tag; the error is
 /// returned for the caller to report.
 pub async fn resolve_planned_entities(
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
-    subject: Option<SubjectId>,
+    subject: SubjectId,
     graph: &mut DerivedGraph,
 ) -> Result<(), SpaceDerivationPortError> {
-    let Some(subject) = subject else {
-        return Ok(());
-    };
     if graph.entities().is_empty() {
         return Ok(());
     }
@@ -1120,7 +1246,8 @@ mod tests {
             entity("brain:Organization", "The Acme Corporation", 0.8),
             entity("brain:Organization", "Acme Corporation", 0.7),
         ];
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), 0);
         let mut names = spellings(&planned.into_graph());
         names.sort();
@@ -1156,7 +1283,8 @@ mod tests {
                 extractor_id: 3,
             }),
         ];
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(
             planned.dropped(),
             1,
@@ -1221,21 +1349,9 @@ mod tests {
             ExtractedItem::StatementMention(memory_retraction),
             ExtractedItem::StatementMention(weak),
         ];
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), 4);
-        assert!(planned.into_graph().is_empty());
-
-        let confident = retraction("Alice", "brain:works_at", "Google", 0.9);
-        let planned = plan_space_graph(
-            &input(None),
-            &[ExtractedItem::StatementMention(confident)],
-            &SpaceVocabulary::default(),
-        );
-        assert_eq!(
-            planned.dropped(),
-            1,
-            "a memory without a subject names no entity"
-        );
         assert!(planned.into_graph().is_empty());
     }
 
@@ -1259,7 +1375,8 @@ mod tests {
             )),
             ExtractedItem::StatementMention(entity_object),
         ];
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), 0);
         let graph = planned.into_graph();
         assert_eq!(
@@ -1311,7 +1428,8 @@ mod tests {
                 ))
             })
             .collect();
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), 4);
         let graph = planned.into_graph();
         let objects: Vec<_> = graph
@@ -1382,7 +1500,9 @@ mod tests {
             entity("brain:Person", "Alice Johnson", 0.9),
             entity("brain:Person", "Bob Smith", 0.8),
         ];
-        plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).into_graph()
+        plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default())
+            .unwrap()
+            .into_graph()
     }
 
     fn resolutions(graph: &DerivedGraph) -> Vec<FuzzyVerdict> {
@@ -1409,29 +1529,13 @@ mod tests {
         futures_lite::future::block_on(resolve_planned_entities(
             &port,
             target,
-            subject(),
+            subject().unwrap(),
             &mut graph,
         ))
         .unwrap();
         assert_eq!(resolutions(&graph), verdicts);
 
-        let mut unsearched = two_people();
-        futures_lite::future::block_on(resolve_planned_entities(
-            &port,
-            target,
-            None,
-            &mut unsearched,
-        ))
-        .unwrap();
-        assert_eq!(
-            port.calls.get(),
-            1,
-            "a memory without a subject is not searched"
-        );
-        assert_eq!(
-            resolutions(&unsearched),
-            [FuzzyVerdict::None, FuzzyVerdict::None]
-        );
+        assert_eq!(port.calls.get(), 1);
     }
 
     #[test]
@@ -1445,7 +1549,7 @@ mod tests {
         let resolved = futures_lite::future::block_on(resolve_planned_entities(
             &port,
             target,
-            subject(),
+            subject().unwrap(),
             &mut graph,
         ));
         assert!(matches!(
@@ -1475,8 +1579,9 @@ mod tests {
             ExtractedItem::StatementMention(untimed),
             ExtractedItem::StatementMention(memory_event),
         ];
-        let graph =
-            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).into_graph();
+        let graph = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default())
+            .unwrap()
+            .into_graph();
         let kinds: Vec<_> = graph
             .statements()
             .iter()
@@ -1505,29 +1610,6 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_without_a_subject_keeps_only_memory_statements_with_text_objects() {
-        let mut memory_event = statement("", "brain:occurred_at", "Acme Corporation", 0.7);
-        memory_event.subject_text = None;
-        memory_event.subject_is_memory = true;
-        memory_event.object_is_entity = true;
-        let items = [
-            entity("brain:Person", "Alice Johnson", 0.9),
-            ExtractedItem::StatementMention(statement("Alice", "brain:works_at", "Acme", 0.9)),
-            ExtractedItem::StatementMention(memory_event),
-        ];
-        let planned = plan_space_graph(&input(None), &items, &SpaceVocabulary::default());
-        assert_eq!(planned.dropped(), 2);
-        let graph = planned.into_graph();
-        assert!(graph.entities().is_empty());
-        assert_eq!(graph.statements().len(), 1);
-        assert_eq!(graph.statements()[0].subject(), DerivedNode::Memory);
-        assert_eq!(
-            graph.statements()[0].object(),
-            &DerivedObject::Text("Acme Corporation".into())
-        );
-    }
-
-    #[test]
     fn caps_keep_the_most_confident_statements() {
         let extra = 6;
         let items: Vec<ExtractedItem> = (0..MAX_DERIVED_STATEMENTS + extra)
@@ -1541,7 +1623,8 @@ mod tests {
                 ))
             })
             .collect();
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), extra as u32);
         let graph = planned.into_graph();
         assert_eq!(graph.statements().len(), MAX_DERIVED_STATEMENTS);
@@ -1569,7 +1652,8 @@ mod tests {
             entity("brain:Person", "Alice", 1.5),
             ExtractedItem::StatementMention(statement("Alice", "works_at", "Acme", 0.9)),
         ];
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), 3);
         assert!(planned.into_graph().is_empty());
     }
@@ -1584,7 +1668,8 @@ mod tests {
             entity("", "C. Brown", 0.6),
             entity("brain:Person", "C. Brown", 0.9),
         ];
-        let planned = plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default());
+        let planned =
+            plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default()).unwrap();
         assert_eq!(planned.dropped(), 0);
         let mut names = spellings(&planned.into_graph());
         names.sort();
@@ -1661,7 +1746,9 @@ mod tests {
                     extractor_id: 3,
                 }),
             ];
-            let graph = plan_space_graph(&input(subject()), &items, &roles()).into_graph();
+            let graph = plan_space_graph(&input(subject()), &items, &roles())
+                .unwrap()
+                .into_graph();
             let predicates: Vec<&str> = graph
                 .statements()
                 .iter()
@@ -1677,6 +1764,7 @@ mod tests {
 
             let undeclared =
                 plan_space_graph(&input(subject()), &items, &SpaceVocabulary::default())
+                    .unwrap()
                     .into_graph();
             assert_eq!(
                 undeclared.statements()[0].predicate().as_str(),

@@ -3044,6 +3044,7 @@ mod tests {
         let space = SpaceId::new();
 
         let upsert = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3118,6 +3119,7 @@ mod tests {
         let lsn_before = bus.current_lsn();
 
         let phase = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3151,6 +3153,7 @@ mod tests {
         let (_dir, writer, shared) = build_writer_with_shared();
         let id = MemoryId::pack(0, 1, 0);
         let phase = Phase::UpsertMemory {
+            speaker: None,
             id,
             text: "hello".into(),
             vector: Box::new([0.5_f32; VECTOR_DIM]),
@@ -3177,6 +3180,7 @@ mod tests {
     /// Build an `UpsertMemory` phase stamped with `fp`.
     fn upsert_stamped(id: MemoryId, fp: [u8; 16]) -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id,
             text: "hello".into(),
             vector: Box::new([0.5_f32; VECTOR_DIM]),
@@ -3315,6 +3319,7 @@ mod tests {
         let space = SpaceId::new();
         // Set up: insert.
         let upsert = Phase::UpsertMemory {
+            speaker: None,
             id,
             text: "hi".into(),
             vector: Box::new([0.5_f32; VECTOR_DIM]),
@@ -3547,6 +3552,7 @@ mod tests {
         writer = writer.with_wal_sink(sink.clone());
 
         let upsert = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3649,6 +3655,7 @@ mod tests {
         writer = writer.with_wal_sink(sink.clone());
 
         let upsert = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3994,6 +4001,7 @@ mod tests {
         // inserts its vector into HNSW, and dispatches its text to the
         // lexical indexer.
         let upsert = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 7, 0),
             text: "the ack path pays for four stages".into(),
             vector: Box::new([0.25_f32; VECTOR_DIM]),
@@ -4084,6 +4092,7 @@ mod tests {
     /// Helper: one `UpsertMemory` phase distinguished by `n`.
     fn upsert_phase(n: u64) -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, n, 0),
             text: format!("stage scenario {n}"),
             vector: Box::new([0.25_f32; VECTOR_DIM]),
@@ -4569,6 +4578,7 @@ mod tests {
             let slot = i;
             let v = i as f32 / WRITES as f32;
             let upsert = Phase::UpsertMemory {
+                speaker: None,
                 id: MemoryId::pack(0, slot, 0),
                 text: format!("ack path latency sample {i}"),
                 vector: Box::new([v; VECTOR_DIM]),

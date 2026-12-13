@@ -1,5 +1,6 @@
 use super::*;
 use crate::space_statement_vectors::{
+    acknowledge_visibility, finish_obligation, pending_visibility, record_stored,
     statement_embed_dequeue, statement_embed_token, statement_source,
     statement_vector_pointer_drop, statement_vector_revision, statement_vector_revision_bump,
     StatementVectorPointer, STATEMENT_POINTER_ROW_LEN, STATEMENT_VECTOR_PLACEMENTS,
@@ -431,6 +432,17 @@ pub struct SpaceStatementVectorsApplied {
 }
 
 impl SpaceStatementVectorsApplied {
+    pub fn publish_visible(
+        txn: WriteTransaction,
+        visible: impl IntoIterator<Item = (StatementId, u64)>,
+    ) -> Result<(), SpaceEntityVectorsError> {
+        for (id, token) in visible {
+            acknowledge_visibility(&txn, id, token)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     pub fn outcome(&self) -> &SpaceEntityVectorsOutcome {
         &self.outcome
     }
@@ -510,6 +522,9 @@ fn apply(
         store_vectors(txn, frames, scope, keys, &storable)?;
     }
     for entry in &storable {
+        if frames.is_some() {
+            record_stored(txn, entry.id(), entry.token())?;
+        }
         statement_embed_dequeue(txn, entry.id())?;
     }
     let before_revision = if storable.is_empty() {
@@ -563,22 +578,23 @@ fn settle_statement(
         }
     };
     if live.is_none() {
-        return withdraw(txn, entry.id());
+        return withdraw(txn, entry);
     }
     if live.is_some_and(|subject| subject != entry.sealed_under())
         || entry.model().is_none_or(|model| model == [0; 16])
         || entry.vector().is_none()
     {
-        return withdraw(txn, entry.id());
+        return withdraw(txn, entry);
     }
     Ok(StatementVectorSettlement::Stored)
 }
 
 fn withdraw(
     txn: &WriteTransaction,
-    id: StatementId,
+    entry: &StatementVectorEntry,
 ) -> Result<StatementVectorSettlement, SpaceEntityVectorsError> {
-    statement_embed_dequeue(txn, id)?;
+    statement_embed_dequeue(txn, entry.id())?;
+    finish_obligation(txn, entry.id(), entry.token(), 0)?;
     Ok(StatementVectorSettlement::Withdrawn)
 }
 
@@ -637,6 +653,7 @@ fn statement_row_id(id: StatementId) -> u128 {
 
 pub struct StatementVectorWarmRow {
     id: StatementId,
+    pending_token: Option<u64>,
     model: [u8; 16],
     vector: Box<[f32; VECTOR_DIM]>,
 }
@@ -644,6 +661,10 @@ pub struct StatementVectorWarmRow {
 impl StatementVectorWarmRow {
     pub fn id(&self) -> StatementId {
         self.id
+    }
+
+    pub fn pending_token(&self) -> Option<u64> {
+        self.pending_token
     }
 
     pub fn model(&self) -> [u8; 16] {
@@ -780,6 +801,7 @@ pub fn statement_vector_rows(
             Err(error) => return Err(error.into()),
         };
         if let Some(mut body) = body {
+            let first_row = rows.len();
             let decoded = brain_storage::frames::decode_body(&body);
             body.zeroize();
             let mut decoded = decoded?;
@@ -796,11 +818,15 @@ pub fn statement_vector_rows(
                 }
                 rows.push(StatementVectorWarmRow {
                     id: *statement,
+                    pending_token: None,
                     model: pointer.model(),
                     vector: Box::new(vector),
                 });
             }
             wipe(&mut decoded);
+            for (row, (_, pointer)) in rows[first_row..].iter_mut().zip(&wanted[index..end]) {
+                row.pending_token = pending_visibility(txn, row.id, pointer.token())?;
+            }
         }
         index = end;
     }

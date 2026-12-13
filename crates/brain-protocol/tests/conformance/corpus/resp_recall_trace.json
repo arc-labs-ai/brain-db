@@ -75,6 +75,12 @@
     "cumulative_count": 0,
     "estimated_remaining": 0,
     "trace": {
+      "occurrence": {
+        "seeds": 2,
+        "admissions": 1,
+        "visited": 9,
+        "cap": "peers"
+      },
       "retrievers": [
         {
           "name": 0,
@@ -136,7 +142,7 @@
       "total_latency_ms": 4.75,
       "fusion": null,
       "assembly": {
-        "graph_only_demoted": [
+        "graph_only": [
           33059591799037110662230
         ],
         "statement_sourced": [
@@ -200,6 +206,35 @@
         "cue_latency_ms": 0.75,
         "query_latency_ms": 0.5,
         "query_reused_cue": false
+      },
+      "diagnostics": {
+        "lexical_terms": [
+          "kettl"
+        ],
+        "scorer_promotions": [
+          {
+            "scorer": "claim:lexical",
+            "memory_ids": [
+              33059591799037110662230
+            ]
+          }
+        ],
+        "scores": [
+          {
+            "memory_id": 33059591799037110662230,
+            "before_weight": 0.5,
+            "after_weight": 0.25,
+            "rank_before_diversity": 0,
+            "rank_after_diversity": 1
+          }
+        ],
+        "graph_seed_ids": [
+          33059591799037110662231
+        ],
+        "graph_peer_ids": [
+          33059591799037110662230
+        ],
+        "graph_truncations": 1
       }
     }
   }

@@ -35,7 +35,7 @@
 //!
 //! ## What this path does not serve
 //!
-//! - No WAL-tail history replay: `from_lsn` or `include_history` is
+//! - No WAL-tail history replay: `from_cursor` or `include_history` is
 //!   refused as `NotFound { what: "wal_segment", ... }`. Replay lives
 //!   on the connection-layer path.
 //! - `Reclaimed` / `KindChanged` are background-worker concerns; the
@@ -196,34 +196,15 @@ impl EventEnvelope {
             stage_kind: self.stage_kind,
             stage_outcome: self.stage_outcome,
             stage_payload: self.stage_payload.clone(),
+            journal: None,
         }
     }
 
-    /// Project a WAL record back into zero-or-more in-memory event
-    /// envelopes. Subscribe-replay calls this for every record in the
-    /// `[from_lsn, current_tail)` range, applies the subscriber's
-    /// filter, and writes any matches as `SUBSCRIBE_EVENT` frames.
+    /// Project a WAL record into the business events it represents.
     ///
-    /// A replayed event carries the event type, payload and space of the
-    /// event the live publish delivered. Two record classes reach this
-    /// function. A substrate record is the durable write record and the
-    /// only trace of its event, so it projects directly. A typed-graph
-    /// mutation publishes its event through a separate change-feed
-    /// record, flagged `FLAG_SUBSCRIBE_EVENT`, that shares the kind byte
-    /// of the mutation's durable write record; the flagged record is the
-    /// one that projects, and the durable record projects nothing —
-    /// otherwise replay would deliver an event no live subscriber ever
-    /// received.
-    ///
-    /// One WAL record can produce more than one envelope: an `Encode`
-    /// with N attached edges emits one `Encoded` event plus N
-    /// `EdgeAdded` events at the same LSN. Replay frames each as a
-    /// separate `SUBSCRIBE_EVENT` so per-edge filters see them.
-    ///
-    /// Returns an empty `Vec` for records that don't surface as
-    /// subscribe events (CheckpointBegin/End, TxnBegin/Commit/Abort,
-    /// Reclaim, and every durable typed-graph write record). The caller
-    /// skips those LSNs silently.
+    /// Substrate records project directly. Typed-graph records project only
+    /// when they carry the change-feed flag. An encode with attached edges
+    /// projects one memory event and one event per edge.
     #[must_use]
     pub fn from_wal_record(record: &brain_storage::wal::record::WalRecord) -> Vec<Self> {
         use brain_storage::wal::payload::WalPayload;
@@ -601,6 +582,12 @@ impl ParsedFilter {
         });
     }
 
+    /// Match an ordinary business event after binding the feed to its space.
+    #[must_use]
+    pub fn matches_business_event(&self, space: brain_core::SpaceId, env: &EventEnvelope) -> bool {
+        env.space_id == space && env.event_type != EventType::StageCompleted && self.matches(env)
+    }
+
     #[must_use]
     pub fn matches(&self, env: &EventEnvelope) -> bool {
         if let Some(spaces) = &self.spaces {
@@ -823,18 +810,10 @@ impl SubscriptionRegistry {
     /// Validate the request, allocate a stream id, install the entry,
     /// and return a receiver primed at the bus's current tail.
     pub fn register(&self, req: &SubscribeRequest) -> Result<SubscriptionHandle, OpError> {
-        if req.from_lsn.is_some() || req.include_history {
-            // This one-shot poller only tails live events; it has no
-            // WAL-replay machinery (that lives in the connection-layer
-            // path, see the module doc). Both `from_lsn` (resume)
-            // and `include_history` (replay retained history) ask for
-            // history, so reject them here rather than silently
-            // ignoring the flag and returning live-only events. We
-            // surface it as `NotFound { what: "wal_segment", ... }`
-            // which maps to the same wire `NotFound` family.
+        if req.from_cursor.is_some() || req.include_history {
             return Err(OpError::NotFound {
                 what: "wal_segment",
-                detail: "subscribe: historical replay (from_lsn / include_history) is not yet \
+                detail: "subscribe: historical replay (from_cursor / include_history) is not yet \
                          supported on this path. Omit both to subscribe to the live tail."
                     .into(),
             });
@@ -920,7 +899,7 @@ impl SubscriptionRegistry {
 
 /// — one-shot dispatcher contract.
 ///
-/// 1. Reject `from_lsn = Some(_)` (no WAL replay yet).
+/// 1. Reject `from_cursor = Some(_)` (no WAL replay yet).
 /// 2. Reject `similar_to` filter (no per-event vector lookup yet).
 /// 3. Register the subscription, get a receiver.
 /// 4. Poll the receiver with a bounded window (default 5 s;
@@ -1012,15 +991,15 @@ pub async fn handle_subscribe(
     ))
 }
 
-/// — drop the subscription, return final LSN.
+/// Drop a one-shot business feed registration.
 pub async fn handle_unsubscribe(
     req: UnsubscribeRequest,
     ctx: &OpsContext,
 ) -> Result<UnsubscribeResponse, OpError> {
-    let final_lsn = ctx.subscriptions.unregister(req.target_stream_id)?;
+    ctx.subscriptions.unregister(req.target_stream_id)?;
     Ok(UnsubscribeResponse {
         target_stream_id: req.target_stream_id,
-        final_lsn,
+        final_cursor: None,
     })
 }
 
@@ -1101,7 +1080,7 @@ mod similarity_tests {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 0,
             act_as: None,
         }
@@ -1150,7 +1129,7 @@ mod registry_tests {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 0,
             act_as: None,
         }
@@ -1217,7 +1196,7 @@ mod session_filter_tests {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 0,
             act_as: None,
         };

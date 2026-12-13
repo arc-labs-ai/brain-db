@@ -187,6 +187,7 @@ impl Client {
     async fn encode(&mut self) -> Receipt {
         self.call(
             RequestBody::Encode(EncodeRequest {
+                speaker: None,
                 text: TEXT.into(),
                 session_id: 0,
                 txn_id: None,

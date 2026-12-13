@@ -154,10 +154,12 @@ A precision or kernel change at the endpoint is **not** a model change, provided
 
 What only a live call can establish about an endpoint is measured **once**, before the dispatcher is built (`crates/brain-llm/src/embedding/probe.rs:230`). None of it is a property of the wire shape the endpoint copies, so none of it may be assumed: an endpoint that ignores `dimensions`, serves rows in another byte order, or answers in another vector space is caught here rather than after ten million writes.
 
-The probe embeds three frozen inputs — `IDENTITY_PROBE_INPUTS` (`crates/brain-llm/src/embedding/identity.rs:20`) — **twice**:
+The probe embeds three frozen inputs — `IDENTITY_PROBE_INPUTS` (`crates/brain-llm/src/embedding/identity.rs:20`) — **twice** at full width:
 
 - **Two requests, not one.** An endpoint that answers a fixed input differently each time has no vector space, and the second call is what establishes that. The two answers must agree at cosine `IDENTITY_COSINE_FLOOR` = 0.9999 or better on every row, or the endpoint is refused as unstable, naming both spaces it answered.
 - **Three inputs, not one.** The cost is one request either way, since the request takes an array, and three texts constrain three points of a model's output rather than one. Two related models — a distillation, an adaptation, the same weights at another precision — can agree at one point and must still read as two spaces.
+
+A third request embeds the first fixed input at the configured statement width. Its cosine against the corresponding full-width prefix must be at least 0.999. A failed request, invalid reply or disagreement refuses boot (`crates/brain-llm/src/embedding/probe.rs:346`).
 
 Both constants are **frozen**: changing either changes which endpoints a bound deployment accepts.
 
@@ -167,10 +169,10 @@ What the probe reports is `lanes`, whether the rows were `already_normalised`, t
 
 The vector space a deployment stores in is the endpoint's own answer, recorded once:
 
-- **A first boot** records the rows it measured in the data directory and binds the arena to a name derived from them. A first boot that cannot get one answered probe **refuses to start**: no space is assumed on an endpoint's behalf, because an arena bound to a guess accepts another model's vectors for the life of the data set. One live boot recorded `measured:f3da527962c0cf0f7f76c3c6abe1d191`.
-- **A later boot** compares its endpoint's answer against the recorded rows by cosine and keeps the recorded name, so a kernel, batch shape or precision that moves the low bits is the same space and the arena's sixteen bytes do not move.
+- **A first boot** records the measured rows in the data directory and binds the arena to a name derived from them.
+- **A later boot** compares its endpoint's measured rows against the recorded rows by cosine and keeps the recorded name when they agree.
 - **An endpoint answering another space refuses the boot**, naming the space the arena holds, the space the endpoint serves, and the cosine that separated them.
-- **An unverifiable endpoint on a bound deployment is accepted**, logged at `WARN`, and the first write finds out. A throttle or an upstream fault says nothing about which model is behind the host, and refusing to start on one would make a provider's bad minute an outage.
+- **Every boot requires a measured probe.** A throttle or upstream fault that prevents measurement refuses startup (`crates/brain-server/src/lib.rs:662`).
 
 A key is also bound to the `base_url` it was first used with, recorded as the host and a salted digest, never the key. Editing a `base_url` in place under an unchanged key is refused at startup, naming both hosts, rather than sending the old credential somewhere new.
 
@@ -256,7 +258,7 @@ At startup, once per process (`crates/brain-server/src/lib.rs:504-656`):
 1. Check `[embedder]` — the width against `VECTOR_DIM`, exactly one key source named, and the scheme and host rules a credential may be sent under. All before any key is read.
 2. Read the credential from the source the config names, and fail if it yields nothing.
 3. Bind the key to the host: the host it is about to be sent to must be the host it was last sent to, or a host the operator supplied a new key for (§16).
-4. Read the vector space this deployment's arena already holds, if a boot has bound one. Read **before** the probe, because it is what an unverifiable endpoint is served from.
+4. Read the vector space this deployment's arena already holds, if a boot has bound one. Use the recorded rows to check the new measurement.
 5. Run the startup probe (§15) and settle the space (§16).
 6. Compute the fingerprint from the settled space, the width and the normalize flag, and build `ApiDispatcher` over the probe's own transport.
 7. Wrap it in one `CachingDispatcher` sized against the machine, and clone that `Arc` into every shard.

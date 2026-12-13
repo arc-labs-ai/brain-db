@@ -96,6 +96,7 @@ fn classifier_row() -> ExtractorDefinition {
 
 fn memory(text: &str) -> Memory {
     Memory {
+        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),

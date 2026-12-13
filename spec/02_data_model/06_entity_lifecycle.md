@@ -58,6 +58,13 @@ The `entity_type_id` is interned from the schema's entity-type declarations. The
 
 **Resolution is per `(namespace, space)`.** The resolver's exact-name, alias, and trigram indexes are all keyed under a leading `(namespace_id, space_id)` scope prefix, so a surface form resolves only against entities the caller's own tenant owns. The same name resolves to **distinct** `EntityId`s under different scopes: `"Priya Patel"` in tenant `acme` and `"Priya Patel"` in tenant `globex` are two separate entities with two separate ids — one tenant's resolution can never reach another's rows.
 
+Exact-space derivation resolves the normalized spelling across the generation's
+registered entity types before allocating an identity. A matching spelling
+reuses the live identity and records the observed type in the scoped by-type
+index. The primary row retains the type that created it. Repeated membership
+writes are idempotent. Fuzzy similarity alone cannot attach a different
+spelling. A graph write can supply explicit aliases for its entity.
+
 ## Entity merge
 
 Mechanics for `merge_entity(survivor, merged, confidence, actor)` — the operation that collapses two entities into one. Wire opcode: `ENTITY_MERGE` (`0x0134`); see [`../04_wire_protocol/08_typed_graph_frames.md`](../04_wire_protocol/08_typed_graph_frames.md) §7 for the wire shape.

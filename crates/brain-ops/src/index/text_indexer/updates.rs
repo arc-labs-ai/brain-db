@@ -34,6 +34,7 @@ pub enum LexicalChange {
         id: MemoryId,
         space: SpaceId,
         text: String,
+        speaker: Option<String>,
         questions: Vec<String>,
         kind: MemoryKind,
         created_at_unix_ms: u64,
@@ -92,6 +93,7 @@ impl LexicalChange {
             Phase::UpsertMemory {
                 id,
                 text,
+                speaker,
                 kind,
                 session_id,
                 created_at_unix_nanos,
@@ -100,6 +102,7 @@ impl LexicalChange {
                 *id,
                 space,
                 text.clone(),
+                speaker.clone(),
                 *kind,
                 *created_at_unix_nanos,
                 *session_id,
@@ -137,6 +140,7 @@ impl LexicalChange {
         id: MemoryId,
         space: SpaceId,
         text: String,
+        speaker: Option<String>,
         kind: MemoryKind,
         created_at_unix_nanos: u64,
         session: SessionId,
@@ -145,6 +149,7 @@ impl LexicalChange {
             id,
             space,
             text,
+            speaker,
             questions: Vec::new(),
             kind,
             created_at_unix_ms: created_at_unix_nanos / 1_000_000,
@@ -246,6 +251,22 @@ impl LexicalUpdates {
         }
     }
 
+    /// Publish the applied statement documents and wait until a reader can reload them.
+    pub async fn publish_tracked_statements(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+        documents: Vec<SpaceStatementDocument>,
+    ) -> Result<(), super::statement::StatementPublicationError> {
+        let dispatcher = self
+            .statements
+            .as_ref()
+            .ok_or(super::statement::StatementPublicationError::Unavailable)?;
+        dispatcher
+            .publish_tracked_documents(brain_index::SpaceAddress::new(namespace, space), documents)
+            .await
+    }
+
     /// Hand every change to its indexer, in order.
     pub async fn publish_all(
         &self,
@@ -267,6 +288,7 @@ impl LexicalUpdates {
                 id,
                 space,
                 text,
+                speaker,
                 questions,
                 kind,
                 created_at_unix_ms,
@@ -275,6 +297,7 @@ impl LexicalUpdates {
                 self.memory_op(MemoryTextOp::Upsert {
                     id,
                     text,
+                    speaker,
                     questions,
                     space,
                     kind,
@@ -387,7 +410,10 @@ impl LexicalUpdates {
     }
 }
 
-fn statement_upsert(namespace: NamespaceId, document: SpaceStatementDocument) -> StatementTextOp {
+pub fn statement_upsert(
+    namespace: NamespaceId,
+    document: SpaceStatementDocument,
+) -> StatementTextOp {
     let SpaceStatementDocument {
         space,
         id,

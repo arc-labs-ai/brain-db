@@ -474,7 +474,7 @@ pub async fn start_with_real_keystore_and_classifier(
     .await
 }
 
-/// Boot one shard with the statement-vector deployment enabled by default.
+/// Boot one shard with the statement-vector deployment.
 pub async fn start_with_statement_vectors(
     data_dir: &Path,
     dispatcher: Arc<dyn Dispatcher>,
@@ -484,12 +484,9 @@ pub async fn start_with_statement_vectors(
     let mut cfg = config::Config::for_tests();
     cfg.storage.data_dir = data_dir.to_path_buf();
     cfg.rerank.enabled = false;
-    let config::EmbedderConfig::Openai(embedder) = &mut cfg.embedder;
-    embedder.prefix_truncation = true;
     configure(&mut cfg);
     let machine = brain_core::bounds::active();
-    let deployment =
-        config::StatementVectorDeployment::resolve(&cfg.embedder, &cfg.statement_vectors, machine);
+    let deployment = config::StatementVectorDeployment::resolve(&cfg.statement_vectors, machine);
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |_| {
         let deps = brain_server::shard::ShardDeps::new(
             dispatcher.clone(),
@@ -509,7 +506,9 @@ pub async fn start_with_statement_vectors(
         .max_resident();
         spawn.with_statement_vector_deployment(
             &deployment,
-            Vec::new(),
+            vec![Arc::new(
+                brain_metadata::statement::SubjectPostingsMaintainer,
+            )],
             Vec::new(),
             cfg.hnsw.pending_capacity.get(),
             max_resident,
@@ -655,20 +654,31 @@ pub async fn start_with_real_keystore_and_provider(
     dispatcher: Arc<dyn Dispatcher>,
     key: ProviderKey<'_>,
 ) -> Server {
+    start_with_configured_provider(data_dir, dispatcher, key, |spawn| spawn).await
+}
+
+pub async fn start_with_configured_provider(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    key: ProviderKey<'_>,
+    configure: impl Fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Server {
     let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
     register_provider_key(data_dir, &ring, key);
     let credentials =
         Arc::new(brain_server::shard::credential_resolver::ShardCredentials::new(ring));
     let sources = real_key_sources(data_dir);
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
-        ShardSpawnConfig::new(dd, dispatcher.clone())
-            .with_key_sources(sources.clone())
-            .with_generation_custody(Some(sources.clone()))
-            .with_llm(LlmSpawnConfig {
-                extractor_max_tokens: None,
-                model: None,
-                credentials: Some(credentials.clone()),
-            })
+        configure(
+            ShardSpawnConfig::new(dd, dispatcher.clone())
+                .with_key_sources(sources.clone())
+                .with_generation_custody(Some(sources.clone()))
+                .with_llm(LlmSpawnConfig {
+                    extractor_max_tokens: None,
+                    model: None,
+                    credentials: Some(credentials.clone()),
+                }),
+        )
     })
     .await
 }

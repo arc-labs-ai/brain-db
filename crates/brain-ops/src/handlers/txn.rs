@@ -234,6 +234,7 @@ pub use pending_edges::{PendingEdge, PendingEdgeState};
 /// commit-time batch + the read-your-writes lens need.
 #[derive(Debug, Clone)]
 pub struct BufferedEncode {
+    pub speaker: Option<String>,
     pub memory_id: MemoryId,
     pub metadata: MemoryMetadata,
     pub text: String,
@@ -1433,6 +1434,7 @@ mod tests {
             123,
         );
         BufferedEncode {
+            speaker: None,
             memory_id,
             metadata,
             text: "test".into(),

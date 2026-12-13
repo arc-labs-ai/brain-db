@@ -201,3 +201,120 @@ fn a_batch_of_seventeen_is_refused() {
     );
     assert_eq!(len(&db, ENTITIES_TABLE), 16);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folded_derivation_round_trip_queues_one_vector_per_write() {
+    let (_dir, db, first) = fixture();
+    let second = memory(2);
+    seed_memory(&db, second, Some(SUBJECT));
+
+    let stored_id = StatementId::from_bytes([0x51; 16]);
+    let txn = db.write_txn().unwrap();
+    crate::space_settlement::initialize_settlement(&txn).unwrap();
+    admit_memory_write(&txn, first, Lsn(1), 0).unwrap();
+    admit_memory_write(&txn, second, Lsn(2), 0).unwrap();
+    crate::space_statement_vectors::statement_embed_enqueue(&txn, stored_id, AT).unwrap();
+    txn.commit().unwrap();
+
+    let keys = keys();
+    let make_member = |memory_id, base: u8| {
+        let entities = (0..4)
+            .map(|index| entity(base + index, "brain:Person", &format!("Person {index}")))
+            .collect();
+        let statements = (0..4)
+            .map(|index| {
+                DerivedStatement::new(
+                    StatementId::from_bytes([base + 0x40 + index; 16]),
+                    StatementKind::Event,
+                    DerivedNode::Derived(0),
+                    qn("acme:met"),
+                    DerivedObject::Text("a meeting".into()),
+                    0.8,
+                    ExtractorId::from(3),
+                    false,
+                    Some(AT - 10),
+                )
+                .unwrap()
+            })
+            .collect();
+        extraction(
+            memory_id,
+            DerivedGraph::new(entities, statements, Vec::new()).unwrap(),
+        )
+    };
+    let batch = [make_member(first, 0x11), make_member(second, 0x21)];
+    let decoded = batch.each_ref().map(|entry| {
+        let sealed = entry.seal_body(&keys).unwrap();
+        SpaceDerivation::open(
+            entry.identity(),
+            entry.namespace(),
+            entry.origin(),
+            entry.subject(),
+            AT,
+            &sealed,
+            &keys,
+        )
+        .unwrap()
+    });
+    assert_eq!(decoded, batch);
+
+    let applied = commit_batch(&db, &decoded, 2565).unwrap();
+    assert_eq!(applied.len(), 2);
+    assert_eq!(statement_len(&db), 1);
+    let read = db.read_txn().unwrap();
+    let settlement = crate::space_settlement::read_status(&read).unwrap();
+    assert_eq!(settlement.counts(Stage::StatementVectors).queued(), 2);
+    assert_eq!(next_lsn(&db), Some(2566));
+}
+
+proptest::proptest! {
+    #[test]
+    fn derivation_body_round_trip_preserves_session_and_settlement(
+        session in proptest::prelude::any::<u64>(),
+        text in "[a-zA-Z0-9]{1,192}",
+        with_subject in proptest::prelude::any::<bool>(),
+        graph in proptest::prelude::any::<bool>(),
+        confidence in 0.0f32..=1.0,
+    ) {
+        let settlement = if graph {
+            let statement = DerivedStatement::new(
+                StatementId::from_bytes([0x52; 16]),
+                StatementKind::Fact,
+                DerivedNode::Memory,
+                qn("acme:p"),
+                DerivedObject::Text(text),
+                confidence,
+                ExtractorId::from(3),
+                false,
+                None,
+            ).unwrap();
+            DerivationSettlement::Graph(
+                DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+            )
+        } else {
+            DerivationSettlement::Abandoned { reason: text }
+        };
+        let entry = SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id: memory(1) },
+            with_subject.then_some(SUBJECT),
+            SessionId(session),
+            AT,
+            settlement,
+        ).unwrap();
+        let keys = keys();
+        let sealed = entry.seal_body(&keys).unwrap();
+        let opened = SpaceDerivation::open(
+            entry.identity(),
+            entry.namespace(),
+            entry.origin(),
+            entry.subject(),
+            AT,
+            &sealed,
+            &keys,
+        ).unwrap();
+        proptest::prop_assert_eq!(opened, entry);
+    }
+}

@@ -198,6 +198,7 @@ impl Fixture {
             WriteId::from_request(request, identity.space()),
             identity.space(),
             Phase::UpsertMemory {
+                speaker: None,
                 id: memory_id,
                 text: TEXT.into(),
                 vector: Box::new(VECTOR),
@@ -1283,6 +1284,7 @@ fn native_txn_encode_admission() {
             100,
         );
         let buffered = BufferedEncode {
+            speaker: None,
             memory_id,
             metadata,
             text: "scoped native encode".into(),
@@ -1459,6 +1461,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
         let make_encode = |slot, request_id, request_hash, created_at_unix_nanos| {
             let memory_id = fixture.memory(slot);
             BufferedEncode {
+                speaker: None,
                 memory_id,
                 metadata: MemoryMetadata::new_active(
                     memory_id,
@@ -1966,6 +1969,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     config.rerank.enabled = false;
     let (handle, joiner) = spawn_two_namespace_shard(config);
     let encode = EncodeRequest {
+        speaker: None,
         text: TEXT.into(),
         session_id: 9,
         txn_id: None,
@@ -2130,6 +2134,7 @@ async fn native_memory_routes_require_space() {
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
+                speaker: None,
                 text: TEXT.into(),
                 session_id: 9,
                 txn_id: None,
@@ -2365,7 +2370,7 @@ async fn native_memory_routes_require_space() {
                     memory_ids: None,
                 },
                 include_history: false,
-                from_lsn: None,
+                from_cursor: None,
                 max_inflight: 1,
                 act_as: None,
             }),
@@ -2438,6 +2443,7 @@ async fn native_owner_materialize() {
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
+                speaker: None,
                 text: TEXT.into(),
                 session_id: 9,
                 txn_id: None,
@@ -2654,7 +2660,7 @@ async fn native_owner_session() {
         NAMESPACE.into(),
         ENCODE | FORGET | RECALL,
     )
-    .delegated(None);
+    .delegated(Some(brain_core::SubjectId::from_bytes([8; 16])));
     let mut config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys))
@@ -2708,6 +2714,7 @@ async fn native_owner_session() {
     }
 
     let encoded = dispatch(RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text: TEXT.into(),
         session_id: 9,
         txn_id: None,
@@ -2966,6 +2973,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         "{declared:?}"
     );
     let request = EncodeRequest {
+        speaker: None,
         text: TEXT.into(),
         session_id: 9,
         txn_id: None,
@@ -5191,6 +5199,7 @@ impl TxnForgetHarness {
         .unwrap();
         let memory_id = self.fixture.memory(slot);
         brain_ops::handlers::txn::BufferedEncode {
+            speaker: None,
             memory_id,
             metadata: MemoryMetadata::new_active(
                 memory_id,
@@ -5468,6 +5477,7 @@ async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
     };
     let encode = |text: &str| {
         RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: text.to_owned(),
             session_id: 9,
             txn_id: None,

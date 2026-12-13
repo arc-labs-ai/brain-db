@@ -233,6 +233,20 @@ The unified row averages ~256 bytes (fixed fields ~160, object tagged union typi
 
 **Owner scope (`namespace_id` + `space_id`).** Every statement is owned by exactly one `(namespace, space)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of the statement's `predicate` — a statement owned by `acme` may use the shared `brain:role` predicate. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written statements. The scope is the leading prefix of every statement secondary index, so a range scan for one tenant can never traverse another's rows.
 
+### Source roles in exact-space extraction
+
+A derived claim can carry source byte ranges for actor, predicate and object,
+plus place, time and reporter when present. Time carries a precision of year,
+month, day, instant or relative. The actor determines the claim subject. The
+reporter records who supplied the account. The ranges address the original
+UTF-8 turn and are stored under the source memory and the stored claim ID,
+including when a claim folds into an existing row.
+
+Question search records carry a source memory ID and an answer range in its
+turn. Their text is the question used for lexical and statement-vector search.
+A turn contributes at most three questions per extraction. Each can promote its
+source memory through the statement vote path.
+
 ## Kind-specific contracts
 
 ### Fact
@@ -1090,3 +1104,21 @@ For a deployment with M statements, average evidence count N:
 - Overflow path (N > 8): ~50 bytes (overflow id + bookkeeping) + 1 row × ~24·N bytes in `EVIDENCE_OVERFLOW_TABLE`.
 
 `STATEMENTS_BY_EVIDENCE_TABLE`: ~32 bytes × N · M total. For 10M statements × 3 avg evidence: ~1 GB.
+
+### Occurrence assertions
+
+An occurrence assertion belongs to one generation and cites an immutable source
+turn and a local occurrence ID. The record kind distinguishes occurrences,
+states, preferences, plans and attributes. Each role keeps its own UTF-8 source
+range. Reporter, modality and polarity are separate from participant roles. A
+plan status describes the plan. Completion requires a sourced occurrence.
+Temporal values keep their kind, precision, raw phrase and reference turn.
+Their normalized bounds are optional. Numeric literals keep a decimal value,
+its unit when supplied, and the raw phrase.
+
+Adjacent assertions retain their source-local IDs even when their predicates
+and participants match. A same-occurrence link requires a cited prior turn
+in a different session, compatible predicate and time, and a shared resolved
+role. A single supported target supplies the canonical occurrence identity.
+A cited revision adds a validity boundary to the prior version while the prior
+assertion remains available for as-of lookup.

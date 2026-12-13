@@ -19,6 +19,21 @@ struct SessionMetadata {
 
 The scope — `(namespace_id, space_id, session_id)` — lives in the registry table's **key**, not in the row. A session row therefore cannot be read, listed or ranged into from another scope: the isolation is structural, not a filter applied after the fact.
 
+### Session ordinals and exchanges
+
+A generation's session registry assigns a strictly increasing ordinal when
+each new memory with an explicit nonzero session commits. This is commit order,
+independent of event time. Retries do not consume an ordinal. FORGET and
+session deletion preserve the ordinal high-water mark. The implicit default
+session assigns no ordinals. A write without a session produces a singleton
+exchange containing only the written memory.
+
+An exchange belongs to a single generation, session and custody subject.
+It contains an anchor and one or both of its immediate ordinal neighbours,
+ordered by ordinal. A missing ordinal or an ineligible neighbour leaves a
+gap. Only pairs and triples are stored. An anchor on its own is a recall
+projection.
+
 ## 2. A session is a grouping, not a boundary
 
 This is the one load-bearing fact about sessions, and the thing most easily got wrong.

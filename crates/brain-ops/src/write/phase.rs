@@ -49,6 +49,7 @@ pub enum Phase {
     /// the encoded text, the embedding vector, and all per-memory
     /// metadata. Wire-level `Encode` produces one of these per request.
     UpsertMemory {
+        speaker: Option<String>,
         id: MemoryId,
         text: String,
         vector: Box<[f32; VECTOR_DIM]>,
@@ -842,7 +843,16 @@ impl Phase {
         use std::mem::size_of;
         let base = size_of::<Self>();
         let heap = match self {
-            Self::UpsertMemory { text, vector, .. } => text.len() + vector.len() * size_of::<f32>(),
+            Self::UpsertMemory {
+                text,
+                speaker,
+                vector,
+                ..
+            } => {
+                text.len()
+                    + speaker.as_ref().map_or(0, String::len)
+                    + vector.len() * size_of::<f32>()
+            }
             Self::UpsertEntity {
                 canonical,
                 attributes,
@@ -895,6 +905,7 @@ mod tests {
 
     fn sample_upsert_memory() -> Phase {
         Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -939,6 +950,7 @@ mod tests {
     #[test]
     fn approximate_size_grows_with_text_len() {
         let make = |text: &str| Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 1, 0),
             text: text.into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),

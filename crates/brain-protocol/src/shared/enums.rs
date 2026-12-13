@@ -140,6 +140,33 @@ pub enum EventType {
     EdgeAdded = 31,
     EdgeRemoved = 32,
     EdgeSuperseded = 33,
+    Lifecycle = 34,
+    Lagged = 35,
+}
+
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum LifecycleStage {
+    Extraction = 0,
+    EntityResolution = 1,
+    StatementIndexing = 2,
+    LexicalPublication = 3,
+    StatementVectors = 4,
+    AutoEdges = 5,
+    TemporalEdges = 6,
+}
+
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum LifecycleFailureCause {
+    PermanentProviderFailure = 0,
+    RetryExhausted = 1,
+    PublicationFailed = 2,
+    InvalidData = 3,
 }
 
 /// Background stage a write triggers. A write submission runs N

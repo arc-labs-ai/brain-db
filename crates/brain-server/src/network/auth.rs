@@ -131,8 +131,7 @@ impl RequestScope {
     ///
     /// The selector's `subject` names the end user the op's rows belong to.
     /// It is a data-partitioning claim and widens no capability: the grant
-    /// alone decides what the op may do. An empty subject names none, which
-    /// is a write with nothing per-subject to erase.
+    /// alone decides the delegated permissions. ENCODE requires a subject.
     ///
     /// Callers MUST validate the request's `act_as` against
     /// `permissions & ACT_AS` and `may_act` before calling this — this

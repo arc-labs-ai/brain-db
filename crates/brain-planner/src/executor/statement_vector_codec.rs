@@ -95,3 +95,25 @@ pub fn score(row: &[i8], row_scale: f32, cue: &QuantizedVector) -> f32 {
         .sum();
     dot as f32 * row_scale * cue.scale
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_statement_vector_prefix_has_unit_norm() {
+        let width = StatementVectorWidth::DEFAULT;
+        let mut full = [0.0; VECTOR_DIM];
+        full[0] = 0.3;
+        full[1] = 0.4;
+        full[usize::from(width.get())] = 0.75_f32.sqrt();
+
+        let reduced = reduce(&full, width).expect("nonzero finite prefix");
+        let values = reduced.values();
+        assert_eq!(values.len(), usize::from(width.get()));
+        let norm = values.iter().map(|value| value.powi(2)).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6, "prefix norm: {norm}");
+        assert!((values[0] - 0.6).abs() < 1e-6);
+        assert!((values[1] - 0.8).abs() < 1e-6);
+    }
+}

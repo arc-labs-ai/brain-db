@@ -389,6 +389,7 @@ fn encode_memory_body(
     let Phase::UpsertMemory {
         id,
         text,
+        speaker,
         vector,
         kind,
         salience,
@@ -415,35 +416,45 @@ fn encode_memory_body(
             text,
             vector.as_ref(),
         )
-        .map(|sealed| EncodePayload {
-            memory_id: *id,
-            // The body carries the writer correlation ID.
-            request_id: brain_core::RequestId(write.write_id.as_uuid()),
-            space_id: write.space_id,
-            namespace_id: write.namespace,
-            session_id: *session_id,
-            kind: *kind,
-            salience_initial: salience.raw(),
-            embedding_model_fp: *embedding_model_fp,
-            sealed_text: sealed.sealed_text,
-            text_len: sealed.text_len,
-            sealed_vector: sealed.sealed_vector,
-            vector_dims: sealed.vector_dims,
-            // Inline edges aren't part of Phase::UpsertMemory — they
-            // ride as separate Phase::Link records in the same write
-            // (wrapped in TxnBegin/Commit).
-            edges: Vec::new(),
-            request_hash,
-            response_payload: Vec::new(),
-            deduplicate: *deduplicate,
-            occurred_at_unix_nanos: *occurred_at_unix_nanos,
-            created_at_unix_nanos: *created_at_unix_nanos,
-            // Pinned, not re-derived at replay: which end user contributed
-            // this memory and at what tier it was written exist nowhere but
-            // this record (I3).
-            subject: subject.map(brain_metadata::tables::memory::MemorySubject::to_bytes),
-            tier: brain_metadata::statement::resolve::tier_to_byte(*tier),
-            content_hash: *content_hash,
+        .and_then(|sealed| {
+            let sealed_speaker = brain_metadata::recovery::memory::seal_encode_speaker(
+                keys,
+                scope,
+                *id,
+                *subject,
+                speaker.as_deref(),
+            )?;
+            Ok(EncodePayload {
+                sealed_speaker,
+                memory_id: *id,
+                // The body carries the writer correlation ID.
+                request_id: brain_core::RequestId(write.write_id.as_uuid()),
+                space_id: write.space_id,
+                namespace_id: write.namespace,
+                session_id: *session_id,
+                kind: *kind,
+                salience_initial: salience.raw(),
+                embedding_model_fp: *embedding_model_fp,
+                sealed_text: sealed.sealed_text,
+                text_len: sealed.text_len,
+                sealed_vector: sealed.sealed_vector,
+                vector_dims: sealed.vector_dims,
+                // Inline edges aren't part of Phase::UpsertMemory — they
+                // ride as separate Phase::Link records in the same write
+                // (wrapped in TxnBegin/Commit).
+                edges: Vec::new(),
+                request_hash,
+                response_payload: Vec::new(),
+                deduplicate: *deduplicate,
+                occurred_at_unix_nanos: *occurred_at_unix_nanos,
+                created_at_unix_nanos: *created_at_unix_nanos,
+                // Pinned, not re-derived at replay: which end user contributed
+                // this memory and at what tier it was written exist nowhere but
+                // this record (I3).
+                subject: subject.map(brain_metadata::tables::memory::MemorySubject::to_bytes),
+                tier: brain_metadata::statement::resolve::tier_to_byte(*tier),
+                content_hash: *content_hash,
+            })
         }),
     )
 }
@@ -977,6 +988,7 @@ mod tests {
         .unwrap();
         let request = brain_core::RequestId::from([5; 16]);
         let phase = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(TENANT_NAMESPACE, 11, 1),
             text: "the space owns this memory".into(),
             vector: Box::new([0.125; brain_embed::VECTOR_DIM]),
@@ -1110,6 +1122,7 @@ mod tests {
         assert_eq!((p.namespace_id, p.space_id), expected, "unlink scope");
 
         let encode = Phase::UpsertMemory {
+            speaker: None,
             id,
             text: "t".into(),
             vector: Box::new([0.0; brain_core::VECTOR_DIM]),
@@ -1844,6 +1857,7 @@ mod tests {
     fn upsert_memory_maps_to_encode_payload() {
         let id = MemoryId::pack(0, 1, 0);
         let phase = Phase::UpsertMemory {
+            speaker: None,
             id,
             text: "hello".into(),
             vector: Box::new([0.5_f32; brain_embed::VECTOR_DIM]),
@@ -1910,6 +1924,7 @@ mod tests {
     #[test]
     fn an_encode_with_no_key_source_maps_to_no_wal_record() {
         let phase = Phase::UpsertMemory {
+            speaker: None,
             id: MemoryId::pack(0, 2, 0),
             text: "hello".into(),
             vector: Box::new([0.5_f32; brain_embed::VECTOR_DIM]),

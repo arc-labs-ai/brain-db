@@ -536,33 +536,12 @@ mod linux_main {
     pub struct BoundEmbedder {
         /// What every shard embeds through.
         pub dispatcher: Arc<dyn brain_embed::Dispatcher>,
-        vector_space: ActiveVectorSpace,
+        vector_space: brain_llm::VectorSpaceIdentity,
     }
 
     impl BoundEmbedder {
         fn identity(&self) -> &brain_llm::VectorSpaceIdentity {
-            self.vector_space.identity()
-        }
-    }
-
-    /// The bound vector space and its verification status for this boot.
-    enum ActiveVectorSpace {
-        Verified(brain_llm::VectorSpaceIdentity),
-        RecordedUnverified(brain_llm::VectorSpaceIdentity),
-    }
-
-    impl ActiveVectorSpace {
-        fn identity(&self) -> &brain_llm::VectorSpaceIdentity {
-            match self {
-                Self::Verified(identity) | Self::RecordedUnverified(identity) => identity,
-            }
-        }
-
-        fn verification(&self) -> &'static str {
-            match self {
-                Self::Verified(_) => "verified",
-                Self::RecordedUnverified(_) => "recorded_unverified",
-            }
+            &self.vector_space
         }
     }
 
@@ -578,16 +557,24 @@ mod linux_main {
         /// The endpoint refused the startup probe, or answered something it
         /// cannot have served for this entry's declaration.
         ProbeRefused(String),
+        StatementPrefix(brain_llm::embedding::StatementPrefixProbeError),
         /// This endpoint's key is bound to another host.
         Binding(String),
         /// The endpoint answers in a vector space that is not the one this
         /// deployment's arena is bound to.
         VectorSpaceMoved(String),
-        /// No boot has bound a vector space and this one measured none.
+        /// This boot could not verify the endpoint's vector space.
         VectorSpaceUnmeasured(String),
     }
 
-    impl std::error::Error for EmbedderInitError {}
+    impl std::error::Error for EmbedderInitError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::StatementPrefix(error) => Some(error),
+                _ => None,
+            }
+        }
+    }
 
     impl std::fmt::Display for EmbedderInitError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -595,16 +582,13 @@ mod linux_main {
                 Self::MissingApiKey(e) => write!(f, "read the embedding provider key: {e}"),
                 Self::Endpoint(e) => write!(f, "{e}"),
                 Self::ProbeRefused(e) => write!(f, "the embedding endpoint was refused: {e}"),
+                Self::StatementPrefix(e) => write!(f, "{e}"),
                 Self::Binding(e) => write!(f, "{e}"),
                 Self::VectorSpaceMoved(e) => write!(f, "{e}"),
                 Self::VectorSpaceUnmeasured(detail) => write!(
                     f,
-                    "this deployment has bound no vector space and the embedding endpoint \
-                     did not answer the startup probe, so there is no space to bind: \
-                     {detail}. A first boot on a hosted embedder needs one answered probe; \
-                     no space is assumed on an endpoint's behalf, because an arena bound \
-                     to a guess accepts another model's vectors for the life of the data \
-                     set."
+                    "the embedding endpoint did not answer the startup probe, so this boot \
+                     could not verify the vector space and its statement prefix: {detail}",
                 ),
             }
         }
@@ -614,6 +598,7 @@ mod linux_main {
     /// through the process's cue cache, scoped to the caller's namespace.
     async fn build_dispatcher(
         cfg: &super::config::EmbedderConfig,
+        statement_width: u16,
         data_dir: &std::path::Path,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
         let super::config::EmbedderConfig::Openai(openai) = cfg;
@@ -625,7 +610,7 @@ mod linux_main {
                 brain_llm::Provider::OpenAi.name(),
                 brain_llm::OpenAiEmbeddings::AUTH,
             ));
-        build_api_dispatcher(openai, endpoint, data_dir, transport).await
+        build_api_dispatcher(openai, endpoint, statement_width, data_dir, transport).await
     }
 
     /// The hosted path over a supplied transport.
@@ -643,6 +628,7 @@ mod linux_main {
     async fn build_api_dispatcher(
         openai: &super::config::OpenaiEmbedderConfig,
         endpoint: brain_llm::EmbedEndpoint,
+        statement_width: u16,
         data_dir: &std::path::Path,
         transport: Arc<dyn brain_llm::EmbedTransport>,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
@@ -653,13 +639,9 @@ mod linux_main {
         // Before the key leaves this process: the host it is about to be sent
         // to must be the host it was last sent to, or a host the operator
         // supplied a new key for.
-        let bound =
-            crate::embed_binding::bind(data_dir, endpoint.name(), endpoint.base_url(), &api_key)
-                .map_err(|e| EmbedderInitError::Binding(e.to_string()))?;
+        crate::embed_binding::bind(data_dir, endpoint.name(), endpoint.base_url(), &api_key)
+            .map_err(|e| EmbedderInitError::Binding(e.to_string()))?;
 
-        // The space this deployment's arena already holds, if a boot has bound
-        // one. Read before the probe, because it is what an unverifiable
-        // endpoint is served from.
         let recorded = crate::embed_binding::bound_vector_space(data_dir)
             .map_err(|e| EmbedderInitError::Binding(e.to_string()))?;
 
@@ -677,16 +659,30 @@ mod linux_main {
         // writes.
         let first_boot = recorded.is_none();
         let probe_started = std::time::Instant::now();
-        let verdict = brain_llm::probe_endpoint(&provider, transport.as_ref()).await;
+        let caps = match brain_llm::probe_endpoint(&provider, transport.as_ref()).await {
+            brain_llm::KeyCheck::Ok(caps) => caps,
+            brain_llm::KeyCheck::Rejected(detail) => {
+                return Err(EmbedderInitError::ProbeRefused(detail));
+            }
+            brain_llm::KeyCheck::Inconclusive(detail) => {
+                return Err(EmbedderInitError::VectorSpaceUnmeasured(detail));
+            }
+        };
+        let prefix = brain_llm::embedding::probe_statement_prefix(
+            &provider,
+            transport.as_ref(),
+            &caps.vector_space,
+            statement_width,
+        )
+        .await
+        .map_err(EmbedderInitError::StatementPrefix)?;
         let probe_ms = probe_started.elapsed().as_millis() as u64;
-        let vector_space = match verdict {
-            brain_llm::KeyCheck::Ok(caps) => {
-                let identity = match &recorded {
-                    Some(bound_space) => {
-                        let agreement = bound_space.reference.compare(&caps.vector_space);
-                        if !agreement.is_same() {
-                            return Err(EmbedderInitError::VectorSpaceMoved(format!(
-                                "this deployment's arena is bound to vector space \
+        let vector_space = match &recorded {
+            Some(bound_space) => {
+                let agreement = bound_space.reference.compare(&caps.vector_space);
+                if !agreement.is_same() {
+                    return Err(EmbedderInitError::VectorSpaceMoved(format!(
+                        "this deployment's arena is bound to vector space \
                                  `{}` and `{}` now answers the startup probe in \
                                  `{}`: {agreement}. Vectors from two models are \
                                  not comparable, so every write would be refused \
@@ -694,44 +690,19 @@ mod linux_main {
                                  would fail. Point this deployment back at an \
                                  endpoint serving `{}`, or start from a fresh data \
                                  directory and re-embed.",
-                                bound_space.identity,
-                                endpoint.name(),
-                                caps.vector_space.identity(),
-                                bound_space.identity,
-                            )));
-                        }
-                        bound_space.identity.clone()
-                    }
-                    None => {
-                        let measured = caps.vector_space.identity();
-                        crate::embed_binding::bind_vector_space(
-                            data_dir,
-                            &measured,
-                            &caps.vector_space,
-                        )
-                        .map_err(|e| EmbedderInitError::Binding(e.to_string()))?;
-                        measured
-                    }
-                };
-                ActiveVectorSpace::Verified(identity)
+                        bound_space.identity,
+                        endpoint.name(),
+                        caps.vector_space.identity(),
+                        bound_space.identity,
+                    )));
+                }
+                bound_space.identity.clone()
             }
-            brain_llm::KeyCheck::Inconclusive(detail) => {
-                let Some(bound_space) = recorded else {
-                    return Err(EmbedderInitError::VectorSpaceUnmeasured(detail));
-                };
-                tracing::warn!(
-                    provider = %endpoint.name(),
-                    base_url = %endpoint.base_url(),
-                    vector_space = %bound_space.identity,
-                    detail = %detail,
-                    binding = ?bound,
-                    "the embedding endpoint could not be verified at startup; this deployment \
-                     keeps the vector space it is bound to and the first write will find out",
-                );
-                ActiveVectorSpace::RecordedUnverified(bound_space.identity)
-            }
-            brain_llm::KeyCheck::Rejected(detail) => {
-                return Err(EmbedderInitError::ProbeRefused(detail))
+            None => {
+                let measured = caps.vector_space.identity();
+                crate::embed_binding::bind_vector_space(data_dir, &measured, &caps.vector_space)
+                    .map_err(|e| EmbedderInitError::Binding(e.to_string()))?;
+                measured
             }
         };
 
@@ -740,15 +711,15 @@ mod linux_main {
             base_url = %endpoint.base_url(),
             model = %endpoint.model(),
             dimensions = endpoint.dimensions(),
-            vector_space = %vector_space.identity(),
-            verification = vector_space.verification(),
+            vector_space = %vector_space,
+            verification = "verified",
+            statement_prefix_cosine = prefix.cosine(),
             first_boot,
             probe_ms,
             billed = true,
             "embedder ready",
         );
-        let api =
-            brain_llm::ApiDispatcher::with_transport(provider, transport, vector_space.identity());
+        let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &vector_space);
         Ok(BoundEmbedder {
             dispatcher: Arc::new(api),
             vector_space,
@@ -826,10 +797,11 @@ mod linux_main {
         let classifier_data_dir = cfg.storage.data_dir.clone();
         let shards = cfg.storage.shards();
         let embedder_config = cfg.embedder.clone();
+        let statement_width = cfg.statement_vectors.width;
         let data_dir = cfg.storage.data_dir.clone();
         let pending = PendingDependencies::start(
             runtime.handle(),
-            async move { build_dispatcher(&embedder_config, &data_dir).await },
+            async move { build_dispatcher(&embedder_config, statement_width, &data_dir).await },
             move || {
                 build_classifier(
                     tuning,
@@ -1360,11 +1332,8 @@ mod linux_main {
             .with_live_worker_intervals(worker_intervals)
             .with_generation_custody(key_sources);
         let machine = brain_core::bounds::active();
-        let statement_vectors = crate::config::StatementVectorDeployment::resolve(
-            &cfg.embedder,
-            &cfg.statement_vectors,
-            machine,
-        );
+        let statement_vectors =
+            crate::config::StatementVectorDeployment::resolve(&cfg.statement_vectors, machine);
         statement_vectors.log_boot();
         let base_transactional = vec![
             Arc::new(brain_metadata::statement::SubjectPostingsMaintainer)
@@ -1555,8 +1524,7 @@ mod linux_main {
                 })
             }
 
-            /// An endpoint that answers both probes with the same rows, which
-            /// is what a stable endpoint does.
+            /// An endpoint that answers the full-width and statement-width probes consistently.
             fn stable(lanes: usize) -> Arc<Self> {
                 Self::stable_at(lanes, 0)
             }
@@ -1565,14 +1533,26 @@ mod linux_main {
             /// is another model.
             fn stable_at(lanes: usize, offset: usize) -> Arc<Self> {
                 let rows = probe_rows(lanes, offset);
-                Self::new(vec![Self::answer(&rows), Self::answer(&rows)])
+                let width = usize::from(crate::config::StatementVectorsConfig::default().width);
+                let short = [rows[0][..width].to_vec()];
+                Self::new(vec![
+                    Self::answer(&rows),
+                    Self::answer(&rows),
+                    Self::answer(&short),
+                ])
             }
 
             /// A stable endpoint serving `offset`'s rows at bfloat16 precision:
             /// the same model on a self-hosted kernel.
             fn stable_bf16(lanes: usize, offset: usize) -> Arc<Self> {
                 let rows = bf16(&probe_rows(lanes, offset));
-                Self::new(vec![Self::answer(&rows), Self::answer(&rows)])
+                let width = usize::from(crate::config::StatementVectorsConfig::default().width);
+                let short = [rows[0][..width].to_vec()];
+                Self::new(vec![
+                    Self::answer(&rows),
+                    Self::answer(&rows),
+                    Self::answer(&short),
+                ])
             }
 
             /// An endpoint with one answer and nothing after it, for a probe
@@ -1677,7 +1657,6 @@ mod linux_main {
                 base_url: base_url.to_owned(),
                 model: "text-embedding-3-small".to_owned(),
                 dimensions: brain_embed::VECTOR_DIM as u32,
-                prefix_truncation: false,
                 key_env: None,
                 key_file: Some(key_file),
             })
@@ -1700,6 +1679,7 @@ mod linux_main {
             futures_lite::future::block_on(build_api_dispatcher(
                 entry,
                 endpoint,
+                crate::config::StatementVectorsConfig::default().width,
                 data_dir,
                 transport as Arc<dyn brain_llm::EmbedTransport>,
             ))
@@ -1732,6 +1712,47 @@ mod linux_main {
                 &measured_identity(brain_embed::VECTOR_DIM, 0),
                 "the bound identity reaches every shard",
             );
+        }
+
+        #[test]
+        fn statement_prefix_probe_accepts_consistent_endpoint() {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let cfg = hosted(BASE_URL, key_at(dir.path(), "sk-not-a-real-key"));
+            let transport = ScriptedTransport::stable(brain_embed::VECTOR_DIM);
+            build(&cfg, dir.path(), Arc::clone(&transport)).expect("a consistent endpoint");
+            assert_eq!(*transport.calls.lock().expect("the call count"), 3);
+        }
+
+        #[test]
+        fn statement_prefix_probe_refuses_inconsistent_endpoint() {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let cfg = hosted(BASE_URL, key_at(dir.path(), "sk-not-a-real-key"));
+            let rows = probe_rows(brain_embed::VECTOR_DIM, 0);
+            let width = crate::config::StatementVectorsConfig::default().width;
+            let short = [rows[0][..usize::from(width)]
+                .iter()
+                .map(|lane| -lane)
+                .collect()];
+            let transport = ScriptedTransport::new(vec![
+                ScriptedTransport::answer(&rows),
+                ScriptedTransport::answer(&rows),
+                ScriptedTransport::answer(&short),
+            ]);
+            let Err(EmbedderInitError::StatementPrefix(
+                brain_llm::embedding::StatementPrefixProbeError::Mismatch {
+                    model,
+                    full_width,
+                    statement_width,
+                    cosine,
+                },
+            )) = build(&cfg, dir.path(), transport)
+            else {
+                panic!("an inconsistent endpoint must report a typed prefix mismatch");
+            };
+            assert_eq!(model, "text-embedding-3-small");
+            assert_eq!(full_width, brain_embed::VECTOR_DIM);
+            assert_eq!(statement_width, width);
+            assert!((cosine + 1.0).abs() < 1e-9, "prefix cosine: {cosine}");
         }
 
         /// The bound reaches the shard through the cache the shard actually
@@ -1824,34 +1845,6 @@ mod linux_main {
                     .is_none(),
                 "a refused boot must bind nothing",
             );
-        }
-
-        /// A provider's bad minute must not take a healthy deployment down. A
-        /// later boot's arena is already bound, so the recorded space serves
-        /// and the first write finds out.
-        #[test]
-        fn a_throttled_later_boot_keeps_the_space_it_is_bound_to() {
-            let dir = tempfile::tempdir().expect("a temp dir");
-            let cfg = hosted(BASE_URL, key_at(dir.path(), "sk-not-a-real-key"));
-            let first = build(
-                &cfg,
-                dir.path(),
-                ScriptedTransport::stable(brain_embed::VECTOR_DIM),
-            )
-            .expect("the first boot binds the space it measured");
-            let later = build(
-                &cfg,
-                dir.path(),
-                ScriptedTransport::once(ScriptedTransport::status(429)),
-            )
-            .expect("a transient must not condemn a bound deployment");
-            assert_eq!(
-                later.dispatcher.fingerprint(),
-                first.dispatcher.fingerprint(),
-                "an unverifiable boot keeps the arena's own space",
-            );
-            assert_eq!(later.identity(), first.identity());
-            assert_eq!(later.vector_space.verification(), "recorded_unverified");
         }
 
         /// A 30x reaches the dispatcher as a status, because the transport does

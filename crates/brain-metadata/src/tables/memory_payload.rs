@@ -82,15 +82,17 @@ use super::memory::MemoryMetadata;
 use super::scope::RowScope;
 use crate::row_aad::{push_hex, SPACE_KEYED};
 
-/// Which of the three per-memory payload classes a ciphertext is.
+/// The per-memory payload class authenticated by the seal.
 ///
 /// Authenticated in the associated data, so a memory's text does not open as
-/// its artifact bundle or as its embedding even though all three are sealed
-/// under one key and bound to one row id.
+/// its speaker, artifacts or embedding. Each seal binds the payload class
+/// and row ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPayloadClass {
     /// The memory's own UTF-8 text.
     Text,
+    /// The author supplied with the turn.
+    Speaker,
     /// The per-memory write-artifact bundle: analyzed terms, HyPE question
     /// text, and the extracted graph's node display names.
     Artifacts,
@@ -107,6 +109,7 @@ impl MemoryPayloadClass {
     pub const fn purpose(self) -> &'static str {
         match self {
             Self::Text => "brain:memory-text",
+            Self::Speaker => "brain:memory-speaker",
             Self::Artifacts => "brain:memory-artifacts",
             Self::Vector => "brain:memory-vector",
         }

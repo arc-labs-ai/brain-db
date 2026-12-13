@@ -16,6 +16,7 @@ use std::sync::Arc;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, Salience, SessionId, SpaceId};
 use brain_core::{SubjectId, TrustTier};
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::tantivy_shard::{normalize_speaker_name, MAX_SPEAKER_BYTES};
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject};
 use brain_metadata::{ContentHitRequest, SpaceEncodeReceipt, SpaceEncodeReceiptError};
 use brain_protocol::envelope::request::EncodeRequest;
@@ -59,6 +60,26 @@ fn validate_encode_request(
     Ok(())
 }
 
+fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
+    let valid = |name: &str| {
+        !name.is_empty() && name.len() <= MAX_SPEAKER_BYTES && !name.chars().any(char::is_control)
+    };
+    if valid(speaker) {
+        let normalized = normalize_speaker_name(speaker);
+        if valid(&normalized) {
+            return Ok(normalized);
+        }
+    }
+    Err(OpError::InvalidField {
+        field: "speaker".into(),
+        expected: Some(format!(
+            "1 to {MAX_SPEAKER_BYTES} UTF-8 bytes without control characters"
+        )),
+        actual: None,
+        reason: "ENCODE speaker is empty, too long, or contains a control character".into(),
+    })
+}
+
 /// An owned ENCODE authorized for the effective caller's named space.
 pub struct ValidatedNativeEncode {
     request_id: [u8; 16],
@@ -71,7 +92,7 @@ pub struct ValidatedNativeEncode {
 
 impl ValidatedNativeEncode {
     pub fn new(
-        request: EncodeRequest,
+        mut request: EncodeRequest,
         caller: &RequestCaller,
         context: &brain_planner::PlannerContext,
     ) -> Result<Self, OpError> {
@@ -81,13 +102,27 @@ impl ValidatedNativeEncode {
                 "ENCODE requires an authenticated namespace and space".into(),
             ));
         }
+        let candidate_subject = caller.mention_subject();
+        if caller.delegated && candidate_subject.is_none() {
+            return Err(OpError::InvalidField {
+                field: "act_as.subject".into(),
+                expected: Some("non-empty subject".into()),
+                actual: None,
+                reason: "delegated ENCODE requires act_as.subject".into(),
+            });
+        }
         validate_encode_request(&request, context)?;
+        request.speaker = request
+            .speaker
+            .as_deref()
+            .map(normalize_speaker)
+            .transpose()?;
         Ok(Self {
             request_id: caller.operation_key()?,
             request,
             namespace_name: caller.namespace.clone(),
             space: caller.space_id,
-            candidate_subject: caller.mention_subject(),
+            candidate_subject,
             tier: caller.trust_tier(),
         })
     }
@@ -145,8 +180,18 @@ impl ValidatedNativeEncode {
             subject,
             self.tier,
         );
-        let content_hash = (!self.request.allow_duplicates)
-            .then(|| *blake3::hash(self.request.text.as_bytes()).as_bytes());
+        let content_hash = (!self.request.allow_duplicates).then(|| {
+            self.request.speaker.as_deref().map_or_else(
+                || *blake3::hash(self.request.text.as_bytes()).as_bytes(),
+                |speaker| {
+                    let mut hash = blake3::Hasher::new_derive_key("brain encode speaker content");
+                    hash.update(&(speaker.len() as u64).to_be_bytes());
+                    hash.update(speaker.as_bytes());
+                    hash.update(self.request.text.as_bytes());
+                    *hash.finalize().as_bytes()
+                },
+            )
+        });
         Ok(PreparedNativeEncode {
             request_id: self.request_id,
             request: self.request,
@@ -268,6 +313,7 @@ impl PreparedNativeEncode {
         let write_id = WriteId::from_request(self.request_id(), space);
         let deduplicate = self.deduplicate();
         let phase = Phase::UpsertMemory {
+            speaker: self.request.speaker,
             id: memory_id,
             text: self.request.text,
             vector: Box::new(vector),
@@ -328,6 +374,7 @@ impl PreparedNativeEncode {
         .with_occurred_at(self.request.occurred_at_unix_nanos);
 
         Ok(BufferedEncode {
+            speaker: self.request.speaker,
             memory_id,
             metadata,
             text: self.request.text,
@@ -390,6 +437,11 @@ fn encode_request_hash(
     hash.update(b"brain.encode.operation\0");
     hash.update(&(req.text.len() as u64).to_be_bytes());
     hash.update(req.text.as_bytes());
+    hash.update(&[u8::from(req.speaker.is_some())]);
+    if let Some(speaker) = &req.speaker {
+        hash.update(&(speaker.len() as u64).to_be_bytes());
+        hash.update(speaker.as_bytes());
+    }
     hash.update(&req.session_id.to_be_bytes());
     hash.update(space.0.as_bytes());
     hash.update(&embedding_model_fp);
@@ -426,6 +478,7 @@ mod tests {
 
     fn digest_request() -> EncodeRequest {
         EncodeRequest {
+            speaker: None,
             text: "first observation".into(),
             session_id: 7,
             txn_id: None,
@@ -459,6 +512,7 @@ mod tests {
         let namespace = NamespaceId::from(17);
         let memory_id = MemoryId::pack(namespace.raw(), 3, 1);
         let body = EncodePayload {
+            sealed_speaker: Vec::new(),
             memory_id,
             request_id: RequestId::from([9; 16]),
             space_id: space,

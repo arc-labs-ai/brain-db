@@ -456,6 +456,7 @@ define predicate hobby {
         .await;
     let ResponseBody::Encode(memory) = svc
         .call(RequestBody::Encode(EncodeRequest {
+            speaker: None,
             text: "Priya was an engineer, became a manager, and plays chess and go".into(),
             session_id: 0,
             txn_id: None,

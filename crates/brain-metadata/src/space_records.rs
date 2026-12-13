@@ -18,7 +18,7 @@ use redb::{
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::lexical_postings::{
-    ensure_lexical_key, insert_terms, LexicalPostingsError, TermDigest,
+    ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
@@ -149,12 +149,17 @@ impl<'a> LexicalIndexing<'a> {
         space_id: SpaceId,
         memory_id: MemoryId,
         text: &str,
+        speaker: Option<&str>,
     ) -> Result<(), LexicalPostingsError> {
         let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
         let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
-        insert_terms(wtxn, memory_id, &digests)
+        insert_terms(wtxn, memory_id, &digests)?;
+        if let Some(speaker) = speaker {
+            insert_speaker(wtxn, memory_id, key.speaker_digest(speaker))?;
+        }
+        Ok(())
     }
 }
 
@@ -375,22 +380,27 @@ impl PublishedSpaceRecords {
         self,
         cache_bytes: NonZeroUsize,
     ) -> Result<(MetadataDb, Self), SpaceRecordsError> {
+        let durable_lsn = self.probe_clean(cache_bytes)?;
         let descriptor_path = self.generation.records_path();
-        let mut builder = Database::builder();
-        builder
+        let db = Database::builder()
             .set_cache_size(cache_bytes.get())
-            .set_repair_callback(|repair| repair.abort());
-        let durable_lsn = {
-            let reader = builder
-                .open_read_only(&descriptor_path)
-                .map_err(engine_error)?;
-            validate_space_owner(&reader, &self.owner)?;
-            load_durable_lsn(&reader)?
-        };
-        let db = builder.open(&descriptor_path).map_err(engine_error)?;
+            .set_repair_callback(|repair| repair.abort())
+            .open(&descriptor_path)
+            .map_err(engine_error)?;
         validate_space_owner(&db, &self.owner)?;
         let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
         Ok((self.attach_maintainers(db), self))
+    }
+
+    /// Check the attested records without opening a writable engine.
+    pub fn probe_clean(&self, cache_bytes: NonZeroUsize) -> Result<u64, SpaceRecordsError> {
+        let reader = Database::builder()
+            .set_cache_size(cache_bytes.get())
+            .set_repair_callback(|repair| repair.abort())
+            .open_read_only(self.generation.records_path())
+            .map_err(engine_error)?;
+        validate_space_owner(&reader, &self.owner)?;
+        Ok(load_durable_lsn(&reader)?)
     }
 
     /// Open the attested Active inode during exclusive replay. redb may
@@ -399,15 +409,27 @@ impl PublishedSpaceRecords {
         self,
         cache_bytes: NonZeroUsize,
     ) -> Result<(MetadataDb, Self), SpaceRecordsError> {
+        self.open_for_replay_with_repair(cache_bytes)
+            .map(|(db, pin, _)| (db, pin))
+    }
+
+    /// Report whether redb performed a full allocator repair.
+    pub fn open_for_replay_with_repair(
+        self,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<(MetadataDb, Self, bool), SpaceRecordsError> {
+        let repaired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = std::rc::Rc::clone(&repaired);
         let descriptor_path = self.generation.records_path();
         let db = Database::builder()
             .set_cache_size(cache_bytes.get())
+            .set_repair_callback(move |_| observed.set(true))
             .open(&descriptor_path)
             .map_err(engine_error)?;
         validate_space_owner(&db, &self.owner)?;
         let durable_lsn = load_durable_lsn(&db)?;
         let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.attach_maintainers(db), self))
+        Ok((self.attach_maintainers(db), self, repaired.get()))
     }
 }
 
@@ -797,6 +819,7 @@ mod space_encode_commit {
             )
             .unwrap();
             EncodePayload {
+                sealed_speaker: Vec::new(),
                 memory_id: id,
                 request_id: RequestId::from([request_byte; 16]),
                 space_id: space,
@@ -2676,19 +2699,19 @@ mod space_encode_commit {
             let d = single.memory_id;
             let transaction = SessionRecord::Transaction;
             let records = vec![
-                (Lsn(60), transaction(self.encode_group(110, &bodies))),
+                (Lsn(35), transaction(self.encode_group(110, &bodies))),
                 (
-                    Lsn(61),
+                    Lsn(36),
                     transaction(self.forget_group(112, b, ForgetMode::Soft)),
                 ),
                 (
-                    Lsn(62),
+                    Lsn(37),
                     transaction(self.forget_group(114, c, ForgetMode::Hard)),
                 ),
-                (Lsn(63), transaction(self.restore_group(116, b))),
-                (Lsn(64), transaction(self.restore_group(118, c))),
+                (Lsn(38), transaction(self.restore_group(116, b))),
+                (Lsn(39), transaction(self.restore_group(118, c))),
                 (
-                    Lsn(65),
+                    Lsn(40),
                     transaction(self.forget_group(120, a, ForgetMode::Soft)),
                 ),
                 (LSN, SessionRecord::Encode(single)),

@@ -37,16 +37,27 @@ pub fn render_embed_text(
     keys: &dyn EntityKeys,
     s: &Statement,
 ) -> Result<String, &'static str> {
+    let predicate = predicate_get(rtxn, s.predicate)
+        .map_err(|_| "predicate lookup failed")?
+        .ok_or("predicate missing")?;
     let SubjectRef::Entity(subject_id) = s.subject else {
-        return Err("subject is pending");
+        if matches!(s.subject, SubjectRef::Memory(_))
+            && predicate.namespace == crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
+            && matches!(
+                predicate.name.as_str(),
+                crate::QUESTION_PREDICATE | crate::OCCURRENCE_DOCUMENT_PREDICATE
+            )
+        {
+            if let StatementObject::Value(StatementValue::Text(text)) = &s.object {
+                return Ok(bound_embed_text(text, EMBED_TEXT_MAX_BYTES).to_owned());
+            }
+        }
+        return Err("statement has no embedding text");
     };
     let subject_entity = entity_get(rtxn, keys, subject_id)
         .map_err(|_| "subject lookup failed")?
         .ok_or("subject entity missing")?;
 
-    let predicate = predicate_get(rtxn, s.predicate)
-        .map_err(|_| "predicate lookup failed")?
-        .ok_or("predicate missing")?;
     // The qname's namespace prefix carries no semantic signal for an
     // embedding model — "brain:" or "user_ns:" are bookkeeping. Use
     // only the predicate name.

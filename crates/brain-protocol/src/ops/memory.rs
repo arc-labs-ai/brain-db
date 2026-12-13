@@ -86,6 +86,9 @@ fn is_zero_u32(v: &u32) -> bool {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncodeRequest {
+    /// Author of the turn, supplied by the writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     pub text: String,
     pub session_id: WireSessionId,
     #[serde(with = "crate::cbor::opt_byte_array16")]
@@ -120,8 +123,8 @@ pub struct EncodeRequest {
     #[serde(default, skip_serializing_if = "WaitMode::is_ack")]
     pub wait: WaitMode,
     /// Opt out of content dedup and force a distinct memory. Default `false`:
-    /// Brain dedupes text ENCODE on (space_id, session_id, BLAKE3(text)) — a
-    /// repeat of byte-identical text returns the existing MemoryId
+    /// Brain dedupes text ENCODE within the session using the text and the
+    /// normalized speaker. A repeat returns the existing MemoryId
     /// (was_deduplicated = true) and writes nothing new. Set `true` when the
     /// same text is a genuinely distinct observation that must coexist (e.g. the
     /// same fact re-stated at a different occurred_at). Omitted on the wire in
@@ -271,13 +274,11 @@ pub struct RecallRequest {
     pub kind_filter: Option<Vec<MemoryKindWire>>,
     pub salience_floor: f32,
     pub include_edges: bool,
-    /// When set, RECALL enables bounded memory-to-memory edge expansion
-    /// seeded from direct ranked hits. When unset, the graph lane does not
-    /// run. This does not request entity, statement, or relation enrichment.
+    /// Enable bounded one-hop expansion from the highest fused hits.
+    #[serde(default = "recall_graph_default")]
     pub include_graph: bool,
-    /// When set, each `MemoryResult` carries the memory's stored UTF-8
-    /// text. Costs one batched read against the per-shard `texts`
-    /// table. When unset, `MemoryResult.text` is the empty string.
+    /// Whether to return stored UTF-8 text for hits and exchange members.
+    /// When unset, both text fields are empty strings.
     pub include_text: bool,
     /// When set, RECALL reads against a snapshot that includes the
     /// txn's pending writes (read-your-writes).
@@ -1663,8 +1664,9 @@ impl RecallResponseFrame {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecallTrace {
-    /// One entry per Semantic, Lexical, or Graph lane the plan invoked, in plan order.
-    /// Graph appears only when `include_graph` is set.
+    pub occurrence: RecallTraceOccurrence,
+    /// One entry per Semantic, Lexical, Statement, or Graph lane the plan invoked.
+    /// Graph is omitted when `include_graph` is false.
     pub retrievers: Vec<RecallTraceRetriever>,
     /// Semantic read work, one entry per space in first-read order.
     pub space_reads: Vec<RecallTraceSpaceRead>,
@@ -1693,6 +1695,76 @@ pub struct RecallTrace {
     /// What the cue cost to turn into vectors before any lane ran. Always
     /// present on a traced recall.
     pub embed: RecallTraceEmbed,
+    pub diagnostics: RecallTraceDiagnostics,
+}
+
+/// Work performed by the occurrence walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallTraceOccurrence {
+    pub seeds: usize,
+    pub admissions: usize,
+    pub visited: usize,
+    pub cap: Option<RecallTraceOccurrenceCap>,
+}
+
+impl RecallTraceOccurrence {
+    pub fn admissions(&self) -> usize {
+        self.admissions
+    }
+
+    pub fn visited(&self) -> usize {
+        self.visited
+    }
+
+    pub fn cap(&self) -> Option<RecallTraceOccurrenceCap> {
+        self.cap
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallTraceOccurrenceCap {
+    RecordSeeds,
+    Peers,
+    Visited,
+    Candidates,
+    Hydration,
+    Deadline,
+}
+
+/// Bounded diagnostics from resident recall.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceDiagnostics {
+    pub lexical_terms: Vec<String>,
+    pub scorer_promotions: Vec<RecallTraceScorerPromotion>,
+    pub scores: Vec<RecallTraceScore>,
+    pub graph_seed_ids: Vec<WireMemoryId>,
+    pub graph_peer_ids: Vec<WireMemoryId>,
+    /// Seed walks with unread entries plus peers excluded by the fusion ceiling.
+    pub graph_truncations: u64,
+}
+
+/// Memory candidates emitted by one scorer before fusion.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceScorerPromotion {
+    pub scorer: String,
+    pub memory_ids: Vec<WireMemoryId>,
+}
+
+/// Diversity changes position without changing the weighted score.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceScore {
+    pub memory_id: WireMemoryId,
+    pub before_weight: f64,
+    /// Absent when the weighting pass did not score the candidate.
+    pub after_weight: Option<f64>,
+    pub rank_before_diversity: Option<u32>,
+    pub rank_after_diversity: Option<u32>,
+}
+
+fn recall_graph_default() -> bool {
+    true
 }
 
 /// What one space's semantic read did during RECALL.
@@ -1761,8 +1833,7 @@ pub enum RecallTraceReadStrategy {
 /// not on the `Dispatcher` surface the read path holds.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceEmbed {
-    /// Wall-time of the cue-side embed, in milliseconds. This is the vector
-    /// the graph lane's cue-relevance guard scores against.
+    /// Wall-time of the cue-side embed, in milliseconds.
     pub cue_latency_ms: f64,
     /// Wall-time of the query-side embed, in milliseconds — the vector the
     /// semantic lane probes with. `0.0` when `query_reused_cue` is set and no
@@ -1783,22 +1854,11 @@ pub struct RecallTraceEmbed {
     pub query_hedge_won: bool,
 }
 
-/// What happened to the candidate order between the post-fusion capture
-/// ([`RecallTraceRerank::after_order`]) and the rows resolution was handed.
-///
-/// Three stages reorder or remove rows in this region: the cue-relevance guard
-/// demotes graph-only candidates to the tail, the projector maps each fused
-/// item to the memory it answers with, and the caller's own space takes
-/// precedence over the namespace's knowledge space. A row in
-/// `order_into_resolution` that is absent from `after_order` was reached
-/// through a statement hit; a row in `after_order` that is absent here was
-/// removed, and `projector_dropped` or [`RecallTraceResolution::gaps`] names
-/// by what.
+/// Candidate admissions, projections, and the order handed to resolution.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceAssembly {
-    /// Graph-reached memories that no direct lane found, ranked after direct
-    /// hits. A demoted candidate may still be returned.
-    pub graph_only_demoted: Vec<WireMemoryId>,
+    /// Graph-reached candidates absent from the direct lanes.
+    pub graph_only: Vec<WireMemoryId>,
     /// One entry per returned row that was reached through a statement hit
     /// rather than through a memory lane. The memory inherits the STATEMENT's
     /// fused position, so such a row carries a rank no memory-lane score
@@ -1959,7 +2019,7 @@ pub struct RecallTraceResolution {
 /// What one retriever lane did during a traced RECALL.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceRetriever {
-    /// Semantic, Lexical, or Graph. Graph appears only when `include_graph` is set.
+    /// Semantic, Lexical, Statement, or Graph.
     pub name: RetrieverNameWire,
     /// Terminal status of the lane.
     pub status: RecallTraceRetrieverStatus,
@@ -2163,12 +2223,28 @@ pub struct MatchedStatement {
     pub event_at_unix_nanos: Option<u64>,
 }
 
+/// One source turn in a recalled exchange, in session apply order.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExchangeMember {
+    pub memory_id: WireMemoryId,
+    pub text: String,
+    pub occurred_at_unix_nanos: Option<u64>,
+    pub created_at_unix_nanos: u64,
+    pub speaker: Option<String>,
+    pub matched: bool,
+}
+
+/// Maximum combined UTF-8 text bytes in one recalled exchange.
+pub const MAX_EXCHANGE_TEXT_BYTES: usize = 2048;
+
 /// A single recalled memory.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryResult {
+    pub speaker: Option<String>,
     pub memory_id: WireMemoryId,
     pub text: String,
     pub matched_statements: Vec<MatchedStatement>,
+    pub exchange: Vec<ExchangeMember>,
     pub similarity_score: f32,
     pub confidence: f32,
     pub salience: f32,
@@ -2885,6 +2961,7 @@ mod serde_smoke {
         use crate::envelope::response::ResponseBody;
 
         let req = EncodeRequest {
+            speaker: None,
             text: "trace me".into(),
             session_id: 3,
             txn_id: None,

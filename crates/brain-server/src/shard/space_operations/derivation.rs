@@ -543,6 +543,10 @@ impl SpaceOperations {
                     row.subject(),
                     row.created_at_unix_nanos,
                     row.occurred_at_unix_nanos,
+                )
+                .with_speaker(
+                    row.open_speaker(Some(read.keys()))
+                        .map_err(port_unavailable)?,
                 ),
                 None => SpaceDerivationInput::new(
                     memory_id,
@@ -764,12 +768,22 @@ impl PendingGraph {
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
     ) -> (Effect, Result<ResponseBody, OpError>) {
-        let (effect, applied) = self.record.finish(ctx, outcome);
+        let (mut effect, applied) = self.record.finish(ctx, outcome);
         let answer = applied.and_then(|applied| {
             let applied = applied
-                .first()
+                .into_iter()
+                .next()
                 .ok_or_else(|| OpError::Internal("a graph write applied no member".into()))?;
-            self.answer.respond(applied)
+            let response = self.answer.respond(&applied)?;
+            if let Effect::Applied { lexical, .. } = &mut effect {
+                lexical.extend(applied.into_documents().into_iter().map(|document| {
+                    LexicalChange::StatementIndexed {
+                        namespace: ctx.namespace(),
+                        document,
+                    }
+                }));
+            }
+            Ok(response)
         });
         (effect, answer)
     }
@@ -1031,7 +1045,13 @@ impl PendingRecord {
                 )
             }
             Err(error) => {
-                tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space derivation needs replay reconciliation");
+                tracing::error!(
+                    namespace_id = ctx.namespace().raw(),
+                    space_id = %ctx.identity().space().0,
+                    wal_lsn = lsn.raw(),
+                    error = %error,
+                    "synced space derivation needs replay reconciliation"
+                );
                 apply_failed(request_id, lsn)
             }
         }

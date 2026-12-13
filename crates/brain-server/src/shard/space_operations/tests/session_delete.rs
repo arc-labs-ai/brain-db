@@ -71,6 +71,7 @@ impl Seeder<'_> {
             WriteId::from_request(request, identity.space()),
             identity.space(),
             Phase::UpsertMemory {
+                speaker: None,
                 id: self.fixture.memory(slot),
                 text: format!("{TEXT} {slot}"),
                 vector: Box::new(VECTOR),
@@ -151,6 +152,7 @@ impl Seeder<'_> {
                 let memory_id = self.fixture.memory(slot);
                 let created_at_unix_nanos = 100 + slot;
                 let encode = BufferedEncode {
+                    speaker: None,
                     memory_id,
                     metadata: MemoryMetadata::new_active(
                         memory_id,

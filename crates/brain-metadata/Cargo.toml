@@ -16,6 +16,7 @@ brain-storage = { path = "../brain-storage" }
 # schema_store accepts `ValidatedSchema` (brain-protocol) and
 # encodes the AST via serde_json into the schema_versions row.
 brain-protocol = { path = "../brain-protocol" }
+serde.workspace = true
 serde_json = { workspace = true }
 redb.workspace = true
 # Per-space stats bitmaps (`space_stats`).

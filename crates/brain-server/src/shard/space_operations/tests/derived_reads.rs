@@ -318,6 +318,7 @@ fn warm_memory_index_session_forget_advances_the_revision() {
             WriteId::from_request(request, space),
             space,
             Phase::UpsertMemory {
+                speaker: None,
                 id,
                 text: TEXT.into(),
                 vector: Box::new(VECTOR),

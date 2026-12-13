@@ -373,6 +373,7 @@ fn encode_payload(subject: Option<[u8; 16]>, tier: TrustTier) -> EncodePayload {
     )
     .expect("the fixture key source mints a subject's key at its first seal");
     EncodePayload {
+        sealed_speaker: Vec::new(),
         memory_id: mid(50),
         request_id: brain_core::RequestId(uuid::Uuid::from_bytes([0x7A; 16])),
         space_id: record_space(),

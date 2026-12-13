@@ -18,7 +18,7 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::{
     EvidenceRefWire, Frame, RecallRequest, RecallResponseFrame, RecallScopeWire, RequestBody,
     ResponseBody, RetrieverNameWire, StatementCreateRequest, StatementKindWire,
-    StatementObjectWire, StatementRetractRequest, StatementValueWire,
+    StatementListRequest, StatementObjectWire, StatementRetractRequest, StatementValueWire,
 };
 use brain_server::config;
 use tempfile::TempDir;
@@ -33,8 +33,8 @@ mod support_derived;
 mod support_harness;
 
 use support_derived::{
-    active_records, memory_bytes, open_copy, read_one_frame, wait_hint_cleared, Client, Space,
-    Subscription, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL,
+    active_records, memory_bytes, namespace_paths, open_copy, read_one_frame, wait_hint_cleared,
+    Client, Space, Subscription, FLAG_EOS, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{start_with_statement_vectors, KeywordDispatcher, Server};
 
@@ -44,6 +44,7 @@ const ENTITY: &str = "A. Johnson";
 const MODEL: [u8; 16] = [0xE3; 16];
 const VALUE: &str = "relic";
 const CUE: &str = "artifact";
+const CLAIM_EVIDENCE: &str = "A. Johnson kept a notebook for B. Smith.";
 const MEMORY: &str = "A. Johnson met B. Smith on 2024-03-01.";
 const ALLOWANCE: u64 = 7;
 
@@ -121,8 +122,9 @@ impl Fixture {
         let (server, mut client) = self.boot().await;
         client.create_space(SPACE, SUBJECT).await;
         let mut events = Subscription::open(&server, SPACE).await;
-        let evidence = client.encode(SPACE, SUBJECT, MEMORY).await.memory_id;
-        events.wait_for_extraction(&[evidence]).await;
+        let encoded = client.encode(SPACE, SUBJECT, CLAIM_EVIDENCE).await;
+        events.wait_for_settlement(encoded.lsn).await;
+        let evidence = encoded.memory_id;
         let (entity, _) = client.extracted_entity(SPACE, ENTITY).await;
         wait_hint_cleared(
             self.data.path(),
@@ -133,6 +135,32 @@ impl Fixture {
         )
         .await;
         (server, client, entity, evidence)
+    }
+
+    async fn create_claims(
+        &self,
+        client: &mut Client,
+        entity: [u8; 16],
+        evidence: u128,
+        values: impl IntoIterator<Item = impl AsRef<str>>,
+    ) {
+        let mut values = values.into_iter();
+        let first = values.next().expect("claim batch is nonempty");
+        let before = self.dispatcher.calls_matching(|_| true);
+        self.dispatcher.hold_matching(|_| true);
+        create(client, claim(entity, evidence, first.as_ref())).await;
+        // The embedding call starts after the worker releases the space writer.
+        tokio::time::timeout(POLL_DEADLINE, async {
+            while self.dispatcher.calls_matching(|_| true) == before {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("statement vector worker entered the held embedding call");
+        for value in values {
+            create(client, claim(entity, evidence, value.as_ref())).await;
+        }
+        self.dispatcher.release();
     }
 
     async fn wait_for_vectors(&self, expected: usize) {
@@ -315,8 +343,9 @@ async fn semantic_statement_recall_reuses_the_cue_embedding() {
     let _harness = HARNESS.lock().await;
     let fixture = Fixture::new(256);
     let (server, mut client, entity, evidence) = fixture.create_space().await;
-    create(&mut client, claim(entity, evidence, VALUE)).await;
-    create(&mut client, claim(entity, evidence, "jasper")).await;
+    fixture
+        .create_claims(&mut client, entity, evidence, [VALUE, "jasper"])
+        .await;
     fixture.wait_for_vectors(2).await;
 
     let embedded = fixture.dispatcher.embedded();
@@ -332,7 +361,7 @@ async fn semantic_statement_recall_reuses_the_cue_embedding() {
         fixture.dispatcher.vector_of(CUE)
     );
     assert_ne!(
-        fixture.dispatcher.vector_of(MEMORY),
+        fixture.dispatcher.vector_of(CLAIM_EVIDENCE),
         fixture.dispatcher.vector_of(CUE)
     );
     let warm = wait_for_vector_lane(&mut client, CUE, 2).await;
@@ -391,8 +420,9 @@ async fn statement_vector_lane_survives_concurrent_statement_writes() {
     let fixture = Fixture::new(256);
     let (server, mut reader, entity, evidence) = fixture.create_space().await;
     let mut writer = Client::connect(&server, &[SPACE.namespace]).await;
-    create(&mut writer, claim(entity, evidence, VALUE)).await;
-    create(&mut writer, claim(entity, evidence, "baseline")).await;
+    fixture
+        .create_claims(&mut writer, entity, evidence, [VALUE, "baseline"])
+        .await;
     fixture.wait_for_vectors(2).await;
     assert!(cites(
         &wait_for_vector_lane(&mut reader, CUE, 2).await,
@@ -464,14 +494,20 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
         .slot_store()
         .statement_vector_rows(width);
     let count = cap.get() + 1;
-    for index in 0..count {
-        create(
-            &mut client,
-            claim(entity, evidence, &format!("relic item {index}")),
-        )
-        .await;
+    // Drain fixture writes in batches before testing the final resident row count.
+    const SEED_BATCH: usize = 64;
+    for start in (0..count).step_by(SEED_BATCH) {
+        let end = (start + SEED_BATCH).min(count);
+        fixture
+            .create_claims(
+                &mut client,
+                entity,
+                evidence,
+                (start..end).map(|index| format!("relic item {index}")),
+            )
+            .await;
+        fixture.wait_for_vectors(end).await;
     }
-    fixture.wait_for_vectors(count).await;
 
     let set = ResidentStatementVectors::cold();
     let width = StatementVectorWidth::new(width).expect("valid width");
@@ -491,7 +527,7 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
 
     let lexical_cue = "smith";
     assert_ne!(
-        fixture.dispatcher.vector_of(MEMORY),
+        fixture.dispatcher.vector_of(CLAIM_EVIDENCE),
         fixture.dispatcher.vector_of(lexical_cue)
     );
     let first = recall(&mut client, lexical_cue, "").await;
@@ -539,13 +575,14 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
     let _harness = HARNESS.lock().await;
     let fixture = Fixture::new(256);
     let (server, mut client, entity, evidence) = fixture.create_space().await;
-    for index in 0..ALLOWANCE {
-        create(
+    fixture
+        .create_claims(
             &mut client,
-            claim(entity, evidence, &format!("relic item {index}")),
+            entity,
+            evidence,
+            (0..ALLOWANCE).map(|index| format!("relic item {index}")),
         )
         .await;
-    }
     fixture.wait_for_vectors(ALLOWANCE as usize).await;
     drop(client);
     server.stop().await;
@@ -557,7 +594,345 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
     assert_eq!(statement_limits(&warm), [4, 3]);
     let with_subject = recall(&mut client, VALUE, ENTITY).await;
     assert_eq!(statement_limits(&with_subject), [3, 2, 2]);
+    let trace = with_subject.trace.as_ref().expect("requested trace");
+    for lane in trace
+        .retrievers
+        .iter()
+        .filter(|lane| lane.name == RetrieverNameWire::Statement)
+    {
+        assert_eq!(lane.candidate_count, 1);
+        assert_eq!(lane.candidates.len(), 1);
+        assert_eq!(lane.candidates[0].item_id, evidence);
+    }
+    let fusion = trace.fusion.as_ref().expect("fusion trace");
+    let source = fusion
+        .items
+        .iter()
+        .find(|item| item.memory_id == evidence)
+        .expect("claim source in fusion");
+    assert_eq!(
+        source
+            .lane_scores
+            .iter()
+            .filter(|(name, _)| *name == RetrieverNameWire::Statement)
+            .count(),
+        1
+    );
 
+    drop(client);
+    server.stop().await;
+}
+
+const EVENT_CUE: &str = "1709251200000000000";
+
+async fn boot_lexical(data: &std::path::Path) -> (Server, Client) {
+    support_harness::install_multi_namespace_bounds();
+    let dispatcher = KeywordDispatcher::new(&[(MEMORY, 1), (EVENT_CUE, 2)], MODEL);
+    let server = support_harness::start_with_real_keystore_with_dispatcher(data, dispatcher).await;
+    let client = Client::connect(&server, &[SPACE.namespace]).await;
+    (server, client)
+}
+
+async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
+    client.create_space(SPACE, SUBJECT).await;
+    let memory = client.encode(SPACE, SUBJECT, MEMORY).await.memory_id;
+    let evidence = EvidenceRefWire::Inline(vec![memory_bytes(memory)]);
+    let request = StatementListRequest {
+        subject: [0; 16],
+        predicate: String::new(),
+        kind: 0,
+        min_confidence: 0.0,
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        only_current: false,
+        include_tombstoned: false,
+        limit: 10,
+        cursor: Vec::new(),
+        act_as: SPACE.act_as(SUBJECT),
+    };
+    let event = tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let (_, response) = client
+                .call(RequestBody::StatementList(request.clone()))
+                .await;
+            let ResponseBody::StatementList(list) = response else {
+                panic!("STATEMENT_LIST failed: {response:?}");
+            };
+            if let Some(event) = list.items.iter().find(|row| {
+                row.event_at_unix_nanos.to_string() == EVENT_CUE && row.evidence == evidence
+            }) {
+                return event.statement_id;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("deterministic temporal extraction produces the dated Event");
+    (memory, event)
+}
+
+fn promoted(answer: &RecallResponseFrame, memory: u128, statement: [u8; 16]) -> bool {
+    answer
+        .trace
+        .as_ref()
+        .expect("requested trace")
+        .assembly
+        .statement_sourced
+        .iter()
+        .any(|source| source.memory_id == memory && source.statement_id == statement)
+}
+
+async fn wait_for_lexical_promotion(client: &mut Client, memory: u128, statement: [u8; 16]) {
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let answer = recall(client, EVENT_CUE, "").await;
+            if promoted(&answer, memory, statement) {
+                assert_eq!(
+                    statement_limits(&answer).len(),
+                    1,
+                    "only the lexical statement lane"
+                );
+                assert!(answer.memories.iter().any(|hit| {
+                    hit.memory_id == memory
+                        && hit
+                            .contributing_retrievers
+                            .contains(&RetrieverNameWire::Statement)
+                }));
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the memory-anchored Event promotes its source through lexical recall");
+}
+
+#[tokio::test]
+async fn memory_anchored_lexical_recall_promotes_source() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated data");
+    let (server, mut client) = boot_lexical(data.path()).await;
+    let (memory, event) = extracted_event(&mut client).await;
+    wait_for_lexical_promotion(&mut client, memory, event).await;
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated data");
+    let (server, mut client) = boot_lexical(data.path()).await;
+    let (memory, event) = extracted_event(&mut client).await;
+    wait_for_lexical_promotion(&mut client, memory, event).await;
+    drop(client);
+    server.stop().await;
+
+    let index = namespace_paths(data.path(), SPACE.namespace, None)
+        .space(brain_core::SpaceId::from(SPACE.id()))
+        .statements_tantivy();
+    std::fs::remove_dir_all(&index).expect("discard the derived statement index");
+
+    let (server, mut client) = boot_lexical(data.path()).await;
+    wait_for_lexical_promotion(&mut client, memory, event).await;
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn memory_anchored_lexical_recall_excludes_withdrawn_event() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated data");
+    let (server, mut client) = boot_lexical(data.path()).await;
+    let (memory, event) = extracted_event(&mut client).await;
+    wait_for_lexical_promotion(&mut client, memory, event).await;
+
+    retract(&server, event).await;
+    let answer = recall(&mut client, EVENT_CUE, "").await;
+    assert!(!promoted(&answer, memory, event));
+    assert!(!answer.memories.iter().any(|hit| {
+        hit.memory_id == memory
+            && hit
+                .contributing_retrievers
+                .contains(&RetrieverNameWire::Statement)
+    }));
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn entity_anchored_lexical_recall_still_renders_the_claim() {
+    let _harness = HARNESS.lock().await;
+    let data = tempfile::tempdir().expect("isolated data");
+    let (server, mut client) = boot_lexical(data.path()).await;
+    let (memory, _) = extracted_event(&mut client).await;
+    let (entity, _) = client.extracted_entity(SPACE, ENTITY).await;
+    let statement = create(&mut client, claim(entity, memory, VALUE)).await;
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let answer = recall(&mut client, VALUE, "").await;
+            if promoted(&answer, memory, statement) {
+                assert!(cites(&answer, memory, VALUE));
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("entity claim promotes its source through lexical recall");
+    drop(client);
+    server.stop().await;
+}
+
+const CRASH_RECORDS: &str = "BRAIN_TEST_CRASH_RECORDS";
+const RECOVERY_CHILD: &str = "BRAIN_TEST_RECOVERY_CHILD";
+
+fn records_recovery_required(path: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    let mut header = [0; 10];
+    std::fs::File::open(path)
+        .expect("open records header")
+        .read_exact(&mut header)
+        .expect("read records header");
+    assert_eq!(&header[..9], b"redb\x1a\n\xa9\r\n");
+    header[9] & 2 != 0
+}
+
+#[test]
+#[ignore = "subprocess fixture for an unclean records close"]
+fn exit_with_dirty_statement_records() {
+    let path = std::env::var_os(CRASH_RECORDS).expect("records path from parent");
+    let db = redb::Database::builder()
+        .open(path)
+        .expect("open existing records for the crash fixture");
+    let write = db.begin_write().expect("begin a records transaction");
+    write
+        .open_table(redb::TableDefinition::<u64, u64>::new("crash_fixture"))
+        .expect("open crash fixture table")
+        .insert(1, 1)
+        .expect("write crash fixture row");
+    write.commit().expect("commit before exiting");
+    std::process::exit(0);
+}
+
+fn leave_records_dirty(path: &std::path::Path) {
+    let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "exit_with_dirty_statement_records", "--ignored"])
+        .env(CRASH_RECORDS, path)
+        .status()
+        .expect("run records crash fixture");
+    assert!(status.success(), "records crash fixture exited {status}");
+    assert!(records_recovery_required(path));
+    let mut builder = redb::Database::builder();
+    builder.set_repair_callback(|repair| repair.abort());
+    assert!(matches!(
+        builder.open_read_only(path),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+}
+
+#[tokio::test]
+async fn statement_records_repair_on_boot_and_reopen_cleanly() {
+    const TEST: &str = "statement_records_repair_on_boot_and_reopen_cleanly";
+    if std::env::var_os(RECOVERY_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", TEST, "--nocapture"])
+            .env(RECOVERY_CHILD, "1")
+            .output()
+            .expect("run isolated recovery and capture startup logs");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 test output");
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).expect("structured startup event"))
+            .collect();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| event["fields"]["message"] == "space records repaired")
+            .collect();
+        assert_eq!(warnings.len(), 1, "one repair event for the generation");
+        assert_eq!(warnings[0]["level"], "WARN");
+        assert_eq!(
+            warnings[0]["fields"]["space"],
+            brain_core::SpaceId::from(SPACE.id()).0.to_string()
+        );
+        let counts: Vec<_> = events
+            .iter()
+            .filter(|event| event["fields"]["message"] == "shard ready")
+            .map(|event| event["fields"]["space_records_repaired"].as_u64())
+            .collect();
+        assert_eq!(counts, [Some(0), Some(1), Some(0)]);
+        return;
+    }
+
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt().with_ansi(false).json().finish(),
+    )
+    .expect("capture structured startup events");
+    let data = tempfile::tempdir().expect("isolated data");
+    let (server, mut client) = boot_lexical(data.path()).await;
+    let (memory, statement) = extracted_event(&mut client).await;
+    wait_for_lexical_promotion(&mut client, memory, statement).await;
+    drop(client);
+    server.stop().await;
+    let (_, records) = active_records(data.path(), SPACE, None);
+    assert!(!records_recovery_required(&records));
+    leave_records_dirty(&records);
+
+    for _ in 0..2 {
+        let (server, mut client) = boot_lexical(data.path()).await;
+        wait_for_lexical_promotion(&mut client, memory, statement).await;
+        drop(client);
+        server.stop().await;
+        assert!(!records_recovery_required(&records));
+    }
+}
+
+#[tokio::test]
+async fn irreparable_statement_records_leave_sibling_space_serving() {
+    let _harness = HARNESS.lock().await;
+    let sibling = Space::new(SPACE.namespace, "healthy");
+    let data = tempfile::tempdir().expect("isolated data");
+    let (server, mut client) = boot_lexical(data.path()).await;
+    client.create_space(SPACE, SUBJECT).await;
+    client.create_space(sibling, SUBJECT).await;
+    drop(client);
+    server.stop().await;
+
+    let (_, records) = active_records(data.path(), SPACE, None);
+    leave_records_dirty(&records);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&records)
+        .expect("open fixture records for truncation")
+        .set_len(10)
+        .expect("truncate the dirty generation beyond repair");
+
+    let (server, mut client) = boot_lexical(data.path()).await;
+    let (_, response) = client
+        .call(RequestBody::Encode(brain_protocol::EncodeRequest {
+            speaker: None,
+            text: MEMORY.into(),
+            session_id: 0,
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: SPACE.act_as(SUBJECT),
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        }))
+        .await;
+    assert!(
+        matches!(&response, ResponseBody::Error(error)
+            if error.code == brain_protocol::ErrorCodeWire::Internal),
+        "{response:?}"
+    );
+    client.encode(sibling, SUBJECT, MEMORY).await;
     drop(client);
     server.stop().await;
 }

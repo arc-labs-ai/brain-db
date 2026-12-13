@@ -1825,8 +1825,9 @@ fn invoke_lexical(
     }
     let query = LexicalQuery {
         terms,
-        phrase_clauses: Vec::new(),
+        speaker_cue: Some(text.clone()),
         filters,
+        ..LexicalQuery::default()
     };
 
     let config = LexicalRetrieverConfig {
@@ -1870,8 +1871,8 @@ fn invoke_lexical(
         let stmt_spaces = lexical_spaces(stmt_spaces, ctx)?;
         let stmt_query = LexicalQuery {
             terms: query.terms.clone(),
-            phrase_clauses: Vec::new(),
             filters: stmt_filters,
+            ..LexicalQuery::default()
         };
         let stmt_hits = handle
             .retrieve(

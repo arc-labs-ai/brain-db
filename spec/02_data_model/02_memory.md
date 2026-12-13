@@ -56,6 +56,8 @@ The fields are detailed in subsequent sections of this spec. This file describes
 
 **`created_at` vs `occurred_at`.** `created_at` is the *write time* — when the server durably committed the memory — and is always stamped. `occurred_at` is the optional *event time* — when the memory's content actually happened in the world — supplied by the client on `ENCODE` (`occurred_at_unix_nanos`). They are distinct axes: a memory written today about an event in 2020 has `created_at ≈ now` and `occurred_at ≈ 2020`. `occurred_at` is `None` when the client doesn't supply one; it is stored verbatim, carried durably through the WAL (survives recovery), and echoed back on `RECALL`. It lets time-aware clients keep the real timeline instead of cramming dates into the text. `ENCODE_VECTOR_DIRECT` carries no event-time field — those writes default the timeline to write time.
 
+**Speaker.** ENCODE can supply the turn's author. The normalized name is sealed under the memory's payload key and carried in the WAL and memory row. RECALL returns it on hits and exchange members, using null for an absent author.
+
 ## 3. Storage size
 
 A typical memory's storage footprint:

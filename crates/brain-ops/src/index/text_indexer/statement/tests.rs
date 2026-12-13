@@ -527,6 +527,7 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, n as u64 + 1, 0),
                     text: "ordinary prose".into(),
+                    speaker: None,
                     questions: Vec::new(),
                     space: SpaceId::from([0x10 + n as u8; 16]),
                     kind: MemoryKind::Episodic,

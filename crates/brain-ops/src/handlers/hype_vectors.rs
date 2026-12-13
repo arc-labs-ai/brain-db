@@ -1,6 +1,7 @@
 //! Slot reclaim and namespace purge remove persisted HyPE question vectors.
 //! HyPE cleanup admission serializes these jobs with restore.
 
+#[cfg(panic = "unwind")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 

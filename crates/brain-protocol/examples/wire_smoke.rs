@@ -67,6 +67,7 @@ fn main() {
     // ---- ENCODE (client stream ids MUST be odd) ----
     let text = "the devcontainer wire smoke memory: the evening sky turned teal";
     let encode = EncodeRequest {
+        speaker: None,
         text: text.into(),
         session_id: 1,
         txn_id: None,

@@ -152,6 +152,7 @@ fn space_name(index: usize) -> String {
 
 fn encode_request(space: &str, text: String) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
+        speaker: None,
         text,
         session_id: 0,
         txn_id: None,

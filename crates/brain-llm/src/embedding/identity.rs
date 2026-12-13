@@ -316,7 +316,7 @@ impl SpaceAgreement {
 /// Accumulated in f64. Over 384 lanes an f32 accumulation costs up to
 /// 1.19e-7 of cosine on a row compared with itself, which is a fifth of the
 /// 6.17e-7 the bf16 case itself spends; f64 costs 2.22e-16.
-fn row_cosine(a: &[f32], b: &[f32]) -> f64 {
+pub fn row_cosine(a: &[f32], b: &[f32]) -> f64 {
     let (dot, norm_a, norm_b) = a
         .iter()
         .zip(b)
