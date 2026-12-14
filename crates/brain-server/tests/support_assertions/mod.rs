@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use brain_core::nodes::assertion::{FactType, Modality, Polarity};
 use brain_core::nodes::source_context::SourceContext;
@@ -10,7 +11,7 @@ use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
 use brain_protocol::ops::assertion_read::AssertionInspectView;
 use brain_protocol::ops::memory::{
-    EncodeRequest, ForgetRequest, MemoryInspectRequest, MemoryInspectResponse,
+    EncodeRequest, EncodeResponse, ForgetRequest, MemoryInspectRequest, MemoryInspectResponse,
 };
 use brain_protocol::ops::relation::{RelationListFromRequest, RelationView};
 use brain_protocol::schema::SchemaItem;
@@ -41,9 +42,13 @@ pub struct Script {
 
 impl Script {
     pub async fn new() -> Self {
+        Self::with_compose_delay(Duration::ZERO).await
+    }
+
+    pub async fn with_compose_delay(delay: Duration) -> Self {
         let completions = Arc::new(Mutex::new(HashMap::<String, Completion>::new()));
         let replies = Arc::clone(&completions);
-        let provider = Provider::scripted(move |request| {
+        let provider = Provider::scripted_with_delay(delay, move |request| {
             let prompt: Value = request["messages"]
                 .as_array()?
                 .iter()
@@ -268,6 +273,14 @@ pub fn literal(text: &str, surface: &str) -> Value {
 }
 
 pub async fn encode(client: &mut Client, text: &str, context: Option<SourceContext>) -> MemoryId {
+    MemoryId::from_raw(encode_ack(client, text, context).await.memory_id)
+}
+
+pub async fn encode_ack(
+    client: &mut Client,
+    text: &str,
+    context: Option<SourceContext>,
+) -> EncodeResponse {
     let (_, result) = client
         .call(RequestBody::Encode(EncodeRequest {
             text: text.into(),
@@ -283,7 +296,7 @@ pub async fn encode(client: &mut Client, text: &str, context: Option<SourceConte
         panic!("ENCODE {text:?}: {result:?}");
     };
     assert!(!response.was_deduplicated);
-    MemoryId::from_raw(response.memory_id)
+    response
 }
 
 pub async fn inspect_in(client: &mut Client, space: Space, memory: MemoryId) -> ResponseBody {

@@ -148,8 +148,7 @@ type MetadataStore = brain_planner::SharedMetadataDb;
 
 /// Worker-specific knobs that don't fit `WorkerConfig`. Defaults
 /// match the plan's "200ms–2s per memory with LLM, 6ms without"
-/// latency budget — 32 memories per cycle absorbs an LLM-on burst
-/// inside the 5s `max_runtime`.
+/// latency budget. The cycle admits work within `max_runtime`.
 #[derive(Clone, Copy, Debug)]
 pub struct ExtractorKnobs {
     /// Hard cap on memories drained per cycle. Lower than AutoEdge's
@@ -308,6 +307,7 @@ pub struct ExtractorWorker {
     space_derivation: Option<Rc<dyn SpaceDerivationPort>>,
     space_detector: Option<Rc<dyn DetectPort>>,
     space_composer: Option<Rc<dyn ComposePort>>,
+    space_stage_timeouts: SpaceStageTimeouts,
     /// When each space whose write queue was full may be reached again.
     space_backoff: Mutex<SpaceBackoff>,
     /// The exact-space entity-vector phase. `None` leaves exact-space entity
@@ -593,6 +593,7 @@ impl ExtractorWorker {
             space_derivation: None,
             space_detector: None,
             space_composer: None,
+            space_stage_timeouts: SpaceStageTimeouts::DEFAULT,
             space_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
@@ -603,8 +604,8 @@ impl ExtractorWorker {
         self
     }
 
-    /// Wire the exact-space owner. Each cycle shares its budget and deadline
-    /// between the namespace sweep and the exact-space phase.
+    /// Wire the exact-space owner. The namespace sweep and exact-space phase
+    /// share the cycle's admission budget.
     #[must_use]
     pub fn with_space_derivation(mut self, port: Rc<dyn SpaceDerivationPort>) -> Self {
         self.space_derivation = Some(port);
@@ -1429,7 +1430,7 @@ async fn drain_space(
                 SpaceVerdict::Settle(member) => settles.push((input, *member)),
             }
         }
-        commit_space_batch(worker, ctx, port, target, settles, deadline, now, report)
+        commit_space_batch(worker, ctx, port, target, settles, now, report)
             .await
             .map_err(|error| SpaceDrainFailure { used, error })?;
     }
@@ -1438,18 +1439,30 @@ async fn drain_space(
 
 const MAX_DETECT_GROUP_WINDOWS: usize = 4096;
 
+#[derive(Clone, Copy)]
+struct SpaceStageTimeouts {
+    detect: Duration,
+    compose: Duration,
+}
+
+impl SpaceStageTimeouts {
+    const DEFAULT: Self = Self {
+        detect: Duration::from_secs(60),
+        compose: Duration::from_secs(30),
+    };
+}
+
 async fn derive_space_chunk(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     target: SpaceDerivationTarget,
     chunk: &[&SpaceDerivationInput],
-    deadline: CycleDeadline,
+    launch_deadline: CycleDeadline,
     now: &impl Fn() -> u64,
 ) -> Vec<SpaceVerdict> {
     let mut verdicts = Vec::with_capacity(chunk.len());
-    let deadline = Instant::now() + deadline.remaining();
     for input in chunk {
-        if ctx.is_shutdown() || Instant::now() >= deadline {
+        if ctx.is_shutdown() || launch_deadline.expired() {
             break;
         }
         let composer = worker
@@ -1465,12 +1478,8 @@ async fn derive_space_chunk(
                 input,
                 worker.space_detector.as_deref(),
                 composer,
-                deadline,
+                worker.space_stage_timeouts,
             ))
-            .or(async {
-                sleep(deadline.saturating_duration_since(Instant::now())).await;
-                None
-            })
             .await;
         let Some(stage_result) = stage_result else {
             break;
@@ -1517,30 +1526,36 @@ async fn derive_space_attempt(
     input: &SpaceDerivationInput,
     detector: Option<&dyn DetectPort>,
     composer: Option<&dyn ComposePort>,
-    deadline: Instant,
+    timeouts: SpaceStageTimeouts,
 ) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
     let attempt = input.attempt().expect("derivation input is active");
     let schema = attempt.schema();
     let detector = detector.ok_or(SpaceStageFailure::Detect(DetectFailure::Provider))?;
+    let detect_deadline = Instant::now() + timeouts.detect;
     let findings = detector
         .detect(DetectInput {
             memory_id: input.memory_id(),
             text: input.text(),
             schema,
-            deadline,
+            deadline: detect_deadline,
             limits: DetectLimits {
                 max_group_windows: MAX_DETECT_GROUP_WINDOWS,
                 max_findings: MAX_DETECTED_SPANS,
             },
         })
+        .or(async {
+            sleep(detect_deadline.saturating_duration_since(Instant::now())).await;
+            Err(DetectFailure::Deadline)
+        })
         .await
         .map_err(SpaceStageFailure::Detect)?;
+    let compose_deadline = Instant::now() + timeouts.compose;
     let composed = match ComposeInput::new(
         input.text(),
         attempt.source_context(),
         &findings,
         schema,
-        deadline,
+        compose_deadline,
         ComposeStageLimits {
             max_document_bytes: brain_protocol::MAX_PAYLOAD_BYTES,
             candidates: ComposeLimits {
@@ -1549,11 +1564,18 @@ async fn derive_space_attempt(
             },
         },
     ) {
-        Ok(compose_input) if Instant::now() < deadline => match composer {
-            Some(composer) => composer.compose(compose_input).await,
+        Ok(compose_input) => match composer {
+            Some(composer) => {
+                composer
+                    .compose(compose_input)
+                    .or(async {
+                        sleep(compose_deadline.saturating_duration_since(Instant::now())).await;
+                        Err(ComposeFailure::Deadline)
+                    })
+                    .await
+            }
             None => Err(ComposeFailure::Provider),
         },
-        Ok(_) => Err(ComposeFailure::Deadline),
         Err(failure) => Err(failure),
     };
     match composed {
@@ -1571,8 +1593,7 @@ impl SpaceStageFailure {
     fn is_deferred(&self) -> bool {
         matches!(
             self,
-            Self::Detect(DetectFailure::Deferred | DetectFailure::Deadline)
-                | Self::Compose(_, ComposeFailure::Deferred | ComposeFailure::Deadline)
+            Self::Detect(DetectFailure::Deferred) | Self::Compose(_, ComposeFailure::Deferred)
         )
     }
 
@@ -1653,20 +1674,19 @@ async fn commit_stale_batch(
     Ok(())
 }
 
+/// Settle completed attempts even after the cycle stops admitting new work.
 /// The owner answers a prefix of a batch. Stale and unanswered attempts stay queued.
-#[allow(clippy::too_many_arguments)]
 async fn commit_space_batch(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
     mut round: Vec<SpaceSettle<'_>>,
-    deadline: CycleDeadline,
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
 ) -> Result<(), SpaceDerivationPortError> {
     while !round.is_empty() {
-        if ctx.is_shutdown() || deadline.expired() {
+        if ctx.is_shutdown() {
             report.deferred += round.len();
             break;
         }
@@ -14151,8 +14171,9 @@ define kind audit_entry {
         use brain_metadata::{DerivedCounts, SubjectId, MAX_DERIVATIONS_PER_RECORD};
 
         use super::super::{
-            failed_attempt, failed_attempt_reason, now_unix_nanos, run_space_phase, CycleDeadline,
-            ExtractorWorker, SpacePhaseReport, SpaceStageFailure,
+            derive_space_attempt, failed_attempt, failed_attempt_reason, now_unix_nanos,
+            run_space_phase, CycleDeadline, ExtractorWorker, SpacePhaseReport, SpaceStageFailure,
+            SpaceStageTimeouts,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
@@ -14625,8 +14646,10 @@ define kind audit_entry {
         }
 
         #[test]
-        fn classifier_deadline_leaves_memory_queued_without_extraction() {
+        fn classifier_deadline_uses_the_attempt_retry_budget() {
             let mut env = setup(None);
+            env.worker.space_stage_timeouts.detect = Duration::from_millis(200);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 2;
             let model = Arc::new(RecordingDetectorModel {
                 wait_for_deadline: true,
                 ..Default::default()
@@ -14634,28 +14657,67 @@ define kind audit_entry {
             let offload = record_classifier(&mut env, model.clone());
             let memory = input(1).memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
-            let mut events = env.ctx.ops.events.receiver();
             glommio::LocalExecutor::default().run(async {
-                let outcome = run_space_phase(
-                    &env.worker,
-                    &env.ctx,
-                    port.as_ref(),
-                    8,
-                    8,
-                    CycleDeadline::new(Instant::now(), Duration::from_millis(200)),
-                    now_unix_nanos,
-                )
-                .await;
-                assert_eq!(outcome.settled, 0);
+                let first = run_phase(&env, &port, 8, 8, || 0).await;
+                assert_eq!(
+                    (first.settled, first.deferred, first.backing_off),
+                    (0, 0, 1)
+                );
+                assert_eq!(port.queued(target()), vec![memory]);
+                assert!(port.commits().is_empty());
+                offload.drain().await;
+
+                let offload = record_classifier(&mut env, model.clone());
+                let due = retry_due(&env, memory);
+                let exhausted = run_phase(&env, &port, 8, 8, || due).await;
+                assert_eq!((exhausted.settled, exhausted.abandoned), (1, 1));
                 offload.drain().await;
             });
-            assert_eq!(model.requests.lock().as_slice(), &[(memory, 1)]);
-            assert_eq!(port.queued(target()), vec![memory]);
-            assert!(port.commits().is_empty());
+            assert_eq!(
+                model.requests.lock().as_slice(),
+                &[(memory, 1), (memory, 1)]
+            );
+            assert!(port.queued(target()).is_empty());
+            assert_eq!(
+                port.commits(),
+                vec![(memory, Some("assertion detection failed".into()), 0)]
+            );
             assert_eq!(env.runs.load(Ordering::SeqCst), 0);
-            assert!(std::iter::from_fn(|| events.try_recv().ok())
-                .all(|event| event.memory_id != memory
-                    || event.stage_kind != Some(super::StageKind::Extractor)));
+        }
+
+        #[test]
+        fn composition_deadline_keeps_completed_detection() {
+            struct PendingComposer;
+
+            impl ComposePort for PendingComposer {
+                fn compose<'a>(
+                    &'a self,
+                    _input: ComposeInput<'a>,
+                ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+                {
+                    Box::pin(std::future::pending())
+                }
+            }
+
+            let input = input(1);
+            let detector = ScriptedDetector {
+                runs: Cell::new(0),
+                fail_first: 0,
+            };
+            let timeouts = SpaceStageTimeouts {
+                compose: Duration::from_millis(20),
+                ..SpaceStageTimeouts::DEFAULT
+            };
+            let result = glommio::LocalExecutor::default().run(derive_space_attempt(
+                &input,
+                Some(&detector),
+                Some(&PendingComposer),
+                timeouts,
+            ));
+            let Err(SpaceStageFailure::Compose(findings, ComposeFailure::Deadline)) = result else {
+                panic!("composition should expire after detection completes");
+            };
+            assert_eq!(findings.as_slice().len(), 2);
         }
 
         struct ScriptedDetector {

@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -32,6 +33,13 @@ impl Provider {
     }
 
     pub async fn scripted(script: impl Fn(&Value) -> Option<Value> + Send + 'static) -> Self {
+        Self::scripted_with_delay(Duration::ZERO, script).await
+    }
+
+    pub async fn scripted_with_delay(
+        delay: Duration,
+        script: impl Fn(&Value) -> Option<Value> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fixture provider");
@@ -50,6 +58,9 @@ impl Provider {
                 requests.fetch_add(1, Ordering::Relaxed);
                 let content = if let Some(content) = script(&request) {
                     counted_turn.fetch_add(1, Ordering::Relaxed);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     content
                 } else {
                     json!({"version": 1, "records": [], "entities": [], "statements": [], "relations": [], "questions": []})

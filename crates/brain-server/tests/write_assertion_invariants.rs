@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+use std::time::Duration;
+
 use brain_core::nodes::assertion::{FactType, Predicate, SlotCitation, SlotRole, SlotValue};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
@@ -12,6 +14,7 @@ use brain_core::time::{
     SourceTime, Span, TimeAnchor, TimeInterval, TimePoint, TimePrecision, TimeUnit,
     UnknownTimeReason,
 };
+use brain_core::MemoryId;
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, ComposeReceiptView, DetectReceiptView,
 };
@@ -25,8 +28,8 @@ mod support_derived;
 mod support_harness;
 
 use support_assertions::{
-    assert_hidden, assertions, candidate, citation, declared_candidate, encode, finding, inspect,
-    literal, quote, relations_from, settled, wait_for_inspect, Script, SPACE,
+    assert_hidden, assertions, candidate, citation, declared_candidate, encode, encode_ack,
+    finding, inspect, literal, quote, relations_from, settled, wait_for_inspect, Script, SPACE,
 };
 use support_derived::Space;
 
@@ -134,6 +137,23 @@ fn d29_detections() -> [(&'static str, &'static str); 4] {
         ("Tampa", "place"),
         ("yesterday", "time_expression"),
     ]
+}
+
+#[tokio::test]
+async fn fresh_space_encode_settles_when_composition_outlasts_the_cycle() {
+    let script = Script::with_compose_delay(Duration::from_secs(6)).await;
+    script.set(D29, &d29_detections(), |prompt| vec![movement(prompt)]);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+
+    let ack = encode_ack(&mut client, D29, Some(d29_source())).await;
+    events.wait_for_settlement(ack.lsn).await;
+    let inspected = inspect(&mut client, MemoryId::from_raw(ack.memory_id)).await;
+
+    assert_eq!(assertions(&inspected).assertions().len(), 1);
+    assert!(assertions(&inspected).receipt.is_some());
+    assert_eq!(script.calls(), 1);
+    server.stop().await;
 }
 
 #[tokio::test]
