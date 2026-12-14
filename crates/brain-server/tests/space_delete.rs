@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{Modality, Polarity, Recurrence};
 use brain_core::{SpaceId, SubjectId};
 use brain_metadata::api_keys::bits;
 use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
@@ -485,9 +485,12 @@ async fn contents(client: &mut Client, space: Space, seeded: &Seeded) -> Content
         (_, ResponseBody::RelationGet(got)) => got.relation,
         (opcode, body) => panic!("RELATION_GET in {space:?}: opcode={opcode:#06x} {body:?}"),
     };
+    let RelationView::Typed(row) = &relation else {
+        panic!("expected typed relation, got {relation:?}");
+    };
     assert_eq!(
-        (relation.polarity, relation.modality),
-        (Polarity::Affirmed, Modality::Actual)
+        (row.polarity, row.modality, row.recurrence),
+        (Polarity::Positive, Modality::Actual, Recurrence::Single)
     );
     let outgoing = match client
         .call(relation_list_from_request(space, seeded.alice))

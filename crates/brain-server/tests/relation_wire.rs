@@ -10,13 +10,14 @@
 
 #![cfg(target_os = "linux")]
 
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{Modality, Polarity, Recurrence};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
+use brain_protocol::ops::relation::TypedRelationView;
 use brain_protocol::shared::enums::ErrorCategoryWire;
 use brain_protocol::EvidenceRefWire;
 use brain_protocol::Frame;
@@ -256,11 +257,18 @@ async fn create_relation(
     }
 }
 
+fn typed_relation(row: RelationView) -> TypedRelationView {
+    match row {
+        RelationView::Typed(typed) => typed,
+        other => panic!("expected typed relation, got {other:?}"),
+    }
+}
+
 async fn get_relation(
     client: &mut TcpStream,
     stream_id: u32,
     relation_id: [u8; 16],
-) -> RelationView {
+) -> TypedRelationView {
     let (_, body) = round_trip(
         client,
         stream_id,
@@ -272,7 +280,7 @@ async fn get_relation(
     )
     .await;
     match body {
-        ResponseBody::RelationGet(r) => r.relation,
+        ResponseBody::RelationGet(r) => typed_relation(r.relation),
         other => panic!("expected RelationGetResp, got {other:?}"),
     }
 }
@@ -391,12 +399,13 @@ async fn create_asymmetric_round_trips_and_properties_are_refused() {
     )
     .await;
     let relation = get_relation(&mut client, 11, rel_id).await;
-    assert_eq!(relation.relation_id, rel_id);
-    assert_eq!(relation.relation_type, "brain:reports_to");
+    assert_eq!(relation.identity.relation_id, rel_id);
+    assert_eq!(relation.identity.relation_type, "brain:reports_to");
     assert_eq!(relation.from_entity, a);
     assert_eq!(relation.to_entity, b);
-    assert_eq!(relation.polarity, Polarity::Affirmed);
+    assert_eq!(relation.polarity, Polarity::Positive);
     assert_eq!(relation.modality, Modality::Actual);
+    assert_eq!(relation.recurrence, Recurrence::Single);
     assert_eq!(relation.version, 1);
     assert!(relation.properties_blob.is_empty());
     assert!(!relation.tombstoned);
@@ -545,7 +554,10 @@ async fn create_unknown_relation_type_returns_error() {
     )
     .await;
     assert_eq!(
-        get_relation(&mut client, 9, declared).await.relation_type,
+        get_relation(&mut client, 9, declared)
+            .await
+            .identity
+            .relation_type,
         "brain:related_to"
     );
     server.stop().await;
@@ -649,8 +661,9 @@ async fn create_many_to_one_auto_supersedes() {
     match body {
         ResponseBody::RelationListFrom(r) => {
             assert_eq!(r.items.len(), 1, "current_only sees one: {r:?}");
-            assert_eq!(r.items[0].to_entity, bob);
-            assert_eq!(r.items[0].version, 2, "version bumped via auto-supersede");
+            let item = typed_relation(r.items.into_iter().next().unwrap());
+            assert_eq!(item.to_entity, bob);
+            assert_eq!(item.version, 2, "version bumped via auto-supersede");
         }
         other => panic!("{other:?}"),
     }
@@ -749,7 +762,14 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
     let (_, body) = round_trip(&mut client, 17, list_from(a, true)).await;
     match body {
         ResponseBody::RelationListFrom(r) => {
-            let mut ids: Vec<_> = r.items.iter().map(|item| item.relation_id).collect();
+            let mut ids: Vec<_> = r
+                .items
+                .iter()
+                .map(|item| match item {
+                    RelationView::Typed(typed) => typed.identity.relation_id,
+                    other => panic!("expected typed relation, got {other:?}"),
+                })
+                .collect();
             ids.sort();
             let mut expected = vec![superseded_id, replacement_id];
             expected.sort();
@@ -836,8 +856,9 @@ async fn list_to_filters_by_type() {
     match body {
         ResponseBody::RelationListTo(r) => {
             assert_eq!(r.items.len(), 1, "{r:?}");
-            assert_eq!(r.items[0].from_entity, c);
-            assert!(r.items[0].properties_blob.is_empty());
+            let item = typed_relation(r.items.into_iter().next().unwrap());
+            assert_eq!(item.from_entity, c);
+            assert!(item.properties_blob.is_empty());
         }
         other => panic!("{other:?}"),
     }
@@ -870,8 +891,9 @@ async fn traverse_one_hop() {
             assert_eq!(r.paths[0].steps.len(), 1);
             let step = &r.paths[0].steps[0];
             assert_eq!(step.to, b);
-            assert_eq!(step.polarity, Polarity::Affirmed);
+            assert_eq!(step.polarity, Polarity::Positive);
             assert_eq!(step.modality, Modality::Actual);
+            assert_eq!(step.recurrence, Recurrence::Single);
         }
         other => panic!("{other:?}"),
     }

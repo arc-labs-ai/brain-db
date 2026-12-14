@@ -1616,7 +1616,7 @@ mod scope_tests {
                     salience: 0.5,
                     kind: MemoryKind::Episodic,
                     session_id: SessionId(8),
-                    created_at_unix_nanos: 1,
+                    ingested_at: 1,
                 },
             );
             snap.pending_links

@@ -90,9 +90,9 @@ async fn start(root: &Path, commit_ms: u64) -> (Server, Client) {
 async fn encode(
     client: &mut Client,
     text: &str,
-    speaker: &str,
+    creator: &str,
     session_id: u64,
-    said_at: u64,
+    created_at: u64,
     txn_id: Option<[u8; 16]>,
 ) -> EncodeResponse {
     match client
@@ -102,13 +102,13 @@ async fn encode(
                     SourceContextParts {
                         created_at: Some(
                             CreatedAt::new(
-                                TimePoint::Instant(i128::from(said_at)),
+                                TimePoint::Instant(i128::from(created_at)),
                                 TimePrecision::Nanos,
                                 None,
                             )
                             .unwrap(),
                         ),
-                        creator: Some(SourceIdentity::new(speaker.into()).unwrap()),
+                        creator: Some(SourceIdentity::new(creator.into()).unwrap()),
                         submitter: None,
                         audience: Vec::new(),
                         source: None,
@@ -621,7 +621,6 @@ async fn assert_committed_id_collision_refused(
                 fingerprint: row.embedding_model_fp,
                 request_id: [4; 16],
                 request_hash: [5; 32],
-                created_at_unix_nanos: row.ingested_at,
                 space_id: generation.address.space(),
                 subject: row.subject().map(|subject| {
                     brain_metadata::tables::memory::MemorySubject::new(subject).unwrap()
@@ -736,11 +735,9 @@ async fn exercise_settled_memory_lane(data: &Path) {
     let other_session = encode(&mut client, DISTANT, SPEAKER, SESSION + 1, 200, None).await;
     wait_for_space_settlement(&mut client, other_session.lsn).await;
     wait_for_memory_frontier(&mut client, &first).await;
-    assert_recall(
-        &recall(&mut client, None).await,
-        &[(first.memory_id, Tantivy)],
-        None,
-    );
+    let recalled = recall(&mut client, None).await;
+    assert_recall(&recalled, &[(first.memory_id, Tantivy)], None);
+    assert_eq!(recalled.memories[0].ingested_at, first.ingested_at);
     drop(client);
     server.stop().await;
 

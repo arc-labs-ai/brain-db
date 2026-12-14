@@ -638,7 +638,7 @@ fn cache_key_is_stable_for_identical_context() {
 
 #[test]
 fn cache_key_folds_anchor_date() {
-    // Identical utterances with different said-at dates have distinct cache keys.
+    // Identical utterances with different source creation dates have distinct cache keys.
     let client = Arc::new(ScriptedClient::new("claude-haiku-4-5", vec![]));
     let ext = build_extractor_prompt(client, None, "Extract. Anchor: {ANCHOR_DATE}\n{TEXT}");
     let reg = ExtractorRegistry::new();

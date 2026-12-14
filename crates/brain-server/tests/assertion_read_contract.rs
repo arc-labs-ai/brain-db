@@ -6,12 +6,12 @@ mod support_harness;
 
 use std::path::Path;
 
-use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows,
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
+use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::nodes::{
     AnchorRelation, Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
@@ -23,7 +23,7 @@ use brain_core::nodes::{
     EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
     EventSourceKey, EventTime as RecordEventTime, EventTimes, UnresolvedEventTimeReason,
 };
-use brain_core::time::{CivilDateTime, SourceTime, Span, TimePoint, TimePrecision};
+use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
 use brain_core::{
     EntityId, ExtractorId, MemoryId, PredicateId, Relation, RelationId, SessionId, SourceGroup,
     StatementId,
@@ -43,19 +43,18 @@ use brain_protocol::ops::memory::{
     MemoryListDirWire, MemoryListSortWire, MemoryListTimeAxisWire, RecallTraceAdmission,
     RecallTraceLane,
 };
+use brain_protocol::ops::relation::RelationIdentity;
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, EvidenceRefWire, GraphFetchRequest, MemoryInspectRequest,
-    MemoryListRequest, RelationGetRequest, RelationListFromRequest, RelationListToRequest,
-    RelationTraverseRequest, RelationView, RequestBody, ResponseBody, SchemaScope,
-    SchemaUploadRequest, SpaceStatusRequest, StatementCreateRequest, StatementKindWire,
-    StatementObjectWire, WaitMode,
+    EncodeRequest, EncodeResponse, EntityTypeListRequest, EvidenceRefWire, GraphFetchRequest,
+    MemoryInspectRequest, MemoryListRequest, RelationGetRequest, RelationListFromRequest,
+    RelationListToRequest, RelationTraverseRequest, RelationView, RequestBody, ResponseBody,
+    SchemaScope, SchemaUploadRequest, SpaceStatusRequest, StatementCreateRequest,
+    StatementKindWire, StatementObjectWire, WaitMode,
 };
 use brain_server::config;
 use brain_storage::wal::Lsn;
 use redb::ReadableTable;
-use support_derived::{
-    active_records, namespace_paths, Client, PERSON, POLL_DEADLINE, POLL_INTERVAL,
-};
+use support_derived::{active_records, namespace_paths, Client, POLL_DEADLINE, POLL_INTERVAL};
 use support_exchange::{exchange, hit, recall, request, SESSION, SPACE, SUBJECT};
 use support_harness::Server;
 
@@ -63,6 +62,7 @@ const DISPATCHES: &str = "tenant_exchange:dispatches";
 const COMMISSIONED: &str = "tenant_exchange:commissioned";
 const SCHEMA: &str = r#"
 namespace tenant_exchange
+define entity_type Person {}
 define relation_type dispatches {
     from: Person
     to: Person
@@ -87,7 +87,7 @@ async fn boot(path: &Path) -> (Server, Client) {
     support_exchange::boot(path).await
 }
 
-async fn install_schema(server: &Server, client: &mut Client) -> SchemaGenerationId {
+async fn install_schema(server: &Server, client: &mut Client) -> (SchemaGenerationId, u32) {
     client.create_space(SPACE, SUBJECT).await;
     let grant = bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD;
     let token = server.mint_with_may_act(
@@ -119,17 +119,34 @@ async fn install_schema(server: &Server, client: &mut Client) -> SchemaGeneratio
     let ResponseBody::SpaceStatus(status) = answer else {
         panic!("SPACE_STATUS failed: {answer:?}");
     };
-    status.schema_rederivation.schema_generation_id()
+    let (_, types) = client
+        .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            act_as: SPACE.act_as(SUBJECT),
+        }))
+        .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("ENTITY_TYPE_LIST failed: {types:?}");
+    };
+    let person_type = types
+        .items
+        .iter()
+        .find(|item| item.type_qname == "tenant_exchange:Person")
+        .expect("declared person type")
+        .entity_type_id;
+    (
+        status.schema_rederivation.schema_generation_id(),
+        person_type,
+    )
 }
 
-async fn encode(client: &mut Client, text: &str, said_at: Option<SourceTime>) -> EncodeResponse {
+async fn encode(client: &mut Client, text: &str, created_at: Option<&CreatedAt>) -> EncodeResponse {
     let (_, answer) = client
         .call(RequestBody::Encode(EncodeRequest {
             text: text.into(),
-            source_context: said_at.map(|time| {
+            source_context: created_at.map(|time| {
                 let context = SourceContext::new(
                     SourceContextParts {
-                        created_at: Some(created_at(time).validate().unwrap()),
+                        created_at: Some(time.clone()),
                         creator: None,
                         submitter: None,
                         audience: Vec::new(),
@@ -157,46 +174,51 @@ async fn encode(client: &mut Client, text: &str, said_at: Option<SourceTime>) ->
     encoded
 }
 
-fn created_at(time: SourceTime) -> CreatedAtView {
-    let time = match time {
-        SourceTime::Civil { dt, precision } => {
-            CreatedAt::new(TimePoint::Civil(dt), precision, None)
-        }
-        SourceTime::Instant {
-            nanos,
-            precision,
-            zone,
-        } => CreatedAt::new(TimePoint::Instant(nanos), precision, zone.map(Zone::Offset)),
-    }
-    .unwrap();
-    (&time).into()
-}
-
-const AFFIRMED_ACTUAL: (Polarity, Modality) = (Polarity::Affirmed, Modality::Actual);
-const AFFIRMED_HABITUAL: (Polarity, Modality) = (Polarity::Affirmed, Modality::Habitual);
-const QUALIFIED_DISPATCHES: [((Polarity, Modality), &str); 6] = [
+const POSITIVE_ACTUAL: RelationQualification = RelationQualification {
+    polarity: AssertionPolarity::Positive,
+    modality: AssertionModality::Actual,
+    recurrence: Recurrence::Single,
+};
+const QUALIFIED_DISPATCHES: [(RelationQualification, &str); 6] = [
     (
-        AFFIRMED_ACTUAL,
+        POSITIVE_ACTUAL,
         "Orchid dispatches a relay on this occasion.",
     ),
     (
-        AFFIRMED_HABITUAL,
+        RelationQualification {
+            recurrence: Recurrence::Recurring,
+            ..POSITIVE_ACTUAL
+        },
         "Orchid dispatches to Tower on every shift.",
     ),
     (
-        (Polarity::Denied, Modality::Actual),
+        RelationQualification {
+            polarity: AssertionPolarity::Negative,
+            ..POSITIVE_ACTUAL
+        },
         "Orchid did not dispatch to Station.",
     ),
     (
-        (Polarity::Denied, Modality::Scheduled),
+        RelationQualification {
+            polarity: AssertionPolarity::Negative,
+            modality: AssertionModality::Scheduled,
+            ..POSITIVE_ACTUAL
+        },
         "Orchid is scheduled to stop dispatching to Depot.",
     ),
     (
-        (Polarity::Affirmed, Modality::Permitted),
+        RelationQualification {
+            modality: AssertionModality::Permitted,
+            ..POSITIVE_ACTUAL
+        },
         "Orchid may dispatch to Kit on written notice.",
     ),
     (
-        (Polarity::Denied, Modality::Permitted),
+        RelationQualification {
+            polarity: AssertionPolarity::Negative,
+            modality: AssertionModality::Permitted,
+            ..POSITIVE_ACTUAL
+        },
         "Orchid may not dispatch to Kit during the first shift.",
     ),
 ];
@@ -205,7 +227,7 @@ struct QualifiedEdge {
     id: [u8; 16],
     source: u128,
     to: [u8; 16],
-    qualifiers: (Polarity, Modality),
+    qualifiers: RelationQualification,
 }
 
 fn fixture_records(path: &Path) -> (brain_storage::SpaceIdentity, MetadataDb) {
@@ -244,7 +266,7 @@ fn fixture_payload_keys(
 fn seed_relations(
     path: &Path,
     from: [u8; 16],
-    inputs: &[(u128, [u8; 16], (Polarity, Modality))],
+    inputs: &[(u128, [u8; 16], RelationQualification)],
 ) -> Vec<QualifiedEdge> {
     let (identity, db) = fixture_records(path);
     let txn = db.write_txn().expect("relation fixture transaction");
@@ -270,21 +292,18 @@ fn seed_relations(
             .value();
         let subject = row.subject().expect("fixture source subject");
         let keys = fixture_payload_keys(path, identity, Some(subject));
-        let relation = Relation {
-            polarity: qualifiers.0,
-            modality: qualifiers.1,
-            ..Relation::new_root(
-                RelationId::from_bytes(*uuid::Uuid::now_v7().as_bytes()),
-                relation_type.id,
-                EntityId::from_bytes(from),
-                EntityId::from_bytes(to),
-                0.9,
-                vec![memory],
-                ExtractorId::from(0),
-                row.ingested_at,
-                false,
-            )
-        };
+        let relation = Relation::new_root(
+            RelationId::from_bytes(*uuid::Uuid::now_v7().as_bytes()),
+            relation_type.id,
+            EntityId::from_bytes(from),
+            EntityId::from_bytes(to),
+            0.9,
+            vec![memory],
+            ExtractorId::from(0),
+            row.ingested_at,
+            false,
+        )
+        .with_assertion_qualification(qualifiers);
         let id = relation_create(
             &txn,
             scope,
@@ -310,19 +329,28 @@ fn seed_relations(
 }
 
 fn assert_relation(row: &RelationView, edge: &QualifiedEdge, from: [u8; 16]) {
-    assert_eq!(row.relation_id, edge.id);
-    assert_eq!(row.relation_type, DISPATCHES);
+    let RelationView::Typed(row) = row else {
+        panic!("expected typed relation, got {row:?}");
+    };
+    assert_eq!(row.identity.relation_id, edge.id);
+    assert_eq!(row.identity.relation_type, DISPATCHES);
     assert_eq!((row.from_entity, row.to_entity), (from, edge.to));
-    assert_eq!((row.polarity, row.modality), edge.qualifiers);
+    assert_eq!(row.polarity, edge.qualifiers.polarity);
+    assert_eq!(row.modality, edge.qualifiers.modality);
+    assert_eq!(row.recurrence, edge.qualifiers.recurrence);
 }
 
 #[tokio::test]
 async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
     let data = tempfile::tempdir().expect("isolated native storage");
     let (server, mut client) = boot(data.path()).await;
-    install_schema(&server, &mut client).await;
-    let from = client.create_entity(SPACE, SUBJECT, PERSON, "Orchid").await;
-    let shared = client.create_entity(SPACE, SUBJECT, PERSON, "Kit").await;
+    let (_, person_type) = install_schema(&server, &mut client).await;
+    let from = client
+        .create_entity(SPACE, SUBJECT, person_type, "Orchid")
+        .await;
+    let shared = client
+        .create_entity(SPACE, SUBJECT, person_type, "Kit")
+        .await;
     let mut inputs = Vec::new();
     for ((qualifiers, text), target) in QUALIFIED_DISPATCHES.into_iter().zip([
         Some("Relay"),
@@ -333,7 +361,11 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         None,
     ]) {
         let to = match target {
-            Some(name) => client.create_entity(SPACE, SUBJECT, PERSON, name).await,
+            Some(name) => {
+                client
+                    .create_entity(SPACE, SUBJECT, person_type, name)
+                    .await
+            }
             None => shared,
         };
         inputs.push((
@@ -393,7 +425,7 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         for edge in expected {
             let row = rows
                 .iter()
-                .find(|row| row.relation_id == edge.id)
+                .find(|row| matches!(row, RelationView::Typed(typed) if typed.identity.relation_id == edge.id))
                 .expect("qualified list row");
             assert_relation(row, edge, from);
         }
@@ -421,11 +453,16 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
                 && edge.from_id == from
                 && edge.label == DISPATCHES
         })
-        .map(|edge| (edge.to_id, edge.polarity, edge.modality))
+        .map(|edge| (edge.to_id, edge.polarity, edge.modality, edge.recurrence))
         .collect();
     assert_eq!(exported.len(), edges.len());
     for edge in &edges {
-        assert!(exported.contains(&(edge.to, Some(edge.qualifiers.0), Some(edge.qualifiers.1))));
+        assert!(exported.contains(&(
+            edge.to,
+            Some(edge.qualifiers.polarity),
+            Some(edge.qualifiers.modality),
+            Some(edge.qualifiers.recurrence),
+        )));
     }
 
     let (_, answer) = client
@@ -453,10 +490,12 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
     for edge in eligible {
         let step = steps
             .iter()
-            .find(|step| step.relation_id == edge.id)
+            .find(|step| matches!(&step.identity, RelationIdentity::Typed(typed) if typed.relation_id == edge.id))
             .expect("eligible traversal step");
         assert_eq!((step.from, step.to), (from, edge.to));
-        assert_eq!((step.polarity, step.modality), edge.qualifiers);
+        assert_eq!(step.polarity, edge.qualifiers.polarity);
+        assert_eq!(step.modality, edge.qualifiers.modality);
+        assert_eq!(step.recurrence, edge.qualifiers.recurrence);
     }
 
     let mut query = request("dispatches roster", 20);
@@ -496,35 +535,41 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
 }
 
 #[tokio::test]
-async fn civil_and_absent_said_at_survive_hit_exchange_and_list() {
+async fn civil_and_absent_created_at_survive_hit_exchange_and_list() {
     let data = tempfile::tempdir().expect("isolated native storage");
     let (server, mut client) = boot(data.path()).await;
     client.create_space(SPACE, SUBJECT).await;
-    let civil = SourceTime::Civil {
-        dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).expect("D29:6 clock"),
-        precision: TimePrecision::Minute,
-    };
+    let civil = CreatedAt::new(
+        TimePoint::Civil(CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap()),
+        TimePrecision::Minute,
+        None,
+    )
+    .unwrap();
     let first = encode(
         &mut client,
         "I took my turtles to the beach in Tampa yesterday!",
-        Some(civil),
+        Some(&civil),
     )
     .await
     .memory_id;
     let second = encode(&mut client, "The reply has no source clock.", None)
         .await
         .memory_id;
-    for (cue, source, said_at) in [
-        ("turtles Tampa", first, Some(civil)),
-        ("reply source clock", second, None),
+    let mut ingestion = Vec::new();
+    for (cue, source, created_at, member_index) in [
+        ("turtles Tampa", first, Some(&civil), 0),
+        ("reply source clock", second, None, 1),
     ] {
         let hits = recall(&mut client, request(cue, 5)).await;
         let row = hit(&hits, source);
-        assert_eq!(row.created_at, said_at.map(created_at));
+        assert_eq!(row.created_at, created_at.map(CreatedAtView::from));
         assert!(row.promoted_assertion.is_none());
         exchange(row, &[first, second]);
-        assert_eq!(row.exchange[0].created_at, Some(created_at(civil)));
+        assert_eq!(row.exchange[0].created_at, Some((&civil).into()));
         assert_eq!(row.exchange[1].created_at, None);
+        assert!(row.ingested_at > 0);
+        assert_eq!(row.exchange[member_index].ingested_at, row.ingested_at);
+        ingestion.push(row.ingested_at);
         assert!(row
             .exchange
             .iter()
@@ -554,9 +599,12 @@ async fn civil_and_absent_said_at_survive_hit_exchange_and_list() {
     assert_eq!(
         list.items
             .iter()
-            .map(|item| (item.memory_id, item.created_at.clone()))
+            .map(|item| (item.memory_id, item.created_at.clone(), item.ingested_at))
             .collect::<Vec<_>>(),
-        [(first, Some(created_at(civil))), (second, None)]
+        [
+            (first, Some((&civil).into()), ingestion[0]),
+            (second, None, ingestion[1])
+        ]
     );
     drop(client);
     server.stop().await;
@@ -682,7 +730,7 @@ fn seed_event_assertions(
             Assertion::new(
                 AssertionParts {
                     id: ordinal,
-                    text: EVENT_TURN.into(),
+                    text: format!("Áda commissioned {name}.").into(),
                     span: evidence,
                     predicate: Some(
                         AssertionPredicate::new(
@@ -832,6 +880,11 @@ fn packed_time_keeps_open_bounds_and_civil_precision() {
             AssertionTimeBound::Known(instant),
             AnchorRelation::Until,
         ),
+        (
+            AssertionTimeBound::Unresolved,
+            AssertionTimeBound::Unknown,
+            AnchorRelation::After,
+        ),
     ] {
         let time = AssertionTime::new(
             Some("test".into()),
@@ -935,20 +988,23 @@ fn packed_time_keeps_open_bounds_and_civil_precision() {
 async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exchange() {
     let data = tempfile::tempdir().expect("isolated native storage");
     let (server, mut client) = boot(data.path()).await;
-    let schema = install_schema(&server, &mut client).await;
-    let actor = client.create_entity(SPACE, SUBJECT, PERSON, "Áda").await;
+    let (schema, person_type) = install_schema(&server, &mut client).await;
+    let actor = client
+        .create_entity(SPACE, SUBJECT, person_type, "Áda")
+        .await;
     let raven = client
-        .create_entity(SPACE, SUBJECT, PERSON, EVENT_OBJECTS[0])
+        .create_entity(SPACE, SUBJECT, person_type, EVENT_OBJECTS[0])
         .await;
     let heron = client
-        .create_entity(SPACE, SUBJECT, PERSON, EVENT_OBJECTS[1])
+        .create_entity(SPACE, SUBJECT, person_type, EVENT_OBJECTS[1])
         .await;
-    let said_at = SourceTime::Instant {
-        nanos: i128::from(LATE + 2 * HOUR),
-        precision: TimePrecision::Minute,
-        zone: None,
-    };
-    let source = encode(&mut client, EVENT_TURN, Some(said_at)).await;
+    let created_at = CreatedAt::new(
+        TimePoint::Instant(i128::from(LATE + 2 * HOUR)),
+        TimePrecision::Minute,
+        None,
+    )
+    .unwrap();
+    let source = encode(&mut client, EVENT_TURN, Some(&created_at)).await;
     let neighbour = encode(&mut client, "The relay report is filed.", None)
         .await
         .memory_id;
@@ -977,6 +1033,9 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
         panic!("MEMORY_INSPECT failed: {answer:?}");
     };
     assert_eq!(inspected.text, EVENT_TURN);
+    let record = inspected.artifact.record.expect("inspected memory record");
+    assert_eq!(record.created_at, Some((&created_at).into()));
+    assert!(record.ingested_at > 0);
     let inspection = inspected.assertion_inspect.expect("traced assertion set");
     assert_eq!(
         inspection
@@ -987,8 +1046,14 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
         ids
     );
     let winning_assertion = &inspection.assertions()[1];
+    assert_eq!(winning_assertion.text.as_ref(), "Áda commissioned Heron.");
+    assert_eq!(
+        winning_assertion.span.slice(EVENT_TURN).unwrap(),
+        EVENT_TURN
+    );
     let quote_span = quoted_span(EVENT_TURN, EVENT_QUOTES[1]);
     let time = winning_assertion.time().unwrap();
+    assert_eq!(time.value, None);
     assert_eq!(time.span, Some(quote_span));
     assert_eq!(time.precision, TimePrecision::Hour);
     assert!(time.approximate);
@@ -1011,7 +1076,8 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     .expect("promoted event after lexical publication");
     assert_eq!(hits.len(), 1);
     let row = hit(&hits, source.memory_id);
-    assert_eq!(row.created_at, Some(created_at(said_at)));
+    assert_eq!(row.created_at, Some((&created_at).into()));
+    assert_eq!(row.ingested_at, record.ingested_at);
     exchange(row, &[source.memory_id, neighbour]);
     let event = row.promoted_assertion.as_ref().expect("selected event");
     assert_eq!(event.assertion_id, winning_assertion.assertion_id);
@@ -1026,7 +1092,8 @@ async fn event_constrained_recall_promotes_the_matching_assertion_in_hit_and_exc
     assert_eq!(time.text.as_deref(), Some(EVENT_QUOTES[1]));
     assert_eq!(time.anchor.as_ref().unwrap().target, ids[0]);
     assert_eq!(row.exchange[0].promoted_assertion.as_ref(), Some(event));
-    assert_eq!(row.exchange[0].created_at, Some(created_at(said_at)));
+    assert_eq!(row.exchange[0].created_at, Some((&created_at).into()));
+    assert_eq!(row.exchange[0].ingested_at, record.ingested_at);
     assert_eq!(row.exchange[1].created_at, None);
     assert!(row.exchange[1].promoted_assertion.is_none());
 

@@ -471,7 +471,7 @@ async fn extracted_view(svc: &mut Client, space: &str) -> ExtractedView {
 
 /// Create both spaces, encode the text into the target, and wait for its
 /// extraction to land.
-async fn extract_once(svc: &mut Client) -> (u128, ExtractedView) {
+async fn extract_once(svc: &mut Client) -> (EncodeResponse, ExtractedView) {
     svc.create_space(TARGET).await;
     svc.create_space(SIBLING).await;
     let response = svc.encode(TARGET, TEXT).await;
@@ -501,7 +501,7 @@ async fn extract_once(svc: &mut Client) -> (u128, ExtractedView) {
         );
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    (memory, extracted_view(svc, TARGET).await)
+    (response, extracted_view(svc, TARGET).await)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -509,7 +509,8 @@ async fn extraction_fills_the_space_graph() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = Client::connect(&server).await;
-    let (memory, view) = extract_once(&mut svc).await;
+    let (encoded, view) = extract_once(&mut svc).await;
+    let memory = encoded.memory_id;
 
     let names: Vec<&str> = view.entities.iter().map(|e| e.name.as_str()).collect();
     assert!(
@@ -549,6 +550,7 @@ async fn extraction_fills_the_space_graph() {
         .find(|item| item.memory_id == memory)
         .expect("the memory lists");
     assert!(listed.created_at.is_none(), "the memory has no source time");
+    assert_eq!(listed.ingested_at, encoded.ingested_at);
     assert_eq!(
         usize::try_from(listed.entity_count).expect("mention count fits usize"),
         view.graph_entities.len(),

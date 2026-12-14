@@ -332,7 +332,7 @@ fn warm_memory_index_session_forget_advances_the_revision() {
                 )
                 .unwrap(),
                 tier: caller.trust_tier(),
-                created_at_unix_nanos: 100,
+                ingested_at: 100,
                 arena_slot: 1,
                 embedding_model_fp: [1; 16],
                 content_hash: None,

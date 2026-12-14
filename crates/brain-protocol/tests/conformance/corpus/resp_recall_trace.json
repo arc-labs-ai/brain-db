@@ -70,9 +70,193 @@
     "claims": [],
     "claims_next_cursor": [],
     "evidence_complete": true,
-    "memories": [],
+    "memories": [
+      {
+        "speaker": "alice",
+        "memory_id": 554597137599862466578806341632,
+        "text": "Ana likes coffee since yesterday",
+        "matched_statements": [
+          {
+            "text": "Ana likes coffee",
+            "subject": "Ana",
+            "event_at_unix_nanos": 7
+          }
+        ],
+        "exchange": [
+          {
+            "memory_id": 554597137599862185103829630976,
+            "text": "What does Ana like?",
+            "ingested_at": 1700000000023,
+            "speaker": "Bo",
+            "matched": false
+          },
+          {
+            "memory_id": 554597137599862466578806341632,
+            "text": "Ana likes coffee since yesterday",
+            "created_at": {
+              "value": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 11,
+                  "hour": 0,
+                  "minute": 6,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              },
+              "precision": "Minute",
+              "zone": null
+            },
+            "promoted_assertion": {
+              "assertion_id": {
+                "memory_id": 554597137599862466578806341632,
+                "generation": 3,
+                "ordinal": 2
+              },
+              "time": {
+                "start": {
+                  "known": {
+                    "Civil": {
+                      "year": 2022,
+                      "month": 11,
+                      "day": 10,
+                      "hour": 0,
+                      "minute": 0,
+                      "second": 0,
+                      "nanosecond": 0
+                    }
+                  }
+                },
+                "end": {
+                  "known": {
+                    "Civil": {
+                      "year": 2022,
+                      "month": 11,
+                      "day": 11,
+                      "hour": 0,
+                      "minute": 0,
+                      "second": 0,
+                      "nanosecond": 0
+                    }
+                  }
+                },
+                "precision": "Day",
+                "approximate": false,
+                "span": {
+                  "start": 23,
+                  "end": 32
+                },
+                "anchor": null,
+                "text": "yesterday"
+              }
+            },
+            "ingested_at": 1700000000123,
+            "speaker": null,
+            "matched": true
+          }
+        ],
+        "similarity_score": 0.0,
+        "confidence": 0.0,
+        "salience": 0.0,
+        "kind": 0,
+        "space_id": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "session_id": 1,
+        "ingested_at": 1700000000123,
+        "last_accessed_at_unix_nanos": 0,
+        "edges": null,
+        "contributing_retrievers": [
+          3
+        ],
+        "fused_score": 0.0,
+        "rerank_score": null,
+        "salience_initial": 0.0,
+        "access_count": 0,
+        "lsn": 0,
+        "flags": 1,
+        "consolidated_at_unix_nanos": null,
+        "created_at": {
+          "value": {
+            "Civil": {
+              "year": 2022,
+              "month": 11,
+              "day": 11,
+              "hour": 0,
+              "minute": 6,
+              "second": 0,
+              "nanosecond": 0
+            }
+          },
+          "precision": "Minute",
+          "zone": null
+        },
+        "promoted_assertion": {
+          "assertion_id": {
+            "memory_id": 554597137599862466578806341632,
+            "generation": 3,
+            "ordinal": 2
+          },
+          "time": {
+            "start": {
+              "known": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 10,
+                  "hour": 0,
+                  "minute": 0,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              }
+            },
+            "end": {
+              "known": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 11,
+                  "hour": 0,
+                  "minute": 0,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              }
+            },
+            "precision": "Day",
+            "approximate": false,
+            "span": {
+              "start": 23,
+              "end": 32
+            },
+            "anchor": null,
+            "text": "yesterday"
+          }
+        },
+        "edges_out_count": 0,
+        "edges_in_count": 0,
+        "graph": null
+      }
+    ],
     "is_final": true,
-    "cumulative_count": 0,
+    "cumulative_count": 1,
     "estimated_remaining": 0,
     "trace": {
       "occurrence": {

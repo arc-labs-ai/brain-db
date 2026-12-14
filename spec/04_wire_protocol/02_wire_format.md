@@ -408,6 +408,97 @@ Senders MUST use a **reproducible deterministic** encoding: definite-length item
 
 Each opcode has one payload schema. Decode the complete value and refuse fields outside that schema.
 
+#### 11.4 Source context and assertion values
+
+`ENCODE` and `ENCODE_VECTOR_DIRECT` accept the closed
+[source context map](05_frame_layouts.md#11-source-context). An unknown key
+in either request body or its source context is `MalformedPayload`. This
+includes `ingested_at` at either level and retired source keys such as
+`said_at`, `occurred_at_unix_nanos`, `speaker`, `listener`, `document` and
+`locale`. The same rule applies to retired fields inside source submaps,
+including attachment `caption` and `kind`. Field shapes are checked at
+decode. Source constraints that depend on the utterance, such as segment
+span boundaries, are checked during request validation.
+
+**Presence.** Omit an absent `source_context` on requests. A supplied map
+uses empty arrays for `audience`, `attachments` and `segments`, and null
+for absent optional scalar or map values. On memory reads, an absent
+`created_at`, `promoted_assertion`, traced `source_context` or
+`assertion_inspect` is omitted. Inside a present promotion, an absent
+`time` is null. Inside a present assertion row, the absent `predicate` is
+null and arrays may be empty. A present assertion-inspect view uses null
+for an absent `receipt`, and its `assertions`, `total_assertions` and
+`truncated` distinguish an empty set from a bounded sample.
+
+**Identifiers.** UUID fields in these layouts (`space_id`,
+`source_request_id`, `txn_id`, entity IDs and canonical event IDs) and
+model fingerprints use 16-byte CBOR byte strings. `schema_generation_id`
+is a 32-byte CBOR byte string. Array length and text representations are
+distinct from CBOR byte-string width. The scoped assertion ID is
+`{memory_id, generation, ordinal}`. Here `memory_id` is a packed `u128`,
+`generation` a nonzero `u64`, and `ordinal` a `u32`. Native memory result,
+list, inspect and exchange `memory_id` use that same packed integer.
+Encode it as a CBOR unsigned integer when it fits `u64`, otherwise as tag
+2 around its shortest unsigned big-endian magnitude. Preserve the full
+integer across clients. A declared `predicate_id` is `u32`, scoped to the
+active schema generation recorded on the row.
+
+**Discriminants.** Unit variants are CBOR text strings and variants with
+data are single-key maps, unless the frame specifies a numeric or internal
+tag. Assertion `kind` is `event` or `state`. `polarity` is `positive` or
+`negative`, `recurrence` is `single` or `recurring`, and `modality` is
+`actual`, `possible`, `expected`, `intended`, `scheduled`, `desired`,
+`required`, `permitted` or `counterfactual`. A slot name is one of the
+[structural slots](../02_data_model/02_memory.md#canonical-assertions).
+Declared predicate names, entity types and user role names come from the
+active schema. Adding vocabulary does not add structural discriminants.
+
+| Field | Encoded variants |
+|---|---|
+| Filler `value` | `{entity: {id, text}}` with nullable `text`, `{literal: text}`, `{quantity: quantity}`, `{time: time}`, `{assertion: assertion_id}` |
+| Filler `citation` | `{span: {start, end}}`, `creator`, `primary_audience`, `inferred`. Span offsets are `u32` and half-open in the UTF-8 utterance. |
+| Content `question` | `whether`, `{which: slot}` |
+| Attribution `agent` | `{entity: entity_id}`, `{literal: text}`, `creator`, `audience`, `source`, `segment_creator` |
+| Attribution `basis` | `observed`, `reported`, `recorded`, `inferred` |
+| Link `kind` | `corrects`, `exception_to`, `instead_of`, `part_of`, `supports` |
+
+**Quantity.** The map is
+`{value, unit, property, of, approximate, subset_of, inferred, derived, spans}`.
+Use `{value: decimal}` or `{range: {low, high}}` for `value`, and
+`{text, code}` for `unit` with nullable `code`. A decimal is a text string
+of at most 64 bytes with optional ASCII sign, one or more ASCII digits,
+and an optional decimal point followed by one or more digits. Range
+endpoints are inclusive and compared exactly with `low <= high`. Use
+`{entity: entity_id}` or `{role: name}` for `of`, or null. `subset_of` is
+`{assertion: assertion_id, ordinal: u16}` or null. `spans` contains the
+nullable `value`, `unit` and `of` byte spans.
+
+**Time.** An explicitly supplied instant is `{Instant: nanos}` with a
+signed `i128` Unix-nanosecond value. The CBOR encoding uses a shortest-form
+integer when representable in major type 0 or 1, and tag 2 or 3 with a
+shortest big-endian magnitude otherwise. A civil point is `{Civil: dt}`
+where `dt` carries `year` (`i32`), `month`, `day`, `hour`, `minute`,
+`second` (`u8`) and `nanosecond` (`u32`). `precision` is one of the
+case-sensitive strings `Year`, `Season`, `Month`, `Week`, `Day`,
+`PartOfDay`, `Hour`, `Minute`, `Second`, `Nanos`. A `CreatedAt` carries
+the point at `value` plus `precision` and `zone`. Zone values are
+`{iana: name}`, `{offset: seconds_east_of_UTC}` or `floating`. The offset
+is a signed `i32` strictly between −86,400 and 86,400. `CreatedAt.zone`
+may be null. An instant retains its absolute basis with a null zone.
+Civil components retain the declared precision. The `ingested_at` stamp
+is an independent `u64` Unix-nanosecond integer assigned by Brain.
+
+The full assertion time is `{text, span, value, precision, zone,
+approximate, anchor}`. `text` and `span` carry the same cited expression
+when supplied. `value` is EDTF text or null when no value is established.
+An EDTF interval can retain open or unknown bounds. `zone` uses the
+discriminants above. `anchor` is null or `{target, relation, offset}` with
+`target` a scoped assertion ID, `relation` one of `before`, `after`,
+`during`, `starts`, `ends`, `until`, and `offset` null, `{exact: duration}`
+or `{at_most: duration}`. Durations are ISO 8601 text. The compact
+[promoted assertion time](05_frame_layouts.md#39-recall_resp-0xa1) carries
+posting bounds and citation at the original precision.
+
 ### 12. The raw vector section
 
 The raw vector portion of a payload is a contiguous sequence of little-endian `f32` values, 4 bytes each, with no tags and no framing between them. Reading it is one pass over the bytes rather than a per-element CBOR decode — but it is a copy, not a cast: see §12.2.
@@ -455,12 +546,13 @@ The split: structured data goes through CBOR (portable, self-describing), bulk v
 ```
 {
   "text":              <text string; may be empty for a multi-modal upstream>,
+  "source_context":    <source context map, or the key omitted>,
   "model_fingerprint": <16-byte string>,
   "session_id":        <u64>,
   "kind":              <u8 enum: Episodic | Semantic; Consolidated refused>,
   "salience_hint":     <f32 in [0, 1]>,
   "edges":             <array of edge requests; at most 64>,
-  "txn_id":            <16-byte string, or the key omitted>,
+  "txn_id":            <16-byte string or null>,
   "deduplicate":       <bool>,
   "act_as":            <ActAs, or the key omitted>
 }
@@ -500,7 +592,9 @@ A `RECALL` is answered in **one** response frame carrying EOS; it does not strea
       "salience":         <f32>,
       "kind":             <u8 enum>,
       "session_id":       <u64>,
-      "created_at_unix_nanos": <u64>,
+      "ingested_at":      <u64 Unix nanoseconds>,
+      "created_at":       <CreatedAt, when present>,
+      "promoted_assertion": <{assertion_id, time}, when present>,
       ...
     },
     ...

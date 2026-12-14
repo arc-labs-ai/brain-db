@@ -311,7 +311,7 @@ impl SeededSpace {
                 session_id: SessionId::DEFAULT,
                 subject: None,
                 tier: TrustTier::Observed,
-                created_at_unix_nanos: 11 + step,
+                ingested_at: 11 + step,
                 arena_slot: id.slot(),
                 embedding_model_fp: [20; 16],
                 content_hash: None,

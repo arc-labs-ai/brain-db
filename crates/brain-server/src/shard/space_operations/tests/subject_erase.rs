@@ -309,7 +309,7 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
                 session_id: SessionId::DEFAULT,
                 subject: MemorySubject::for_scope(fixture.namespace, first.space(), None).unwrap(),
                 tier: tenant.trust_tier(),
-                created_at_unix_nanos: 100,
+                ingested_at: 100,
                 arena_slot: 3,
                 embedding_model_fp: [1; 16],
                 content_hash: None,

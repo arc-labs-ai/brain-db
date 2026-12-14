@@ -335,7 +335,7 @@ impl SourceTime {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RelativeAnchor {
-    SaidAt,
+    CreatedAt,
     Assertion(u32),
 }
 
@@ -543,7 +543,7 @@ impl TryFrom<Expression> for TimeExpression {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum TimeAnchor {
     Absolute,
-    SaidAt,
+    CreatedAt,
     RelativeTo(u32),
     AfterAssertion(u32),
     BetweenAssertions { start: u32, end: u32 },
@@ -579,8 +579,8 @@ pub enum EventTime {
 
 impl EventTime {
     #[must_use]
-    pub const fn observed_as_of(said_at: Option<&SourceTime>) -> Self {
-        if said_at.is_some() {
+    pub const fn observed_as_of(created_at: Option<&SourceTime>) -> Self {
+        if created_at.is_some() {
             Self::ObservedAt
         } else {
             Self::Unknown(UnknownTimeReason::MissingAnchor(AnchorFailure::Absent))

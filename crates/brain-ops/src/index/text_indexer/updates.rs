@@ -126,7 +126,7 @@ impl LexicalChange {
                 source_context,
                 kind,
                 session_id,
-                created_at_unix_nanos,
+                ingested_at,
                 ..
             } if id.namespace() == namespace => Some(Self::memory_written(
                 *id,
@@ -137,7 +137,7 @@ impl LexicalChange {
                     .and_then(|source| source.creator())
                     .map(|speaker| speaker.name().to_owned()),
                 *kind,
-                *created_at_unix_nanos,
+                *ingested_at,
                 *session_id,
             )),
             Phase::Tombstone {

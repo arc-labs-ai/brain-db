@@ -906,7 +906,7 @@ mod tests {
                     session_id: SessionId::DEFAULT,
                     subject: None,
                     tier: self.caller.trust_tier(),
-                    created_at_unix_nanos: 100,
+                    ingested_at: 100,
                     arena_slot: slot,
                     embedding_model_fp: [1; 16],
                     content_hash: None,

@@ -240,7 +240,7 @@ impl Fixture {
                 )
                 .unwrap(),
                 tier: caller.trust_tier(),
-                created_at_unix_nanos: 100,
+                ingested_at: 100,
                 arena_slot: slot,
                 embedding_model_fp: [1; 16],
                 content_hash: deduplicate.then(|| *blake3::hash(TEXT.as_bytes()).as_bytes()),
@@ -1501,7 +1501,6 @@ fn native_txn_encode_admission() {
             fingerprint: [0xD5; 16],
             request_id,
             request_hash,
-            created_at_unix_nanos: 100,
             space_id: fixture.first.space(),
             subject,
             tier: caller.trust_tier(),
@@ -1662,7 +1661,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
             caller.connection_id,
         )
         .unwrap();
-        let make_encode = |slot, request_id, request_hash, created_at_unix_nanos| {
+        let make_encode = |slot, request_id, request_hash, ingested_at| {
             let memory_id = fixture.memory(slot);
             BufferedEncode {
                 source_context: None,
@@ -1680,7 +1679,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                     [0xE7; 16],
                     0.5,
                     u32::try_from(TEXT.len()).unwrap(),
-                    created_at_unix_nanos,
+                    ingested_at,
                 ),
                 text: TEXT.into(),
                 vector: VECTOR,
@@ -1691,7 +1690,6 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                 fingerprint: [0xE7; 16],
                 request_id,
                 request_hash,
-                created_at_unix_nanos,
                 space_id: fixture.first.space(),
                 subject,
                 tier: caller.trust_tier(),
@@ -5394,7 +5392,6 @@ impl TxnForgetHarness {
             fingerprint: [tag; 16],
             request_id: [tag; 16],
             request_hash: [tag; 32],
-            created_at_unix_nanos: 100,
             space_id: self.fixture.first.space(),
             subject,
             tier: self.caller.trust_tier(),

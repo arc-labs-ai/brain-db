@@ -36,7 +36,7 @@ pub fn apply_upsert_memory(
         session_id,
         subject,
         tier,
-        created_at_unix_nanos,
+        ingested_at,
         arena_slot,
         embedding_model_fp,
         content_hash,
@@ -60,7 +60,7 @@ pub fn apply_upsert_memory(
         *embedding_model_fp,
         salience.raw(),
         text.len() as u32,
-        *created_at_unix_nanos,
+        *ingested_at,
     )
     .with_sealed_source_context(
         brain_metadata::recovery::memory::seal_encode_source_context(
@@ -127,7 +127,7 @@ pub fn apply_upsert_memory(
         let key = space_timeline_key(
             namespace_id,
             space_id_bytes(write.space_id),
-            *created_at_unix_nanos,
+            *ingested_at,
             session_id.raw(),
             id.to_be_bytes(),
         );
@@ -164,13 +164,11 @@ pub fn apply_upsert_memory(
     // commits atomically with the memory — a crash or restart can never
     // lose the work. This is the source of truth for "this memory needs
     // extraction"; the writer's flume channel is only a low-latency
-    // wakeup hint. `created_at` is the enqueue stamp.
-    brain_metadata::extraction_queue_enqueue(wtxn, *id, *created_at_unix_nanos).map_err(
-        |e| match e {
-            ExtractionQueueError::Storage(e) => ApplyError::storage("extraction_queue enqueue", &e),
-            ExtractionQueueError::Table(e) => ApplyError::storage("extraction_queue enqueue", &e),
-        },
-    )?;
+    // wakeup hint. The committed ingestion time is the enqueue stamp.
+    brain_metadata::extraction_queue_enqueue(wtxn, *id, *ingested_at).map_err(|e| match e {
+        ExtractionQueueError::Storage(e) => ApplyError::storage("extraction_queue enqueue", &e),
+        ExtractionQueueError::Table(e) => ApplyError::storage("extraction_queue enqueue", &e),
+    })?;
 
     // Sync outputs of the write, in the SAME wtxn so they commit atomically
     // with the memory row: the record and analyzed terms enter the durable
@@ -187,7 +185,7 @@ pub fn apply_upsert_memory(
             id.to_be_bytes(),
             kind_byte,
             salience.raw(),
-            *created_at_unix_nanos,
+            *ingested_at,
             source_context
                 .as_ref()
                 .and_then(|source| source.created_at()),
@@ -216,7 +214,7 @@ pub fn apply_upsert_memory(
             fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE,
         };
         let key = fingerprint_key(write.space_id, keying.subject(), &digest);
-        let entry = FingerprintEntry::new(*id, *created_at_unix_nanos);
+        let entry = FingerprintEntry::new(*id, *ingested_at);
         let mut fp_t = wtxn
             .open_table(FINGERPRINTS_TABLE)
             .map_err(|e| ApplyError::storage("open FINGERPRINTS", &e))?;
@@ -234,7 +232,7 @@ pub fn apply_upsert_memory(
         space_id_bytes(write.space_id),
         &write.space_string,
         session_id.raw(),
-        *created_at_unix_nanos,
+        *ingested_at,
         memory_is_new,
     )
     .map_err(|e| match e {
@@ -321,7 +319,7 @@ pub fn apply_tombstone_memory(
         row.forgot_at_unix_nanos = Some(*at_unix_nanos);
     }
 
-    let created_at = row.ingested_at;
+    let ingested_at = row.ingested_at;
     let namespace_id = row.namespace_id;
     let space_bytes = row.space_id_bytes;
     let ctx_raw = row.session_id;
@@ -369,7 +367,7 @@ pub fn apply_tombstone_memory(
         let mut timeline_t = wtxn
             .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
             .map_err(|e| ApplyError::storage("open TIMELINE", &e))?;
-        let key = space_timeline_key(namespace_id, space_bytes, created_at, ctx_raw, mid_bytes);
+        let key = space_timeline_key(namespace_id, space_bytes, ingested_at, ctx_raw, mid_bytes);
         let _ = timeline_t
             .remove(key.as_slice())
             .map_err(|e| ApplyError::storage("TIMELINE remove", &e))?;
@@ -444,7 +442,7 @@ pub fn apply_update_session(
     };
     let mut row = load_memory(wtxn, *id)?;
     let old_session_id = SessionId(row.session_id);
-    let old_created = row.ingested_at;
+    let ingested_at = row.ingested_at;
     row.session_id = new_session_id.raw();
     write_memory(wtxn, *id, row.clone())?;
 
@@ -457,7 +455,7 @@ pub fn apply_update_session(
         let old_key = space_timeline_key(
             row.namespace_id,
             row.space_id_bytes,
-            old_created,
+            ingested_at,
             old_session_id.raw(),
             id.to_be_bytes(),
         );
@@ -467,7 +465,7 @@ pub fn apply_update_session(
         let new_key = space_timeline_key(
             row.namespace_id,
             row.space_id_bytes,
-            old_created,
+            ingested_at,
             new_session_id.raw(),
             id.to_be_bytes(),
         );
@@ -570,7 +568,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(7),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 42,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -920,7 +918,7 @@ mod tests {
     }
 
     /// Invariant guard: the timeline index key and the memory row must agree
-    /// on `created_at_unix_nanos` (and every other key component). If they
+    /// on `ingested_at` (and every other key component). If they
     /// diverge — e.g. a future refactor reads the clock twice, once for the
     /// row and once for the key — a resume cursor reconstructed from a row's
     /// fields would miss the real key and MEMORY_LIST descending pagination
@@ -968,7 +966,7 @@ mod tests {
         assert!(
             timeline_t.get(derived.as_slice()).unwrap().is_some(),
             "index key derived from the row must equal the stored key \
-             (row and key must share one created_at)",
+             (row and key must share one ingested_at)",
         );
     }
 
@@ -1584,7 +1582,7 @@ mod tests {
             kind,
             salience: brain_core::Salience::default(),
             session_id: SessionId(session),
-            created_at_unix_nanos: day * STATS_DAY + slot,
+            ingested_at: day * STATS_DAY + slot,
             arena_slot: slot,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,

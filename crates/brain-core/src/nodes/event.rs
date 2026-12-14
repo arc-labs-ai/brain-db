@@ -243,11 +243,12 @@ impl EventTime {
     }
 }
 
-/// When an occurrence happened, when it was described, and when it was recorded.
+/// An authored event's time, its source creation time, and its recording time.
+/// A projected event gets its structured time from its assertion occurrence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EventTimes {
     event_time: EventTime,
-    said_at_unix_nanos: Option<u64>,
+    created_at_unix_nanos: Option<u64>,
     recorded_at_unix_nanos: u64,
 }
 
@@ -255,12 +256,12 @@ impl EventTimes {
     #[must_use]
     pub const fn new(
         event_time: EventTime,
-        said_at_unix_nanos: Option<u64>,
+        created_at_unix_nanos: Option<u64>,
         recorded_at_unix_nanos: u64,
     ) -> Self {
         Self {
             event_time,
-            said_at_unix_nanos,
+            created_at_unix_nanos,
             recorded_at_unix_nanos,
         }
     }
@@ -271,8 +272,8 @@ impl EventTimes {
     }
 
     #[must_use]
-    pub const fn said_at_unix_nanos(self) -> Option<u64> {
-        self.said_at_unix_nanos
+    pub const fn created_at_unix_nanos(self) -> Option<u64> {
+        self.created_at_unix_nanos
     }
 
     #[must_use]

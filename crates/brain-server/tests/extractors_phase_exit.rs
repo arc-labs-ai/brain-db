@@ -274,6 +274,11 @@ impl Client {
                 .filter(|item| memories.contains(&item.memory_id))
                 .map(|item| {
                     assert_eq!(item.created_at, None, "undated memory {}", item.memory_id);
+                    assert!(
+                        item.ingested_at > 0,
+                        "ingestion stamp for {}",
+                        item.memory_id
+                    );
                     (item.memory_id, item.entity_count)
                 })
                 .collect();

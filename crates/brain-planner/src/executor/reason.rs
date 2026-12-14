@@ -1282,7 +1282,7 @@ mod session_scope_tests {
                     salience: 0.5,
                     kind: brain_core::MemoryKind::Episodic,
                     session_id: SessionId(8),
-                    created_at_unix_nanos: 1,
+                    ingested_at: 1,
                 },
             );
             snap.pending_links

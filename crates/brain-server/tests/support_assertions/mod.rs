@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use brain_core::nodes::assertion::{FactType, Modality, Polarity};
-use brain_core::nodes::SourceContext;
+use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{AssertionKind, SourceContext};
 use brain_core::time::Span;
 use brain_core::MemoryId;
 use brain_extractors::classifier::model::ClassifiedSpan;
@@ -14,7 +14,7 @@ use brain_protocol::ops::assertion_read::AssertionInspectView;
 use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, ForgetRequest, MemoryInspectRequest, MemoryInspectResponse,
 };
-use brain_protocol::ops::relation::{RelationListFromRequest, RelationView};
+use brain_protocol::ops::relation::{RelationListFromRequest, RelationView, TypedRelationView};
 use brain_protocol::schema::SchemaItem;
 use brain_protocol::{ErrorCodeWire, ForgetMode, RequestBody, ResponseBody, WaitMode};
 use brain_protocol::{SchemaScope, SchemaUploadRequest};
@@ -243,13 +243,17 @@ pub fn finding(prompt: &Value, surface: &str) -> Value {
     json!({"span_id": row["span_id"]})
 }
 
-pub fn candidate(text: &str, surface: &str, fact_type: FactType) -> Value {
+pub fn candidate(text: &str, surface: &str, kind: AssertionKind) -> Value {
+    let kind = match kind {
+        AssertionKind::Event => "event",
+        AssertionKind::State => "state",
+    };
     json!({
         "evidence": [citation(text, surface)],
         "reporter": null,
         "predicate_id": null,
         "predicate_surface": citation(text, surface),
-        "fact_type": fact_type,
+        "fact_type": kind,
         "roles": [],
         "quantities": [],
         "polarity": Polarity::Affirmed,
@@ -262,7 +266,7 @@ pub fn declared_candidate(
     prompt: &Value,
     key: &str,
     surface: &str,
-    fact_type: FactType,
+    kind: AssertionKind,
     bindings: &[(&str, Value)],
 ) -> Value {
     let declaration = prompt["predicates"]
@@ -272,7 +276,7 @@ pub fn declared_candidate(
         .find(|row| row["key"] == key)
         .unwrap_or_else(|| panic!("active predicate {key}"));
     let text = prompt["utterance"].as_str().unwrap();
-    let mut candidate = candidate(text, surface, fact_type);
+    let mut candidate = candidate(text, surface, kind);
     candidate["predicate_id"] = declaration["id"].clone();
     candidate["roles"] = Value::Array(
         bindings
@@ -345,7 +349,7 @@ pub async fn relations_from(
     client: &mut Client,
     from: [u8; 16],
     predicate: &str,
-) -> Vec<RelationView> {
+) -> Vec<TypedRelationView> {
     let (_, response) = client
         .call(RequestBody::RelationListFrom(RelationListFromRequest {
             from_entity: from,
@@ -365,6 +369,12 @@ pub async fn relations_from(
     assert!(page.is_final);
     assert!(page.next_cursor.is_empty());
     page.items
+        .into_iter()
+        .map(|row| match row {
+            RelationView::Typed(typed) => typed,
+            other => panic!("expected typed relation for {predicate}, got {other:?}"),
+        })
+        .collect()
 }
 
 pub async fn forget_hard(client: &mut Client, memory: MemoryId) {

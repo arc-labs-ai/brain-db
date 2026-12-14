@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
-use brain_core::time::{SourceTime, TimePrecision};
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{
     EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
     NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId,
@@ -111,15 +111,16 @@ struct Fixture {
     published: PublishedSpace,
     space: SpaceId,
     paths: SpaceGenerationPaths,
-    created_at: u64,
+    ingested_at: u64,
 }
 
-fn source_instant(nanos: u64) -> SourceTime {
-    SourceTime::Instant {
-        nanos: i128::from(nanos),
-        precision: TimePrecision::Nanos,
-        zone: None,
-    }
+fn source_instant(nanos: u64) -> CreatedAt {
+    CreatedAt::new(
+        TimePoint::Instant(i128::from(nanos)),
+        TimePrecision::Nanos,
+        None,
+    )
+    .unwrap()
 }
 
 impl Fixture {
@@ -131,7 +132,7 @@ impl Fixture {
         let published = PublishedSpace::for_reasoning(embedder, spaces);
         let space = published.space(spaces[0]);
         let paths = Self::paths_for(&published, space);
-        let created_at = SystemTime::now()
+        let ingested_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
@@ -141,7 +142,7 @@ impl Fixture {
             published,
             space,
             paths,
-            created_at,
+            ingested_at,
         }
     }
 
@@ -165,10 +166,10 @@ impl Fixture {
     }
 
     async fn seed(&self, text: &str) -> u128 {
-        self.seed_with_said_at(text, None).await
+        self.seed_with_created_at(text, None).await
     }
 
-    async fn seed_with_said_at(&self, text: &str, said_at: Option<SourceTime>) -> u128 {
+    async fn seed_with_created_at(&self, text: &str, created_at: Option<CreatedAt>) -> u128 {
         let vector = MockDispatcher.embed(text).await.unwrap();
         let id = self.published.seed_record(
             self.space,
@@ -181,8 +182,7 @@ impl Fixture {
                 file_text: true,
             },
         );
-        // The fixture gives seeded rows a fixed historical creation time.
-        // Stamp the recall corpus at fixture creation to test fresh salience.
+        // Freshly ingested rows start at their initial salience.
         let db = redb::Database::open(self.paths.records()).unwrap();
         let txn = db.begin_write().unwrap();
         {
@@ -201,21 +201,25 @@ impl Fixture {
                 row.embedding_model_fp,
                 row.salience_initial,
                 row.text_size,
-                self.created_at,
+                self.ingested_at,
             );
             memories
-                .insert(id.to_be_bytes(), self.with_said_at(row, said_at))
+                .insert(id.to_be_bytes(), self.with_created_at(row, created_at))
                 .unwrap();
         }
         txn.commit().unwrap();
         id.raw()
     }
 
-    fn with_said_at(&self, row: MemoryMetadata, said_at: Option<SourceTime>) -> MemoryMetadata {
-        let source_context = said_at.map(|time| {
+    fn with_created_at(
+        &self,
+        row: MemoryMetadata,
+        created_at: Option<CreatedAt>,
+    ) -> MemoryMetadata {
+        let source_context = created_at.map(|time| {
             SourceContext::new(
                 SourceContextParts {
-                    created_at: Some(created_at(time)),
+                    created_at: Some(time),
                     creator: None,
                     submitter: None,
                     audience: Vec::new(),
@@ -393,7 +397,7 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
         );
         assert_eq!(
             top.last_accessed_at_unix_nanos, top.ingested_at,
-            "last_accessed mirrors created_at"
+            "last_accessed starts at ingested_at"
         );
         assert!(top.edges.is_none());
         assert_eq!(top.created_at, None);
@@ -402,14 +406,15 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
 }
 
 #[test]
-fn recall_echoes_stored_said_at() {
+fn recall_echoes_stored_created_at() {
     run_in_glommio(|| async {
         let fix = build_fixture();
 
         let source_nanos = 1_577_836_800_000_000_000;
-        let said_at = source_instant(source_nanos);
+        let created_at = source_instant(source_nanos);
+        let expected_created_at = (&created_at).into();
 
-        fix.seed_with_said_at("moved to berlin", Some(said_at))
+        fix.seed_with_created_at("moved to berlin", Some(created_at))
             .await;
 
         let frame = fix.recall(recall_req("moved to berlin", 1)).await.unwrap();
@@ -417,13 +422,13 @@ fn recall_echoes_stored_said_at() {
         let hit = &frame.memories[0];
         assert_eq!(
             hit.created_at,
-            Some((&created_at(said_at)).into()),
+            Some(expected_created_at),
             "stored source time must survive the RECALL read"
         );
         assert_eq!(hit.promoted_assertion, None);
         assert_ne!(
             hit.ingested_at, source_nanos,
-            "recording time is independent of the source timestamp"
+            "ingestion time is independent of the source timestamp"
         );
     })
 }
@@ -1573,12 +1578,24 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
         let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
         let subject = corpus.entity(&txn, space, NAME, survivor);
         corpus.mention(&txn, subject, rejected, NAME);
-        let created = corpus.0.created_at;
+        let ingest_nanos = corpus.0.ingested_at;
         {
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            for (id, kind, salience, record_time, source_nanos) in [
-                (survivor, MemoryKind::Episodic, 0.9, created - 2, created),
-                (rejected, MemoryKind::Semantic, 0.1, created, created - 3),
+            for (id, kind, salience, ingested_at, source_nanos) in [
+                (
+                    survivor,
+                    MemoryKind::Episodic,
+                    0.9,
+                    ingest_nanos - 2,
+                    ingest_nanos,
+                ),
+                (
+                    rejected,
+                    MemoryKind::Semantic,
+                    0.1,
+                    ingest_nanos,
+                    ingest_nanos - 3,
+                ),
             ] {
                 let key = id.to_be_bytes();
                 let original = memories.get(key).unwrap().unwrap().value();
@@ -1597,19 +1614,19 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
                     original.embedding_model_fp,
                     salience,
                     original.text_size,
-                    record_time,
+                    ingested_at,
                 );
                 let row = corpus
                     .0
-                    .with_said_at(row, Some(source_instant(source_nanos)));
+                    .with_created_at(row, Some(source_instant(source_nanos)));
                 memories.insert(key, &row).unwrap();
             }
         }
         corpus.fact(&txn, subject, predicate, survivor, "gardening");
         corpus.fact(&txn, subject, predicate, survivor, "ceramics");
         for (source, value, recorded_at, event_at) in [
-            (survivor, "hiking", created - 2, created),
-            (rejected, "cycling", created, created - 3),
+            (survivor, "hiking", ingest_nanos - 2, ingest_nanos),
+            (rejected, "cycling", ingest_nanos, ingest_nanos - 3),
         ] {
             let event = Corpus::statement(
                 subject,
@@ -1650,14 +1667,14 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
             (
                 "age",
                 RecallRequest {
-                    age_bound_unix_nanos: Some(created - 1),
+                    age_bound_unix_nanos: Some(ingest_nanos - 1),
                     ..request(RELATION, NAME)
                 },
             ),
             (
                 "as-of",
                 RecallRequest {
-                    as_of_record_time_unix_nanos: Some(created - 1),
+                    as_of_record_time_unix_nanos: Some(ingest_nanos - 1),
                     ..request(RELATION, NAME)
                 },
             ),
@@ -1708,7 +1725,7 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
                     mode: ForgetMode::Soft,
                     request_id: [5; 16],
                     request_hash: [6; 32],
-                    created_at_unix_nanos: created,
+                    created_at_unix_nanos: ingest_nanos,
                     space_id: space,
                 };
                 let response =
@@ -1771,19 +1788,4 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
         assert_eq!(hinted.claims, control.claims);
         assert_eq!(hinted.claims_next_cursor, control.claims_next_cursor);
     });
-}
-
-fn created_at(time: SourceTime) -> CreatedAt {
-    use brain_core::time::TimePoint;
-    match time {
-        SourceTime::Civil { dt, precision } => {
-            CreatedAt::new(TimePoint::Civil(dt), precision, None)
-        }
-        SourceTime::Instant {
-            nanos,
-            precision,
-            zone,
-        } => CreatedAt::new(TimePoint::Instant(nanos), precision, zone.map(Zone::Offset)),
-    }
-    .unwrap()
 }

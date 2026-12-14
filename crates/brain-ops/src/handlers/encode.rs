@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use brain_core::nodes::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, Salience, SessionId, SpaceId};
 use brain_core::{SubjectId, TrustTier};
 use brain_embed::{Dispatcher, VECTOR_DIM};
@@ -57,12 +58,12 @@ fn validate_encode_request(
     Ok(())
 }
 
-fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
+fn normalize_creator(creator: &str) -> Result<String, OpError> {
     let valid = |name: &str| {
         !name.is_empty() && name.len() <= MAX_SPEAKER_BYTES && !name.chars().any(char::is_control)
     };
-    if valid(speaker) {
-        let normalized = normalize_speaker_name(speaker);
+    if valid(creator) {
+        let normalized = normalize_speaker_name(creator);
         if valid(&normalized) {
             return Ok(normalized);
         }
@@ -73,16 +74,16 @@ fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
             "1 to {MAX_SPEAKER_BYTES} UTF-8 bytes without control characters"
         )),
         actual: None,
-        reason: "ENCODE speaker is empty, too long, or contains a control character".into(),
+        reason: "ENCODE creator is empty, too long, or contains a control character".into(),
     })
 }
 
 /// An owned ENCODE authorized for the effective caller's named space.
 pub struct ValidatedNativeEncode {
-    source_context: Option<brain_core::nodes::SourceContext>,
+    source_context: Option<SourceContext>,
     request_id: [u8; 16],
     request: EncodeRequest,
-    dedup_speaker: Option<String>,
+    dedup_creator: Option<String>,
     namespace_name: String,
     space: SpaceId,
     candidate_subject: Option<SubjectId>,
@@ -122,16 +123,16 @@ impl ValidatedNativeEncode {
                 actual: None,
                 reason: error.to_string(),
             })?;
-        let dedup_speaker = source_context
+        let dedup_creator = source_context
             .as_ref()
-            .and_then(brain_core::nodes::SourceContext::creator)
-            .map(|speaker| normalize_speaker(speaker.name()))
+            .and_then(SourceContext::creator)
+            .map(|creator| normalize_creator(creator.name()))
             .transpose()?;
         Ok(Self {
             request_id: caller.operation_key()?,
             request,
             source_context,
-            dedup_speaker,
+            dedup_creator,
             namespace_name: caller.namespace.clone(),
             space: caller.space_id,
             candidate_subject,
@@ -193,12 +194,12 @@ impl ValidatedNativeEncode {
             self.tier,
         );
         let content_hash = (!self.request.allow_duplicates).then(|| {
-            self.dedup_speaker.as_deref().map_or_else(
+            self.dedup_creator.as_deref().map_or_else(
                 || *blake3::hash(self.request.text.as_bytes()).as_bytes(),
-                |speaker| {
+                |creator| {
                     let mut hash = blake3::Hasher::new_derive_key("brain encode speaker content");
-                    hash.update(&(speaker.len() as u64).to_be_bytes());
-                    hash.update(speaker.as_bytes());
+                    hash.update(&(creator.len() as u64).to_be_bytes());
+                    hash.update(creator.as_bytes());
                     hash.update(self.request.text.as_bytes());
                     *hash.finalize().as_bytes()
                 },
@@ -222,7 +223,7 @@ impl ValidatedNativeEncode {
 
 /// Exact request facts retained through preflight, embedding and write assembly.
 pub struct PreparedNativeEncode {
-    source_context: Option<brain_core::nodes::SourceContext>,
+    source_context: Option<SourceContext>,
     request_id: [u8; 16],
     request: EncodeRequest,
     identity: SpaceIdentity,
@@ -313,7 +314,7 @@ impl PreparedNativeEncode {
         self,
         memory_id: MemoryId,
         vector: [f32; VECTOR_DIM],
-        created_at_unix_nanos: u64,
+        ingested_at: u64,
     ) -> Result<Write, OpError> {
         if memory_id.namespace() != self.namespace
             || memory_id.version() == 0
@@ -336,7 +337,7 @@ impl PreparedNativeEncode {
             session_id: SessionId::from(self.request.session_id),
             subject: self.subject,
             tier: self.tier,
-            created_at_unix_nanos,
+            ingested_at,
             arena_slot: memory_id.slot(),
             embedding_model_fp: self.embedding_model_fp,
             content_hash: self.content_hash,
@@ -354,7 +355,7 @@ impl PreparedNativeEncode {
         self,
         memory_id: MemoryId,
         vector: [f32; VECTOR_DIM],
-        created_at_unix_nanos: u64,
+        ingested_at: u64,
     ) -> Result<BufferedEncode, OpError> {
         if memory_id.namespace() != self.namespace
             || memory_id.version() == 0
@@ -382,7 +383,7 @@ impl PreparedNativeEncode {
             self.embedding_model_fp,
             DEFAULT_SALIENCE,
             text_size,
-            created_at_unix_nanos,
+            ingested_at,
         );
 
         Ok(BufferedEncode {
@@ -398,7 +399,6 @@ impl PreparedNativeEncode {
             fingerprint: self.embedding_model_fp,
             request_id: self.request_id,
             request_hash: self.request_digest,
-            created_at_unix_nanos,
             space_id,
             subject: self.subject,
             tier: self.tier,
@@ -418,7 +418,7 @@ pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
         space_id: receipt.identity().space().into(),
         session_id: receipt.session_id().raw(),
         kind: receipt.kind().into(),
-        created_at_unix_nanos: receipt.ingested_at(),
+        ingested_at: receipt.ingested_at(),
         edges_out_count: 0,
         embedding_model_fp: receipt.embedding_model_fp(),
         pending_stages: receipt
@@ -475,9 +475,7 @@ fn encode_request_hash(
 mod tests {
     use super::*;
     use brain_core::nodes::source_context::SourceIdentity;
-    use brain_core::nodes::{
-        Attachment, AudienceMember, CreatedAt, SourceContext, SourceContextParts,
-    };
+    use brain_core::nodes::{Attachment, AudienceMember, CreatedAt, Source, SourceContextParts};
     use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 
     fn digest_request() -> EncodeRequest {
@@ -492,7 +490,7 @@ mod tests {
         }
     }
 
-    fn civil_source_context(speaker: Option<SourceIdentity>) -> SourceContext {
+    fn civil_source_context(creator: Option<SourceIdentity>) -> SourceContext {
         SourceContext::new(
             SourceContextParts {
                 created_at: Some(
@@ -503,19 +501,23 @@ mod tests {
                     )
                     .unwrap(),
                 ),
-                creator: speaker,
-                submitter: None,
+                creator,
+                submitter: Some(SourceIdentity::new("Record collector".into()).unwrap()),
                 audience: vec![AudienceMember {
                     agent: SourceIdentity::new("Joanna".into()).unwrap(),
                     primary: true,
                 }],
-                source: None,
+                source: Some(Source {
+                    id: Some("entry-7".into()),
+                    title: Some("Observation".into()),
+                    part_of: Some("series-3".into()),
+                }),
                 attachments: vec![Attachment {
                     media_type: "image/png".into(),
                     text: "source caption".into(),
                 }],
-                lang: Some("en-US".into()),
-                region: None,
+                lang: Some("en".into()),
+                region: Some("AU".into()),
                 segments: Vec::new(),
             },
             "",
@@ -586,6 +588,7 @@ mod tests {
         );
         assert_eq!(ack.memory_id, memory_id.raw());
         assert_eq!(ack.lsn, 12);
+        assert_eq!(ack.ingested_at, 1_000);
         assert!(!ack.was_deduplicated);
     }
 
@@ -723,7 +726,7 @@ mod tests {
                 session_id,
                 subject: phase_subject,
                 tier,
-                created_at_unix_nanos,
+                ingested_at,
                 source_context,
                 arena_slot,
                 embedding_model_fp,
@@ -742,7 +745,7 @@ mod tests {
             assert_eq!(*session_id, session);
             assert_eq!(*phase_subject, subject);
             assert_eq!(*tier, TrustTier::Asserted);
-            assert_eq!(*created_at_unix_nanos, 100);
+            assert_eq!(*ingested_at, 100);
             assert_eq!(source_context.as_ref(), Some(&civil_source_context(None)));
             assert_eq!(*arena_slot, memory.slot());
             assert_eq!(*embedding_model_fp, selected_fp);
@@ -790,7 +793,7 @@ mod tests {
         assert_eq!(buffered.session_id, SessionId::from(request.session_id));
         assert_eq!(buffered.request_id, caller.operation_key().unwrap());
         assert_eq!(buffered.request_hash, request_hash);
-        assert_eq!(buffered.created_at_unix_nanos, 100);
+        assert_eq!(buffered.ingested_at(), 100);
         assert_eq!(
             buffered
                 .source_context

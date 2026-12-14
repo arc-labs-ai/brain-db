@@ -883,7 +883,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId::DEFAULT,
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: n,
             embedding_model_fp: [0; 16],
             content_hash: None,

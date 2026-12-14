@@ -39,10 +39,23 @@ impl LlmClient for Response {
             };
             let prompt: Value = serde_json::from_str(&message.content).expect("compose prompt");
             assert_eq!(prompt["utterance"], self.utterance);
-            assert_eq!(prompt["source"]["creator"], json!(self.source.creator()));
             assert_eq!(
-                prompt["source"]["created_at"]["value"]["unix_nanos"],
-                ANCHOR.to_string()
+                prompt["source"],
+                json!({
+                    "created_at": {
+                        "value": {"unix_nanos": ANCHOR.to_string()},
+                        "precision": TimePrecision::Nanos,
+                        "zone": {"offset_seconds": 0},
+                    },
+                    "creator": self.source.creator(),
+                    "submitter": null,
+                    "audience": [],
+                    "source": null,
+                    "attachments": [],
+                    "lang": null,
+                    "region": null,
+                    "segments": [],
+                })
             );
             Ok(LlmResponse {
                 content: self.content.clone(),
@@ -66,7 +79,7 @@ impl LlmClient for Response {
     }
 }
 
-fn source(creator: Option<&str>) -> SourceContext {
+fn source(turn: &str, creator: Option<&str>) -> SourceContext {
     SourceContext::new(
         SourceContextParts {
             created_at: Some(
@@ -86,7 +99,7 @@ fn source(creator: Option<&str>) -> SourceContext {
             region: None,
             segments: Vec::new(),
         },
-        TURN,
+        turn,
     )
     .unwrap()
 }
@@ -268,7 +281,7 @@ fn extractor_role_time_attribution() {
 
     let (records, findings) = extract(
         TURN,
-        &source(None),
+        &source(TURN, None),
         &[
             span(TURN, "Zoë"),
             span(TURN, "Alice"),
@@ -375,7 +388,7 @@ fn occurrence_invalid_role_span() {
         }}}));
     let (records, findings) = extract(
         TURN,
-        &source(None),
+        &source(TURN, None),
         &[span(TURN, "Alice")],
         vec![valid, invalid],
     );
@@ -396,7 +409,7 @@ fn occurrence_invalid_role_span() {
 fn occurrence_unresolved_time_reference() {
     let mut assertion = record(TURN, "Yesterday, too.", "event", "actual", &[]);
     assertion["circumstances"] = json!([time("Yesterday", None, "day")]);
-    let (records, findings) = extract(TURN, &source(None), &[], vec![assertion]);
+    let (records, findings) = extract(TURN, &source(TURN, None), &[], vec![assertion]);
     assert_eq!(records.as_slice().len(), 1);
     let time = candidate_time(decoded(&records, 0));
     assert_eq!(
@@ -416,7 +429,7 @@ fn occurrence_unresolved_time_reference() {
 #[test]
 fn extraction_binds_turn_speaker_without_replacing_narrated_actor() {
     let turn = "I catalogued amber. Alice catalogued jade.";
-    let source = source(Some("zoë"));
+    let source = source(turn, Some("zoë"));
     let mut first = record(
         turn,
         "I catalogued amber",

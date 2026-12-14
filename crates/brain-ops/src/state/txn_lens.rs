@@ -134,7 +134,7 @@ pub fn txn_snapshot(buf: &TxnBuffer) -> TxnSnapshot {
                     salience: enc.salience_initial,
                     kind: enc.kind,
                     session_id: enc.session_id,
-                    created_at_unix_nanos: enc.created_at_unix_nanos,
+                    ingested_at: enc.ingested_at(),
                 },
             )
         })

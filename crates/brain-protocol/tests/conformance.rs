@@ -9,8 +9,8 @@
 //! - Each case constructs a fixed `RequestBody`, `ResponseBody`, or `Frame`
 //!   value with fixed operation metadata where applicable, encodes it,
 //!   and compares the bytes against a committed golden file.
-//! - Run with `BRAIN_CONFORMANCE_BLESS=1` to (re)generate the corpus. Without
-//!   the env var (the CI default) a missing or mismatched fixture FAILS.
+//! - The `write_conformance_corpus` example generates a candidate corpus in
+//!   an explicit work-tree scratch directory.
 //! - For every case we also decode the golden bytes and assert they round-trip
 //!   back to the original value.
 //!
@@ -30,25 +30,36 @@
 //! field ordering surfaces as a failure rather than being papered over.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::io::{self, Write};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, AssertionSetRows,
+    AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows,
     ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
 };
+use brain_core::nodes::relation::{GenericRelationLabel, GenericRelationSlot};
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTimeBound,
-    AssertionTimeBounds, CreatedAt, Fallback, Modality as AssertionModality,
-    Polarity as AssertionPolarity, PredicateResolution, Recurrence,
+    AssertionTimeBounds, Citation, CitedValue, CreatedAt, Fallback, Modality as AssertionModality,
+    Polarity as AssertionPolarity, PredicateResolution, Recurrence, Role, SegmentSource, Value,
+    Zone,
 };
 use brain_core::nodes::{Attachment, AudienceMember, Source, SourceContext, SourceContextParts};
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
-use brain_core::{nodes::EventInterval, EntityId, EntityTypeId, MemoryId, PredicateId};
-use ciborium::Value as Cbor;
+use brain_core::{EntityId, MemoryId};
 use serde::Serialize;
+#[cfg(test)]
+use {
+    brain_core::nodes::assertion_derivation::AdmissionReason,
+    brain_core::{nodes::EventInterval, EntityTypeId, PredicateId},
+    ciborium::Value as Cbor,
+};
 
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthOkPayload, AuthPayload, HelloCapabilities, HelloPayload,
@@ -68,8 +79,8 @@ use brain_protocol::ops::admin::{
 };
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptRowView, AdmitReceiptView, AssertionInspectRow, AssertionInspectView,
-    ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-    PromotedAssertionView, PromotedTimeView, ReceiptRows,
+    ComposeReceiptRowView, ComposeReceiptView, CreatedAtView, DerivationReceiptView,
+    DetectReceiptView, PromotedAssertionView, PromotedTimeView, ReceiptRows, SourceContextView,
 };
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
@@ -79,14 +90,18 @@ use brain_protocol::ops::embed_credential::{
     EmbedCredentialGetResponse, EmbedCredentialPutRequest, EmbedCredentialPutResponse,
     EmbedCredentialView,
 };
+#[cfg(test)]
 use brain_protocol::ops::memory::{
     validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
     EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
     EventWitnessesWire, InspectOccurrence, InspectOccurrenceKind, InspectProjection, InspectSieve,
-    InspectSieveReason, MatchedStatement, MemoryInspectDiagnostics, MemoryResult,
-    MultihopRecallTrace, RecallTraceDiagnostics, RecallTraceHydration, RecallTraceHydrationOutcome,
-    RecallTraceIdentity, RecallTraceOverlay, RecallTraceScore, RecallTraceScorerPromotion,
-    TraceCitation, TraceOccurrenceId, TraceSection, TraceSpan,
+    InspectSieveReason, MemoryInspectDiagnostics, MultihopRecallTrace, RecallTraceHydration,
+    RecallTraceHydrationOutcome, RecallTraceIdentity, RecallTraceOverlay, TraceCitation,
+    TraceOccurrenceId, TraceSection, TraceSpan,
+};
+use brain_protocol::ops::memory::{
+    MatchedStatement, MemoryResult, RecallTraceDiagnostics, RecallTraceScore,
+    RecallTraceScorerPromotion,
 };
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
@@ -94,6 +109,10 @@ use brain_protocol::ops::query::{
 };
 use brain_protocol::ops::receipt_lookup::{
     ReceiptLookupBy, ReceiptLookupRequest, ReceiptLookupResponse,
+};
+use brain_protocol::ops::relation::{
+    GenericRelationIdentity, GenericRelationView, RelationIdentity, TypedRelationIdentity,
+    TypedRelationView,
 };
 use brain_protocol::ops::space_state::{
     Known, SchemaRederivationStatus, SpaceCounts, SpaceStateRequest, SpaceStateResponse,
@@ -172,6 +191,8 @@ const SID: [u8; 16] = [0x55; 16];
 const STORED_SCHEMA_GENERATION: SchemaGenerationId = SchemaGenerationId::from_bytes([0x66; 32]);
 const INSPECT_MEMORY: MemoryId = MemoryId::pack(7, 42, 3);
 const INSPECT_TEXT: &str = "niraj works on brain";
+const INSPECT_FACT: &str = "Niraj works on Brain.";
+const INGESTED_AT: u64 = 1_700_000_000_123;
 /// Fixed statement event time — 2026-01-01T00:00:00Z in unix nanos.
 const EVENT_AT: u64 = 1_767_225_600_000_000_000;
 
@@ -454,25 +475,31 @@ fn sample_welcome() -> WelcomePayload {
     }
 }
 
-fn civil_created_at() -> brain_protocol::ops::assertion_read::CreatedAtView {
+fn civil_created_at() -> CreatedAtView {
     let dt = CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap();
     (&CreatedAt::new(TimePoint::Civil(dt), TimePrecision::Minute, None).unwrap()).into()
 }
 
-fn sample_source_context() -> brain_protocol::ops::assertion_read::SourceContextView {
+fn sample_source_context(text: &str) -> SourceContextView {
     let source = SourceContext::new(
         SourceContextParts {
             created_at: Some(civil_created_at().validate().unwrap()),
             creator: Some(SourceIdentity::new("alice".into()).unwrap()),
-            submitter: None,
-            audience: vec![AudienceMember {
-                agent: SourceIdentity::new("Bo".into()).unwrap(),
-                primary: true,
-            }],
+            submitter: Some(SourceIdentity::new("archive-import".into()).unwrap()),
+            audience: vec![
+                AudienceMember {
+                    agent: SourceIdentity::new("Bo".into()).unwrap(),
+                    primary: true,
+                },
+                AudienceMember {
+                    agent: SourceIdentity::new("Chen".into()).unwrap(),
+                    primary: false,
+                },
+            ],
             source: Some(Source {
                 id: Some("note-42".into()),
-                title: None,
-                part_of: None,
+                title: Some("Observations".into()),
+                part_of: Some("journal-7".into()),
             }),
             attachments: vec![Attachment {
                 media_type: "image/png".into(),
@@ -480,20 +507,32 @@ fn sample_source_context() -> brain_protocol::ops::assertion_read::SourceContext
             }],
             lang: Some("en".into()),
             region: Some("US".into()),
-            segments: Vec::new(),
+            segments: vec![SegmentSource::new(
+                Span::new(0, text.len() as u32).unwrap(),
+                Some(
+                    CreatedAt::new(
+                        TimePoint::Instant(1_667_000_000_000_000_000),
+                        TimePrecision::Second,
+                        Some(Zone::Offset(ZoneOffset::UTC)),
+                    )
+                    .unwrap(),
+                ),
+                Some(SourceIdentity::new("Morgan".into()).unwrap()),
+            )],
         },
-        INSPECT_TEXT,
+        text,
     )
     .unwrap();
     (&source).into()
 }
 
 fn sample_encode() -> EncodeRequest {
+    let text = "the sky is blue";
     EncodeRequest {
-        text: "the sky is blue".into(),
+        text: text.into(),
         session_id: 1,
         txn_id: None,
-        source_context: Some(sample_source_context()),
+        source_context: Some(sample_source_context(text)),
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -520,9 +559,10 @@ fn sample_encode_act_as() -> EncodeRequest {
 }
 
 fn sample_encode_vector_direct() -> EncodeVectorDirectRequest {
+    let text = "precomputed";
     EncodeVectorDirectRequest {
-        text: "precomputed".into(),
-        source_context: Some(sample_source_context()),
+        text: text.into(),
+        source_context: Some(sample_source_context(text)),
         vector: vec![1.0, 0.5, -0.25, 0.125],
         model_fingerprint: FP,
         session_id: 1,
@@ -545,7 +585,7 @@ fn sample_encode_response() -> EncodeResponse {
         space_id: SPACE,
         session_id: 1,
         kind: MemoryKindWire::Episodic,
-        created_at_unix_nanos: 1_700_000_000_000_000_000,
+        ingested_at: INGESTED_AT,
         edges_out_count: 1,
         embedding_model_fp: FP,
         pending_stages: vec![StageKind::AutoEdge],
@@ -595,7 +635,7 @@ fn sample_encode_response_trace() -> EncodeResponse {
                         memory_id: mid(),
                         kind: 0,
                         salience: 0.5,
-                        ingested_at: 1_700_000_000_000_000_000,
+                        ingested_at: INGESTED_AT,
                         created_at: Some(civil_created_at()),
                         vector_dim: 384,
                         text_len: 42,
@@ -822,13 +862,45 @@ fn sample_statement_list() -> StatementListResponseFrame {
     }
 }
 
+fn sample_typed_relation_identity(
+    relation_id: [u8; 16],
+    relation_type: &str,
+    assertion_id: Option<AssertionId>,
+) -> TypedRelationIdentity {
+    TypedRelationIdentity {
+        relation_id,
+        relation_type: relation_type.into(),
+        assertion_id,
+    }
+}
+
+fn sample_relation_origin() -> AssertionId {
+    DerivationKey::new(INSPECT_MEMORY, DerivationGeneration::new(3).unwrap())
+        .unwrap()
+        .assertion_id(1)
+}
+
+fn sample_generic_relation_identity() -> GenericRelationIdentity {
+    GenericRelationIdentity {
+        assertion_id: sample_relation_origin(),
+        ordinal: 2,
+        label: GenericRelationLabel::new(
+            GenericRelationSlot::Participant,
+            "collaborate".into(),
+            "work together on a shared effort".into(),
+            "en".into(),
+        )
+        .unwrap(),
+    }
+}
+
 fn sample_relation_view() -> RelationView {
-    RelationView {
-        relation_id: RID,
+    RelationView::Typed(TypedRelationView {
+        identity: sample_typed_relation_identity(RID, "org:mentors", None),
         chain_root: RID,
-        relation_type: "org:mentors".into(),
-        polarity: Polarity::Affirmed,
-        modality: Modality::Actual,
+        polarity: AssertionPolarity::Positive,
+        modality: AssertionModality::Actual,
+        recurrence: Recurrence::Single,
         from_entity: EID,
         to_entity: SPACE,
         properties_blob: Vec::new(),
@@ -844,14 +916,24 @@ fn sample_relation_view() -> RelationView {
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
         flags: 0,
-    }
+    })
 }
 
 fn sample_relation_list() -> RelationListFromResponseFrame {
     RelationListFromResponseFrame {
-        items: vec![sample_relation_view()],
+        items: vec![
+            sample_relation_view(),
+            RelationView::Generic(GenericRelationView {
+                identity: sample_generic_relation_identity(),
+                from_entity: EID,
+                to_entity: SPACE,
+                polarity: AssertionPolarity::Negative,
+                modality: AssertionModality::Scheduled,
+                recurrence: Recurrence::Recurring,
+            }),
+        ],
         next_cursor: Vec::new(),
-        cumulative_count: 1,
+        cumulative_count: 2,
         is_final: true,
     }
 }
@@ -1126,7 +1208,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
     let assertion = Assertion::new(
         AssertionParts {
             id: 1,
-            text: INSPECT_TEXT.into(),
+            text: INSPECT_FACT.into(),
             span: Span::new(0, INSPECT_TEXT.len() as u32).unwrap(),
             kind: AssertionKind::State,
             predicate: Some(
@@ -1141,7 +1223,14 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 )
                 .unwrap(),
             ),
-            roles: Vec::new(),
+            roles: vec![Role::Subject(CitedValue {
+                value: Value::Entity {
+                    id: EntityId::from_bytes(EID),
+                    text: Some("niraj".into()),
+                },
+                citation: Citation::Span(Span::new(0, 5).unwrap()),
+                schema_role: None,
+            })],
             circumstances: Vec::new(),
             polarity: AssertionPolarity::Positive,
             modality: AssertionModality::Actual,
@@ -1157,7 +1246,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
     .unwrap();
     MemoryInspectResponse {
         diagnostics: None,
-        source_context: Some(sample_source_context()),
+        source_context: Some(sample_source_context(INSPECT_TEXT)),
         assertion_inspect: Some(sample_assertion_inspect(vec![assertion])),
         memory_id: INSPECT_MEMORY.raw(),
         text: INSPECT_TEXT.into(),
@@ -1168,10 +1257,10 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 memory_id: INSPECT_MEMORY.raw(),
                 kind: 0,
                 salience: 0.5,
-                ingested_at: 1_700_000_000_000_000_000,
+                ingested_at: INGESTED_AT,
                 created_at: Some(civil_created_at()),
                 vector_dim: 384,
-                text_len: 20,
+                text_len: INSPECT_TEXT.len() as u32,
                 lsn: 42,
             }),
             keyword_fields: vec![EncodeStageKeywordField {
@@ -1261,7 +1350,7 @@ fn sample_memory_list_response() -> MemoryListResponseFrame {
             text: "the sky is blue".into(),
             kind: 0,
             state: 0,
-            ingested_at: 1_700_000_000_000_000_000,
+            ingested_at: INGESTED_AT,
             created_at: Some(civil_created_at()),
             last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
             salience: 0.5,
@@ -1296,10 +1385,8 @@ fn sample_graph_fetch_request() -> GraphFetchRequest {
 }
 
 fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
-    // Two memory ids for the memory layer; distinct from EID/RID so the
-    // node-kind byte is what disambiguates the id-space, not the bytes.
-    const MEM_A: [u8; 16] = [0x66; 16];
-    const MEM_B: [u8; 16] = [0x77; 16];
+    const MEM_A: [u8; 16] = MemoryId::pack(7, 43, 2).to_be_bytes();
+    const MEM_B: [u8; 16] = MemoryId::pack(7, 44, 1).to_be_bytes();
     GraphFetchResponseFrame {
         nodes: vec![
             GraphNode {
@@ -1333,16 +1420,34 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: RID,
                 kind: 0,
                 label: "brain:works_at".into(),
-                polarity: Some(Polarity::Denied),
-                modality: Some(Modality::Scheduled),
+                relation: Some(RelationIdentity::Typed(sample_typed_relation_identity(
+                    [0x5a; 16],
+                    "brain:works_at",
+                    Some(sample_relation_origin()),
+                ))),
+                polarity: Some(AssertionPolarity::Negative),
+                modality: Some(AssertionModality::Scheduled),
+                recurrence: Some(Recurrence::Single),
+            },
+            GraphEdge {
+                from_id: EID,
+                to_id: RID,
+                kind: 0,
+                label: "collaborate".into(),
+                relation: Some(RelationIdentity::Generic(sample_generic_relation_identity())),
+                polarity: Some(AssertionPolarity::Positive),
+                modality: Some(AssertionModality::Actual),
+                recurrence: Some(Recurrence::Recurring),
             },
             GraphEdge {
                 from_id: MEM_A,
                 to_id: EID,
                 kind: 3,
                 label: String::new(),
+                relation: None,
                 polarity: None,
                 modality: None,
+                recurrence: None,
             },
             // Memory↔memory builtin edges: one symmetric (SimilarTo = 7),
             // one directional (FollowedBy = 5). The kind byte alone tells
@@ -1352,16 +1457,20 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: MEM_B,
                 kind: 7,
                 label: "similar_to".into(),
+                relation: None,
                 polarity: None,
                 modality: None,
+                recurrence: None,
             },
             GraphEdge {
                 from_id: MEM_A,
                 to_id: MEM_B,
                 kind: 5,
                 label: "followed_by".into(),
+                relation: None,
                 polarity: None,
                 modality: None,
+                recurrence: None,
             },
         ],
         // Non-empty: exercises the `Vec<u8>` array-of-ints cursor on the
@@ -1698,7 +1807,12 @@ define predicate calibrated {
     kind: Event
     subject: Entity<Instrument>
     object: Value<text>
-    roles: [subject: required Entity<Instrument>, object: required text, method: optional text]
+    roles: [
+        subject: required Entity<Instrument> slot subject,
+        object: required text slot object,
+        method: optional text slot manner,
+        tolerance: optional quantity slot quantity of object,
+    ]
 }
 "#
         .into(),
@@ -1876,7 +1990,7 @@ define predicate calibrated {
     // Ordinary PASSAGES recall with one statement-sourced memory.
     let recalled_memory = MemoryId::pack(7, 43, 2);
     let recalled_text = "Ana likes coffee since yesterday";
-    let promoted_event = PromotedAssertionView {
+    let promoted_assertion = PromotedAssertionView {
         assertion_id: DerivationKey::new(recalled_memory, DerivationGeneration::new(3).unwrap())
             .unwrap()
             .assertion_id(2),
@@ -1921,7 +2035,7 @@ define predicate calibrated {
             kind: MemoryKindWire::Episodic,
             space_id: SPACE,
             session_id: 1,
-            ingested_at: 0,
+            ingested_at: INGESTED_AT,
             last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: vec![RetrieverNameWire::Statement],
@@ -1929,17 +2043,9 @@ define predicate calibrated {
                 brain_protocol::ExchangeMember {
                     memory_id: MemoryId::pack(7, 42, 2).raw(),
                     text: "What does Ana like?".into(),
-                    created_at: Some(
-                        (&CreatedAt::new(
-                            TimePoint::Instant(7),
-                            TimePrecision::Nanos,
-                            Some(brain_core::nodes::Zone::Offset(ZoneOffset::UTC)),
-                        )
-                        .unwrap())
-                            .into(),
-                    ),
+                    created_at: None,
                     promoted_assertion: None,
-                    ingested_at: 0,
+                    ingested_at: INGESTED_AT - 100,
                     speaker: Some("Bo".into()),
                     matched: false,
                 },
@@ -1947,8 +2053,8 @@ define predicate calibrated {
                     memory_id: recalled_memory.raw(),
                     text: recalled_text.into(),
                     created_at: Some(civil_created_at()),
-                    promoted_assertion: Some(promoted_event.clone()),
-                    ingested_at: 0,
+                    promoted_assertion: Some(promoted_assertion.clone()),
+                    ingested_at: INGESTED_AT,
                     speaker: None,
                     matched: true,
                 },
@@ -1966,7 +2072,7 @@ define predicate calibrated {
             flags: 1,
             consolidated_at_unix_nanos: None,
             created_at: Some(civil_created_at()),
-            promoted_assertion: Some(promoted_event),
+            promoted_assertion: Some(promoted_assertion),
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
@@ -2069,9 +2175,9 @@ define predicate calibrated {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
-        memories: Vec::new(),
+        memories: recall_resp.memories.clone(),
         is_final: true,
-        cumulative_count: 0,
+        cumulative_count: 1,
         estimated_remaining: Some(0),
         trace: Some(Box::new(RecallTrace {
             occurrence: brain_protocol::ops::memory::RecallTraceOccurrence {
@@ -3758,12 +3864,16 @@ define predicate calibrated {
     //
     // `rel_view_tip` is a chain tip that was later tombstoned by a FORGET
     // cascade; `rel_view_prior` is the superseded predecessor.
-    let rel_view_tip = RelationView {
-        relation_id: REL_NEW_ID,
+    let rel_view_tip = RelationView::Typed(TypedRelationView {
+        identity: sample_typed_relation_identity(
+            REL_NEW_ID,
+            "org:reports_to",
+            Some(sample_relation_origin()),
+        ),
         chain_root: REL_ID,
-        relation_type: "org:reports_to".into(),
-        polarity: Polarity::Affirmed,
-        modality: Modality::Actual,
+        polarity: AssertionPolarity::Positive,
+        modality: AssertionModality::Actual,
+        recurrence: Recurrence::Single,
         from_entity: EID,
         to_entity: REL_TO_EID,
         properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
@@ -3786,13 +3896,13 @@ define predicate calibrated {
         tombstoned_at_unix_nanos: EVENT_AT + 172_800_000_000_000,
         // bit 0 = is_symmetric.
         flags: 1,
-    };
-    let rel_view_prior = RelationView {
-        relation_id: REL_OLD_ID,
+    });
+    let rel_view_prior = RelationView::Typed(TypedRelationView {
+        identity: sample_typed_relation_identity(REL_OLD_ID, "org:mentors", None),
         chain_root: REL_ID,
-        relation_type: "org:mentors".into(),
-        polarity: Polarity::Affirmed,
-        modality: Modality::Actual,
+        polarity: AssertionPolarity::Positive,
+        modality: AssertionModality::Actual,
+        recurrence: Recurrence::Single,
         // Reversed endpoints relative to `rel_view_tip`: this is the LIST_TO
         // direction, and swapping `from_entity` / `to_entity` must change bytes.
         from_entity: REL_TO_EID,
@@ -3810,7 +3920,7 @@ define predicate calibrated {
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
         flags: 0,
-    };
+    });
 
     // RELATION_GET reply (0x01D1). Pins the `{relation, returned_via_supersession}`
     // wrapper — an SDK that returns the bare `RelationView` for GET (easy to do,
@@ -3878,33 +3988,41 @@ define predicate calibrated {
             TraversalPathWire {
                 steps: vec![
                     TraversalStepWire {
-                        relation_id: REL_ID,
+                        identity: RelationIdentity::Typed(sample_typed_relation_identity(
+                            REL_ID,
+                            "org:mentors",
+                            None,
+                        )),
                         from: EID,
                         to: REL_TO_EID,
-                        relation_type: "org:mentors".into(),
-                        polarity: Polarity::Affirmed,
-                        modality: Modality::Actual,
+                        polarity: AssertionPolarity::Positive,
+                        modality: AssertionModality::Actual,
+                        recurrence: Recurrence::Single,
                         depth: 1,
                     },
                     TraversalStepWire {
-                        relation_id: REL_NEW_ID,
+                        identity: RelationIdentity::Typed(sample_typed_relation_identity(
+                            REL_NEW_ID,
+                            "org:reports_to",
+                            Some(sample_relation_origin()),
+                        )),
                         from: REL_TO_EID,
                         to: SID,
-                        relation_type: "org:reports_to".into(),
-                        polarity: Polarity::Affirmed,
-                        modality: Modality::Actual,
+                        polarity: AssertionPolarity::Positive,
+                        modality: AssertionModality::Actual,
+                        recurrence: Recurrence::Single,
                         depth: 2,
                     },
                 ],
             },
             TraversalPathWire {
                 steps: vec![TraversalStepWire {
-                    relation_id: REL_OLD_ID,
+                    identity: RelationIdentity::Generic(sample_generic_relation_identity()),
                     from: EID,
                     to: SID,
-                    relation_type: "org:collaborates_with".into(),
-                    polarity: Polarity::Affirmed,
-                    modality: Modality::Actual,
+                    polarity: AssertionPolarity::Positive,
+                    modality: AssertionModality::Actual,
+                    recurrence: Recurrence::Recurring,
                     depth: 1,
                 }],
             },
@@ -4841,7 +4959,7 @@ define predicate calibrated {
         space_id: SPACE,
         session_id: 9,
         kind: MemoryKindWire::Semantic,
-        created_at_unix_nanos: EVENT_AT,
+        ingested_at: INGESTED_AT + 77,
         edges_out_count: 5,
         embedding_model_fp: FP,
         pending_stages: vec![StageKind::Extractor, StageKind::AutoEdge],
@@ -4985,15 +5103,12 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
 // Harness
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("conformance")
         .join("corpus")
-}
-
-fn blessing() -> bool {
-    std::env::var("BRAIN_CONFORMANCE_BLESS").as_deref() == Ok("1")
 }
 
 #[derive(Serialize)]
@@ -5005,6 +5120,7 @@ struct ManifestEntry {
 }
 
 #[test]
+#[cfg(test)]
 fn envelope_roundtrip() {
     let request = RequestBody::EncodeVectorDirect(sample_encode_vector_direct());
     let request_case = req_case("vector", request.clone(), &sample_encode_vector_direct());
@@ -5037,16 +5153,19 @@ fn envelope_roundtrip() {
     }
 }
 
+#[cfg(test)]
 fn wire_map(bytes: &[u8]) -> Cbor {
     ciborium::from_reader(bytes).expect("native CBOR payload")
 }
 
+#[cfg(test)]
 fn wire_bytes(value: &Cbor) -> Vec<u8> {
     let mut bytes = Vec::new();
     ciborium::into_writer(value, &mut bytes).expect("encode CBOR test payload");
     bytes
 }
 
+#[cfg(test)]
 fn wire_field<'a>(value: &'a Cbor, key: &str) -> Option<&'a Cbor> {
     value
         .as_map()
@@ -5056,6 +5175,7 @@ fn wire_field<'a>(value: &'a Cbor, key: &str) -> Option<&'a Cbor> {
         .map(|(_, value)| value)
 }
 
+#[cfg(test)]
 fn wire_at<'a>(mut value: &'a Cbor, path: &[&str]) -> &'a Cbor {
     for key in path {
         value = wire_field(value, key).unwrap_or_else(|| panic!("missing CBOR key {key}"));
@@ -5063,10 +5183,12 @@ fn wire_at<'a>(mut value: &'a Cbor, path: &[&str]) -> &'a Cbor {
     value
 }
 
+#[cfg(test)]
 fn wire_rows<'a>(value: &'a Cbor, path: &[&str]) -> &'a [Cbor] {
     wire_at(value, path).as_array().expect("CBOR array")
 }
 
+#[cfg(test)]
 fn set_wire_field(map: &mut Cbor, path: &[&str], value: Cbor) {
     let (key, rest) = path.split_first().expect("CBOR field path");
     let fields = map.as_map_mut().expect("CBOR map");
@@ -5085,19 +5207,23 @@ fn set_wire_field(map: &mut Cbor, path: &[&str], value: Cbor) {
     }
 }
 
+#[cfg(test)]
 fn with_wire_field(mut map: Cbor, key: &str, value: Cbor) -> Cbor {
     set_wire_field(&mut map, &[key], value);
     map
 }
 
+#[cfg(test)]
 fn assert_wire_text(map: &Cbor, path: &[&str], text: &str) {
     assert_eq!(wire_at(map, path).as_text(), Some(text), "{path:?}");
 }
 
+#[cfg(test)]
 fn assert_wire_bytes(map: &Cbor, path: &[&str], bytes: &[u8]) {
     assert_eq!(wire_at(map, path), &Cbor::Bytes(bytes.to_vec()), "{path:?}");
 }
 
+#[cfg(test)]
 fn assert_malformed<T: std::fmt::Debug>(
     case: &str,
     decoded: Result<T, brain_protocol::ProtocolError>,
@@ -5106,6 +5232,7 @@ fn assert_malformed<T: std::fmt::Debug>(
     assert_eq!(err.code(), ErrorCode::MalformedPayload, "{case}: {err}");
 }
 
+#[cfg(test)]
 fn request_wire(request: RequestBody) -> Cbor {
     let bytes = request.encode();
     assert_eq!(
@@ -5115,6 +5242,7 @@ fn request_wire(request: RequestBody) -> Cbor {
     wire_map(&bytes)
 }
 
+#[cfg(test)]
 fn response_wire(response: ResponseBody) -> Cbor {
     let bytes = response.encode();
     assert_eq!(
@@ -5124,11 +5252,13 @@ fn response_wire(response: ResponseBody) -> Cbor {
     wire_map(&bytes)
 }
 
+#[cfg(test)]
 fn golden_request(opcode: Opcode, golden: &[u8]) -> RequestBody {
     let (_, body) = RequestEnvelope::decode_prefix(golden).expect("golden request envelope");
     RequestBody::decode(opcode, body).expect("golden request body")
 }
 
+#[cfg(test)]
 fn golden_response(opcode: Opcode, golden: &[u8]) -> ResponseBody {
     let (_, body) = ResponseEnvelope::decode_prefix(golden).expect("golden response envelope");
     ResponseBody::decode(opcode, body).expect("golden response body")
@@ -5184,6 +5314,7 @@ fn multihop_native_contract_roundtrip() {
     );
 }
 
+#[cfg(test)]
 fn trace_sample<T>(observed: u64, rows: Vec<T>) -> TraceSection<T> {
     TraceSection {
         observed,
@@ -5216,6 +5347,7 @@ fn compose_time_path_roundtrips_with_stable_reason() {
     assert!(ciborium::from_reader::<ComposeReceiptRowView, _>(bytes.as_slice()).is_err());
 }
 
+#[cfg(test)]
 fn multihop_diagnostic_matrix() {
     let mut inspect = golden_request(
         Opcode::MemoryInspectReq,
@@ -5366,13 +5498,17 @@ fn multihop_diagnostic_matrix() {
     let inspected = response_wire(ResponseBody::MemoryInspect(Box::new(inspect)));
     let assertion_inspect = wire_at(&inspected, &["assertion_inspect"]);
     let assertion = &wire_rows(assertion_inspect, &["assertions"])[0];
-    assert_wire_text(assertion, &["predicate", "open", "lemma"], "observe");
-    assert_wire_text(
-        assertion,
-        &["predicate", "open", "gloss"],
-        "state an observation",
+    assert_wire_text(assertion, &["predicate", "base_form"], "work");
+    assert_wire_text(assertion, &["predicate", "definition"], "perform work");
+    assert_wire_text(assertion, &["text"], INSPECT_FACT);
+    assert_eq!(
+        wire_at(assertion, &["span", "start"]).as_integer(),
+        Some(0.into())
     );
-    assert_eq!(wire_rows(assertion, &["fact_text"]).len(), 1);
+    assert_eq!(
+        wire_at(assertion, &["span", "end"]).as_integer(),
+        Some((INSPECT_TEXT.len() as u32).into())
+    );
     assert!(wire_field(assertion, "evidence").is_none());
     assert_wire_bytes(
         assertion,
@@ -5412,9 +5548,12 @@ fn multihop_diagnostic_matrix() {
     assert_wire_text(candidate, &["disposition", "dropped"], "invalid_role_shape");
 }
 
+#[cfg(test)]
 const EVENT_PAGE_CEILING: u32 = 1_000;
+#[cfg(test)]
 const EVENT_CURSOR_BYTES: [u8; 57] = [0xa5; 57];
 
+#[cfg(test)]
 fn multihop_event_request_matrix(request: RecallRequest) -> Cbor {
     let entity = EntityId::from_bytes(EID);
     let other = EntityId::from_bytes(SID);
@@ -5633,6 +5772,7 @@ fn multihop_event_request_matrix(request: RecallRequest) -> Cbor {
     intersect
 }
 
+#[cfg(test)]
 fn decode_event_request(bytes: &[u8]) -> RecallRequest {
     let RequestBody::Recall(request) = RequestBody::decode(Opcode::RecallReq, bytes).unwrap()
     else {
@@ -5641,6 +5781,7 @@ fn decode_event_request(bytes: &[u8]) -> RecallRequest {
     request
 }
 
+#[cfg(test)]
 fn assert_invalid_event_request(case: &str, request: RecallRequest) {
     let result = validate_event_operator(&request, EVENT_PAGE_CEILING);
     assert!(
@@ -5649,6 +5790,7 @@ fn assert_invalid_event_request(case: &str, request: RecallRequest) {
     );
 }
 
+#[cfg(test)]
 fn assert_bad_event_request(request: &Cbor, path: &[&str], value: Cbor) {
     let mut request = request.clone();
     let path = [&["event_operator"][..], path].concat();
@@ -5659,6 +5801,7 @@ fn assert_bad_event_request(request: &Cbor, path: &[&str], value: Cbor) {
     );
 }
 
+#[cfg(test)]
 fn multihop_event_result_matrix() -> Cbor {
     let witness = EventWitnessWire {
         memory_id: mid().to_be_bytes(),
@@ -5824,6 +5967,7 @@ fn multihop_event_result_matrix() -> Cbor {
     paged
 }
 
+#[cfg(test)]
 fn event_response_wire(result: EventResultWire, evidence_complete: bool) -> Cbor {
     let frame = RecallResponseFrame::for_event(result.clone(), None);
     assert_eq!(frame.event_result, Some(result));
@@ -5839,84 +5983,33 @@ fn event_response_wire(result: EventResultWire, evidence_complete: bool) -> Cbor
     response_wire(ResponseBody::Recall(frame))
 }
 
+#[cfg(test)]
 fn assert_bad_event_result(response: &Cbor, case: &str, result: Cbor) {
     let bytes = wire_bytes(&with_wire_field(response.clone(), "event_result", result));
     assert_malformed(case, ResponseBody::decode(Opcode::RecallResp, &bytes));
 }
 
-#[test]
-fn wire_encoding_matches_golden_corpus_bytes() {
-    let dir = corpus_dir();
-    let cases = corpus();
-    let bless = blessing();
-
-    if bless {
-        fs::create_dir_all(&dir).expect("create corpus dir");
-    }
-
-    let mut failures: Vec<String> = Vec::new();
-    let mut manifest: Vec<ManifestEntry> = Vec::new();
-
-    for case in &cases {
-        let bin_path = dir.join(format!("{}.bin", case.name));
-        let json_path = dir.join(format!("{}.json", case.name));
-
-        if bless {
-            fs::write(&bin_path, &case.bytes).expect("write golden .bin");
-            fs::write(&json_path, format!("{}\n", case.json)).expect("write golden .json");
-        } else {
-            match fs::read(&bin_path) {
-                Ok(golden) => {
-                    if golden != case.bytes {
-                        failures.push(format!(
-                            "{}: encoded bytes ({}) != golden ({}). Re-bless if intentional.",
-                            case.name,
-                            case.bytes.len(),
-                            golden.len()
-                        ));
-                    }
-                    if let Err(reason) = (case.roundtrip)(&golden) {
-                        failures.push(format!("{}: {reason}", case.name));
-                    }
-                }
-                Err(_) => failures.push(format!(
-                    "{}: missing golden fixture {}. \
-                     Run with BRAIN_CONFORMANCE_BLESS=1 to generate.",
-                    case.name,
-                    bin_path.display()
-                )),
-            }
-            match fs::read_to_string(&json_path) {
-                Ok(golden) if golden == format!("{}\n", case.json) => {}
-                Ok(_) => failures.push(format!("{}: JSON mirror differs from golden", case.name)),
-                Err(error) => failures.push(format!("{}: {error}", json_path.display())),
-            }
-        }
-
-        manifest.push(ManifestEntry {
+fn manifest_json(cases: &[Case]) -> String {
+    let manifest: Vec<_> = cases
+        .iter()
+        .map(|case| ManifestEntry {
             name: case.name.to_string(),
             opcode: format!("0x{:04X}", case.opcode.as_u16()),
             kind: case.kind.as_str().to_string(),
             payload_len: case.bytes.len(),
-        });
-    }
+        })
+        .collect();
+    serde_json::to_string_pretty(&manifest).expect("serialize manifest") + "\n"
+}
 
-    // Determinism self-check: rebuilding and re-encoding must be byte-identical.
-    for case in &cases {
-        let again = (case.reencode)();
-        if again != case.bytes {
-            failures.push(format!(
-                "{}: nondeterministic encoding (re-encode produced different bytes)",
-                case.name
-            ));
-        }
-    }
-
-    // Coverage drift guard: every required family must have at least one case
-    // for its opcode.
+fn corpus_failures(cases: &[Case]) -> Vec<String> {
+    let mut failures = Vec::new();
     let mut covered = std::collections::BTreeSet::new();
-    for case in &cases {
+    for case in cases {
         covered.insert(case.opcode.as_u16());
+        if (case.reencode)() != case.bytes {
+            failures.push(format!("{}: nondeterministic encoding", case.name));
+        }
     }
     for (family, op) in required_families() {
         if !covered.contains(&op.as_u16()) {
@@ -5926,29 +6019,86 @@ fn wire_encoding_matches_golden_corpus_bytes() {
             ));
         }
     }
+    failures
+}
 
-    if bless {
-        let manifest_json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
-        fs::write(dir.join("index.json"), format!("{manifest_json}\n")).expect("write index.json");
-        eprintln!("blessed {} fixtures into {}", cases.len(), dir.display());
-    } else {
-        let index_path = dir.join("index.json");
-        match fs::read_to_string(&index_path) {
-            Ok(s) => {
-                let expected =
-                    serde_json::to_string_pretty(&manifest).expect("serialize manifest") + "\n";
-                if s != expected {
-                    failures.push(
-                        "index.json out of date. Re-bless with BRAIN_CONFORMANCE_BLESS=1."
-                            .to_string(),
-                    );
+#[cfg(not(test))]
+pub fn write_conformance_corpus(output: &Path) -> io::Result<usize> {
+    let cases = corpus();
+    let mut failures = corpus_failures(&cases);
+    for case in &cases {
+        if let Err(reason) = (case.roundtrip)(&case.bytes) {
+            failures.push(format!("{}: {reason}", case.name));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            failures.join("\n"),
+        ));
+    }
+
+    for case in &cases {
+        write_candidate(&output.join(format!("{}.bin", case.name)), &case.bytes)?;
+        write_candidate(
+            &output.join(format!("{}.json", case.name)),
+            format!("{}\n", case.json).as_bytes(),
+        )?;
+    }
+    write_candidate(&output.join("index.json"), manifest_json(&cases).as_bytes())?;
+    Ok(cases.len())
+}
+
+#[cfg(not(test))]
+fn write_candidate(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let staging = path.with_extension(format!("candidate-{}", uuid::Uuid::new_v4()));
+    let write = || {
+        let mut file = fs::File::create_new(&staging)?;
+        file.write_all(contents)?;
+        drop(file);
+        fs::rename(staging, path)
+    };
+    write().map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+#[test]
+fn wire_encoding_matches_golden_corpus_bytes() {
+    let dir = corpus_dir();
+    let cases = corpus();
+    let mut failures = corpus_failures(&cases);
+
+    for case in &cases {
+        let bin_path = dir.join(format!("{}.bin", case.name));
+        let json_path = dir.join(format!("{}.json", case.name));
+
+        match fs::read(&bin_path) {
+            Ok(golden) => {
+                if golden != case.bytes {
+                    failures.push(format!(
+                        "{}: encoded bytes ({}) != golden ({})",
+                        case.name,
+                        case.bytes.len(),
+                        golden.len()
+                    ));
+                }
+                if let Err(reason) = (case.roundtrip)(&golden) {
+                    failures.push(format!("{}: {reason}", case.name));
                 }
             }
-            Err(_) => failures.push(format!(
-                "missing {}. Run with BRAIN_CONFORMANCE_BLESS=1.",
-                index_path.display()
-            )),
+            Err(error) => failures.push(format!("{}: {error}", bin_path.display())),
         }
+        match fs::read_to_string(&json_path) {
+            Ok(golden) if golden == format!("{}\n", case.json) => {}
+            Ok(_) => failures.push(format!("{}: JSON mirror differs from golden", case.name)),
+            Err(error) => failures.push(format!("{}: {error}", json_path.display())),
+        }
+    }
+
+    let index_path = dir.join("index.json");
+    match fs::read_to_string(&index_path) {
+        Ok(golden) if golden == manifest_json(&cases) => {}
+        Ok(_) => failures.push("index.json differs from golden".to_string()),
+        Err(error) => failures.push(format!("{}: {error}", index_path.display())),
     }
 
     assert!(

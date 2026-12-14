@@ -16,10 +16,12 @@
 //! standard graph-render pattern and is what lets the cursor stay a single
 //! keyset position instead of a growing "seen" set.
 
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{Modality, Polarity, Recurrence};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::assertion_read::{ModalityCodec, PolarityCodec, RecurrenceCodec};
 use super::memory::ActAs;
+use super::relation::RelationIdentity;
 
 // ============================================================
 // GRAPH_FETCH — full-space graph export
@@ -59,8 +61,7 @@ pub enum GraphNodeKindWire {
 )]
 #[repr(u8)]
 pub enum GraphEdgeKindWire {
-    /// Entity→entity link from the relations table (a `Relation`-kind fact).
-    /// `label` is the relation-type's canonical name.
+    /// Entity→entity link with a scoped generic or typed relation identity.
     Relation = 0,
     /// Entity→entity link derived from a statement whose object is an
     /// entity (a `Fact`/`Event`/`Preference`-kind statement). `label` is the
@@ -102,7 +103,7 @@ pub enum GraphEdgeKindWire {
 /// `kind` byte says which id-space it is.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GraphNode {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: [u8; 16],
     /// 0 = Entity, 1 = Statement, 2 = Memory (see [`GraphNodeKindWire`]).
     pub kind: u8,
@@ -114,7 +115,7 @@ pub struct GraphNode {
 }
 
 /// One graph edge between two nodes, identified by their 16-byte ids.
-/// Relation edges carry both qualifiers. All other edges omit them.
+/// Relation edges carry their projection identity and all three qualifiers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphEdge {
     pub from_id: [u8; 16],
@@ -122,36 +123,50 @@ pub struct GraphEdge {
     /// 0 = Relation, 1 = Fact, 2 = HasStatement, 3 = Mentions, 4..=11 = the
     /// memory↔memory builtin kinds (see [`GraphEdgeKindWire`]).
     pub kind: u8,
-    /// Predicate / relation-type label; empty for `Mentions`.
+    /// Display label, empty for `Mentions`.
     pub label: String,
+    pub relation: Option<RelationIdentity>,
     pub polarity: Option<Polarity>,
     pub modality: Option<Modality>,
+    pub recurrence: Option<Recurrence>,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "GraphEdge")]
+#[serde(remote = "GraphEdge", deny_unknown_fields)]
 struct GraphEdgeFields {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     from_id: [u8; 16],
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     to_id: [u8; 16],
     kind: u8,
     label: String,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_qualifier"
+        deserialize_with = "deserialize_present"
+    )]
+    relation: Option<RelationIdentity>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_polarity"
     )]
     polarity: Option<Polarity>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_qualifier"
+        with = "optional_modality"
     )]
     modality: Option<Modality>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_recurrence"
+    )]
+    recurrence: Option<Recurrence>,
 }
 
-fn deserialize_qualifier<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -159,21 +174,55 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+macro_rules! optional_qualifier {
+    ($module:ident, $value:ty, $codec:literal) => {
+        mod $module {
+            use super::*;
+
+            #[derive(Serialize, Deserialize)]
+            struct Wire(#[serde(with = $codec)] $value);
+
+            pub fn serialize<S: Serializer>(
+                value: &Option<$value>,
+                serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                value.map(Wire).serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Option<$value>, D::Error> {
+                Wire::deserialize(deserializer).map(|wire| Some(wire.0))
+            }
+        }
+    };
+}
+
+optional_qualifier!(optional_polarity, Polarity, "PolarityCodec");
+optional_qualifier!(optional_modality, Modality, "ModalityCodec");
+optional_qualifier!(optional_recurrence, Recurrence, "RecurrenceCodec");
+
 #[derive(Debug, thiserror::Error)]
 enum GraphEdgeQualificationError {
-    #[error("relation graph edges require polarity and modality")]
+    #[error("relation graph edges require an identity, polarity, modality and recurrence")]
     Missing,
-    #[error("only relation graph edges can carry polarity or modality")]
+    #[error("only relation graph edges can carry a relation identity or qualification")]
     Unexpected,
 }
 
 impl GraphEdge {
     fn validate_qualification(&self) -> Result<(), GraphEdgeQualificationError> {
         let is_relation = self.kind == GraphEdgeKindWire::Relation as u8;
-        match (is_relation, self.polarity, self.modality) {
-            (true, Some(_), Some(_)) | (false, None, None) => Ok(()),
-            (true, _, _) => Err(GraphEdgeQualificationError::Missing),
-            (false, _, _) => Err(GraphEdgeQualificationError::Unexpected),
+        match (
+            is_relation,
+            &self.relation,
+            self.polarity,
+            self.modality,
+            self.recurrence,
+        ) {
+            (true, Some(_), Some(_), Some(_), Some(_)) | (false, None, None, None, None) => Ok(()),
+            (true, ..) => Err(GraphEdgeQualificationError::Missing),
+            (false, ..) => Err(GraphEdgeQualificationError::Unexpected),
         }
     }
 }

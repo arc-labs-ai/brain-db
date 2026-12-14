@@ -50,6 +50,7 @@ pub enum SpaceEncodeIntentError {
 
 /// Owns a validated write and its exact request scope. The consuming owner
 /// must independently hold current placement, file and key authority.
+/// The write carries the accepted ingestion stamp and optional source provenance.
 pub struct SpaceEncodeIntent {
     request_key: SpaceEncodeRequestKey,
     memory_id: MemoryId,
@@ -211,7 +212,7 @@ mod tests {
             session_id: SessionId(6),
             subject: None,
             tier: TrustTier::Observed,
-            created_at_unix_nanos: 22,
+            ingested_at: 22,
             arena_slot: slot,
             embedding_model_fp: [59; 16],
             content_hash: None,
@@ -428,6 +429,7 @@ mod tests {
                 text,
                 vector,
                 source_context,
+                ingested_at,
                 arena_slot,
                 ..
             }] = write.phases.as_slice()
@@ -437,6 +439,9 @@ mod tests {
             assert_eq!(buffers, (text.as_ptr(), vector.as_ptr()));
             assert_eq!(text, "quarterly garden plans");
             assert_eq!(source_context, &expected_source);
+            assert_eq!(*ingested_at, 22);
+            let created_at = source_context.as_ref().unwrap().created_at().unwrap();
+            assert_eq!(created_at.value(), TimePoint::Instant(21));
             assert_eq!(*arena_slot, 0);
         });
     }

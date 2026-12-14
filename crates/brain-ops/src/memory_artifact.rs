@@ -36,10 +36,11 @@
 //! writes the row outright, because it runs under a freshly reserved memory id
 //! where no bundle can exist yet (see [`put_sync_artifact`]).
 
-use brain_core::nodes::assertion_derivation::{AssertionId, DerivationKey};
 use brain_core::nodes::assertion_derivation::{
-    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    AssertionId, AssertionSetRows, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
+    MAX_SLOT_DOWNGRADES,
 };
+use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::nodes::CreatedAt;
 use brain_core::nodes::SourceContext;
@@ -55,8 +56,9 @@ use brain_metadata::tables::statement::{
     STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
 };
 use brain_metadata::{
-    DerivedDocumentPath, DerivedSearchDocument, EventLookup, EventPosting, EventPostingStart,
-    EventProjection, MetadataDb, RowScope, SpaceAssertionTable, SubjectDataKeys, TextReader,
+    AssertionProjection, DerivedDocumentPath, DerivedSearchDocument, EventLookup, EventPosting,
+    EventPostingStart, EventProjection, MetadataDb, RowScope, SpaceAssertionTable, SubjectDataKeys,
+    TextReader,
 };
 use brain_planner::executor::{TraceBudget, TraceLimits};
 use brain_protocol::envelope::response::{
@@ -73,9 +75,10 @@ use brain_protocol::ops::memory::{
     InspectOccurrenceKind, InspectPostingKey, InspectPostingMembership, InspectProjection,
     InspectReaderIndex, InspectReaderParity, InspectReaderState, InspectRelationshipDocument,
     InspectSieve, InspectSieveReason, MemoryInspectDiagnostics, TraceCitation, TraceOccurrenceId,
-    TracePostingField, TraceReadBackend, TraceSection, TraceSpan, TraceTimeBounds,
-    TRACE_MAX_LABEL_BYTES, TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
+    TracePostingField, TraceReadBackend, TraceSection, TraceSpan, TRACE_MAX_LABEL_BYTES,
+    TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
 };
+use brain_protocol::ops::relation::typed_relation_qualification;
 use brain_storage::wal::payload::{AssertionSetCodecLimits, MAX_DERIVATION_RECORD_BYTES};
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable, WriteTransaction};
@@ -165,6 +168,7 @@ impl<'a> InspectArtifactSource<'a> {
         let created_at = source_context.as_ref().and_then(SourceContext::created_at);
         if let Some(record) = &mut artifact.record {
             record.created_at = created_at.map(Into::into);
+            record.ingested_at = self.row.ingested_at;
         }
 
         let table = SpaceAssertionTable::new(
@@ -187,23 +191,13 @@ impl<'a> InspectArtifactSource<'a> {
                 self.text,
             )
             .map_err(inspect_storage)?;
-        let assertion_projection = active
-            .as_ref()
-            .map(|(_, set)| {
-                let receipt =
-                    brain_metadata::project_derivation_receipt(set, DERIVATION_RECEIPT_MAX_ROWS)?;
-                let view = AssertionInspectView::new(
-                    Vec::new(),
-                    Some(receipt),
-                    set.assertions().len() as u32,
-                )?;
-                Ok::<_, brain_protocol::ops::assertion_read::AssertionReadError>((set, view))
-            })
-            .transpose()
-            .map_err(inspect_storage)?;
-
-        let failed = if assertion_projection.is_none() {
-            brain_metadata::read_failed_derivation_receipt(
+        let (receipt, total) = if let Some((_, set)) = &active {
+            let receipt =
+                brain_metadata::project_derivation_receipt(set, DERIVATION_RECEIPT_MAX_ROWS)
+                    .map_err(inspect_storage)?;
+            (Some(receipt), set.rows().len() as u32)
+        } else {
+            let receipt = brain_metadata::read_failed_derivation_receipt(
                 self.txn,
                 self.identity,
                 self.scope,
@@ -211,41 +205,37 @@ impl<'a> InspectArtifactSource<'a> {
                 self.keys,
                 DERIVATION_RECEIPT_MAX_ROWS,
             )
-            .map_err(inspect_storage)?
-            .map(|receipt| AssertionInspectView::new(Vec::new(), Some(receipt), 0))
-            .transpose()
-            .map_err(inspect_storage)?
-        } else {
-            None
+            .map_err(inspect_storage)?;
+            (receipt, 0)
         };
-        let mut sample = InspectSample::new(
-            assertion_projection
-                .as_ref()
-                .map(|(_, view)| view)
-                .or(failed.as_ref()),
-        );
-        let assertion_inspect = if let Some((set, view)) = assertion_projection {
-            let mut section = TraceSection::default();
-            for row in set.rows().take(ASSERTION_INSPECT_MAX_ROWS) {
-                if !sample.budget.record(
-                    &mut section,
-                    1,
-                    AssertionInspectRow::from(row),
-                    trace_encoded_len,
-                ) {
-                    break;
+        let envelope = receipt
+            .map(|receipt| AssertionInspectView::new(Vec::new(), Some(receipt), total))
+            .transpose()
+            .map_err(inspect_storage)?;
+        let mut sample = InspectSample::new(envelope.as_ref());
+        let assertion_inspect = match (&active, envelope) {
+            (Some((_, set)), Some(view)) => {
+                let mut section = TraceSection::default();
+                for row in set.rows().take(ASSERTION_INSPECT_MAX_ROWS) {
+                    if !sample.budget.record(
+                        &mut section,
+                        1,
+                        AssertionInspectRow::from(row),
+                        trace_encoded_len,
+                    ) {
+                        break;
+                    }
                 }
+                Some(
+                    AssertionInspectView::new(section.rows, view.receipt, total)
+                        .map_err(inspect_storage)?,
+                )
             }
-            let total = view.total_assertions();
-            Some(
-                AssertionInspectView::new(section.rows, view.receipt, total)
-                    .map_err(inspect_storage)?,
-            )
-        } else {
-            if failed.is_none() {
+            (_, None) => {
                 sample.omit(Receipt, Unavailable, 1);
+                None
             }
-            failed
+            (None, failed) => failed,
         };
 
         let mut occurrences = TraceSection::default();
@@ -255,8 +245,10 @@ impl<'a> InspectArtifactSource<'a> {
             &mut occurrences,
             &mut relationships,
             created_at,
+            active.as_ref().map(|(_, set)| set),
         )?;
-        let (mut posting_membership, indexed_terms, native_state) = self.postings(&mut sample)?;
+        let (mut posting_membership, indexed_terms, native_state) =
+            self.postings(&mut sample, source_context.as_ref())?;
         self.fact_memberships(&mut sample, &mut posting_membership)?;
         let neighbours = self.neighbours(&mut sample)?;
         let reader_parity = self.reader_parity(native_state, lexical, &mut sample)?;
@@ -294,6 +286,7 @@ impl<'a> InspectArtifactSource<'a> {
         occurrences: &mut TraceSection<InspectOccurrence>,
         relationships: &mut TraceSection<InspectRelationshipDocument>,
         created_at: Option<&CreatedAt>,
+        assertions: Option<&AssertionSetRows>,
     ) -> Result<(), OpError> {
         use InspectProjection::*;
         use InspectSieveReason::*;
@@ -346,7 +339,7 @@ impl<'a> InspectArtifactSource<'a> {
                     sample.record(
                         Relationships,
                         relationships,
-                        self.relationship(&document, relation, span)?,
+                        self.relationship(&document, relation, span, assertions)?,
                     );
                 }
                 DerivedDocumentPath::Occurrence { event } => {
@@ -384,6 +377,7 @@ impl<'a> InspectArtifactSource<'a> {
         document: &DerivedSearchDocument,
         relation: brain_core::RelationId,
         span: Option<TraceCitation>,
+        assertions: Option<&AssertionSetRows>,
     ) -> Result<Result<InspectRelationshipDocument, InspectSieveReason>, OpError> {
         let Some(citation) = span else {
             return Ok(Err(InspectSieveReason::MissingCitation));
@@ -424,19 +418,46 @@ impl<'a> InspectArtifactSource<'a> {
         let Some((subject, object)) = row.entity_endpoints() else {
             return Ok(Err(InspectSieveReason::Unresolved));
         };
+        let posting = AssertionProjection::Document(document.id())
+            .time_for_source(self.txn, self.row.memory_id(), |_| true)
+            .map_err(inspect_storage)?;
+        let (qualification, promoted_assertion) = if let Some((id, time)) = posting {
+            let Some(set) = assertions.filter(|set| {
+                set.key() == id.key() && set.source_revision() == self.row.encoded_at_lsn
+            }) else {
+                return Ok(Err(InspectSieveReason::NotLive));
+            };
+            let Ok(index) = set
+                .assertions()
+                .binary_search_by_key(&id.ordinal(), |row| row.id())
+            else {
+                return Ok(Err(InspectSieveReason::NotLive));
+            };
+            let assertion = &set.assertions()[index];
+            (
+                RelationQualification {
+                    polarity: assertion.polarity(),
+                    modality: assertion.modality(),
+                    recurrence: assertion.recurrence(),
+                },
+                Some(project_promoted_assertion(id, time, Some(self.text))?),
+            )
+        } else {
+            (
+                typed_relation_qualification(row.polarity(), row.modality()),
+                None,
+            )
+        };
         Ok(Ok(InspectRelationshipDocument {
             document_id: document.id().to_bytes(),
             citation,
             subject_id: subject.to_bytes(),
             predicate_id: row.relation_type_id,
             object_id: object.to_bytes(),
-            polarity: row.polarity(),
-            modality: row.modality(),
-            event_time: (row.valid_from_unix_nanos.is_some() || row.valid_to_unix_nanos.is_some())
-                .then_some(TraceTimeBounds {
-                    from_unix_nanos: row.valid_from_unix_nanos,
-                    until_unix_nanos: row.valid_to_unix_nanos,
-                }),
+            polarity: qualification.polarity,
+            modality: qualification.modality,
+            recurrence: qualification.recurrence,
+            promoted_assertion,
         }))
     }
 
@@ -683,6 +704,7 @@ impl<'a> InspectArtifactSource<'a> {
     fn postings(
         &self,
         sample: &mut InspectSample,
+        source_context: Option<&SourceContext>,
     ) -> Result<
         (
             TraceSection<InspectPostingMembership>,
@@ -748,12 +770,8 @@ impl<'a> InspectArtifactSource<'a> {
             None if complete => Ok(None),
             None => Err(InspectSieveReason::WorkLimit),
         };
-        if let Some(speaker) = self
-            .row
-            .open_creator(Some(self.keys), self.text)
-            .map_err(inspect_storage)?
-        {
-            let digest = key.speaker_digest(&speaker);
+        if let Some(creator) = source_context.and_then(SourceContext::creator) {
+            let digest = key.speaker_digest(creator.name());
             let row = frequency(digest.as_bytes()).map(|count| InspectPostingMembership {
                 backend: TraceReadBackend::NativePostings,
                 key: InspectPostingKey::Speaker,
@@ -1730,23 +1748,29 @@ pub fn project_promoted_assertion(
     posting: brain_metadata::EventPostingTime,
     visible_text: Option<&str>,
 ) -> Result<PromotedAssertionView, OpError> {
+    if posting
+        .assertion_id(id.memory_id())
+        .map_err(inspect_storage)?
+        != id
+    {
+        return Err(inspect_storage(
+            "promoted assertion does not match its posting",
+        ));
+    }
     let time = posting
         .event_time()
         .map_err(inspect_storage)?
         .map(|time| {
             let anchor = time
                 .anchor
-                .map(|(ordinal, relation)| {
-                    DerivationKey::new(id.memory_id(), id.generation()).map(|key| {
-                        AssertionTimeAnchorView {
-                            target: key.assertion_id(ordinal),
-                            relation,
-                            offset: None,
-                        }
-                    })
-                })
-                .transpose()
-                .map_err(inspect_storage)?;
+                .map(|(ordinal, relation)| AssertionTimeAnchorView {
+                    target: id.key().assertion_id(ordinal),
+                    relation,
+                    offset: None,
+                });
+            // Exchange text can end before the span in the complete source.
+            let visible_text =
+                visible_text.filter(|text| time.span.is_some_and(|span| span.slice(text).is_ok()));
             PromotedTimeView::new(
                 time.bounds,
                 time.precision,

@@ -300,13 +300,27 @@ local namespace, subject, session, ID, trust tier and router-selected metadata.
 The standalone encode and the ENCODE member of `SpaceTransactionPayload`
 share the same checked body. `ENCODE_VECTOR_DIRECT` uses that body as well.
 
-The body carries sealed utterance bytes, optional sealed `SourceContext`, and
-the sealed embedding. The context preserves optional structured said-at,
-speaker, listener, document, attachments and locale. Source context and text
-are bound to their exact-space and subject scope. Replay restores their
-recorded bytes and preserves absence. The recorded-at audit clock is stored
-separately from said-at and from the WAL header timestamp. Assertion event
-time and validity are stored in the derivation record (§21).
+The body carries sealed utterance bytes, optional sealed source context and
+the sealed embedding. The source-context field is length-prefixed sealed
+bytes, with length zero for absent context. The authenticated plaintext is
+a JSON map with `created_at`, `creator`, `submitter`, `audience` entries
+`{agent, primary}`, `source` `{id, title, part_of}`, `attachments` entries
+`{text, media_type}`, `lang`, `region` and `segments` entries
+`{span, created_at, creator}`. Creation time preserves `{value, precision,
+zone}` with the civil or instant and zone discriminants defined by the
+[source time layout](../04_wire_protocol/02_wire_format.md#114-source-context-and-assertion-values).
+Segment spans are validated against the original utterance when opening
+the record. Source context and text are bound to the exact
+space and subject. Replay restores the recorded bytes and preserves absence.
+
+`ingested_at` is a separate `u64` little-endian Unix-nanosecond acceptance
+stamp in the ENCODE body, after the dedup flag and before the subject field.
+A standalone ENCODE repeats the stamp in the WAL header timestamp. A
+transactional ENCODE matches the member timestamp to the nested ENCODE
+stamp and records the transaction commit stamp in the outer record.
+Recovery checks the matching timestamps and copies the recorded ingestion
+value into the memory row, timeline and stage record. The assertion time
+lives with the assertion in §21.
 
 The plaintext text length and vector dimensions are carried explicitly. The
 embedding is a little-endian `f32` run before sealing. An absent vector has zero
@@ -510,13 +524,15 @@ struct CheckpointEndRecord {
 }
 ```
 
-A durable checkpoint captures the source rows with their sealed context, the
-active derivation generation of each memory, the canonical assertion and
-receipt rows, and their linked projections and settlement state from the same
-committed snapshot. The stored schema generation identifies even a completed
-empty assertion set. The checkpoint publication barrier must complete before
-retention can discard covered WAL. Recovery starts from that snapshot and
-applies later complete records through the same owner generation checks.
+A durable checkpoint captures the source rows with their sealed context and
+`ingested_at`, the active derivation generation of each memory, the sealed
+canonical assertion and receipt rows described in §21, and their linked
+projections and settlement state from the same committed snapshot. The
+stored schema generation identifies even a completed empty assertion set.
+The checkpoint marker identifies the durable LSN. The snapshot carries the
+data rows. The publication barrier must complete before retention can
+discard covered WAL. Recovery starts from that snapshot and applies later
+complete records through the same owner generation checks.
 
 Deploy this storage shape on fresh volumes. Re-ingest source into those
 volumes with the source-aware writer. The rollout has no migration or
@@ -597,15 +613,92 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 
 `SpaceDerivationPayload` is the sole WAL carrier that publishes assertion
 sets. Its sealed extraction entry carries `AssertionSetRows`, the shared
-checked fragment for WAL, checkpoint and owner storage. The fragment contains
-the memory ID and derivation generation (`DerivationKey`), source revision,
-schema generation ID, bounded canonical assertion rows and the detect,
-compose and admit receipt. The entry also carries the resolved entity and
-projection mutations and the settlement or rebuild-ticket outcome. A
-terminal settlement has its own extraction body and leaves the last complete
-set intact. Request-origin graph writes use their own body. The encoder
-checks the origin/body pairing and the whole encoded derivation record cap
-before append.
+checked fragment for WAL, checkpoint and owner storage. The entry also
+carries the resolved entity and projection mutations and the settlement or
+rebuild-ticket outcome. A terminal settlement has its own extraction body
+and leaves the last complete set intact. Request-origin graph writes use
+their own body. The encoder checks the origin/body pairing and the whole
+encoded derivation record cap before append.
+
+#### 21.1 Canonical assertion-set fragment
+
+The plaintext starts with the format discriminator `canonical-assertion-set`
+followed by a NUL byte. It then carries these fields in order.
+
+| Field | Encoding |
+|---|---|
+| Derivation key | 16-byte big-endian `MemoryId`, then nonzero `u64` LE generation |
+| Source revision | Nonzero `u64` LE |
+| Schema generation | 32 raw bytes |
+| Assertion rows | `u32` LE count, then one length-prefixed section per row in strictly increasing ordinal order |
+| Derivation receipt | One length-prefixed section |
+
+A section and a UTF-8 string each start with a `u32` LE byte length. Spans
+are pairs of `u32` LE byte offsets. Counted arrays use `u32` LE counts.
+Booleans and option presence use single bytes `0` and `1`, followed by the
+value for a present option. Scoped assertion references carry the 16-byte
+memory ID, `u64` LE generation and `u32` LE ordinal. Entity IDs carry 16
+UUID bytes. The fragment is bounded by the 256 KiB derivation-record cap,
+with at most 512 assertion rows and potentially tighter owner limits.
+Each row can carry up to 4,096 fillers across roles and circumstances,
+16 attribution steps and 32 links. The decoder checks bounds before
+allocation and consumes the complete row, section and fragment.
+
+Each row stores, in sequence, the local `u32` LE ordinal, restated `text`,
+source `span`, kind, optional predicate, counted roles, counted
+circumstances, polarity, modality, recurrence, counted attribution,
+counted links, `nested`, 32-byte schema generation and fallback. The
+predicate stores `base_form`, `definition`, optional `text` and `span`,
+`lang`, and a resolution byte (`0` open, `1` declared followed by a `u32`
+LE predicate ID). Kind uses event/state and polarity positive/negative in
+tag order from zero. Modality tags `0`–`8` are actual, possible, expected,
+intended, scheduled, desired, required, permitted and counterfactual.
+Recurrence tags `0` and `1` are single and recurring.
+
+Each filler begins with a structural slot byte (`0`–`14` in this order:
+subject, object, recipient, participant, content, origin, destination,
+qualifiers, about, location, time, reason, manner, condition, quantity).
+Next come citation (span with byte range, creator, primary audience,
+inferred in tag order from zero), optional schema role and value. Value
+tags are `0` entity ID and optional mention text, `1` literal text, `2`
+quantity, `3` time and `4` scoped assertion reference. Content appends
+an optional question (`0` whether, `1` which plus the slot byte), a
+qualifier appends its label, and reason appends an optional purpose flag.
+
+Quantity stores the decimal string (tag `0`) or inclusive low and high
+decimal strings (tag `1`), unit text and optional code, property, optional
+entity or role `of` (tags `0` and `1`), `approximate`, optional assertion
+and `u16` LE quantity ordinal for `subset_of`, `inferred`, `derived`, and
+optional spans for `value`, `unit` and `of`. Time stores optional cited
+text, span and EDTF value, followed by precision, zone, `approximate` and
+optional anchor. The anchor stores the target assertion ID, a relation
+byte (`before`, `after`, `during`, `starts`, `ends`, `until` in tag order
+from zero), and optional duration (`0` exact, `1` at most). Precision tags
+`0`–`9` are year, season, month, week, day, part of day, hour, minute,
+second and nanos. Zone tags are `0` floating, `1` IANA name, `2` signed
+`i32` LE offset in seconds east of UTC.
+
+Each attribution step stores the agent (tags `0`–`5`: entity ID, literal,
+creator, audience, source, segment creator), basis (tags `0`–`3`:
+observed, reported, recorded, inferred) and optional span. Each link
+stores a kind byte (tags `0`–`4`: corrects, exception_to, instead_of,
+part_of, supports) and the scoped target ID. Fallback tags are `0`
+declared, `1` open and `2` unstructured with optional `created_at`.
+For that creation time the point starts with `0` for `i128` LE Unix
+nanoseconds or `1` for civil (`i32` LE year, five bytes for month through
+second, `u32` LE nanoseconds), followed by precision and optional zone.
+
+The complete receipt stores counted detect findings, compose used and
+unused finding IDs and typed outcomes, admission outcomes, slot downgrades,
+admission diagnostics, and compose-window failures. Admitted IDs are
+reconstructed from the set key and candidate ordinal. The owner validates
+spans against the recorded source revision. Assertion links, assertion
+values, time anchors and quantity subset references must resolve to other
+rows in the same set. The admission owner checks the dependency graph and
+quantity targets. Replay preserves the committed identities even when the
+transaction is delivered again.
+
+#### 21.2 Assertion publication replay
 
 Recovery verifies framing and checksum before routing to the recorded owner.
 The owner authenticates the sealed entry, checks scope, source revision and

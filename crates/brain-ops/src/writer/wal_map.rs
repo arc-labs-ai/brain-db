@@ -14,10 +14,7 @@
 //! instead of re-sealing it, and a destroyed subject key reaches the log as
 //! well as the store.
 //!
-//! A write whose payloads cannot be sealed maps to NO WAL record. That is not
-//! a downgrade to plaintext: the same seal fails on the apply path, which
-//! refuses the write, so nothing is written anywhere. See the refusal log in
-//! the `UpsertMemory` arm.
+//! A write whose payloads cannot be sealed is refused before WAL append.
 //!
 //! ## Scope
 //!
@@ -415,7 +412,7 @@ fn encode_memory_body(
         embedding_model_fp,
         content_hash,
         deduplicate,
-        created_at_unix_nanos,
+        ingested_at,
         ..
     } = phase
     else {
@@ -462,7 +459,7 @@ fn encode_memory_body(
                 request_hash,
                 response_payload: Vec::new(),
                 deduplicate: *deduplicate,
-                created_at_unix_nanos: *created_at_unix_nanos,
+                created_at_unix_nanos: *ingested_at,
                 // Pinned, not re-derived at replay: which end user contributed
                 // this memory and at what tier it was written exist nowhere but
                 // this record (I3).
@@ -1021,7 +1018,7 @@ mod tests {
             embedding_model_fp: [6; 16],
             content_hash,
             deduplicate: true,
-            created_at_unix_nanos: 19,
+            ingested_at: 19,
             arena_slot: 11,
         };
         let write = Write::single(WriteId::from_request(request, space), space, phase)
@@ -1049,7 +1046,6 @@ mod tests {
             assert_ne!(body.request_id, decoded.native_request_id());
             assert_eq!(body.memory_id, intent.memory_id());
             assert_eq!(&body.request_hash, intent.request_hash());
-            assert_eq!(body.created_at_unix_nanos, 19);
             let row = MemoryMetadata::new_active(
                 body.memory_id,
                 body.namespace_id,
@@ -1068,12 +1064,15 @@ mod tests {
             .with_sealed_source_context(body.sealed_source_context.clone());
             let [Phase::UpsertMemory {
                 source_context,
+                ingested_at,
                 text,
                 ..
             }] = intent.write().phases.as_slice()
             else {
                 panic!("expected a single memory upsert");
             };
+            assert_eq!(decoded.wal_record().timestamp_ns, *ingested_at);
+            assert_eq!(row.ingested_at, *ingested_at);
             assert_eq!(
                 row.open_source_context(Some(&keys), text).unwrap().as_ref(),
                 source_context.as_ref(),
@@ -1177,7 +1176,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId::DEFAULT,
-            created_at_unix_nanos: 4,
+            ingested_at: 4,
             arena_slot: 11,
             embedding_model_fp: [0; 16],
             content_hash: None,
@@ -1913,6 +1912,7 @@ mod tests {
     #[test]
     fn upsert_memory_maps_to_encode_payload() {
         let id = MemoryId::pack(0, 1, 0);
+        let ingested_at = 1_700_000_000_000;
         let phase = Phase::UpsertMemory {
             source_context: None,
             id,
@@ -1921,7 +1921,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::new(0.7),
             session_id: SessionId(3),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at,
             arena_slot: 7,
             embedding_model_fp: [0xCC; 16],
             content_hash: Some([0xDD; 32]),
@@ -1937,6 +1937,7 @@ mod tests {
             panic!("expected Encode payload")
         };
         assert_eq!(ep.memory_id, id);
+        assert_eq!(ep.created_at_unix_nanos, ingested_at);
         assert_eq!(ep.session_id, SessionId(3));
         assert_eq!(ep.kind, MemoryKind::Episodic);
         assert!((ep.salience_initial - 0.7).abs() < 1e-6);
@@ -1982,7 +1983,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::new(0.7),
             session_id: SessionId(3),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 2,
             embedding_model_fp: [0xCC; 16],
             content_hash: None,

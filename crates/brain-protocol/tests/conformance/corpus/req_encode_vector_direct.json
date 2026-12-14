@@ -3,9 +3,9 @@
   "body": {
     "text": "precomputed",
     "source_context": {
-      "said_at": {
-        "Civil": {
-          "dt": {
+      "created_at": {
+        "value": {
+          "Civil": {
             "year": 2022,
             "month": 11,
             "day": 11,
@@ -13,20 +13,52 @@
             "minute": 6,
             "second": 0,
             "nanosecond": 0
-          },
-          "precision": "Minute"
-        }
+          }
+        },
+        "precision": "Minute",
+        "zone": null
       },
-      "locale": "en-US",
-      "speaker": "alice",
-      "listener": "Bo",
-      "document": {
-        "id": "note-42"
+      "creator": "alice",
+      "submitter": "archive-import",
+      "audience": [
+        {
+          "agent": "Bo",
+          "primary": true
+        },
+        {
+          "agent": "Chen",
+          "primary": false
+        }
+      ],
+      "source": {
+        "id": "note-42",
+        "title": "Observations",
+        "part_of": "journal-7"
       },
       "attachments": [
         {
-          "kind": "image",
-          "caption": "Observation"
+          "text": "Observation",
+          "media_type": "image/png"
+        }
+      ],
+      "lang": "en",
+      "region": "US",
+      "segments": [
+        {
+          "span": {
+            "start": 0,
+            "end": 11
+          },
+          "created_at": {
+            "value": {
+              "Instant": 1667000000000000000
+            },
+            "precision": "Second",
+            "zone": {
+              "offset": 0
+            }
+          },
+          "creator": "Morgan"
         }
       ]
     },

@@ -54,6 +54,7 @@ pub struct Write {
     /// One or more phases. Order matters — the apply loop honors it
     /// (e.g. an edge phase referencing an entity created by a prior
     /// phase in the same write).
+    /// Each memory phase carries its own ingestion stamp and source context.
     pub phases: Vec<Phase>,
     /// Caller-supplied hash over the original request payload. Lets
     /// the writer's idempotency cache distinguish a true replay
@@ -193,7 +194,7 @@ mod tests {
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::VECTOR_DIM;
 
-    fn sample_phase() -> Phase {
+    fn sample_phase(ingested_at: u64) -> Phase {
         Phase::UpsertMemory {
             source_context: Some(
                 SourceContext::new(
@@ -227,7 +228,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at,
             arena_slot: 1,
             embedding_model_fp: [0; 16],
             content_hash: None,
@@ -239,7 +240,7 @@ mod tests {
 
     #[test]
     fn write_from_phases_preserves_order() {
-        let phases = vec![sample_phase(), sample_phase(), sample_phase()];
+        let phases = Vec::from([19, 23, 29].map(sample_phase));
         let w = Write::from_phases(WriteId::new(), SpaceId::default(), phases.clone());
         assert_eq!(w.phase_count(), 3);
         assert!(!w.is_single());
@@ -250,7 +251,7 @@ mod tests {
 
     #[test]
     fn write_started_at_chainable() {
-        let w = Write::single(WriteId::new(), SpaceId::default(), sample_phase()).started_at(42);
+        let w = Write::single(WriteId::new(), SpaceId::default(), sample_phase(19)).started_at(42);
         assert_eq!(w.started_at_unix_nanos, 42);
     }
 }

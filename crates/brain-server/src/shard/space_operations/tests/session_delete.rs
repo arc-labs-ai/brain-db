@@ -85,7 +85,7 @@ impl Seeder<'_> {
                 )
                 .unwrap(),
                 tier: caller.trust_tier(),
-                created_at_unix_nanos: 100,
+                ingested_at: 100,
                 arena_slot: slot,
                 embedding_model_fp: [1; 16],
                 content_hash: None,
@@ -149,7 +149,7 @@ impl Seeder<'_> {
             .unwrap();
             for &slot in chunk {
                 let memory_id = self.fixture.memory(slot);
-                let created_at_unix_nanos = 100 + slot;
+                let ingested_at = 100 + slot;
                 let encode = BufferedEncode {
                     source_context: None,
                     memory_id,
@@ -166,7 +166,7 @@ impl Seeder<'_> {
                         [1; 16],
                         0.5,
                         u32::try_from(TEXT.len()).unwrap(),
-                        created_at_unix_nanos,
+                        ingested_at,
                     ),
                     text: TEXT.into(),
                     vector: VECTOR,
@@ -177,7 +177,6 @@ impl Seeder<'_> {
                     fingerprint: [1; 16],
                     request_id: (u128::from(slot) | (3 << 100)).to_be_bytes(),
                     request_hash: [12; 32],
-                    created_at_unix_nanos,
                     space_id: identity.space(),
                     subject,
                     tier: caller.trust_tier(),

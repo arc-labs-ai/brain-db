@@ -45,7 +45,7 @@ fn subject_consolidation(
             session_id: SessionId::DEFAULT,
             subject: Some(MemorySubject::new(subject()).unwrap()),
             tier: TrustTier::Observed,
-            created_at_unix_nanos: STEP_AT,
+            ingested_at: STEP_AT,
             arena_slot: memory.slot(),
             embedding_model_fp: MODEL,
             content_hash: None,

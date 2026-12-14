@@ -14,6 +14,9 @@ use brain_metadata::relation::types::relation_type_lookup_by_qname;
 use brain_metadata::schema::store::schema_active;
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::DeclScope;
+use brain_protocol::ops::relation::{
+    typed_relation_qualification, RelationIdentity, TypedRelationIdentity, TypedRelationView,
+};
 use brain_protocol::{
     RelationCreateRequest, RelationGetRequest, RelationGetResponse, RelationListFromRequest,
     RelationListFromResponseFrame, RelationListToRequest, RelationListToResponseFrame,
@@ -94,7 +97,7 @@ pub fn relation_get_in(
     let mut view = project_view(rtxn, &mut RelationTypeQnames::new(), &current);
     view.properties_blob = properties;
     Ok(RelationGetResponse {
-        relation: view,
+        relation: RelationView::Typed(view),
         returned_via_supersession,
     })
 }
@@ -276,7 +279,7 @@ fn run_list(
     let mut qnames = RelationTypeQnames::new();
     let mut out = Vec::with_capacity(page.rows.len());
     for r in &page.rows {
-        out.push(project_view(rtxn, &mut qnames, r));
+        out.push(RelationView::Typed(project_view(rtxn, &mut qnames, r)));
     }
     let count = out.len() as u32;
     let next_cursor = match (page.has_more, page.last_key) {
@@ -501,13 +504,18 @@ fn relation_traverse(
         let mut steps = Vec::with_capacity(p.steps.len());
         for s in p.steps {
             let qname = qnames.resolve(rtxn, s.relation_type);
+            let qualification = typed_relation_qualification(s.polarity, s.modality);
             steps.push(TraversalStepWire {
-                relation_id: s.relation_id.to_bytes(),
+                identity: RelationIdentity::Typed(TypedRelationIdentity {
+                    relation_id: s.relation_id.to_bytes(),
+                    relation_type: qname,
+                    assertion_id: None,
+                }),
                 from: s.from.to_bytes(),
                 to: s.to.to_bytes(),
-                relation_type: qname,
-                polarity: s.polarity,
-                modality: s.modality,
+                polarity: qualification.polarity,
+                modality: qualification.modality,
+                recurrence: qualification.recurrence,
                 depth: s.depth as u32,
             });
             total_steps += 1;
@@ -668,7 +676,7 @@ fn project_view(
     rtxn: &redb::ReadTransaction,
     qnames: &mut RelationTypeQnames,
     r: &Relation,
-) -> RelationView {
+) -> TypedRelationView {
     let qname = qnames.resolve(rtxn, r.relation_type);
     // The resolver blanks a type it cannot name and memoises the answer, so
     // the row-level count lives here: an operator needs the rate of edges
@@ -677,11 +685,7 @@ fn project_view(
     if qname.is_empty() {
         read_degrade_metrics().inc(ReadDegradeReason::RelationTypeQnameMissing);
     }
-    RelationView {
-        polarity: r.polarity,
-        modality: r.modality,
-        ..RelationView::from_relation(r, qname)
-    }
+    TypedRelationView::from_relation(r, qname, None)
 }
 
 /// BLAKE3 over the canonical RELATION_CREATE request fields. Excludes
@@ -952,7 +956,7 @@ mod project_view_tests {
         let rt = intern(&db, "works_at");
         let rtxn = db.read_txn().expect("read txn");
         let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt));
-        assert_eq!(view.relation_type, "acme:works_at");
+        assert_eq!(view.identity.relation_type, "acme:works_at");
     }
 
     /// A degraded row has to leave a trace an operator can alert on, because
@@ -973,7 +977,7 @@ mod project_view_tests {
             &mut RelationTypeQnames::new(),
             &relation(RelationTypeId::from(4242)),
         );
-        assert_eq!(view.relation_type, "");
+        assert_eq!(view.identity.relation_type, "");
         let after = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::RelationTypeQnameMissing);
@@ -997,7 +1001,7 @@ mod project_view_tests {
             .snapshot()
             .rows(ReadDegradeReason::RelationTypeQnameMissing);
         let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt));
-        assert_eq!(view.relation_type, "acme:works_at");
+        assert_eq!(view.identity.relation_type, "acme:works_at");
         let after = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::RelationTypeQnameMissing);
@@ -1021,8 +1025,8 @@ mod project_view_tests {
         let rtxn = db.read_txn().expect("read txn");
         let orphan = relation(RelationTypeId::from(4242));
         let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &orphan);
-        assert_eq!(view.relation_type, "");
-        assert_eq!(view.relation_id, orphan.id.to_bytes());
+        assert_eq!(view.identity.relation_type, "");
+        assert_eq!(view.identity.relation_id, orphan.id.to_bytes());
     }
 
     /// What RELATION_LIST_FROM / _TO do: one resolver over a page. An edge
@@ -1045,7 +1049,7 @@ mod project_view_tests {
         let mut qnames = RelationTypeQnames::new();
         let names: Vec<String> = page
             .iter()
-            .map(|r| project_view(&rtxn, &mut qnames, r).relation_type)
+            .map(|r| project_view(&rtxn, &mut qnames, r).identity.relation_type)
             .collect();
         assert_eq!(names, vec!["acme:works_at", "", "acme:works_at"]);
     }

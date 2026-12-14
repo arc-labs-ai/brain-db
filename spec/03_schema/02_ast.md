@@ -102,9 +102,11 @@ pub enum LabelGroupKind {
 }
 ```
 
-The group has a qualified declaration key. An entity label binds to one visible
-entity type. The compiled view assigns `DetectionLabelId` as a checked `u16`
-ordinal by qualified group order and declared label order within each group.
+The group has a qualified declaration key. An entity label with a type
+reference binds to one visible entity type. A label without a type reference
+identifies a span only. The compiled view assigns `DetectionLabelId` as a
+checked `u16` ordinal by qualified group order and declared label order within
+each group.
 Label IDs are scoped to that effective snapshot. The detector returns the ID
 with the span, and composition treats the prompt string as quoted data.
 
@@ -154,10 +156,17 @@ pub struct PredicateRoleDef {
     pub name: String,
     pub multiplicity: RoleMultiplicity,
     pub shape: RoleValueShape,
+    pub slot: Option<StructuralSlot>,
+    pub quantity_of: Option<String>,
 }
 
 pub enum RoleMultiplicity { Required, Optional }
-pub enum RoleValueShape { Entity(String), Scalar(AttrType), Union(Vec<RoleValueShape>) }
+pub enum RoleValueShape {
+    Entity(String),
+    Scalar(AttrType),
+    Quantity,
+    Union(Vec<RoleValueShape>),
+}
 
 pub struct PredicateInverseDef {
     pub predicate: String,
@@ -187,13 +196,23 @@ single-valued preference must declare `stateful: true` explicitly.
 An empty AST `roles` list derives the compact `subject`, `object` shape in
 that order. Both compact roles are required. In an explicit list each role has
 one value if required and zero or one if optional. A union admits one of its
-declared alternatives. The first two roles project the subject and object,
-unless a `relation` binding selects the projection roles by name. The relation
-type's `from_type` and `to_type` constrain those roles in that order.
+declared alternatives. Validation checks the first two roles against the
+predicate's subject and object constraints unless a `relation` binding
+selects the projection roles by name. The relation type's `from_type` and
+`to_type` constrain those roles in that order.
 
-An empty AST `fact_types` list derives applicability from `kind`. The compact
-defaults map `Fact` to `State`, `Relation` to `Relationship` and `Directive`
-to `Rule`. `Any` admits every assertion fact type. Other kinds map by name.
+`name` identifies the user role in the ordered declaration. `slot` is a
+`brain_core::nodes::StructuralSlot` that identifies where its filler sits in
+the assertion. An explicit role without a binding uses its name as a qualifier
+label. `shape` and `multiplicity` constrain the allowed filler and its
+presence. `Quantity` is the structured value shape. For `slot quantity`,
+`quantity_of` names the role the quantity measures. The compiler resolves the
+target to that role's ordinal. The canonical renderer writes the name after
+`of`, following the `slot` clause.
+
+An empty AST `fact_types` list derives applicability from the statement
+`kind`. In the compiled assertion schema, `FactTypeAst::Event` maps to the
+assertion kind `Event` and the other DSL fact types map to `State`.
 
 Every predicate key identifies a canonical predicate and its declared role
 order in the effective vocabulary. An alias resolves to that same ID and
@@ -203,12 +222,13 @@ role shapes and multiplicities and reversed projection endpoints. Resolving
 either declared name uses its own canonical orientation. The reciprocal mapping
 supports an explicit orientation change.
 
-The immutable compiled view shares the snapshot's identity with detect,
-compose and admission. Compose uses the declared IDs and finding citations.
-Admission checks role shapes, applicable fact types and entity binding against
-the same active vocabulary. An unknown predicate surface remains cited
-`Unresolved`. Missing or incompatible entity evidence yields a typed downgrade
-or drop.
+Detect, compose and admission share the same pinned schema generation.
+Composition proposes a predicate sense and cites findings or source text.
+Admission checks applicable kinds, role shapes and entity bindings against
+that schema. A compatible declared predicate retains both the declared role
+name and its structural slot. A sense that cannot bind to a declaration stays
+open with its supported fillers and source citation. See
+[fallback and projections](./06_system_schema.md#4-fallback-and-projections).
 
 ### 3a. User-declared kinds
 

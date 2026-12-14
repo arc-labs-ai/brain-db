@@ -131,11 +131,11 @@ pub struct EncodeRequest {
     pub wait: WaitMode,
     /// Opt out of content dedup and force a distinct memory. Default `false`:
     /// Brain dedupes text ENCODE within the session using the text and the
-    /// normalized speaker. A repeat returns the existing MemoryId
+    /// normalized creator. A repeat returns the existing MemoryId
     /// (was_deduplicated = true) and writes nothing new. Set `true` when the
     /// same text is a genuinely distinct observation that must coexist (e.g. the
-    /// same fact re-stated at a different said-at). Omitted on the wire in
-    /// the default (dedup-on) case.
+    /// same fact recorded at a different source creation time). Omitted on
+    /// the wire in the default (dedup-on) case.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_duplicates: bool,
 }
@@ -627,7 +627,11 @@ pub struct MemoryListItem {
     pub state: u8,
     pub ingested_at: u64,
     /// Source creation time at its stated precision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::envelope::convert::deserialize_created_at"
+    )]
     pub created_at: Option<CreatedAtView>,
     pub last_accessed_at_unix_nanos: u64,
     /// Point-in-time salience — it decays, so callers must treat it as a
@@ -1044,6 +1048,7 @@ use crate::shared::enums::{
 
 /// `ENCODE_RESP`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncodeResponse {
     pub memory_id: WireMemoryId,
     pub was_deduplicated: bool,
@@ -1064,9 +1069,8 @@ pub struct EncodeResponse {
     pub session_id: WireSessionId,
     /// Memory kind that was stored.
     pub kind: MemoryKindWire,
-    /// Server unix-nanos at write time. Useful when client clock
-    /// drifts vs the server.
-    pub created_at_unix_nanos: u64,
+    /// The accepted memory's recorded Brain ingestion time in Unix nanoseconds.
+    pub ingested_at: u64,
     /// Outgoing edges that actually landed (the request may carry
     /// edges whose targets are missing — those are dropped silently;
     /// this count reflects the survivors).
@@ -1211,8 +1215,12 @@ pub struct EncodeStageRecord {
     /// Brain acceptance time in Unix nanoseconds.
     pub ingested_at: u64,
     /// Source creation time at its stated precision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<super::assertion_read::CreatedAtView>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::envelope::convert::deserialize_created_at"
+    )]
+    pub created_at: Option<CreatedAtView>,
     /// Stored embedding dimension.
     pub vector_dim: u32,
     /// Byte length of the stored memory text.
@@ -1367,9 +1375,7 @@ pub struct EncodeTraceStatement {
     /// Time slot of an Event-kind statement. `None` for a statement with
     /// no event time (any non-Event kind, or an Event whose date the
     /// write couldn't resolve), and then omitted from the wire map so a
-    /// dateless statement costs nothing. Distinct from the memory's
-    /// `occurred_at` (the message time) and from `created_at` (the
-    /// record time).
+    /// dateless statement costs nothing.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub event_at_unix_nanos: Option<u64>,
 }
@@ -2294,9 +2300,13 @@ pub struct MatchedStatement {
 pub struct ExchangeMember {
     pub memory_id: WireMemoryId,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::envelope::convert::deserialize_created_at"
+    )]
     pub created_at: Option<CreatedAtView>,
-    /// Time of the assertion that promoted this member.
+    /// Identity and time of the assertion that promoted this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_assertion: Option<PromotedAssertionView>,
     pub ingested_at: u64,
@@ -2351,9 +2361,7 @@ pub struct MemoryResult {
     /// explicit gets). Hotness signal — clients can sort by it for
     /// a recency-vs-popularity tradeoff.
     pub access_count: u32,
-    /// WAL LSN this row was written at — derived from
-    /// `MemoryMetadata.created_at_unix_nanos` + the shard's
-    /// next_lsn watermark. `0` for no-schema deployments that
+    /// WAL LSN this row was written at. `0` for no-schema deployments that
     /// never wired a WAL sink. Lets the client say "subscribe from
     /// the moment this memory was written."
     pub lsn: u64,
@@ -2375,9 +2383,13 @@ pub struct MemoryResult {
     /// `None` for ordinary ENCODE-produced rows.
     pub consolidated_at_unix_nanos: Option<u64>,
     /// Source creation time at its stated precision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::envelope::convert::deserialize_created_at"
+    )]
     pub created_at: Option<CreatedAtView>,
-    /// Time of the assertion that promoted this hit.
+    /// Identity and time of the assertion that promoted this hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_assertion: Option<PromotedAssertionView>,
     /// Denormalised outgoing-edge count (matches the source row's
@@ -2461,7 +2473,7 @@ pub struct EnrichedStatement {
     /// When the statement's EVENT happened, in unix nanos — the reified
     /// Time slot of an Event-kind statement. `None` for a statement with
     /// no event time, and then omitted from the wire map. Distinct from
-    /// the recalled memory's `said_at` (the message time).
+    /// the recalled memory's source creation time.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub event_at_unix_nanos: Option<u64>,
 }
@@ -3119,7 +3131,7 @@ mod serde_smoke {
             space_id: [0u8; 16],
             session_id: 3,
             kind: MemoryKindWire::Episodic,
-            created_at_unix_nanos: 1,
+            ingested_at: 1,
             edges_out_count: 0,
             embedding_model_fp: [0u8; 16],
             pending_stages: vec![StageKind::Extractor],

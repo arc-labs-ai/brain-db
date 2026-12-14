@@ -987,7 +987,7 @@ impl RealWriterHandle {
                 text,
                 vector,
                 session_id,
-                created_at_unix_nanos,
+                ingested_at,
                 ..
             } = phase
             {
@@ -1002,7 +1002,7 @@ impl RealWriterHandle {
                     *id,
                     write.space_id,
                     *session_id,
-                    *created_at_unix_nanos,
+                    *ingested_at,
                     vector.as_ref(),
                 ) {
                     pending_stages.push(crate::write::PendingStage {
@@ -1179,6 +1179,14 @@ async fn wal_append_for_write(
         return Ok(None);
     }
 
+    let to_record = |payload: &WalPayload| {
+        let timestamp_ns = match payload {
+            WalPayload::Encode(body) => body.created_at_unix_nanos,
+            _ => started_at_unix_nanos,
+        };
+        WalRecord::from_typed(Lsn::ZERO, 0, timestamp_ns, space_id_lo64, payload)
+    };
+
     // Build the full record batch up front (TxnBegin + payloads +
     // TxnCommit for multi-phase, single payload for single-phase) and
     // issue ONE `append_many`. Appending record by record costs a
@@ -1186,13 +1194,7 @@ async fn wal_append_for_write(
     // path collapses to 1 channel hop + 1 fsync (group-commit folds the
     // whole batch).
     let records: Vec<WalRecord> = if mapped.len() == 1 {
-        vec![WalRecord::from_typed(
-            Lsn(0),
-            /* flags */ 0,
-            started_at_unix_nanos,
-            space_id_lo64,
-            &mapped[0],
-        )]
+        vec![to_record(&mapped[0])]
     } else {
         use brain_core::TxnId;
         use brain_storage::wal::payload::{TxnBeginPayload, TxnCommitPayload};
@@ -1205,29 +1207,9 @@ async fn wal_append_for_write(
         let commit = WalPayload::TxnCommit(TxnCommitPayload { txn_id });
 
         let mut batch: Vec<WalRecord> = Vec::with_capacity(mapped.len() + 2);
-        batch.push(WalRecord::from_typed(
-            Lsn(0),
-            0,
-            started_at_unix_nanos,
-            space_id_lo64,
-            &begin,
-        ));
-        for payload in &mapped {
-            batch.push(WalRecord::from_typed(
-                Lsn(0),
-                0,
-                started_at_unix_nanos,
-                space_id_lo64,
-                payload,
-            ));
-        }
-        batch.push(WalRecord::from_typed(
-            Lsn(0),
-            0,
-            started_at_unix_nanos,
-            space_id_lo64,
-            &commit,
-        ));
+        batch.push(to_record(&begin));
+        batch.extend(mapped.iter().map(to_record));
+        batch.push(to_record(&commit));
         batch
     };
 
@@ -3064,7 +3046,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -3138,7 +3120,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -3171,7 +3153,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -3197,7 +3179,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 1,
             embedding_model_fp: fp,
             content_hash: None,
@@ -3335,7 +3317,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 0,
+            ingested_at: 0,
             arena_slot: 1,
             embedding_model_fp: [0; 16],
             content_hash: None,
@@ -3567,7 +3549,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -3661,6 +3643,7 @@ mod tests {
         let sink = Arc::new(RecordingWalSink::new());
         writer = writer.with_wal_sink(sink.clone());
 
+        let ingested_at = 1_700_000_000_000;
         let upsert = Phase::UpsertMemory {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
@@ -3669,7 +3652,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at,
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -3688,7 +3671,8 @@ mod tests {
             created_at_unix_nanos: 1_700_000_000_000,
         };
         let phases = vec![upsert, mk_link(1, 1), mk_link(1, 1), mk_link(1, 1)];
-        let write = Write::from_phases(WriteId::new(), SpaceId::default(), phases);
+        let write = Write::from_phases(WriteId::new(), SpaceId::default(), phases)
+            .started_at(ingested_at - 1);
         let _ = writer.submit(write).await;
 
         // One batched submission, zero single-record submissions.
@@ -3705,7 +3689,8 @@ mod tests {
 
         // The on-WAL framing still matches what recovery expects:
         // TxnBegin + 4 typed payloads + TxnCommit.
-        let kinds: Vec<WalRecordKind> = sink.appended().iter().map(|r| r.kind).collect();
+        let records = sink.appended();
+        let kinds: Vec<WalRecordKind> = records.iter().map(|r| r.kind).collect();
         assert_eq!(
             kinds,
             vec![
@@ -3717,6 +3702,11 @@ mod tests {
                 WalRecordKind::TxnCommit,
             ],
         );
+        let WalPayload::Encode(body) = records[1].typed_payload().unwrap() else {
+            panic!("expected Encode payload");
+        };
+        assert_eq!(records[1].timestamp_ns, ingested_at);
+        assert_eq!(body.created_at_unix_nanos, ingested_at);
     }
 
     /// A single-phase Write also takes the batched path (records.len()==1)
@@ -4014,7 +4004,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(3),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 7,
             embedding_model_fp: [0xCD; 16],
             content_hash: None,
@@ -4104,7 +4094,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(3),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: n,
             embedding_model_fp: [0xCD; 16],
             content_hash: None,
@@ -4589,7 +4579,7 @@ mod tests {
                 kind: MemoryKind::Episodic,
                 salience: brain_core::Salience::default(),
                 session_id: SessionId(3),
-                created_at_unix_nanos: 1_700_000_000_000,
+                ingested_at: 1_700_000_000_000,
                 arena_slot: slot,
                 embedding_model_fp: [0xCD; 16],
                 content_hash: None,

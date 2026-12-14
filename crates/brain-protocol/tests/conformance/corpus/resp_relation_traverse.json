@@ -69,24 +69,29 @@
       {
         "steps": [
           {
-            "relation_id": [
-              96,
-              97,
-              98,
-              99,
-              100,
-              101,
-              102,
-              103,
-              104,
-              105,
-              106,
-              107,
-              108,
-              109,
-              110,
-              111
-            ],
+            "identity": {
+              "typed": {
+                "relation_id": [
+                  96,
+                  97,
+                  98,
+                  99,
+                  100,
+                  101,
+                  102,
+                  103,
+                  104,
+                  105,
+                  106,
+                  107,
+                  108,
+                  109,
+                  110,
+                  111
+                ],
+                "relation_type": "org:mentors"
+              }
+            },
             "from": [
               68,
               68,
@@ -123,30 +128,40 @@
               115,
               115
             ],
-            "relation_type": "org:mentors",
-            "polarity": "affirmed",
+            "polarity": "positive",
             "modality": "actual",
+            "recurrence": "single",
             "depth": 1
           },
           {
-            "relation_id": [
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114,
-              114
-            ],
+            "identity": {
+              "typed": {
+                "relation_id": [
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114,
+                  114
+                ],
+                "relation_type": "org:reports_to",
+                "assertion_id": {
+                  "memory_id": 554597137599862185103829696512,
+                  "generation": 3,
+                  "ordinal": 1
+                }
+              }
+            },
             "from": [
               115,
               115,
@@ -183,9 +198,9 @@
               85,
               85
             ],
-            "relation_type": "org:reports_to",
-            "polarity": "affirmed",
+            "polarity": "positive",
             "modality": "actual",
+            "recurrence": "single",
             "depth": 2
           }
         ]
@@ -193,24 +208,20 @@
       {
         "steps": [
           {
-            "relation_id": [
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113,
-              113
-            ],
+            "identity": {
+              "generic": {
+                "assertion_id": {
+                  "memory_id": 554597137599862185103829696512,
+                  "generation": 3,
+                  "ordinal": 1
+                },
+                "ordinal": 2,
+                "slot": "participant",
+                "base_form": "collaborate",
+                "definition": "work together on a shared effort",
+                "lang": "en"
+              }
+            },
             "from": [
               68,
               68,
@@ -247,9 +258,9 @@
               85,
               85
             ],
-            "relation_type": "org:collaborates_with",
-            "polarity": "affirmed",
+            "polarity": "positive",
             "modality": "actual",
+            "recurrence": "recurring",
             "depth": 1
           }
         ]

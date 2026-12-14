@@ -272,9 +272,13 @@ fn list_relations_from(fix: &PublishedSpace, space: SpaceId, from: [u8; 16]) -> 
     let outcome =
         read(fix, space, RequestBody::RelationListFrom(req)).expect("relation_list_from dispatch");
     match outcome {
-        ResponseBody::RelationListFrom(RelationListFromResponseFrame { items, .. }) => {
-            items.into_iter().map(|r| r.relation_id).collect()
-        }
+        ResponseBody::RelationListFrom(RelationListFromResponseFrame { items, .. }) => items
+            .into_iter()
+            .map(|row| match row {
+                brain_protocol::RelationView::Typed(typed) => typed.identity.relation_id,
+                other => panic!("expected typed relation, got {other:?}"),
+            })
+            .collect(),
         other => panic!("expected RelationListFrom response, got {other:?}"),
     }
 }

@@ -65,6 +65,9 @@ use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
 use brain_metadata::RowScope;
 use brain_metadata::TextReader;
+use brain_protocol::ops::relation::{
+    typed_relation_qualification, RelationIdentity, TypedRelationIdentity,
+};
 use brain_protocol::{
     GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
     GraphNodeKindWire,
@@ -472,8 +475,10 @@ impl<'k> GraphBuilder<'k> {
                 to_id: to,
                 kind,
                 label,
+                relation: None,
                 polarity: None,
                 modality: None,
+                recurrence: None,
             });
         }
     }
@@ -626,13 +631,22 @@ impl<'k> GraphBuilder<'k> {
                 }
                 walked += 1;
                 if self.seen_relations.insert((disamb, from_id)) {
+                    let qname = rt.canonical();
+                    let qualification =
+                        typed_relation_qualification(meta.polarity(), meta.modality());
                     self.edges.push(GraphEdge {
                         from_id: from_id.to_bytes(),
                         to_id: to_id.to_bytes(),
                         kind: EDGE_RELATION,
-                        label: rt.canonical(),
-                        polarity: Some(meta.polarity()),
-                        modality: Some(meta.modality()),
+                        label: qname.clone(),
+                        relation: Some(RelationIdentity::Typed(TypedRelationIdentity {
+                            relation_id: disamb,
+                            relation_type: qname,
+                            assertion_id: None,
+                        })),
+                        polarity: Some(qualification.polarity),
+                        modality: Some(qualification.modality),
+                        recurrence: Some(qualification.recurrence),
                     });
                 }
             }

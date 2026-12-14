@@ -284,7 +284,7 @@ fn relation_from_page(
             next_cursor,
             ..
         }) => Page {
-            ids: items.into_iter().map(|r| r.relation_id).collect(),
+            ids: typed_relation_ids(items),
             next_cursor,
         },
         other => panic!("expected RelationListFrom, got {other:?}"),
@@ -314,11 +314,21 @@ fn relation_to_page(
         ResponseBody::RelationListTo(RelationListToResponseFrame {
             items, next_cursor, ..
         }) => Page {
-            ids: items.into_iter().map(|r| r.relation_id).collect(),
+            ids: typed_relation_ids(items),
             next_cursor,
         },
         other => panic!("expected RelationListTo, got {other:?}"),
     }
+}
+
+fn typed_relation_ids(items: Vec<brain_protocol::RelationView>) -> Vec<[u8; 16]> {
+    items
+        .into_iter()
+        .map(|row| match row {
+            brain_protocol::RelationView::Typed(typed) => typed.identity.relation_id,
+            other => panic!("expected typed relation, got {other:?}"),
+        })
+        .collect()
 }
 
 struct Page {

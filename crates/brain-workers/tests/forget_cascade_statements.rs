@@ -207,7 +207,7 @@ fn upsert_memory(writer: &RealWriterHandle, id: MemoryId) {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         session_id: SessionId::DEFAULT,
-        created_at_unix_nanos: RECORDED_AT,
+        ingested_at: RECORDED_AT,
         arena_slot: id.slot(),
         embedding_model_fp: [0u8; 16],
         content_hash: None,

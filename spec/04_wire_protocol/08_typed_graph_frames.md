@@ -800,7 +800,7 @@ The optional `subject` filter narrows the scan within that space.
 
 ## Relation frames
 
-Request/response body schemas for opcodes `0x0150–0x0156` (relation operations). Relations are typed edges between entities — distinct from substrate memory-to-memory edges; see [`../02_data_model/08_relation.md`](../02_data_model/08_relation.md).
+Request/response body schemas for opcodes `0x0150–0x0156` (relation operations). Relation reads describe entity-to-entity edges with either a generic slot and sense label or a typed relation identity. See [Relation](../02_data_model/08_relation.md#assertion-projections) for the projection rules.
 
 ### Relation opcode index
 
@@ -820,16 +820,17 @@ Responses live at `0x01D0–0x01D6`.
 
 #### Relation qualification
 
-`polarity` and `modality` are CBOR text values from these enums.
+Assertion-derived relation rows carry three CBOR text qualifiers.
 
 | Field | Values |
 |---|---|
-| `polarity` (`Polarity`) | `affirmed`, `denied` |
-| `modality` (`Modality`) | `actual`, `habitual`, `planned`, `scheduled`, `hypothetical`, `permitted`, `desired` |
+| `polarity` (`Polarity`) | `positive`, `negative` |
+| `modality` (`Modality`) | `actual`, `possible`, `expected`, `intended`, `scheduled`, `desired`, `required`, `permitted`, `counterfactual` |
+| `recurrence` (`Recurrence`) | `single`, `recurring` |
 
-Both fields are required on every relation row and traversal step. They
-carry the stored values. A missing field, `null`, or an unknown enum value
-is invalid on a row that requires qualification.
+Relation views and traversal steps carry the qualification of the edge.
+A missing qualifier, `null`, or an unknown enum value is invalid on a row
+that requires qualification.
 
 #### `RelationPropertiesBlob`
 
@@ -841,6 +842,16 @@ Opaque rkyv-encoded `BTreeMap<String, StatementValueWire>`. Schema enforces the 
 
 #### `RelationView` — read-side projection
 
+The generic form identifies a directed edge by the source assertion ID and
+edge ordinal. It carries a structural destination slot and the open predicate
+sense (`base_form`, `definition`, `lang`). The typed form identifies the edge
+by its relation ID and carries the canonical relation type qname. For a typed
+assertion projection, this qname comes from the active declaration and the
+view retains the originating assertion ID. An authored typed edge without an
+assertion has no assertion origin.
+
+The typed form's relation fields are as follows.
+
 ```rust
 pub struct RelationView {
     pub relation_id: WireUuid,
@@ -848,6 +859,7 @@ pub struct RelationView {
     pub relation_type: String,         // canonical "namespace:name"
     pub polarity: Polarity,
     pub modality: Modality,
+    pub recurrence: Recurrence,
     pub from_entity: WireUuid,
     pub to_entity: WireUuid,
     pub properties_blob: RelationPropertiesBlob,
@@ -897,7 +909,8 @@ Semantics:
 6. Write to `relations` + `relations_by_from` + `relations_by_to` indexes inside one redb transaction.
 7. Emit `RELATION_CREATED` event.
 
-An authored create stores `polarity = affirmed` and `modality = actual`.
+An authored create stores `polarity = positive`, `modality = actual` and
+`recurrence = single`.
 `RelationCreateRequest` has no qualification fields.
 
 #### Response — `RelationCreateResponse`
@@ -917,6 +930,8 @@ pub struct RelationCreateResponse {
 
 ### RELATION_GET (0x0151)
 
+The typed lookup carries these request and response fields.
+
 ```rust
 pub struct RelationGetRequest {
     pub relation_id: WireUuid,
@@ -929,9 +944,10 @@ pub struct RelationGetResponse {
 }
 ```
 
-The returned relation carries its stored pair, including when `follow_supersession`
-selects a different row. Read visibility follows the existing scope and
-lifecycle rules for all qualifier pairs.
+The returned relation carries its qualification, including when
+`follow_supersession` selects a different typed row. Read visibility follows
+the effective exact-space scope and lifecycle rules for all qualifications.
+Generic detail uses the assertion ID and edge ordinal as its identity.
 
 Errors: substrate `NotFound` (no typed-graph-specific "relation_not_found" code currently — re-uses `MemoryNotFound` per [`./07_error_handling.md`](./07_error_handling.md) Strategy B until that strategy lands).
 
@@ -986,8 +1002,9 @@ pub struct RelationListFromRequest {
 #### Response — `RelationListFromResponseFrame`
 
 The response page carries `items: Vec<RelationView>`, `next_cursor`,
-`cumulative_count`, and `is_final`. Each matching row keeps both stored
-fields. Traversal eligibility does not filter either directional list.
+`cumulative_count`, and `is_final`. Each matching row keeps its qualification.
+An unfiltered directional list includes matching generic and typed edges of
+every qualification. A relation-type filter selects typed edges.
 
 #### Errors
 
@@ -1001,17 +1018,17 @@ The request selects incoming rows by `to_entity` using the reverse index.
 
 ### RELATION_TRAVERSE (0x0156)
 
-Graph walk from a starting entity over selected relation types. Default
-expansion follows only `affirmed` relations with `actual` or `habitual`
-modality. The eligibility rule applies in every requested direction and when
-the request includes superseded rows.
+Graph walk from a starting entity over eligible relations. Default expansion
+requires `positive` polarity and `actual` modality for either recurrence
+value. The rule applies in every requested direction and when the request
+includes superseded rows.
 
 #### Request
 
 ```rust
 pub struct RelationTraverseRequest {
     pub start_entity: WireUuid,
-    pub relation_types: Vec<String>,   // empty = all declared types
+    pub relation_types: Vec<String>,   // empty = no relation-type filter
     pub direction: u8,                 // 0=outgoing, 1=incoming, 2=both
     pub max_depth: u32,                // 1..=8
     pub max_nodes: u32,                // 1..=1000 (caps output size)
@@ -1021,6 +1038,8 @@ pub struct RelationTraverseRequest {
 ```
 
 #### Response — `RelationTraverseResponseFrame`
+
+The frame and the typed step fields are shown below.
 
 ```rust
 pub struct RelationTraverseResponseFrame {
@@ -1041,13 +1060,16 @@ pub struct TraversalStepWire {
     pub relation_type: String,
     pub polarity: Polarity,
     pub modality: Modality,
+    pub recurrence: Recurrence,
     pub depth: u32,                    // 1 = direct neighbour of the start entity
 }
 ```
 
 The server returns a bounded breadth-first snapshot in one frame. Each step
-reports the relation's stored endpoints and qualifiers, including on an
-incoming walk.
+reports the stored endpoints and qualification, including on an incoming
+walk. Generic steps carry the destination slot and open predicate sense with
+their assertion origin and edge ordinal. A relation-type filter selects typed
+steps.
 
 #### Errors
 
@@ -1057,18 +1079,28 @@ incoming walk.
 
 ### Relation-backed graph and trace rows
 
-`GRAPH_FETCH` is a direct graph export. A `GraphEdge` with `kind = 0`
-(`Relation`) includes `polarity` and `modality` in its CBOR map, including for
-an otherwise visible relation that is ineligible for default expansion.
-Other `GraphEdge` kinds omit both keys. The graph codec rejects a missing
-qualifier on a relation and a qualifier on any other edge kind.
+`GRAPH_FETCH` returns a bounded page from the caller's effective exact
+`(namespace, space)`, including when the caller uses `act_as`. A visible
+assertion projection has its source assertion and both endpoints in that
+same space. A `GraphEdge` with `kind = 0` (`Relation`) carries one of the
+following labels and its qualification, even when the edge is ineligible for
+default graph expansion.
+
+| Relation label | Identity and origin |
+|---|---|
+| Generic | The destination `slot` and open predicate sense (`base_form`, `definition`, `lang`). The assertion origin identifies the source memory, generation and assertion ordinal. The edge ordinal distinguishes its projections. |
+| Typed | The canonical relation type qname. An assertion-derived typed edge retains the assertion origin. An explicitly authored edge may have no assertion origin. |
+
+All relation graph edges carry `polarity`, `modality` and `recurrence`.
+Other `GraphEdge` kinds omit the relation label data, origin and qualifiers.
+A relation edge with an incomplete label or required origin, or an invalid
+qualifier, is malformed. Endpoint IDs keep their native byte-string encoding.
 
 `EnrichedRelation` in recall graph enrichment and relation-backed rows in
-traced graph and evidence views carry the same stored pair. This includes
-`EncodeGraphEdge` when its kind is `relation` and relationship evidence rows
-such as `InspectRelationshipDocument`. Trace scope, evidence visibility and
-result bounds still apply. Substrate memory-to-memory edges omit the relation
-qualification fields.
+traced graph and evidence views preserve the same qualification. This
+includes `EncodeGraphEdge` when its kind is `relation` and relationship
+evidence rows such as `InspectRelationshipDocument`. Trace scope, evidence
+visibility and result bounds still apply.
 
 ### Cardinality enforcement on the wire
 

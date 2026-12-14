@@ -1,4 +1,4 @@
-//! Unit tests for the event-time recency boost.
+//! Unit tests for the source-time recency boost.
 
 use std::sync::Arc;
 
@@ -25,8 +25,8 @@ fn fresh() -> (TempDir, MetadataDb) {
     (dir, metadata)
 }
 
-/// Insert a memory row carrying an explicit source time.
-fn put_memory(metadata: &MetadataDb, id: MemoryId, said_at: Option<u64>, created_at: u64) {
+/// Insert a memory row with an ingestion stamp and optional source creation time.
+fn put_memory(metadata: &MetadataDb, id: MemoryId, created_at: Option<u64>, ingested_at: u64) {
     use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
     use brain_metadata::tables::memory::MemorySubject;
 
@@ -45,9 +45,9 @@ fn put_memory(metadata: &MetadataDb, id: MemoryId, said_at: Option<u64>, created
         [0u8; 16],
         0.5,
         0,
-        created_at,
+        ingested_at,
     );
-    let context = said_at.map(|nanos| {
+    let context = created_at.map(|nanos| {
         SourceContext::new(
             SourceContextParts {
                 created_at: Some(
@@ -126,37 +126,33 @@ fn recent_memory_outranks_older_after_boost() {
 }
 
 #[test]
-fn said_at_takes_precedence_over_created_at() {
+fn recency_uses_created_at_with_equal_ingested_at() {
     let (_dir, metadata) = fresh();
     let now = 1_900_000_000 * 1_000_000_000_u64;
 
-    // Both rows were *written* now, but one happened long ago. The
-    // event time, not the write time, must drive the decay.
-    let written_now_happened_old = MemoryId::pack(1, 1, 0);
-    let written_now_happened_now = MemoryId::pack(1, 2, 0);
+    // Equal ingestion times still allow source creation times to determine decay.
+    let older_source = MemoryId::pack(1, 1, 0);
+    let newer_source = MemoryId::pack(1, 2, 0);
     put_memory(
         &metadata,
-        written_now_happened_old,
+        older_source,
         Some(now - 500 * NANOS_PER_DAY),
         now,
     );
-    put_memory(&metadata, written_now_happened_now, Some(now), now);
+    put_memory(&metadata, newer_source, Some(now), now);
 
-    let mut items = vec![
-        fused(written_now_happened_old, 0.0164),
-        fused(written_now_happened_now, 0.0164),
-    ];
+    let mut items = vec![fused(older_source, 0.0164), fused(newer_source, 0.0164)];
     apply_recency_boost(&mut items, &metadata, now, 0.5, 60).expect("boost");
 
     assert_eq!(
         items[0].id,
-        RankedItemId::Memory(written_now_happened_now),
-        "source time (said_at), not write-time, drives recency",
+        RankedItemId::Memory(newer_source),
+        "the later created_at must rank first when ingestion times are equal",
     );
 }
 
 #[test]
-fn absent_said_at_contributes_no_recency_boost() {
+fn absent_created_at_contributes_no_recency_boost() {
     let (_dir, metadata) = fresh();
     let now = 1_900_000_000 * 1_000_000_000_u64;
 
@@ -208,12 +204,8 @@ fn zero_weight_is_a_noop() {
 
 #[test]
 fn boost_scales_with_the_fusion_k() {
-    // The recency term is one top-rank vote: `weight · (1 / (k + 1)) · decay`.
-    // RRF fuses at the adaptive k (15/30 for small pools), not the plan's
-    // default k=60, so the executor must pass the SAME k `fuse_rrf` used. At a
-    // fresh event (decay ≈ 1) the boost is `weight / (k + 1)`, so a smaller
-    // adaptive k yields a proportionally LARGER boost — the bug this guards
-    // against sized the term to k=60 and made it ~4x too weak.
+    // Recency uses the same adaptive k as `fuse_rrf`. At a source age of zero,
+    // the boost is `weight / (k + 1)` and increases as k decreases.
     let (_dir, metadata) = fresh();
     let now = 1_900_000_000 * 1_000_000_000_u64;
 
@@ -249,11 +241,11 @@ fn boost_scales_with_the_fusion_k() {
 }
 
 #[test]
-fn future_dated_event_saturates_at_full_freshness() {
+fn future_created_at_saturates_at_full_freshness() {
     let (_dir, metadata) = fresh();
     let now = 1_900_000_000 * 1_000_000_000_u64;
     let id = MemoryId::pack(1, 1, 0);
-    // Event time after the reference point (clock skew / scheduled event).
+    // Source creation time after the reference point receives full freshness.
     put_memory(&metadata, id, Some(now + 10 * NANOS_PER_DAY), now);
 
     let mut items = vec![fused(id, 0.0)];

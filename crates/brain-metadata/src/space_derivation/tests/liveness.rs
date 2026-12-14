@@ -1,5 +1,4 @@
 use super::*;
-use brain_core::nodes::assertion::FactType;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionCandidateParts,
     AssertionSetRows, CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateOutcome,
@@ -199,7 +198,7 @@ impl<'a> FixtureExtraction<'a> {
         }
     }
 
-    fn candidate(&mut self, fact_type: FactType, surface: &str, values: &[&str]) {
+    fn candidate(&mut self, kind: AssertionKind, surface: &str, values: &[&str]) {
         let span = citation(self.text, surface);
         let resolution = match self.vocabulary.resolve_predicate(surface) {
             PredicateMatch::Declared { definition, .. } => {
@@ -251,11 +250,7 @@ impl<'a> FixtureExtraction<'a> {
                 .unwrap(),
                 citation: Some(CitationRef::Text(span)),
             }),
-            kind: if fact_type == FactType::Event {
-                AssertionKind::Event
-            } else {
-                AssertionKind::State
-            },
+            kind,
             roles,
             circumstances: Vec::new(),
             polarity: Polarity::Positive,
@@ -386,7 +381,7 @@ fn merged_pair(
         "Alice met Alyss",
         &[("Alice", "individual"), ("Alyss", "individual")],
     );
-    input.candidate(FactType::Event, "met", &["Alice", "Alyss"]);
+    input.candidate(AssertionKind::Event, "met", &["Alice", "Alyss"]);
     let (seeded, _) = input.publish(db, first, 10);
     let (alice, alyss) = (seeded.entities()[0], seeded.entities()[1]);
     merge_into(db, alice, alyss);
@@ -426,8 +421,8 @@ fn extraction_follows_a_merge_to_the_survivor() {
             ("Alison", "individual"),
         ],
     );
-    input.candidate(FactType::Relationship, "works_at", &["Alyss", "Acme"]);
-    input.candidate(FactType::Event, "arrived", &["Alison"]);
+    input.candidate(AssertionKind::State, "works_at", &["Alyss", "Acme"]);
+    input.candidate(AssertionKind::Event, "arrived", &["Alison"]);
     let (applied, _) = input.publish(&db, memory(2), 11);
     assert_eq!(applied.entities()[0], alice);
     assert_eq!(applied.relations().len(), 1);
@@ -472,7 +467,7 @@ fn extraction_follows_a_merge_to_the_survivor() {
     seed_memory(&db, memory(3), Some(SUBJECT));
     let mut input =
         FixtureExtraction::new(&vocabulary, "Alyss arrived.", &[("Alyss", "individual")]);
-    input.candidate(FactType::Event, "arrived", &["Alyss"]);
+    input.candidate(AssertionKind::Event, "arrived", &["Alyss"]);
     let (followed, _) = input.publish(&db, memory(3), 13);
     assert_eq!(followed.entities(), &[alison]);
     let rtxn = db.read_txn().unwrap();
@@ -505,9 +500,9 @@ fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
         "Alyss works_at Acme. Acme employs Alyss. Acme mentions a meeting.",
         &[("Alyss", "individual"), ("Acme", "employer")],
     );
-    input.candidate(FactType::Relationship, "works_at", &["Alyss", "Acme"]);
-    input.candidate(FactType::State, "employs", &["Acme", "Alyss"]);
-    input.candidate(FactType::State, "mentions", &["Acme", "a meeting"]);
+    input.candidate(AssertionKind::State, "works_at", &["Alyss", "Acme"]);
+    input.candidate(AssertionKind::State, "employs", &["Acme", "Alyss"]);
+    input.candidate(AssertionKind::State, "mentions", &["Acme", "a meeting"]);
     let (applied, rows) = input.publish(&db, memory(2), 11);
     let counts = applied.outcome().receipt().counts();
     assert_eq!(
@@ -548,10 +543,10 @@ fn extraction_drops_a_statement_of_an_undeclared_kind() {
     let text =
         "Alice home_city Lisbon. Alice home_city Porto. Alice likes tea. Alice enjoys coffee.";
     let mut input = FixtureExtraction::new(&vocabulary, text, &[("Alice", "individual")]);
-    input.candidate(FactType::State, "home_city", &["Alice", "Lisbon"]);
-    input.candidate(FactType::Attribute, "home_city", &["Alice", "Porto"]);
-    input.candidate(FactType::State, "likes", &["Alice", "tea"]);
-    input.candidate(FactType::State, "enjoys", &["Alice", "coffee"]);
+    input.candidate(AssertionKind::State, "home_city", &["Alice", "Lisbon"]);
+    input.candidate(AssertionKind::State, "home_city", &["Alice", "Porto"]);
+    input.candidate(AssertionKind::State, "likes", &["Alice", "tea"]);
+    input.candidate(AssertionKind::State, "enjoys", &["Alice", "coffee"]);
     let (applied, rows) = input.publish(&db, first, 10);
     let counts = applied.outcome().receipt().counts();
     assert_eq!((counts.statements, counts.dropped), (2, 1));

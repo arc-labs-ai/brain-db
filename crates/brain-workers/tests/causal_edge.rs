@@ -118,7 +118,7 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         session_id: SessionId(1),
-        created_at_unix_nanos: now_unix_nanos(),
+        ingested_at: now_unix_nanos(),
         arena_slot: slot,
         embedding_model_fp: [0; 16],
         content_hash: None,

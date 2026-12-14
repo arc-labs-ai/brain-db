@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{Modality, Polarity, Recurrence};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
@@ -825,7 +825,10 @@ async fn entity_view(client: &mut TcpStream, id: [u8; 16]) -> EntityView {
     }
 }
 
-async fn relation(client: &mut TcpStream, id: [u8; 16]) -> RelationView {
+async fn relation(
+    client: &mut TcpStream,
+    id: [u8; 16],
+) -> brain_protocol::ops::relation::TypedRelationView {
     let request = RequestBody::RelationGet(RelationGetRequest {
         relation_id: id,
         follow_supersession: false,
@@ -833,11 +836,14 @@ async fn relation(client: &mut TcpStream, id: [u8; 16]) -> RelationView {
     });
     match call(client, request).await {
         (_, ResponseBody::RelationGet(got)) => {
+            let RelationView::Typed(row) = got.relation else {
+                panic!("expected typed relation, got {:?}", got.relation);
+            };
             assert_eq!(
-                (got.relation.polarity, got.relation.modality),
-                (Polarity::Affirmed, Modality::Actual)
+                (row.polarity, row.modality, row.recurrence),
+                (Polarity::Positive, Modality::Actual, Recurrence::Single)
             );
-            got.relation
+            row
         }
         other => panic!("RELATION_GET failed: {other:?}"),
     }

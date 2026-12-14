@@ -414,7 +414,8 @@ impl RequestBody {
     /// Decode `bytes` as the request body for the given server-bound
     /// `opcode`. Returns [`ProtocolError::UnknownOpcode`] for opcodes that
     /// don't carry a request body (responses, error frames).
-    /// Both ENCODE forms decode source context through its checked domain types.
+    /// Both ENCODE bodies accept only the declared client fields. Source
+    /// context that depends on the utterance is validated during admission.
     pub fn decode(opcode: Opcode, bytes: &[u8]) -> Result<Self, ProtocolError> {
         Ok(match opcode {
             Opcode::Hello => Self::Hello(from_cbor_bytes(bytes)?),
@@ -699,6 +700,7 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
 mod tests {
     use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
     use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
+    use ciborium::value::Value;
 
     use super::*;
 
@@ -744,6 +746,70 @@ mod tests {
         )
         .unwrap();
         (&context).into()
+    }
+
+    #[test]
+    fn encode_bodies_refuse_client_ingestion_time_and_retired_source_fields() {
+        let encode = RequestBody::Encode(EncodeRequest {
+            text: "hello brain".into(),
+            session_id: 1,
+            txn_id: None,
+            source_context: Some(sample_source_context()),
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        });
+        let direct = RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+            text: "hello brain".into(),
+            vector: vec![1.0],
+            model_fingerprint: [0xAB; 16],
+            session_id: 1,
+            kind: MemoryKindWire::Episodic,
+            salience_hint: 0.25,
+            edges: Vec::new(),
+            txn_id: None,
+            deduplicate: true,
+            source_context: Some(sample_source_context()),
+            act_as: None,
+        });
+        for body in [encode, direct] {
+            let bytes = body.encode();
+            let (original, consumed) = crate::cbor::from_cbor_prefix::<Value>(&bytes).unwrap();
+            let decode_body = |value: &Value| {
+                let mut payload = crate::cbor::to_cbor_bytes(value);
+                payload.extend_from_slice(&bytes[consumed..]);
+                RequestBody::decode(body.opcode(), &payload)
+            };
+            assert_eq!(decode_body(&original).unwrap(), body);
+
+            for (key, nested) in [
+                ("ingested_at", false),
+                ("created_at_unix_nanos", false),
+                ("occurred_at_unix_nanos", false),
+                ("ingested_at", true),
+                ("said_at", true),
+                ("speaker", true),
+            ] {
+                let mut value = original.clone();
+                let fields = value.as_map_mut().unwrap();
+                let fields = if nested {
+                    fields
+                        .iter_mut()
+                        .find(|(name, _)| name.as_text() == Some("source_context"))
+                        .unwrap()
+                        .1
+                        .as_map_mut()
+                        .unwrap()
+                } else {
+                    fields
+                };
+                fields.push((Value::Text(key.into()), Value::Integer(1.into())));
+                assert!(
+                    matches!(decode_body(&value), Err(ProtocolError::MalformedPayload(_))),
+                    "{key}"
+                );
+            }
+        }
     }
 
     #[test]

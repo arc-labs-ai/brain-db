@@ -195,7 +195,7 @@ fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) 
     (hinted, queued)
 }
 
-fn source_time(nanos: u64) -> CreatedAt {
+fn created_at(nanos: u64) -> CreatedAt {
     CreatedAt::new(
         brain_core::time::TimePoint::Instant(i128::from(nanos)),
         TimePrecision::Nanos,
@@ -211,7 +211,7 @@ async fn encode_dated(
 ) -> brain_protocol::EncodeResponse {
     let source_context = SourceContext::new(
         SourceContextParts {
-            created_at: Some(source_time(time)),
+            created_at: Some(created_at(time)),
             creator: None,
             submitter: None,
             audience: Vec::new(),
@@ -321,6 +321,7 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         .unwrap()
         .value();
     assert!(row.sealed_source_context().is_empty());
+    assert_eq!(summary.ingested_at, row.ingested_at);
 
     let bounded_summary = recall(&mut svc, TARGET, "reports", Some(LATEST), 20).await;
     assert!(bounded_summary
@@ -328,9 +329,13 @@ async fn near_duplicates_consolidate_into_an_undated_summary_and_recall_keeps_ev
         .all(|hit| hit.memory_id != summary.memory_id));
 
     let evidence = recall(&mut svc, TARGET, "invoice", None, 20).await;
-    for (id, time) in [(a, LATEST), (b, EARLIEST)] {
-        let source = evidence.iter().find(|hit| hit.memory_id == id).unwrap();
-        assert_eq!(source.created_at, Some((&source_time(time)).into()));
+    for (encoded, time) in [(first, LATEST), (second, EARLIEST)] {
+        let source = evidence
+            .iter()
+            .find(|hit| hit.memory_id == encoded.memory_id)
+            .unwrap();
+        assert_eq!(source.created_at, Some((&created_at(time)).into()));
+        assert_eq!(source.ingested_at, encoded.ingested_at);
     }
     assert!(evidence
         .iter()

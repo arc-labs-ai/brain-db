@@ -1,4 +1,4 @@
- £oschema_documenty®namespace observatory
+ £oschema_documenty0namespace observatory
 define entity_type Instrument {
     gliner_label: "observing instrument"
     attributes {}
@@ -11,6 +11,11 @@ define predicate calibrated {
     kind: Event
     subject: Entity<Instrument>
     object: Value<text>
-    roles: [subject: required Entity<Instrument>, object: required text, method: optional text]
+    roles: [
+        subject: required Entity<Instrument> slot subject,
+        object: required text slot object,
+        method: optional text slot manner,
+        tolerance: optional quantity slot quantity of object,
+    ]
 }
 gdry_runôescope

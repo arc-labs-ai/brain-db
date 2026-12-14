@@ -73,7 +73,7 @@ fn subject_encode(
             session_id: SessionId(2),
             subject: Some(MemorySubject::new(subject()).unwrap()),
             tier: TrustTier::Observed,
-            created_at_unix_nanos: 12,
+            ingested_at: 12,
             arena_slot: memory.slot(),
             embedding_model_fp: MODEL,
             content_hash: None,

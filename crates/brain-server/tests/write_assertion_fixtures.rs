@@ -10,27 +10,27 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use brain_core::nodes::assertion::{FactType, Modality, Polarity, SourceRole};
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
 };
-use brain_core::nodes::source_context::SourceDocument;
+use brain_core::nodes::source_context::Locale;
 use brain_core::nodes::{
-    AssertionKind, AssertionTimeBound, Attachment, AudienceMember, Citation, CreatedAt,
-    Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
+    AssertionKind, AssertionTimeBound, Attachment, AttributionAgent, AudienceMember, Citation,
+    CreatedAt, Modality as AssertionModality, Polarity as AssertionPolarity, PredicateResolution,
     QuantityValue, Recurrence, Source, SourceContext, SourceContextParts, Zone,
 };
 use brain_core::time::{
-    AnchorFailure, Bound, CivilDateTime, EventTime, Span, TimeInterval, TimePoint, TimePrecision,
-    UnknownTimeReason, ZoneOffset,
+    AnchorFailure, Bound, CivilDateTime, EventTime, Span, TimeAnchor, TimeInterval, TimePoint,
+    TimePrecision, UnknownTimeReason, ZoneOffset,
 };
 use brain_core::{EntityId, MemoryId, PredicateId};
 use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, AssertionFillerView, AssertionInspectView, AssertionValueView,
-    ComposeReceiptView, DetectReceiptView, ReceiptRows,
+    AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectView,
+    AssertionValueView, ComposeReceiptView, DetectReceiptView, ReceiptRows,
 };
 use brain_protocol::{
     AuthMethod, EncodeRequest, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
@@ -96,7 +96,7 @@ struct Row {
     validity: Option<Value>,
     outcome: Option<String>,
     downgrade: Option<(u16, String)>,
-    kind: Option<FactType>,
+    kind: Option<Box<str>>,
     polarity: Option<Polarity>,
     modality: Option<Modality>,
 }
@@ -137,27 +137,29 @@ impl Case {
             .unwrap_or_else(|| string(&self.oracle["text"]))
     }
 
-    fn qualifiers(&self, ordinal: usize, row: &Row) -> (FactType, Polarity, Modality) {
+    fn qualifiers(&self, ordinal: usize, row: &Row) -> (AssertionKind, Polarity, Modality) {
         let fact = &self.oracle["assertions"][ordinal];
-        let fact_type = row.kind.unwrap_or_else(|| match string(&fact["type"]) {
-            "plan" => FactType::Event,
-            _ => decode(&fact["type"]),
-        });
+        let kind = match row.kind.as_deref().unwrap_or_else(|| string(&fact["type"])) {
+            "event" | "plan" => AssertionKind::Event,
+            _ => AssertionKind::State,
+        };
         let polarity = row
             .polarity
             .unwrap_or_else(|| optional(&fact["polarity"]).unwrap_or(Polarity::Affirmed));
         let modality = row
             .modality
             .unwrap_or_else(|| optional(&fact["modality"]).unwrap_or(Modality::Actual));
-        (fact_type, polarity, modality)
+        (kind, polarity, modality)
     }
 
     fn source(&self, id: &str, locale: Option<&str>) -> SourceContext {
         let created_at = self.oracle["said_at"].as_str().map(|value| {
             let point = point(value);
-            let zone =
-                matches!(point, TimePoint::Instant(_)).then_some(Zone::Offset(ZoneOffset::UTC));
-            CreatedAt::new(point, TimePrecision::Minute, zone).unwrap()
+            let zone = match point {
+                TimePoint::Instant(_) => Zone::Offset(ZoneOffset::UTC),
+                TimePoint::Civil(_) => Zone::Floating,
+            };
+            CreatedAt::new(point, TimePrecision::Minute, Some(zone)).unwrap()
         });
         let source = match &self.oracle["document"] {
             Value::String(title) => Some(Source {
@@ -165,14 +167,11 @@ impl Case {
                 title: Some(title.as_str().into()),
                 part_of: None,
             }),
-            Value::Object(_) => {
-                let document: SourceDocument = decode(&self.oracle["document"]);
-                Some(Source {
-                    id: document.id().map(Into::into),
-                    title: document.title().map(Into::into),
-                    part_of: None,
-                })
-            }
+            document @ Value::Object(_) => Some(Source {
+                id: optional(&document["id"]),
+                title: optional(&document["title"]),
+                part_of: optional(&document["part_of"]),
+            }),
             _ => None,
         };
         let attachments = if id == "D29:6" {
@@ -183,6 +182,7 @@ impl Case {
         } else {
             Vec::new()
         };
+        let language = locale.map(|tag| Locale::new(tag.to_owned()).unwrap());
         SourceContext::new(
             SourceContextParts {
                 created_at,
@@ -197,8 +197,8 @@ impl Case {
                     .collect(),
                 source,
                 attachments,
-                lang: locale.map(Into::into),
-                region: None,
+                lang: language.as_ref().map(|tag| tag.as_str().into()),
+                region: language.as_ref().and_then(Locale::region).map(Into::into),
                 segments: Vec::new(),
             },
             self.text(),
@@ -482,6 +482,10 @@ fn compose(case: &Case, prompt: &Value) -> Value {
                 .iter()
                 .map(|time| composed_time(prompt, text, time))
                 .collect();
+            let kind = match kind {
+                AssertionKind::Event => "event",
+                AssertionKind::State => "state",
+            };
             json!({
                 "predicate_id": predicate_id, "predicate_surface": raw_citation(text, &row.surface),
                 "evidence": [raw_citation(text, &row.evidence)], "fact_type": kind,
@@ -521,7 +525,7 @@ async fn provider(cases: Arc<BTreeMap<String, Case>>, prompts: Prompts) -> Provi
         let result = compose(case, &prompt);
         let key = (
             string(&case.oracle["id"]).to_owned(),
-            prompt["source"]["locale"].as_str().map(str::to_owned),
+            prompt["source"]["lang"].as_str().map(str::to_owned),
         );
         prompts.lock().unwrap().insert(key, prompt);
         Some(result)
@@ -744,6 +748,7 @@ async fn settled(
                 let record = view.artifact.record.as_ref().unwrap();
                 assert_eq!(record.text_len as usize, case.text().len());
                 assert_eq!(record.created_at, source.created_at().map(Into::into));
+                assert!(record.ingested_at > 0);
                 assert!(
                     view.assertion_inspect
                         .as_ref()
@@ -784,7 +789,11 @@ fn event_time(text: &str, expected: &Value) -> EventTime {
             precision: decode(precision),
             approximate: approximate.as_bool().unwrap(),
             quote: span(text, string(quote)),
-            anchor: decode(anchor),
+            anchor: if anchor == "SaidAt" {
+                TimeAnchor::CreatedAt
+            } else {
+                decode(anchor)
+            },
         };
     }
     match string(expected) {
@@ -906,30 +915,23 @@ async fn verify_slot(
             assert_eq!(json!(row.entity_type_id), label["entity_type"]);
         }
         (ValueKind::SourceRole, AssertionValueView::Entity { id, .. }, actual) => {
-            let role: SourceRole = decode(&json!(citation));
             let source = view
                 .source_context
                 .as_ref()
                 .unwrap()
                 .validate(text)
                 .unwrap();
-            let expected = match role {
-                SourceRole::Speaker => {
+            let expected = match citation.as_str() {
+                "speaker" => {
                     assert_eq!(actual, Citation::Creator);
                     source.creator().unwrap().name()
                 }
-                SourceRole::Listener => {
+                "listener" => {
                     assert_eq!(actual, Citation::PrimaryAudience);
                     source.primary_audience().unwrap().name()
                 }
-                SourceRole::Document => {
-                    let document = source.source().unwrap();
-                    document
-                        .title
-                        .as_deref()
-                        .or(document.id.as_deref())
-                        .unwrap()
-                }
+                "document" => panic!("source records cannot supply an entity citation"),
+                role => panic!("unknown fixture source role {role}"),
             };
             assert_eq!(
                 entity(client, scope, *id).await.canonical_name.as_deref(),
@@ -1041,14 +1043,7 @@ async fn check_view(
                     .unwrap();
                 assert_eq!(row.schema_generation_id, receipt.schema_generation_id);
                 let (kind, polarity, modality) = case.qualifiers(ordinal, script);
-                assert_eq!(
-                    row.kind,
-                    if kind == FactType::Event {
-                        AssertionKind::Event
-                    } else {
-                        AssertionKind::State
-                    }
-                );
+                assert_eq!(row.kind, kind);
                 assert_eq!(
                     row.polarity,
                     if polarity == Polarity::Affirmed {
@@ -1080,15 +1075,22 @@ async fn check_view(
                     }
                 );
                 assert_eq!(row.span, span(text, &script.evidence));
+                assert_eq!(row.text.as_ref(), row.span.slice(text).unwrap());
+                assert!(!row.nested);
+                assert!(row.links().is_empty());
                 let predicate = row.predicate.as_ref().unwrap();
                 match (&script.predicate, &script.downgrade) {
-                    (Some(key), None) => assert_eq!(
-                        predicate.resolution,
-                        PredicateResolution::Declared(decode::<PredicateId>(
-                            &declaration(prompt, key)["id"]
-                        ))
-                    ),
+                    (Some(key), None) => {
+                        assert_eq!(row.fallback, AssertionFallbackView::Declared);
+                        assert_eq!(
+                            predicate.resolution,
+                            PredicateResolution::Declared(decode::<PredicateId>(
+                                &declaration(prompt, key)["id"]
+                            ))
+                        );
+                    }
                     _ => {
+                        assert_eq!(row.fallback, AssertionFallbackView::Open);
                         assert_eq!(predicate.resolution, PredicateResolution::Open);
                         assert_eq!(predicate.text.as_deref(), Some(script.surface.as_str()));
                         assert_eq!(predicate.span, Some(span(text, &script.surface)));
@@ -1181,21 +1183,30 @@ async fn check_view(
                     );
                     assert_eq!(actual.citation, Citation::Span(expected));
                 }
-                assert_eq!(row.attribution().is_empty(), script.reporter.is_none());
-                if let Some(expected) = script.reporter.as_ref() {
-                    let attribution = &row.attribution()[0];
-                    if matches!(expected.0, ValueKind::Entity) {
-                        let brain_core::nodes::AttributionAgent::Entity(id) = attribution.agent
-                        else {
-                            panic!("expected grounded reporter");
+                match (script.reporter.as_ref(), row.attribution()) {
+                    (None, []) => {}
+                    (Some(Slot(ValueKind::Entity, selector)), [attribution]) => {
+                        let AttributionAgent::Entity(id) = attribution.agent else {
+                            panic!("expected grounded attribution");
                         };
-                        let span = span(text, &expected.1);
+                        let span = span(text, selector);
                         assert_eq!(attribution.span, Some(span));
                         assert_eq!(
                             entity(client, scope, id).await.canonical_name.as_deref(),
                             Some(span.slice(text).unwrap())
                         );
                     }
+                    (Some(Slot(ValueKind::SourceRole, role)), [attribution]) => {
+                        let expected = match role.as_str() {
+                            "speaker" => AttributionAgent::Creator,
+                            "listener" => AttributionAgent::Audience,
+                            "document" => AttributionAgent::Source,
+                            role => panic!("unknown fixture attribution role {role}"),
+                        };
+                        assert_eq!(attribution.agent, expected);
+                        assert_eq!(attribution.span, None);
+                    }
+                    (_, actual) => panic!("unexpected attribution chain: {actual:?}"),
                 }
                 let quantities = row
                     .roles()
@@ -1292,12 +1303,15 @@ async fn verify_relations(
         };
         assert!(page.is_final && page.next_cursor.is_empty());
         for edge in page.items {
+            let brain_protocol::RelationView::Typed(edge) = edge else {
+                continue;
+            };
             let EvidenceRefWire::Inline(evidence) = &edge.evidence;
             if !evidence.contains(&memory) {
                 continue;
             }
-            assert_eq!(edge.polarity, Polarity::Affirmed);
-            assert_eq!(edge.modality, Modality::Actual);
+            assert_eq!(edge.polarity, AssertionPolarity::Positive);
+            assert_eq!(edge.modality, AssertionModality::Actual);
             let from = entity(client, scope, EntityId::from_bytes(edge.from_entity))
                 .await
                 .canonical_name
@@ -1306,7 +1320,7 @@ async fn verify_relations(
                 .await
                 .canonical_name
                 .unwrap();
-            assert!(actual.insert((edge.relation_type, from, to)));
+            assert!(actual.insert((edge.identity.relation_type, from, to)));
         }
     }
     assert_eq!(

@@ -11,8 +11,9 @@
 //! surface — resurfacing them is a follow-up needing a tombstone-retaining
 //! secondary index. The exclude path is exact.
 //!
-//! The `created_at` sort uses keyset pagination over
+//! The timeline sort uses Brain's `ingested_at` for keyset pagination over
 //! [`brain_metadata::tables::memory::MEMORIES_BY_SPACE_TIMELINE_TABLE`].
+//! Source `created_at` is optional and does not affect the cursor.
 //! The other sort axes (salience / occurred / last_accessed) and the
 //! `text_contains` filter have no tenant-scoped index yet and are
 //! rejected with a precise `InvalidRequest` rather than served by an
@@ -145,27 +146,27 @@ pub fn memory_list_in(
     let mut items: Vec<MemoryListItem> = Vec::with_capacity(page.rows.len());
     let mut fill = PageBudget::for_response(req.limit as usize).start();
     let mut has_more = page.has_more;
-    for (_, row) in &page.rows {
+    let mut last_emitted_key = None;
+    for (key, row) in &page.rows {
         if !fill.admit(row.text_size as usize + ITEM_OVERHEAD_BYTES) {
             has_more = true;
             break;
         }
-        let (text, said_at) = source_of(row)?;
+        let (text, created_at) = source_of(row)?;
         let (statement_count, entity_count, relation_count) =
             graph_counts(rtxn, scope, row.memory_id_bytes);
-        let mut item = row_to_item(row, text, said_at);
+        let mut item = row_to_item(row, text, created_at.as_ref());
         item.statement_count = statement_count;
         item.entity_count = entity_count;
         item.relation_count = relation_count;
         items.push(item);
+        last_emitted_key = Some(key);
     }
 
     // The scan resumes exclusively after the last emitted timeline key.
     let next_cursor = if has_more {
-        items
-            .len()
-            .checked_sub(1)
-            .map(|last| encode_cursor(&req, &filter_sig, &page.rows[last].0))
+        last_emitted_key
+            .map(|key| encode_cursor(&req, &filter_sig, key))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -254,7 +255,11 @@ fn build_filter(req: &MemoryListRequest) -> MemoryTimelineFilter {
     }
 }
 
-fn row_to_item(row: &MemoryMetadata, text: String, said_at: Option<CreatedAt>) -> MemoryListItem {
+fn row_to_item(
+    row: &MemoryMetadata,
+    text: String,
+    created_at: Option<&CreatedAt>,
+) -> MemoryListItem {
     MemoryListItem {
         memory_id: u128::from_be_bytes(row.memory_id_bytes),
         space_id: row.space_id_bytes,
@@ -263,7 +268,7 @@ fn row_to_item(row: &MemoryMetadata, text: String, said_at: Option<CreatedAt>) -
         kind: row.kind,
         state: u8::from(!row.is_active()),
         ingested_at: row.ingested_at,
-        created_at: said_at.as_ref().map(Into::into),
+        created_at: created_at.map(Into::into),
         last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
         salience: row.salience,
         access_count: row.access_count,

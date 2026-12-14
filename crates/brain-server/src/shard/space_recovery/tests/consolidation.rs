@@ -110,7 +110,7 @@ fn consolidated_memory(
             session_id: SessionId::DEFAULT,
             subject: None,
             tier: TrustTier::Observed,
-            created_at_unix_nanos: STEP_AT,
+            ingested_at: STEP_AT,
             arena_slot: memory.slot(),
             embedding_model_fp: MODEL,
             content_hash: None,

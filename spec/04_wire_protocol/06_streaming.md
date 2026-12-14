@@ -9,7 +9,7 @@ A **stream** is a sequence of frames sharing a common `stream_id`, all part of t
 Examples:
 
 - An `ENCODE` stream: client sends one `ENCODE_REQ` frame with EOS, server sends one `ENCODE_RESP` frame with EOS. Two frames total.
-- A `RECALL` stream: client sends one `RECALL_REQ`, server sends one `RECALL_RESP` carrying the whole answer set with EOS. Two frames total. `RECALL` does not stream.
+- A `RECALL` stream: client sends one `RECALL_REQ` with EOS. The server sends one `RECALL_RESP` with EOS carrying the complete response body, including any requested trace.
 - A `PLAN` or `REASON` stream: client sends one request, server sends N response frames over time, only the last carrying EOS. These are the only two multi-frame response ops.
 - A `SUBSCRIBE` stream: client sends one `SUBSCRIBE_REQ`, server sends `SUBSCRIBE_EVENT` frames as events occur, until unsubscribe.
 
@@ -53,14 +53,38 @@ For request/response operations like `ENCODE` and `FORGET`:
 - The request frame has EOS (it's the only request frame).
 - The response frame has EOS (it's the only response frame).
 
+`RECALL` resolves the answer before emitting its single response. The list
+ops (`MEMORY_LIST`, `ENTITY_LIST`, `STATEMENT_LIST`, `RELATION_LIST_*`,
+`GRAPH_FETCH`, `EXTRACTOR_LIST`) answer with one page and a keyset cursor.
+The next page is a fresh request on a fresh stream.
+
+#### RECALL and trace timestamps
+
+Traced and ordinary `RECALL` use the same memory-hit and exchange-member
+fields. The optional `trace` is part of the EOS-bearing response body.
+
+| Field | Meaning and presence |
+|---|---|
+| `created_at` | Optional source creation time on each hit or exchange member. The structured value preserves its supplied precision and zone information. Omit the field when source time is absent. |
+| `ingested_at` | Required Brain-assigned ingest time in Unix nanoseconds on each hit or exchange member. It is an audit clock. |
+| `promoted_assertion` | Present when an assertion promoted that row. It carries `assertion_id` and the assertion's `time`. Omit the object on a row without an assertion promotion, including context-only exchange members. |
+
+`promoted_assertion.time` describes when the proposition happened or held. It
+carries its bound statuses, precision, approximation, and any source span or
+anchor. A promoting assertion without a time has `time: null`. Quoted `text`
+is present only when the read permits the source citation. Source chronology
+uses `created_at`. Constraints on the promoted proposition itself use
+`promoted_assertion.time`. Trace projections that include occurrence promotion
+use the same assertion ID and time shape.
+Bounded trace sections and memory rows are fields of their operation's response.
+See [frame layouts](05_frame_layouts.md) for their encoding.
+
 ### 3.2 Streaming responses
 
 For `PLAN` and `REASON` — the only two ops with multi-frame responses:
 
 - The request frame has EOS (single request frame).
 - The server may send multiple response frames; only the last one has EOS.
-
-`RECALL` belongs with the single-frame ops above: its membership band has to see the whole filtered candidate pool before it can report `answer_kind`, so there is no partial answer to emit early. The list ops (`MEMORY_LIST`, `ENTITY_LIST`, `STATEMENT_LIST`, `RELATION_LIST_*`, `GRAPH_FETCH`, `EXTRACTOR_LIST`) are also single-frame: they answer one page plus a keyset cursor, and the next page is a fresh request on a fresh stream.
 
 ### 3.3 Subscriptions
 
@@ -140,7 +164,7 @@ When the client closes its side of the connection without sending `BYE`, all its
 
 The protocol uses TCP-level flow control for backpressure. There's no application-level "slow down" signal.
 
-For `RECALL` and similar streaming operations, this means:
+For operation responses, this means:
 
 - If the client reads slowly, the server's writes block.
 - The server's emit-results loop yields to the runtime when the write blocks.
@@ -211,14 +235,11 @@ Stream IDs are the right primitive for "many independent operations on one trans
 C → S: RECALL_REQ(stream_id=1, EOS)
 C → S: RECALL_REQ(stream_id=3, EOS)
 
-S → C: RECALL_RESP(stream_id=1, !EOS)  [stream 1 first batch]
-S → C: RECALL_RESP(stream_id=3, !EOS)  [stream 3 first batch]
-S → C: RECALL_RESP(stream_id=1, !EOS)  [stream 1 next batch]
-S → C: RECALL_RESP(stream_id=3, EOS)   [stream 3 done]
-S → C: RECALL_RESP(stream_id=1, EOS)   [stream 1 done]
+S → C: RECALL_RESP(stream_id=3, EOS)  [complete response for stream 3]
+S → C: RECALL_RESP(stream_id=1, EOS)  [complete response for stream 1]
 ```
 
-The server interleaves results from both streams. Each stream sees its own result set.
+The two recalls can complete in either order. Each stream receives one result set.
 
 ### 11.2 ENCODE while RECALL is running
 
@@ -226,7 +247,6 @@ The server interleaves results from both streams. Each stream sees its own resul
 C → S: RECALL_REQ(stream_id=1, EOS)
 
 [server starts processing recall...]
-S → C: RECALL_RESP(stream_id=1, !EOS)  [partial results]
 
 C → S: ENCODE_REQ(stream_id=3, EOS)    [client starts an encode while recall is in flight]
 
@@ -241,12 +261,10 @@ The encode runs concurrently with the recall; both complete on their own schedul
 ```
 C → S: RECALL_REQ(stream_id=1, EOS)
 
-S → C: RECALL_RESP(stream_id=1, !EOS)
-
 C → S: CANCEL_STREAM(stream_id=3, EOS) targeting stream 1
 
 S → C: CANCEL_STREAM_ACK(stream_id=3, EOS)
-S → C: RECALL_RESP(stream_id=1, EOS)   [final EOS, possibly empty]
+S → C: frame(stream_id=1, EOS)         [terminal frame without recall results]
 ```
 
 After the ack, stream 1 is closed. Stream 3 (the cancel) is also closed.

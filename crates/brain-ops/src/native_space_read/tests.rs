@@ -411,7 +411,14 @@ fn graph_reads_answer_from_the_generation() {
     else {
         panic!("a RELATION_LIST_FROM answers a list page");
     };
-    let listed: Vec<_> = page.items.iter().map(|r| r.relation_id).collect();
+    let listed: Vec<_> = page
+        .items
+        .iter()
+        .map(|row| match row {
+            brain_protocol::RelationView::Typed(typed) => typed.identity.relation_id,
+            other => panic!("expected typed relation, got {other:?}"),
+        })
+        .collect();
     assert_eq!(listed, vec![fixture.relation.to_bytes()]);
 }
 

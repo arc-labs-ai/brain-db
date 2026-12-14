@@ -70,11 +70,12 @@ Fields:
 
 - `text` — the content to encode. UTF-8. Maximum length is 1 MiB (`MAX_TEXT_BYTES`), fixed in the build: there is no config key for it. Text that is longer than that, or empty **after a Unicode-whitespace trim** — so `" "` is empty — is rejected with `InvalidArgument` naming the `text` field.
 - `source_context` — optional [source metadata](#11-source-context), carried
-  separately from the utterance. Event time is derived per assertion.
+  separately from the utterance. The owner stamps `ingested_at`, and each
+  assertion may have its own `time`.
 - `session_id` — the session to encode into, an opaque client-chosen `u64`. `0` is the default session. A session is a **soft grouping within a space**, never an isolation boundary; see [`../02_data_model/03_sessions.md`](../02_data_model/03_sessions.md).
 - For an idempotent retry, reuse the envelope’s `idempotency_key`.
 - `txn_id` — if non-None, the encode is buffered as part of the transaction and applied at `TXN_COMMIT`.
-- `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, text and normalized speaker)`: a repeat with byte-identical text and the same speaker returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` to retain a distinct observation with the same text and speaker at a different said-at.
+- `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, text and normalized creator)`. A repeat with byte-identical text and the same creator returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` to retain a distinct observation with the same text and creator at a different source creation time.
 - `wait` — the single write-completion knob. `Ack` (the wire default, omitted) returns as soon as the WAL record is durable; the async derivation stages (auto-edge / temporal-edge / extractor / HyPE) run in the background. Use the response `lsn` to identify the write in the SUBSCRIBE lifecycle journal. `Derived` blocks until that derivation completes and returns a populated `trace: EncodeTrace` (§37.1) — the per-stage timeline plus every artifact the write produced. `Derived` is bounded by the shard's trace drain window so a stalled worker cannot hang the call; stragglers are marked `Timeout` and still land in `MEMORY_INSPECT` later.
 
 **API convention:** writes take `wait`; reads take `trace: bool`. They are never both on one op. On a write, waiting and the trace payload are one decision — the only reason to wait for async derivation is to observe it — so one knob controls both. On a read there is no async to wait for, so `trace` is a pure observability toggle with no timing effect.
@@ -83,31 +84,31 @@ There is no `kind`, `salience_hint`, `edges` or `deduplicate` field. Kind and sa
 
 #### 1.1 Source context
 
-`source_context` is a CBOR map with the following optional keys.
+An absent `source_context` is omitted from the request. When supplied, it is
+a CBOR map with the following fields in encoding order.
 
 | Key | Value |
 |---|---|
-| `said_at` | Structured `SourceTime` at the precision known to the source. |
-| `locale` | Validated BCP-47 text tag. Omission leaves locale absent. Only an explicit region that identifies one hemisphere can anchor seasonal arithmetic. |
-| `speaker`, `listener` | Participant names as text. The active schema controls any entity binding. |
-| `document` | Map with text `id` and/or `title`. At least one is required when a document is supplied. |
-| `attachments` | Array of at most 16 maps with required text `kind` and optional text `caption`. Omission means an empty array. |
+| `created_at` | Source creation time as `CreatedAt`, or null. |
+| `creator` | Name of the agent who produced the content, or null. |
+| `submitter` | Name of the agent who sent or imported the content, or null. |
+| `audience` | Required array of up to 4,096 `{agent, primary}` maps. `agent` is a name and `primary` is a boolean. Only an unambiguous primary addressee can supply an audience citation. |
+| `source` | `{id, title, part_of}` with nullable text fields, or null. A source needs `id` or `title`. `part_of` identifies its container. |
+| `attachments` | Required array of up to 16 `{text, media_type}` maps. Both fields are text. |
+| `lang` | Validated BCP-47 language tag, or null. |
+| `region` | Two ASCII letters or three ASCII digits, or null. An identified hemisphere can supply seasonal context. |
+| `segments` | Required array of up to 4,096 `{span, created_at, creator}` maps. Segment time and creator are nullable. The span is a nonempty half-open UTF-8 byte range in the utterance. |
 
-A `SourceTime` is a single-key map. `Civil` wraps `{dt, precision}`, where
-`dt` contains the Gregorian fields `year`, `month`, `day`, `hour`, `minute`,
-`second` and `nanosecond`. Use it for a wall clock without a known UTC offset.
-`Instant` wraps `{nanos, precision, zone}`, where `nanos` is signed Unix
-nanoseconds and the optional `zone` is a known UTC offset in signed seconds
-east of UTC. An explicit instant with an absent `zone` retains its absolute
-basis. Precision is the supplied `TimePrecision` text discriminant, such as
-`Minute`, `Day` or `Nanos`. Zero-filled finer components in a civil value
-carry only the stated precision. An absent time has no numeric sentinel.
+Use `[]` for an empty array. Source identities and source reference strings
+are nonblank, contain no control characters and occupy at most 256 UTF-8
+bytes. `lang` has a 256-byte ceiling, `attachments[].text` a 4,096-byte ceiling,
+and `media_type` has a `type/subtype` form. Attachments are outside the
+utterance's byte-offset space. Structural and business validation rules are
+defined in the [wire format](02_wire_format.md#114-source-context-and-assertion-values).
 
-Participant names, document fields and attachment kinds must be nonblank,
-contain no control characters and occupy at most 256 UTF-8 bytes. The locale
-tag has a 256-byte ceiling, and each caption has a 4,096-byte ceiling.
-Malformed time or context values fail request validation. Source fields are
-stored separately and are outside the utterance's byte-offset space.
+`CreatedAt` is `{value, precision, zone}`. Its `value` is `{Civil: dt}` or
+`{Instant: nanos}` and `zone` is nullable. See the same wire-format section
+for the exact date fields, precision discriminants and zone encodings.
 
 ### 2. ENCODE_VECTOR_DIRECT_REQ (0x2A)
 
@@ -522,9 +523,9 @@ struct MemoryListRequest {
 ```
 
 The scan serves `sort = Created` and `time_axis = Created`. Its inclusive
-range filters on the server's recorded write time. Other declared sort and
+range filters on `ingested_at`. Other declared sort and
 time-axis selectors are refused with `InvalidArgument`. Each item can
-independently carry its structured `said_at`.
+independently carry its structured `created_at`.
 
 The cursor is opaque and keyset-based (not an offset), so a page is stable under concurrent writes. Clients MUST treat it as bytes and MUST NOT construct one. For MEMORY_LIST, graph
 and claims pagination, resume with a token issued for the same scoped request.
@@ -860,7 +861,7 @@ struct EncodeResponse {
     space_id: SpaceId,                       // 16 bytes; echoes the effective space
     session_id: SessionId,                   // echoes the request's session_id
     kind: MemoryKind,                        // the router-assigned kind
-    created_at_unix_nanos: u64,              // server write time
+    ingested_at: u64,                        // Brain acceptance time in Unix nanoseconds
     edges_out_count: u32,                    // outgoing edges that actually landed
     embedding_model_fp: [u8; 16],
     pending_stages: Vec<StageKind>,          // background stages this write queued
@@ -872,6 +873,7 @@ struct EncodeResponse {
 Fields:
 
 - `memory_id` — always returned, even on dedup (returns the existing one's id).
+- `ingested_at` — the accepted memory's recorded ingestion stamp. A content dedup hit returns the existing memory's stamp. Source `created_at` can appear on a stage record when the response carries a trace.
 - `was_deduplicated` — true when the write collapsed onto an existing row instead of creating one. Dedup is on by default; `allow_duplicates` opts out.
 - `salience` — the salience the write router assigned. The client supplies no hint, so this is the only place the value appears.
 - `kind` — the kind the write router assigned.
@@ -920,8 +922,8 @@ struct EncodeStageRecord {
     memory_id: MemoryId,
     kind: u8,
     salience: f32,
-    created_at_unix_nanos: u64,
-    said_at: Option<SourceTime>,
+    ingested_at: u64,
+    created_at: Option<CreatedAt>,
     vector_dim: u32,
     text_len: u32,
     lsn: u64,
@@ -942,6 +944,10 @@ struct EncodeTraceArtifacts {
     dedup: EncodeTraceDedup,                 // { was_deduplicated, matched_memory_id }
 }
 ```
+
+An `EncodeStageRecord` carries the memory's recorded `ingested_at` and
+omits `created_at` when source time is absent. An absent stage `record` is
+omitted. `MEMORY_INSPECT` uses the same record shape.
 
 `Timeout` is not a failure: it means the stage had not reported by the time the shard's trace drain window closed. The stage keeps running, and its result is visible later through `MEMORY_INSPECT` (§63) or the corresponding completion in the lifecycle journal.
 
@@ -964,7 +970,7 @@ artifact. Traced `MEMORY_INSPECT` exposes the stored receipt at
 |---|---|
 | `detect` | `findings` with per-generation `id` (u32), schema label ordinal `label` (u16), utterance byte `span`, and `score`. |
 | `compose` | `used` and `unused` finding IDs, and `outcomes` by candidate `ordinal` with a decoded or typed rejected outcome. |
-| `admit` | `outcomes` by candidate `ordinal` with an admitted assertion ID or typed drop reason, and `downgrades` by candidate ordinal and slot role with a typed reason. |
+| `admit` | `outcomes` by candidate `ordinal` with an admitted scoped assertion ID or typed drop reason, `downgrades` by candidate ordinal, structural `slot` and `filler` ordinal with a typed reason, and `diagnostics` for admission findings. |
 
 Each collection is a map with `rows` (at most 64), `total` and `returned`
 (u32). `returned` equals the array length. `total` is the count before
@@ -977,7 +983,7 @@ only contract field names and a proposal index.
 
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 
-Same structure as `ENCODE_RESP`. The server doesn't distinguish: a successful direct-vector encode returns the same response shape as a text-only encode. `trace` is always `None` — `ENCODE_VECTOR_DIRECT` has no `wait` field.
+Uses the `ENCODE_RESP` shape, with the recorded `ingested_at`. The direct-vector response omits `trace`.
 
 ### 39. RECALL_RESP (0xA1)
 
@@ -1047,7 +1053,7 @@ struct MemoryResult {
     kind: MemoryKind,
     space_id: SpaceId,
     session_id: SessionId,
-    created_at_unix_nanos: u64,              // server write time
+    ingested_at: u64,                        // Brain acceptance time in Unix nanoseconds
     last_accessed_at_unix_nanos: u64,
     edges: Option<Vec<EdgeView>>,            // None unless include_edges = true
     contributing_retrievers: Vec<RetrieverName>,  // which lanes surfaced this item
@@ -1058,8 +1064,8 @@ struct MemoryResult {
     lsn: u64,
     flags: u32,
     consolidated_at_unix_nanos: Option<u64>,
-    said_at: Option<SourceTime>,
-    event_time: Option<PromotedEventTime>,
+    created_at: Option<CreatedAt>,
+    promoted_assertion: Option<PromotedAssertionView>,
     edges_out_count: u32,
     edges_in_count: u32,
     graph: Option<GraphEnrichment>,          // typed-graph enrichment; exact-space RECALL leaves it None (include_graph controls memory-edge expansion)
@@ -1074,9 +1080,9 @@ struct MatchedStatement {
 struct ExchangeMember {
     memory_id: MemoryId,
     text: String,
-    said_at: Option<SourceTime>,
-    event_time: Option<PromotedEventTime>,
-    created_at_unix_nanos: u64,
+    created_at: Option<CreatedAt>,
+    promoted_assertion: Option<PromotedAssertionView>,
+    ingested_at: u64,
     speaker: Option<String>,
     matched: bool,
 }
@@ -1100,29 +1106,26 @@ Its one to three members appear in session apply order. Exactly one has
 `matched: true` and the same memory ID as the hit. An absent speaker is CBOR
 null. Total nested text is capped at 2,048 UTF-8 bytes per hit.
 
-Each memory and exchange member carries its own optional `said_at` in the
-[source time shape](#11-source-context). A result promoted by an assertion
-with resolved event time also carries `event_time`. The matched exchange
-member carries that same promotion. Ordinary hits and contextual neighbors
-have no promoting event time.
+Each memory and exchange member carries its own `ingested_at` and omits
+[`created_at`](#11-source-context) if the source supplied none. A hit
+promoted by an assertion and its matched exchange member carry the same
+assertion ID and time metadata. Each may have a different visible text
+prefix. Ordinary hits and contextual neighbors omit `promoted_assertion`.
+Traced and ordinary responses use the same result fields.
 
-`PromotedEventTime` is a CBOR map with `assertion_id`, `interval`, `precision`,
-`approximate`, `quote_span`, `anchor` and optional `quote`.
-`assertion_id` is a map with `memory_id` (packed u128), `generation`
-(nonzero u64 derivation generation) and `ordinal` (u32). The generation and
-ordinal identify the exact assertion selected from that memory. A distinct
-assertion can promote the same memory on another query.
-
-`interval` has `start` and `end`. A specified bound is `{Closed: time_point}`,
-where the point is `{Civil: dt}` or `{Instant: nanos}`. An unspecified
-bound is `Open`. Two specified endpoints use the same basis and form a
-half-open interval. `precision` and the boolean `approximate` preserve the
-resolution of the quoted expression. `anchor` identifies an absolute, said-at
-or cited assertion anchor. `quote_span` has u32 `start` and `end` byte
-offsets in the authorized utterance. `quote` is the exact UTF-8 slice
-when normal text and citation visibility permit the whole slice.
-`include_text = false` omits the quote while retaining the time metadata.
-Missing source or promoted time remains absent.
+`PromotedAssertionView` is `{assertion_id, time}`. Its scoped identifier
+selects the exact assertion from the memory's derivation generation
+([identifier encoding](02_wire_format.md#114-source-context-and-assertion-values)).
+`time` is null when the promoting assertion has no projected time. A
+populated time is `{start, end, precision, approximate, span, anchor, text?}`.
+`start` and `end` are `{known: time_point}`, `{uncertain: time_point}`,
+`open`, `unknown` or `unresolved`. Known intervals use a common basis and
+are half-open. `span` and `anchor` are nullable. An anchor has `target`,
+`relation` and `offset` as on the full assertion time, with `offset` null
+in this projection. `text` is the exact cited UTF-8 slice and is omitted
+if the full slice is outside the visible text, including when
+`include_text = false`. Use traced inspect for the assertion's complete
+time and zone.
 
 Results never carry raw vectors: there is no `include_vectors` flag, no `vector_offset` / `vector_dim`, and no raw section on a `RECALL_RESP` frame.
 
@@ -1739,8 +1742,8 @@ struct MemoryListItem {
     text: String,
     kind: u8,
     state: u8,                               // live / tombstoned
-    created_at_unix_nanos: u64,
-    said_at: Option<SourceTime>,
+    ingested_at: u64,
+    created_at: Option<CreatedAt>,
     last_accessed_at_unix_nanos: u64,
     salience: f32,
     access_count: u32,
@@ -1751,9 +1754,9 @@ struct MemoryListItem {
 }
 ```
 
-The three derivation counts show typed graph projection counts. `said_at`
-uses the [source time shape](#11-source-context) independently of the
-recorded write time used for enumeration.
+The three derivation counts show typed graph projection counts. A list item
+always carries `ingested_at`, the time used for enumeration. It omits
+[`created_at`](#11-source-context) when the source supplied none.
 
 ### 63. MEMORY_INSPECT_RESP (0xA8)
 
@@ -1780,14 +1783,19 @@ struct AssertionInspectView {
 struct AssertionInspectRow {
     assertion_id: AssertionId,
     schema_generation_id: SchemaGenerationId,
-    fact_type: FactType,
-    predicate: Predicate,
-    reporter: Option<SlotValue>,
-    evidence: Vec<Span>,
-    slots: Slots,
+    text: String,
+    span: Span,
+    kind: AssertionKind,
+    predicate: Option<AssertionPredicateView>,
+    roles: Vec<AssertionFillerView>,
+    circumstances: Vec<AssertionFillerView>,
     polarity: Polarity,
     modality: Modality,
-    time: AssertionTime,
+    recurrence: Recurrence,
+    attribution: Vec<AttributionView>,
+    links: Vec<AssertionLinkView>,
+    nested: bool,
+    fallback: AssertionFallbackView,
 }
 
 struct MemoryEdgeWire {
@@ -1817,20 +1825,22 @@ There is no `found: bool` on this response. An absent, foreign or forgotten memo
 
 | Section | Sampled rows |
 |---|---|
-| `occurrences` | Source citation, source-local and canonical occurrence IDs, optional canonical event UUID in `event_id`, kind, optional predicate, structured `said_at`, optional assertion-bound `event_time`, and cited mentions with entity IDs, roles and optional extractor provenance. |
+| `occurrences` | Source citation, source-local and canonical occurrence IDs, optional canonical event UUID in `event_id`, kind, optional predicate, optional `created_at` and `promoted_assertion` using the recall shape, and cited mentions with entity IDs, roles and optional extractor provenance. |
 | `relationships` | Search-document ID, source citation, subject, predicate, object, polarity, modality and optional event-time bounds. |
 | `sieve` | Typed omission counts by projection and reason, such as pending data, missing live citations or an exhausted sample budget. |
 | `posting_membership` | Physical membership by backend and key, including speaker, term and typed path postings, with a source citation and term frequency when available. |
 | `reader_parity` | Reported backend/index state and records and reader generation/frontier where available. |
 | `neighbours` | Authorized previous or next members in stored exchange order, with session and source citation. |
 
-Traced inspection also projects the optional `source_context` and
-`assertion_inspect` from the authorized owner snapshot. The assertion view
-samples a stable prefix in ordinal order, up to 64 rows and subject to the
-trace byte budget. `total_assertions` counts the full set and `truncated`
-is true when fewer rows are returned. The set can be absent while derivation
-is pending. A completed empty set has zero assertions and a stored
-[derivation receipt](#372-derivation-receipt-view).
+Traced inspection projects `source_context` and `assertion_inspect` from
+the authorized owner snapshot and omits either key when absent. The
+`artifact.record` carries the two memory clocks when a record is present.
+The assertion view samples a stable prefix in ordinal order, up to 64 rows
+and subject to the trace byte budget. `total_assertions` counts the full
+set and `truncated` is true when fewer rows are returned. The view can be
+absent while derivation is pending. A completed empty set has zero
+assertions and a completed [derivation receipt](#372-derivation-receipt-view).
+A settled failure may return the receipt with zero assertion rows.
 
 Every row carries the same scoped assertion identity shape as a promoted
 hit and its recorded `schema_generation_id` as a 32-byte CBOR byte string.
@@ -1839,24 +1849,24 @@ completed empty set. While a schema rebuild is running, these IDs describe
 the last complete set read from storage. See the
 [schema activation and rebuild lifecycle](../03_schema/05_versioning.md).
 
-The `predicate` is either `{declared: predicate_id}` for a user-schema
-predicate or `{open: {lemma, gloss, surface}}`. The open variant marks
-a generic relation. Lemma and gloss each hold up to 256 UTF-8 bytes, and
-the surface cites up to 256 bytes of the source. `fact_text` is an array
-of one to 16 source spans that state the fact. The reporter and slots
-preserve typed entities and their provenance, cited literals or unresolved
-spans. For open facts the coarse role ordinals 0–9 denote agent,
-patient/theme, recipient, beneficiary, companion, place, purpose, reason,
-manner, and condition, respectively. Time and quantities use their typed
-fields. Declared predicates use their schema's role ordinals. Source
-citations identify a live, authorized memory and nonempty half-open UTF-8
-byte ranges in its utterance. A row's `time` preserves
-`event_time` and optional `validity`. Resolved times include the
-interval, precision, approximation, quoted span and anchor. The
-`observed_at` event-time variant refers to the source said-at.
-Unknown values carry typed reasons, including no expression, missing or
-coarse anchor, ambiguity and unsupported input. Missing, foreign and
-forgotten sources return `MemoryNotFound`.
+`text` is the assertion's self-contained restatement. `span` cites the
+utterance as a nonempty half-open UTF-8 byte range. `predicate` is null for
+an unstructured assertion. Otherwise it is
+`{base_form, definition, text, span, lang, resolution}`, with nullable
+`text` and `span`. `resolution` is `open` or `{declared: predicate_id}`.
+
+Each entry in `roles` or `circumstances` has `slot`, `value`, `citation` and
+nullable `schema_role`. A qualifier carries `label`, content may carry
+`question`, and a reason may carry `purpose`. These three keys are omitted
+when absent. The single fact time lives in the `time` circumstance's
+typed value. Attribution entries are `{agent, basis, span}` with nullable
+`span`. Link entries are `{kind, target}` with a scoped assertion ID as
+`target`. `fallback` is `declared`, `open` or
+`{unstructured: {created_at}}` with nullable source creation time. The
+full [assertion value encodings](02_wire_format.md#114-source-context-and-assertion-values)
+and [memory model](../02_data_model/02_memory.md#canonical-assertions) define
+their fields and invariants. Missing, foreign and forgotten sources return
+`MemoryNotFound`.
 
 ### 63a. MEMORY_FEEDBACK_RESP (0xA9)
 

@@ -654,6 +654,8 @@ impl LlmClient for ProviderScript {
             );
             assert_eq!(predicate["aliases"], json!(["provides"]));
             let candidate = &contract["$defs"]["candidate"]["properties"];
+            assert!(candidate["text"].is_object());
+            assert!(candidate["span"].is_object());
             assert!(candidate["kind"].is_object());
             assert!(candidate["recurrence"].is_object());
             assert!(candidate["predicate"].is_object());
@@ -693,9 +695,9 @@ fn wire_relation(
     object: u32,
 ) -> Value {
     json!({
-        "id": id, "text": evidence, "span": {"span": quote_in(source, evidence)}, "kind": "state",
+        "id": id, "text": evidence, "span": quote_in(source, evidence), "kind": "state",
         "predicate": {"base_form": "supply", "definition": "supply a component",
-            "text": "supplies", "span": {"span": predicate_span}, "lang": "en",
+            "text": "supplies", "span": predicate_span, "lang": "en",
             "resolution": {"declared": predicate}},
         "roles": [{"slot": "subject", "value": {"entity": {"span_id": 0}}},
                   {"slot": "object", "value": {"entity": {"span_id": object}}}],
@@ -792,6 +794,7 @@ fn compose_grounds_ordered_relationship_roles_and_receipts_malformed_time() {
     assert_eq!(parts.kind, AssertionKind::State);
     assert_eq!(parts.polarity, AssertionPolarity::Positive);
     assert_eq!(parts.modality, AssertionModality::Actual);
+    assert_eq!(parts.text.as_ref(), "Lúna supplies R7");
     assert_eq!(
         parts.span.verify(&findings, TURN).unwrap().text(),
         "Lúna supplies R7"
@@ -831,7 +834,7 @@ fn compose_reports_an_empty_candidate_batch_as_a_miss() {
 }
 
 #[test]
-fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
+fn compose_distinguishes_entity_evidence_from_cited_time_and_literals() {
     let owner = OwnerFixture::with_uploaded_schema();
     let mut relation = wire_relation(
         TURN,
@@ -853,7 +856,7 @@ fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
     let mut temporal_literal = relation.clone();
     temporal_literal["id"] = json!(3);
     temporal_literal["roles"][1]["value"] = json!({
-        "literal": {"citation": {"span": quote("2040-03-10")}, "text": "2040-03-10"}
+        "literal": {"citation": quote("2040-03-10"), "text": "2040-03-10"}
     });
     let (composed, findings) = compose(&owner, vec![relation, temporal_finding, temporal_literal]);
     let [first, second, third] = composed.as_slice() else {
@@ -870,12 +873,17 @@ fn compose_uses_entity_evidence_and_reserves_temporal_citations_for_time() {
         composed.receipt_rows(&findings).unwrap().used(),
         &[SpanId(0), SpanId(1), SpanId(2)]
     );
-    for row in [second, third] {
-        assert_eq!(
-            row.outcome,
-            CandidateOutcome::Rejected(ComposeReason::MalformedCitation)
-        );
-    }
+    assert_eq!(
+        second.outcome,
+        CandidateOutcome::Rejected(ComposeReason::MalformedCitation)
+    );
+    let CandidateOutcome::Decoded(cited_literal) = &third.outcome else {
+        panic!("{third:?}");
+    };
+    assert!(matches!(
+        cited_literal.parts().roles[1].value(),
+        CandidateSlot::Literal { text, .. } if text.as_ref() == "2040-03-10"
+    ));
 }
 
 fn candidate(
@@ -1364,7 +1372,7 @@ impl LlmClient for WindowProvider {
                     3,
                     wire_time(
                         "the next day",
-                        json!({"span": quote_in(LONG_TURN, "the next day")}),
+                        json!(quote_in(LONG_TURN, "the next day")),
                         None,
                         json!({"target": anchor, "relation": "after", "offset": {"exact": "PT0S"}}),
                     ),
@@ -1429,8 +1437,8 @@ async fn chunked_compose_admits_surviving_windows_and_persists_the_failed_window
             audience: Vec::new(),
             source: None,
             attachments: Vec::new(),
-            lang: Some("en-CA".into()),
-            region: None,
+            lang: Some("en".into()),
+            region: Some("CA".into()),
             segments: Vec::new(),
         },
         LONG_TURN,

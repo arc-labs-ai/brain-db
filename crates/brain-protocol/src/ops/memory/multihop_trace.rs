@@ -2,11 +2,13 @@
 
 use std::io::{self, Write};
 
-use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::{Modality, Polarity, Recurrence};
 use serde::{Deserialize, Serialize};
 
 use super::{EdgeDirectionWire, WantWire};
-use crate::ops::assertion_read::{CreatedAtView, PromotedAssertionView};
+use crate::ops::assertion_read::{
+    CreatedAtView, ModalityCodec, PolarityCodec, PromotedAssertionView, RecurrenceCodec,
+};
 use crate::{ServerRequestId, WireMemoryId, WireSessionId, WireUuid};
 
 /// Encoded CBOR allowance for each diagnostic projection, including its sections.
@@ -448,7 +450,7 @@ pub struct InspectOccurrence {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "crate::cbor::opt_byte_array16"
+        with = "crate::cbor::opt_strict_byte_array16"
     )]
     pub event_id: Option<WireUuid>,
     pub kind: InspectOccurrenceKind,
@@ -501,7 +503,7 @@ pub struct InspectMention {
     pub extractor_id: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectRelationshipDocument {
     #[serde(with = "crate::cbor::byte_array16")]
     pub document_id: WireUuid,
@@ -511,10 +513,14 @@ pub struct InspectRelationshipDocument {
     pub predicate_id: u32,
     #[serde(with = "crate::cbor::byte_array16")]
     pub object_id: WireUuid,
+    #[serde(with = "PolarityCodec")]
     pub polarity: Polarity,
+    #[serde(with = "ModalityCodec")]
     pub modality: Modality,
+    #[serde(with = "RecurrenceCodec")]
+    pub recurrence: Recurrence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<TraceTimeBounds>,
+    pub promoted_assertion: Option<PromotedAssertionView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

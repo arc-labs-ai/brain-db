@@ -37,6 +37,7 @@ pub use kinds::{
 };
 pub use memory::{Memory, MemoryKind, Salience};
 pub use relation::{canonical_pair, Relation, RelationType};
+pub use source_context::SourceIdentity;
 pub use statement::{
     EvidenceEntry, EvidenceRef, Predicate, Slot, Statement, StatementObject, StatementValue,
     SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,

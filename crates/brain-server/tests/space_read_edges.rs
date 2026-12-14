@@ -10,6 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use brain_core::nodes::{
+    Attachment, AudienceMember, CreatedAt, Source, SourceContext, SourceContextParts,
+    SourceIdentity, Zone,
+};
+use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
 use brain_metadata::api_keys::bits;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
@@ -338,7 +343,11 @@ impl Conn {
 }
 
 fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
-    RequestBody::Encode(EncodeRequest {
+    RequestBody::Encode(encode_payload(act_as, text))
+}
+
+fn encode_payload(act_as: Option<ActAs>, text: &str) -> EncodeRequest {
+    EncodeRequest {
         source_context: None,
         text: text.into(),
         session_id: 0,
@@ -346,7 +355,7 @@ fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
         act_as,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
-    })
+    }
 }
 
 fn list_request(space: &str, dir: MemoryListDirWire, limit: u32) -> MemoryListRequest {
@@ -451,8 +460,57 @@ async fn memory_list_limit_bounds() {
         .await;
     assert!(empty.items.is_empty() && empty.next_cursor.is_empty());
 
-    let mut written = Vec::new();
-    for index in 0..3 {
+    let text = "limit bound memory number 0";
+    let identity = |name: &str| SourceIdentity::new(name.into()).unwrap();
+    let created_at = CreatedAt::new(
+        TimePoint::Civil(CivilDateTime::new(2025, 1, 9, 8, 30, 0, 0).unwrap()),
+        TimePrecision::Minute,
+        Some(Zone::Floating),
+    )
+    .unwrap();
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(created_at.clone()),
+            creator: Some(identity("Sensor A")),
+            submitter: Some(identity("Collector B")),
+            audience: vec![
+                AudienceMember {
+                    agent: identity("Control desk"),
+                    primary: true,
+                },
+                AudienceMember {
+                    agent: identity("Operations"),
+                    primary: false,
+                },
+            ],
+            source: Some(Source {
+                id: Some("sample-12".into()),
+                title: None,
+                part_of: Some("series-A".into()),
+            }),
+            attachments: vec![Attachment {
+                text: "08:30,42".into(),
+                media_type: "text/csv".into(),
+            }],
+            lang: Some("en".into()),
+            region: Some("GB".into()),
+            segments: Vec::new(),
+        },
+        text,
+    )
+    .unwrap();
+    let written_first = svc
+        .call(RequestBody::Encode(EncodeRequest {
+            source_context: Some((&source).into()),
+            ..encode_payload(act_as_subject(SPACE_A, DEFAULT_CONTRIBUTOR), text)
+        }))
+        .await;
+    let (opcode, ResponseBody::Encode(first)) = written_first else {
+        panic!("ENCODE failed: {written_first:?}");
+    };
+    assert_eq!(opcode, Opcode::EncodeResp.as_u16());
+    let mut written = vec![first.memory_id];
+    for index in 1..3 {
         written.push(
             svc.encode(SPACE_A, &format!("limit bound memory number {index}"))
                 .await,
@@ -490,6 +548,11 @@ async fn memory_list_limit_bounds() {
         .list(list_request(SPACE_A, MemoryListDirWire::Asc, 3))
         .await;
     assert_eq!(ids(&exact.items), written);
+    assert_eq!(exact.items[0].created_at, Some((&created_at).into()));
+    assert!(exact.items[0].ingested_at > 0);
+    assert!(exact.items[1..]
+        .iter()
+        .all(|item| item.created_at.is_none()));
     assert!(
         exact.next_cursor.is_empty(),
         "a page that ends on the last row is the last page"

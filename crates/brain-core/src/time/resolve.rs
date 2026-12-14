@@ -15,10 +15,10 @@ const WEEK: i128 = 7 * DAY;
 #[must_use]
 pub fn resolve(
     expr: &TimeExpression,
-    anchor: &SourceTime,
+    created_at: &SourceTime,
     relative: Option<RelativeTimeAnchor>,
 ) -> EventTime {
-    resolve_in_calendar(expr, Some(anchor), relative, None)
+    resolve_in_calendar(expr, Some(created_at), relative, None)
 }
 
 #[must_use]
@@ -46,14 +46,14 @@ pub fn resolve_absolute(expr: &TimeExpression) -> EventTime {
 #[must_use]
 pub fn resolve_in_calendar(
     expr: &TimeExpression,
-    anchor: Option<&SourceTime>,
+    created_at: Option<&SourceTime>,
     relative: Option<RelativeTimeAnchor>,
     hemisphere: Option<Hemisphere>,
 ) -> EventTime {
     match expr.0 {
         Expression::Absolute { .. } => resolve_absolute(expr),
         Expression::Relative(relative_expr) => {
-            resolve_relative(relative_expr, anchor, relative, hemisphere)
+            resolve_relative(relative_expr, created_at, relative, hemisphere)
                 .unwrap_or_else(EventTime::Unknown)
         }
     }
@@ -141,17 +141,17 @@ struct Anchor {
 impl Anchor {
     fn get(
         requested: RelativeAnchor,
-        said_at: Option<&SourceTime>,
+        created_at: Option<&SourceTime>,
         relative: Option<RelativeTimeAnchor>,
     ) -> Result<Self, UnknownTimeReason> {
         match requested {
-            RelativeAnchor::SaidAt => {
-                let source = said_at.ok_or(MissingAnchor(AnchorFailure::Absent))?;
+            RelativeAnchor::CreatedAt => {
+                let source = created_at.ok_or(MissingAnchor(AnchorFailure::Absent))?;
                 Ok(Self {
                     point: source.point(),
                     precision: source.precision(),
                     zone: source.zone(),
-                    provenance: TimeAnchor::SaidAt,
+                    provenance: TimeAnchor::CreatedAt,
                     approximate: false,
                 })
             }
@@ -178,11 +178,11 @@ impl Anchor {
 
 fn resolve_relative(
     expr: RelativeExpression,
-    said_at: Option<&SourceTime>,
+    created_at: Option<&SourceTime>,
     relative: Option<RelativeTimeAnchor>,
     hemisphere: Option<Hemisphere>,
 ) -> Result<EventTime, UnknownTimeReason> {
-    let anchor = Anchor::get(expr.anchor, said_at, relative)?;
+    let anchor = Anchor::get(expr.anchor, created_at, relative)?;
     let calendar = if let Alignment::Season(_) = expr.align {
         Some(hemisphere.ok_or(Ambiguous)?)
     } else {

@@ -22,6 +22,7 @@ use brain_protocol::envelope::request::{
     EncodeRequest, ForgetMode, ForgetRequest, RequestBody, SpaceCreateRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::relation::{RelationIdentity, TypedRelationView};
 use brain_protocol::{
     ActAs, EntityCreateRequest, EntityGetRequest, EntityListRequest, EntityMergeRequest,
     EntityRenameRequest, EntityResolveRequest, EntityTombstoneRequest, EntityTypeListRequest,
@@ -629,14 +630,21 @@ async fn resolve(
     }
 }
 
-async fn get_relation(client: &mut Client, space: &str, relation_id: [u8; 16]) -> RelationView {
+async fn get_relation(
+    client: &mut Client,
+    space: &str,
+    relation_id: [u8; 16],
+) -> TypedRelationView {
     match client
         .call(relation_get_request(act_as(space), relation_id))
         .await
     {
         (opcode, ResponseBody::RelationGet(got)) if opcode == Opcode::RelationGetResp.as_u16() => {
             assert!(!got.returned_via_supersession);
-            got.relation
+            let RelationView::Typed(relation) = got.relation else {
+                panic!("expected typed relation, got {:?}", got.relation);
+            };
+            relation
         }
         (opcode, body) => panic!("RELATION_GET in {space}: opcode={opcode:#06x} body={body:?}"),
     }
@@ -713,13 +721,16 @@ fn ids_of(entities: &[EntityView]) -> Vec<[u8; 16]> {
 fn relation_ids(relations: &[RelationView]) -> Vec<[u8; 16]> {
     let mut ids: Vec<_> = relations
         .iter()
-        .map(|relation| relation.relation_id)
+        .map(|row| match row {
+            RelationView::Typed(typed) => typed.identity.relation_id,
+            other => panic!("expected typed relation, got {other:?}"),
+        })
         .collect();
     ids.sort_unstable();
     ids
 }
 
-fn evidence_ids(relation: &RelationView) -> Vec<u128> {
+fn evidence_ids(relation: &TypedRelationView) -> Vec<u128> {
     let EvidenceRefWire::Inline(ids) = &relation.evidence;
     let mut ids: Vec<u128> = ids
         .iter()
@@ -1141,8 +1152,8 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
     assert_ne!(eight, one);
 
     let got = get_relation(&mut svc, TARGET, one).await;
-    assert_eq!(got.relation_id, one);
-    assert_eq!(got.relation_type, REPORTS_TO);
+    assert_eq!(got.identity.relation_id, one);
+    assert_eq!(got.identity.relation_type, REPORTS_TO);
     assert_eq!((got.from_entity, got.to_entity), (alice, bob));
     assert_eq!(evidence_ids(&got), sorted(&memories[..1]));
     assert!(got.properties_blob.is_empty());
@@ -1175,11 +1186,14 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         .iter()
         .flat_map(|path| path.steps.iter())
         .map(|step| {
+            let RelationIdentity::Typed(identity) = &step.identity else {
+                panic!("expected typed step, got {step:?}");
+            };
             (
-                step.relation_id,
+                identity.relation_id,
                 step.from,
                 step.to,
-                step.relation_type.clone(),
+                identity.relation_type.clone(),
             )
         })
         .collect();
@@ -1413,7 +1427,7 @@ struct GraphState {
     alice: EntityView,
     bob: EntityView,
     entities: Vec<EntityView>,
-    relation: RelationView,
+    relation: TypedRelationView,
     outgoing: Vec<RelationView>,
     graph: GraphFetchResponseFrame,
     statement: StatementGetResponse,
@@ -1694,7 +1708,7 @@ struct Written {
     alice: EntityView,
     bob: EntityView,
     entities: Vec<EntityView>,
-    relation: RelationView,
+    relation: TypedRelationView,
     outgoing: Vec<RelationView>,
     incoming: Vec<RelationView>,
     traversal: RelationTraverseResponseFrame,

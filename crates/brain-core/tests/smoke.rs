@@ -2,7 +2,7 @@
 //!
 //! A smoke test that the public surface is reachable and behaves sanely.
 
-use brain_core::nodes::source_context::SourceContext;
+use brain_core::nodes::{SourceContext, SourceContextParts};
 use brain_core::{
     Edge, EdgeKind, EdgeOrigin, Error, Memory, MemoryId, MemoryKind, RequestId, Salience,
     SessionId, SpaceId, TxnId,
@@ -19,7 +19,21 @@ fn public_types_construct() {
     let _ = MemoryKind::Episodic;
     let _ = EdgeKind::Caused;
     let _ = EdgeOrigin::Explicit;
-    assert!(SourceContext::new(None, None, None, None, None, Vec::new()).is_ok());
+    assert!(SourceContext::new(
+        SourceContextParts {
+            created_at: None,
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "hello",
+    )
+    .is_ok());
 }
 
 #[test]

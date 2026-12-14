@@ -35,7 +35,7 @@ fn upsert_phase() -> Phase {
         session_id: SessionId::from(9),
         subject: None,
         tier: TrustTier::Observed,
-        created_at_unix_nanos: 4_000_000_000,
+        ingested_at: 4_000_000_000,
         arena_slot: 3,
         embedding_model_fp: [0; 16],
         content_hash: None,

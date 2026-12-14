@@ -32,7 +32,7 @@ struct Memory {
 
     // Lifecycle
     state: LifecycleState,      // Active | Tombstoned | Reclaimed
-    created_at: u64,            // unix_nanoseconds; server write time
+    ingested_at: u64,           // unix_nanoseconds; Brain acceptance time
     updated_at: u64,            // unix_nanoseconds
     forgot_at: Option<u64>,     // None until forgotten
 
@@ -57,31 +57,116 @@ The fields are detailed in subsequent sections of this spec. This file describes
 ### Source context and time
 
 `ENCODE` and `ENCODE_VECTOR_DIRECT` accept optional `source_context`. Its fields are
-`said_at`, `locale`, `speaker`, `listener`, `document` (ID and/or title), and
-`attachments` (kind and optional caption). The server seals source context under
-the memory's payload key and carries it through the WAL for recovery. The active
-schema determines whether a supplied speaker, listener or document can bind
-an assertion role. An assertion's reporter can differ from the source speaker.
+`created_at`, `creator`, `submitter`, `audience`, `source`, `attachments`,
+`lang`, `region` and `segments`. `creator` produced the content and
+`submitter` delivered it. `audience` contains `{agent, primary}` entries.
+Only an unambiguous primary addressee can ground a primary audience
+citation. `source` identifies the original item by ID or title and can
+identify its container through `part_of`. Attachments carry `text` and
+`media_type` separately from the utterance. `lang` describes its language,
+and `region` can establish the hemisphere for seasonal arithmetic. The
+server seals source context under the memory's payload key and carries it
+through recovery.
 
-- **Source said-at** records when the utterance was made at the supplied
-  precision. A wall clock with no known UTC offset is civil time. An explicit
-  Unix instant has a known absolute axis and can include its known local UTC
-  offset. An optional validated BCP-47 locale supplies a hemisphere for
-  seasonal resolution only when its explicit region has an unambiguous
-  hemisphere. An omitted said-at stays absent.
-- **Assertion event time** describes the fact expressed by one assertion.
-  Distinct assertions from the same memory can have different resolved
-  intervals. A resolved value retains bounds, precision, approximation, the
-  quoted expression's byte span and its absolute or relative anchor.
-  An observation can refer to the source said-at. When a time cannot be
-  established, the assertion records a typed unknown. Optional validity is a
-  separate field on the assertion and can carry an open bound.
-- **Recorded time** is the server's audit clock. The memory's `created_at`
-  records its write time and is always stamped. Ingest and extraction clocks
-  never supply source, event or validity time.
+- **Source `created_at`** records when the content was produced, with its
+  source precision and optional zone. A wall clock without a known offset
+  stays civil. An explicit Unix instant retains its absolute basis. A
+  segment can supply its own `created_at` and `creator` over a cited span.
+  Agreement among covering segment times supplies the segment time.
+  Conflicting covering times leave the anchor unresolved. With no covering
+  segment time the memory's source creation time applies, if supplied.
+- **Brain `ingested_at`** is the mandatory audit and timeline stamp in Unix
+  nanoseconds, assigned when Brain accepts the write and preserved through
+  replay. Missing source time remains absent. Ingest and extraction clocks
+  never supply source or assertion time.
+- **Assertion `time`** describes when one fact happens or holds. An event
+  can fall within an interval, and a state can hold over an interval. Each
+  assertion can have its own time with precision, zone, approximation,
+  source citation and an optional anchor to another assertion. Open and
+  unknown bounds are distinct. The source creation time can anchor a
+  relative expression, and an unresolved time retains its cited expression
+  and any recorded provenance.
 
-See the [native source context layout](../04_wire_protocol/05_frame_layouts.md#11-source-context)
-and [memory time read semantics](../05_operations/03_read_pipeline.md#time-axes).
+See the [native source context layout](../04_wire_protocol/05_frame_layouts.md#11-source-context).
+
+### Canonical assertions
+
+An assertion is one n-ary fact or unstructured fragment derived from one
+memory revision under a pinned active schema. `text` is a self-contained
+restatement used as a retrieval key. `span` is the nonempty, half-open UTF-8
+byte range that cites the original utterance. The utterance stays in the
+memory's `text`. Links and projection rows carry the scoped assertion ID
+of the source memory, derivation generation and assertion ordinal. The
+assertion's schema generation identifies the vocabulary used for admission.
+
+The envelope carries the identity, `text`, `span`, `kind` (`event` or
+`state`), optional `predicate`, `roles`, `circumstances`, `polarity`,
+`modality`, `recurrence`, ordered `attribution`, `links`, `nested` and
+`fallback`. A predicate records `base_form`, `definition`, optional cited
+`text` and `span`, `lang` and `resolution`. An open predicate keeps its
+source-language sense. A declared predicate binds to the active schema's
+predicate ID and role shapes. Admission obtains entity evidence and
+declared vocabulary from the active schema. A value without grounded
+entity identity can remain a literal with a recorded downgrade.
+
+| Role | Meaning and allowed values |
+|---|---|
+| `subject` | Acting or described referent, as entity, literal or assertion. |
+| `object` | Affected referent or value, as entity, literal, quantity or assertion. |
+| `recipient` | Recipient or beneficiary, as entity or literal. |
+| `participant` | Additional participant, as entity or literal. |
+| `content` | At most one literal or assertion describing communicated or embedded content, optionally marked `whether` or `which(slot)`. |
+| `origin` | At most one source or prior value, as entity, literal or quantity. |
+| `destination` | At most one target or resulting value, as entity, literal or quantity. |
+| `qualifiers` | Labelled values with no assigned structural slot. Each entry carries `label` and `value`. |
+| `about` | Cited entity referenced by an unstructured assertion. |
+
+| Circumstance | Meaning and allowed values |
+|---|---|
+| `location` | Physical or logical place, as entity or literal. |
+| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF, `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. |
+| `reason` | Cause or purpose, as a literal or assertion with an optional `purpose` flag. |
+| `manner` | Means or manner, as literal text. |
+| `condition` | When the proposition applies, as a literal or assertion. |
+| `quantity` | Exact decimal `value` or inclusive `range`, unit `text` and optional `code`, `property`, optional entity or role `of`, `approximate`, optional `subset_of`, `inferred`, `derived`, and optional component spans for `value`, `unit` and `of`. `subset_of` identifies an assertion and a zero-based quantity position. `inferred` marks a value implied by the source, and `derived` marks one computed from cited values. |
+
+Each filler retains a citation: a source span, creator, primary audience or
+inferred provenance. The active schema may specialize each role's name,
+value kinds and cardinality within the fixed structural constraints.
+
+`polarity` (`positive` or `negative`) applies to the qualified proposition.
+`modality` is one of `actual`, `possible`, `expected`, `intended`,
+`scheduled`, `desired`, `required`, `permitted` and `counterfactual`.
+Conditions and recurrence are independent. `recurrence` is `single` or
+`recurring`. `nested` marks embedded content and keeps it distinguishable
+from the assertion reporting it.
+
+The attribution chain runs from the claim's origin toward the source
+creator. Each step has an `agent` (entity, literal, creator, audience,
+source or segment creator), `basis` (`observed`, `reported`, `recorded` or
+`inferred`) and an optional citation `span`. Each link has a kind and a
+scoped assertion target. `corrects` identifies a claim being corrected,
+`exception_to` qualifies the target's applicability, `instead_of` records
+a substitution, `part_of` identifies the containing fact, and `supports`
+points to a claim for which the current assertion supplies evidence.
+
+Admission preserves source-cited text at all three fallback levels.
+
+1. `declared` binds the predicate and the appropriate structural roles to
+   declarations in the active schema.
+2. `open` preserves the predicate sense and full structural shape. Text,
+   slots and cited entities remain queryable, including through generic
+   relation projections.
+3. `unstructured` has no predicate. It keeps cited literal `content`, can
+   reference entities through `about`, and may carry source `created_at`.
+   It remains searchable by text and by the available entities and source
+   time.
+
+The owner publishes a complete assertion set, its stage receipts and its
+projections together. Each candidate is accounted for by an admitted row
+or a typed disposition. On schema re-derivation, reads keep the last complete
+set until the owner atomically publishes its replacement. Forget and
+supersession apply the same owner scope to assertions and projections.
 
 ## 3. Storage size
 
@@ -700,7 +785,7 @@ A memory's fields are mutable in different degrees:
 | `state` | Mutable | By forget, by reclamation |
 | `salience` | Mutable | By access, by background decay |
 | `last_accessed_at`, `access_count` | Mutable | On every access |
-| `created_at` | Immutable | Set at encode |
+| `ingested_at` | Immutable | Assigned by Brain at acceptance |
 | `updated_at` | Mutable | On any non-access mutation |
 | `forgot_at` | Set once | On `FORGET` |
 | `embedding_model_fp` | Immutable | Bound at encode |
@@ -730,7 +815,7 @@ What makes a memory record valid:
 - `kind` is one of the three valid values.
 - `session_id` is any `u64`; a session comes into existence by being written to, so no value is invalid ([`10_failure_modes.md`](10_failure_modes.md) §4).
 - `state` is one of the three valid values.
-- `created_at` ≤ `updated_at`.
+- `ingested_at` ≤ `updated_at`.
 - If `state == Tombstoned`, `forgot_at` is `Some` and ≤ current time.
 - `salience` in [0, 1].
 - `embedding_model_fp` matches the running model's fingerprint, or the memory is unreachable by query ([`10_failure_modes.md`](10_failure_modes.md) §10).

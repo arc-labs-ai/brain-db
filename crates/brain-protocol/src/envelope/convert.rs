@@ -11,8 +11,20 @@ use brain_core::{EdgeKind, MemoryKind};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::envelope::request::{EdgeKindWire, MemoryKindWire};
+use crate::ops::assertion_read::CreatedAtView;
 use crate::ops::graph::GraphEdgeKindWire;
 use crate::ops::memory::EncodeGraphEdge;
+
+/// Decode optional source creation time at its supplied precision and zone.
+pub fn deserialize_created_at<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CreatedAtView>, D::Error> {
+    let created_at = Option::<CreatedAtView>::deserialize(deserializer)?;
+    if let Some(time) = &created_at {
+        time.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(created_at)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "EncodeGraphEdge")]

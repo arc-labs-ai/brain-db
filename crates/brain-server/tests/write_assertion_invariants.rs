@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use brain_core::nodes::assertion::{FactType, Modality};
+use brain_core::nodes::assertion::Modality;
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
     TimeRejectionPath,
@@ -14,8 +14,8 @@ use brain_core::nodes::{
     StructuralSlot, Zone,
 };
 use brain_core::time::{
-    Alignment, CivilDateTime, Direction, RelativeAnchor, Season, SourceTime, Span, TimePoint,
-    TimePrecision, TimeUnit,
+    Alignment, CivilDateTime, Direction, RelativeAnchor, Season, Span, TimePoint, TimePrecision,
+    TimeUnit,
 };
 use brain_core::MemoryId;
 use brain_protocol::ops::assertion_read::{
@@ -45,30 +45,18 @@ fn date(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> CivilDateTime {
 }
 
 fn source(
-    said_at: Option<SourceTime>,
-    speaker: Option<&str>,
-    listener: Option<&str>,
+    text: &str,
+    created_at: Option<CreatedAt>,
+    creator: Option<&str>,
+    primary_audience: Option<&str>,
 ) -> SourceContext {
     let identity = |name: &str| SourceIdentity::new(name.into()).unwrap();
-    let created_at = said_at.map(|time| {
-        match time {
-            SourceTime::Civil { dt, precision } => {
-                CreatedAt::new(TimePoint::Civil(dt), precision, None)
-            }
-            SourceTime::Instant {
-                nanos,
-                precision,
-                zone,
-            } => CreatedAt::new(TimePoint::Instant(nanos), precision, zone.map(Zone::Offset)),
-        }
-        .unwrap()
-    });
     SourceContext::new(
         SourceContextParts {
             created_at,
-            creator: speaker.map(identity),
+            creator: creator.map(identity),
             submitter: None,
-            audience: listener
+            audience: primary_audience
                 .map(identity)
                 .into_iter()
                 .map(|agent| AudienceMember {
@@ -89,25 +77,32 @@ fn source(
             region: None,
             segments: Vec::new(),
         },
-        D29,
+        text,
     )
     .unwrap()
 }
 
 fn d29_source() -> SourceContext {
     source(
-        Some(SourceTime::Civil {
-            dt: date(2022, 11, 11, 0, 6),
-            precision: TimePrecision::Minute,
-        }),
+        D29,
+        Some(floating_created_at(date(2022, 11, 11, 0, 6))),
         Some("Nate"),
         Some("Joanna"),
     )
 }
 
+fn floating_created_at(dt: CivilDateTime) -> CreatedAt {
+    CreatedAt::new(
+        TimePoint::Civil(dt),
+        TimePrecision::Minute,
+        Some(Zone::Floating),
+    )
+    .unwrap()
+}
+
 fn relative(text: &str, surface: &str, align: Alignment) -> Value {
     json!({"relative": {
-        "anchor": RelativeAnchor::SaidAt,
+        "anchor": RelativeAnchor::CreatedAt,
         "offset": 1, "unit": TimeUnit::Day, "align": align,
         "direction": Direction::Past, "span": "point", "approximate": false,
         "use_as": "event", "quote": citation(text, surface)
@@ -119,7 +114,7 @@ fn movement(prompt: &Value) -> Value {
         prompt,
         "assertions:move",
         "took",
-        FactType::Event,
+        AssertionKind::Event,
         &[
             ("mover", json!({"source_role": "speaker"})),
             ("movement", literal(D29, "took")),
@@ -144,13 +139,7 @@ fn relationship(
     endpoints: &[(&str, &str); 2],
 ) -> Value {
     let bindings = endpoints.map(|(role, surface)| (role, finding(prompt, surface)));
-    declared_candidate(
-        prompt,
-        predicate,
-        surface,
-        FactType::Relationship,
-        &bindings,
-    )
+    declared_candidate(prompt, predicate, surface, AssertionKind::State, &bindings)
 }
 
 fn ownership(prompt: &Value) -> Value {
@@ -158,7 +147,7 @@ fn ownership(prompt: &Value) -> Value {
         prompt,
         "assertions:owns",
         "my",
-        FactType::Relationship,
+        AssertionKind::State,
         &[
             ("holding", finding(prompt, "turtles")),
             ("owner", json!({"source_role": "speaker"})),
@@ -195,7 +184,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
             prompt,
             "assertions:affect",
             "bring",
-            FactType::State,
+            AssertionKind::State,
             &[
                 ("cause", finding(prompt, "turtles")),
                 ("effect", literal(D29, "peace")),
@@ -227,7 +216,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
             prompt,
             "assertions:move",
             "moved",
-            FactType::Event,
+            AssertionKind::Event,
             &[
                 ("mover", json!({"source_role": "listener"})),
                 ("movement", literal(ADDRESSED, "moved")),
@@ -296,8 +285,8 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         .unwrap();
     assert!(unused.rows().contains(&uncited.id));
 
-    let listener_context = source(None, Some("Nate"), Some("Lena"));
-    let memory = encode(&mut client, ADDRESSED, Some(listener_context)).await;
+    let addressed_source = source(ADDRESSED, None, Some("Nate"), Some("Lena"));
+    let memory = encode(&mut client, ADDRESSED, Some(addressed_source)).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let [addressed] = assertions(&inspected).assertions() else {
         panic!("{inspected:?}");
@@ -384,7 +373,7 @@ async fn assertion_times_anchor_on_said_at() {
 
     const UNKNOWN: &str = "Élan moved last spring without a timestamp.";
     script.set(UNKNOWN, &[], |_| {
-        let plain = candidate(UNKNOWN, "moved", FactType::Event);
+        let plain = candidate(UNKNOWN, "moved", AssertionKind::Event);
         let mut anchored = plain.clone();
         anchored["times"] = json!([relative(UNKNOWN, "last spring", Alignment::None)]);
         let mut unsupported = plain.clone();
@@ -395,7 +384,7 @@ async fn assertion_times_anchor_on_said_at() {
         let mut ambiguous = plain.clone();
         ambiguous["times"] = json!([{
             "relative": {
-                "anchor": RelativeAnchor::SaidAt, "offset": 1, "unit": TimeUnit::Year,
+                "anchor": RelativeAnchor::CreatedAt, "offset": 1, "unit": TimeUnit::Year,
                 "align": Alignment::Season(Season::Spring), "direction": Direction::Past,
                 "span": "point", "approximate": false,
                 "use_as": "event", "quote": citation(UNKNOWN, "last spring")
@@ -428,10 +417,8 @@ async fn assertion_times_anchor_on_said_at() {
     );
 
     let anchor = source(
-        Some(SourceTime::Civil {
-            dt: date(2025, 6, 1, 12, 0),
-            precision: TimePrecision::Minute,
-        }),
+        UNKNOWN,
+        Some(floating_created_at(date(2025, 6, 1, 12, 0))),
         None,
         None,
     );
@@ -466,7 +453,7 @@ async fn every_candidate_is_admitted_or_receipted() {
         TEXT,
         &[("yesterday", "time_expression"), ("awning", "place")],
         |prompt| {
-            let mut good = candidate(TEXT, "moved", FactType::Event);
+            let mut good = candidate(TEXT, "moved", AssertionKind::Event);
             good["times"] = json!([{"unknown": {"quote": finding(prompt, "yesterday")}}]);
             let mut malformed = good.clone();
             malformed["times"] = json!([{"relative": {"quote": citation(TEXT, "yesterday")}}]);
@@ -598,7 +585,7 @@ async fn literals_never_become_entities() {
                 prompt,
                 "assertions:affect",
                 "bring",
-                FactType::State,
+                AssertionKind::State,
                 &[
                     ("cause", finding(prompt, "turtles")),
                     ("effect", finding(prompt, "peace")),
@@ -652,25 +639,25 @@ async fn literals_never_become_entities() {
     server.stop().await;
 }
 
-const LEXICAL_CASES: &[(&str, &str, &str, FactType)] = &[
-    ("F01", "Ran 5 km in 27 minutes this morning along the Charles River trail.", "Ran", FactType::Event),
-    ("F02", "My order #A-7731 arrived yesterday but the blender lid was cracked.", "arrived", FactType::Event),
-    ("F03", "The payments-api deploy at 02:10 UTC rolled out v4.2, and checkout error rates rose to 7% until Marco rolled it back about forty minutes later.", "rolled out", FactType::Event),
-    ("F04", "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs; denies fever.", "denies", FactType::State),
-    ("F05", "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st, and the parking spot is no longer included.", "goes up", FactType::Attribute),
-    ("F06", "Either party may terminate this Agreement on 60 days' written notice, except that Supplier may not terminate during the first contract year.", "terminate", FactType::Rule),
-    ("F07", "Ana turned down our offer last Friday — she's going with Stripe instead, but said she'd reconsider if we could match the remote policy.", "turned down", FactType::Event),
-    ("F08", "Truck 12 left the Memphis depot at noon with 18 pallets; 3 of them were for Acme and will be dropped at their Dallas warehouse tomorrow.", "left", FactType::Event),
-    ("F09", "My brother told me Dad didn't actually sell the cabin in Tahoe last spring like we thought — he only listed it, and pulled the listing after Mom's surgery in June.", "sell", FactType::Event),
-    ("F10", "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles, unlike batch 5, which held steady; if this holds for batch 8 we'll switch storage to −80 °C next week.", "lost", FactType::State),
+const LEXICAL_CASES: &[(&str, &str, &str, AssertionKind)] = &[
+    ("F01", "Ran 5 km in 27 minutes this morning along the Charles River trail.", "Ran", AssertionKind::Event),
+    ("F02", "My order #A-7731 arrived yesterday but the blender lid was cracked.", "arrived", AssertionKind::Event),
+    ("F03", "The payments-api deploy at 02:10 UTC rolled out v4.2, and checkout error rates rose to 7% until Marco rolled it back about forty minutes later.", "rolled out", AssertionKind::Event),
+    ("F04", "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs; denies fever.", "denies", AssertionKind::State),
+    ("F05", "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st, and the parking spot is no longer included.", "goes up", AssertionKind::State),
+    ("F06", "Either party may terminate this Agreement on 60 days' written notice, except that Supplier may not terminate during the first contract year.", "terminate", AssertionKind::State),
+    ("F07", "Ana turned down our offer last Friday — she's going with Stripe instead, but said she'd reconsider if we could match the remote policy.", "turned down", AssertionKind::Event),
+    ("F08", "Truck 12 left the Memphis depot at noon with 18 pallets; 3 of them were for Acme and will be dropped at their Dallas warehouse tomorrow.", "left", AssertionKind::Event),
+    ("F09", "My brother told me Dad didn't actually sell the cabin in Tahoe last spring like we thought — he only listed it, and pulled the listing after Mom's surgery in June.", "sell", AssertionKind::Event),
+    ("F10", "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles, unlike batch 5, which held steady; if this holds for batch 8 we'll switch storage to −80 °C next week.", "lost", AssertionKind::State),
 ];
 
 #[tokio::test]
 async fn predicates_resolve_to_declared_vocabulary() {
     let script = Script::new().await;
-    for &(_, text, surface, fact_type) in LEXICAL_CASES {
+    for &(_, text, surface, kind) in LEXICAL_CASES {
         script.set(text, &[], move |_| {
-            let mut row = candidate(text, surface, fact_type);
+            let mut row = candidate(text, surface, kind);
             row["evidence"] = json!([citation(text, text)]);
             vec![row]
         });
@@ -700,7 +687,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
 
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    for &(id, text, surface, fact_type) in LEXICAL_CASES {
+    for &(id, text, surface, kind) in LEXICAL_CASES {
         let memory = encode(&mut client, text, None).await;
         let inspected = settled(&mut client, &mut events, memory).await;
         let [row] = assertions(&inspected).assertions() else {
@@ -710,15 +697,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
         assert_eq!(predicate.resolution, PredicateResolution::Open, "{id}");
         assert_eq!(predicate.text.as_deref(), Some(surface), "{id}");
         assert_eq!(predicate.span, Some(quote(text, surface)), "{id}");
-        assert_eq!(
-            row.kind,
-            if fact_type == FactType::Event {
-                AssertionKind::Event
-            } else {
-                AssertionKind::State
-            },
-            "{id}"
-        );
+        assert_eq!(row.kind, kind, "{id}");
         if id == "F10" {
             assert!(
                 inspected.artifact.keyword_fields.iter().any(|field| {
@@ -759,7 +738,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
         panic!("{edges:?}")
     };
     assert_eq!((edge.from_entity, edge.to_entity), (rotor, pump));
-    assert_eq!(edge.relation_type, "assertions:part_of");
+    assert_eq!(edge.identity.relation_type, "assertions:part_of");
     let AdmitReceiptView::Completed { outcomes, .. } = &view.receipt.as_ref().unwrap().admit else {
         panic!("{view:?}")
     };
@@ -978,6 +957,7 @@ async fn memory_fields_not_in_text() {
     let record = inspected.artifact.record.as_ref().unwrap();
     assert_eq!(record.text_len as usize, D29.len());
     assert_eq!(record.created_at, context.created_at().map(Into::into));
+    assert!(record.ingested_at > 0);
     let memory_terms = &inspected
         .artifact
         .keyword_fields
@@ -995,6 +975,9 @@ async fn memory_fields_not_in_text() {
     let control = settled(&mut client, &mut events, control).await;
     assert_eq!(control.text, D29);
     assert_eq!(control.source_context, None);
+    let control_record = control.artifact.record.as_ref().unwrap();
+    assert_eq!(control_record.created_at, None);
+    assert!(control_record.ingested_at >= record.ingested_at);
     assert_eq!(
         inspected.artifact.keyword_fields,
         control.artifact.keyword_fields

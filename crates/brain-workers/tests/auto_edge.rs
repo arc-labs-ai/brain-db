@@ -131,7 +131,7 @@ async fn seed_memory_with_vec_space(
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         session_id: SessionId(1),
-        created_at_unix_nanos: now_unix_nanos(),
+        ingested_at: now_unix_nanos(),
         arena_slot: slot,
         embedding_model_fp: [0; 16],
         content_hash: None,

@@ -43,10 +43,10 @@ storage code that accepts only validated schemas takes
   checks. The context carries names only. Relation projections and reciprocal
   inverses require complete declarations.
 - **`validate_composed`** checks the complete proposed exact-space overlay and
-  the embedded system schema together. Upload, validation and upload dry run
-  check the proposed merged overlay. Replace and drop check the proposed
-  replacement or narrowed overlay. The owner also checks merged resource use
-  before accepting the proposal.
+  the applicable system extraction defaults together. Upload, validation and
+  upload dry run check the proposed merged overlay. Replace and drop check the
+  proposed replacement or narrowed overlay. The owner also checks merged
+  resource use before accepting the proposal.
 - **`validate_system_schema`** is the same rule set with one exception:
   `namespace brain` is permitted. It is restricted to the substrate's own seed
   path. User validation reserves `brain` for the embedded schema.
@@ -143,9 +143,9 @@ also expose `UnresolvedTypeRef`.
   across the effective schema. Prompts must have nonempty trimmed text, contain
   no control characters and fit 1,024 UTF-8 bytes. Trimmed prompts are unique
   within a group. Entity-type `gliner_label` strings follow the same prompt
-  checks and are unique among entity-type labels. A group entry supplies an
-  entity type exactly when the group kind is `Entity`. Shape violations yield
-  `InvalidLabelGroup`.
+  checks and are unique among entity-type labels. An `Entity` label may
+  supply a visible entity type or serve as a span hint without a type.
+  Entity targets on other group kinds yield `InvalidLabelGroup`.
 - Role names are distinct within the predicate. Each role has one supported
   value shape or a flat union of distinct alternatives. An enum shape needs
   distinct, valid variants. Entity references in role shapes use `Entity<T>`.
@@ -162,6 +162,40 @@ also expose `UnresolvedTypeRef`.
   and underscores as separators. Canonical names and aliases must be unique
   under this key across the effective schema. Conflicts yield
   `SchemaNameConflict`.
+
+### 2.3b Structural bindings
+
+A predicate can specialize a slot by narrowing its value kinds and cardinality
+or requiring its own filler. Every alternative in the declared shape must fit
+the slot. Each required role takes exactly one value. Each optional role takes
+zero or one. A single-valued slot can bind at most one role.
+
+| Structural slots | Compatible DSL role shapes |
+|---|---|
+| `subject`, `recipient`, `participant`, `location` | Entity or scalar |
+| `object`, `origin`, `destination`, `qualifiers` | Entity, scalar or structured quantity |
+| `content`, `reason`, `manner`, `condition` | Scalar |
+| `quantity` | Structured quantity |
+
+`about` is reserved for unstructured assertions. The DSL has no structured
+time role shape, so scalar `date` and `timestamp` are invalid bindings for
+`time`. A quantity's `of` target must be a declared role in the same predicate.
+The target can be optional, with a matching filler required when the bound
+quantity is supplied. Self-references and cycles are invalid. An incompatible
+shape, conflicting slot binding or cyclic target gives `InvalidRoleShape`.
+A missing target gives `UnknownSchemaReference`.
+
+The assertion envelope owns text and citation, kind, polarity, modality,
+recurrence, attribution, time semantics, links, nesting, schema generation and
+fallback. A user declaration cannot replace or disable those rules. An
+unsupported envelope field in a predicate declaration is a syntax error.
+
+Static validation rejects an invalid declaration. A valid declaration that
+fails to fit a source-grounded candidate at admission takes the open fallback
+if no compatible declaration matches. The admission receipt reports a
+declared role or value mismatch. The assertion retains its supported content
+and citations. Open senses and unmatched entity types mint no predicate,
+relation-type or entity-type declarations.
 
 ### 2.4 Predicate kind / object consistency
 
@@ -235,11 +269,12 @@ what they will do at runtime. Where that leaves each one:
 
 ### 2.8 The reserved namespace
 
-The system namespace is reserved. A user declaration may refer to the system
-vocabulary. Composing the overlay also checks for shadowing of system
-declaration keys and predicate surfaces, including aliases and inverse names.
-These checks use the embedded declarations. Reusing a reserved name in the
-overlay yields `SchemaNameConflict`.
+The system namespace is reserved. References must resolve within the active
+declarations for the operation. In extraction composition, a user detector
+group replaces a default group of the same name, and a user label key replaces
+the same key in any default group. Uniqueness checks apply to the resulting
+groups and the user's declarations. See
+[default precedence](./06_system_schema.md#3-user-extension-and-precedence).
 
 ### 2.9 Parser and composed resource limits
 
@@ -290,6 +325,12 @@ length is zero when only a point is available. Parser and composed resource
 budget violations use `SchemaBudgetExceeded`. Syntax errors use `Syntax` and
 named parser failures retain their codes, including `MissingField`,
 `InvalidNumber`, `InvalidJson`, `InvalidDuration` and `InvalidCost`.
+An unknown slot name or an `of` clause outside `slot quantity` is diagnosed
+at the offending token or clause. The native mapper renders
+`InvalidStructuralSlot` as `InvalidRoleShape` with the token's location and
+length. In semantic validation, an invalid slot or quantity binding points
+to the slot name or `of` target when the submitted text contains it.
+Admission diagnostics belong to the derivation receipt.
 
 An invalid proposal carries zero in the proposed or applied schema version
 field. Authorization and scope errors, request-ID conflicts and configured hard

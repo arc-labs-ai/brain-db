@@ -1234,7 +1234,7 @@ pub struct PendingMemorySnapshot {
     pub salience: f32,
     pub kind: MemoryKind,
     pub session_id: SessionId,
-    pub created_at_unix_nanos: u64,
+    pub ingested_at: u64,
 }
 
 /// Control handle onto the per-shard backfill worker.

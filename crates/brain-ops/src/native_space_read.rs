@@ -174,12 +174,17 @@ impl NativeSpaceRead {
                         .get_string_of_row(row)
                         .map_err(|e| OpError::Internal(format!("text read: {e}")))?
                         .unwrap_or_default();
+                    if text.len() != row.text_size as usize {
+                        return Err(OpError::Internal(
+                            "text read: source length does not match the memory row".into(),
+                        ));
+                    }
                     let source = row
                         .open_source_context(Some(keys), &text)
                         .map_err(|e| OpError::Internal(format!("source context read: {e}")))?;
                     let created_at = source
                         .as_ref()
-                        .and_then(|source| source.created_at())
+                        .and_then(brain_core::nodes::SourceContext::created_at)
                         .cloned();
                     Ok((text, created_at))
                 })?)

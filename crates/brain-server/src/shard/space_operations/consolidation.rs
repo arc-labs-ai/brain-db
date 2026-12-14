@@ -340,7 +340,7 @@ fn seal_memory(
         session_id: SessionId::DEFAULT,
         subject: memory_subject,
         tier,
-        created_at_unix_nanos: bare.at_unix_nanos(),
+        ingested_at: bare.at_unix_nanos(),
         arena_slot: memory_id.slot(),
         embedding_model_fp: summary.embedding_model_fp,
         content_hash: None,

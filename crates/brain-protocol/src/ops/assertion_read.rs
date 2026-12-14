@@ -124,8 +124,8 @@ impl AssertionInspectRow {
     pub fn time(&self) -> Option<&AssertionTimeView> {
         self.circumstances()
             .iter()
-            .find_map(|entry| match &entry.value {
-                AssertionValueView::Time(time) => Some(time.as_ref()),
+            .find_map(|entry| match (entry.slot, &entry.value) {
+                (StructuralSlot::Time, AssertionValueView::Time(time)) => Some(time.as_ref()),
                 _ => None,
             })
     }
@@ -289,6 +289,7 @@ pub enum QuestionView {
 #[serde(rename_all = "snake_case")]
 pub enum AssertionValueView {
     Entity {
+        #[serde(with = "entity_id")]
         id: EntityId,
         text: Option<Box<str>>,
     },
@@ -357,7 +358,7 @@ impl From<&Quantity> for QuantityView {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuantityOfView {
-    Entity(EntityId),
+    Entity(#[serde(with = "entity_id")] EntityId),
     Role(Box<str>),
 }
 
@@ -767,7 +768,7 @@ impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for BoundedR
     }
 }
 
-mod assertion_id {
+pub mod assertion_id {
     use brain_core::nodes::assertion_derivation::{
         AssertionId, DerivationGeneration, DerivationKey,
     };
@@ -775,6 +776,7 @@ mod assertion_id {
     use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Fields {
         memory_id: MemoryId,
         generation: u64,
@@ -797,6 +799,41 @@ mod assertion_id {
         let generation = DerivationGeneration::new(fields.generation).map_err(de::Error::custom)?;
         let key = DerivationKey::new(fields.memory_id, generation).map_err(de::Error::custom)?;
         Ok(key.assertion_id(fields.ordinal))
+    }
+
+    pub mod optional {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            id: &Option<AssertionId>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match id {
+                Some(id) => super::serialize(id, serializer),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<AssertionId>, D::Error> {
+            super::deserialize(deserializer).map(Some)
+        }
+    }
+}
+
+mod entity_id {
+    use brain_core::ids::EntityId;
+    use serde::{Deserializer, Serializer};
+
+    use crate::cbor::byte_array16;
+
+    pub fn serialize<S: Serializer>(id: &EntityId, serializer: S) -> Result<S::Ok, S::Error> {
+        byte_array16::serialize(&id.to_bytes(), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<EntityId, D::Error> {
+        byte_array16::deserialize(deserializer).map(EntityId::from_bytes)
     }
 }
 
@@ -932,14 +969,14 @@ enum AssertionKindCodec {
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Polarity", rename_all = "snake_case")]
-enum PolarityCodec {
+pub enum PolarityCodec {
     Positive,
     Negative,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Modality", rename_all = "snake_case")]
-enum ModalityCodec {
+pub enum ModalityCodec {
     Actual,
     Possible,
     Expected,
@@ -953,7 +990,7 @@ enum ModalityCodec {
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Recurrence", rename_all = "snake_case")]
-enum RecurrenceCodec {
+pub enum RecurrenceCodec {
     Single,
     Recurring,
 }
@@ -1038,7 +1075,7 @@ enum AnchorRelationCodec {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "AttributionAgent", rename_all = "snake_case")]
 enum AttributionAgentCodec {
-    Entity(EntityId),
+    Entity(#[serde(with = "entity_id")] EntityId),
     Literal(Box<str>),
     Creator,
     Audience,

@@ -7,7 +7,6 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::memory_artifact::project_promoted_assertion;
 use brain_core::nodes::CreatedAt;
 use brain_core::time::TimePoint;
 use brain_core::{nodes::EventDistinctKey, StatementObject};
@@ -57,6 +56,7 @@ use brain_planner::resolution::{
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::{cursor::PageBudget, limits};
+use crate::memory_artifact::project_promoted_assertion;
 
 pub use brain_planner::query::MAX_RECALL_RESULTS;
 
@@ -1146,18 +1146,10 @@ impl ResidentRecall {
                     let (text, speaker) = member.into_text_and_speaker();
                     let promoted_assertion = promotion
                         .map(|promotion| {
-                            let time = promotion
-                                .time()
-                                .event_time()
-                                .map_err(|error| OpError::Internal(error.to_string()))?;
-                            let quote_visible = req.include_text
-                                && time
-                                    .and_then(|time| time.span)
-                                    .is_some_and(|span| span.slice(&text).is_ok());
                             project_promoted_assertion(
                                 promotion.id(),
                                 promotion.time(),
-                                quote_visible.then_some(text.as_str()),
+                                req.include_text.then_some(text.as_str()),
                             )
                         })
                         .transpose()?;

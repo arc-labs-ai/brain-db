@@ -310,8 +310,7 @@ impl ResponseBody {
         match self {
             Self::Welcome(r) => write_cbor(r, buffer),
             Self::AuthOk(r) => write_cbor(r, buffer),
-            Self::Encode(r) => write_cbor(r, buffer),
-            Self::EncodeVectorDirect(r) => write_cbor(r, buffer),
+            Self::Encode(r) | Self::EncodeVectorDirect(r) => write_cbor(r, buffer),
             Self::Recall(r) => write_cbor(r, buffer),
             Self::Plan(r) => write_cbor(r, buffer),
             Self::Reason(r) => write_cbor(r, buffer),
@@ -499,7 +498,8 @@ impl ResponseBody {
 
 #[cfg(test)]
 mod tests {
-    use brain_core::time::TimePrecision;
+    use brain_core::nodes::{CreatedAt, Zone};
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
 
     use super::*;
     use crate::envelope::request::{EdgeKindWire, MemoryKindWire, WireMemoryId, WireUuid};
@@ -534,7 +534,7 @@ mod tests {
             space_id: [0xAA; 16],
             session_id: 7,
             kind: MemoryKindWire::Episodic,
-            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            ingested_at: 1_700_000_000_000_000_000,
             edges_out_count: 3,
             embedding_model_fp: [0xBB; 16],
             pending_stages: vec![
@@ -561,7 +561,7 @@ mod tests {
             space_id: [0xAA; 16],
             session_id: 7,
             kind: MemoryKindWire::Episodic,
-            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            ingested_at: 1_700_000_000_000_000_000,
             edges_out_count: 0,
             embedding_model_fp: [0xBB; 16],
             pending_stages: Vec::new(),
@@ -572,6 +572,12 @@ mod tests {
 
     #[test]
     fn recall_response_round_trips() {
+        let created_at = CreatedAt::new(
+            TimePoint::Civil(CivilDateTime::new(2023, 11, 13, 9, 30, 0, 0).unwrap()),
+            TimePrecision::Minute,
+            Some(Zone::Offset(ZoneOffset::from_seconds(19_800).unwrap())),
+        )
+        .unwrap();
         round_trip(ResponseBody::Recall(RecallResponseFrame {
             event_result: None,
             trace: None,
@@ -631,15 +637,7 @@ mod tests {
                 lsn: 100,
                 flags: 0x1,
                 consolidated_at_unix_nanos: None,
-                created_at: Some(
-                    (&brain_core::nodes::CreatedAt::new(
-                        brain_core::time::TimePoint::Instant(1_699_990_000_000_000_000),
-                        TimePrecision::Nanos,
-                        None,
-                    )
-                    .unwrap())
-                        .into(),
-                ),
+                created_at: Some((&created_at).into()),
                 promoted_assertion: None,
                 edges_out_count: 2,
                 edges_in_count: 3,

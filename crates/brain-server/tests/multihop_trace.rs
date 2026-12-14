@@ -14,6 +14,7 @@ use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason,
 };
 use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{SourceContext, SourceContextParts};
 use brain_metadata::api_keys::bits;
 use brain_planner::executor::{RecallTraceSink, TraceLimits, TraceRow};
 use brain_protocol::ops::assertion_read::{
@@ -156,8 +157,8 @@ fn omitted(value: &Value, name: &str) {
 fn encode(space: Space, text: &str, session_id: u64, wait: WaitMode) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         source_context: Some(
-            (&brain_core::nodes::SourceContext::new(
-                brain_core::nodes::SourceContextParts {
+            (&SourceContext::new(
+                SourceContextParts {
                     created_at: None,
                     creator: Some(SourceIdentity::new("Ada".into()).unwrap()),
                     submitter: None,
@@ -378,6 +379,12 @@ async fn inspect_receipt_and_postings(
         receipt.schema_generation_id
     );
     assert_eq!(view.source_context.as_ref().unwrap().created_at, None);
+    let record = view
+        .artifact
+        .record
+        .as_ref()
+        .expect("persisted memory record");
+    assert_eq!(record.ingested_at, encoded.ingested_at);
     let diagnostics = view
         .diagnostics
         .as_ref()

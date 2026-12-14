@@ -12,8 +12,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AssertionSetRows, ComposeDisposition, ComposeReason,
-    StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, AssertionSetRows,
+    ComposeDisposition, ComposeReason, StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
+    MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan};
 use brain_core::{MemoryId, PredicateId, SessionId, StatementId, SubjectRef};
@@ -37,11 +38,11 @@ use brain_protocol::ops::assertion_read::{
 use brain_protocol::ops::memory::{trace_encoded_len, InspectPostingKey, TRACE_MAX_ENCODED_BYTES};
 use brain_protocol::ops::statement::StatementListResponseFrame;
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, ErrorCodeWire, EvidenceRefWire, ForgetMode, ForgetRequest,
-    Frame, LifecycleStage, MemoryInspectRequest, MemoryInspectResponse, Opcode, RequestBody,
-    ResponseBody, SchemaScope, SchemaUploadRequest, SpaceStatusRequest, StatementCreateRequest,
-    StatementKindWire, StatementListRequest, StatementObjectWire, StatementRetractRequest,
-    StatementValueWire, StatementView, WaitMode,
+    EncodeRequest, EncodeResponse, EntityTypeListRequest, ErrorCodeWire, EvidenceRefWire,
+    ForgetMode, ForgetRequest, Frame, LifecycleStage, MemoryInspectRequest, MemoryInspectResponse,
+    Opcode, RequestBody, ResponseBody, SchemaScope, SchemaUploadRequest, SpaceStatusRequest,
+    StatementCreateRequest, StatementKindWire, StatementListRequest, StatementObjectWire,
+    StatementRetractRequest, StatementValueWire, StatementView, WaitMode,
 };
 use brain_server::config;
 use brain_storage::wal::payload::{
@@ -53,7 +54,7 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, ReadableTableMetadata};
 use serde_json::{json, Value};
 use support_304::Provider;
-use support_derived::{active_records, namespace_paths, Client, Space, PERSON, POLL_DEADLINE};
+use support_derived::{active_records, namespace_paths, Client, Space, POLL_DEADLINE};
 use support_harness::{KeywordDispatcher, ProviderKey, Server};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -73,7 +74,18 @@ const SCHEMA: &str = r#"
 namespace tenant_fact_receipts
 define predicate label_count { kind: Fact object: Value<number> }
 define predicate obsolete_label_count { kind: Fact object: Value<number> }
-define predicate approved { kind: Fact object: Any }
+define entity_type ReviewParticipant {}
+define label_group review_participants {
+    kind: Entity
+    labels: [review_participant: "named participant in a review" -> ReviewParticipant]
+}
+define predicate approved {
+    kind: Fact
+    subject: Entity<ReviewParticipant>
+    object: Any
+    roles: [subject: required Entity<ReviewParticipant>, object: required Entity<ReviewParticipant> | text]
+    description: "Approve a named participant or a cited item."
+}
 "#;
 
 fn compose_prompt(request: &Value) -> Option<Value> {
@@ -87,7 +99,7 @@ fn compose_prompt(request: &Value) -> Option<Value> {
 
 fn citation(text: &str, quote: &str) -> Value {
     let start = text.find(quote).expect("quoted fixture text");
-    json!({"span": {"start": start, "end": start + quote.len()}})
+    json!({"start": start, "end": start + quote.len()})
 }
 
 fn entity_slot(prompt: &Value, text: &str, name: &str) -> Value {
@@ -98,14 +110,14 @@ fn entity_slot(prompt: &Value, text: &str, name: &str) -> Value {
             .unwrap()
             .iter()
             .find(|finding| {
-                finding["start"] == span["span"]["start"]
-                    && finding["end"] == span["span"]["end"]
+                finding["start"] == span["start"]
+                    && finding["end"] == span["end"]
                     && prompt["labels"].as_array().unwrap().iter().any(|label| {
                         label["id"] == finding["label"] && !label["entity_type"].is_null()
                     })
             })
             .unwrap_or_else(|| panic!("expected entity evidence for {name}"));
-    json!({"span_id": finding["span_id"]})
+    json!({"entity": {"span_id": finding["span_id"]}})
 }
 
 fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> Value {
@@ -116,19 +128,30 @@ fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> V
         .find(|predicate| predicate["key"] == DECLARED_APPROVED)
         .expect("fixture predicate in active schema");
     json!({
-        "evidence": [citation(text, evidence)],
-        "reporter": null,
-        "predicate_id": predicate["id"],
-        "predicate_surface": citation(text, "approved"),
-        "fact_type": predicate["fact_types"][0],
+        "id": 1,
+        "text": evidence,
+        "span": citation(text, evidence),
+        "kind": predicate["kinds"][0],
+        "predicate": {
+            "base_form": "approve",
+            "definition": predicate["definition"],
+            "text": "approved",
+            "span": citation(text, "approved"),
+            "lang": "en",
+            "resolution": {"declared": predicate["id"]}
+        },
         "roles": [
-            {"role": predicate["roles"][0]["ordinal"], "value": entity_slot(prompt, text, ACTOR)},
-            {"role": predicate["roles"][1]["ordinal"], "value": object}
+            {"slot": predicate["roles"][0]["slot"], "value": entity_slot(prompt, text, ACTOR)},
+            {"slot": predicate["roles"][1]["slot"], "value": object}
         ],
-        "quantities": [],
-        "polarity": "affirmed",
+        "circumstances": [],
+        "polarity": "positive",
         "modality": "actual",
-        "times": []
+        "recurrence": "single",
+        "attribution": [],
+        "links": [],
+        "nested": false,
+        "schema_generation": prompt["schema_generation"]
     })
 }
 
@@ -617,9 +640,25 @@ async fn fact_has_entity_subject_and_evidence_span() {
         "{uploaded:?}"
     );
     drop(schema_client);
-    let subject = client.create_entity(SPACE, OWNER, PERSON, ACTOR).await;
+    let (_, types) = client
+        .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            act_as: SPACE.act_as(OWNER),
+        }))
+        .await;
+    let ResponseBody::EntityTypeList(types) = types else {
+        panic!("ENTITY_TYPE_LIST failed: {types:?}");
+    };
+    let participant_type = types
+        .items
+        .iter()
+        .find(|item| item.type_qname == "tenant_fact_receipts:ReviewParticipant")
+        .expect("declared review participant type")
+        .entity_type_id;
+    let subject = client
+        .create_entity(SPACE, OWNER, participant_type, ACTOR)
+        .await;
     let object = client
-        .create_entity(SPACE, OWNER, PERSON, ENTITY_OBJECT)
+        .create_entity(SPACE, OWNER, participant_type, ENTITY_OBJECT)
         .await;
     let authored_source = client.encode(SPACE, OWNER, AUTHORED).await;
     let foreign = client.encode(OTHER, OWNER, "a separate inventory").await;
@@ -736,6 +775,7 @@ async fn fact_has_entity_subject_and_evidence_span() {
         brain_core::nodes::PredicateResolution::Declared(extracted_postings.predicate)
     );
     assert_eq!(assertion.span.slice(EXTRACTED).unwrap(), QUOTE);
+    assert_eq!(assertion.text.as_ref(), QUOTE);
     let AdmitReceiptView::Completed { outcomes, .. } = &projection.receipt.as_ref().unwrap().admit
     else {
         panic!("expected completed admission");
@@ -979,16 +1019,22 @@ async fn extraction_receipt_records_every_dropped_candidate() {
         let prompt = compose_prompt(request)?;
         let response = match prompt["utterance"].as_str()? {
             MIXED => {
-                let object = json!({"literal": {"citation": citation(MIXED, "amber"), "value": "text"}});
+                let object = json!({"literal": {"citation": citation(MIXED, "amber"), "text": "amber"}});
                 let accepted = composed_fact(&prompt, MIXED, "célia approved amber", object);
                 let mut missing_role = accepted.clone();
+                missing_role["id"] = json!(3);
                 missing_role["roles"].as_array_mut().unwrap().pop();
                 let mut malformed_quantity = accepted.clone();
-                malformed_quantity["quantities"] = json!([null]);
+                malformed_quantity["id"] = json!(4);
+                malformed_quantity["circumstances"] = json!([{
+                    "slot": "quantity", "value": {"quantity": null}
+                }]);
                 let mut invalid_reference = accepted.clone();
-                invalid_reference["times"] = json!([{"after_assertion": {
-                    "anchor": filler + 5, "quote": citation(MIXED, "counted")
-                }}]);
+                invalid_reference["id"] = json!(5);
+                invalid_reference["roles"].as_array_mut().unwrap().push(json!({
+                    "slot": "content", "question": null,
+                    "value": {"assertion": {"id": filler + 6, "citation": citation(MIXED, "counted")}}
+                }));
                 let mut candidates = vec![accepted, Value::Null, missing_role, malformed_quantity, invalid_reference];
                 candidates.extend(std::iter::repeat_n(Value::Null, filler));
                 json!({"candidates": candidates})
@@ -1081,8 +1127,16 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     let stored = stored_sets(path, &sources);
     let mixed_set = &stored[0].1;
     assert_receipt_projection(&mixed_view, mixed_set);
-    assert_eq!(mixed_set.assertions().len(), 1);
-    let assertion = mixed_set.rows().next().unwrap();
+    let mut rows = mixed_set.rows();
+    assert_eq!(rows.len(), 2);
+    let assertion = rows.next().unwrap();
+    let open = rows.next().unwrap();
+    assert_eq!(
+        open.assertion().fallback(),
+        &brain_core::nodes::Fallback::Open
+    );
+    assert_eq!(open.assertion().text(), assertion.assertion().text());
+    assert_eq!(open.assertion().span(), assertion.assertion().span());
     assert_eq!(
         assertion.assertion().predicate().unwrap().resolution(),
         brain_core::nodes::PredicateResolution::Declared(
@@ -1102,16 +1156,28 @@ async fn extraction_receipt_records_every_dropped_candidate() {
         AdmissionDisposition::Admitted(assertion.id())
     );
     for (index, row) in admitted.outcomes().iter().enumerate() {
-        assert_eq!(row.ordinal as usize, index);
+        assert_eq!(row.ordinal as usize, index + 1);
     }
-    for (row, reason) in admitted.outcomes()[1..5].iter().zip([
-        AdmissionReason::ComposeRejected(ComposeReason::MalformedCandidate),
-        AdmissionReason::InvalidRoleShape,
-        AdmissionReason::ComposeRejected(ComposeReason::MalformedQuantity),
-        AdmissionReason::InvalidReference,
-    ]) {
-        assert_eq!(row.disposition, AdmissionDisposition::Dropped(reason));
-    }
+    assert_eq!(
+        admitted.outcomes()[1..5]
+            .iter()
+            .map(|row| row.disposition)
+            .collect::<Vec<_>>(),
+        [
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::MalformedCandidate
+            )),
+            AdmissionDisposition::Admitted(open.id()),
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::MalformedQuantity
+            )),
+            AdmissionDisposition::Dropped(AdmissionReason::InvalidReference),
+        ]
+    );
+    assert!(admitted.diagnostics().iter().any(|diagnostic| {
+        diagnostic.ordinal == open.id().ordinal()
+            && diagnostic.kind == AdmissionDiagnosticKind::DeclaredRoleMismatch
+    }));
     for (compose, admit) in composed.outcomes()[5..]
         .iter()
         .zip(&admitted.outcomes()[5..])

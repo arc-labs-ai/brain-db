@@ -75,10 +75,10 @@ detection_label   := identifier ":" ws? string_literal (ws? "->" ws? schema_refe
 ```
 
 A group has one kind and one nonempty ordered label list. Each entry declares a
-stable key and a model prompt string. The `Entity` kind requires an entity-type
-reference after `->` for every label. Other kinds omit that reference. Prompt
-strings are quoted data. Detect takes its groups and labels from the active
-schema.
+stable key and a model prompt string. An `Entity` label can name a declared
+entity type after `->`. Without a target it is a span hint. The other kinds
+omit that reference. Prompt strings are quoted data. Detect takes its groups
+and labels from the active schema.
 
 ## Predicates
 
@@ -102,10 +102,17 @@ predicate_field  := "kind:" ws? statement_kind
 
 role_list        := predicate_role (ws? "," ws? predicate_role)* (ws? ",")?
 predicate_role   := identifier ":" ws? ("required" | "optional") ws role_shape
+                     (ws role_slot)? (ws role_quantity_of)?
 role_shape       := role_atom (ws? "|" ws? role_atom)*
-role_atom        := "Entity" ws? "<" ws? schema_reference ws? ">" | scalar_shape
-scalar_shape     := "text" | "number" | "bool" | "date" | "timestamp"
-                  | "enum" ws? "[" ws? identifier_list ws? "]"
+role_atom        := "Entity" ws? "<" ws? schema_reference ws? ">"
+                  | "quantity"
+                  | attr_type
+role_slot        := "slot" ws structural_slot
+structural_slot  := "subject" | "object" | "recipient" | "participant"
+                  | "content" | "origin" | "destination" | "qualifiers"
+                  | "about" | "location" | "time" | "reason" | "manner"
+                  | "condition" | "quantity"
+role_quantity_of := "of" ws identifier
 alias_list       := string_literal (ws? "," ws? string_literal)* (ws? ",")?
 inverse_binding  := "{" ws? "predicate:" ws? schema_reference ws?
                        "roles:" ws? "[" ws? identifier_list ws? "]" ws? "}"
@@ -138,6 +145,15 @@ role. The projection roles must agree with `subject` and `object`. A
 orientation. The names in an `inverse` list are target roles in source role
 order. `fact_types` limits which assertions can use the predicate. When
 omitted, applicability comes from the predicate kind.
+
+`slot` binds a user role to a built-in structural slot. A role without this
+clause is a labeled qualifier. `of` is allowed only after `slot quantity`
+and names a role in the same predicate.
+`tolerance: optional quantity slot quantity of object` attaches a structured
+tolerance to the role named `object`. An entity role uses `Entity<T>` and a
+scalar role uses a scalar attribute type. The
+[validator](./03_validator.md#23b-structural-bindings) checks compatible
+shapes and reserved slots.
 
 `stateful` (optional) is the explicit per-predicate supersession flag. Set, a
 new statement on the same `(subject, predicate)` tombstones the prior active

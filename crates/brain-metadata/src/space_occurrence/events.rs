@@ -617,7 +617,7 @@ impl EventMember {
                     .map(|participant| (participant.entity(), participant.role()))
                     .collect(),
                 object: object.into(),
-                created_at: times.said_at_unix_nanos(),
+                created_at: times.created_at_unix_nanos(),
                 recorded_at: times.recorded_at_unix_nanos(),
             },
             time,

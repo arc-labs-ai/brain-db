@@ -1,152 +1,93 @@
 # 03.06 System Schema
 
-The built-in `brain:` namespace types are loaded by parsing a static schema
-string at `MetadataDb::open`. The parser, the validator and the persistence
-path are therefore the load-bearing route for **every** type registered with
-Brain, built-ins included, so a user `SCHEMA_UPLOAD` shares its code paths with
-the bootstrap.
+Brain uses a fixed assertion structure with open entity types and predicate
+senses. The system schema supplies detector hints and extraction configuration.
+An exact space can extend those defaults by uploading declarations using the
+[same DSL](./01_grammar.md).
 
-Cross-references:
-- [`./04_namespaces.md`](./04_namespaces.md) §6 — reserved `brain:` namespace.
-- [`./05_versioning.md`](./05_versioning.md) §4 — system schema initialization.
-- [`./03_validator.md`](./03_validator.md) §1 — `validate_system_schema` vs the
-  user-facing `validate`.
+## 1. Sources and ownership
 
-## 1. Source
+The binary embeds `crates/brain-metadata/src/system_schema/schema.brain`.
+Brain parses and validates the declarations, prepares a shared immutable
+extraction baseline, and registers system declarations for explicit operations.
+A failure loading or validating the embedded schema prevents startup. The
+[validator](./03_validator.md) reserves the `brain` namespace for this seed.
 
-The system schema lives at:
+The extraction baseline contains detection label groups and extractor
+configuration. Detection labels supply prompt text for finding cited spans.
+The baseline declares no entity types or attributes. A grounded referent can
+carry an open proposed type or no type when a user declaration is unavailable.
+A detected label is evidence for a span and does not by itself declare its
+type. A surface without grounded entity evidence can remain a cited literal.
 
-```text
-crates/brain-metadata/src/system_schema/schema.brain
-```
+The full system namespace also holds predicates for explicitly authored
+procedural statements and relation types for explicit graph writes. The
+authored procedure path resolves its predicates by qualified name.
+These declarations do not supply extraction predicates or automatic
+relation-type choices. Authorized callers can read the system declarations
+through `SCHEMA_GET` in namespace `brain`.
 
-It is `include_str!()`-embedded into the binary, so there is no runtime file
-I/O. Single source of truth; the parser and validator operate on it like any
-user schema, except that it clears `validate_system_schema()` rather than
-`validate()` — the one rule that differs is that `namespace brain` is allowed.
+## 2. Fixed assertion structure
 
-## 2. What the seed declares
+The checked assertion stores an ID and schema generation, a self-contained
+`text` and its supporting half-open UTF-8 byte `span`, an event or state
+`kind`, and the predicate sense if one can be formed. A sense carries
+`base_form`, `definition`, optional source `text` and `span`, `lang` and its
+resolution. The source citation preserves the original wording independently
+of the searchable restatement.
 
-Source order pins the ids, because each intern path allocates monotonically.
-On a fresh database:
-
-| Declaration | Ids, in source order |
+| Field | Structural content |
 |---|---|
-| Entity types | `Person` 1, `Organization` 2, `Project` 3, `Event` 4, `Place` 5, `Concept` 6 |
-| Predicates | `brain:behavior_tone` 1, `brain:behavior_style` 2, `brain:behavior_avoids` 3, `brain:behavior_prefers` 4, `brain:behavior_constraint` 5 |
-| Relation types | `brain:related_to` 1, `brain:reports_to` 2, `brain:co_authored` 3, `brain:family_of` 4 |
-| Extractors | `brain:entity_mentions` 1, `brain:classifier` 2, `brain:llm_predicate` 3 |
+| Roles | `subject`, `object`, `recipient`, `participant`, `content`, `origin`, `destination`, labeled `qualifiers`, and unstructured `about` |
+| Circumstances | `location`, `time`, `reason`, `manner`, `condition` and `quantity` |
+| Qualification | `polarity`, `modality` and `recurrence` |
+| Provenance | Ordered `attribution`, scoped assertion `links`, `nested` and `fallback` |
 
-User entity types are allocated from id 7 upward.
+Fillers carry supported values and their provenance. Structured time can carry
+precision, zone and an anchor to another assertion. A structured quantity
+preserves its value or range, unit, property, `of` target, `subset_of` link,
+approximation and source spans. A nested assertion contributes to its parent's
+meaning through content, reason or condition.
 
-### 2.1 Six entity types, and why the classifier tracks them
+## 3. User extension and precedence
 
-The six built-in nouns are the classifier's label set, supplied per
-inference call rather than baked into the model, so the classifier follows the
-active schema's vocabulary with no per-schema retraining. The qname is **not**
-passed through unchanged: the namespace is stripped and camel case split before
-the model sees it (`Person`, `Clone Env`), and the model's output is mapped back
-to qnames. Each type carries
-optional attributes — `Person` has `email` (unique), `role`, `team`,
-`timezone`; `Organization` has `domain` and `industry`; and so on. Optional
-attributes are advisory hints extractors or user code may populate; the
-substrate never requires one.
+A user overlay can declare entity types and attributes, detector groups and
+labels, predicates with descriptions and aliases, ordered role constraints,
+inverses and relation projections. The exact space pins one effective schema
+generation for detection, composition and admission.
 
-### 2.2 Five predicates, and the open vocabulary
+- A user group replaces a same-named default detector group. A user label key
+  also replaces the same key in other default groups. The remaining default
+  detector groups and labels continue to supply span hints.
+- A compatible user entity declaration supplies the declared type for a
+  grounded referent. The open type or absence of a type remains available
+  when no declaration fits.
+- Admission tries a declared name or alias match on the cited surface, then
+  on the base form. If a compatible binding is unavailable there, it tries
+  a unique match between the declaration description and the sense definition.
+  A compatible declaration takes precedence over the open sense.
+- A matched filler keeps its user role name and structural slot. A role
+  without a slot is a labeled qualifier. Shape and requiredness constraints
+  apply to the specialization within the fixed assertion envelope.
 
-The seed declares **only** the five `behavior_*` predicates, and that is a
-contract, not an omission. Predicates are an **open vocabulary**: every other
-predicate — `works_at`, `lives_in`, `knows` — is coined at write time by
-`predicate_intern_or_get`, and a statement's semantics and supersession come
-from its **kind**, never from a pre-seeded predicate list. Seeding a fixed
-domain vocabulary would be unbounded, and the kinds model is what replaced it.
+An effective schema change schedules bounded re-derivation within its own
+space. Each memory keeps its last complete set until the owner atomically
+publishes the replacement with its receipts and projections. See
+[activation and rebuild](./05_versioning.md).
 
-The five that are seeded exist because `MATERIALIZE_PROCEDURAL` resolves them
-**by qname**, not by id or id range: the handler looks up
-`brain:behavior_tone`, `brain:behavior_style`, `brain:behavior_prefers`,
-`brain:behavior_avoids` and `brain:behavior_constraint` in the registry, skips
-any that is absent, and renders the matches into three sections — tone and
-style, preferences, constraints. All five are `kind: Preference` with
-`stateful: true`, so a fresh observation supersedes the prior one for the same
-`(subject, predicate)` pair, and each object is free text because procedural
-memory is consumed by a model rather than by the typed-graph retriever.
+## 4. Fallback and projections
 
-A predicate's `stateful` flag is explicit here for a reason: left unset, the
-kind-derived default is stateful only for `Attribute` and `Directive`. `Fact`,
-`Preference`, `Event` and `Relation` accumulate, so a single-valued preference
-must say `stateful: true` to supersede.
+Admission retains supported text and structure at the strongest applicable
+level.
 
-### 2.3 Four relation types
+| Level | Stored assertion and retrieval |
+|---|---|
+| `declared` | Stores a matching active predicate ID, its sense and the bound role names and slots. A compatible declared relation projection takes precedence and uses the declared `from_role` and `to_role` in that order. The assertion remains available without an eligible typed edge. |
+| `open` | Stores the sense, text and citation, and all supported structural fillers. When a declaration fails to match the role or value shape, the receipt carries the mismatch. An eligible assertion emits one generic edge per distinct slot and entity endpoint from an entity `subject` to entity fillers in `object`, `recipient`, `participant`, `destination` and `location`. |
+| `unstructured` | Stores the cited fragment with literal content, grounded `about` entities and the source's `created_at` when present. It remains searchable by text, entity and available source time. |
 
-`brain:related_to` (many-to-many, symmetric), `brain:reports_to`
-(many-to-one — a second create on the same `from` auto-supersedes),
-`brain:co_authored` (many-to-many, symmetric, canonicalised from/to byte-wise)
-and `brain:family_of` (`from: Person`, `to: Person`, many-to-many, symmetric;
-the specific kinship role rides the statement detail, not the relation type).
-The first three take `from: Any` / `to: Any`.
-
-### 2.4 Three extractors
-
-`brain:entity_mentions` is a `pattern` tier carrying one regex — an initials
-form that requires a literal `X.` before the name. `brain:classifier` is a
-`classifier` tier using the extraction model with `feature_extraction: builtin`,
-a 0.5 acceptance floor and `trigger: on encode`. `brain:llm_predicate` is an
-`llm` tier with a structured-output JSON schema and a 0.7 confidence threshold,
-whose prompt is templated with the declared entity types, the candidate
-predicates and the declared kinds, so it too follows the live schema.
-
-All three declare `target: entity_or_statement`, because each tier emits across
-the full entity-type label space plus statements; the runtime kind-routing in
-`brain-extractors` fans out per emitted item. They register through the
-system-schema bootstrap's `schema_apply` → `extractor_intern` path, and
-`brain-server`'s shard spawn materialises them into the runtime
-`ExtractorRegistry` so they fire on every ENCODE.
-
-## 3. Bootstrap path
-
-At `MetadataDb::open`:
-
-```text
-1. Materialize every metadata table.
-2. parse_schema(include_str!("schema.brain")) -> AST.
-3. validate_system_schema(&ast) -> ValidatedSchema.
-4. Seed the reserved `brain` namespace at NamespaceId::SYSTEM (0).
-5. schema_active(rtxn, base("brain")):
-     - None    -> schema_upload(wtxn, &validated, SPACE_BASE, now)
-     - Some(v) -> reconcile_system_schema(wtxn, &validated, v, now)
-6. Commit.
-```
-
-Parse and validate failures **panic**. The source is `include_str!()` content,
-so a failure is a build bug, not a runtime condition.
-
-The two branches are both idempotent for inputs matching the stored state. On a
-fresh database the seed writes the version row for `("brain", base, 1)`, the
-active-version pointer, and the entity-type / predicate / relation-type /
-extractor definition rows. On every later open the embedded schema's **whole**
-vocabulary is re-applied against the stored `brain:` namespace, so a binary
-upgrade that adds a built-in back-fills the missing rows: same-content rows
-no-op, missing rows land, and a genuinely diverged row surfaces as a hard error
-rather than silently overwriting an operator-visible conflict.
-
-Back-filling the whole vocabulary is load-bearing, not a convenience. The
-classifier reads the `brain:` entity types as its label set, so a database
-seeded before a type landed would otherwise produce no labels at all and the
-extraction pipeline would yield no entities.
-
-## 4. System vocabulary identity
-
-The `brain:` namespace is seeded at schema revision 1.
-
-The ids above are stable across reopens because each intern path allocates
-`max(existing) + 1`, and they are pinned by tests that assert the exact
-`(id, name)` pairs for entity types, predicates, relation types and extractors.
-A further test asserts that `brain:works_at` is **not** seeded, which is the
-open-vocabulary contract stated as an assertion.
-
-## 5. Reading the system schema
-
-The system schema is queryable through the same `SCHEMA_GET` opcode the user
-types use: `namespace = "brain"` is readable by every caller and is the one
-namespace a caller may read besides its own. It is read-only at upload —
-`validate()` refuses a user document declaring `namespace brain`.
+Native graph and relation reads represent generic labels by structural slot
+and predicate sense. Declared projections carry their typed relation identity.
+Both retain assertion origin, polarity, modality and recurrence. Open
+assertions mint neither predicate IDs nor relation-type IDs. Unstructured and
+nested assertions have no standalone fact edges.

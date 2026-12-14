@@ -90,7 +90,7 @@
     ],
     "session_id": 9,
     "kind": 1,
-    "created_at_unix_nanos": 1767225600000000000,
+    "ingested_at": 1700000000200,
     "edges_out_count": 5,
     "embedding_model_fp": [
       51,

@@ -51,7 +51,7 @@ pub enum Phase {
     /// the encoded text, the embedding vector, and all per-memory
     /// metadata. Wire-level `Encode` produces one of these per request.
     UpsertMemory {
-        /// Provenance of the utterance, with its own optional said-at.
+        /// Provenance of the utterance, including its optional created_at.
         source_context: Option<SourceContext>,
         id: MemoryId,
         text: String,
@@ -75,7 +75,8 @@ pub enum Phase {
         /// credential and the path and never from a request field. Every
         /// claim extracted from the memory takes the `MIN` over it.
         tier: TrustTier,
-        created_at_unix_nanos: u64,
+        /// Unix nanoseconds assigned by the write owner at memory acceptance.
+        ingested_at: u64,
         /// Slot in the per-shard memory arena.
         arena_slot: u64,
         /// Embedding-model fingerprint stamped on the stored row. The
@@ -955,7 +956,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(7),
-            created_at_unix_nanos: 1_700_000_000_000,
+            ingested_at: 1_700_000_000_000,
             arena_slot: 42,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -999,7 +1000,7 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 0,
+            ingested_at: 0,
             arena_slot: 0,
             embedding_model_fp: [0; 16],
             content_hash: None,

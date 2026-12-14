@@ -247,7 +247,6 @@ pub struct BufferedEncode {
     pub fingerprint: [u8; 16],
     pub request_id: [u8; 16],
     pub request_hash: [u8; 32],
-    pub created_at_unix_nanos: u64,
     pub space_id: brain_core::SpaceId,
     /// The subject this buffered memory is filed under (§3c), resolved from
     /// the credential at buffer time. Carried explicitly rather than decoded
@@ -259,6 +258,13 @@ pub struct BufferedEncode {
     /// that opened the transaction. Carried for the same reason as
     /// `subject` — a defaulted tier at commit is the raise the rule forbids.
     pub tier: brain_core::TrustTier,
+}
+
+impl BufferedEncode {
+    /// The owner-assigned timestamp carried by the pending memory row.
+    pub const fn ingested_at(&self) -> u64 {
+        self.metadata.ingested_at
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -368,6 +374,19 @@ pub enum TxnBufferOperation<'a> {
 impl TxnBuffer {
     pub fn push_encode(&mut self, value: BufferedEncode) -> Result<(), OpError> {
         self.check_capacity_for_push()?;
+        if let Some(source) = &value.source_context {
+            for segment in source.segments() {
+                segment
+                    .span()
+                    .slice(&value.text)
+                    .map_err(|error| OpError::InvalidField {
+                        field: "source_context.segments.span".into(),
+                        expected: Some("a UTF-8 byte range in the memory text".into()),
+                        actual: None,
+                        reason: error.to_string(),
+                    })?;
+            }
+        }
         let index = self.encodes.len();
         for edge in &value.edges {
             self.edges.record(
@@ -1443,7 +1462,6 @@ mod tests {
             fingerprint: [0xA3; 16],
             request_id,
             request_hash,
-            created_at_unix_nanos: 123,
             space_id: authority.space(),
             subject,
             tier: authority.tier(),
@@ -1789,6 +1807,9 @@ mod tests {
 
     #[test]
     fn txn_scoped_encode_admission_api() {
+        use brain_core::nodes::{SegmentSource, SourceContextParts};
+        use brain_core::time::Span;
+
         let authority = scoped_authority(21, 22, [23; 16]);
         let txn_id = [0xC5; 16];
         let store = TxnStore::new();
@@ -1835,13 +1856,41 @@ mod tests {
             Err(OpError::TxnNotFound)
         ));
 
+        let invalid_request_id = [0xD0; 16];
+        let mut invalid_source =
+            scoped_buffered_encode(&authority, memory_id, invalid_request_id, request_hash);
+        invalid_source.source_context = Some(
+            SourceContext::new(
+                SourceContextParts {
+                    created_at: None,
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: vec![SegmentSource::new(Span::new(4, 5).unwrap(), None, None)],
+                },
+                "tests",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            store.admit_scoped_encode(txn_id, &authority, invalid_source),
+            Err(OpError::InvalidField { field, .. }) if field == "source_context.segments.span"
+        ));
+        assert_eq!(
+            store
+                .scoped_encode_replay(txn_id, &authority, invalid_request_id, request_hash)
+                .unwrap(),
+            None
+        );
+
         let count = store
             .with_scoped_buffer(txn_id, &authority, |buffer| Ok(buffer.ops_count()))
             .unwrap();
-        assert_eq!(
-            count, 1,
-            "conflicts and scope mismatch leave buffer unchanged"
-        );
+        assert_eq!(count, 1);
 
         let full_store = TxnStore::new();
         let full_id = [0xCC; 16];

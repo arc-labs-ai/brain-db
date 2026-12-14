@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::bounds::{active, install, space_registry_bounds, MachineBounds};
-use brain_core::nodes::assertion::{FactType, Modality, Polarity};
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
 use brain_metadata::api_keys::bits;
 use brain_protocol::codec::opcode::Opcode;
@@ -733,7 +733,7 @@ fn unresolved_candidate(prompt: &Value) -> Option<Value> {
         "reporter": null,
         "predicate_id": null,
         "predicate_surface": {"span": span},
-        "fact_type": FactType::State,
+        "fact_type": "state",
         "polarity": Polarity::Affirmed,
         "modality": Modality::Actual,
         "roles": [],
@@ -759,7 +759,7 @@ fn candidate(prompt: &Value, predicate: &str, polarity: Polarity) -> Option<Valu
         "reporter": null,
         "predicate_id": predicate["id"],
         "predicate_surface": {"span": {"start": start, "end": end}},
-        "fact_type": FactType::Relationship,
+        "fact_type": "relationship",
         "polarity": polarity,
         "modality": Modality::Actual,
         "roles": [

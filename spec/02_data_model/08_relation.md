@@ -1,19 +1,41 @@
 # 02.08 Relation
 
-A **Relation** is a typed edge between two entities. It carries polarity, modality, properties, and a validity period. This file collects the relation record shape together with the cardinality-driven supersession rules, the symmetric-relation storage / read semantics, and the evidence model that drives its full lifecycle.
+A **relation** is an edge between two entities. An assertion can project a generic edge labelled by a structural slot and an open predicate sense, or a typed edge through an active schema declaration. Typed edges carry the relation type, properties and validity bounds described below. Both forms retain the assertion's qualification.
 
 Relations express the graph structure of the data model. They are distinct in meaning from the Memory-to-Memory episodic edges (CAUSED, FOLLOWED_BY, …) defined in [`./05_edges.md`](./05_edges.md).
 
 | Memory-to-Memory edges ([`05_edges.md`](05_edges.md)) | Entity-to-Entity relations |
 |---|---|
 | Connect Memory ↔ Memory | Connect Entity ↔ Entity |
-| Eight fixed built-in kinds | Types declared by the active schema for assertion-derived relations |
-| No per-edge validity or supersession | Validity window, supersession chain, cardinality |
+| Eight fixed built-in kinds | Generic slot and sense labels or typed relation identities |
+| No per-edge validity or supersession | Typed edges can carry validity, supersession and cardinality |
 | Used for episodic chaining | Directly readable and used for graph traversal when eligible |
 
-They are distinct **labels in one store**, not separate subsystems. A relation's `(from, type, to)` triple is a row in the same unified edge table pair that holds memory edges and mention edges, under an `EdgeKindRef::Typed(RelationTypeId)` label; what has no memory-edge analogue lives in a `relation_metadata` sidecar. One store means one BFS for traversal, and one structure for recovery, the change feed and the FORGET cascade.
+A typed relation's `(from, type, to)` triple is a row in the shared edge table pair under `EdgeKindRef::Typed(RelationTypeId)`. Typed relation metadata lives in its sidecar. Generic projections are keyed by exact space, assertion ID and edge ordinal, with outgoing and incoming endpoint indexes.
 
-## Schema
+## Assertion projections
+
+An open assertion with a grounded entity subject projects a directed edge to
+each distinct grounded entity filler of `object`, `recipient`, `participant`,
+`destination` or `location`. Distinctness is per destination slot and entity.
+The label carries that structural slot and the predicate sense (`base_form`,
+`definition` and `lang`). The sense comes from the assertion and has no
+relation-type identity. Literal and unresolved fillers remain in the assertion.
+
+A predicate resolved against the effective schema uses the declaration's
+projection. The declared relation type and the declaration's ordered endpoint
+roles govern the typed edge and replace the generic mapping for that predicate.
+An invalid declared binding can fall back to an open assertion with an
+admission diagnostic, then project using its grounded structural slots.
+Nested and unstructured assertions retain their text and evidence and produce
+no standalone fact edge.
+
+Each assertion-derived edge belongs to the source assertion's exact
+`(namespace, space)` and carries its origin, including the assertion generation.
+Publication, replacement and withdrawal follow the assertion set in the owner
+transaction. An edge label alone does not identify its origin.
+
+## Typed relation schema
 
 ```rust
 struct Relation {
@@ -52,13 +74,10 @@ struct Relation {
 }
 ```
 
-Polarity is `affirmed` or `denied`. Modality is `actual`, `habitual`, `planned`,
-`scheduled`, `hypothetical`, `permitted`, or `desired`. An explicitly authored
-relation starts as `affirmed` and `actual`. An assertion-derived relation
-copies both qualifiers from its admitted assertion. The owner publishes the
-relation with that assertion's generation and preserves the pair in storage,
-replay, and read projections. `extracted_at` records extraction for audit.
-Any derived validity comes from the assertion's cited time bounds.
+Assertion-derived edges preserve `polarity`, `modality` and `recurrence`.
+An explicitly authored relation starts positive, actual and single.
+`extracted_at` records extraction for audit. Any derived validity comes from
+the assertion's cited time bounds.
 
 ## Relation type declaration
 
@@ -101,8 +120,7 @@ canonical predicate, ordered role shape, and relation projection. Admission
 resolves declared aliases and inverses to the canonical predicate and its
 role order. The predicate's `relation` declaration names the relation type
 and maps `from_role` and `to_role` to the two endpoints. Both roles must bind
-entities of the declared types. A literal, unresolved endpoint, or unresolved
-predicate cannot produce a relation. Directional rows preserve that mapping.
+entities of the declared types. Directional rows preserve that mapping.
 Only a declaration with `symmetric: true` uses the entity-ID ordering below.
 
 Properties:
@@ -160,13 +178,11 @@ For symmetric relations: stored once, under a deterministic from/to ordering by 
 
 ## Graph queries
 
-Direct detail and directional list reads return the stored qualifiers on each
-matching row in the authorized scope. Relation-backed graph exports also
-retain both values. The usual type, lifecycle and scope rules apply to these
-reads. Default traversal and recall graph votes share
-`Relation::is_default_traversable`. It admits only `affirmed` relations with
-`actual` or `habitual` modality. A future validity bound becoming current
-does not change the modality of a scheduled relation.
+Direct detail, directional lists and graph exports retain the qualifiers of
+each matching row in the authorized exact space. Type and lifecycle filters
+still apply. Default traversal and recall graph votes require positive polarity
+and actual modality for either recurrence value. The passage of time leaves
+the modality of a scheduled relation unchanged.
 
 Common graph expansion patterns use the eligible relation set:
 
@@ -217,7 +233,7 @@ This is the most common modeling question for users. Guidance:
 | Graph traversal queries are common | Filter-by-subject queries are common |
 | Cardinality matters | Cardinality doesn't matter |
 | Bidirectional reads are useful | Unidirectional reads suffice |
-| The edge has its own type identity | The edge is just a typed predicate |
+| The edge has a generic slot/sense label or its own type identity | The predicate describes the claim about its subject |
 
 Concrete examples:
 
@@ -591,10 +607,9 @@ This section verifies:
 
 ## Exact-space relationship search records
 
-An accepted edge produces a search record for each cited source memory in the
-generation. Its indexed text contains the subject name, the relation's local
-name and the object name. The record is identified by the derivation edge ID
-and source memory. Relation-backed evidence carries the stored polarity and
-modality. Recall applies its claim evidence checks and default graph-vote
-eligibility. FORGET withdraws the corresponding records with their source. The
-generation can replay the edge and its search records from the same derivation.
+The assertion's text and source span remain available to retrieval alongside
+its structured projections. Relation-backed evidence retains the edge's
+assertion origin and qualification. Recall applies its claim evidence checks
+and default graph-vote eligibility. FORGET withdraws the corresponding
+records with their source. Replay restores the projections from the stored
+assertion generation.
