@@ -580,11 +580,10 @@ async fn ops_before_auth_are_rejected() {
 
     // Now send ENCODE — should get ERROR(NotAuthenticated).
     let encode = EncodeRequest {
-        speaker: None,
         text: "hello".into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -717,11 +716,10 @@ async fn encode_round_trips_through_shard() {
     complete_handshake(&mut client, &server.mint(space_id)).await;
 
     let encode = EncodeRequest {
-        speaker: None,
         text: "hello world".into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

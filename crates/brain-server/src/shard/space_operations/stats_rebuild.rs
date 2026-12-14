@@ -897,7 +897,7 @@ mod tests {
                 WriteId::from_request(request, space),
                 space,
                 Phase::UpsertMemory {
-                    speaker: None,
+                    source_context: None,
                     id: MemoryId::pack(namespace.raw(), slot, 1),
                     text: "stats worker concurrent write".into(),
                     vector: Box::new([1.0; brain_core::VECTOR_DIM]),
@@ -907,7 +907,6 @@ mod tests {
                     subject: None,
                     tier: self.caller.trust_tier(),
                     created_at_unix_nanos: 100,
-                    occurred_at_unix_nanos: None,
                     arena_slot: slot,
                     embedding_model_fp: [1; 16],
                     content_hash: None,

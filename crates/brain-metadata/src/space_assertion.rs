@@ -54,6 +54,19 @@ pub struct SpaceAssertionTable<'a> {
 }
 
 impl<'a> SpaceAssertionTable<'a> {
+    pub fn for_generation(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        keys: &'a dyn SubjectDataKeys,
+    ) -> Self {
+        Self::new(
+            identity,
+            namespace,
+            keys,
+            crate::space_derivation::ASSERTION_LIMITS,
+        )
+    }
+
     pub fn new(
         identity: SpaceIdentity,
         namespace: NamespaceId,

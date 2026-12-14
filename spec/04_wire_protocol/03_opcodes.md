@@ -24,10 +24,10 @@ The opcode is a big-endian `u16` in the frame header (bytes 4–5). The high byt
 
 | Opcode | Name | Direction | Purpose |
 |---|---|---|---|
-| 0x0020 | `ENCODE_REQ` | C → S | Encode a memory |
+| 0x0020 | `ENCODE_REQ` | C → S | Encode an utterance with optional source context |
 | 0x00A0 | `ENCODE_RESP` | S → C | Encode result (memory_id) |
 | 0x0021 | `RECALL_REQ` | C → S | Recall memories matching a cue |
-| 0x00A1 | `RECALL_RESP` | S → C | Recall result — one frame carrying the whole answer set, with EOS |
+| 0x00A1 | `RECALL_RESP` | S → C | Answer set with source said-at and any assertion-promoted event time, in one EOS frame |
 | 0x0022 | `PLAN_REQ` | C → S | Plan from start to goal |
 | 0x00A2 | `PLAN_RESP` | S → C | Plan result (streaming; one frame per scored path plus a terminal frame) |
 | 0x0023 | `REASON_REQ` | C → S | Reason about an observation |
@@ -39,13 +39,31 @@ The opcode is a big-endian `u16` in the frame header (bytes 4–5). The high byt
 | 0x0026 | `UNLINK_REQ` | C → S | Remove an edge between two memories |
 | 0x00A6 | `UNLINK_RESP` | S → C | Unlink acknowledgment |
 | 0x0027 | `MEMORY_LIST_REQ` | C → S | Paginated enumeration of the caller's memories (non-ranked) |
-| 0x00A7 | `MEMORY_LIST_RESP` | S → C | Enumeration page + keyset cursor |
+| 0x00A7 | `MEMORY_LIST_RESP` | S → C | Enumeration page with optional source said-at and keyset cursor |
 | 0x0028 | `MEMORY_INSPECT_REQ` | C → S | Fetch one memory's durable write-artifact bundle |
-| 0x00A8 | `MEMORY_INSPECT_RESP` | S → C | Text + per-stage artifact bundle (vector, record, keywords, graph) |
+| 0x00A8 | `MEMORY_INSPECT_RESP` | S → C | Text and artifacts. Trace adds source context and bounded assertion rows with their recorded schema generation and stage receipt. |
 | 0x0029 | `MEMORY_FEEDBACK_REQ` | C → S | Report used / not-used / wrong verdicts on up to 64 recalled memories |
 | 0x00A9 | `MEMORY_FEEDBACK_RESP` | S → C | Recorded count, unknown memory ids, and the current claims evidenced by memories marked wrong |
-| 0x002A | `ENCODE_VECTOR_DIRECT_REQ` | C → S | Power-user encode with pre-supplied vector |
+| 0x002A | `ENCODE_VECTOR_DIRECT_REQ` | C → S | Encode with a supplied vector and optional source context |
 | 0x00AA | `ENCODE_VECTOR_DIRECT_RESP` | S → C | (Same response shape as ENCODE_RESP) |
+
+Both ENCODE forms require `ENCODE` and accept optional `source_context`.
+The direct-vector format retains its raw vector tail and exact-space
+`ExactSpaceUnsupported` refusal. Ordinary `ENCODE` can return on durability
+or request a bounded derivation trace. Its response `lsn` and
+`pending_stages` let callers follow durable progress through SUBSCRIBE or
+check settlement with `SPACE_STATUS`. See the
+[request and response bodies](05_frame_layouts.md#1-encode_req-0x20).
+
+`RECALL`, `MEMORY_LIST`, traced or untraced `MEMORY_INSPECT`, and
+`SUBSCRIBE` require `RECALL`. Grants and scope are evaluated for the
+effective identity selected by the key or authorized `act_as`. Memory list
+uses its recorded-time keyset. RECALL projects the hit's and exchange
+members' own optional `said_at` and the resolved `event_time` of the exact
+promoting assertion when available. Inspect applies the same grants to its
+trace projection and returns `MemoryNotFound` for a missing, foreign or
+forgotten memory. See the [read pipeline](../05_operations/03_read_pipeline.md)
+and the [inspect response](05_frame_layouts.md#63-memory_inspect_resp-0xa8).
 
 ### 1.3 Subscription
 
@@ -190,8 +208,8 @@ credential that silently does nothing.
 
 | Opcode | Name | Direction | Purpose |
 |---|---|---|---|
-| 0x0060 | `SPACE_STATUS_REQ` | C → S | Read settlement for the effective space |
-| 0x00E0 | `SPACE_STATUS_RESP` | S → C | Settlement frontier, stage counters and failure records |
+| 0x0060 | `SPACE_STATUS_REQ` | C → S | Read settlement and schema re-derivation progress for the effective space |
+| 0x00E0 | `SPACE_STATUS_RESP` | S → C | Settlement frontier, stage counters, failure records and required `schema_rederivation` |
 | 0x007D | `SPACE_STATE_REQ` | C → S | Read statistics for the effective space |
 | 0x00FD | `SPACE_STATE_RESP` | S → C | Exact-or-unknown counts and logical bytes, with stats epoch |
 | 0x007E | `RECEIPT_LOOKUP_REQ` | C → S | Look up an operation receipt within the effective space |
@@ -204,6 +222,12 @@ authorized `act_as` selector. An unknown space returns `InvalidArgument`
 space scope returns
 `SpaceRequired` (0x004D), missing RECALL returns `PermissionDenied` (0x0030),
 and invalid delegation returns `ActAsDenied`. See the [body maps and response envelopes](02_wire_format.md#9-operation-metadata).
+
+`schema_rederivation` reports the target schema generation, scan completion,
+state (`idle`, `running`, `complete` or `failed`) and counters alongside the
+settlement snapshot. `WAIT_SETTLED` follows the write settlement frontier.
+See the [status layout](05_frame_layouts.md#space_status-0x0060--0x00e0)
+and the [schema activation and rebuild lifecycle](../03_schema/05_versioning.md).
 
 ### 1.7 Errors
 
@@ -376,7 +400,14 @@ What user declarations control is **per-type acceptance** on explicit typed-grap
 - `STATEMENT_CREATE` with an undeclared predicate qname → `PredicateNotInSchema` (or open-vocabulary intern with `SchemaOrigin::ImplicitFromWrite` if the deployment runs in open-vocabulary mode; see §07/error-handling).
 - `RELATION_CREATE` with an undeclared relation_type qname → `RelationTypeNotInSchema` (same open-vocabulary rule).
 
-Extracted candidates whose types are not in any active schema are dropped silently (extractor best-effort; see [`../11_extractors/00_purpose.md`](../11_extractors/00_purpose.md)). `RECALL`, the `QUERY_EXPLAIN` / `QUERY_TRACE` introspection ops, and the fan-out pipeline always run regardless of which user namespaces are present.
+Extraction uses the exact space's active schema, composed from the system
+schema and any uploaded declarations. Detection draws its labels from that
+snapshot. Composition uses its vocabulary, and admission checks the
+declared types and ordered roles. Each candidate reaches a recorded
+admission disposition. Traced inspection returns its bounded receipt.
+`RECALL`, `QUERY_EXPLAIN`, `QUERY_TRACE` and the fan-out pipeline run
+regardless of whether the space has user declarations. See the
+[schema activation and rebuild lifecycle](../03_schema/05_versioning.md).
 
 There is no `SCHEMA_NOT_DECLARED` error: the gate is per-type, not per-namespace.
 

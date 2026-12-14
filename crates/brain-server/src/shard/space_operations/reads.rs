@@ -155,7 +155,6 @@ impl SpaceOperations {
                         read.records(),
                         read.keys(),
                         request.trace,
-                        super::derivation::project_extraction_receipt,
                         lexical.as_deref(),
                     )
                 })

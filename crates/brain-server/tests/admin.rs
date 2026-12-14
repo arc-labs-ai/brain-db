@@ -2225,11 +2225,10 @@ async fn create_space(shard: &ShardHandle, caller: RequestCaller) {
 /// Encode one memory into `(namespace, space)` via in-process dispatch.
 async fn encode_into(shard: &ShardHandle, caller: RequestCaller, text: &str) {
     let req = WireRequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 1,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

@@ -499,6 +499,8 @@ impl ResponseBody {
 
 #[cfg(test)]
 mod tests {
+    use brain_core::time::{SourceTime, TimePrecision};
+
     use super::*;
     use crate::envelope::request::{EdgeKindWire, MemoryKindWire, WireMemoryId, WireUuid};
 
@@ -629,7 +631,12 @@ mod tests {
                 lsn: 100,
                 flags: 0x1,
                 consolidated_at_unix_nanos: None,
-                occurred_at_unix_nanos: Some(1_699_990_000_000_000_000),
+                said_at: Some(SourceTime::Instant {
+                    nanos: 1_699_990_000_000_000_000,
+                    precision: TimePrecision::Nanos,
+                    zone: None,
+                }),
+                event_time: None,
                 edges_out_count: 2,
                 edges_in_count: 3,
                 graph: None,

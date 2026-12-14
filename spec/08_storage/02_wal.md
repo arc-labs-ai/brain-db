@@ -293,52 +293,27 @@ That is the whole of the flags byte. There is no transaction-membership bit, no 
 
 `FLAG_SUBSCRIBE_EVENT` exists because a typed-graph mutation is WAL-logged **twice**: once as the durable write record that recovery replays, and once as a CBOR-encoded change-feed event so subscribe-replay can reconstruct the feed after a restart. Both carry the same `record_type`, so the kind byte alone cannot tell them apart. The event record sets the flag; recovery skips flagged records, and subscribe-replay does the inverse.
 
-### 5. ENCODE record payload
+### 5. Exact-space ENCODE payload
 
-```
-struct EncodePayload {
-    memory_id: MemoryId,             // 16 bytes
-    request_id: RequestId,           // 16 bytes
-    space_id: SpaceId,               // 16 bytes (full UUID; matches the header's low64)
-    namespace_id: NamespaceId,       // the owning tenant
-    session_id: SessionId,
-    kind: MemoryKind,                // Episodic / Semantic / Consolidated
-    salience_initial: f32,
-    embedding_model_fp: [u8; 16],
-    sealed_text: Vec<u8>,            // u32 byte length + opaque sealed payload
-    text_len: u32,                   // plaintext length, without opening the seal
-    sealed_vector: Vec<u8>,          // u32 byte length + opaque sealed payload
-    vector_dims: u16,                // plaintext element count; zero when absent
-    edges: Vec<EdgePayload>,         // always count-prefixed
-    request_hash: [u8; 32],          // BLAKE3 of the canonical request body
-    response_payload: Vec<u8>,       // rkyv of the original EncodeResponse
-    deduplicate: bool,
-    occurred_at_unix_nanos: Option<u64>,
-    subject: Option<[u8; 16]>,
-    tier: u8,
-    content_hash: Option<[u8; 32]>,
-}
-```
+`SpaceEncodePayload` carries the full exact-space identity and the memory's
+local namespace, subject, session, ID, trust tier and router-selected metadata.
+The standalone encode and the ENCODE member of `SpaceTransactionPayload`
+share the same checked body. `ENCODE_VECTOR_DIRECT` uses that body as well.
 
-Four of those fields exist because recovery would otherwise silently lose something, and each is worth naming:
+The body carries sealed utterance bytes, optional sealed `SourceContext`, and
+the sealed embedding. The context preserves optional structured said-at,
+speaker, listener, document, attachments and locale. Source context and text
+are bound to their exact-space and subject scope. Replay restores their
+recorded bytes and preserves absence. The recorded-at audit clock is stored
+separately from said-at and from the WAL header timestamp. Assertion event
+time and validity are stored in the derivation record (§21).
 
-- **`namespace_id`.** Without it replay would re-persist every memory under the SYSTEM namespace, breaking tenant isolation across a restart.
-- **`request_hash` + `response_payload`.** Together they repopulate the idempotency cache, so a retry after a restart with the same `request_id` returns the *byte-identical* original response when the payload matches, and a conflict when it diverges.
-- **`deduplicate`.** Tells replay whether to reinsert the `fingerprints` row and stamp the memory's back-reference. False for an ordinary ENCODE, so the dedup index stays untouched.
-- **`occurred_at_unix_nanos`.** Client event time. Without it replay would rebuild the row with `None` and lose the caller's timeline.
-
-Text and embedding payloads are sealed before WAL append. Each travels as
-a `u32` byte length followed by opaque sealed bytes; replay copies them to
-redb without opening or re-sealing them. The embedding is a little-endian
-f32 run before sealing, with its plaintext element count carried separately
-as `vector_dims`. An absent vector has zero dimensions. Replay validates a
-present vector against `brain_core::VECTOR_DIM` (1024); slot width is always
-64 bytes and does not depend on that count.
-
-The source text length, subject, trust tier and optional dedup hash are pinned
-in the record because replay cannot infer them from ciphertext or current
-credentials. Consolidate uses the same sealed-payload
-framing. No record kind may materialize its embedding in the arena.
+The plaintext text length and vector dimensions are carried explicitly. The
+embedding is a little-endian `f32` run before sealing. An absent vector has zero
+dimensions, and a present vector must match `brain_core::VECTOR_DIM` (1024).
+The arena holds slot metadata only. The request digest and encoded reply
+restore idempotency, and the dedup decision and optional content hash restore
+the fingerprint index under the recorded scope.
 
 ### 6. FORGET record payload
 
@@ -535,6 +510,18 @@ struct CheckpointEndRecord {
 }
 ```
 
+A durable checkpoint captures the source rows with their sealed context, the
+active derivation generation of each memory, the canonical assertion and
+receipt rows, and their linked projections and settlement state from the same
+committed snapshot. The stored schema generation identifies even a completed
+empty assertion set. The checkpoint publication barrier must complete before
+retention can discard covered WAL. Recovery starts from that snapshot and
+applies later complete records through the same owner generation checks.
+
+Deploy this storage shape on fresh volumes. Re-ingest source into those
+volumes with the source-aware writer. The rollout has no migration or
+compatibility reader.
+
 ### 16. Decoder refusal cases
 
 A segment shorter than its complete header is refused before replay. A header
@@ -551,6 +538,9 @@ Nothing requires otherwise. The WAL is a buffered file, not `O_DIRECT` (see § D
 The footer's `payload_crc32c` covers:
 - The 32-byte record header.
 - The variable-length payload.
+
+Coverage includes the sealed source context and the complete assertion-set
+fragment, including its receipt, resolved mutations and settlement bytes.
 
 It does **not** cover itself. The CRC is computed last; it's the receiver's check on the rest.
 
@@ -600,10 +590,35 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x60 | SPACE_CREATE | space registry row provisioned |
 | 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
 | 0x64 | RESTORE_MEMORY | un-tombstone a soft-forgotten memory |
-| 0x66 | SPACE_TRANSACTION | exact-generation transaction, including session create and delete members |
+| 0x65 | SPACE_ENCODE | exact-space memory write (§5) |
+| 0x66 | SPACE_TRANSACTION | exact-space transaction, including source-aware ENCODE and schema-page requeue members |
+| 0x68 | SPACE_DERIVATION | generation-scoped assertion publication or settlement, or a separately authored graph write |
+| 0x6C | SPACE_SCHEMA | checked schema activation and initial rebuild state |
 
-The generation-scoped derivation body uses typed settlement decoding after
-authentication. The link body starts with the source count and requires
+`SpaceDerivationPayload` is the sole WAL carrier that publishes assertion
+sets. Its sealed extraction entry carries `AssertionSetRows`, the shared
+checked fragment for WAL, checkpoint and owner storage. The fragment contains
+the memory ID and derivation generation (`DerivationKey`), source revision,
+schema generation ID, bounded canonical assertion rows and the detect,
+compose and admit receipt. The entry also carries the resolved entity and
+projection mutations and the settlement or rebuild-ticket outcome. A
+terminal settlement has its own extraction body and leaves the last complete
+set intact. Request-origin graph writes use their own body. The encoder
+checks the origin/body pairing and the whole encoded derivation record cap
+before append.
+
+Recovery verifies framing and checksum before routing to the recorded owner.
+The owner authenticates the sealed entry, checks scope, source revision and
+generation, and applies the recorded set and effects atomically. Reapplying
+the committed generation returns the recorded receipt. Stale entries cannot
+replace a newer set. Replay may rebuild postings from the recorded effects.
+It does not invoke providers, regenerate candidates or bind entities again.
+A partial record leaves the previous complete set visible. A complete durable
+publication interrupted before apply is installed once by replay. A corrupt
+or incompatible assertion body takes the recovery error path before any rows
+from it become visible.
+
+The link body starts with the source count and requires
 canonical decoding with complete consumption. The vector body uses a record
 kind to select entity or statement embeddings. Entity vector bodies use the
 `E` discriminant and authenticate their scope before opening

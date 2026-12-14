@@ -1,4 +1,4 @@
-//! Event-time recency boost.
+//! Source-time recency boost.
 //!
 //! A soft, additive ranking signal that nudges more-recent memories up
 //! the fused list. It is the one post-fusion scoring term: it folds the
@@ -13,12 +13,11 @@
 //!   most half of one top-rank vote: it breaks ties and cannot override
 //!   relevance. The term is sized in RRF units, so under the
 //!   score-normalising fusion methods it is a smaller nudge still.
-//! - **Exponential decay on event time.** `decay = 0.5^(age /
-//!   half_life)` where `age = reference_time − event_time` and
-//!   `event_time` is the client-supplied `occurred_at`, falling back to
-//!   `created_at`. A memory one half-life old gets half the freshness
-//!   boost. Future-dated events (`event_time > reference_time`) saturate
-//!   at full freshness.
+//! - **Exponential decay on source time.** Age runs from the start of
+//!   the said-at precision interval to the reference instant. A memory
+//!   one half-life old gets half the freshness boost. A future source
+//!   time gets full freshness. An absent or incomparable clock contributes
+//!   no boost.
 //! - **Gated on a temporal signal.** The executor applies the boost only
 //!   when the query carries an `as_of` anchor, an explicit time filter,
 //!   or cue text matching the router's temporal regex. A query with none
@@ -29,14 +28,17 @@
 //! bi-temporal validity, which the filter chain enforces, and are left
 //! untouched here.
 
+use brain_core::time::TimePoint;
 use brain_index::RankedItemId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::MetadataDb;
 use redb::ReadableTable;
 
+use crate::retrieval::filters::{read_said_at, source_time_interval};
 use crate::retrieval::fusion::{sort_by_fused_score, FusedItem};
 
-/// Half-life of the recency boost, in days. A memory whose event time is
+/// Half-life of the recency boost, in days. A memory whose source time is
 /// one half-life in the past receives half the freshness boost a
 /// just-now memory would. "Recent" is therefore scaled to
 /// weeks-to-months: the decay is negligible across a conversation and
@@ -49,9 +51,11 @@ const NANOS_PER_DAY: f64 = 86_400.0 * 1_000_000_000.0;
 pub enum RecencyError {
     #[error("metadata: {0}")]
     Metadata(String),
+    #[error("source context read: {0}")]
+    SourceContext(#[from] MemoryPayloadError),
 }
 
-/// Fold the event-time recency boost into `items` in place, then re-sort
+/// Fold the source-time recency boost into `items` in place, then re-sort
 /// by `fused_score`.
 ///
 /// `reference_time_unix_nanos` is the "now" the decay is measured
@@ -85,6 +89,8 @@ pub fn apply_recency_boost(
     let unit = 1.0_f64 / (f64::from(k) + 1.0);
     let weight = f64::from(temporal_weight);
     let half_life_nanos = RECENCY_HALF_LIFE_DAYS * NANOS_PER_DAY;
+    let reference = i128::from(reference_time_unix_nanos);
+    let keys = metadata.subject_keys();
 
     for item in items.iter_mut() {
         let RankedItemId::Memory(id) = item.id else {
@@ -96,12 +102,13 @@ pub fn apply_recency_boost(
             .map(|g| g.value());
         let Some(row) = row else { continue };
 
-        // Client event time when supplied, else the server write time.
-        let event_time = row
-            .occurred_at_unix_nanos
-            .unwrap_or(row.created_at_unix_nanos);
-        // Future-dated events saturate at full freshness (age 0).
-        let age_nanos = reference_time_unix_nanos.saturating_sub(event_time) as f64;
+        let Some(TimePoint::Instant(start)) = read_said_at(&row, keys)?
+            .and_then(source_time_interval)
+            .and_then(|interval| interval.start().point())
+        else {
+            continue;
+        };
+        let age_nanos = reference.saturating_sub(start).max(0) as f64;
         let decay = 0.5_f64.powf(age_nanos / half_life_nanos);
         item.fused_score += weight * unit * decay;
     }

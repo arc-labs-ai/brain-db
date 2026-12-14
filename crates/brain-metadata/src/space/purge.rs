@@ -184,6 +184,9 @@ pub enum SpacePurgeError {
     SpaceKey(#[from] crate::registry::keys::SpaceKeyError),
     #[error("merge proposals: {0}")]
     MergeProposal(#[from] crate::entity::duplicates::MergeProposalError),
+    #[cfg(target_os = "linux")]
+    #[error("source derivation: {0}")]
+    SourceDerivation(#[from] brain_storage::recovery::MetadataSinkError),
 }
 
 /// Erases every row the `(namespace, space)` scope owns, in the caller's write
@@ -283,7 +286,13 @@ pub fn space_purge(
     // fail in.
     report.aids = purge_aids(aids, &memory_ids, &statement_ids)?;
 
-    report.memories = purge_memories(wtxn, space_id, &memory_ids, &timeline_keys)?;
+    report.memories = purge_memories(
+        wtxn,
+        crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+        &memory_ids,
+        &timeline_keys,
+        now_unix_ms.saturating_mul(1_000_000),
+    )?;
     report.statements = purge_statements(wtxn, space_id, &statement_ids)?;
     report.relations = purge_relations(wtxn, space_id, &relation_ids)?;
     report.entities = purge_entities(wtxn, space_id, &entity_ids)?;
@@ -634,25 +643,28 @@ fn collect_relations(
 /// compaction rewrites it. Erasure relies on destroying the sealing key, not
 /// overwriting the frame.
 fn purge_memories(
-    wtxn: &WriteTransaction,
-    space_id: [u8; 16],
+    wtxn: &StatementWriteTransaction,
+    scope: crate::tables::scope::RowScope,
     ids: &IdSet,
     timeline_keys: &[[u8; SPACE_TIMELINE_KEY_LEN]],
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] at_unix_nanos: u64,
 ) -> Result<u64, SpacePurgeError> {
     let mut erased = 0u64;
     for id in ids {
-        let owned = {
+        let row = {
             let table = wtxn.open_table(MEMORIES_TABLE)?;
-            let hit = table.get(id)?;
-            let owned = hit
-                .map(|row| row.value().space_id_bytes == space_id)
-                .unwrap_or(false);
-            owned
+            let row = table.get(id)?.map(|row| row.value());
+            row.filter(|row| {
+                row.namespace_id == scope.namespace_id && row.space_id_bytes == scope.space_id_bytes
+            })
         };
-        if !owned {
+        let Some(row) = row else {
             continue;
-        }
-        memory_vector_pointer_remove(wtxn, MemoryId::from_be_bytes(*id))?;
+        };
+        let memory = MemoryId::from_be_bytes(*id);
+        #[cfg(target_os = "linux")]
+        crate::recovery::purge_source_derivation(wtxn, &row, at_unix_nanos)?;
+        memory_vector_pointer_remove(wtxn, memory)?;
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
         wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
         wtxn.open_table(MEMORY_ARTIFACTS_TABLE)?.remove(id)?;
@@ -660,7 +672,7 @@ fn purge_memories(
         wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?
             .remove(id)?;
         purge_extraction_audit(wtxn, *id)?;
-        purge_node_edges(wtxn, NodeRef::Memory(MemoryId::from_be_bytes(*id)))?;
+        purge_node_edges(wtxn, NodeRef::Memory(memory))?;
         erased += 1;
     }
     let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
@@ -1651,7 +1663,7 @@ mod tests {
         )
         .expect("the fixture store holds the space-level payload key");
         let encode = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: id,
             request_id: request_id(1, slot),
             space_id: space,
@@ -1669,7 +1681,6 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: T0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,

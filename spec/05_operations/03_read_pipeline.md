@@ -59,9 +59,10 @@ refuses to start rather than fall back to RRF behind the operator's back.
 `MemoryResult.rerank_score` is `None` and `RecallTrace.rerank` is `None` on every
 read from a default deployment.
 
-Schema declarations do not gate any stage of this pipeline. They only narrow
-what `STATEMENT_CREATE` / `RELATION_CREATE` and predicate-aware filters
-accept.
+Every query uses the planner. The active schema supplies vocabulary for
+predicate-aware reads and for the assertions published by the write path.
+Time metadata on evidence preserves the planner's Single / Many / None
+answer kinds.
 
 Crucially, membership is computed over the **full filtered candidate pool**, not
 a fixed top-K window. The relevance band (not a count) decides which memories
@@ -200,9 +201,10 @@ rerank, no relevance suppression. Where RECALL answers *"what is relevant to thi
 query"*, MEMORY_LIST answers *"what is stored here"*: it walks the tenant-scoped
 `created_at` timeline index and returns a page plus an opaque, signed keyset
 cursor (seek pagination, never offset — page N costs the same as page 1 and pages
-are stable under concurrent writes). Filters (kind, tombstone state, created-time
-range, salience range) are applied during the scan; changing any filter or the
-sort invalidates an in-flight cursor (`stale_cursor`). It never crosses the
+are stable under concurrent writes). Filters (kind, tombstone state, recorded
+write-time range, salience range) are applied during the scan. Changing any
+filter or the sort invalidates an in-flight cursor (`stale_cursor`). Each
+item can carry its own structured `said_at`. It never crosses the
 `(namespace, space)` boundary and never aggregates or counts the whole pool.
 
 ### GRAPH_FETCH — typed-graph export, not search
@@ -298,7 +300,7 @@ never has to tell an absent filter from an empty one:
 | `kind_filter: Option<Vec<MemoryKind>>` | `None` | restrict to specific kinds |
 | `session_filter: Option<Vec<SessionId>>` | `None` | restrict to specific sessions; `None` spans the space |
 | `salience_floor: f32` | `0.0` | minimum salience |
-| `age_bound_unix_nanos: Option<u64>` | `None` | event-time lower bound |
+| `age_bound_unix_nanos: Option<u64>` | `None` | inclusive source-time lower bound for passage results |
 | `as_of_record_time_unix_nanos: Option<u64>` | `None` | bi-temporal record-time anchor (§"time travel") |
 | `confidence_threshold: f32` | `0.0` | drop results below this calibrated confidence |
 
@@ -324,7 +326,8 @@ lookup uses only the caller-declared `resolved_cell`.
 #### include_text
 
 Controls the text fields of the hit and every exchange member. When false,
-those fields are empty strings.
+those fields are empty strings and a promoting assertion's quote text is
+omitted. The structured time and permitted citation metadata remain available.
 
 #### Exchange hydration
 
@@ -334,9 +337,11 @@ written without a session has no session ordinal and its exchange contains
 only the matched member.
 Hydration reads at most two neighbour memory rows in the same generation
 snapshot. Neighbours must be active, in the same session and custody
-subject, and pass the explicit request filters, including event time,
-record time, kind and salience. Transaction tombstones also hide neighbours.
-The hit's rank and the result count are unchanged.
+subject, and pass applicable source-time, record-time, kind and salience
+filters. Transaction tombstones also hide neighbours. Each context member
+supplies its own said-at, and its position remains session apply order.
+The matched member receives the hit's promoting event time when present.
+Only the matched member carries that assertion's evidence.
 
 The sum of exchange-member text is capped at 2,048 UTF-8 bytes per hit.
 The matched turn takes its share first, followed by the antecedent and
@@ -406,7 +411,8 @@ struct MemoryResult {
     space_id: SpaceId,
     session_id: SessionId,
     created_at_unix_nanos: u64,
-    occurred_at_unix_nanos: Option<u64>,
+    said_at: Option<SourceTime>,
+    event_time: Option<PromotedEventTime>,
     last_accessed_at_unix_nanos: u64,
     access_count: u32,                // RECALL hits + explicit gets
     lsn: u64,                         // "subscribe from when this was written"
@@ -543,12 +549,44 @@ result matches filter ⇔
   AND (session_filter is None or result.session ∈ session_filter)
   AND result.salience ≥ salience_floor
   AND result.confidence ≥ confidence_threshold
-  AND (age_bound_unix_nanos is None or result.occurred_at ≥ age_bound)
+  AND (age_bound_unix_nanos is None or said_at_meets_lower_bound(result, age_bound_unix_nanos))
 ```
 
 Each list dimension is already an OR within itself — `kind_filter: [Episodic,
 Semantic]` admits either — so "Episodic or Semantic" is one request, not two
 merged client-side. What is not expressible is an OR *across* dimensions.
+
+### Time axes
+
+- **Source time.** Passage age filters and source chronology use the
+  memory's `said_at`. A source-time constraint requires comparable time.
+  The Unix lower bound compares the supplied instant's nanoseconds.
+  Chronological ranking uses known source precision and its existing stable
+  tie-breakers when no comparable source order is available.
+- **Assertion event time.** Event constraints use the matched posting's
+  resolved assertion interval on a comparable time basis. A missing,
+  unknown or incomparable time or a bound that proves only relative order
+  cannot satisfy a known-interval constraint. For a window, use interval
+  overlap with half-open bounds.
+- **Recorded time.** The memory's server-stamped write time drives
+  created-time list ranges. Record-time anchors select the applicable
+  recorded state and can supply the recency reference clock.
+
+A civil source time of 2022-11-11 00:06 at minute precision can anchor an
+assertion to the previous day, the civil interval [2022-11-10, 2022-11-11)
+at day precision. The source time and interval retain their own precisions
+and remain civil. An event constraint on an instant axis needs comparable
+instant bounds.
+
+Event-promoting lanes carry the assertion ID and resolved time from the
+posting through fusion to the hit and matched exchange member. The ID
+includes the memory, derivation generation and assertion ordinal. Two
+assertions in one utterance can have different event times. Each query's
+selected posting determines the returned interval, precision, approximation
+and anchor. When citation visibility allows, the mapper slices the quote
+from the hydrated source utterance. Contextual neighbors carry their own
+said-at, and contribute no event time from the promoting assertion.
+See the [native recall response](../04_wire_protocol/05_frame_layouts.md#39-recall_resp-0xa1).
 
 ### 8. Embedding-fingerprint scoping
 
@@ -583,13 +621,10 @@ Recency **is** a ranking term, but a deliberately small and conditional one.
   `temporal_weight` is the `temporal` field of `PerRetrieverWeights` — the
   reserved fourth weight. This boost is the only thing that reads it; there is
   no temporal retriever for it to weight.
-- **Exponential decay on event time.** `decay = 0.5^(age / half_life)` with a
-  90-day half-life, where `age` is measured from the **event** time
-  (`occurred_at`, falling back to `created_at`) — not write time. A memory
-  dated in the future saturates at full freshness rather than going negative.
-  Ninety days is chosen for episodic memory, where "recent" means
-  weeks-to-months: gentle within a conversation's lifetime, steep enough that
-  a year-old memory stops competing on recency alone.
+- **Exponential decay on source said-at.** `decay = 0.5^(age / half_life)`
+  with a 90-day half-life. Compute age from comparable source time at its
+  known precision. A future date saturates at full freshness. A missing or
+  incomparable source time contributes no recency boost.
 - **Gated on a temporal signal.** It is applied only when the query actually
   cares about time — a temporal expression in the cue, an explicit time filter,
   or an `as_of` anchor. Applying it unconditionally would quietly penalise
@@ -600,9 +635,8 @@ Recency **is** a ranking term, but a deliberately small and conditional one.
 Memory hits only. Statements and relations carry their own bi-temporal
 validity, which the filter chain already resolves, and are left untouched. Brain doesn't auto-favor recent memories.
 
-A caller that wants a hard recency cut uses `age_bound_unix_nanos` — an
-event-time lower bound on the filter chain — rather than leaning on the boost.
-Re-ranking in the agent layer is not the shape this DB offers (§20).
+A caller can use `age_bound_unix_nanos` as a hard source-time lower bound
+on the filter chain.
 
 ### 11. The "session boost" effect
 

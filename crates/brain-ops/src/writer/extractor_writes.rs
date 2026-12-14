@@ -18,6 +18,7 @@
 //! desired side-effect. Calling the wire handler from the worker
 //! would re-enter the metadata lock and duplicate events.
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{
     EntityId, ExtractorId, MemoryId, PredicateId, RelationId, RelationTypeId, SessionId,
     StatementId,
@@ -80,12 +81,14 @@ pub struct StatementCreatePayload {
     pub writer: brain_core::WriterChannel,
 }
 
-/// Same shape for relations.
+/// Inputs for a relation projection. Qualification comes from the assertion.
 #[derive(Debug, Clone)]
 pub struct RelationCreatePayload {
     pub relation_type: RelationTypeId,
     pub from_entity: EntityId,
     pub to_entity: EntityId,
+    pub polarity: Polarity,
+    pub modality: Modality,
     pub confidence: f32,
     pub evidence_memory_ids: Vec<MemoryId>,
     pub extractor_id: ExtractorId,
@@ -167,17 +170,21 @@ pub fn relation_create_internal(
     keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
 ) -> Result<RelationId, RelationOpError> {
     let id = RelationId::new();
-    let r = Relation::new_root(
-        id,
-        payload.relation_type,
-        payload.from_entity,
-        payload.to_entity,
-        payload.confidence,
-        payload.evidence_memory_ids.clone(),
-        payload.extractor_id,
-        payload.extracted_at_unix_nanos,
-        payload.is_symmetric,
-    );
+    let r = Relation {
+        polarity: payload.polarity,
+        modality: payload.modality,
+        ..Relation::new_root(
+            id,
+            payload.relation_type,
+            payload.from_entity,
+            payload.to_entity,
+            payload.confidence,
+            payload.evidence_memory_ids.clone(),
+            payload.extractor_id,
+            payload.extracted_at_unix_nanos,
+            payload.is_symmetric,
+        )
+    };
     // The row's SPACE decides which key its properties go under. A
     // knowledge-space relation asserts something true for the tenant, so it
     // names no end user and seals under the space-level payload key; an
@@ -388,6 +395,8 @@ mod tests {
                 relation_type: rt,
                 from_entity: from,
                 to_entity: to,
+                polarity: Polarity::Denied,
+                modality: Modality::Permitted,
                 confidence: 0.95,
                 evidence_memory_ids: vec![MemoryId::pack(0, 7, 1)],
                 extractor_id: ExtractorId::from(12),
@@ -404,6 +413,8 @@ mod tests {
         let got = relation_get(&rtxn, relation_id).unwrap().unwrap();
         assert_eq!(got.from_entity, from);
         assert_eq!(got.to_entity, to);
+        assert_eq!(got.polarity, Polarity::Denied);
+        assert_eq!(got.modality, Modality::Permitted);
         assert!((got.confidence - 0.95).abs() < 1e-4);
     }
 }

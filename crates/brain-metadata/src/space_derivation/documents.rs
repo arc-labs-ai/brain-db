@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use brain_core::nodes::{statement::EvidenceSpan, EventId};
 use brain_core::{MemoryId, RelationId, StatementId, SubjectId};
 use brain_storage::SpaceIdentity;
@@ -7,9 +5,8 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    open_source_row, require_id, require_text, scoped_live_source, seal_source_row,
-    DerivationCandidateKey, ExtractionCandidateDisposition, ExtractionTarget, SourceSpan,
-    SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid, StoredFacts,
+    open_source_row, require_id, require_text, scoped_live_source, seal_source_row, SourceSpan,
+    SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
     MAX_DERIVED_STATEMENTS,
 };
 use crate::tables::{entity_mention::SubjectDataKeys, scope::RowScope};
@@ -62,25 +59,6 @@ impl DerivedSearchDocument {
         };
         document.validate()?;
         Ok(document)
-    }
-
-    pub fn from_candidate(
-        candidate: DerivationCandidateKey,
-        evidence: EvidenceSpan,
-        path: DerivedDocumentPath,
-        facts: Vec<StatementId>,
-        text: String,
-    ) -> Result<Self, SpaceDerivationInvalid> {
-        if candidate.source() != evidence.memory_id() {
-            return Err(SpaceDerivationInvalid::ForeignEvidence(
-                evidence.memory_id(),
-            ));
-        }
-        let mut hash = blake3::Hasher::new_derive_key("brain:derived-search-document-id");
-        hash.update(&candidate.stable_id());
-        let mut bytes = [0; 16];
-        hash.finalize_xof().fill(&mut bytes);
-        Self::new(StatementId::from_bytes(bytes), evidence, path, facts, text)
     }
 
     pub fn id(&self) -> StatementId {
@@ -142,43 +120,6 @@ impl DerivedSearchDocument {
         }
         Ok(())
     }
-}
-
-pub fn resolve_document_path(
-    document: &DerivedSearchDocument,
-    facts: &StoredFacts,
-    dispositions: &HashMap<ExtractionTarget, ExtractionCandidateDisposition>,
-) -> Option<DerivedSearchDocument> {
-    let path = match document.path() {
-        DerivedDocumentPath::Occurrence { event: Some(event) } => {
-            let ExtractionCandidateDisposition::Applied(ExtractionTarget::Event(event)) =
-                *dispositions.get(&ExtractionTarget::Event(event))?
-            else {
-                return None;
-            };
-            DerivedDocumentPath::Occurrence { event: Some(event) }
-        }
-        DerivedDocumentPath::Relationship { relation } => {
-            let ExtractionCandidateDisposition::Applied(ExtractionTarget::Relation(relation)) =
-                *dispositions.get(&ExtractionTarget::Relation(relation))?
-            else {
-                return None;
-            };
-            DerivedDocumentPath::Relationship { relation }
-        }
-        path => path,
-    };
-    let mut facts = document
-        .facts()
-        .iter()
-        .map(|id| facts.get(id).map(|(stored, _, _)| *stored))
-        .collect::<Option<Vec<_>>>()?;
-    facts.sort_unstable();
-    facts.dedup();
-    let mut document = document.clone();
-    document.path = path;
-    document.facts = facts;
-    Some(document)
 }
 
 fn key(scope: RowScope, source: MemoryId, id: [u8; 16]) -> DocumentKey {

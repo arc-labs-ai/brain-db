@@ -19,10 +19,6 @@ pub enum ExtractedItem {
     StatementMention(StatementMention),
     RelationMention(RelationMention),
     RoleClaim(Box<(StatementMention, brain_metadata::ClaimRoles)>),
-    Occurrence {
-        assertion: Box<brain_metadata::OccurrenceAssertion>,
-        extractor_id: u32,
-    },
     AnsweredQuestion {
         text: String,
         answer: brain_metadata::SourceSpan,
@@ -38,7 +34,7 @@ impl ExtractedItem {
             Self::StatementMention(m) => m.confidence,
             Self::RelationMention(m) => m.confidence,
             Self::RoleClaim(claim) => claim.0.confidence,
-            Self::Occurrence { .. } | Self::AnsweredQuestion { .. } => 1.0,
+            Self::AnsweredQuestion { .. } => 1.0,
         }
     }
 
@@ -49,9 +45,7 @@ impl ExtractedItem {
             Self::StatementMention(m) => m.extractor_id,
             Self::RelationMention(m) => m.extractor_id,
             Self::RoleClaim(claim) => claim.0.extractor_id,
-            Self::Occurrence { extractor_id, .. } | Self::AnsweredQuestion { extractor_id, .. } => {
-                *extractor_id
-            }
+            Self::AnsweredQuestion { extractor_id, .. } => *extractor_id,
         }
     }
 }
@@ -99,8 +93,6 @@ pub struct StatementMention {
     pub is_stateful: bool,
     /// When true, the statement's subject is the *source memory itself*
     /// (`SubjectRef::Memory`), not an entity — `subject_text` is ignored.
-    /// Set by the temporal-expressions extractor for memory-anchored
-    /// Events ("this memory's content occurred at T").
     pub subject_is_memory: bool,
     /// When true, `object_text` names an entity (e.g. "Acme Corp", "Paris")
     /// and the apply pass resolves/mints it as an entity-object node; when
@@ -108,11 +100,7 @@ pub struct StatementMention {
     /// sets this; a declared predicate's `object_type_constraint` overrides it,
     /// and an object already surfaced as an entity this cycle links regardless.
     pub object_is_entity: bool,
-    /// Resolved occurrence time (unix-nanos) for an Event-kind statement. The
-    /// LLM tier emits an ISO date the projection parses into this; the
-    /// temporal-expressions extractor sets it directly. An entity-subject Event
-    /// with a time persists as an Event; without one it downgrades to Fact (no
-    /// precise time to anchor). `None` for non-Event statements.
+    /// Timestamp for a statement projected directly by an extractor.
     pub event_at_unix_nanos: Option<u64>,
     /// When true, the subject is the *writing space itself* — a first-person
     /// statement ("I prefer dark roast", "yo soy vegetariano", "私は…"). The LLM
@@ -139,6 +127,413 @@ pub struct RelationMention {
     pub object_text: String,
     pub confidence: f32,
     pub extractor_id: u32,
+}
+
+/// The provider envelope keeps each proposed assertion at its response ordinal.
+pub mod composition {
+    use std::num::NonZeroU32;
+
+    use brain_core::nodes::assertion::{
+        AssertionLiteral, FactType, Modality, Polarity, SlotRole, SourceRole, MAX_EVIDENCE_SPANS,
+        MAX_QUANTITIES,
+    };
+    use brain_core::nodes::assertion_derivation::{
+        AssertionCandidate, CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateRole,
+        CandidateSlot, CitationRef, ComposeFailure, ComposeReason, ComposedAssertions,
+        ComposedCandidate, LabelGroupKind, ProposedTime, ProposedTimeUse, SpanId,
+        MAX_DERIVATION_CANDIDATES,
+    };
+    use brain_core::time::{
+        Alignment, CivilDateTime, Direction, RelativeAnchor, Span, TimeExpression, TimeExtent,
+        TimePoint, TimePrecision, TimeUnit,
+    };
+    use brain_core::PredicateId;
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use crate::framework::assertion_stages::{ComposeInput, StageOutput};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        candidates: Vec<Value>,
+    }
+
+    pub fn decode(
+        input: ComposeInput<'_>,
+        document: &str,
+    ) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
+        input.check_document_size(document.len())?;
+        let envelope: Envelope =
+            serde_json::from_str(document).map_err(|_| ComposeFailure::InvalidOutput)?;
+        if envelope.candidates.len()
+            > input
+                .limits()
+                .candidates
+                .max_candidates
+                .min(MAX_DERIVATION_CANDIDATES)
+        {
+            return Err(ComposeFailure::LimitExceeded);
+        }
+        let candidates = (0u32..)
+            .zip(envelope.candidates)
+            .map(|(ordinal, value)| ComposedCandidate {
+                ordinal,
+                outcome: match Candidate::decode(value, &input) {
+                    Ok(candidate) => CandidateOutcome::Decoded(candidate),
+                    Err(reason) => CandidateOutcome::Rejected(reason),
+                },
+            })
+            .collect();
+        input.complete(document.len(), candidates)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Candidate {
+        evidence: Vec<Citation>,
+        reporter: Option<Slot>,
+        predicate_id: Option<PredicateId>,
+        predicate_surface: Citation,
+        fact_type: FactType,
+        roles: Vec<Role>,
+        quantities: Value,
+        polarity: Polarity,
+        modality: Modality,
+        times: Value,
+    }
+
+    impl Candidate {
+        fn decode(
+            value: Value,
+            input: &ComposeInput<'_>,
+        ) -> Result<AssertionCandidate, ComposeReason> {
+            let candidate: Self =
+                serde_json::from_value(value).map_err(|_| ComposeReason::MalformedCandidate)?;
+            if candidate.evidence.len() > MAX_EVIDENCE_SPANS
+                || candidate.roles.len() > input.limits().candidates.max_roles
+            {
+                return Err(ComposeReason::LimitExceeded);
+            }
+            let surface = candidate.predicate_surface.span(input)?;
+            let predicate = match candidate.predicate_id {
+                Some(id) => CandidatePredicate::Declared { id, surface },
+                None => CandidatePredicate::Unresolved { surface },
+            };
+            let quantities: Vec<Quantity> = decode_array(
+                candidate.quantities,
+                MAX_QUANTITIES,
+                ComposeReason::MalformedQuantity,
+            )?;
+            let times: Vec<Time> = decode_array(candidate.times, 3, ComposeReason::MalformedTime)?;
+            AssertionCandidate::new(
+                candidate
+                    .evidence
+                    .into_iter()
+                    .map(Citation::into_ref)
+                    .collect(),
+                candidate.reporter.map(Slot::into_candidate),
+                predicate,
+                candidate.fact_type,
+                candidate
+                    .roles
+                    .into_iter()
+                    .map(Role::into_candidate)
+                    .collect(),
+                quantities
+                    .into_iter()
+                    .map(Quantity::into_candidate)
+                    .collect::<Result<_, _>>()?,
+                candidate.polarity,
+                candidate.modality,
+                times
+                    .into_iter()
+                    .map(|time| time.into_candidate(input))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+    }
+
+    fn decode_array<T: serde::de::DeserializeOwned>(
+        value: Value,
+        limit: usize,
+        malformed: ComposeReason,
+    ) -> Result<Vec<T>, ComposeReason> {
+        let rows = value.as_array().ok_or(malformed)?;
+        if rows.len() > limit {
+            return Err(ComposeReason::LimitExceeded);
+        }
+        serde_json::from_value(value).map_err(|_| malformed)
+    }
+
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Citation {
+        SpanId(u32),
+        Span(Span),
+    }
+
+    impl Citation {
+        fn into_ref(self) -> CitationRef {
+            match self {
+                Self::SpanId(id) => CitationRef::Finding(SpanId(id)),
+                Self::Span(span) => CitationRef::Text(span),
+            }
+        }
+
+        fn span(self, input: &ComposeInput<'_>) -> Result<Span, ComposeReason> {
+            self.into_ref()
+                .verify(input.findings(), input.text())
+                .map(|citation| citation.span())
+                .map_err(|_| ComposeReason::MalformedCitation)
+        }
+
+        fn time_quote(
+            self,
+            input: &ComposeInput<'_>,
+        ) -> Result<(CitationRef, Span), ComposeReason> {
+            let quote = self.into_ref();
+            let verified = quote
+                .verify(input.findings(), input.text())
+                .map_err(|_| ComposeReason::MalformedTime)?;
+            if let Some(finding) = verified.finding() {
+                let is_time = input
+                    .schema()
+                    .detection_labels()
+                    .groups()
+                    .iter()
+                    .any(|group| {
+                        group.kind == LabelGroupKind::TimeExpression
+                            && group
+                                .labels
+                                .binary_search_by_key(&finding.label, |label| label.id)
+                                .is_ok()
+                    });
+                if !is_time {
+                    return Err(ComposeReason::MalformedTime);
+                }
+            }
+            Ok((quote, verified.span()))
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Slot {
+        SpanId(u32),
+        Literal {
+            citation: Citation,
+            value: AssertionLiteral,
+        },
+        Unresolved {
+            citation: Citation,
+        },
+        SourceRole(SourceRole),
+    }
+
+    impl Slot {
+        fn into_candidate(self) -> CandidateSlot {
+            match self {
+                Self::SpanId(id) => CandidateSlot::SpanId(SpanId(id)),
+                Self::Literal { citation, value } => CandidateSlot::Literal {
+                    citation: citation.into_ref(),
+                    value,
+                },
+                Self::Unresolved { citation } => CandidateSlot::Unresolved {
+                    citation: citation.into_ref(),
+                },
+                Self::SourceRole(role) => CandidateSlot::SourceRole(role),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Role {
+        role: SlotRole,
+        value: Slot,
+    }
+
+    impl Role {
+        fn into_candidate(self) -> CandidateRole {
+            CandidateRole {
+                role: self.role,
+                value: self.value.into_candidate(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Quantity {
+        value: f64,
+        amount: Citation,
+        unit: Option<Citation>,
+        of: Option<Citation>,
+        approximate: bool,
+    }
+
+    impl Quantity {
+        fn into_candidate(self) -> Result<CandidateQuantity, ComposeReason> {
+            CandidateQuantity::new(
+                self.value,
+                self.amount.into_ref(),
+                self.unit.map(Citation::into_ref),
+                self.of.map(Citation::into_ref),
+                self.approximate,
+            )
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Time {
+        Absolute {
+            value: AbsolutePoint,
+            precision: TimePrecision,
+            use_as: TimeUse,
+            quote: Citation,
+        },
+        Relative {
+            anchor: RelativeAnchor,
+            offset: i32,
+            unit: TimeUnit,
+            align: Alignment,
+            direction: Direction,
+            extent: Extent,
+            approximate: bool,
+            use_as: TimeUse,
+            quote: Citation,
+        },
+        BetweenAssertions {
+            start: u32,
+            end: u32,
+            quote: Citation,
+        },
+        AfterAssertion {
+            anchor: u32,
+            quote: Citation,
+        },
+        ObservedAsOf,
+        Unanchored {
+            quote: Citation,
+        },
+    }
+
+    impl Time {
+        fn into_candidate(self, input: &ComposeInput<'_>) -> Result<ProposedTime, ComposeReason> {
+            Ok(match self {
+                Self::Absolute {
+                    value,
+                    precision,
+                    use_as,
+                    quote,
+                } => {
+                    let (quote, span) = quote.time_quote(input)?;
+                    ProposedTime::Expression {
+                        expression: TimeExpression::absolute(value.into_point()?, precision, span),
+                        use_as: use_as.into_use(),
+                        quote,
+                    }
+                }
+                Self::Relative {
+                    anchor,
+                    offset,
+                    unit,
+                    align,
+                    direction,
+                    extent,
+                    approximate,
+                    use_as,
+                    quote,
+                } => {
+                    let (quote, span) = quote.time_quote(input)?;
+                    let expression = TimeExpression::relative(
+                        anchor,
+                        offset,
+                        unit,
+                        align,
+                        direction,
+                        extent.into_extent(),
+                        approximate,
+                        span,
+                    )
+                    .map_err(|_| ComposeReason::MalformedTime)?;
+                    ProposedTime::Expression {
+                        expression,
+                        use_as: use_as.into_use(),
+                        quote,
+                    }
+                }
+                Self::BetweenAssertions { start, end, quote } => ProposedTime::BetweenAssertions {
+                    start,
+                    end,
+                    quote: quote.time_quote(input)?.0,
+                },
+                Self::AfterAssertion { anchor, quote } => ProposedTime::AfterAssertion {
+                    anchor,
+                    quote: quote.time_quote(input)?.0,
+                },
+                Self::ObservedAsOf => ProposedTime::ObservedAsOf,
+                Self::Unanchored { quote } => ProposedTime::Unanchored {
+                    quote: quote.time_quote(input)?.0,
+                },
+            })
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum AbsolutePoint {
+        Civil(CivilDateTime),
+        Instant(String),
+    }
+
+    impl AbsolutePoint {
+        fn into_point(self) -> Result<TimePoint, ComposeReason> {
+            match self {
+                Self::Civil(dt) => Ok(TimePoint::Civil(dt)),
+                Self::Instant(nanos) => nanos
+                    .parse()
+                    .map(TimePoint::Instant)
+                    .map_err(|_| ComposeReason::MalformedTime),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    enum Extent {
+        Point,
+        Duration { amount: NonZeroU32, unit: TimeUnit },
+    }
+
+    impl Extent {
+        fn into_extent(self) -> TimeExtent {
+            match self {
+                Self::Point => TimeExtent::Point,
+                Self::Duration { amount, unit } => TimeExtent::Duration(amount, unit),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum TimeUse {
+        Event,
+        ValidFrom,
+        ValidUntil,
+    }
+
+    impl TimeUse {
+        fn into_use(self) -> ProposedTimeUse {
+            match self {
+                Self::Event => ProposedTimeUse::Event,
+                Self::ValidFrom => ProposedTimeUse::ValidFrom,
+                Self::ValidUntil => ProposedTimeUse::ValidUntil,
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

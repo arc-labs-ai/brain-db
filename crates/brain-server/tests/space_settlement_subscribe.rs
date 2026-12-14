@@ -287,11 +287,10 @@ async fn encode(server: &Server, space: Space, text: &str) -> u64 {
     let mut writer = Peer::connect(server, &token).await;
     let response = writer
         .call(RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: Some(ActAs {
                 grant: bits::ENCODE,
                 ..space.act_as("writer").expect("writer selector")

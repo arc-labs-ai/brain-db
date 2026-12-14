@@ -68,7 +68,7 @@ fn bytes16_from(seed: u64) -> [u8; 16] {
 
 fn gen_record(slot: u64) -> WalRecord {
     let payload = EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: MemoryId::pack(FIXTURE_NAMESPACE, slot, 1),
         request_id: RequestId::from(bytes16_from(slot * 7 + 1)),
         space_id: SpaceId::from(bytes16_from(slot * 11 + 2)),
@@ -95,7 +95,6 @@ fn gen_record(slot: u64) -> WalRecord {
         // record only for a write that asked to deduplicate, because replay
         // can no longer compute one from a sealed text.
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: 1_700_000_000_000_000_000,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,

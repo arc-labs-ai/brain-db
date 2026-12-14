@@ -1,55 +1,326 @@
 use super::*;
+use brain_core::nodes::assertion::{
+    AssertionLiteral, FactType, Modality, Polarity, Predicate as AssertionPredicate, SlotRole,
+};
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDisposition, AdmissionReason, AssertionCandidate, AssertionSetRows, CandidateOutcome,
+    CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
+    ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
+    DerivationKey, DetectedMatch, DetectedSpans, SchemaViewLimits, StageState,
+};
+use brain_core::time::Span;
+use brain_protocol::schema::{parse_schema, validator::validate_composed, SchemaItem};
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::assertion_ports::AdmissionInput;
 use crate::entity::merge::{merge_entity, MergeActor};
 use crate::entity::ops::{entity_identity_get, entity_tombstone};
-use crate::statement::statement_get;
+use crate::entity::types::entity_type_lookup_rtxn;
+use crate::relation::types::relation_type_lookup_by_qname;
+use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, PredicateMatch};
+use crate::schema::predicate::predicate_lookup_by_qname;
+use crate::schema::store::schema_upload;
+use crate::space_schema::{ActiveSchemaSnapshot, SchemaSnapshotLimits, SystemSchemaBaseline};
+use crate::tables::memory_payload::put_text;
+use crate::tables::statement::statement_from_metadata;
 
-fn fact(id: u8, subject: DerivedNode, predicate: &str, object: DerivedObject) -> DerivedStatement {
-    DerivedStatement::new(
-        StatementId::from_bytes([id; 16]),
-        StatementKind::Fact,
-        subject,
-        qn(predicate),
-        object,
-        0.8,
-        ExtractorId::from(3),
-        false,
-        None,
+const OVERLAY: &str = r#"
+namespace acme
+
+define label_group employment_entities {
+    kind: Entity
+    labels: [individual: "individual" -> brain:Person, employer: "employer" -> brain:Organization]
+}
+
+define relation_type employed_by {
+    from: brain:Person
+    to: brain:Organization
+    cardinality: many-to-many
+}
+define predicate works_at {
+    kind: Fact
+    subject: Entity<brain:Person>
+    object: Entity<brain:Organization>
+    relation: { relation_type: employed_by from_role: subject to_role: object }
+    fact_types: [Relationship]
+}
+define predicate employs {
+    kind: Fact
+    subject: Entity<brain:Organization>
+    object: Entity<brain:Person>
+}
+define predicate mentions {
+    kind: Fact
+    subject: Entity<brain:Organization>
+    object: Value<text>
+}
+define predicate home_city {
+    kind: Attribute
+    subject: Entity<brain:Person>
+    object: Value<text>
+}
+define predicate likes {
+    kind: Fact
+    subject: Entity<brain:Person>
+    object: Value<text>
+}
+"#;
+
+fn vocabulary(db: &crate::MetadataDb) -> Arc<ActiveVocabulary> {
+    let system = parse_schema(crate::system_schema::SYSTEM_SCHEMA_SOURCE).unwrap();
+    let overlay = parse_schema(OVERLAY).unwrap();
+    let txn = db.write_txn().unwrap();
+    schema_upload(
+        &txn,
+        &validate_composed(&overlay, &system).unwrap(),
+        scope().space_id_bytes,
+        AT,
+    )
+    .unwrap();
+    txn.commit().unwrap();
+
+    let limits = SchemaSnapshotLimits {
+        view: SchemaViewLimits {
+            max_entries: 512,
+            max_text_bytes: 64 * 1024,
+        },
+        max_label_groups: 16,
+        max_labels: 64,
+        max_labels_per_group: 16,
+        max_prompt_tokens: 64 * 1024,
+        max_canonical_bytes: 64 * 1024,
+        max_snapshot_bytes: 128 * 1024,
+        max_preparation_bytes: 256 * 1024,
+    };
+    let baseline = Arc::new(SystemSchemaBaseline::new(&system, limits).unwrap());
+    let snapshot =
+        ActiveSchemaSnapshot::compose(identity(), 1, baseline, Some(&overlay), limits).unwrap();
+    let txn = db.read_txn().unwrap();
+    let mut entities = BTreeMap::new();
+    let mut predicates = BTreeMap::new();
+    let mut relations = BTreeMap::new();
+    for item in snapshot.declarations() {
+        match item {
+            SchemaItem::EntityType(decl) => {
+                let (_, local) = decl.name.split_once(':').unwrap();
+                let id = entity_type_lookup_rtxn(
+                    &txn,
+                    TypeScope::space(scope().namespace_id, scope().space_id_bytes),
+                    local,
+                )
+                .unwrap()
+                .unwrap()
+                .id();
+                entities.insert(decl.name.clone(), id);
+            }
+            SchemaItem::Predicate(decl) => {
+                let (namespace, local) = decl.name.split_once(':').unwrap();
+                let decl_scope = DeclScope::space(namespace, scope().space_id_bytes);
+                let id = predicate_lookup_by_qname(&txn, decl_scope, local)
+                    .unwrap()
+                    .unwrap()
+                    .id;
+                predicates.insert(decl.name.clone(), id);
+            }
+            SchemaItem::RelationType(decl) => {
+                let (namespace, local) = decl.name.split_once(':').unwrap();
+                let decl_scope = DeclScope::space(namespace, scope().space_id_bytes);
+                let id = relation_type_lookup_by_qname(&txn, decl_scope, local)
+                    .unwrap()
+                    .unwrap()
+                    .id;
+                relations.insert(decl.name.clone(), id);
+            }
+            _ => {}
+        }
+    }
+    snapshot
+        .compile_vocabulary(
+            &DeclaredSchemaIds::new(entities, predicates, relations),
+            limits.view,
+        )
+        .unwrap()
+}
+
+fn citation(text: &str, quote: &str) -> Span {
+    let start = text.find(quote).unwrap();
+    Span::new(
+        start.try_into().unwrap(),
+        (start + quote.len()).try_into().unwrap(),
     )
     .unwrap()
 }
 
-fn of_kind(id: u8, kind: StatementKind, predicate: &str, object: &str) -> DerivedStatement {
-    DerivedStatement::new(
-        StatementId::from_bytes([id; 16]),
-        kind,
-        DerivedNode::Memory,
-        qn(predicate),
-        DerivedObject::Text(object.into()),
-        0.8,
-        ExtractorId::from(3),
-        false,
-        None,
-    )
-    .unwrap()
+struct FixtureExtraction<'a> {
+    vocabulary: &'a ActiveVocabulary,
+    text: &'a str,
+    findings: DetectedSpans,
+    candidates: Vec<ComposedCandidate>,
 }
 
-fn employed_by(id: u8, from: DerivedNode, to: DerivedNode) -> DerivedRelation {
-    DerivedRelation::new(
-        RelationId::from_bytes([id; 16]),
-        qn("acme:employed_by"),
-        from,
-        to,
-        0.6,
-        ExtractorId::from(3),
-        Vec::new(),
-        None,
-        None,
-    )
-    .unwrap()
+impl<'a> FixtureExtraction<'a> {
+    fn new(vocabulary: &'a ActiveVocabulary, text: &'a str, names: &[(&str, &str)]) -> Self {
+        let labels = vocabulary.detection_labels();
+        let matches = names
+            .iter()
+            .map(|&(name, key)| DetectedMatch {
+                label: labels
+                    .groups()
+                    .iter()
+                    .flat_map(|group| &group.labels)
+                    .find(|label| &*label.key == key)
+                    .unwrap()
+                    .id,
+                span: citation(text, name),
+                score: 0.9,
+            })
+            .collect();
+        Self {
+            vocabulary,
+            text,
+            findings: DetectedSpans::new(matches, labels, text, names.len()).unwrap(),
+            candidates: Vec::new(),
+        }
+    }
+
+    fn candidate(&mut self, fact_type: FactType, surface: &str, values: &[&str]) {
+        let span = citation(self.text, surface);
+        let predicate = match self.vocabulary.resolve_predicate(surface) {
+            PredicateMatch::Declared { definition, .. } => CandidatePredicate::Declared {
+                id: definition.id,
+                surface: span,
+            },
+            PredicateMatch::Unresolved => CandidatePredicate::Unresolved { surface: span },
+        };
+        let roles = values
+            .iter()
+            .enumerate()
+            .map(|(role, quote)| {
+                let span = citation(self.text, quote);
+                let value = self
+                    .findings
+                    .as_slice()
+                    .iter()
+                    .find(|finding| finding.span == span)
+                    .map_or(
+                        CandidateSlot::Literal {
+                            citation: CitationRef::Text(span),
+                            value: AssertionLiteral::Text,
+                        },
+                        |finding| CandidateSlot::SpanId(finding.id),
+                    );
+                CandidateRole {
+                    role: SlotRole::new(role.try_into().unwrap()),
+                    value,
+                }
+            })
+            .collect();
+        let assertion = AssertionCandidate::new(
+            vec![CitationRef::Text(
+                Span::new(0, self.text.len().try_into().unwrap()).unwrap(),
+            )],
+            None,
+            predicate,
+            fact_type,
+            roles,
+            Vec::new(),
+            Polarity::Affirmed,
+            Modality::Actual,
+            Vec::new(),
+        )
+        .unwrap();
+        self.candidates.push(ComposedCandidate {
+            ordinal: self.candidates.len().try_into().unwrap(),
+            outcome: CandidateOutcome::Decoded(assertion),
+        });
+    }
+
+    fn publish(
+        self,
+        db: &crate::MetadataDb,
+        memory_id: MemoryId,
+        lsn: u64,
+    ) -> (SpaceDerivationApplied, AssertionSetRows) {
+        let txn = db.statement_write_txn().unwrap();
+        let keys = keys();
+        put_text(&txn, Some(&keys), scope(), memory_id, self.text.as_bytes()).unwrap();
+        let source_revision = 1;
+        let row = txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(memory_id.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(
+                memory_id.to_be_bytes(),
+                row.with_encoded_at_lsn(source_revision),
+            )
+            .unwrap();
+        let attempt = DerivationAttemptContext::new(
+            DerivationKey::new(memory_id, DerivationGeneration::new(1).unwrap()).unwrap(),
+            source_revision,
+            None,
+            Arc::clone(self.vocabulary.schema()),
+        )
+        .unwrap();
+        let compose = ComposedAssertions::new(
+            self.candidates,
+            ComposeLimits {
+                max_candidates: 4,
+                max_roles: 8,
+            },
+        )
+        .unwrap();
+        let input = AdmissionInput::new(
+            identity(),
+            NAMESPACE,
+            &attempt,
+            self.text,
+            &self.findings,
+            &compose,
+        )
+        .unwrap();
+        let prepared = prepare_assertion_set(&txn, &keys, self.vocabulary, input).unwrap();
+        let rows = prepared.rows().clone();
+        let derivation = SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id },
+            Some(SUBJECT),
+            SessionId(4),
+            AT,
+            DerivationSettlement::Assertions(prepared),
+        )
+        .unwrap();
+        let applied = commit_space_derivation(txn, &derivation, &keys, Lsn(lsn)).unwrap();
+        (applied, rows)
+    }
 }
 
-fn stored(db: &crate::MetadataDb, id: u8) -> Option<Statement> {
-    statement_get(&db.read_txn().unwrap(), StatementId::from_bytes([id; 16])).unwrap()
+fn stored(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    predicate: &str,
+) -> Vec<Statement> {
+    let PredicateMatch::Declared { definition, .. } = vocabulary.resolve_predicate(predicate)
+    else {
+        panic!("expected a declared predicate: {predicate}");
+    };
+    let txn = db.read_txn().unwrap();
+    crate::space_stats::statement_snapshot(&txn)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .filter_map(|entry| {
+            let (_, row) = entry.unwrap();
+            let row = row.value();
+            (row.predicate_id == definition.id.raw())
+                .then(|| statement_from_metadata(&row).unwrap())
+        })
+        .collect()
 }
 
 fn queued(db: &crate::MetadataDb, id: MemoryId) -> bool {
@@ -63,24 +334,18 @@ fn queued(db: &crate::MetadataDb, id: MemoryId) -> bool {
 }
 
 /// Seeds Alice and Alyss by extraction and merges Alyss into Alice.
-fn merged_pair(db: &crate::MetadataDb, first: MemoryId) -> (EntityId, EntityId) {
-    let seeded = commit(
-        db,
-        &extraction(
-            first,
-            DerivedGraph::new(
-                vec![
-                    entity(0x41, "brain:Person", "Alice"),
-                    entity(0x42, "brain:Person", "Alyss"),
-                ],
-                vec![],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        10,
-    )
-    .unwrap();
+fn merged_pair(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    first: MemoryId,
+) -> (EntityId, EntityId) {
+    let mut input = FixtureExtraction::new(
+        vocabulary,
+        "Alice met Alyss",
+        &[("Alice", "individual"), ("Alyss", "individual")],
+    );
+    input.candidate(FactType::Event, "met", &["Alice", "Alyss"]);
+    let (seeded, _) = input.publish(db, first, 10);
     let (alice, alyss) = (seeded.entities()[0], seeded.entities()[1]);
     merge_into(db, alice, alyss);
     (alice, alyss)
@@ -107,40 +372,28 @@ fn merge_into(db: &crate::MetadataDb, survivor: EntityId, merged: EntityId) {
 #[test]
 fn extraction_follows_a_merge_to_the_survivor() {
     let (_dir, db, first) = fixture();
-    let (alice, alyss) = merged_pair(&db, first);
+    let vocabulary = vocabulary(&db);
+    let (alice, alyss) = merged_pair(&db, &vocabulary, first);
     seed_memory(&db, memory(2), Some(SUBJECT));
-    let named = DerivedNode::Derived(0);
-    let applied = commit(
-        &db,
-        &extraction(
-            memory(2),
-            DerivedGraph::new(
-                vec![
-                    entity(0x43, "brain:Person", "Alyss"),
-                    entity(0x44, "brain:Organization", "Acme"),
-                    entity(0x46, "brain:Person", "Alison"),
-                ],
-                vec![fact(
-                    0x51,
-                    named,
-                    "acme:works_at",
-                    DerivedObject::Node(DerivedNode::Derived(1)),
-                )],
-                vec![employed_by(0x61, named, DerivedNode::Derived(1))],
-            )
-            .unwrap(),
-        ),
-        11,
-    )
-    .unwrap();
+    let mut input = FixtureExtraction::new(
+        &vocabulary,
+        "Alyss works_at Acme. Alison arrived.",
+        &[
+            ("Alyss", "individual"),
+            ("Acme", "employer"),
+            ("Alison", "individual"),
+        ],
+    );
+    input.candidate(FactType::Relationship, "works_at", &["Alyss", "Acme"]);
+    input.candidate(FactType::Event, "arrived", &["Alison"]);
+    let (applied, _) = input.publish(&db, memory(2), 11);
     assert_eq!(applied.entities()[0], alice);
     assert_eq!(applied.relations().len(), 1);
     let counts = applied.outcome().receipt().counts();
     assert_eq!((counts.statements, counts.dropped), (1, 0));
-    assert_eq!(
-        stored(&db, 0x51).unwrap().subject,
-        SubjectRef::Entity(alice)
-    );
+    let statements = stored(&db, &vocabulary, "works_at");
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].subject, SubjectRef::Entity(alice));
     assert!(!queued(&db, memory(2)));
 
     let alison = applied.entities()[2];
@@ -175,15 +428,10 @@ fn extraction_follows_a_merge_to_the_survivor() {
     assert_eq!(reused.entities(), &[applied.entities()[1]]);
 
     seed_memory(&db, memory(3), Some(SUBJECT));
-    let followed = commit(
-        &db,
-        &extraction(
-            memory(3),
-            DerivedGraph::new(vec![entity(0x49, "brain:Person", "Alyss")], vec![], vec![]).unwrap(),
-        ),
-        13,
-    )
-    .unwrap();
+    let mut input =
+        FixtureExtraction::new(&vocabulary, "Alyss arrived.", &[("Alyss", "individual")]);
+    input.candidate(FactType::Event, "arrived", &["Alyss"]);
+    let (followed, _) = input.publish(&db, memory(3), 13);
     assert_eq!(followed.entities(), &[alison]);
     let rtxn = db.read_txn().unwrap();
     for (id, into) in [(alyss, alice), (alice, alison)] {
@@ -197,125 +445,88 @@ fn extraction_follows_a_merge_to_the_survivor() {
     }
 }
 
-/// A merge that ends at a deleted entity leaves that entity out of the
-/// memory's extraction: the statements and relations naming it are dropped
-/// and counted, and the rest of the record applies.
+/// A redirect to a deleted entity downgrades each affected role and omits
+/// its canonical projections. The unaffected statement still applies.
 #[test]
 fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
     let (_dir, db, first) = fixture();
-    let (alice, _) = merged_pair(&db, first);
+    let vocabulary = vocabulary(&db);
+    let (alice, _) = merged_pair(&db, &vocabulary, first);
     {
         let wtxn = db.write_txn().unwrap();
         entity_tombstone(&wtxn, &keys(), alice).unwrap();
         wtxn.commit().unwrap();
     }
     seed_memory(&db, memory(2), Some(SUBJECT));
-    let named = DerivedNode::Derived(0);
-    let applied = commit(
-        &db,
-        &extraction(
-            memory(2),
-            DerivedGraph::new(
-                vec![
-                    entity(0x43, "brain:Person", "Alyss"),
-                    entity(0x44, "brain:Organization", "Acme"),
-                ],
-                vec![
-                    fact(
-                        0x51,
-                        named,
-                        "acme:works_at",
-                        DerivedObject::Node(DerivedNode::Derived(1)),
-                    ),
-                    fact(
-                        0x52,
-                        DerivedNode::Derived(1),
-                        "acme:employs",
-                        DerivedObject::Node(named),
-                    ),
-                    fact(
-                        0x53,
-                        DerivedNode::Memory,
-                        "acme:mentions",
-                        DerivedObject::Text("a meeting".into()),
-                    ),
-                ],
-                vec![employed_by(0x61, named, DerivedNode::Derived(1))],
-            )
-            .unwrap(),
-        ),
-        11,
-    )
-    .unwrap();
+    let mut input = FixtureExtraction::new(
+        &vocabulary,
+        "Alyss works_at Acme. Acme employs Alyss. Acme mentions a meeting.",
+        &[("Alyss", "individual"), ("Acme", "employer")],
+    );
+    input.candidate(FactType::Relationship, "works_at", &["Alyss", "Acme"]);
+    input.candidate(FactType::State, "employs", &["Acme", "Alyss"]);
+    input.candidate(FactType::State, "mentions", &["Acme", "a meeting"]);
+    let (applied, rows) = input.publish(&db, memory(2), 11);
     let counts = applied.outcome().receipt().counts();
     assert_eq!(
         (counts.entities, counts.statements, counts.relations),
         (1, 1, 0)
     );
-    assert_eq!(counts.dropped, 3);
-    assert!(stored(&db, 0x51).is_none());
-    assert!(stored(&db, 0x52).is_none());
-    assert!(stored(&db, 0x53).is_some());
+    let StageState::Completed(admission) = rows.receipt().admit() else {
+        panic!("expected a completed admission");
+    };
+    let downgraded: Vec<_> = admission
+        .downgrades()
+        .iter()
+        .map(|row| (row.ordinal, row.role))
+        .collect();
+    assert_eq!(downgraded, [(0, SlotRole::new(0)), (1, SlotRole::new(1))]);
+    for ordinal in [0, 1] {
+        assert!(matches!(
+            rows.assertions()[ordinal].predicate(),
+            AssertionPredicate::Unresolved { .. }
+        ));
+    }
+    assert!(stored(&db, &vocabulary, "works_at").is_empty());
+    assert!(stored(&db, &vocabulary, "employs").is_empty());
+    assert_eq!(stored(&db, &vocabulary, "mentions").len(), 1);
     assert!(applied.relations().is_empty());
     assert!(!queued(&db, memory(2)));
 }
 
-/// In a space whose schema declares a predicate's kind, an extracted
-/// statement of another kind is dropped and counted; the rest of the record,
-/// including a statement on an undeclared predicate, applies.
+/// A candidate with a disallowed fact type is dropped. A candidate with an
+/// undeclared predicate remains cited and unresolved alongside the valid fact.
 #[test]
 fn extraction_drops_a_statement_of_an_undeclared_kind() {
-    use crate::space_schema::{
-        commit_space_schema, PredicateCardinality, PredicateDecl, SpaceSchemaDecls,
-        SpaceSchemaMode, SpaceSchemaOrigin, SpaceSchemaRequest,
-    };
     let (_dir, db, first) = fixture();
-    let mode = SpaceSchemaMode::Merge(
-        SpaceSchemaDecls::new(
-            Vec::new(),
-            vec![PredicateDecl::new(
-                crate::space_schema::QualifiedName::new("acme:home_city").unwrap(),
-                PredicateCardinality::Multi,
-                false,
-                Some(StatementKind::Attribute),
-            )
-            .unwrap()],
-            Vec::new(),
-        )
-        .unwrap(),
-    );
-    let origin = SpaceSchemaOrigin {
-        identity: identity(),
-        namespace: NAMESPACE,
-        request_id: RequestId::new(),
-        request_digest: [1; 32],
-        at_unix_nanos: 5,
-    };
-    let request = SpaceSchemaRequest::new(origin, mode, 1).unwrap();
-    commit_space_schema(db.statement_write_txn().unwrap(), &request, Lsn(1)).unwrap();
-
-    let applied = commit(
-        &db,
-        &extraction(
-            first,
-            DerivedGraph::new(
-                vec![],
-                vec![
-                    of_kind(0x51, StatementKind::Fact, "acme:home_city", "Lisbon"),
-                    of_kind(0x52, StatementKind::Attribute, "acme:home_city", "Porto"),
-                    of_kind(0x53, StatementKind::Fact, "acme:likes", "tea"),
-                ],
-                vec![],
-            )
-            .unwrap(),
-        ),
-        10,
-    )
-    .unwrap();
+    let vocabulary = vocabulary(&db);
+    let text =
+        "Alice home_city Lisbon. Alice home_city Porto. Alice likes tea. Alice enjoys coffee.";
+    let mut input = FixtureExtraction::new(&vocabulary, text, &[("Alice", "individual")]);
+    input.candidate(FactType::State, "home_city", &["Alice", "Lisbon"]);
+    input.candidate(FactType::Attribute, "home_city", &["Alice", "Porto"]);
+    input.candidate(FactType::State, "likes", &["Alice", "tea"]);
+    input.candidate(FactType::State, "enjoys", &["Alice", "coffee"]);
+    let (applied, rows) = input.publish(&db, first, 10);
     let counts = applied.outcome().receipt().counts();
     assert_eq!((counts.statements, counts.dropped), (2, 1));
-    assert!(stored(&db, 0x51).is_none());
-    assert!(stored(&db, 0x52).is_some());
-    assert!(stored(&db, 0x53).is_some());
+    let StageState::Completed(admission) = rows.receipt().admit() else {
+        panic!("expected a completed admission");
+    };
+    assert_eq!(
+        admission.outcomes()[0].disposition,
+        AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape)
+    );
+    let city = stored(&db, &vocabulary, "home_city");
+    assert_eq!(city.len(), 1);
+    assert_eq!(
+        city[0].object,
+        StatementObject::Value(StatementValue::Text("Porto".into()))
+    );
+    assert_eq!(stored(&db, &vocabulary, "likes").len(), 1);
+    assert!(matches!(
+        rows.assertions().last().unwrap().predicate(),
+        AssertionPredicate::Unresolved { surface } if surface.slice(text).unwrap() == "enjoys"
+    ));
     assert!(!queued(&db, first));
 }

@@ -31,7 +31,7 @@ use crate::tables::edge::{
     derived_by, link, origin as edge_origin, range_bounds, zero_disambiguator, EdgeData, EdgeKey,
     EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
-use crate::tables::memory::{MemoryMetadata, SourceTimeSpan, MEMORIES_TABLE};
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
 
 /// The fewest sources a consolidated memory derives from.
@@ -79,6 +79,8 @@ pub enum SpaceConsolidationInvalid {
     SourceSettled,
     #[error("the consolidated memory is not a Consolidated memory of the step's generation, request and sources")]
     Memory,
+    #[error("a consolidated memory cannot carry source context")]
+    UnexpectedSourceContext,
     #[error("consolidated memory payload: {0}")]
     MemoryPayload(#[from] SpaceEncodePayloadError),
     #[error("consolidation record: {0}")]
@@ -102,8 +104,6 @@ pub enum SpaceConsolidationError {
     MissingLsn,
     #[error("the consolidated memory's subject differs from its sources'")]
     SubjectMismatch,
-    #[error("the consolidated memory's occurrence time differs from the latest source time")]
-    SourceTimeMismatch,
     #[error("the consolidation write omitted its memory row")]
     MissingSummaryRow,
     #[error("a consolidation source carries an unreadable kind or tier")]
@@ -142,9 +142,9 @@ impl From<SpaceConsolidationError> for MetadataSinkError {
 pub enum ConsolidationStep {
     /// Settles its memories; writes no memory.
     Settle,
-    /// Writes `memory`, a `Consolidated` memory carrying no inline edges, and
-    /// one `DerivedFrom` edge from it to each source, while every source is
-    /// fresh. Without a memory the step writes none.
+    /// While every source is fresh, writes `memory` without source context
+    /// or inline edges and adds one `DerivedFrom` edge to each source.
+    /// Without a memory the step writes none.
     Consolidate {
         sources: Vec<MemoryId>,
         memory: Option<Box<SpaceEncodePayload>>,
@@ -467,6 +467,9 @@ fn require_memory(
     {
         return Err(SpaceConsolidationInvalid::Memory);
     }
+    if !body.sealed_source_context.is_empty() {
+        return Err(SpaceConsolidationInvalid::UnexpectedSourceContext);
+    }
     Ok(())
 }
 
@@ -517,7 +520,6 @@ pub enum ConsolidationSources {
     Fresh {
         subject: Option<SubjectId>,
         tier: TrustTier,
-        time_span: Option<SourceTimeSpan>,
     },
     /// Every source is derived into this active `Consolidated` memory of the
     /// space, the least such memory id.
@@ -538,7 +540,6 @@ pub fn check_consolidation_sources(
     let reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
     let mut subject = None;
     let mut tier: Option<TrustTier> = None;
-    let mut time_span = None;
     let mut fresh = !sources.is_empty();
     let mut common: Option<Vec<MemoryId>> = None;
     for (at, source) in sources.iter().enumerate() {
@@ -565,19 +566,12 @@ pub fn check_consolidation_sources(
             fresh = false;
         }
         tier = Some(tier.map_or(row_tier, |tier| tier.min(row_tier)));
-        if let Some(time) = row.occurred_at_unix_nanos {
-            time_span = Some(SourceTimeSpan::include(time_span, time));
-        }
     }
     if let Some(canonical) = common.and_then(|common| common.into_iter().min()) {
         return Ok(ConsolidationSources::Consolidated(canonical));
     }
     match (fresh, tier) {
-        (true, Some(tier)) => Ok(ConsolidationSources::Fresh {
-            subject,
-            tier,
-            time_span,
-        }),
+        (true, Some(tier)) => Ok(ConsolidationSources::Fresh { subject, tier }),
         _ => Ok(ConsolidationSources::Stale),
     }
 }
@@ -677,32 +671,18 @@ pub fn commit_space_consolidation(
                 (ConsolidationSources::Consolidated(canonical), _) => {
                     SpaceConsolidationOutcome::Consolidated(canonical)
                 }
-                (
-                    ConsolidationSources::Fresh {
-                        subject, time_span, ..
-                    },
-                    Some(memory),
-                ) => {
+                (ConsolidationSources::Fresh { subject, .. }, Some(memory)) => {
                     let body = memory
                         .body_for(step.identity(), step.namespace())
                         .map_err(SpaceConsolidationInvalid::from)?;
                     if body.subject.map(SubjectId::from_bytes) != subject {
                         return Err(SpaceConsolidationError::SubjectMismatch);
                     }
-                    if body.occurred_at_unix_nanos != time_span.map(SourceTimeSpan::latest) {
-                        return Err(SpaceConsolidationError::SourceTimeMismatch);
-                    }
                     match write_memory(&txn, memory)? {
                         MemoryWrite::Written => {
-                            if let Some(span) = time_span {
-                                let mut rows = txn.open_table(MEMORIES_TABLE)?;
-                                let key = body.memory_id.to_be_bytes();
-                                let row = rows
-                                    .get(&key)?
-                                    .ok_or(SpaceConsolidationError::MissingSummaryRow)?
-                                    .value();
-                                rows.insert(&key, row.with_source_time_span(span))?;
-                            }
+                            txn.open_table(MEMORIES_TABLE)?
+                                .get(body.memory_id.to_be_bytes())?
+                                .ok_or(SpaceConsolidationError::MissingSummaryRow)?;
                             link_sources(&txn, body.memory_id, sources, step.at_unix_nanos())?;
                             SpaceConsolidationOutcome::Consolidated(body.memory_id)
                         }

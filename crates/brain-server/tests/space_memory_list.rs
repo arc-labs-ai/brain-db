@@ -168,11 +168,10 @@ async fn create_space(client: &mut TcpStream, stream_id: u32, space: &str) {
 
 fn encode_request(space: &str, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: act_as(space).map(|selector| ActAs {
             subject: "fixture-user".to_owned(),
             ..selector

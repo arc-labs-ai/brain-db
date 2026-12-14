@@ -13,14 +13,14 @@ use brain_core::{RequestId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits;
 use brain_metadata::space_schema::{
-    commit_space_schema, read_space_schema, QualifiedName, SpaceSchemaDecls, SpaceSchemaMode,
+    commit_space_schema, read_space_schema, ActiveSpaceSchema, SpaceSchemaDecls, SpaceSchemaMode,
     SpaceSchemaOrigin, SpaceSchemaRequest,
 };
 use brain_metadata::{InMemoryEntityKeys, RowScope, SpacePlacements};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{NativeSpaceRead, OpError};
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
-use brain_protocol::schema::{parse_schema, SchemaItem};
+use brain_protocol::schema::{parse_schema, validate, SchemaItem};
 use brain_protocol::SchemaGetRequest;
 use brain_storage::{wal::Lsn, SpaceGenerationPaths};
 use published_space::{PublishedSpace, NAMESPACE_NAME};
@@ -56,12 +56,15 @@ fn seed_ticket_declaration(fixture: &PublishedSpace, space: SpaceId) {
     let identity = placement.intent().identity();
     let paths = SpaceGenerationPaths::new(catalog.shard_root(), &locator, identity).unwrap();
     let records = redb::Database::open(paths.records()).unwrap();
-    let declarations = SpaceSchemaDecls::new(
-        vec![QualifiedName::new("fixture:Ticket").unwrap()],
-        Vec::new(),
-        Vec::new(),
-    )
+    let schema = parse_schema(&format!(
+        r#"
+        namespace {NAMESPACE_NAME}
+        define entity_type Ticket {{ attributes {{}} }}
+        define label_group records {{ kind: Entity labels: [ticket: "ticket" -> Ticket] }}
+        "#,
+    ))
     .unwrap();
+    let declarations = SpaceSchemaDecls::from_schema(validate(&schema).unwrap()).unwrap();
     let origin = SpaceSchemaOrigin {
         identity,
         namespace,
@@ -93,6 +96,18 @@ fn get(fixture: &PublishedSpace, space: SpaceId) -> Result<ResponseBody, OpError
     )
 }
 
+fn read_overlay(fixture: &PublishedSpace, space: SpaceId) -> Option<ActiveSpaceSchema> {
+    fixture
+        .read(space)
+        .with_scoped_snapshot(
+            |error| OpError::Internal(error.to_string()),
+            |txn, scope| {
+                read_space_schema(txn, scope).map_err(|error| OpError::Internal(error.to_string()))
+            },
+        )
+        .unwrap()
+}
+
 #[test]
 fn a_space_declaration_is_invisible_to_a_sibling_space() {
     run_in_glommio(|| async {
@@ -112,6 +127,11 @@ fn a_space_declaration_is_invisible_to_a_sibling_space() {
             .items
             .iter()
             .any(|item| matches!(item, SchemaItem::EntityType(entity) if entity.name == "Ticket")));
+        let overlay = read_overlay(&fixture, owner).unwrap();
+        let (_, group) = overlay.decls().label_groups().next().unwrap();
+        assert_eq!(group.name, "records");
+        assert_eq!(group.labels[0].entity_type.as_deref(), Some("Ticket"));
+        assert!(read_overlay(&fixture, sibling).is_none());
 
         assert!(fixture
             .read(owner)

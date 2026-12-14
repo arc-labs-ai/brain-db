@@ -105,6 +105,7 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
         ),
         (
             RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+                source_context: None,
                 text: String::new(),
                 vector: Vec::new(),
                 model_fingerprint: [0; 16],

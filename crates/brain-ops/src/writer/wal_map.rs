@@ -76,6 +76,9 @@ use crate::write::{
 /// Why a phase was refused before any WAL record was built for it.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum WalMapError {
+    #[error("could not seal ENCODE payloads: {0}")]
+    EncodeSeal(#[from] MemoryPayloadError),
+
     /// A relation's properties could not be sealed, so the relation is not
     /// written.
     #[error("{0}")]
@@ -92,12 +95,10 @@ pub enum WalMapError {
     },
 }
 
-/// Seal relation properties before the caller appends any records in the write.
+/// Seal memory payloads and relation properties before any WAL append.
 ///
 /// # Errors
-/// [`WalMapError::RelationProperties`] when a relation's properties cannot be
-/// sealed; [`WalMapError::MismatchedSupersede`] for a supersede whose target
-/// and replacement are different kinds of row.
+/// Returns an error if sealing fails or a supersede pairs different row kinds.
 pub fn phase_to_wal_payload(
     phase: &Phase,
     write: &Write,
@@ -107,6 +108,15 @@ pub fn phase_to_wal_payload(
     use brain_metadata::tables::relation::{
         seal_relation_properties, RelationAttribution, RelationPropertyError,
     };
+
+    if let Some(body) = encode_memory_body(
+        phase,
+        write,
+        keys.map(|keys| keys as &dyn SubjectDataKeys),
+        [0; 32],
+    ) {
+        return Ok(Some(WalPayload::Encode(body?)));
+    }
 
     let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
     Ok(match phase {
@@ -152,6 +162,8 @@ pub fn phase_to_wal_payload(
                     relation_type_id: new_rel.relation_type,
                     chain_root: new_rel.chain_root,
                     confidence: new_rel.confidence,
+                    polarity: new_rel.polarity,
+                    modality: new_rel.modality,
                     valid_from_unix_nanos: new_rel.valid_from_unix_nanos,
                     valid_to_unix_nanos: new_rel.valid_to_unix_nanos,
                     supersedes: new_rel.supersedes,
@@ -208,6 +220,8 @@ pub fn phase_to_wal_payload(
             from,
             to,
             confidence,
+            polarity,
+            modality,
             evidence_memories,
             is_symmetric,
             extractor,
@@ -253,6 +267,8 @@ pub fn phase_to_wal_payload(
                 relation_type_id: *ty,
                 chain_root: *id,
                 confidence: *confidence,
+                polarity: *polarity,
+                modality: *modality,
                 valid_from_unix_nanos: *valid_from_unix_nanos,
                 valid_to_unix_nanos: *valid_to_unix_nanos,
                 supersedes: None,
@@ -389,7 +405,7 @@ fn encode_memory_body(
     let Phase::UpsertMemory {
         id,
         text,
-        speaker,
+        source_context,
         vector,
         kind,
         salience,
@@ -399,7 +415,6 @@ fn encode_memory_body(
         embedding_model_fp,
         content_hash,
         deduplicate,
-        occurred_at_unix_nanos,
         created_at_unix_nanos,
         ..
     } = phase
@@ -417,15 +432,16 @@ fn encode_memory_body(
             vector.as_ref(),
         )
         .and_then(|sealed| {
-            let sealed_speaker = brain_metadata::recovery::memory::seal_encode_speaker(
-                keys,
-                scope,
-                *id,
-                *subject,
-                speaker.as_deref(),
-            )?;
+            let sealed_source_context =
+                brain_metadata::recovery::memory::seal_encode_source_context(
+                    keys,
+                    scope,
+                    *id,
+                    *subject,
+                    source_context.as_ref(),
+                )?;
             Ok(EncodePayload {
-                sealed_speaker,
+                sealed_source_context,
                 memory_id: *id,
                 // The body carries the writer correlation ID.
                 request_id: brain_core::RequestId(write.write_id.as_uuid()),
@@ -446,7 +462,6 @@ fn encode_memory_body(
                 request_hash,
                 response_payload: Vec::new(),
                 deduplicate: *deduplicate,
-                occurred_at_unix_nanos: *occurred_at_unix_nanos,
                 created_at_unix_nanos: *created_at_unix_nanos,
                 // Pinned, not re-derived at replay: which end user contributed
                 // this memory and at what tier it was written exist nowhere but
@@ -477,30 +492,6 @@ fn non_relation_phase_to_wal_payload(
     // against before touching it.
     let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
     match phase {
-        // `content_hash` DOES ship inline now. It is the BLAKE3 preimage the
-        // dedup index keys its own MAC over, and replay cannot compute one
-        // any more: the text in this record is sealed. Everything else about
-        // the dedup index still flows through redb.
-        Phase::UpsertMemory { id, .. } => match encode_memory_body(
-            phase,
-            write,
-            keys.map(|keys| keys as &dyn SubjectDataKeys),
-            [0; 32],
-        )? {
-            Ok(body) => Some(WalPayload::Encode(body)),
-            Err(error) => {
-                tracing::error!(
-                    target: "brain_ops::writer",
-                    write_id = ?write.write_id,
-                    memory_id = ?id,
-                    refusal = %error,
-                    "ENCODE payloads could not be sealed, so this write maps to no WAL \
-                     record; the apply path refuses the same write for the same reason",
-                );
-                None
-            }
-        },
-
         Phase::Link {
             from,
             to,
@@ -866,18 +857,9 @@ fn non_relation_phase_to_wal_payload(
             )))
         }
 
-        // No WAL record from this function.
-        //
-        // - `UpsertRelation` and `Supersede` are never reached here:
-        //   `phase_to_wal_payload` maps a relation upsert and a relation
-        //   supersede itself and refuses a mismatched supersede, and the
-        //   statement supersede has its own arm above. They are listed only
-        //   because this `match` must be exhaustive.
-        // - `ApproveMerge` / `RejectMerge` resolve a merge proposal at apply
-        //   time, so they need a handler-side pre-resolution before they can
-        //   be WAL-mapped — durability rides the redb commit alone. These are
-        //   the phases the writer counts as redb-only.
-        Phase::UpsertRelation { .. }
+        // Merge proposal decisions resolve at apply and use the redb commit for durability.
+        Phase::UpsertMemory { .. }
+        | Phase::UpsertRelation { .. }
         | Phase::Supersede { .. }
         | Phase::ApproveMerge { .. }
         | Phase::RejectMerge { .. } => None,
@@ -938,6 +920,12 @@ fn edge_origin_from_byte(byte: u8) -> EdgeOrigin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::assertion::{Modality, Polarity};
+    use brain_core::nodes::source_context::{
+        Locale, SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
+    };
+    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+    use brain_metadata::tables::memory::MemoryMetadata;
 
     /// The key source these tests compute name tags under. Fixed, not
     /// random, so a tag in one assertion matches a tag in the next.
@@ -987,8 +975,20 @@ mod tests {
         )
         .unwrap();
         let request = brain_core::RequestId::from([5; 16]);
+        let source_context = SourceContext::new(
+            Some(SourceTime::Civil {
+                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                precision: TimePrecision::Minute,
+            }),
+            Some(Locale::new("en-US".into()).unwrap()),
+            Some(SourceIdentity::new("Nate".into()).unwrap()),
+            Some(SourceIdentity::new("Joanna".into()).unwrap()),
+            Some(SourceDocument::new(Some("conv-42".into()), None).unwrap()),
+            vec![SourceAttachment::new("image".into(), Some("Beach".into())).unwrap()],
+        )
+        .unwrap();
         let phase = Phase::UpsertMemory {
-            speaker: None,
+            source_context: Some(source_context),
             id: MemoryId::pack(TENANT_NAMESPACE, 11, 1),
             text: "the space owns this memory".into(),
             vector: Box::new([0.125; brain_embed::VECTOR_DIM]),
@@ -1000,7 +1000,6 @@ mod tests {
             embedding_model_fp: [6; 16],
             content_hash,
             deduplicate: true,
-            occurred_at_unix_nanos: Some(17),
             created_at_unix_nanos: 19,
             arena_slot: 11,
         };
@@ -1013,7 +1012,8 @@ mod tests {
     #[test]
     fn space_encode_payload_preserves_scope_and_both_request_ids() {
         with_space_encode_intent(Some([3; 32]), |intent| {
-            let payload = space_encode_to_wal_payload(&intent, &test_keys()).unwrap();
+            let keys = test_keys();
+            let payload = space_encode_to_wal_payload(&intent, &keys).unwrap();
             let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
             let request = intent.request_key();
             assert_eq!(decoded.identity(), request.identity());
@@ -1029,7 +1029,30 @@ mod tests {
             assert_eq!(body.memory_id, intent.memory_id());
             assert_eq!(&body.request_hash, intent.request_hash());
             assert_eq!(body.created_at_unix_nanos, 19);
-            assert_eq!(body.occurred_at_unix_nanos, Some(17));
+            let row = MemoryMetadata::new_active(
+                body.memory_id,
+                body.namespace_id,
+                body.space_id,
+                body.session_id,
+                body.memory_id.slot(),
+                body.memory_id.version(),
+                None,
+                brain_core::TrustTier::Observed,
+                body.kind,
+                body.embedding_model_fp,
+                body.salience_initial,
+                body.text_len,
+                body.created_at_unix_nanos,
+            )
+            .with_sealed_source_context(body.sealed_source_context.clone());
+            let [Phase::UpsertMemory { source_context, .. }] = intent.write().phases.as_slice()
+            else {
+                panic!("expected a single memory upsert");
+            };
+            assert_eq!(
+                row.open_source_context(Some(&keys)).unwrap().as_ref(),
+                source_context.as_ref(),
+            );
             assert_eq!(body.content_hash, Some([3; 32]));
             assert!(body.edges.is_empty());
             assert!(body.response_payload.is_empty());
@@ -1122,7 +1145,7 @@ mod tests {
         assert_eq!((p.namespace_id, p.space_id), expected, "unlink scope");
 
         let encode = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id,
             text: "t".into(),
             vector: Box::new([0.0; brain_core::VECTOR_DIM]),
@@ -1130,7 +1153,6 @@ mod tests {
             salience: Salience::default(),
             session_id: SessionId::DEFAULT,
             created_at_unix_nanos: 4,
-            occurred_at_unix_nanos: None,
             arena_slot: 11,
             embedding_model_fp: [0; 16],
             content_hash: None,
@@ -1427,6 +1449,8 @@ mod tests {
             session: SessionId::DEFAULT,
             from,
             to: EntityId::new(),
+            polarity: Polarity::Denied,
+            modality: Modality::Hypothetical,
             confidence: 0.9,
             evidence_memories: vec![],
             is_symmetric: true,
@@ -1479,6 +1503,8 @@ mod tests {
             .is_some());
         assert_eq!(rl.relation_id, id);
         assert_eq!(rl.from, NodeRef::Entity(from));
+        assert_eq!(rl.polarity, Polarity::Denied);
+        assert_eq!(rl.modality, Modality::Hypothetical);
         assert!(rl.is_symmetric);
         assert!(rl.relation_type_intern_hint.is_some());
     }
@@ -1513,6 +1539,8 @@ mod tests {
             to_entity: EntityId::new(),
             properties_blob: vec![],
             confidence: 0.9,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Permitted,
             evidence: vec![],
             extractor_id: ExtractorId::from(0),
             extracted_at_unix_nanos: 1_700_000_000_000,
@@ -1543,6 +1571,8 @@ mod tests {
         };
         assert_eq!(rs.old_relation_id, old_id);
         assert_eq!(rs.new.relation_id, new_id);
+        assert_eq!(rs.new.polarity, Polarity::Affirmed);
+        assert_eq!(rs.new.modality, Modality::Permitted);
         assert_eq!(
             rs.new.subject,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes())
@@ -1626,6 +1656,8 @@ mod tests {
                 session: SessionId::DEFAULT,
                 from: EntityId::new(),
                 to: EntityId::new(),
+                polarity: Polarity::Affirmed,
+                modality: Modality::Actual,
                 confidence: 0.9,
                 evidence_memories: vec![],
                 is_symmetric: false,
@@ -1857,7 +1889,7 @@ mod tests {
     fn upsert_memory_maps_to_encode_payload() {
         let id = MemoryId::pack(0, 1, 0);
         let phase = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id,
             text: "hello".into(),
             vector: Box::new([0.5_f32; brain_embed::VECTOR_DIM]),
@@ -1865,7 +1897,6 @@ mod tests {
             salience: Salience::new(0.7),
             session_id: SessionId(3),
             created_at_unix_nanos: 1_700_000_000_000,
-            occurred_at_unix_nanos: None,
             arena_slot: 7,
             embedding_model_fp: [0xCC; 16],
             content_hash: Some([0xDD; 32]),
@@ -1913,18 +1944,13 @@ mod tests {
             "unified path puts edges in their own phases"
         );
         assert!(ep.deduplicate);
+        assert!(ep.sealed_source_context.is_empty());
     }
 
-    /// A write whose payloads cannot be sealed maps to NO record.
-    ///
-    /// Not a plaintext one, and not a silently skipped one either: the apply
-    /// path seals the same classes under the same key and refuses the write,
-    /// so the write lands nowhere. A `Some` here would be a WAL record whose
-    /// text the log holds in the clear.
     #[test]
-    fn an_encode_with_no_key_source_maps_to_no_wal_record() {
+    fn an_encode_with_no_key_source_refuses_wal_mapping() {
         let phase = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 2, 0),
             text: "hello".into(),
             vector: Box::new([0.5_f32; brain_embed::VECTOR_DIM]),
@@ -1932,7 +1958,6 @@ mod tests {
             salience: Salience::new(0.7),
             session_id: SessionId(3),
             created_at_unix_nanos: 1_700_000_000_000,
-            occurred_at_unix_nanos: None,
             arena_slot: 2,
             embedding_model_fp: [0xCC; 16],
             content_hash: None,
@@ -1941,11 +1966,9 @@ mod tests {
             tier: brain_core::TrustTier::Observed,
         };
         let w = write_for(phase.clone());
-        assert!(
-            phase_to_wal_payload(&phase, &w, None).unwrap().is_none(),
-            "with no key source there is nothing to seal under, and a record \
-             carrying the text in the clear is the one outcome this must not \
-             have",
+        assert_eq!(
+            phase_to_wal_payload(&phase, &w, None),
+            Err(WalMapError::EncodeSeal(MemoryPayloadError::NoSpaceKey)),
         );
     }
 

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{
-    EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, Statement, StatementKind,
-    StatementObject, SubjectRef,
+    EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, NodeRef, Polarity, Statement,
+    StatementKind, StatementObject, SubjectRef,
 };
 use brain_core::{MemoryId, MemoryKind, SessionId, StatementId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
@@ -23,10 +23,10 @@ use brain_ops::writer::wal_sink::RecordingWalSink;
 use brain_ops::{EventBus, OpsContext, RealWriterHandle};
 use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::wal::payload::WalPayload;
 use brain_workers::{CausalEdgeKnobs, CausalEdgeWorker, Worker};
 use redb::ReadableTable;
 use smallvec::SmallVec;
-use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
@@ -102,9 +102,7 @@ fn now_unix_nanos() -> u64 {
 }
 
 fn make_id(slot: u64) -> MemoryId {
-    let mut b = [0u8; 16];
-    b[8..16].copy_from_slice(&slot.to_be_bytes());
-    MemoryId::from_be_bytes(b)
+    MemoryId::pack(brain_core::NamespaceId::SYSTEM.raw(), slot, 1)
 }
 
 async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
@@ -113,7 +111,7 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
 
     let id = make_id(slot);
     let phase = Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id,
         text: format!("mem-{slot}"),
         vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -121,7 +119,6 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
         salience: Salience::default(),
         session_id: SessionId(1),
         created_at_unix_nanos: now_unix_nanos(),
-        occurred_at_unix_nanos: None,
         arena_slot: slot,
         embedding_model_fp: [0; 16],
         content_hash: None,
@@ -209,7 +206,7 @@ fn seed_causal_statement(
         SubjectRef::Entity(subject_entity),
         predicate,
         StatementObject::Memory(cause_mem),
-        brain_core::Polarity::Affirmed,
+        Polarity::Affirmed,
         brain_core::TrustTier::Asserted,
         brain_core::WriterChannel::first_party(1),
         confidence,
@@ -281,17 +278,24 @@ fn cycle_writes_caused_link_through_unified_path() {
         // 1. WAL sink has one new Link record (the derived Caused edge
         //    cause_mem → effect_mem). Causal edges are asymmetric — no
         //    mirror.
-        let post_link_count = fix
-            .sink
-            .appended()
+        let appended = fix.sink.appended();
+        let new_links: Vec<_> = appended
             .iter()
             .filter(|r| r.kind == WalRecordKind::Link)
-            .count();
+            .skip(pre_link_count)
+            .collect();
         assert_eq!(
-            post_link_count - pre_link_count,
+            new_links.len(),
             1,
             "expected exactly one new Link WAL record from the worker"
         );
+        let record = new_links[0];
+        let WalPayload::Link(link) = WalPayload::decode(record.kind, &record.payload).unwrap()
+        else {
+            panic!("expected a Link WAL payload");
+        };
+        assert_eq!(link.source, NodeRef::Memory(cause_mem));
+        assert_eq!(link.target, NodeRef::Memory(effect_mem));
 
         // 2. Bus published EdgeAdded(AUTO_DERIVED) for the derived edge.
         let mut saw_auto_derived = false;
@@ -324,9 +328,6 @@ fn cycle_writes_caused_link_through_unified_path() {
             found, 1,
             "Caused is asymmetric — exactly one auto-derived row, got {found}"
         );
-
-        // Drop unused vars (test ergonomics).
-        let _ = (cause_mem, effect_mem, sid, Uuid::nil());
     });
 }
 

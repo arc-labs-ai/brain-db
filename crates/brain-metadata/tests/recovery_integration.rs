@@ -22,9 +22,12 @@
 
 use std::path::PathBuf;
 
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{
     EdgeKind, EdgeOrigin, MemoryId, MemoryKind, RequestId, SessionId, SpaceId, TxnId,
 };
+use brain_metadata::recovery::memory::{seal_encode_payloads, seal_encode_source_context};
 use brain_metadata::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
 use brain_metadata::tables::edge::{zero_disambiguator, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -218,20 +221,24 @@ fn record_scope(byte: u8) -> brain_metadata::RowScope {
 /// destruction of the key every other copy is protected by. These records
 /// name no subject, so both payloads are under the space-level payload key —
 /// cover rather than erasure, and the form a delegated, hosted write leaves.
-fn encode_payload_with(slot: u64, byte: u8, text: &str, vector: &[f32]) -> EncodePayload {
+fn encode_payload_with(
+    slot: u64,
+    byte: u8,
+    text: &str,
+    vector: &[f32],
+    source: Option<&SourceContext>,
+) -> EncodePayload {
     let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
-        Some(&keys as &dyn brain_metadata::SubjectDataKeys),
-        record_scope(byte),
-        mid(slot, 1),
-        None,
-        text,
-        vector,
-    )
-    .expect("the fixture key source holds the space-level payload key");
+    let scope = record_scope(byte);
+    let memory_id = mid(slot, 1);
+    let sealed = seal_encode_payloads(Some(&keys), scope, memory_id, None, text, vector)
+        .expect("the fixture key source holds the space-level payload key");
+    let sealed_source_context =
+        seal_encode_source_context(Some(&keys), scope, memory_id, None, source)
+            .expect("the fixture key source holds the space-level payload key");
     EncodePayload {
-        sealed_speaker: Vec::new(),
-        memory_id: mid(slot, 1),
+        sealed_source_context,
+        memory_id,
         request_id: rid(byte),
         space_id: aid(byte),
         // Derive a distinct, non-system namespace per fixture byte so a
@@ -253,7 +260,6 @@ fn encode_payload_with(slot: u64, byte: u8, text: &str, vector: &[f32]) -> Encod
         // record only for a write that asked to deduplicate, because replay
         // can no longer compute one from a sealed text.
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: T_CREATED,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,
@@ -261,7 +267,7 @@ fn encode_payload_with(slot: u64, byte: u8, text: &str, vector: &[f32]) -> Encod
 }
 
 fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
-    encode_payload_with(slot, byte, &fixture_text(byte), &fixture_vector())
+    encode_payload_with(slot, byte, &fixture_text(byte), &fixture_vector(), None)
 }
 
 /// A memory owned by tenant `owner`, with `byte` still distinguishing the
@@ -274,7 +280,7 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
 /// under nothing. The request id, the request hash and the model fingerprint
 /// are in no binding, so those are the three this overrides.
 fn encode_payload_owned_by(slot: u64, byte: u8, owner: u8) -> EncodePayload {
-    let mut p = encode_payload_with(slot, owner, &fixture_text(byte), &fixture_vector());
+    let mut p = encode_payload_with(slot, owner, &fixture_text(byte), &fixture_vector(), None);
     p.request_id = rid(byte);
     p.request_hash = [byte; 32];
     p.embedding_model_fp = [byte; 16];
@@ -405,17 +411,20 @@ fn scenario_encode_replay_restores_derived_state() {
     const REPLAY_TEXT: &str = "recovered derived state";
 
     let env = Env::new();
-    // The text and the embedding go in at construction, not by assignment:
-    // both are sealed now, so there is no field left to overwrite — the
-    // fixture has to seal the bytes it means. The three fields assigned below
-    // are in no binding, so those can still be set after the fact.
     let expected_vector: Vec<f32> = (0..brain_core::VECTOR_DIM)
         .map(|i| i as f32 * 0.001)
         .collect();
-    let mut payload = encode_payload_with(7, 7, REPLAY_TEXT, &expected_vector);
-    payload.salience_initial = 0.875;
-    payload.kind = MemoryKind::Semantic;
-    payload.occurred_at_unix_nanos = Some(T0 - 7);
+    let said_at = SourceTime::Instant {
+        nanos: i128::from(T0 - 7),
+        precision: TimePrecision::Nanos,
+        zone: None,
+    };
+    let source = SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap();
+    let payload = EncodePayload {
+        salience_initial: 0.875,
+        kind: MemoryKind::Semantic,
+        ..encode_payload_with(7, 7, REPLAY_TEXT, &expected_vector, Some(&source))
+    };
     let id = payload.memory_id;
 
     env.write_wal_records(vec![record(WalPayload::Encode(payload.clone()), T0 + 7)]);
@@ -430,6 +439,12 @@ fn scenario_encode_replay_restores_derived_state() {
         let mem = memories.get(&id.to_be_bytes()).unwrap().unwrap();
         let mem = mem.value();
         assert_eq!(mem.created_at_unix_nanos, T_CREATED);
+        assert_eq!(
+            mem.open_source_context(meta.subject_keys())
+                .unwrap()
+                .as_ref(),
+            Some(&source)
+        );
         let timeline_key = space_timeline_key(
             mem.namespace_id,
             mem.space_id_bytes,
@@ -481,6 +496,7 @@ fn scenario_encode_replay_restores_derived_state() {
         assert_eq!(record.kind, 1);
         assert_eq!(record.salience, payload.salience_initial);
         assert_eq!(record.created_at_unix_nanos, T_CREATED);
+        assert_eq!(record.said_at, Some(said_at));
 
         // The stored ciphertext of the two COPIED classes, straight off their
         // tables with no key in the picture. Captured so the second replay can
@@ -512,6 +528,10 @@ fn scenario_encode_replay_restores_derived_state() {
         let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let mem = memories.get(&id.to_be_bytes()).unwrap().unwrap();
         let mem = mem.value();
+        assert_eq!(
+            mem.sealed_source_context(),
+            payload.sealed_source_context.as_slice()
+        );
         let timeline_key = space_timeline_key(
             mem.namespace_id,
             mem.space_id_bytes,
@@ -1330,6 +1350,8 @@ fn relation_link_payload(
         relation_type_id: relation_type,
         chain_root,
         confidence: 0.88,
+        polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+        modality: brain_core::nodes::assertion::Modality::Actual,
         valid_from_unix_nanos: Some(T0),
         valid_to_unix_nanos: None,
         supersedes,

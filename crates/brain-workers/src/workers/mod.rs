@@ -49,9 +49,9 @@ pub use residency::{
     ResidencySource, ResidencyWorker,
 };
 pub use space_derivation::{
-    plan_space_graph, DerivationMemberOutcome, PlannedSpaceGraph, PortFuture,
-    SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError,
-    SpaceDerivationTarget, SpaceVocabulary, SPACE_TARGETS_PER_CYCLE,
+    DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
+    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,
+    SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
 };
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.

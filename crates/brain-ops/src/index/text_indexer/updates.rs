@@ -123,7 +123,7 @@ impl LexicalChange {
             Phase::UpsertMemory {
                 id,
                 text,
-                speaker,
+                source_context,
                 kind,
                 session_id,
                 created_at_unix_nanos,
@@ -132,7 +132,10 @@ impl LexicalChange {
                 *id,
                 space,
                 text.clone(),
-                speaker.clone(),
+                source_context
+                    .as_ref()
+                    .and_then(|source| source.speaker())
+                    .map(|speaker| speaker.name().to_owned()),
                 *kind,
                 *created_at_unix_nanos,
                 *session_id,

@@ -226,11 +226,10 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         &mut client,
         7,
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: "Priya works with the platform team".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,

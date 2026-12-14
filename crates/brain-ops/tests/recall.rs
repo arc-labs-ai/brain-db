@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{
     EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
     NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId,
@@ -20,6 +22,7 @@ use brain_index::{
     LexicalError, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem,
     RankedItemId,
 };
+use brain_metadata::recovery::memory::seal_encode_source_context;
 use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
 use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
 use brain_metadata::{
@@ -111,6 +114,14 @@ struct Fixture {
     created_at: u64,
 }
 
+fn source_instant(nanos: u64) -> SourceTime {
+    SourceTime::Instant {
+        nanos: i128::from(nanos),
+        precision: TimePrecision::Nanos,
+        zone: None,
+    }
+}
+
 impl Fixture {
     fn new(embedder: Arc<dyn Dispatcher>) -> Self {
         Self::for_spaces(embedder, &["recall"])
@@ -154,10 +165,10 @@ impl Fixture {
     }
 
     async fn seed(&self, text: &str) -> u128 {
-        self.seed_with_event_time(text, None).await
+        self.seed_with_said_at(text, None).await
     }
 
-    async fn seed_with_event_time(&self, text: &str, occurred_at: Option<u64>) -> u128 {
+    async fn seed_with_said_at(&self, text: &str, said_at: Option<SourceTime>) -> u128 {
         let vector = MockDispatcher.embed(text).await.unwrap();
         let id = self.published.seed_record(
             self.space,
@@ -191,12 +202,28 @@ impl Fixture {
                 row.salience_initial,
                 row.text_size,
                 self.created_at,
-            )
-            .with_occurred_at(occurred_at);
-            memories.insert(id.to_be_bytes(), row).unwrap();
+            );
+            memories
+                .insert(id.to_be_bytes(), self.with_said_at(row, said_at))
+                .unwrap();
         }
         txn.commit().unwrap();
         id.raw()
+    }
+
+    fn with_said_at(&self, row: MemoryMetadata, said_at: Option<SourceTime>) -> MemoryMetadata {
+        let source_context = said_at
+            .map(|time| SourceContext::new(Some(time), None, None, None, None, vec![]).unwrap());
+        let sealed = seal_encode_source_context(
+            Some(self.published.read_keys(self.space).as_ref()),
+            RowScope::new(self.published.namespace(), self.space),
+            row.memory_id(),
+            row.subject()
+                .map(|subject| MemorySubject::new(subject).unwrap()),
+            source_context.as_ref(),
+        )
+        .unwrap();
+        row.with_sealed_source_context(sealed)
     }
 
     async fn recall(&self, request: RecallRequest) -> Result<RecallResponseFrame, OpError> {
@@ -354,35 +381,34 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
             "last_accessed mirrors created_at"
         );
         assert!(top.edges.is_none());
-        // A plain ENCODE supplies no event time, so the echoed field is
-        // absent — distinct from `created_at`, which is always stamped.
-        assert_eq!(top.occurred_at_unix_nanos, None);
+        assert_eq!(top.said_at, None);
+        assert_eq!(top.event_time, None);
     })
 }
 
 #[test]
-fn recall_echoes_stored_occurred_at() {
+fn recall_echoes_stored_said_at() {
     run_in_glommio(|| async {
         let fix = build_fixture();
 
-        // A real-world event time well in the past — distinct from the
-        // server's write time so we can prove the two don't get conflated.
-        let event_time: u64 = 1_577_836_800_000_000_000; // 2020-01-01T00:00:00Z
+        let source_nanos = 1_577_836_800_000_000_000;
+        let said_at = source_instant(source_nanos);
 
-        fix.seed_with_event_time("moved to berlin", Some(event_time))
+        fix.seed_with_said_at("moved to berlin", Some(said_at))
             .await;
 
         let frame = fix.recall(recall_req("moved to berlin", 1)).await.unwrap();
         assert_eq!(frame.memories.len(), 1);
         let hit = &frame.memories[0];
         assert_eq!(
-            hit.occurred_at_unix_nanos,
-            Some(event_time),
-            "stored event time must survive the RECALL read"
+            hit.said_at,
+            Some(said_at),
+            "stored source time must survive the RECALL read"
         );
+        assert_eq!(hit.event_time, None);
         assert_ne!(
-            hit.created_at_unix_nanos, event_time,
-            "occurred_at is the client's timeline, not the server write time"
+            hit.created_at_unix_nanos, source_nanos,
+            "recording time is independent of the source timestamp"
         );
     })
 }
@@ -1535,7 +1561,7 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
         let created = corpus.0.created_at;
         {
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            for (id, kind, salience, record_time, event_time) in [
+            for (id, kind, salience, record_time, source_nanos) in [
                 (survivor, MemoryKind::Episodic, 0.9, created - 2, created),
                 (rejected, MemoryKind::Semantic, 0.1, created, created - 3),
             ] {
@@ -1557,8 +1583,10 @@ fn subject_recall_preserves_scope_and_claim_addressing() {
                     salience,
                     original.text_size,
                     record_time,
-                )
-                .with_occurred_at(Some(event_time));
+                );
+                let row = corpus
+                    .0
+                    .with_said_at(row, Some(source_instant(source_nanos)));
                 memories.insert(key, &row).unwrap();
             }
         }

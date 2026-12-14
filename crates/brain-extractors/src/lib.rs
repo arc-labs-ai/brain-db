@@ -1,25 +1,16 @@
 //! # brain-extractors
 //!
-//! Three-tier extractor pipeline for the Brain typed-graph layer. The
-//! tiers are the three `brain_core::ExtractorKind` values — Pattern,
-//! Classifier, Llm — and the worker dispatches them in that order, so
-//! the LLM tier observes the cheap tiers' output.
-//!
-//! Four concrete `Extractor` impls ship. `PatternExtractor`,
-//! `ClassifierExtractor` and `LlmExtractor` are materialised from
-//! `EXTRACTORS_TABLE` rows; `TemporalExtractor` is a native pattern-tier
-//! extractor with no schema row, registered programmatically at shard
-//! spawn and again on every registry rebuild.
+//! Canonical assertion extraction detects typed findings using the active schema
+//! and composes structured candidates from those findings and source context.
+//! Configured regex extractors and triggers belong to the explicit extractor API.
 //!
 //! ## Module map
 //!
 //! - [`framework`] — the `Extractor` trait, registry, output items
 //!   (`EntityMention` / `StatementMention` / `RelationMention`).
-//! - [`pattern`] — Tier 1: regex-driven extraction, plus the native
-//!   temporal-expressions extractor.
-//! - [`classifier`] — Tier 2: native classifier zero-shot NER.
-//! - [`llm`] — Tier 3: Anthropic / OpenAI LLM extraction with schema
-//!   validation, one retry, and an idempotency cache.
+//! - [`pattern`] — regex extraction for explicitly configured extractors.
+//! - [`classifier`] — active-schema span detection.
+//! - [`llm`] — structured assertion composition.
 //! - [`resolver`] — entity-resolution gauntlet (exact, alias, cross-type
 //!   exact, trigram fuzzy, token / nickname coref, embedding HNSW,
 //!   disambiguation, create) used by the extractor worker.
@@ -68,10 +59,10 @@ pub use materialize::{
     build_registry_from_definitions, materialize_classifier_extractor, materialize_llm_extractor,
     materialize_pattern_extractor, MaterializeDeps,
 };
-pub use pattern::{CompiledRegex, PatternExtractor, TemporalExtractor};
+pub use pattern::{CompiledRegex, PatternExtractor};
 pub use resolver::{
-    is_temporal_expression_surface, resolve_or_create, strip_leading_vocative,
-    DisambiguationOutcome, EntityDisambiguator, LlmCandidateView, MatchVerdict, Resolution,
-    ResolutionTier, ResolverError, StagedEntityVectors, DEFAULT_DISAMBIGUATOR_MIN_CONFIDENCE,
+    resolve_or_create, DisambiguationOutcome, EntityDisambiguator, LlmCandidateView, MatchVerdict,
+    Resolution, ResolutionTier, ResolverError, StagedEntityVectors,
+    DEFAULT_DISAMBIGUATOR_MIN_CONFIDENCE,
 };
 pub use supersede_source::StatementHnswSource;

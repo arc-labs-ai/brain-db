@@ -29,8 +29,8 @@
 //! perform a cross-tenant write the API refused.
 //!
 //! A relation keeps its session, evidence index, session index, sidecar row,
-//! and unified edge rows across recovery, and a record that replays twice
-//! settles on one row.
+//! qualifications and unified edge rows across recovery. A record that
+//! replays twice settles on one row.
 //!
 //! Properties arrive sealed under the contributing subject's data key.
 //! Replay copies ciphertext rather than re-sealing: a destroyed key and an
@@ -437,6 +437,8 @@ fn relation_from_payload(
         to_entity,
         properties_blob: Vec::new(),
         confidence: p.confidence,
+        polarity: p.polarity,
+        modality: p.modality,
         evidence: p.evidence.clone(),
         extractor_id: ExtractorId::from(p.extractor_id),
         extracted_at_unix_nanos: p.extracted_at_unix_nanos,
@@ -462,6 +464,7 @@ mod tests {
     use crate::relation::ops::{relation_list_in_session, RelationListFilter};
     use crate::tables::edge::EDGES_TABLE;
     use crate::tables::relation::{RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE};
+    use brain_core::nodes::assertion::{Modality, Polarity};
     use brain_core::{
         canonical_pair, Cardinality, EntityId, MemoryId, NamespaceId, RelationTypeId, SessionId,
         SpaceId,
@@ -519,6 +522,8 @@ mod tests {
             relation_type_id: ty,
             chain_root: relation_id(relation_byte),
             confidence: 0.92,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             valid_from_unix_nanos: Some(TS),
             valid_to_unix_nanos: None,
             supersedes: None,
@@ -922,11 +927,25 @@ mod tests {
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ));
         let ty = seed_prereqs(&db, &[1, 2], false);
-        let asymmetric = sample_relation_link(5, SessionId::from(31), ty);
+        let mut asymmetric = sample_relation_link(5, SessionId::from(31), ty);
+        asymmetric.polarity = Polarity::Denied;
+        asymmetric.modality = Modality::Scheduled;
         db.apply(TS, TS, &WalPayload::RelationLink(asymmetric))
             .unwrap();
         {
             let rtxn = db.read_txn().unwrap();
+            let filter = RelationListFilter::default();
+            for rows in [
+                crate::relation::ops::relation_list_from(&rtxn, scope(), entity_id(1), &filter),
+                crate::relation::ops::relation_list_to(&rtxn, scope(), entity_id(2), &filter),
+            ] {
+                let rows = rows.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].polarity, Polarity::Denied);
+                assert_eq!(rows[0].modality, Modality::Scheduled);
+                assert_eq!(rows[0].from_entity, entity_id(1));
+                assert_eq!(rows[0].to_entity, entity_id(2));
+            }
             assert_eq!(
                 rtxn.open_table(RELATION_BY_EVIDENCE_TABLE)
                     .unwrap()

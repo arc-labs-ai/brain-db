@@ -1,6 +1,7 @@
 # 08.03 The Full Write Path
 
-This file specifies the exact sequence of steps for the most common state-mutating operation: ENCODE. Other operations (FORGET, LINK, etc.) follow analogous patterns.
+This file specifies the durable source write for ENCODE, the exact-space
+owner's subsequent assertion publication and the lifecycle of its projections.
 
 The write path is where the storage layer's pieces — arena, WAL, metadata store, HNSW index — coordinate to deliver atomic, durable, isolated writes.
 
@@ -64,40 +65,16 @@ Arena growth is likewise a recovery-time and capacity concern rather than a step
 
 ## 3. WAL record construction
 
-Brain constructs an ENCODE record:
+The writer validates the request and seals the utterance and optional source
+context under the memory's exact-space and subject scope. `SpaceEncodePayload`
+carries those bytes with the recorded-at audit clock, vector, inline edges,
+request digest and reply. The transaction writer uses the same body for its
+ENCODE member. The body uses the exact-space identity for replay. The WAL
+header carries the low 64 bits of the space ID for scanning.
 
-```rust
-WalRecord {
-    lsn: next_lsn,
-    kind: WalRecordKind::Encode,
-    flags: 0,                            // FLAG_SUBSCRIBE_EVENT is the only bit
-    timestamp_ns: now(),
-    space_id_lo64: space_id.low64(),     // low 64 bits only; full id in the payload
-    payload: EncodePayload {
-        memory_id: reserved_id,
-        request_id: request.request_id,
-        space_id: request.space_id,
-        namespace_id: caller_namespace,
-        session_id: resolved_session_id,
-        kind: request.kind,
-        salience_initial: computed_initial_salience,
-        embedding_model_fp: current_fingerprint,
-        sealed_text: sealed.text,
-        text_len: request.text.len() as u32,
-        sealed_vector: sealed.vector,
-        vector_dims: sealed.vector_dims,
-        edges: inline_edges,
-        request_hash,                    // repopulates the idempotency cache on replay
-        response_payload,                // replayed verbatim on an idempotency hit
-        deduplicate,
-        occurred_at_unix_nanos,
-    },
-}
-```
-
-The footer's `payload_crc32c` is computed by the framing layer at encode time, over the header and payload together. [`02_wal.md`](02_wal.md) §5 under Record Formats explains why the last four payload fields exist.
-
-The full record is serialized into the active segment's append buffer.
+The framing layer computes `payload_crc32c` over the header and entire
+payload before appending the record. See [WAL payloads](02_wal.md) for the
+source and derivation shapes.
 
 ## 4. Group commit and durability
 
@@ -166,6 +143,12 @@ txn.commit()?;
 
 redb handles its own atomicity: the entire transaction either commits or aborts, and every phase plus the idempotency stamp share one write transaction — so a crash between "phases applied" and "idempotency stamped" is impossible.
 
+The source row, its sealed context and the pending derivation work are
+published with the memory. Checked citations address the utterance bytes.
+Speaker, listener, document, attachment captions and locale stay in source
+context. Opening that context requires the memory's exact-space and subject
+checks.
+
 If the commit fails (disk full, device error), **the write fails and the client is told so.** It does not proceed to step 7 in a degraded state. The reserved LSN range is abandoned, which lets a later real commit close the contiguous prefix across it, so recovery skips those records rather than applying an operation the client was told had failed (§10).
 
 The exception is a crash: if the failed commit was the last thing to happen, no later commit closed the prefix, so recovery *does* replay the record — and the apply re-derives the same refusal. See [`04_recovery.md`](04_recovery.md) §5a.
@@ -194,7 +177,41 @@ A new memory's redb row and HNSW point are both in place before the ack. Publica
 
 **The measured first-call visibility guarantee is 47 of 57**, not "immediately visible". A fresh memory is in the semantic lane at ack time, but its lexical entry lands on a Tantivy group commit of roughly a second, and the arrival of that entry shifts RRF fusion — so whether the memory ranks into a recall's result window on the *first* call depends on which lanes have it. State the visibility guarantee as that figure; "visible as soon as the row commits" is true of the row and not of the ranking.
 
-The ack is sent after the redb commit, not after the WAL fsync. The client's success response therefore means all of: the record is fsync'd, the memory row is committed, and the HNSW point is live. Only the derivation stages are left, and the response names them so a client that wants to wait can.
+The ack follows the WAL durability barrier and the redb commit. The record is
+durable, the memory row and its source context are committed, and the HNSW
+point is live. The response identifies background work that may still be
+pending.
+
+### Assertion-set publication and replay
+
+The exact-space owner reserves a checked monotone derivation generation for
+the live memory revision. Detect and compose run off the owner thread against
+one captured active schema. Before appending a prepared set, the owner checks
+the exact scope, source revision, live reservation and active schema
+generation. A repeat of the active committed generation returns the stored
+receipt and publication LSN, even if the retry proposes different output.
+An older generation, expired reservation or superseded source is refused
+before append. Work prepared under a replaced schema must be retried against
+the current schema if the source is still live.
+
+The owner stages the validated assertion and receipt rows with the resolved
+mutations and settlement. It seals the bounded result into the derivation WAL
+and waits for the configured durability barrier. In one owner transaction it
+replaces the active set, withdraws the prior generation's contributions and
+installs statements, events, occurrence links, qualified relations, forward
+and reverse postings, and document rows for the new set. That transaction
+also settles the work or rebuild ticket. A completed empty set withdraws the
+old projections and installs its own generation and receipt. Readers of an
+owner snapshot see one complete set. Lexical and vector publishers consume
+the committed document and queue rows through their existing index paths.
+
+A validation refusal, malformed or oversized body, failed sync or aborted
+owner transaction exposes no partial set or settlement. An interrupted or
+failed attempt leaves the prior complete set available. Recovery of a durable
+publication uses its recorded assertions, receipt and resolved effects under
+the generation guard. It commits them once if they are still applicable.
+It never calls a model or repeats entity binding. Change-feed notifications
+report the committed result after apply.
 
 ## 10. Failure handling per step
 
@@ -206,9 +223,14 @@ The ack is sent after the redb commit, not after the WAL fsync. The client's suc
 | 4. HNSW insertion | OOM | Abandon the write before the transaction opens; the reserved LSN range is abandoned by its `Drop` guard |
 | 5. Metadata commit | redb commit fails | Fail the write; the reserved LSN range is abandoned, so the frontier closes across it on a later commit |
 | 6. Watermark resolve | Cannot fail | (Atomic publish under a short mutex) |
-| 7. Publish / enqueue | Channel full | Best-effort: the stage is dropped and counted; the write still succeeded |
+| 7. Publish / enqueue | Background lane at capacity | The memory write has succeeded. Durable pending derivation work remains available to the owner, and settlement distinguishes deferral from a completed empty result. |
 
-Note that only step 7 happens after the client's ack. A failure at step 4 or 5 is reported to the client as a failure even though the write's WAL records are already durable, and that is consistent: abandoning the reserved range lets a later real commit close the contiguous prefix across it, so recovery skips those records rather than applying an operation the client was told had failed. If the failure was the last thing to happen before a crash, no later commit closed the prefix, so recovery does replay the record — and the apply re-derives the same refusal. See [`04_recovery.md`](04_recovery.md) §5a: the log records attempts, not only outcomes.
+An ENCODE failure at step 4 or 5 can follow a durable WAL append. Abandoning
+its reserved range lets a later committed write close the contiguous prefix
+across it. If a crash occurs before that prefix advances, the recovery path
+can encounter the record again. The owner checks the recorded attempt before
+applying it. See [`04_recovery.md`](04_recovery.md) §5a. Assertion-set replay
+uses the explicit publication and generation rules above.
 
 ## 11. The FORGET write path
 
@@ -223,6 +245,14 @@ Analogous to ENCODE:
 7. For hard mode on a memory that has an arena slot: mark an occupied matching-version slot `TOMBSTONED | HARD_FORGOTTEN` and refresh its metadata CRC.
 
 For soft mode, steps 4–5 are sufficient; the data is preserved until reclamation.
+
+FORGET withdraws the active assertion set, receipts and projection links with
+the memory in the owner transaction. Supersession and source revision changes
+fence in-flight work and withdraw obsolete source contributions through the
+same links. Bounded source-owned reverse keys identify affected postings and
+support for shared occurrences. An authorized restore within the undo grace
+uses the retained set and its scope checks in the same owner mutation.
+Hard erasure removes retained assertion payloads along with the sealed source.
 
 Hard mode promises the plaintext-derived embedding is no longer recoverable from the file. Step 7 runs at the shard boundary rather than inside the apply, because the apply layer holds only the redb transaction while the arena lives on the shard. It is guarded on occupancy and slot version: a memory encoded in the current run has no arena slot to zero (its at-rest homes are redb and the lexical index, purged in step 5), and if a newer memory has reclaimed the slot index, the version mismatch leaves that memory's vector alone.
 

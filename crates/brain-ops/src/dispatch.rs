@@ -1084,11 +1084,10 @@ mod tests {
 
     fn encode_req() -> RequestBody {
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: "hi".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,

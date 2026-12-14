@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use brain_core::{
-    MemoryId, MemoryKind, NamespaceId, Salience, SessionId, SpaceId, TrustTier, VECTOR_DIM,
+    MemoryId, MemoryKind, NamespaceId, PredicateId, Salience, SessionId, SpaceId, TrustTier,
+    VECTOR_DIM,
 };
 
 use super::{LexicalChange, LexicalUpdates};
@@ -25,7 +26,7 @@ fn memory() -> MemoryId {
 
 fn upsert_phase() -> Phase {
     Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id: memory(),
         text: "ticket ACME-1247".into(),
         vector: Box::new([0.0; VECTOR_DIM]),
@@ -35,7 +36,6 @@ fn upsert_phase() -> Phase {
         subject: None,
         tier: TrustTier::Observed,
         created_at_unix_nanos: 4_000_000_000,
-        occurred_at_unix_nanos: None,
         arena_slot: 3,
         embedding_model_fp: [0; 16],
         content_hash: None,
@@ -210,7 +210,7 @@ fn space_statement_document() -> brain_metadata::SpaceStatementDocument {
         space: space(),
         id: brain_core::StatementId::from_bytes([0x11; 16]),
         subject_name: "Alice Johnson".into(),
-        predicate_id: 42,
+        predicate_id: u64::from(PredicateId::from(42).raw()),
         predicate_name: "works_at".into(),
         object_text: "Acme Corporation".into(),
         kind: brain_core::StatementKind::Attribute,

@@ -45,10 +45,9 @@
 //!   budget. It is charged to the memory only when the provider is demonstrably
 //!   reachable; an exhausted memory gets a terminal audit row and leaves the
 //!   extraction queue.
-use brain_metadata::{
-    ExtractionAttempt, ExtractionAttemptStatus, ExtractionCandidateProposal, ExtractionDropReason,
-    ExtractionDropStage, ExtractionOverflow, StatementWriteTransaction, MAX_DERIVATION_CANDIDATES,
-};
+use brain_core::nodes::source_context::SourceContext;
+use brain_extractors::framework::extractor::ExtractionOverflow;
+use brain_metadata::{CandidateRefusal, StatementWriteTransaction, MAX_DERIVATION_CANDIDATES};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -62,18 +61,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::cycle_deadline::CycleDeadline;
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
 use super::space_derivation::{
-    plan_tracked_space_graph, resolve_planned_entities, CandidateProjection,
     DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
-    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
+    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
     SPACE_TARGETS_PER_CYCLE,
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
+use brain_core::nodes::assertion_derivation::{
+    AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
+    DerivationKey, DerivationReceipt, DetectFailure, DetectedSpans, SchemaGenerationId, StageState,
+    MAX_DERIVATION_CANDIDATES as MAX_ASSERTION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
     SessionId, SpaceId,
 };
 use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
+use brain_extractors::classifier::ClassifierDetectionConfig;
+use brain_extractors::framework::assertion_stages::{
+    ComposeInput, ComposePort, ComposeStageLimits, DetectInput, DetectLimits, DetectPort,
+    StageOutput,
+};
 use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
     build_registry_from_definitions,
@@ -83,7 +91,7 @@ use brain_extractors::{
     },
     EntityMention, ExtractedItem, ExtractionContext, ExtractionFailureClass, ExtractionResult,
     ExtractionStatus, Extractor, ExtractorContext, ExtractorRegistry, LlmCacheContext,
-    MaterializeDeps, StatementMention, TemporalExtractor, TriggerDecision, SYSTEM_NAMESPACE,
+    MaterializeDeps, StatementMention, TriggerDecision, SYSTEM_NAMESPACE,
 };
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::audit_write;
@@ -298,10 +306,8 @@ pub struct ExtractorWorker {
     /// The exact-space owner. `None` leaves exact-space extraction queues
     /// undrained; production shards always wire it.
     space_derivation: Option<Rc<dyn SpaceDerivationPort>>,
-    /// Classifier cursors and results for still-queued exact-space memories, bounded like
-    /// `classifier_progress` and kept apart from it because the namespace
-    /// sweep prunes every cursor its own stores do not queue.
-    space_classifier_progress: Mutex<ClassifierProgressState>,
+    space_detector: Option<Rc<dyn DetectPort>>,
+    space_composer: Option<Rc<dyn ComposePort>>,
     /// When each space whose write queue was full may be reached again.
     space_backoff: Mutex<SpaceBackoff>,
     /// The exact-space entity-vector phase. `None` leaves exact-space entity
@@ -503,15 +509,7 @@ impl ClassifierProgressState {
         self.reserved.remove(&scope);
     }
 
-    /// Drops classifier state for one space, whose queue is drained or gone.
-    fn forget_space(&mut self, namespace_id: brain_core::NamespaceId, space_id: SpaceId) {
-        let other = |scope: &ClassifierProgressScope| {
-            scope.namespace_id != namespace_id || scope.space_id != space_id
-        };
-        self.entries.retain(|scope, _| other(scope));
-        self.reserved.retain(other);
-    }
-
+    /// Capture the active classifier cursors for the requested scopes.
     fn snapshot(
         &self,
         scopes: impl Iterator<Item = ClassifierProgressScope>,
@@ -564,10 +562,7 @@ impl Drop for ClassifierProgressPermit<'_> {
 /// on every live rebuild so the request path never has to thread them.
 #[derive(Clone)]
 pub struct RegistryRebuildDeps {
-    /// Classifier model + LLM router + cache. `entity_type_qnames` is
-    /// re-snapshotted from the live schema on each rebuild (a schema
-    /// upload can add entity types), so the value carried here is only
-    /// the startup fallback for that one field.
+    /// Shared classifier and provider resources for materializing definitions.
     pub deps: MaterializeDeps,
 }
 
@@ -596,7 +591,8 @@ impl ExtractorWorker {
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
             space_derivation: None,
-            space_classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
+            space_detector: None,
+            space_composer: None,
             space_backoff: Mutex::new(SpaceBackoff::default()),
             space_entity_index: None,
         }
@@ -612,6 +608,18 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_space_derivation(mut self, port: Rc<dyn SpaceDerivationPort>) -> Self {
         self.space_derivation = Some(port);
+        self
+    }
+
+    /// Supply independently implemented detection and composition for exact-space attempts.
+    #[must_use]
+    pub fn with_space_stages(
+        mut self,
+        detector: Rc<dyn DetectPort>,
+        composer: Rc<dyn ComposePort>,
+    ) -> Self {
+        self.space_detector = Some(detector);
+        self.space_composer = Some(composer);
         self
     }
 
@@ -640,6 +648,13 @@ impl ExtractorWorker {
     /// don't exercise schema-driven extractor changes leave it unset.
     #[must_use]
     pub fn with_registry_rebuild_deps(mut self, deps: MaterializeDeps) -> Self {
+        if self.space_detector.is_none() {
+            self.space_detector = brain_extractors::materialize_classifier_extractor(
+                &deps,
+                ClassifierDetectionConfig::default(),
+            )
+            .map(|detector| Rc::new(detector) as Rc<dyn DetectPort>);
+        }
         self.rebuild_deps = Some(RegistryRebuildDeps { deps });
         self
     }
@@ -921,21 +936,14 @@ async fn do_extractor_cycle_inner(
     }
 
     let now = now_unix_nanos();
-    let classifier_due = [
-        &worker.classifier_progress,
-        &worker.space_classifier_progress,
-    ]
-    .iter()
-    .filter_map(|state| {
-        state
-            .lock()
-            .entries
-            .values()
-            .filter_map(|entry| entry.retry.as_ref().map(|retry| retry.due))
-            .filter(|&due| due > started_unix)
-            .min()
-    })
-    .min();
+    let classifier_due = worker
+        .classifier_progress
+        .lock()
+        .entries
+        .values()
+        .filter_map(|entry| entry.retry.as_ref().map(|retry| retry.due))
+        .filter(|&due| due > started_unix)
+        .min();
     let space_due = worker
         .space_retries
         .lock()
@@ -1043,7 +1051,6 @@ struct SpacePhaseReport {
     /// Memories left queued until their retry is due.
     backing_off: usize,
     statements: u32,
-    dropped_items: u32,
     /// Commit batches sent to the owner.
     batches: usize,
     /// A space's write queue was full; the phase ended early.
@@ -1065,7 +1072,6 @@ impl SpacePhaseReport {
             deferred = self.deferred,
             backing_off = self.backing_off,
             statements = self.statements,
-            dropped_items = self.dropped_items,
             batches = self.batches,
             queue_full = self.queue_full,
             max_retry_after_ms = self.max_retry_after_ms,
@@ -1112,10 +1118,7 @@ struct SpaceDrainFailure {
 
 /// What the pipeline decided for one exact-space memory.
 enum SpaceVerdict {
-    Settle {
-        member: Box<SpaceDerivationMember>,
-        dropped: u32,
-    },
+    Settle(Box<SpaceDerivationMember>),
     /// Stays queued; a later cycle runs it again.
     Deferred,
     /// Stays queued until its transient-failure backoff elapses.
@@ -1228,10 +1231,6 @@ async fn run_space_phase(
                     SpaceDerivationPortError::SpaceGone => {
                         worker.space_retries.lock().forget_target(target);
                         worker.space_backoff.lock().forget(target);
-                        worker
-                            .space_classifier_progress
-                            .lock()
-                            .forget_space(target.namespace(), target.space());
                     }
                     error @ SpaceDerivationPortError::NoCredential(_) => {
                         let delay_ms =
@@ -1355,43 +1354,28 @@ async fn drain_space(
         for id in ids {
             if !found.contains(&id) {
                 retries.remove(target, id);
-                worker
-                    .space_classifier_progress
-                    .lock()
-                    .complete(ClassifierProgressScope::new(
-                        target.namespace(),
-                        target.space(),
-                        id,
-                    ));
             }
         }
-        let classifier_progress = worker.space_classifier_progress.lock();
         for input in tracked_inputs.iter().chain(&inputs) {
             if !seen.insert(input.memory_id()) {
                 continue;
             }
-            let scope =
-                ClassifierProgressScope::new(target.namespace(), target.space(), input.memory_id());
-            if !classifier_progress.is_due(scope, scan_time) {
-                report.backing_off += 1;
-                continue;
+            let id = input.memory_id();
+            if retries.get(target, id).is_some_and(|retry| {
+                retry
+                    .fence()
+                    .is_some_and(|fence| fence != AttemptFence::of(input))
+            }) {
+                retries.remove(target, id);
             }
-            match retries.get(target, input.memory_id()) {
+            match retries.get(target, id) {
                 Some(retry) if retry.due() > scan_time => report.backing_off += 1,
                 Some(_) => tracked.push(input),
                 None => untracked.push(input),
             }
         }
     }
-    if inputs.is_empty() && tracked_inputs.is_empty() {
-        worker
-            .space_classifier_progress
-            .lock()
-            .forget_space(target.namespace(), target.space());
-        return Ok(0);
-    }
     tracked.extend(untracked);
-    let mut vocabulary = None;
     for chunk in tracked.chunks(batch_size) {
         if used == remaining {
             break;
@@ -1407,7 +1391,6 @@ async fn drain_space(
             target,
             members: Vec::new(),
         };
-        let used_before = used;
         {
             let mut retries = worker.space_retries.lock();
             for &input in chunk {
@@ -1419,28 +1402,10 @@ async fn drain_space(
                     .map_err(|error| SpaceDrainFailure { used, error })?;
                 let id = input.memory_id();
                 match retries.admit(target, id) {
-                    Some(SpaceRetry::PendingAbandonment {
-                        reason, attempt, ..
-                    }) => {
-                        let (attempt, overflow) = match attempt.clone() {
-                            Some(tracked) => tracked,
-                            None => (
-                                failed_attempt(input, ExtractionOverflow::None, std::iter::empty())
-                                    .map_err(|error| SpaceDrainFailure { used, error })?,
-                                ExtractionOverflow::None,
-                            ),
-                        };
-                        settles.push((
-                            input,
-                            SpaceDerivationMember::new(
-                                id,
-                                brain_metadata::DerivationSettlement::Abandoned {
-                                    reason: reason.clone(),
-                                },
-                                attempt,
-                                overflow,
-                            ),
-                        ));
+                    Some(SpaceRetry::PendingAbandonment { receipt, .. }) => {
+                        let member = SpaceDerivationMember::failed(input, receipt.clone())
+                            .map_err(|error| SpaceDrainFailure { used, error })?;
+                        settles.push((input, member));
                     }
                     Some(SpaceRetry::Reserved) => {
                         reservations.members.push(id);
@@ -1455,416 +1420,199 @@ async fn drain_space(
                 used += 1;
             }
         }
-        let verdicts = if extract.is_empty() {
-            Vec::new()
-        } else {
-            let vocabulary = match &vocabulary {
-                Some(vocabulary) => vocabulary,
-                None => vocabulary.insert(port.vocabulary(target).await.map_err(|error| {
-                    SpaceDrainFailure {
-                        used: used_before,
-                        error,
-                    }
-                })?),
-            };
-            derive_space_chunk(worker, ctx, target, vocabulary, &extract, deadline, now).await
-        };
+        let verdicts = derive_space_chunk(worker, ctx, target, &extract, deadline, now).await;
         for (input, verdict) in extract.into_iter().zip(verdicts) {
             match verdict {
                 SpaceVerdict::Fault(error) => return Err(SpaceDrainFailure { used, error }),
                 SpaceVerdict::Deferred => report.deferred += 1,
                 SpaceVerdict::BackingOff => report.backing_off += 1,
-                SpaceVerdict::Settle {
-                    mut member,
-                    dropped,
-                } => {
-                    report.dropped_items = report.dropped_items.saturating_add(dropped);
-                    if let Some(graph) = member.graph_mut() {
-                        let subject = input
-                            .require_contributor()
-                            .map_err(|error| SpaceDrainFailure { used, error })?;
-                        let resolved = resolve_planned_entities(port, target, subject, graph).await;
-                        if let Err(error) = resolved {
-                            note_unresolved(target, input.memory_id(), &error);
-                        }
-                    }
-                    settles.push((input, *member));
-                }
+                SpaceVerdict::Settle(member) => settles.push((input, *member)),
             }
         }
-        commit_space_batch(worker, ctx, port, target, settles, now, report)
+        commit_space_batch(worker, ctx, port, target, settles, deadline, now, report)
             .await
             .map_err(|error| SpaceDrainFailure { used, error })?;
     }
     Ok(used)
 }
 
-/// Report a memory whose entities commit without a duplicate-search verdict
-/// and so resolve by name tag.
-fn note_unresolved(
-    target: SpaceDerivationTarget,
-    memory_id: MemoryId,
-    error: &SpaceDerivationPortError,
-) {
-    match error {
-        SpaceDerivationPortError::QueueFull { .. } | SpaceDerivationPortError::SpaceGone => {
-            debug!(
-                target: "brain_workers::extractor",
-                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-                space = %target.space().0,
-                %error,
-                "entity duplicate search skipped; entities resolve by name tag",
-            );
-        }
-        SpaceDerivationPortError::Refused(_)
-        | SpaceDerivationPortError::Unavailable(_)
-        | SpaceDerivationPortError::NoCredential(_)
-        | SpaceDerivationPortError::MissingContributor { .. } => {
-            warn!(
-                target: "brain_workers::extractor",
-                namespace = target.namespace().raw(),
-                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-                space = %target.space().0,
-                %error,
-                "entity duplicate search failed; entities resolve by name tag",
-            );
-        }
-    }
-}
+const MAX_DETECT_GROUP_WINDOWS: usize = 4096;
 
-/// Run the extraction pipeline over one micro-batch of a space's memories
-/// and decide each memory's settlement. The owner is not reached here.
 async fn derive_space_chunk(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     target: SpaceDerivationTarget,
-    vocabulary: &SpaceVocabulary,
     chunk: &[&SpaceDerivationInput],
     deadline: CycleDeadline,
     now: &impl Fn() -> u64,
 ) -> Vec<SpaceVerdict> {
-    let mut verdicts: Vec<SpaceVerdict> = chunk.iter().map(|_| SpaceVerdict::Deferred).collect();
-    let mut admitted = Vec::with_capacity(chunk.len());
-    let mut reserved = Vec::new();
-    {
-        let mut progress = worker.space_classifier_progress.lock();
-        for (index, input) in chunk.iter().enumerate() {
-            let scope =
-                ClassifierProgressScope::new(target.namespace(), target.space(), input.memory_id());
-            if progress.admit_at(scope, now()) {
-                if progress.reserved.contains(&scope) {
-                    reserved.push(scope);
+    let mut verdicts = Vec::with_capacity(chunk.len());
+    let deadline = Instant::now() + deadline.remaining();
+    for input in chunk {
+        if ctx.is_shutdown() || Instant::now() >= deadline {
+            break;
+        }
+        let composer = worker
+            .rebuild_deps
+            .as_ref()
+            .and_then(|deps| deps.deps.composer(input.namespace_name()));
+        let composer = worker
+            .space_composer
+            .as_deref()
+            .or_else(|| composer.as_ref().map(|port| port as &dyn ComposePort));
+        let stage_result = ctx
+            .until_shutdown(derive_space_attempt(
+                input,
+                worker.space_detector.as_deref(),
+                composer,
+                deadline,
+            ))
+            .or(async {
+                sleep(deadline.saturating_duration_since(Instant::now())).await;
+                None
+            })
+            .await;
+        let Some(stage_result) = stage_result else {
+            break;
+        };
+        let verdict = match stage_result {
+            Ok((findings, composed)) => {
+                worker
+                    .last_llm_success_unix_nanos
+                    .store(now_unix_nanos(), Ordering::Relaxed);
+                match SpaceDerivationMember::new(input, findings, composed) {
+                    Ok(member) => SpaceVerdict::Settle(Box::new(member)),
+                    Err(error) => SpaceVerdict::Fault(error),
                 }
-                admitted.push(index);
             }
-        }
+            Err(failure) if failure.is_deferred() => SpaceVerdict::Deferred,
+            Err(failure) => {
+                let mut retries = worker.space_retries.lock();
+                if !failure.is_terminal()
+                    && !retries.charge(
+                        target,
+                        input,
+                        now(),
+                        worker.retry_policy.max_apply_attempts_per_memory,
+                    )
+                {
+                    SpaceVerdict::BackingOff
+                } else {
+                    match failed_attempt(failure)
+                        .and_then(|receipt| retries.plan_abandonment(target, input, receipt, now()))
+                    {
+                        Ok(member) => SpaceVerdict::Settle(Box::new(member)),
+                        Err(error) => SpaceVerdict::Fault(error),
+                    }
+                }
+            }
+        };
+        verdicts.push(verdict);
     }
-    let _progress_permit = ClassifierProgressPermit {
-        state: &worker.space_classifier_progress,
-        reserved,
-    };
-    if admitted.is_empty() {
-        return verdicts;
-    }
-    let live: Vec<&SpaceDerivationInput> = admitted.iter().map(|&index| chunk[index]).collect();
-
-    let text_bytes = live
-        .iter()
-        .map(|input| input.text().len() as u64)
-        .sum::<u64>()
-        .checked_div(live.len() as u64)
-        .unwrap_or(0);
-    let workload = brain_llm::prep::PrepWorkload {
-        memories: live.len(),
-        memory_text_bytes: text_bytes,
-        neighbours_per_memory: 0,
-        neighbour_text_bytes: 0,
-        summary_bytes: 0,
-        predicate_candidates: 0,
-        embedding_dimensions: brain_embed::VECTOR_DIM,
-        namespaces: 1,
-        vocabulary_bytes_per_namespace: VOCABULARY_BYTES_PER_NAMESPACE_ESTIMATE,
-    };
-    let Some(_prep_reservation) = ctx
-        .until_shutdown(brain_llm::admission::reserve_prep(&workload))
-        .await
-    else {
-        return verdicts;
-    };
-
-    let extractors: Vec<Arc<dyn Extractor>> = {
-        let registry = ctx.ops.extractor_registry.read();
-        registry.iter_enabled().cloned().collect()
-    };
-    let mems: Vec<CoreMemory> = live
-        .iter()
-        .map(|input| CoreMemory {
-            speaker: input.speaker().map(str::to_owned),
-            id: input.memory_id(),
-            space: target.space(),
-            session_id: input.session_id(),
-            kind: input.kind(),
-            salience: Salience::default(),
-            text: Some(input.text().to_string()),
-            created_at_unix_ms: input.created_at_unix_nanos() / 1_000_000,
-            last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: input.occurred_at_unix_nanos(),
-        })
-        .collect();
-    let mem_namespaces: Vec<String> = live
-        .iter()
-        .map(|input| input.namespace_name().to_owned())
-        .collect();
-
-    // The vocabulary is the space's own. A space's rows stay in its
-    // generation, so no neighbour context, candidate-predicate recall or
-    // namespace-keyed response cache reads them.
-    let SpacePipelineVocabulary {
-        entity: entity_vocab,
-        kinds: declared_kinds,
-        candidates: candidate_predicates,
-    } = space_vocabulary_inputs(
-        vocabulary,
-        &mems,
-        &mem_namespaces,
-        llm_exts_count(&extractors) > 0,
-    );
-
-    let classifier_budget =
-        ClassifyBudget::new(Instant::now() + deadline.remaining(), ctx.shutdown.clone());
-    let classifier_progress = worker
-        .space_classifier_progress
-        .lock()
-        .snapshot(mems.iter().map(ClassifierProgressScope::for_memory));
-    let Some(mut outcomes) = ctx
-        .until_shutdown(run_pipeline_per_namespace(
-            extractors,
-            &mems,
-            &mem_namespaces,
-            None,
-            &entity_vocab,
-            candidate_predicates.as_ref(),
-            &declared_kinds,
-            None,
-            &classifier_progress,
-            &classifier_budget,
-        ))
-        .await
-    else {
-        return verdicts;
-    };
-
-    let mut spent_micro_usd: u64 = 0;
-    for outcome in &outcomes {
-        spent_micro_usd = spent_micro_usd.saturating_add(outcome.llm_cost_micro_usd);
-        publish_tier_run_metrics(&worker.metrics, outcome);
-    }
-    if outcomes
-        .iter()
-        .any(|outcome| outcome.llm == brain_metadata::tier_status::RAN)
-    {
-        worker
-            .last_llm_success_unix_nanos
-            .store(now_unix_nanos(), Ordering::Relaxed);
-    }
-    if spent_micro_usd > 0 {
-        worker.metrics.add_llm_micro_usd(spent_micro_usd);
-    }
-
-    {
-        let mut progress = worker.space_classifier_progress.lock();
-        for (memory, outcome) in mems.iter().zip(&mut outcomes) {
-            progress.reconcile(ClassifierProgressScope::for_memory(memory), outcome, now());
-        }
-    }
-    let now = now();
-    for ((&index, input), outcome) in admitted.iter().zip(&live).zip(outcomes) {
-        verdicts[index] = space_verdict(worker, target, input, vocabulary, outcome, now);
-    }
+    verdicts.resize_with(chunk.len(), || SpaceVerdict::Deferred);
     verdicts
 }
 
-/// A classifier-deferred memory stays queued. A failed LLM tier abandons the
-/// memory when the failure is permanent or its retry budget is spent, and
-/// otherwise backs the memory off. Every other memory settles with its
-/// planned graph.
-fn space_verdict(
-    worker: &ExtractorWorker,
-    target: SpaceDerivationTarget,
+async fn derive_space_attempt(
     input: &SpaceDerivationInput,
-    vocabulary: &SpaceVocabulary,
-    outcome: PipelineOutcome,
-    now: u64,
-) -> SpaceVerdict {
-    if outcome.classification != ClassifierDisposition::Complete {
-        return SpaceVerdict::Deferred;
-    }
-    let (candidates, overflow) = outcome.derivation_candidates();
-    if outcome.provider.failed || outcome.llm == tier_status::FAILED {
-        let mut retries = worker.space_retries.lock();
-        let id = input.memory_id();
-        if outcome.llm_failure_class != ExtractionFailureClass::Permanent
-            && !retries.charge(
-                target,
-                id,
-                now,
-                worker.retry_policy.max_apply_attempts_per_memory,
-            )
-        {
-            return SpaceVerdict::BackingOff;
-        }
-        let reason = outcome
-            .failure_reason
-            .clone()
-            .unwrap_or_else(|| "the LLM extraction tier failed".to_owned());
-        let attempt = match failed_attempt(input, overflow, candidates) {
-            Ok(attempt) => attempt,
-            Err(error) => return SpaceVerdict::Fault(error),
-        };
-        worker
-            .space_classifier_progress
-            .lock()
-            .complete(ClassifierProgressScope::new(
-                target.namespace(),
-                target.space(),
-                id,
-            ));
-        return SpaceVerdict::Settle {
-            dropped: attempt.candidates().len() as u32,
-            member: Box::new(retries.plan_abandonment(
-                target,
-                id,
-                reason,
-                (attempt, overflow),
-                now,
-            )),
-        };
-    }
-    let status = match (candidates.len(), overflow, outcome.llm) {
-        (0, ExtractionOverflow::None, tier_status::RAN) => ExtractionAttemptStatus::NoModelOutput,
-        (0, ExtractionOverflow::None, _) => ExtractionAttemptStatus::ProviderAbsent,
-        _ => ExtractionAttemptStatus::Complete,
+    detector: Option<&dyn DetectPort>,
+    composer: Option<&dyn ComposePort>,
+    deadline: Instant,
+) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
+    let attempt = input.attempt().expect("derivation input is active");
+    let schema = attempt.schema();
+    let detector = detector.ok_or(SpaceStageFailure::Detect(DetectFailure::Provider))?;
+    let findings = detector
+        .detect(DetectInput {
+            memory_id: input.memory_id(),
+            text: input.text(),
+            schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: MAX_DETECT_GROUP_WINDOWS,
+                max_findings: MAX_DETECTED_SPANS,
+            },
+        })
+        .await
+        .map_err(SpaceStageFailure::Detect)?;
+    let composed = match ComposeInput::new(
+        input.text(),
+        attempt.source_context(),
+        &findings,
+        schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: brain_protocol::MAX_PAYLOAD_BYTES,
+            candidates: ComposeLimits {
+                max_candidates: MAX_ASSERTION_CANDIDATES,
+                max_roles: MAX_SLOT_DOWNGRADES,
+            },
+        },
+    ) {
+        Ok(compose_input) if Instant::now() < deadline => match composer {
+            Some(composer) => composer.compose(compose_input).await,
+            None => Err(ComposeFailure::Provider),
+        },
+        Ok(_) => Err(ComposeFailure::Deadline),
+        Err(failure) => Err(failure),
     };
-    let planned = match plan_tracked_space_graph(input, candidates, vocabulary, status, overflow) {
-        Ok(planned) => planned,
-        Err(error) => return SpaceVerdict::Fault(error),
-    };
-    let dropped = planned.dropped();
-    let (graph, attempt, overflow) = planned.into_parts();
-    SpaceVerdict::Settle {
-        dropped,
-        member: Box::new(SpaceDerivationMember::new(
-            input.memory_id(),
-            brain_metadata::DerivationSettlement::Graph(graph),
-            attempt,
-            overflow,
-        )),
+    match composed {
+        Ok(composed) => Ok((findings, composed)),
+        Err(failure) => Err(SpaceStageFailure::Compose(findings.into_value(), failure)),
     }
 }
 
-fn failed_attempt<'a>(
-    input: &SpaceDerivationInput,
-    overflow: ExtractionOverflow,
-    candidates: impl Iterator<Item = (u32, CandidateProjection<'a>)>,
-) -> Result<ExtractionAttempt, SpaceDerivationPortError> {
-    let mut dispositions = Vec::new();
-    for (position, result) in candidates {
-        let (stage, reason) = match result {
-            Ok(_) => (ExtractionDropStage::Apply, ExtractionDropReason::Refused),
-            Err(drop) => drop,
-        };
-        dispositions.push((
-            input.provider_candidate_key(position),
-            ExtractionCandidateProposal::Dropped { stage, reason },
-        ));
+enum SpaceStageFailure {
+    Detect(DetectFailure),
+    Compose(DetectedSpans, ComposeFailure),
+}
+
+impl SpaceStageFailure {
+    fn is_deferred(&self) -> bool {
+        matches!(
+            self,
+            Self::Detect(DetectFailure::Deferred | DetectFailure::Deadline)
+                | Self::Compose(_, ComposeFailure::Deferred | ComposeFailure::Deadline)
+        )
     }
-    ExtractionAttempt::new(
-        input.provider_candidate_key(0).revision(),
-        ExtractionAttemptStatus::Failed,
-        overflow,
-        dispositions,
-    )
-    .map_err(|error| SpaceDerivationPortError::Refused(error.to_string()))
+
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Detect(DetectFailure::LimitExceeded)
+                | Self::Compose(_, ComposeFailure::LimitExceeded)
+        )
+    }
+}
+
+fn failed_attempt(
+    failure: SpaceStageFailure,
+) -> Result<DerivationReceipt, SpaceDerivationPortError> {
+    let (detect, compose) = match failure {
+        SpaceStageFailure::Detect(reason) => (StageState::Failed(reason), StageState::NotRun),
+        SpaceStageFailure::Compose(findings, reason) => (
+            StageState::Completed(findings.into_findings()),
+            StageState::Failed(reason),
+        ),
+    };
+    DerivationReceipt::new(detect, compose, StageState::NotRun).map_err(receipt_refusal)
 }
 
 fn rolled_back_attempt(
-    attempt: &ExtractionAttempt,
-    overflow: ExtractionOverflow,
-) -> Result<ExtractionAttempt, SpaceDerivationPortError> {
-    let dispositions = attempt
-        .candidates()
-        .iter()
-        .map(|&(key, proposal)| {
-            let proposal = match proposal {
-                ExtractionCandidateProposal::Apply(_) => ExtractionCandidateProposal::Dropped {
-                    stage: ExtractionDropStage::Apply,
-                    reason: ExtractionDropReason::Refused,
-                },
-                drop => drop,
-            };
-            (key, proposal)
-        })
-        .collect();
-    ExtractionAttempt::new(
-        attempt.revision(),
-        ExtractionAttemptStatus::Failed,
-        overflow,
-        dispositions,
+    findings: &DetectedSpans,
+    composed: &ComposedAssertions,
+) -> Result<DerivationReceipt, SpaceDerivationPortError> {
+    let outcomes = composed.receipt_rows(findings).map_err(receipt_refusal)?;
+    DerivationReceipt::new(
+        StageState::Completed(findings.clone().into_findings()),
+        StageState::Completed(outcomes),
+        StageState::Failed(AdmitFailure::OwnerRefused),
     )
-    .map_err(|error| SpaceDerivationPortError::Refused(error.to_string()))
+    .map_err(receipt_refusal)
 }
 
-/// The pipeline's per-namespace inputs for one space's memories, all of one
-/// namespace.
-struct SpacePipelineVocabulary {
-    /// The namespace's entity-type labels and their prompt block.
-    entity: HashMap<String, NamespaceEntityVocab>,
-    /// The namespace's kind taxonomy block.
-    kinds: HashMap<String, String>,
-    /// Each memory's declared-vocabulary block, when an LLM tier runs and the
-    /// space declares a schema.
-    candidates: Option<HashMap<MemoryId, String>>,
-}
-
-fn space_vocabulary_inputs(
-    vocabulary: &SpaceVocabulary,
-    mems: &[CoreMemory],
-    mem_namespaces: &[String],
-    llm_tiers: bool,
-) -> SpacePipelineVocabulary {
-    let labels = vocabulary.entity_labels().to_vec();
-    let entity = NamespaceEntityVocab {
-        block: brain_metadata::render_entity_type_labels_block(&labels),
-        labels,
-    };
-    let mut entity_vocab = HashMap::new();
-    let mut kinds = HashMap::new();
-    let mut blocks = HashMap::new();
-    let declared = if llm_tiers {
-        vocabulary.declared_block()
-    } else {
-        String::new()
-    };
-    for namespace in mem_namespaces {
-        if entity_vocab.contains_key(namespace) {
-            continue;
-        }
-        entity_vocab.insert(namespace.clone(), entity.clone());
-        kinds.insert(namespace.clone(), vocabulary.kinds_block().to_owned());
-        if !declared.is_empty() {
-            blocks.insert(namespace.clone(), declared.clone());
-        }
-    }
-    let candidates = (!blocks.is_empty()).then(|| {
-        let mut map = HashMap::new();
-        merge_declared_vocab_blocks(&mut map, mems, mem_namespaces, &blocks);
-        map
-    });
-    SpacePipelineVocabulary {
-        entity: entity_vocab,
-        kinds,
-        candidates,
-    }
+fn receipt_refusal(error: DerivationError) -> SpaceDerivationPortError {
+    SpaceDerivationPortError::Refused(error.to_string())
 }
 
 /// A memory the pipeline settled, waiting for its commit.
@@ -1886,6 +1634,10 @@ async fn commit_stale_batch(
             DerivationMemberOutcome::Committed(committed) => {
                 settle_committed(worker, ctx, target, id, None, committed, report).await;
             }
+            DerivationMemberOutcome::Stale => {
+                worker.space_retries.lock().remove(target, id);
+                report.deferred += 1;
+            }
             DerivationMemberOutcome::Refused(reason) => {
                 report.deferred += 1;
                 warn!(
@@ -1901,141 +1653,160 @@ async fn commit_stale_batch(
     Ok(())
 }
 
-/// Commit up to [`MAX_DERIVATIONS_PER_RECORD`] settlements of
-/// one space as one batch.
-///
-/// - A refused graph is replaced by an abandonment carrying the refusal, and
-///   the abandonments go to the owner as a follow-up batch.
-/// - A refused abandonment stays pending and backs off.
-/// - Members the owner left unanswered stay queued for a later cycle.
-/// - Top-level refusal and unavailability spend each member's retry budget
-///   and return the error to the phase.
+/// The owner answers a prefix of a batch. Stale and unanswered attempts stay queued.
+#[allow(clippy::too_many_arguments)]
 async fn commit_space_batch(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
-    members: Vec<SpaceSettle<'_>>,
+    mut round: Vec<SpaceSettle<'_>>,
+    deadline: CycleDeadline,
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
 ) -> Result<(), SpaceDerivationPortError> {
-    let mut round = members;
     while !round.is_empty() {
-        let mut inputs = Vec::with_capacity(round.len());
-        let mut abandoning = Vec::with_capacity(round.len());
-        let mut settlements = Vec::with_capacity(round.len());
-        let mut attempts = Vec::with_capacity(round.len());
+        if ctx.is_shutdown() || deadline.expired() {
+            report.deferred += round.len();
+            break;
+        }
+        let mut pending = Vec::with_capacity(round.len());
+        let mut members = Vec::with_capacity(round.len());
         for (input, member) in round {
-            abandoning.push(match member.settlement() {
-                brain_metadata::DerivationSettlement::Abandoned { reason } => Some(reason.clone()),
-                brain_metadata::DerivationSettlement::Graph(_) => None,
-            });
-            attempts.push((member.attempt().clone(), member.overflow()));
-            settlements.push(member.into_parts());
-            inputs.push(input);
+            let receipt = match member.stages() {
+                SpaceDerivationStages::Completed { findings, composed } => {
+                    CommitReceipt::Rollback(rolled_back_attempt(findings, composed)?)
+                }
+                SpaceDerivationStages::Failed(receipt) => {
+                    CommitReceipt::Failed(failed_attempt_reason(receipt))
+                }
+            };
+            pending.push((input, receipt));
+            members.push(member);
         }
         report.batches += 1;
-        let mut next = Vec::new();
-        let outcomes = match port.commit_batch(target, settlements).await {
+        let outcomes = match port.commit_batch(target, members).await {
             Ok(outcomes) => outcomes,
             Err(error) => {
                 if matches!(
                     error,
                     SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_)
                 ) {
-                    let mut failures = worker.space_retries.lock();
+                    let mut retries = worker.space_retries.lock();
                     let now = now();
-                    let reason = abandonment_reason(error.to_string());
-                    for ((input, abandonment), (attempt, overflow)) in
-                        inputs.iter().zip(&abandoning).zip(&attempts)
-                    {
-                        let id = input.memory_id();
-                        if let Some(reason) = abandonment {
-                            failures
-                                .member_mut(target, id)
-                                .defer_abandonment(reason, now);
-                        } else if failures.charge(
-                            target,
-                            id,
-                            now,
-                            worker.retry_policy.max_apply_attempts_per_memory,
-                        ) {
-                            let attempt = rolled_back_attempt(attempt, *overflow)?;
-                            let member = failures.member_mut(target, id);
-                            member.defer_abandonment(&reason, now);
-                            member.remember_attempt((attempt, *overflow));
+                    for (input, receipt) in pending {
+                        match receipt {
+                            CommitReceipt::Failed(_) => retries
+                                .member_mut(target, input.memory_id())
+                                .defer_abandonment(now),
+                            CommitReceipt::Rollback(receipt) => {
+                                if retries.charge(
+                                    target,
+                                    input,
+                                    now,
+                                    worker.retry_policy.max_apply_attempts_per_memory,
+                                ) {
+                                    retries.plan_abandonment(target, input, receipt, now)?;
+                                    retries
+                                        .member_mut(target, input.memory_id())
+                                        .defer_abandonment(now);
+                                }
+                            }
                         }
                     }
                 }
                 return Err(error);
             }
         };
-        let answered = outcomes.len().min(inputs.len());
-        for (((input, abandoning), attempt), outcome) in
-            inputs.iter().zip(abandoning).zip(attempts).zip(outcomes)
-        {
+        report.deferred += pending.len().saturating_sub(outcomes.len());
+        round = Vec::new();
+        for ((input, receipt), outcome) in pending.into_iter().zip(outcomes) {
+            let id = input.memory_id();
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
                     settle_committed(
                         worker,
                         ctx,
                         target,
-                        input.memory_id(),
-                        abandoning,
+                        id,
+                        receipt.failed_reason(),
                         committed,
                         report,
                     )
                     .await;
                 }
+                DerivationMemberOutcome::Stale => {
+                    worker.space_retries.lock().remove(target, id);
+                    report.deferred += 1;
+                }
                 DerivationMemberOutcome::Refused(reason) => {
-                    let failure = SpaceDerivationPortError::Refused(reason);
-                    if let Some(settlement) = commit_failed(
-                        worker,
-                        target,
-                        input.memory_id(),
-                        (abandoning.as_deref(), attempt),
-                        &failure,
-                        now(),
-                        report,
-                    )? {
-                        next.push((*input, settlement));
+                    warn!(
+                        target: "brain_workers::extractor",
+                        memory_id = %format_args!("{:032x}", u128::from(id)),
+                        space = %target.space().0,
+                        %reason,
+                        "exact-space derivation commit refused",
+                    );
+                    let now = now();
+                    let mut retries = worker.space_retries.lock();
+                    match receipt {
+                        CommitReceipt::Failed(_) => {
+                            retries.member_mut(target, id).defer_abandonment(now);
+                            report.backing_off += 1;
+                        }
+                        CommitReceipt::Rollback(receipt) => {
+                            let failed = retries.plan_abandonment(target, input, receipt, now)?;
+                            round.push((input, failed));
+                        }
                     }
                 }
             }
         }
-        report.deferred += inputs.len() - answered;
-        round = next;
     }
     Ok(())
 }
 
-/// Record one committed memory: its retry and classifier state are cleared,
-/// and its extraction outcome is announced.
+enum CommitReceipt {
+    Rollback(DerivationReceipt),
+    Failed(&'static str),
+}
+
+impl CommitReceipt {
+    fn failed_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Rollback(_) => None,
+            Self::Failed(reason) => Some(reason),
+        }
+    }
+}
+
+fn failed_attempt_reason(receipt: &DerivationReceipt) -> &'static str {
+    if matches!(receipt.detect(), StageState::Failed(_)) {
+        "assertion detection failed"
+    } else if matches!(receipt.compose(), StageState::Failed(_)) {
+        "assertion composition failed"
+    } else {
+        "assertion admission failed"
+    }
+}
+
 async fn settle_committed(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     target: SpaceDerivationTarget,
     memory_id: MemoryId,
-    abandoning: Option<String>,
+    abandoning: Option<&str>,
     committed: SpaceDerivationCommitted,
     report: &mut SpacePhaseReport,
 ) {
     worker.space_retries.lock().remove(target, memory_id);
-    worker
-        .space_classifier_progress
-        .lock()
-        .complete(ClassifierProgressScope::new(
-            target.namespace(),
-            target.space(),
-            memory_id,
-        ));
     let counts = committed.counts();
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
     let (status, reason) = match abandoning {
         Some(reason) => {
             report.abandoned += 1;
-            (StageAuditStatus::Failed, reason)
+            (StageAuditStatus::Failed, reason.to_owned())
         }
         None => (StageAuditStatus::Succeeded, String::new()),
     };
@@ -2047,60 +1818,6 @@ async fn settle_committed(
         ..ExtractorItemCounts::zero()
     };
     publish_extracted_graph(ctx, memory_id, target.space(), counts, status, reason).await;
-}
-
-/// A refused graph is replaced by an abandonment in the next commit round.
-/// A refused abandonment retains its original reason and backs off.
-fn commit_failed(
-    worker: &ExtractorWorker,
-    target: SpaceDerivationTarget,
-    memory_id: MemoryId,
-    (abandoning, (attempt, overflow)): (Option<&str>, (ExtractionAttempt, ExtractionOverflow)),
-    failure: &SpaceDerivationPortError,
-    now: u64,
-    report: &mut SpacePhaseReport,
-) -> Result<Option<SpaceDerivationMember>, SpaceDerivationPortError> {
-    warn!(
-        target: "brain_workers::extractor",
-        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-        space = %target.space().0,
-        error = %failure,
-        abandoning = abandoning.is_none(),
-        "exact-space derivation commit failed",
-    );
-    let mut retries = worker.space_retries.lock();
-    if let Some(reason) = abandoning {
-        retries
-            .member_mut(target, memory_id)
-            .defer_abandonment(reason, now);
-        report.backing_off += 1;
-        Ok(None)
-    } else {
-        let attempt = rolled_back_attempt(&attempt, overflow)?;
-        Ok(Some(retries.plan_abandonment(
-            target,
-            memory_id,
-            failure.to_string(),
-            (attempt, overflow),
-            now,
-        )))
-    }
-}
-
-fn abandonment_reason(reason: String) -> String {
-    let mut reason = if reason.trim().is_empty() {
-        "extraction abandoned".to_owned()
-    } else {
-        reason
-    };
-    if reason.len() > brain_metadata::MAX_DERIVED_TEXT_BYTES {
-        let mut end = brain_metadata::MAX_DERIVED_TEXT_BYTES;
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
-        reason.truncate(end);
-    }
-    reason
 }
 
 /// Run one micro-batch end to end: resolve each queued id to its text, put the
@@ -2344,7 +2061,7 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
     // Read the current definitions + a fresh entity-type snapshot in one
     // read txn so a classifier declared alongside new entity types
     // materialises active rather than degraded.
-    let (defs, entity_types) = {
+    let defs = {
         let rtxn = match ctx.ops.executor.stores.shared().read_txn() {
             Ok(r) => r,
             Err(e) => {
@@ -2367,13 +2084,10 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
                 return;
             }
         };
-        let entity_types = brain_metadata::entity_type_label_qnames(&rtxn).unwrap_or_default();
-        (defs, entity_types)
+        defs
     };
 
-    let mut deps = rebuild.deps.clone();
-    deps.entity_type_qnames = Arc::new(entity_types);
-    let (mut reg, errors) = build_registry_from_definitions(&defs, &deps);
+    let (reg, errors) = build_registry_from_definitions(&defs, &rebuild.deps);
     if !errors.is_empty() {
         // A genuinely-broken definition (bad JSON blob, unknown kind).
         // Operator LLM misconfigurations register as degraded extractors,
@@ -2394,11 +2108,6 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
         ctx.ops.extractors_dirty.store(false, Ordering::Release);
         return;
     }
-
-    // Re-register the native built-in temporal-expressions extractor: it's
-    // wired programmatically at shard spawn (not materialisable from a
-    // schema row), so a fresh registry would otherwise lose it.
-    reg.register(Arc::new(TemporalExtractor::new()));
 
     let new_count = reg.iter_enabled().count();
     *ctx.ops.extractor_registry.write() = reg;
@@ -2726,15 +2435,34 @@ struct SpaceRetries {
     scan_after: HashMap<SpaceDerivationTarget, MemoryId>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct AttemptFence {
+    key: DerivationKey,
+    source_revision: u64,
+    schema: SchemaGenerationId,
+}
+
+impl AttemptFence {
+    fn of(input: &SpaceDerivationInput) -> Self {
+        let attempt = input.attempt().expect("derivation input is active");
+        Self {
+            key: attempt.key(),
+            source_revision: attempt.source_revision(),
+            schema: attempt.schema_generation_id(),
+        }
+    }
+}
+
 enum SpaceRetry {
     Reserved,
     Ladder {
+        fence: AttemptFence,
         attempts: u32,
         due: u64,
     },
     PendingAbandonment {
-        reason: String,
-        attempt: Option<(ExtractionAttempt, ExtractionOverflow)>,
+        fence: AttemptFence,
+        receipt: DerivationReceipt,
         attempts: u32,
         due: u64,
     },
@@ -2748,27 +2476,16 @@ impl SpaceRetry {
         }
     }
 
-    fn abandon(&mut self, reason: &str, now: u64) {
-        if !matches!(self, Self::PendingAbandonment { .. }) {
-            *self = Self::PendingAbandonment {
-                reason: reason.to_owned(),
-                attempt: None,
-                attempts: 0,
-                due: now,
-            };
+    fn fence(&self) -> Option<AttemptFence> {
+        match self {
+            Self::Reserved => None,
+            Self::Ladder { fence, .. } | Self::PendingAbandonment { fence, .. } => Some(*fence),
         }
     }
 
-    fn remember_attempt(&mut self, value: (ExtractionAttempt, ExtractionOverflow)) {
-        if let Self::PendingAbandonment { attempt, .. } = self {
-            *attempt = Some(value);
-        }
-    }
-
-    fn defer_abandonment(&mut self, reason: &str, now: u64) {
-        self.abandon(reason, now);
+    fn defer_abandonment(&mut self, now: u64) {
         let Self::PendingAbandonment { attempts, due, .. } = self else {
-            unreachable!("abandon registers the terminal stage");
+            unreachable!("only a failed attempt can defer abandonment");
         };
         *attempts = attempts.saturating_add(1);
         *due = now.saturating_add(apply_retry_backoff_nanos(*attempts));
@@ -2837,31 +2554,35 @@ impl SpaceRetries {
     fn plan_abandonment(
         &mut self,
         target: SpaceDerivationTarget,
-        id: MemoryId,
-        reason: String,
-        (attempt, overflow): (ExtractionAttempt, ExtractionOverflow),
+        input: &SpaceDerivationInput,
+        receipt: DerivationReceipt,
         now: u64,
-    ) -> SpaceDerivationMember {
-        let reason = abandonment_reason(reason);
-        let member = self.member_mut(target, id);
-        member.abandon(&reason, now);
-        member.remember_attempt((attempt.clone(), overflow));
-        SpaceDerivationMember::new(
-            id,
-            brain_metadata::DerivationSettlement::Abandoned { reason },
-            attempt,
-            overflow,
-        )
+    ) -> Result<SpaceDerivationMember, SpaceDerivationPortError> {
+        let member = SpaceDerivationMember::failed(input, receipt.clone())?;
+        *self.member_mut(target, input.memory_id()) = SpaceRetry::PendingAbandonment {
+            fence: AttemptFence::of(input),
+            receipt,
+            attempts: 0,
+            due: now,
+        };
+        Ok(member)
     }
 
-    fn charge(&mut self, target: SpaceDerivationTarget, id: MemoryId, now: u64, max: u32) -> bool {
-        let member = self.member_mut(target, id);
+    fn charge(
+        &mut self,
+        target: SpaceDerivationTarget,
+        input: &SpaceDerivationInput,
+        now: u64,
+        max: u32,
+    ) -> bool {
+        let member = self.member_mut(target, input.memory_id());
         let attempts = match member {
             SpaceRetry::Reserved => 1,
             SpaceRetry::Ladder { attempts, .. } => attempts.saturating_add(1),
             SpaceRetry::PendingAbandonment { .. } => unreachable!("terminal members only abandon"),
         };
         *member = SpaceRetry::Ladder {
+            fence: AttemptFence::of(input),
             attempts,
             due: now.saturating_add(apply_retry_backoff_nanos(attempts)),
         };
@@ -3051,7 +2772,7 @@ fn clear_apply_failure(state: &mut HashMap<MemoryId, ApplyFailureState>, memory_
 /// anonymous defaults — never a drop.
 struct RowFacts {
     created_ns: u64,
-    occurred: Option<u64>,
+    source: Option<SourceContext>,
     namespace_id: u32,
     space: SpaceId,
     /// Context retrieval reads under the extracted row's namespace and space.
@@ -3120,7 +2841,7 @@ fn load_row_facts_in_store(
                         *mid,
                         RowFacts {
                             created_ns: row.created_at_unix_nanos,
-                            occurred: row.occurred_at_unix_nanos,
+                            source: row.open_source_context(store.subject_keys()).ok().flatten(),
                             namespace_id: row.namespace_id,
                             space: row.space_id(),
                             scope: brain_metadata::RowScope::from_bytes(
@@ -3154,12 +2875,20 @@ fn build_extraction_core_memories(
 ) -> Vec<CoreMemory> {
     live.iter()
         .map(|(_, mid, text)| {
-            let (created_ns, occurred, space, session_id, kind) = row_facts
+            let (created_ns, source_context, space, session_id, kind) = row_facts
                 .get(mid)
-                .map(|f| (f.created_ns, f.occurred, f.space, f.session_id, f.kind))
+                .map(|f| {
+                    (
+                        f.created_ns,
+                        f.source.clone(),
+                        f.space,
+                        f.session_id,
+                        f.kind,
+                    )
+                })
                 .unwrap_or((0, None, SpaceId::NIL, SessionId(0), MemoryKind::Episodic));
             CoreMemory {
-                speaker: None,
+                source_context,
                 id: *mid,
                 space,
                 session_id,
@@ -3168,7 +2897,6 @@ fn build_extraction_core_memories(
                 text: Some(text.to_string()),
                 created_at_unix_ms: created_ns / 1_000_000,
                 last_accessed_at_unix_ms: 0,
-                occurred_at_unix_nanos: occurred,
             }
         })
         .collect()
@@ -3960,52 +3688,13 @@ struct PipelineOutcome {
     llm_cost_micro_usd: u64,
 }
 
-enum ProviderCandidate {
-    Item(usize),
-    ParsedBeforeFailure,
-    Dropped(ExtractionDropReason),
-}
-
 #[derive(Default)]
 struct ProviderIntake {
-    candidates: Vec<(u32, ProviderCandidate)>,
+    candidates: usize,
     start: Option<usize>,
     next: u32,
     failed: bool,
     overflow: Option<ExtractionOverflow>,
-}
-
-impl PipelineOutcome {
-    fn derivation_candidates(
-        &self,
-    ) -> (
-        std::vec::IntoIter<(u32, CandidateProjection<'_>)>,
-        ExtractionOverflow,
-    ) {
-        let local = self.provider.start.unwrap_or(self.items.len());
-        let offers = self.items[..local]
-            .iter()
-            .enumerate()
-            .map(|(position, item)| (position as u32, Ok(item)))
-            .chain(self.provider.candidates.iter().map(|(position, result)| {
-                let result = match *result {
-                    ProviderCandidate::Item(index) => Ok(&self.items[index]),
-                    ProviderCandidate::ParsedBeforeFailure => {
-                        Err((ExtractionDropStage::Apply, ExtractionDropReason::Refused))
-                    }
-                    ProviderCandidate::Dropped(reason) => Err((ExtractionDropStage::Parse, reason)),
-                };
-                (*position, result)
-            }));
-        let candidates = offers.take(MAX_DERIVATION_CANDIDATES).collect::<Vec<_>>();
-        let skipped =
-            (local + self.provider.candidates.len()).saturating_sub(candidates.len()) as u64;
-        let overflow = add_overflow(
-            self.provider.overflow.unwrap_or(ExtractionOverflow::None),
-            skipped,
-        );
-        (candidates.into_iter(), overflow)
-    }
 }
 
 fn add_overflow(overflow: ExtractionOverflow, count: u64) -> ExtractionOverflow {
@@ -4022,7 +3711,7 @@ fn add_overflow(overflow: ExtractionOverflow, count: u64) -> ExtractionOverflow 
 fn fold_provider_result(
     slot: &mut PipelineOutcome,
     mut result: ExtractionResult,
-    candidates: impl IntoIterator<Item = (u32, Result<ExtractedItem, ExtractionDropReason>)>,
+    candidates: impl IntoIterator<Item = (u32, Result<ExtractedItem, CandidateRefusal>)>,
     overflow: ExtractionOverflow,
     memory: MemoryId,
     extractor: u32,
@@ -4045,26 +3734,22 @@ fn fold_provider_result(
     for (position, candidate) in candidates {
         let Some(position) = base
             .checked_add(position)
-            .filter(|&position| position <= SpaceDerivationInput::MAX_PROVIDER_POSITION)
+            .filter(|&position| position < u32::MAX)
         else {
             skipped += 1;
             continue;
         };
         provider.next = provider.next.max(position + 1);
-        if provider.candidates.len() >= MAX_DERIVATION_CANDIDATES {
+        if provider.candidates >= MAX_DERIVATION_CANDIDATES {
             skipped += 1;
             continue;
         }
-        let candidate = match candidate {
-            Ok(_) if failed => ProviderCandidate::ParsedBeforeFailure,
-            Ok(item) => {
-                let index = slot.items.len() + result.items.len();
+        if let Ok(item) = candidate {
+            if !failed {
                 result.items.push(item);
-                ProviderCandidate::Item(index)
             }
-            Err(reason) => ProviderCandidate::Dropped(reason),
-        };
-        provider.candidates.push((position, candidate));
+        }
+        provider.candidates += 1;
     }
     let prior = provider.overflow.unwrap_or(ExtractionOverflow::None);
     provider.overflow = Some(match overflow {
@@ -5691,34 +5376,27 @@ fn run_apply_body(
     counts.had_active_schema = declared_vocab.is_some();
     let declared_vocab = declared_vocab.as_ref();
 
-    // The source memory's ANCHOR day — its client-supplied `occurred_at`, else
-    // its record `created_at` — expressed as whole days since the unix epoch.
-    // Three times are first-class and DISTINCT keys: the record time
-    // (`created_at`), the MESSAGE time (`occurred_at`, the anchor), and the
-    // EVENT time (an Event fact's `event_at`). The temporal extractor resolves
-    // every date it finds in the text, INCLUDING the message date itself
-    // ("[25 May 2023] I ran a race last Saturday" resolves both 25 May and
-    // 20 May). The message date is ALREADY on the memory record as
-    // `occurred_at`, so re-materializing it as a fact would be redundant AND
-    // would make the date->fact join see two distinct dates and skip. We
-    // therefore compare each resolved date's DAY against this anchor day and
-    // treat only the DIFFERING date as a genuine event time. Day granularity
-    // is required because the anchor carries a wall-clock time-of-day while
-    // resolved dates land at midnight UTC. A missing memory row (shouldn't
-    // happen for a queued memory) yields `None` → no anchor exclusion.
-    let anchor_day: Option<u64> = {
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
-        wtxn.open_table(MEMORIES_TABLE)
-            .ok()
-            .and_then(|t| {
-                t.get(&memory_id.to_be_bytes()).ok().flatten().map(|g| {
-                    let m = g.value();
-                    m.occurred_at_unix_nanos.unwrap_or(m.created_at_unix_nanos)
-                })
-            })
-            .filter(|&anchor_nanos| anchor_nanos != 0)
-            .map(|anchor_nanos| anchor_nanos / NANOS_PER_DAY)
-    };
+    // Compare date projections with the source day on the instant axis.
+    let anchor_day = wtxn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .ok()
+        .and_then(|table| {
+            table
+                .get(memory_id.to_be_bytes())
+                .ok()
+                .flatten()
+                .map(|row| row.value())
+        })
+        .map(|row| row.open_source_context(Some(entity_keys)))
+        .transpose()
+        .map_err(|error| ApplyError::storage_opaque("source context", error))?
+        .flatten()
+        .and_then(|source| source.said_at().copied())
+        .and_then(|time| match time.point() {
+            brain_core::time::TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
+            brain_core::time::TimePoint::Civil(_) => None,
+        })
+        .map(|nanos| nanos / NANOS_PER_DAY);
 
     // Pass 1 — entity mentions, in source order. Resolving early gives
     // statements + relations a populated `entity_map` to look up
@@ -5895,7 +5573,6 @@ fn run_apply_body(
         match item {
             ExtractedItem::EntityMention(_)
             | ExtractedItem::RoleClaim(_)
-            | ExtractedItem::Occurrence { .. }
             | ExtractedItem::AnsweredQuestion { .. } => {}
             ExtractedItem::StatementMention(sm) if sm.subject_is_memory => {
                 // Memory-subject temporal mention (the temporal extractor's
@@ -6349,6 +6026,8 @@ fn run_apply_body(
                             from_entity: subject,
                             to_entity: to_id,
                             confidence: sm.confidence.clamp(0.0, 1.0),
+                            polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+                            modality: brain_core::nodes::assertion::Modality::Actual,
                             evidence_memory_ids: vec![memory_id],
                             extractor_id: ExtractorId::from(sm.extractor_id),
                             is_symmetric: false,
@@ -6607,6 +6286,8 @@ fn run_apply_body(
                     from_entity: from,
                     to_entity: to,
                     confidence: rm.confidence.clamp(0.0, 1.0),
+                    polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+                    modality: brain_core::nodes::assertion::Modality::Actual,
                     evidence_memory_ids: vec![memory_id],
                     extractor_id: ExtractorId::from(rm.extractor_id),
                     subject: mention.subject,
@@ -8851,8 +8532,34 @@ mod tests {
             1.0,
             0,
             occurred_at,
+        );
+        let source = SourceContext::new(
+            Some(brain_core::time::SourceTime::Instant {
+                nanos: i128::from(occurred_at),
+                precision: brain_core::time::TimePrecision::Nanos,
+                zone: Some(brain_core::time::ZoneOffset::UTC),
+            }),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
         )
-        .with_occurred_at(Some(occurred_at));
+        .unwrap();
+        let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
+            metadata.subject_keys(),
+            scope,
+            memory_id,
+            Some(
+                brain_metadata::tables::memory::MemorySubject::new(
+                    brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                )
+                .unwrap(),
+            ),
+            Some(&source),
+        )
+        .unwrap();
+        let row = row.with_sealed_source_context(sealed);
         let wtxn = metadata.write_txn().unwrap();
         {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -9359,11 +9066,6 @@ mod tests {
         MemoryId as TestMemoryId, MemoryKind, Salience, SessionId as TestSessionId,
         SpaceId as TestSpaceId,
     };
-    use brain_extractors::classifier::model::ClassifyOutcome;
-    use brain_extractors::{
-        ClassifiedSpan, ClassifierExtractor, ClassifierModel, ExtractorError as TestExtractorError,
-    };
-    use brain_protocol::schema::ExtractorTarget;
     use std::sync::Arc;
 
     #[test]
@@ -9555,61 +9257,13 @@ mod tests {
         }));
     }
 
-    /// Test double that records every `predict` / `predict_batch` call
-    /// so the assertion can prove the worker batched a multi-memory
-    /// drain into one classifier forward pass.
-    #[derive(Default)]
-    struct BatchRecordingModel {
-        wait_for_budget: bool,
-        per_row_calls: parking_lot::Mutex<usize>,
-        batch_calls: parking_lot::Mutex<Vec<usize>>,
-    }
-
-    impl ClassifierModel for BatchRecordingModel {
-        fn predict(
-            &self,
-            _text: &str,
-            _labels: &[&str],
-        ) -> Result<Vec<ClassifiedSpan>, TestExtractorError> {
-            *self.per_row_calls.lock() += 1;
-            Ok(Vec::new())
-        }
-        fn predict_batch(
-            &self,
-            inputs: &[(&str, &[&str])],
-        ) -> Result<Vec<Vec<ClassifiedSpan>>, TestExtractorError> {
-            self.batch_calls.lock().push(inputs.len());
-            Ok(vec![Vec::new(); inputs.len()])
-        }
-        fn predict_batch_within(
-            &self,
-            inputs: &[(&str, &[&str])],
-            budget: &ClassifyBudget,
-        ) -> Result<ClassifyOutcome, TestExtractorError> {
-            let rows = self.predict_batch(inputs)?;
-            if self.wait_for_budget {
-                while !budget.is_spent() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-            Ok(ClassifyOutcome::from_rows(
-                rows.into_iter().map(|row| (row, !self.wait_for_budget)),
-                0,
-            ))
-        }
-
-        fn version(&self) -> &str {
-            "batch-recording"
-        }
-    }
-
     fn test_classifier_budget() -> ClassifyBudget {
         ClassifyBudget::new(Instant::now() + Duration::from_secs(30), Arc::default())
     }
 
     fn make_mem(id_seq: u64, text: &str) -> CoreMemory {
         CoreMemory {
-            speaker: None,
+            source_context: None,
             id: TestMemoryId::pack(0, id_seq, 0),
             space: TestSpaceId::new(),
             session_id: TestSessionId(0),
@@ -9618,134 +9272,7 @@ mod tests {
             text: Some(text.into()),
             created_at_unix_ms: 0,
             last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
         }
-    }
-
-    #[test]
-    fn run_pipeline_batch_calls_predict_batch_once_for_classifier_across_multiple_memories() {
-        let model = Arc::new(BatchRecordingModel::default());
-        let classifier = Arc::new(ClassifierExtractor::new(
-            brain_core::ExtractorId::from(7),
-            "brain:classifier".into(),
-            ExtractorTarget::Entity {
-                entity_type: "brain:Person".into(),
-            },
-            0.5,
-            model.clone(),
-            Arc::new(vec!["brain:Person".into()]),
-        ));
-
-        let mems = vec![
-            make_mem(1, "Alice met Bob"),
-            make_mem(2, "Carol joined Acme"),
-            make_mem(3, "Dave moved to Tokyo"),
-            make_mem(4, "Eve started a project"),
-            make_mem(5, "Frank wrote code"),
-        ];
-
-        let mem_namespaces = vec!["brain".to_string(); mems.len()];
-        let outcomes = futures_lite::future::block_on(run_pipeline_batch(
-            vec![classifier as Arc<dyn Extractor>],
-            &mems,
-            &mem_namespaces,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &ClassifierBatchState::default(),
-            &test_classifier_budget(),
-        ));
-        assert_eq!(outcomes.len(), mems.len());
-
-        let batch_calls = model.batch_calls.lock();
-        let per_row_calls = *model.per_row_calls.lock();
-        assert_eq!(
-            batch_calls.len(),
-            1,
-            "classifier model must be called exactly once for the whole micro-batch; got {batch_calls:?}",
-        );
-        assert_eq!(
-            batch_calls[0],
-            mems.len(),
-            "batched call must carry every memory in the micro-batch in one shot",
-        );
-        assert_eq!(
-            per_row_calls, 0,
-            "per-row predict must NOT fire when the worker drives run_batch on a ClassifierExtractor",
-        );
-
-        // Every outcome must register the classifier tier as RAN
-        // (predict_batch returned Ok), with zero items.
-        for o in &outcomes {
-            assert_eq!(o.classifier, tier_status::RAN);
-            assert!(o.items.is_empty());
-        }
-    }
-
-    #[test]
-    fn classifier_deadline_leaves_memory_queued_without_extraction() {
-        let (mut worker, ctx, metadata) = __join_env();
-        let (hint_tx, hint_rx) = flume::bounded(1);
-        worker.queue = hint_rx;
-        worker.config.max_runtime = Duration::from_millis(200);
-        let model = Arc::new(BatchRecordingModel {
-            wait_for_budget: true,
-            ..Default::default()
-        });
-        let classifier = ClassifierExtractor::new(
-            ExtractorId::from(7),
-            "brain:classifier".into(),
-            ExtractorTarget::Entity {
-                entity_type: "brain:Person".into(),
-            },
-            0.5,
-            model.clone(),
-            Arc::new(vec!["brain:Person".into()]),
-        )
-        .with_offload(Some(Arc::new(crate::GlommioClassifierOffload::default())));
-        ctx.ops
-            .extractor_registry
-            .write()
-            .register(Arc::new(classifier));
-
-        let id = MemoryId::pack(__ts().namespace().raw(), 1, 1);
-        let text = "Alice met Bob";
-        __seed_memory_row(&metadata, id, __ts());
-        let wtxn = metadata.write_txn().unwrap();
-        brain_metadata::entity::types::entity_type_intern(
-            &wtxn,
-            brain_metadata::TypeScope::base(__ts().namespace().raw()),
-            "ClassifierTestPerson",
-            Vec::new(),
-            now_unix_nanos(),
-        )
-        .unwrap();
-        brain_metadata::tables::memory_payload::put_text_self_scoped(
-            &wtxn,
-            metadata.subject_keys(),
-            id,
-            text.as_bytes(),
-        )
-        .unwrap();
-        brain_metadata::extraction_queue_enqueue(&wtxn, id, now_unix_nanos()).unwrap();
-        wtxn.commit().unwrap();
-
-        let mut events = ctx.ops.events.receiver();
-        hint_tx.send((id, Arc::from(text))).unwrap();
-        glommio::LocalExecutor::default().run(async {
-            assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 0);
-        });
-        assert_eq!(model.batch_calls.lock().as_slice(), &[1]);
-        assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![id]);
-        let rtxn = metadata.read_txn().unwrap();
-        assert!(brain_metadata::pipeline_audit_entry(&rtxn, id)
-            .unwrap()
-            .is_none());
-        assert!(std::iter::from_fn(|| events.try_recv().ok())
-            .all(|event| event.memory_id != id || event.stage_kind != Some(StageKind::Extractor)));
     }
 
     /// `run_pipeline_batch` must invoke the LLM tier with a populated
@@ -11397,36 +10924,20 @@ mod tests {
         );
     }
 
-    /// Whole date pipeline for a natural-language `Month YYYY` date, driven by
-    /// the REAL pattern-tier temporal extractor rather than a hand-written
-    /// timestamp: "Diego joined the billing team as a senior engineer in
-    /// January 2026." must land `event_at = 2026-01-01` on the persisted
-    /// `Diego --brain:joined--> billing team` statement.
-    ///
-    /// Three stages have to agree for that to happen and each has failed
-    /// independently before, so this test exercises all of them end to end:
-    /// the temporal extractor recognising `Month YYYY` at all, the apply pass's
-    /// pre-scan electing it as the memory's sole event date (the anchor day is
-    /// the ingest day, a different day, so it must NOT be excluded), and the
-    /// date->fact join stamping it on the entity statement that carries no
-    /// per-statement time of its own.
+    /// A supplied event date is carried to the entity statement.
     #[test]
-    fn apply_stamps_pattern_resolved_month_year_on_entity_statement() {
+    fn apply_stamps_resolved_event_date_on_entity_statement() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{
-            EntityType, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind,
-        };
+        use brain_core::{EntityType, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
 
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
-        use brain_extractors::{
-            ExtractionContext, Extractor, ExtractorRegistry, StatementMention, TemporalExtractor,
-        };
+        use brain_extractors::StatementMention;
 
         use crate::context::WorkerContext;
 
@@ -11446,63 +10957,12 @@ mod tests {
             }
         }
 
-        const TEXT: &str = "Diego joined the billing team as a senior engineer in January 2026.";
         /// 2026-01-01T00:00:00Z — what "January 2026" must resolve to.
         const JAN_2026: u64 = 1_767_225_600_000_000_000;
         /// 2026-07-20T00:00:00Z — the ingest ANCHOR (a different day, so the
         /// resolved date is a genuine event time, not the message date).
         const INGEST: u64 = 1_784_505_600_000_000_000;
 
-        // --- Stage 1: the real pattern tier on the real sentence. -----------
-        let registry = ExtractorRegistry::new();
-        let memory = Memory {
-            speaker: None,
-            id: MemoryId::pack(0, 1, 1),
-            space: SpaceId::new(),
-            session_id: SessionId(0),
-            kind: MemoryKind::Episodic,
-            salience: Salience::default(),
-            text: Some(TEXT.to_string()),
-            // The console sends no client `occurred_at`; the anchor is the
-            // server write time.
-            created_at_unix_ms: INGEST / 1_000_000,
-            last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
-        };
-        let ectx = ExtractionContext {
-            memory_namespaces: None,
-            schema_version: 1,
-            now_unix_nanos: INGEST,
-            registry: &registry,
-            prior_tier_items: None,
-            extractor_context: None,
-            declared_entity_types: None,
-            candidate_predicates: None,
-            declared_kinds: None,
-            entity_type_labels: None,
-            llm_cache: None,
-        };
-        let temporal_items =
-            futures_lite::future::block_on(TemporalExtractor::new().run(&ectx, &memory)).items;
-        assert_eq!(
-            temporal_items.len(),
-            1,
-            "temporal tier must resolve exactly one date from {TEXT:?}, got {temporal_items:?}"
-        );
-        let ExtractedItem::StatementMention(temporal) = &temporal_items[0] else {
-            panic!("temporal tier must emit a StatementMention, got {temporal_items:?}");
-        };
-        assert!(
-            temporal.subject_is_memory,
-            "the temporal mention is memory-anchored"
-        );
-        assert_eq!(
-            temporal.event_at_unix_nanos,
-            Some(JAN_2026),
-            "\"January 2026\" must resolve to 2026-01-01T00:00:00Z"
-        );
-
-        // --- Stage 2+3: apply the whole memory's extraction. ----------------
         let tempdir = tempfile::tempdir().unwrap();
 
         let fx = crate::test_support::shard_fixture(
@@ -11553,7 +11013,7 @@ mod tests {
             mention("billing team", "brain:Organization"),
             joined,
         ];
-        items.extend(temporal_items.iter().cloned());
+        items.push(__memory_date(JAN_2026));
         let outcome = PipelineOutcome {
             classification: Default::default(),
             pattern_run: tier_status::ABSENT,
@@ -12829,7 +12289,7 @@ mod tests {
             memory_id,
             RowFacts {
                 created_ns: 0,
-                occurred: None,
+                source: None,
                 namespace_id,
                 space: SpaceId::NIL,
                 scope: brain_metadata::RowScope::from_bytes(namespace_id, [0; 16]),
@@ -14677,29 +14137,30 @@ define kind audit_entry {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use brain_core::{
-            EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId,
+        use brain_core::nodes::assertion_derivation::{
+            AssertionSchema, CandidateOutcome, ComposeFailure, ComposeReason, ComposedAssertions,
+            ComposedCandidate, DerivationAttemptContext, DerivationGeneration, DerivationKey,
+            DetectFailure, DetectedMatch, DetectedSpans, DetectionLabel, DetectionLabelGroup,
+            DetectionLabelId, LabelGroupKind, SchemaGenerationId, SchemaViewLimits,
         };
-        use brain_extractors::{
-            EntityMention, ExtractedItem, ExtractionContext, ExtractionFailureClass,
-            ExtractionResult, Extractor, ExtractorRegistry,
+        use brain_core::time::Span;
+        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+        use brain_extractors::framework::assertion_stages::{
+            ComposeInput, ComposePort, DetectInput, DetectPort, StageFuture, StageOutput,
         };
-        use brain_metadata::entity::FuzzyVerdict;
-        use brain_metadata::{
-            DerivationSettlement, DerivedCounts, QualifiedName, SubjectId,
-            MAX_DERIVATIONS_PER_RECORD,
-        };
+        use brain_metadata::{DerivedCounts, SubjectId, MAX_DERIVATIONS_PER_RECORD};
 
         use super::super::{
-            now_unix_nanos, run_space_phase, ClassifierProgressScope, CycleDeadline,
-            ExtractorWorker, SpacePhaseReport,
+            failed_attempt, failed_attempt_reason, now_unix_nanos, run_space_phase, CycleDeadline,
+            ExtractorWorker, SpacePhaseReport, SpaceStageFailure,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
         use crate::workers::space_backoff::{NO_CREDENTIAL_RETRY_MS, SPACE_BACKOFF_CAPACITY};
         use crate::workers::space_derivation::{
             DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
-            SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
+            SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
+            SpaceDerivationStages, SpaceDerivationTarget,
         };
 
         fn target() -> SpaceDerivationTarget {
@@ -14715,15 +14176,42 @@ define kind audit_entry {
         }
 
         fn input_with_text(slot: u64, text: impl Into<Arc<str>>) -> SpaceDerivationInput {
+            input_with_schema(slot, text.into(), 1)
+        }
+
+        fn input_with_schema(slot: u64, text: Arc<str>, schema_id: u8) -> SpaceDerivationInput {
+            let memory_id = MemoryId::pack(7, slot, 1);
+            let generation = DerivationGeneration::new(u64::from(schema_id)).unwrap();
+            let key = DerivationKey::new(memory_id, generation).unwrap();
+            let schema = AssertionSchema::new(
+                SchemaGenerationId::from_bytes([schema_id; 32]),
+                vec![DetectionLabelGroup {
+                    key: "actions".into(),
+                    kind: LabelGroupKind::ActionState,
+                    labels: vec![DetectionLabel {
+                        id: DetectionLabelId(0),
+                        key: "action".into(),
+                        prompt: "action".into(),
+                        entity_type: None,
+                    }]
+                    .into_boxed_slice(),
+                }]
+                .into_boxed_slice(),
+                Box::default(),
+                SchemaViewLimits {
+                    max_entries: 8,
+                    max_text_bytes: 64,
+                },
+            )
+            .unwrap();
             SpaceDerivationInput::new(
-                MemoryId::pack(7, slot, 1),
-                text.into(),
+                DerivationAttemptContext::new(key, 1, None, Arc::new(schema)).unwrap(),
+                text,
                 "acme".into(),
                 SessionId::from(3),
                 MemoryKind::Episodic,
                 Some(SubjectId::from_bytes([0x5B; 16])),
                 1_700_000_000_000_000_000,
-                None,
             )
         }
 
@@ -14737,16 +14225,13 @@ define kind audit_entry {
             memory_id: MemoryId,
             abandoned: Option<String>,
             entities: usize,
-            /// Entities whose duplicate-search verdict attaches them.
-            attached: usize,
         }
 
-        fn graph_member(slot: u64) -> Member {
+        fn complete_member(slot: u64) -> Member {
             Member {
                 memory_id: MemoryId::pack(7, slot, 1),
                 abandoned: None,
                 entities: 2,
-                attached: 0,
             }
         }
 
@@ -14773,7 +14258,6 @@ define kind audit_entry {
             last_tracked_load: Cell<Option<SpaceDerivationTarget>>,
             head_snapshot: RefCell<Option<Vec<SpaceDerivationInput>>>,
             tracked_probes: RefCell<HashMap<SpaceDerivationTarget, usize>>,
-            vocabulary_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             commit_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             commit_fault: Cell<Option<fn() -> SpaceDerivationPortError>>,
             refused_targets: RefCell<HashSet<SpaceDerivationTarget>>,
@@ -14783,14 +14267,8 @@ define kind audit_entry {
             calls: RefCell<Vec<Call>>,
             pipeline_running: Arc<AtomicBool>,
             calls_during_pipeline: Cell<usize>,
-            /// The entity every duplicate search attaches to; none when unset.
-            attach_to: Cell<Option<EntityId>>,
-            /// Each duplicate search: its subject and the spellings looked up.
-            searches: RefCell<Vec<(SubjectId, Vec<String>)>>,
-            /// What `vocabulary` answers for every target.
-            vocabulary: RefCell<SpaceVocabulary>,
-            /// The predicate of every committed statement, in commit order.
-            predicates: RefCell<Vec<String>>,
+            schema_ids: RefCell<Vec<SchemaGenerationId>>,
+            stale_inputs: RefCell<HashMap<MemoryId, SpaceDerivationInput>>,
         }
 
         impl FakePort {
@@ -14808,7 +14286,6 @@ define kind audit_entry {
                     last_tracked_load: Cell::new(None),
                     head_snapshot: RefCell::new(None),
                     tracked_probes: RefCell::new(HashMap::new()),
-                    vocabulary_answers: RefCell::new(VecDeque::new()),
                     commit_answers: RefCell::new(VecDeque::new()),
                     commit_fault: Cell::new(None),
                     refused_targets: RefCell::new(HashSet::new()),
@@ -14818,10 +14295,8 @@ define kind audit_entry {
                     calls: RefCell::new(Vec::new()),
                     pipeline_running,
                     calls_during_pipeline: Cell::new(0),
-                    attach_to: Cell::new(None),
-                    searches: RefCell::new(Vec::new()),
-                    vocabulary: RefCell::new(SpaceVocabulary::default()),
-                    predicates: RefCell::new(Vec::new()),
+                    schema_ids: RefCell::new(Vec::new()),
+                    stale_inputs: RefCell::new(HashMap::new()),
                 })
             }
 
@@ -14964,84 +14439,34 @@ define kind audit_entry {
                 })
             }
 
-            fn vocabulary(
-                &self,
-                _target: SpaceDerivationTarget,
-            ) -> PortFuture<'_, SpaceVocabulary> {
-                Box::pin(async move {
-                    if let Some(answer) = self.vocabulary_answers.borrow_mut().pop_front() {
-                        return Err(answer);
-                    }
-                    Ok(self.vocabulary.borrow().clone())
-                })
-            }
-
-            fn candidates(
-                &self,
-                _target: SpaceDerivationTarget,
-                subject: SubjectId,
-                lookups: Vec<(QualifiedName, String)>,
-            ) -> PortFuture<'_, Vec<FuzzyVerdict>> {
-                Box::pin(async move {
-                    if self.pipeline_running.load(Ordering::SeqCst) {
-                        self.calls_during_pipeline
-                            .set(self.calls_during_pipeline.get() + 1);
-                    }
-                    let verdict = self
-                        .attach_to
-                        .get()
-                        .map_or(FuzzyVerdict::None, FuzzyVerdict::Attach);
-                    let verdicts = vec![verdict; lookups.len()];
-                    let spellings = lookups.into_iter().map(|(_, spelling)| spelling).collect();
-                    self.searches.borrow_mut().push((subject, spellings));
-                    Ok(verdicts)
-                })
-            }
-
             fn commit_batch(
                 &self,
                 target: SpaceDerivationTarget,
-                settlements: Vec<(
-                    MemoryId,
-                    DerivationSettlement,
-                    brain_metadata::ExtractionAttempt,
-                )>,
+                settlements: Vec<SpaceDerivationMember>,
             ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
                 Box::pin(async move {
-                    for (_, settlement, _) in &settlements {
-                        if let DerivationSettlement::Graph(graph) = settlement {
-                            self.predicates.borrow_mut().extend(
-                                graph
-                                    .statements()
-                                    .iter()
-                                    .map(|s| s.predicate().as_str().to_owned()),
-                            );
-                        }
-                    }
                     let members: Vec<Member> = settlements
-                        .iter()
-                        .map(|(memory_id, settlement, _)| {
-                            let (abandoned, entities, attached) = match settlement {
-                                DerivationSettlement::Abandoned { reason } => {
-                                    (Some(reason.clone()), 0, 0)
+                        .into_iter()
+                        .map(|member| {
+                            self.schema_ids
+                                .borrow_mut()
+                                .push(member.attempt().schema_generation_id());
+                            let (abandoned, entities) = match member.stages() {
+                                SpaceDerivationStages::Failed(receipt) => {
+                                    (Some(failed_attempt_reason(receipt).to_owned()), 0)
                                 }
-                                DerivationSettlement::Graph(graph) => (
-                                    None,
-                                    graph.entities().len(),
-                                    graph
-                                        .entities()
-                                        .iter()
-                                        .filter(|entity| {
-                                            matches!(entity.resolution(), FuzzyVerdict::Attach(_))
-                                        })
-                                        .count(),
-                                ),
+                                SpaceDerivationStages::Completed { findings, composed } => {
+                                    assert_eq!(
+                                        composed.as_slice()[0].outcome,
+                                        CandidateOutcome::Rejected(ComposeReason::MalformedTime)
+                                    );
+                                    (None, findings.as_slice().len())
+                                }
                             };
                             Member {
-                                memory_id: *memory_id,
+                                memory_id: member.memory_id(),
                                 abandoned,
                                 entities,
-                                attached,
                             }
                         })
                         .collect();
@@ -15070,6 +14495,17 @@ define kind audit_entry {
                         }
                         let mut queues = self.queues.borrow_mut();
                         if let Some((_, queue)) = queues.iter_mut().find(|(t, _)| *t == target) {
+                            if let Some(new_input) =
+                                self.stale_inputs.borrow_mut().remove(&member.memory_id)
+                            {
+                                let queued = queue
+                                    .iter_mut()
+                                    .find(|row| row.memory_id() == member.memory_id)
+                                    .unwrap();
+                                *queued = new_input;
+                                outcomes.push(DerivationMemberOutcome::Stale);
+                                continue;
+                            }
                             queue.retain(|input| input.memory_id() != member.memory_id);
                         }
                         outcomes.push(DerivationMemberOutcome::Committed(
@@ -15095,56 +14531,194 @@ define kind audit_entry {
             }
         }
 
-        /// A tier that names the two people of every memory, holding the
-        /// pipeline open across a yield so a port call made meanwhile is seen.
-        struct NamingTier {
-            kind: brain_core::ExtractorKind,
-            running: Arc<AtomicBool>,
-            runs: Arc<AtomicUsize>,
-            failure: Option<ExtractionFailureClass>,
+        #[derive(Default)]
+        struct RecordingDetectorModel {
+            requests: parking_lot::Mutex<Vec<(MemoryId, usize)>>,
+            wait_for_deadline: bool,
+        }
+
+        impl brain_extractors::ClassifierModel for RecordingDetectorModel {
+            fn predict(
+                &self,
+                _text: &str,
+                _labels: &[&str],
+            ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError>
+            {
+                panic!("exact-space detection submits grouped requests")
+            }
+
+            fn predict_grouped(
+                &self,
+                request: &mut brain_extractors::classifier::model::GroupedClassifyRequest,
+                budget: &brain_extractors::classifier::model::ClassifyBudget,
+            ) -> Result<
+                brain_extractors::classifier::model::GroupedClassifyOutcome,
+                brain_extractors::ExtractorError,
+            > {
+                use brain_extractors::classifier::model::GroupedClassifyOutcome;
+                self.requests
+                    .lock()
+                    .push((request.memory_id(), request.groups().len()));
+                if self.wait_for_deadline {
+                    while !budget.is_spent() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return Ok(GroupedClassifyOutcome::Deferred(None));
+                }
+                let label = request.groups()[0][0].id;
+                Ok(GroupedClassifyOutcome::Complete(vec![vec![
+                    DetectedMatch {
+                        label,
+                        span: Span::new(0, 1).unwrap(),
+                        score: 0.9,
+                    },
+                    DetectedMatch {
+                        label,
+                        span: Span::new(1, 2).unwrap(),
+                        score: 0.9,
+                    },
+                ]]))
+            }
+
+            fn version(&self) -> &str {
+                "recording-model"
+            }
+        }
+
+        fn record_classifier(
+            env: &mut Env,
+            model: Arc<RecordingDetectorModel>,
+        ) -> Arc<crate::GlommioClassifierOffload> {
+            let offload = Arc::new(crate::GlommioClassifierOffload::default());
+            env.worker.space_detector = Some(Rc::new(brain_extractors::ClassifierExtractor::new(
+                model,
+                offload.clone(),
+                brain_extractors::classifier::ClassifierDetectionConfig::default(),
+            )));
+            offload
+        }
+
+        #[test]
+        fn derivation_drains_multiple_memories_with_one_grouped_request_each() {
+            let mut env = setup(None);
+            let model = Arc::new(RecordingDetectorModel::default());
+            let offload = record_classifier(&mut env, model.clone());
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=5).map(input).collect())],
+            );
+            glommio::LocalExecutor::default().run(async {
+                assert_eq!(
+                    run_phase(&env, &port, 8, 8, now_unix_nanos).await.settled,
+                    5
+                );
+                offload.drain().await;
+            });
+            let calls = model.requests.lock();
+            assert_eq!(
+                calls.as_slice(),
+                &(1..=5)
+                    .map(|slot| (input(slot).memory_id(), 1))
+                    .collect::<Vec<_>>()
+            );
+            assert!(port.queued(target()).is_empty());
+        }
+
+        #[test]
+        fn classifier_deadline_leaves_memory_queued_without_extraction() {
+            let mut env = setup(None);
+            let model = Arc::new(RecordingDetectorModel {
+                wait_for_deadline: true,
+                ..Default::default()
+            });
+            let offload = record_classifier(&mut env, model.clone());
+            let memory = input(1).memory_id();
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            let mut events = env.ctx.ops.events.receiver();
+            glommio::LocalExecutor::default().run(async {
+                let outcome = run_space_phase(
+                    &env.worker,
+                    &env.ctx,
+                    port.as_ref(),
+                    8,
+                    8,
+                    CycleDeadline::new(Instant::now(), Duration::from_millis(200)),
+                    now_unix_nanos,
+                )
+                .await;
+                assert_eq!(outcome.settled, 0);
+                offload.drain().await;
+            });
+            assert_eq!(model.requests.lock().as_slice(), &[(memory, 1)]);
+            assert_eq!(port.queued(target()), vec![memory]);
+            assert!(port.commits().is_empty());
+            assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+            assert!(std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| event.memory_id != memory
+                    || event.stage_kind != Some(super::StageKind::Extractor)));
+        }
+
+        struct ScriptedDetector {
+            runs: Cell<usize>,
             fail_first: usize,
         }
 
-        impl Extractor for NamingTier {
-            fn id(&self) -> ExtractorId {
-                ExtractorId::from(61)
-            }
-            fn kind(&self) -> brain_core::ExtractorKind {
-                self.kind
-            }
-            fn name(&self) -> &str {
-                "brain:naming"
-            }
-            fn run<'a>(
+        impl DetectPort for ScriptedDetector {
+            fn detect<'a>(
                 &'a self,
-                _ctx: &'a ExtractionContext<'a>,
-                mem: &'a super::super::CoreMemory,
-            ) -> brain_extractors::ExtractionFuture<'a> {
+                input: DetectInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
+                Box::pin(async move {
+                    let attempt = self.runs.get();
+                    self.runs.set(attempt + 1);
+                    if attempt < self.fail_first {
+                        return Err(DetectFailure::Provider);
+                    }
+                    let label = input.labels().groups()[0].labels[0].id;
+                    input.complete(vec![
+                        DetectedMatch {
+                            label,
+                            span: Span::new(0, 1).unwrap(),
+                            score: 0.9,
+                        },
+                        DetectedMatch {
+                            label,
+                            span: Span::new(1, 2).unwrap(),
+                            score: 0.9,
+                        },
+                    ])
+                })
+            }
+        }
+
+        struct ScriptedComposer {
+            running: Arc<AtomicBool>,
+            runs: Arc<AtomicUsize>,
+            failure: Option<ComposeFailure>,
+            fail_first: usize,
+        }
+
+        impl ComposePort for ScriptedComposer {
+            fn compose<'a>(
+                &'a self,
+                input: ComposeInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+            {
                 Box::pin(async move {
                     self.running.store(true, Ordering::SeqCst);
                     let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
                     futures_lite::future::yield_now().await;
                     self.running.store(false, Ordering::SeqCst);
-                    if let Some(class) = self.failure.filter(|_| attempt < self.fail_first) {
-                        return ExtractionResult::failure("provider said no", 0, 0)
-                            .with_failure_class(class);
+                    assert_eq!(input.findings().as_slice().len(), 2);
+                    if let Some(reason) = self.failure.filter(|_| attempt < self.fail_first) {
+                        return Err(reason);
                     }
-                    let mention = |text: &str| {
-                        let source = mem.text.as_deref().expect("fixture memory text");
-                        let start = source.find(text).expect("name in fixture memory text");
-                        ExtractedItem::EntityMention(EntityMention {
-                            entity_type_qname: "brain:Person".into(),
-                            text: text.into(),
-                            start,
-                            end: start + text.len(),
-                            confidence: 0.9,
-                            extractor_id: 61,
-                        })
-                    };
-                    ExtractionResult::success(
-                        vec![mention("Alice Johnson"), mention("Bob Smith")],
-                        0,
-                        0,
+                    input.complete(
+                        1,
+                        vec![ComposedCandidate {
+                            ordinal: 0,
+                            outcome: CandidateOutcome::Rejected(ComposeReason::MalformedTime),
+                        }],
                     )
                 })
             }
@@ -15155,34 +14729,37 @@ define kind audit_entry {
             ctx: WorkerContext,
             running: Arc<AtomicBool>,
             runs: Arc<AtomicUsize>,
+            detector: Rc<ScriptedDetector>,
         }
 
-        fn setup(kind: brain_core::ExtractorKind, failure: Option<ExtractionFailureClass>) -> Env {
-            setup_with_failures(kind, failure, usize::MAX)
+        fn setup(failure: Option<ComposeFailure>) -> Env {
+            setup_with_failures(failure, usize::MAX, 0)
         }
 
         fn setup_with_failures(
-            kind: brain_core::ExtractorKind,
-            failure: Option<ExtractionFailureClass>,
+            failure: Option<ComposeFailure>,
             fail_first: usize,
+            detect_fail_first: usize,
         ) -> Env {
             let (worker, ctx, _metadata) = super::__join_env();
             let running = Arc::new(AtomicBool::new(false));
             let runs = Arc::new(AtomicUsize::new(0));
-            let mut registry = ExtractorRegistry::new();
-            registry.register(Arc::new(NamingTier {
-                kind,
+            let detector = Rc::new(ScriptedDetector {
+                runs: Cell::new(0),
+                fail_first: detect_fail_first,
+            });
+            let composer = Rc::new(ScriptedComposer {
                 running: running.clone(),
                 runs: runs.clone(),
                 failure,
                 fail_first,
-            }) as Arc<dyn Extractor>);
-            *ctx.ops.extractor_registry.write() = registry;
+            });
             Env {
-                worker,
+                worker: worker.with_space_stages(detector.clone(), composer),
                 ctx,
                 running,
                 runs,
+                detector,
             }
         }
 
@@ -15220,75 +14797,6 @@ define kind audit_entry {
             .await
         }
 
-        struct RetryClassifierModel {
-            rows: AtomicUsize,
-            fail_first: usize,
-        }
-
-        impl super::ClassifierModel for RetryClassifierModel {
-            fn predict(
-                &self,
-                _text: &str,
-                _labels: &[&str],
-            ) -> Result<Vec<super::ClassifiedSpan>, super::TestExtractorError> {
-                let attempt = self.rows.fetch_add(1, Ordering::SeqCst);
-                if attempt < self.fail_first {
-                    return Err(super::TestExtractorError::ClassifierUnavailable {
-                        code: "memory_limit",
-                        reason: "classifier worker temporarily unavailable".into(),
-                    });
-                }
-                Ok(vec![super::ClassifiedSpan {
-                    label: "Person".into(),
-                    text: "Johnson".into(),
-                    char_start: 6,
-                    char_end: 13,
-                    confidence: 0.9,
-                }])
-            }
-
-            fn version(&self) -> &str {
-                "retry-test"
-            }
-        }
-
-        fn register_retry_classifier(env: &Env, fail_first: usize) -> Arc<RetryClassifierModel> {
-            let model = Arc::new(RetryClassifierModel {
-                rows: AtomicUsize::new(0),
-                fail_first,
-            });
-            env.ctx.ops.extractor_registry.write().register(Arc::new(
-                super::ClassifierExtractor::new(
-                    ExtractorId::from(7),
-                    "brain:classifier".into(),
-                    super::ExtractorTarget::Entity {
-                        entity_type: "brain:Person".into(),
-                    },
-                    0.5,
-                    model.clone(),
-                    Arc::new(vec!["brain:Person".into()]),
-                ),
-            ));
-            model
-        }
-
-        fn retry_env(llm_failures: usize) -> Env {
-            let mut env = setup_with_failures(
-                brain_core::ExtractorKind::Llm,
-                Some(ExtractionFailureClass::Transient),
-                llm_failures,
-            );
-            env.worker.retry_policy.max_apply_attempts_per_memory = 3;
-            env
-        }
-
-        fn retry_port(env: &Env, inputs: Vec<SpaceDerivationInput>) -> Rc<FakePort> {
-            let port = FakePort::new(env.running.clone(), vec![(target(), inputs)]);
-            *port.vocabulary.borrow_mut() =
-                SpaceVocabulary::new(vec!["brain:Person".into()], String::new(), None);
-            port
-        }
-
         fn retry_due(env: &Env, id: MemoryId) -> u64 {
             env.worker
                 .space_retries
@@ -15299,11 +14807,11 @@ define kind audit_entry {
         }
 
         #[test]
-        fn classifier_reuse_runs_once_across_two_llm_failures() {
-            let env = retry_env(2);
-            let model = register_retry_classifier(&env, 0);
+        fn compose_retries_consume_one_detection_each() {
+            let mut env = setup_with_failures(Some(ComposeFailure::Provider), 2, 0);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 3;
             let id = input(1).memory_id();
-            let port = retry_port(&env, vec![input(1)]);
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             glommio::LocalExecutor::default().run(async {
                 let mut time = 0;
                 for _ in 0..2 {
@@ -15312,139 +14820,46 @@ define kind audit_entry {
                     time = retry_due(&env, id);
                 }
                 assert_eq!(run_phase(&env, &port, 32, 8, || time).await.settled, 1);
-                assert_eq!(port.commits(), vec![(id, None, 3)]);
+                assert_eq!(port.commits(), vec![(id, None, 2)]);
+                assert_eq!(env.worker.space_retries.lock().len, 0);
             });
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
-            assert_eq!(model.rows.load(Ordering::SeqCst), 1);
+            assert_eq!(env.detector.runs.get(), 3);
         }
 
         #[test]
-        fn classifier_reuse_retries_classifier_failures() {
-            let env = retry_env(0);
-            let model = register_retry_classifier(&env, 2);
-            let input = input(1);
-            let scope = ClassifierProgressScope::new(
-                target().namespace(),
-                target().space(),
-                input.memory_id(),
-            );
-            let port = retry_port(&env, vec![input]);
+        fn a_detect_failure_leaves_composition_unrun() {
+            let mut env = setup_with_failures(None, 0, 2);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 3;
+            let id = input(1).memory_id();
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             glommio::LocalExecutor::default().run(async {
                 let mut now = 0;
                 for attempt in 1..=2 {
-                    assert_eq!(run_phase(&env, &port, 32, 8, || now).await.deferred, 1);
-                    assert_eq!(model.rows.load(Ordering::SeqCst), attempt);
+                    assert_eq!(run_phase(&env, &port, 32, 8, || now).await.backing_off, 1);
+                    assert_eq!(env.detector.runs.get(), attempt);
                     assert_eq!(env.runs.load(Ordering::SeqCst), 0);
                     assert!(port.commits().is_empty());
-                    let due = env.worker.space_classifier_progress.lock().entries[&scope]
-                        .retry
-                        .as_ref()
-                        .unwrap()
-                        .due;
+                    let due = retry_due(&env, id);
                     assert_eq!(
                         due - now,
                         super::super::apply_retry_backoff_nanos(attempt as u32)
                     );
                     assert_eq!(run_phase(&env, &port, 32, 8, || due - 1).await.settled, 0);
-                    assert_eq!(model.rows.load(Ordering::SeqCst), attempt);
+                    assert_eq!(env.detector.runs.get(), attempt);
                     now = due;
                 }
                 assert_eq!(run_phase(&env, &port, 32, 8, || now).await.settled, 1);
             });
-            assert_eq!(model.rows.load(Ordering::SeqCst), 3);
+            assert_eq!(env.detector.runs.get(), 3);
             assert_eq!(env.runs.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn classifier_reuse_pattern_once_across_worker_refusal() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
-            let model = register_retry_classifier(&env, 1);
-            let input = input(1);
-            let scope = ClassifierProgressScope::new(
-                target().namespace(),
-                target().space(),
-                input.memory_id(),
-            );
-            let port = retry_port(&env, vec![input]);
-            glommio::LocalExecutor::default().run(async {
-                assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.deferred, 1);
-                assert_eq!(env.runs.load(Ordering::SeqCst), 1);
-                let due = env.worker.space_classifier_progress.lock().entries[&scope]
-                    .retry
-                    .as_ref()
-                    .unwrap()
-                    .due;
-                assert_eq!(run_phase(&env, &port, 32, 8, || due).await.settled, 1);
-            });
-            assert_eq!(env.runs.load(Ordering::SeqCst), 1);
-            assert_eq!(model.rows.load(Ordering::SeqCst), 2);
-        }
-
-        #[test]
-        fn classifier_reuse_drops_entry_on_settle_or_abandon() {
-            for llm_failures in [1, usize::MAX] {
-                let mut env = retry_env(llm_failures);
-                env.worker.retry_policy.max_apply_attempts_per_memory = 2;
-                register_retry_classifier(&env, 0);
-                let id = input(1).memory_id();
-                let scope =
-                    ClassifierProgressScope::new(target().namespace(), target().space(), id);
-                let port = retry_port(&env, vec![input(1)]);
-                glommio::LocalExecutor::default().run(async {
-                    assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.backing_off, 1);
-                    assert_eq!(
-                        env.worker.space_classifier_progress.lock().entries[&scope]
-                            .completed
-                            .len(),
-                        1
-                    );
-                    let time = retry_due(&env, id);
-                    run_phase(&env, &port, 32, 8, || time).await;
-                    let commits = port.commits();
-                    assert_eq!(commits.len(), 1);
-                    assert_eq!(commits[0].1.is_some(), llm_failures == usize::MAX);
-                    assert!(!env
-                        .worker
-                        .space_classifier_progress
-                        .lock()
-                        .entries
-                        .contains_key(&scope));
-                });
-            }
-        }
-
-        #[test]
-        fn classifier_reuse_bounds_entries_and_work_under_many_memories() {
-            const CAPACITY: usize = 4;
-            for queued in [16, 256] {
-                let mut env = retry_env(usize::MAX);
-                env.worker.space_classifier_progress =
-                    parking_lot::Mutex::new(super::super::ClassifierProgressState::new(CAPACITY));
-                let model = register_retry_classifier(&env, 0);
-                let port = retry_port(&env, (1..=queued).map(input).collect());
-                glommio::LocalExecutor::default().run(async {
-                    for _ in 0..2 {
-                        run_phase(&env, &port, 256, 8, || 0).await;
-                        let progress = env.worker.space_classifier_progress.lock();
-                        assert_eq!(progress.entries.len(), CAPACITY);
-                        assert!(progress.reserved.is_empty());
-                        assert!(progress
-                            .entries
-                            .values()
-                            .all(|entry| entry.completed.len() == 1));
-                        assert_eq!(model.rows.load(Ordering::SeqCst), CAPACITY);
-                        assert_eq!(env.runs.load(Ordering::SeqCst), CAPACITY);
-                        assert!(port.commits().is_empty());
-                    }
-                });
-            }
         }
 
         /// One cycle, through the worker's own entry point, commits every
         /// loaded memory exactly once with the graph its pipeline planned.
         #[test]
         fn space_drain_one_cycle_commits_each_loaded_memory_once() {
-            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let mut env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],
@@ -15471,7 +14886,7 @@ define kind audit_entry {
 
         #[test]
         fn extractor_releases_sweep_handles_before_exact_space_derivation() {
-            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let mut env = setup(None);
             let store = env
                 .ctx
                 .ops
@@ -15492,7 +14907,7 @@ define kind audit_entry {
 
         #[test]
         fn exact_space_derivation_never_generates_hype() {
-            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let mut env = setup(None);
             let store = env
                 .ctx
                 .ops
@@ -15516,149 +14931,28 @@ define kind audit_entry {
             }
         }
 
-        /// What a tier saw of the space's vocabulary for one memory: its
-        /// entity-type block, its kind taxonomy and its declared block.
-        type SeenVocabulary = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
-
-        /// An LLM tier that records the vocabulary it was handed and claims
-        /// `brain:role` and `brain:hobby` of Alice.
-        struct VocabularyTier {
-            seen: SeenVocabulary,
-        }
-
-        impl Extractor for VocabularyTier {
-            fn id(&self) -> ExtractorId {
-                ExtractorId::from(62)
-            }
-            fn kind(&self) -> brain_core::ExtractorKind {
-                brain_core::ExtractorKind::Llm
-            }
-            fn name(&self) -> &str {
-                "brain:vocabulary"
-            }
-            fn run<'a>(
-                &'a self,
-                ctx: &'a ExtractionContext<'a>,
-                mem: &'a super::super::CoreMemory,
-            ) -> brain_extractors::ExtractionFuture<'a> {
-                self.seen.lock().unwrap().push((
-                    ctx.declared_entity_types.unwrap_or_default().to_owned(),
-                    ctx.declared_kinds.unwrap_or_default().to_owned(),
-                    ctx.candidate_predicates
-                        .and_then(|blocks| blocks.get(&mem.id))
-                        .cloned()
-                        .unwrap_or_default(),
-                ));
-                let claim = |predicate: &str, object: &str| {
-                    ExtractedItem::StatementMention(brain_extractors::StatementMention {
-                        kind: 1,
-                        subject_text: Some("Alice Johnson".into()),
-                        predicate_qname: predicate.into(),
-                        object_text: Some(object.into()),
-                        confidence: 0.9,
-                        extractor_id: 62,
-                        is_stateful: false,
-                        subject_is_memory: false,
-                        object_is_entity: false,
-                        event_at_unix_nanos: None,
-                        subject_is_self: false,
-                        retract: false,
-                    })
-                };
-                let items = vec![
-                    claim("brain:role", "engineer"),
-                    claim("brain:hobby", "chess"),
-                ];
-                Box::pin(async move { ExtractionResult::success(items, 0, 0) })
-            }
-        }
-
-        /// Extraction in a space reads the space's own vocabulary from its
-        /// owner: the tier sees the space's types, kinds and declarations,
-        /// and a claim named by a declared local name commits under the
-        /// space's declaration while an undeclared one keeps its name.
         #[test]
-        fn space_drain_extracts_with_the_space_vocabulary() {
-            use brain_metadata::space_schema::{
-                PredicateCardinality, PredicateDecl, QualifiedName as SchemaName, SpaceSchemaDecls,
-            };
-            let (worker, ctx, _metadata) = super::__join_env();
-            let seen = SeenVocabulary::default();
-            let mut registry = ExtractorRegistry::new();
-            registry
-                .register(Arc::new(VocabularyTier { seen: seen.clone() }) as Arc<dyn Extractor>);
-            *ctx.ops.extractor_registry.write() = registry;
-            let env = Env {
-                worker,
-                ctx,
-                running: Arc::new(AtomicBool::new(false)),
-                runs: Arc::new(AtomicUsize::new(0)),
-            };
-            let source = input_with_text(1, "Alice Johnson is an engineer and plays chess.");
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![source])]);
-            let role = PredicateDecl::new(
-                SchemaName::new("acme:role").unwrap(),
-                PredicateCardinality::Single,
-                true,
-                None,
-            )
-            .unwrap();
-            let schema = SpaceSchemaDecls::new(Vec::new(), vec![role], Vec::new()).unwrap();
-            *port.vocabulary.borrow_mut() = SpaceVocabulary::new(
-                vec!["brain:Person".into()],
-                "- Fact (set, atemporal)\n".into(),
-                Some(schema),
+        fn space_drain_reloads_a_stale_schema_attempt() {
+            let env = setup(None);
+            let original = input(1);
+            let id = original.memory_id();
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![original])]);
+            port.stale_inputs.borrow_mut().insert(
+                id,
+                input_with_schema(1, "The transfer completed.".into(), 2),
             );
-            let report = phase(&env, &port, 4, 1);
-            assert_eq!(report.settled, 1);
-            let seen = seen.lock().unwrap();
-            let [(types, kinds, declared)] = seen.as_slice() else {
-                panic!("one memory extracted once: {seen:?}");
-            };
-            assert_eq!(types, "- brain:Person\n");
-            assert_eq!(kinds, "- Fact (set, atemporal)\n");
-            assert!(
-                declared.contains("- acme:role (Any, single-valued"),
-                "{declared}"
-            );
+            let stale = phase(&env, &port, 4, 1);
+            assert_eq!((stale.settled, stale.deferred, stale.abandoned), (0, 1, 0));
+            assert_eq!(port.queued(target()), vec![id]);
+            assert_eq!(env.worker.space_retries.lock().len, 0);
+            assert_eq!(phase(&env, &port, 4, 1).settled, 1);
+            assert_eq!(env.runs.load(Ordering::SeqCst), 2);
             assert_eq!(
-                port.predicates.borrow().as_slice(),
-                ["acme:role".to_owned(), "brain:hobby".to_owned()],
-            );
-        }
-
-        /// Each memory's planned entities are searched for duplicates in its
-        /// space before the commit, and the record carries the verdicts.
-        #[test]
-        fn space_drain_commits_the_duplicate_search_verdicts() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
-            port.attach_to.set(Some(EntityId::new()));
-            let report = phase(&env, &port, 4, 1);
-            assert_eq!(report.settled, 1);
-            assert_eq!(
-                port.searches.borrow().as_slice(),
-                [(
-                    SubjectId::from_bytes([0x5B; 16]),
-                    vec!["Alice Johnson".to_owned(), "Bob Smith".to_owned()],
-                )],
-            );
-            let committed: Vec<Member> = port
-                .calls
-                .borrow()
-                .iter()
-                .filter_map(|call| match call {
-                    Call::CommitBatch(_, members) => Some(members.clone()),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            assert_eq!(
-                committed,
-                [Member {
-                    attached: 2,
-                    ..graph_member(1)
-                }],
+                port.schema_ids.borrow().as_slice(),
+                [
+                    SchemaGenerationId::from_bytes([1; 32]),
+                    SchemaGenerationId::from_bytes([2; 32])
+                ],
             );
         }
 
@@ -15666,7 +14960,7 @@ define kind audit_entry {
         /// made while any tier of a micro-batch is still running.
         #[test]
         fn space_drain_never_calls_the_port_while_a_pipeline_runs() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=6).map(input).collect())],
@@ -15681,7 +14975,7 @@ define kind audit_entry {
         /// commits only the budget.
         #[test]
         fn space_drain_takes_no_more_than_the_cycle_budget() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=10).map(input).collect())],
@@ -15695,7 +14989,7 @@ define kind audit_entry {
         /// of at most one derivation record's members.
         #[test]
         fn space_drain_commits_a_micro_batch_in_record_sized_batches() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let count = MAX_DERIVATIONS_PER_RECORD as u64 + 4;
             let port = FakePort::new(
                 env.running.clone(),
@@ -15725,7 +15019,7 @@ define kind audit_entry {
                 ]
             };
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), queues());
             port.commit_answers.borrow_mut().push_back(queue_full(250));
             let report = phase(&env, &port, 32, 8);
@@ -15739,19 +15033,19 @@ define kind audit_entry {
                     Call::Load(target()),
                     Call::CommitBatch(
                         target(),
-                        vec![graph_member(1), graph_member(2), graph_member(3)]
+                        vec![complete_member(1), complete_member(2), complete_member(3)]
                     ),
                 ],
             );
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), queues());
             *port.pending_answer.borrow_mut() = Some(queue_full(250));
             let report = phase(&env, &port, 32, 8);
             assert!(report.queue_full);
             assert_eq!(port.calls(), vec![Call::Pending]);
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), queues());
             port.load_answers.borrow_mut().push_back(queue_full(250));
             let report = phase(&env, &port, 32, 8);
@@ -15765,7 +15059,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_backs_off_a_full_space_for_its_retry_hint_then_retries() {
             let retry_after_ms = 400;
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![
@@ -15785,7 +15079,7 @@ define kind audit_entry {
                 vec![
                     Call::Pending,
                     Call::Load(target()),
-                    Call::CommitBatch(target(), vec![graph_member(1), graph_member(2)]),
+                    Call::CommitBatch(target(), vec![complete_member(1), complete_member(2)]),
                 ],
             );
 
@@ -15801,7 +15095,7 @@ define kind audit_entry {
                 vec![
                     Call::Pending,
                     Call::Load(other()),
-                    Call::CommitBatch(other(), vec![graph_member(4)]),
+                    Call::CommitBatch(other(), vec![complete_member(4)]),
                 ],
                 "the full space is not reached before its retry hint",
             );
@@ -15818,7 +15112,7 @@ define kind audit_entry {
                 vec![
                     Call::Pending,
                     Call::Load(target()),
-                    Call::CommitBatch(target(), vec![graph_member(1), graph_member(2)]),
+                    Call::CommitBatch(target(), vec![complete_member(1), complete_member(2)]),
                     Call::Load(other()),
                 ],
             );
@@ -15830,7 +15124,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_full_listing_holds_back_the_phase_for_its_retry_hint() {
             let retry_after_ms = 400;
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             *port.pending_answer.borrow_mut() = Some(queue_full(retry_after_ms));
             let before_full = Instant::now();
@@ -15861,10 +15155,7 @@ define kind audit_entry {
         /// the next phase does not run its pipeline again before it is due.
         #[test]
         fn space_drain_transient_failure_backs_off() {
-            let env = setup(
-                brain_core::ExtractorKind::Llm,
-                Some(ExtractionFailureClass::Transient),
-            );
+            let env = setup(Some(ComposeFailure::Provider));
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             let report = phase(&env, &port, 32, 8);
             assert_eq!(report.backing_off, 1);
@@ -15891,7 +15182,7 @@ define kind audit_entry {
 
         #[test]
         fn space_drain_owner_fault_backoff_waits_and_resets() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2)])],
@@ -15913,7 +15204,7 @@ define kind audit_entry {
                     assert_eq!(port.take_calls(), vec![Call::Pending]);
 
                     if due == SECOND_NS {
-                        port.vocabulary_answers.borrow_mut().push_back(fault());
+                        port.load_answers.borrow_mut().push_back(fault());
                     } else if due == 3 * SECOND_NS {
                         port.commit_answers
                             .borrow_mut()
@@ -15923,7 +15214,10 @@ define kind audit_entry {
                     if due == SECOND_NS {
                         assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
                     } else {
-                        assert_eq!(port.batches(), vec![vec![graph_member(1), graph_member(2)]]);
+                        assert_eq!(
+                            port.batches(),
+                            vec![vec![complete_member(1), complete_member(2)]]
+                        );
                         assert_eq!(report.settled, if due == 8 * SECOND_NS { 2 } else { 0 });
                         if due == 3 * SECOND_NS {
                             assert_eq!(
@@ -15964,7 +15258,7 @@ define kind audit_entry {
 
         fn assert_whole_commit_spends_budget(fault: fn() -> SpaceDerivationPortError) {
             for count in [1, 3] {
-                let env = setup(brain_core::ExtractorKind::Pattern, None);
+                let env = setup(None);
                 let port = FakePort::new(
                     env.running.clone(),
                     vec![(target(), (1..=count).map(input).collect())],
@@ -15981,13 +15275,12 @@ define kind audit_entry {
                         let expected: Vec<_> = (1..=count)
                             .map(|slot| {
                                 if round < budget {
-                                    graph_member(slot)
+                                    complete_member(slot)
                                 } else {
                                     Member {
                                         memory_id: input(slot).memory_id(),
                                         abandoned: Some(abandonment_reason.clone()),
                                         entities: 0,
-                                        attached: 0,
                                     }
                                 }
                             })
@@ -16029,7 +15322,7 @@ define kind audit_entry {
         #[test]
         fn pending_abandonment_commits_after_owner_recovers() {
             for whole_batch in [true, false] {
-                let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+                let mut env = setup(None);
                 env.worker.retry_policy.max_apply_attempts_per_memory = 1;
                 let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
                 let id = input(1).memory_id();
@@ -16056,11 +15349,7 @@ define kind audit_entry {
                             .due()
                     };
                     let first_due = due();
-                    let expected = vec![(
-                        id,
-                        Some("space derivation refused: owner refused".into()),
-                        0,
-                    )];
+                    let expected = vec![(id, Some("assertion admission failed".into()), 0)];
 
                     let report = run_phase(&env, &port, 32, 8, || first_due).await;
                     assert_eq!(report.abandoned, 0);
@@ -16083,9 +15372,13 @@ define kind audit_entry {
 
         fn seed_abandonment(env: &Env, target: SpaceDerivationTarget, slot: u64, due: u64) {
             let mut retries = env.worker.space_retries.lock();
-            let id = input(slot).memory_id();
-            assert!(retries.admit(target, id).is_some());
-            retries.member_mut(target, id).abandon("pending", due);
+            let input = input(slot);
+            assert!(retries.admit(target, input.memory_id()).is_some());
+            let receipt =
+                failed_attempt(SpaceStageFailure::Detect(DetectFailure::Provider)).unwrap();
+            retries
+                .plan_abandonment(target, &input, receipt, due)
+                .unwrap();
         }
 
         fn reserve_target(i: usize) -> SpaceDerivationTarget {
@@ -16110,7 +15403,7 @@ define kind audit_entry {
                 SpaceRetries, MAX_TRACKED_APPLY_FAILURES, SPACE_RETRY_ORDINARY_CAPACITY,
             };
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let refused = [0, 1, 2, 3].map(reserve_target);
             let share = SPACE_RETRY_ORDINARY_CAPACITY / refused.len();
             let newcomer = other();
@@ -16247,7 +15540,7 @@ define kind audit_entry {
 
             let start = APPLY_FAILURE_STATE_TTL_NANOS;
             for free in 0..=2 {
-                let env = setup(brain_core::ExtractorKind::Pattern, None);
+                let env = setup(None);
                 let cap = SPACE_RETRY_ORDINARY_CAPACITY as u64;
                 let queue = [input(1), input(2)]
                     .into_iter()
@@ -16312,7 +15605,7 @@ define kind audit_entry {
                         }
                         let admitted = run_phase(&env, &port, 1, 8, || due + 60 * SECOND_NS).await;
                         assert_eq!(admitted.settled, 1);
-                        assert_eq!(port.batches(), vec![vec![graph_member(1)]]);
+                        assert_eq!(port.batches(), vec![vec![complete_member(1)]]);
                         assert_eq!(env.runs.load(Ordering::SeqCst), 1);
                     } else {
                         for round in 0..budget + 4 {
@@ -16337,13 +15630,12 @@ define kind audit_entry {
                             let expected: Vec<_> = (1..=free)
                                 .map(|slot| {
                                     if round < budget {
-                                        graph_member(slot)
+                                        complete_member(slot)
                                     } else {
                                         Member {
                                             memory_id: input(slot).memory_id(),
                                             abandoned: Some(fault().to_string()),
                                             entities: 0,
-                                            attached: 0,
                                         }
                                     }
                                 })
@@ -16368,7 +15660,7 @@ define kind audit_entry {
             use super::super::{SPACE_RETRY_NEWCOMER_RESERVE, SPACE_RETRY_ORDINARY_CAPACITY};
 
             for prefix in [EXTRACTION_QUEUE_MAX_SCAN, 8_192] {
-                let env = setup(brain_core::ExtractorKind::Pattern, None);
+                let env = setup(None);
                 let total = prefix + SPACE_RETRY_ORDINARY_CAPACITY;
                 let queue = (1..=total as u64).map(input).collect();
                 let port = FakePort::new(env.running.clone(), vec![(target(), queue)]);
@@ -16487,7 +15779,7 @@ define kind audit_entry {
                 assert_eq!(visited, targets.len());
             }
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let mut port = FakePort::new(env.running.clone(), Vec::new());
             Rc::get_mut(&mut port).unwrap().paged_targets = Some(vec![target()]);
             port.pending_answer
@@ -16510,7 +15802,7 @@ define kind audit_entry {
             });
 
             for gone in [true, false] {
-                let env = setup(brain_core::ExtractorKind::Pattern, None);
+                let env = setup(None);
                 let unrelated =
                     SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x7C; 16]));
                 let port = FakePort::new(env.running.clone(), vec![(other(), vec![input(1)])]);
@@ -16548,7 +15840,7 @@ define kind audit_entry {
                 });
             }
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), Vec::new());
             seed_abandonment(&env, target(), 1, u64::MAX);
             seed_abandonment(&env, other(), 1, u64::MAX);
@@ -16600,7 +15892,7 @@ define kind audit_entry {
                     .is_some());
             });
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), vec![(target(), Vec::new())]);
             seed_abandonment(&env, target(), 1, u64::MAX);
             glommio::LocalExecutor::default().run(async {
@@ -16610,16 +15902,7 @@ define kind audit_entry {
                 assert_eq!(env.worker.space_retries.lock().len, 1);
 
                 port.queues.borrow_mut()[0].1.push(input(1));
-                *env.worker
-                    .space_retries
-                    .lock()
-                    .member_mut(target(), input(1).memory_id()) =
-                    super::super::SpaceRetry::PendingAbandonment {
-                        reason: "pending".into(),
-                        attempt: None,
-                        attempts: 0,
-                        due: 0,
-                    };
+                seed_abandonment(&env, target(), 1, 0);
                 port.head_snapshot.replace(Some(Vec::new()));
                 let point_only = run_phase(&env, &port, 1, 8, || 0).await;
                 assert_eq!(point_only.abandoned, 1);
@@ -16630,28 +15913,18 @@ define kind audit_entry {
 
         #[test]
         fn space_drain_owner_fault_backoff_holds_and_drops_terminal_targets() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
-            let scope = ClassifierProgressScope::new(
-                target().namespace(),
-                target().space(),
-                input(1).memory_id(),
-            );
-            assert!(env.worker.space_classifier_progress.lock().admit(scope));
             let due = u64::from(NO_CREDENTIAL_RETRY_MS) * 1_000_000;
 
             glommio::LocalExecutor::default().run(async {
-                port.vocabulary_answers.borrow_mut().push_back(
-                    SpaceDerivationPortError::NoCredential("missing credential".into()),
-                );
+                port.load_answers
+                    .borrow_mut()
+                    .push_back(SpaceDerivationPortError::NoCredential(
+                        "missing credential".into(),
+                    ));
                 run_phase(&env, &port, 32, 8, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
-                assert!(env
-                    .worker
-                    .space_classifier_progress
-                    .lock()
-                    .reserved
-                    .contains(&scope));
 
                 run_phase(&env, &port, 32, 8, || due - 1).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
@@ -16665,17 +15938,11 @@ define kind audit_entry {
                 run_phase(&env, &port, 32, 8, || due + SECOND_NS - 1).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
 
-                port.vocabulary_answers
+                port.load_answers
                     .borrow_mut()
                     .push_back(SpaceDerivationPortError::SpaceGone);
                 run_phase(&env, &port, 32, 8, || due + SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
-                assert!(!env
-                    .worker
-                    .space_classifier_progress
-                    .lock()
-                    .reserved
-                    .contains(&scope));
 
                 port.load_answers
                     .borrow_mut()
@@ -16693,7 +15960,7 @@ define kind audit_entry {
                     vec![
                         Call::Pending,
                         Call::Load(target()),
-                        Call::CommitBatch(target(), vec![graph_member(1)]),
+                        Call::CommitBatch(target(), vec![complete_member(1)]),
                     ]
                 );
             });
@@ -16701,7 +15968,7 @@ define kind audit_entry {
 
         #[test]
         fn space_drain_owner_fault_backoff_evicts_at_capacity() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let space = |index: usize| {
                 SpaceDerivationTarget::new(
                     target().namespace(),
@@ -16744,10 +16011,7 @@ define kind audit_entry {
         /// refusal in a follow-up batch, while the rest of its batch commits.
         #[test]
         fn space_drain_permanent_failure_commits_abandoned() {
-            let env = setup(
-                brain_core::ExtractorKind::Llm,
-                Some(ExtractionFailureClass::Permanent),
-            );
+            let env = setup(Some(ComposeFailure::LimitExceeded));
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             let report = phase(&env, &port, 32, 8);
             assert_eq!(report.abandoned, 1);
@@ -16755,7 +16019,7 @@ define kind audit_entry {
             assert_eq!(commits.len(), 1);
             assert!(commits[0].1.as_deref().is_some_and(|r| !r.is_empty()));
 
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(2), input(3)])],
@@ -16770,12 +16034,11 @@ define kind audit_entry {
             assert_eq!(
                 port.batches(),
                 vec![
-                    vec![graph_member(2), graph_member(3)],
+                    vec![complete_member(2), complete_member(3)],
                     vec![Member {
                         memory_id: MemoryId::pack(7, 2, 1),
-                        abandoned: Some("space derivation refused: entity type".into()),
+                        abandoned: Some("assertion admission failed".into()),
                         entities: 0,
-                        attached: 0,
                     }],
                 ],
             );
@@ -16787,7 +16050,7 @@ define kind audit_entry {
         /// next cycle commits the unanswered members.
         #[test]
         fn space_drain_unanswered_members_stay_queued() {
-            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],
@@ -16799,8 +16062,8 @@ define kind audit_entry {
             assert_eq!(
                 port.batches(),
                 vec![
-                    vec![graph_member(1), graph_member(2)],
-                    vec![graph_member(3)],
+                    vec![complete_member(1), complete_member(2)],
+                    vec![complete_member(3)],
                 ],
             );
             assert_eq!(port.queued(target()), vec![MemoryId::pack(7, 2, 1)]);
@@ -16873,7 +16136,7 @@ define kind audit_entry {
                 }
             }
 
-            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let mut env = setup(None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],

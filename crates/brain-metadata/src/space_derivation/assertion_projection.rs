@@ -1,8 +1,3 @@
-#![expect(
-    dead_code,
-    reason = "owner publication consumes projections at cutover"
-)]
-
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
@@ -12,11 +7,11 @@ use std::{
 use brain_core::{
     nodes::{
         assertion::{
-            Assertion, AssertionLiteral, AssertionTime, EntityProvenance, FactType, Predicate,
-            SlotCitation, SlotRole, SlotValue, SourceRole,
+            Assertion, AssertionLiteral, AssertionTime, EntityProvenance, Predicate, SlotCitation,
+            SlotRole, SlotValue, SourceRole,
         },
         assertion_derivation::{
-            AdmissionReason, AssertionId, AssertionPredicateDef, AssertionSetRows,
+            AdmissionReason, AssertionPredicateDef, AssertionRowRef, AssertionSetRows,
             MAX_DERIVATION_CANDIDATES,
         },
         statement::{StatementObject, StatementValue},
@@ -80,15 +75,8 @@ pub struct AssertionEffects<'a> {
 
 /// The sealed assertion supplies roles, time and qualifications to each effect.
 pub struct ReplayAssertionEffects<'a> {
-    pub id: AssertionId,
-    pub occurrence: &'a Assertion,
+    pub row: AssertionRowRef<'a>,
     pub effects: AssertionEffects<'static>,
-}
-
-impl ReplayAssertionEffects<'_> {
-    pub fn event_time(&self) -> Option<&AssertionTime> {
-        (self.occurrence.fact_type() == FactType::Event).then(|| self.occurrence.time())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,18 +96,13 @@ impl ProjectionRefusal {
     }
 }
 
-pub enum ProjectionOutcome {
-    Prepared(PreparedAssertionEffects),
-    Refused(Vec<(AssertionId, ProjectionRefusal)>),
-}
-
 /// Refused candidates must be accounted for before the owner can seal the generation.
 pub fn project_assertions(
     input: &AdmissionInput<'_>,
     candidates: &[BoundCandidate],
     creations: &BTreeMap<EntityId, EntityCreation>,
     max_bytes: usize,
-) -> Result<ProjectionOutcome, OwnerRefusal> {
+) -> Result<PreparedAssertionEffects, OwnerRefusal> {
     let key = input.key();
     let assertions = candidates.iter().map(BoundCandidate::assertion);
     if candidates.len() > MAX_DERIVATION_CANDIDATES {
@@ -131,7 +114,6 @@ pub fn project_assertions(
         max_bytes: max_bytes.min(MAX_DERIVATION_RECORD_BYTES),
     };
     let mut previous = None;
-    let mut refused = Vec::new();
     let mut created = HashSet::new();
     for assertion in assertions {
         let ordinal = assertion.local_id();
@@ -140,20 +122,16 @@ pub fn project_assertions(
             return Err(OwnerRefusal::EffectsMismatch);
         }
         previous = Some(ordinal);
-        match project_row(input, assertion, creations, &mut created) {
-            Ok(effects) if refused.is_empty() => {
-                ciborium::into_writer(&effects, &mut writer)
-                    .map_err(|_| OwnerRefusal::EffectsLimit)?;
-            }
-            Ok(_) => {}
-            Err(reason) => refused.push((key.assertion_id(ordinal), reason)),
-        }
+        let effects =
+            project_row(input, assertion, creations, &mut created).map_err(|refusal| {
+                OwnerRefusal::Projection {
+                    ordinal,
+                    reason: refusal.admission_reason(),
+                }
+            })?;
+        ciborium::into_writer(&effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
-    if !refused.is_empty() {
-        return Ok(ProjectionOutcome::Refused(refused));
-    }
-    let effects = prepare_effects(input, writer.bytes.into_boxed_slice(), writer.max_bytes)?;
-    Ok(ProjectionOutcome::Prepared(effects))
+    prepare_effects(input, writer.bytes.into_boxed_slice(), writer.max_bytes)
 }
 
 fn project_row<'a>(
@@ -380,17 +358,13 @@ pub fn decode_assertion_effects<'a>(
     }
     let mut reader = Cursor::new(bytes);
     let mut rows = Vec::with_capacity(assertions.assertions().len());
-    for assertion in assertions.assertions() {
+    for row in assertions.rows() {
         let effects: AssertionEffects<'static> = ciborium::from_reader(&mut reader)
             .map_err(|error| OwnerRefusal::Publication(Box::new(error)))?;
-        if effects.ordinal != assertion.local_id() {
+        if effects.ordinal != row.id().ordinal() {
             return Err(OwnerRefusal::EffectsMismatch);
         }
-        rows.push(ReplayAssertionEffects {
-            id: assertions.key().assertion_id(effects.ordinal),
-            occurrence: assertion,
-            effects,
-        });
+        rows.push(ReplayAssertionEffects { row, effects });
     }
     if reader.position() != bytes.len() as u64 {
         return Err(OwnerRefusal::EffectsMismatch);

@@ -7,7 +7,7 @@ use brain_core::{
 };
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
-use crate::entity::ops::{fold_name, normalize_name, strip_leading_determiner, EntityOpError};
+use crate::entity::ops::{fold_name, EntityOpError};
 use crate::entity::subject_names::{subject_name_tag_normalized, SubjectNames};
 use crate::space_schema::{read_space_schema, SpaceSchemaError};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
@@ -151,7 +151,6 @@ impl<'a> ScopedRecallInventory<'a> {
             let Some(tag) = subject_name_tag_normalized(self.keys, &folded)? else {
                 return Ok(());
             };
-            let name = strip_leading_determiner(&folded);
             let names = SubjectNames::open(self.txn)?;
             let mut entries = names.entities(self.scope, tag)?;
             let entities = self.txn.open_table(ENTITIES_TABLE)?;
@@ -179,7 +178,7 @@ impl<'a> ScopedRecallInventory<'a> {
                     let (key, spelling) = entry?;
                     let spelling = spelling.value();
                     if spelling.key() == key.value()
-                        && self.live_spelling(&citations, &memories, &spelling, name, budget)?
+                        && self.live_spelling(&citations, &memories, &spelling, &folded, budget)?
                     {
                         budget.admit(matches, entity)?;
                         break;
@@ -195,7 +194,7 @@ impl<'a> ScopedRecallInventory<'a> {
         citations: &ReadOnlyTable<MentionCitationKey, MentionCitationRow>,
         memories: &ReadOnlyTable<[u8; 16], MemoryMetadata>,
         spelling: &EntityMentionRow,
-        name: &str,
+        folded: &str,
         budget: &mut InventoryBudget,
     ) -> Result<bool, InventoryLookupError> {
         let (lo, hi) = citations_for_mention_bounds(spelling.key());
@@ -240,7 +239,7 @@ impl<'a> ScopedRecallInventory<'a> {
                 Err(MentionKeyError::NoSubjectKey) => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
-            if normalize_name(payload.spelling()) != name {
+            if fold_name(payload.spelling()) != folded {
                 return Ok(false);
             }
             budget.probe()?;

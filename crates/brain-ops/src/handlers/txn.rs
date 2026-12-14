@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_core::nodes::source_context::SourceContext;
 use brain_core::{EdgeKind, MemoryId, NamespaceId, SpaceId, SubjectId, TrustTier};
 #[cfg(test)]
 use brain_core::{MemoryKind, SessionId};
@@ -234,7 +235,7 @@ pub use pending_edges::{PendingEdge, PendingEdgeState};
 /// commit-time batch + the read-your-writes lens need.
 #[derive(Debug, Clone)]
 pub struct BufferedEncode {
-    pub speaker: Option<String>,
+    pub source_context: Option<SourceContext>,
     pub memory_id: MemoryId,
     pub metadata: MemoryMetadata,
     pub text: String,
@@ -247,10 +248,6 @@ pub struct BufferedEncode {
     pub request_id: [u8; 16],
     pub request_hash: [u8; 32],
     pub created_at_unix_nanos: u64,
-    /// Client-supplied event time, echoed from the buffered ENCODE so the
-    /// committed `Phase::UpsertMemory` carries the same timeline a
-    /// non-transactional encode would.
-    pub occurred_at_unix_nanos: Option<u64>,
     pub space_id: brain_core::SpaceId,
     /// The subject this buffered memory is filed under (§3c), resolved from
     /// the credential at buffer time. Carried explicitly rather than decoded
@@ -1434,7 +1431,7 @@ mod tests {
             123,
         );
         BufferedEncode {
-            speaker: None,
+            source_context: None,
             memory_id,
             metadata,
             text: "test".into(),
@@ -1447,7 +1444,6 @@ mod tests {
             request_id,
             request_hash,
             created_at_unix_nanos: 123,
-            occurred_at_unix_nanos: None,
             space_id: authority.space(),
             subject,
             tier: authority.tier(),

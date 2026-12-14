@@ -166,11 +166,10 @@ async fn create_space(client: &mut TcpStream, stream_id: &mut u32) {
 /// extraction as its pending stages.
 async fn encode(client: &mut TcpStream, stream_id: &mut u32, text: &str) {
     let req = EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 1,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,

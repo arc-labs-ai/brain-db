@@ -101,7 +101,7 @@ fn consolidated_memory(
         WriteId::from_request(request, space),
         space,
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: memory,
             text: "a summary of both memories".into(),
             vector: Box::new([0.4; brain_core::VECTOR_DIM]),
@@ -111,7 +111,6 @@ fn consolidated_memory(
             subject: None,
             tier: TrustTier::Observed,
             created_at_unix_nanos: STEP_AT,
-            occurred_at_unix_nanos: None,
             arena_slot: memory.slot(),
             embedding_model_fp: MODEL,
             content_hash: None,

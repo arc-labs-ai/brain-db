@@ -8,6 +8,8 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{
     EdgeKind, EdgeKindRef, EdgeOrigin, EntityId, MemoryId, MemoryKind, NamespaceId, NodeRef,
     RequestId, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX,
@@ -750,6 +752,22 @@ fn generation_payload_keys(
 const RESIDENT_ENCODE_REQUEST: RequestId = RequestId(Uuid::from_bytes([41; 16]));
 const RESIDENT_ENCODE_VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core::VECTOR_DIM];
 
+fn dated_source_context(nanos: i128) -> SourceContext {
+    SourceContext::new(
+        Some(SourceTime::Instant {
+            nanos,
+            precision: TimePrecision::Nanos,
+            zone: None,
+        }),
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap()
+}
+
 fn resident_encode_payload(
     identity: SpaceIdentity,
     memory_id: MemoryId,
@@ -759,20 +777,29 @@ fn resident_encode_payload(
 ) -> SpaceEncodePayload {
     let space_id = identity.space();
     let namespace_id = memory_id.namespace();
+    let scope = brain_metadata::RowScope::new(namespace_id, space_id);
     let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
         Some(keys),
-        brain_metadata::RowScope::new(namespace_id, space_id),
+        scope,
         memory_id,
         None,
         text,
         &RESIDENT_ENCODE_VECTOR,
     )
     .unwrap();
+    let sealed_source_context = brain_metadata::recovery::memory::seal_encode_source_context(
+        Some(keys),
+        scope,
+        memory_id,
+        None,
+        Some(&dated_source_context(200)),
+    )
+    .unwrap();
     SpaceEncodePayload::new(
         identity,
         RESIDENT_ENCODE_REQUEST,
         EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context,
             memory_id,
             request_id: RequestId::from([42; 16]),
             space_id,
@@ -790,7 +817,6 @@ fn resident_encode_payload(
             response_payload: Vec::new(),
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: Some(200),
             created_at_unix_nanos: 300,
             subject: None,
             tier: TrustTier::Observed as u8,
@@ -1936,12 +1962,21 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
         let txn = db.write_txn().unwrap();
         let keys = recall_keys(None).unwrap();
         let scope = brain_metadata::RowScope::new(authored.namespace(), identity.space());
-        let sealed = brain_metadata::recovery::memory::seal_encode_speaker(
+        let context = brain_core::nodes::source_context::SourceContext::new(
+            None,
+            None,
+            Some(brain_core::nodes::source_context::SourceIdentity::new(author.into()).unwrap()),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
             Some(&keys),
             scope,
             authored,
             None,
-            Some(author),
+            Some(&context),
         )
         .unwrap();
         {
@@ -1949,7 +1984,7 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
             let id = authored.to_be_bytes();
             let row = memories.get(id).unwrap().unwrap().value();
             memories
-                .insert(id, row.with_sealed_speaker(sealed))
+                .insert(id, row.with_sealed_source_context(sealed))
                 .unwrap();
         }
         let indexing = brain_metadata::LexicalIndexing::new(&ProcessLexicalAnalyzer, &keys);
@@ -2038,7 +2073,20 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
                 text.into(),
                 recall_unit_vector(),
                 Vec::new(),
-                Some(speaker.into()),
+                Some(
+                    brain_core::nodes::source_context::SourceContext::new(
+                        None,
+                        None,
+                        Some(
+                            brain_core::nodes::source_context::SourceIdentity::new(speaker.into())
+                                .unwrap(),
+                        ),
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                ),
             )
             .unwrap();
         if forgotten {
@@ -7479,11 +7527,10 @@ mod stats_crash {
         )
         .with_operation_key(REQUEST);
         let request = RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: Some(dated_source_context(1)),
             text: "one durable memory across the stats crash".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: Some(1),
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -7998,11 +8045,10 @@ mod native_encode_owner {
     fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> (EncodeRequest, [u8; 16]) {
         (
             EncodeRequest {
-                speaker: None,
+                source_context: Some(dated_source_context(1)),
                 text: text.into(),
                 session_id: 0,
                 txn_id,
-                occurred_at_unix_nanos: Some(1),
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: false,

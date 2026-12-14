@@ -21,7 +21,7 @@ use brain_workers::SpaceLinkProposal;
 use tracing::Instrument;
 
 use super::super::erasure::{SpaceSubjectEraseOutcome, SpaceSubjectErasure};
-use super::derivation::{encode, extracted_graph, target};
+use super::derivation::{encode, target};
 use super::*;
 
 const ALICE: SubjectId = SubjectId::from_bytes([0x41; 16]);
@@ -300,7 +300,7 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
             WriteId::from_request(request, first.space()),
             first.space(),
             Phase::UpsertMemory {
-                speaker: None,
+                source_context: None,
                 id: unindexed,
                 text: TEXT.into(),
                 vector: Box::new([0.0; VECTOR_DIM]),
@@ -310,7 +310,6 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
                 subject: MemorySubject::for_scope(fixture.namespace, first.space(), None).unwrap(),
                 tier: tenant.trust_tier(),
                 created_at_unix_nanos: 100,
-                occurred_at_unix_nanos: None,
                 arena_slot: 3,
                 embedding_model_fp: [1; 16],
                 content_hash: None,
@@ -716,7 +715,7 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
         encode(&fixture, &owner, &drain, 1, 1).await;
         let derive = glommio::spawn_local(owner.clone().commit_derivations(
             first,
-            vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+            vec![AssertionFixture::ORGANIZATION.load(&owner, first, fixture.memory(1)).await],
         ));
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
         derive.await.unwrap();

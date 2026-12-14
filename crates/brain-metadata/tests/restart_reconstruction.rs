@@ -45,7 +45,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId, TrustTier};
+use brain_core::{
+    nodes::source_context::SourceContext,
+    time::{SourceTime, TimePrecision},
+    MemoryId, MemoryKind, RequestId, SessionId, SpaceId, TrustTier,
+};
+use brain_metadata::recovery::memory::{seal_encode_payloads, seal_encode_source_context};
 use brain_metadata::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::fingerprint::{fingerprint_key, FINGERPRINTS_TABLE};
@@ -71,6 +76,11 @@ use redb::ReadableTable;
 const SHARD_UUID: [u8; 16] = [0xAB; 16];
 const ARENA_CAPACITY_SLOTS: u64 = 64;
 const T0: u64 = 1_700_000_000_000_000_000;
+const SAID_AT: SourceTime = SourceTime::Instant {
+    nanos: T0 as i128 - 1_000,
+    precision: TimePrecision::Nanos,
+    zone: None,
+};
 const NAMESPACE: u32 = 7;
 const SPACE: [u8; 16] = [0x5C; 16];
 
@@ -266,7 +276,7 @@ fn memory_subject(subject: Option<[u8; 16]>) -> Option<MemorySubject> {
 }
 
 /// One ENCODE record carrying every optional field a memory can own: a
-/// subject, an event time, a vector, an inline edge, a dedup opt-in, an
+/// subject, a source time, a vector, an inline edge, a dedup opt-in, an
 /// idempotency response and a session.
 ///
 /// **The text and the vector are SEALED here, by the fixture, because that is
@@ -276,18 +286,30 @@ fn memory_subject(subject: Option<[u8; 16]>) -> Option<MemorySubject> {
 /// testing a record the write path cannot produce.
 fn encode_payload(slot: u64, subject: Option<[u8; 16]>) -> EncodePayload {
     let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
-    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
-        Some(&keys as &dyn brain_metadata::tables::entity_mention::SubjectDataKeys),
+    let memory_id = memory_id(slot);
+    let row_subject = memory_subject(subject);
+    let sealed = seal_encode_payloads(
+        Some(&keys),
         scope(),
-        memory_id(slot),
-        memory_subject(subject),
+        memory_id,
+        row_subject,
         FIXTURE_TEXT,
         &fixture_vector(),
     )
     .expect("the fixture key source holds both the subject and the space key");
+    let source_context = SourceContext::new(Some(SAID_AT), None, None, None, None, Vec::new())
+        .expect("the fixture source context is valid");
+    let sealed_source_context = seal_encode_source_context(
+        Some(&keys),
+        scope(),
+        memory_id,
+        row_subject,
+        Some(&source_context),
+    )
+    .expect("the fixture source context seals under the memory key");
     EncodePayload {
-        sealed_speaker: Vec::new(),
-        memory_id: memory_id(slot),
+        sealed_source_context,
+        memory_id,
         request_id: RequestId::from([slot as u8; 16]),
         space_id: SpaceId::from(SPACE),
         namespace_id: brain_core::NamespaceId::from(NAMESPACE),
@@ -308,7 +330,6 @@ fn encode_payload(slot: u64, subject: Option<[u8; 16]>) -> EncodePayload {
         content_hash: Some(brain_metadata::tables::fingerprint::content_hash(
             FIXTURE_TEXT,
         )),
-        occurred_at_unix_nanos: Some(T0 - 1_000),
         created_at_unix_nanos: T0,
         subject,
         tier: TrustTier::Observed as u8,
@@ -402,11 +423,11 @@ fn a_replayed_memorys_row_is_readable_after_replay_and_after_a_clean_restart() {
         Some(fixture_subject()),
         "the subject the RECORD named, not whatever identity is connected now",
     );
-    assert_eq!(
-        after_replay.occurred_at_unix_nanos,
-        Some(T0 - 1_000),
-        "the client's event time survives replay or the timeline is silently lost",
-    );
+    let source = after_replay
+        .open_source_context(db.subject_keys())
+        .expect("the replayed source context opens under the memory key")
+        .expect("replay preserves the source context");
+    assert_eq!(source.said_at(), Some(&SAID_AT));
     drop(db);
 
     let reopened = env.open();
@@ -894,6 +915,7 @@ fn a_replayed_memorys_bundle_is_readable_after_restart() {
     let bundle = open_bundle(&db, id).expect("replay seals a write-artifact bundle");
     let stage = bundle.record.as_ref().expect("the record stage is rebuilt");
     assert_eq!(stage.memory_id, u128::from_be_bytes(id.to_be_bytes()));
+    assert_eq!(stage.said_at, Some(SAID_AT));
     assert_eq!(stage.text_len as usize, FIXTURE_TEXT.len());
     assert_eq!(stage.vector_dim as usize, brain_core::VECTOR_DIM);
     assert!(

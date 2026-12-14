@@ -393,24 +393,36 @@ impl SpaceOperations {
                                     .get(source.to_be_bytes())
                                     .map_err(unavailable)?
                                     .map(|row| row.value());
-                                let receipt = match memory {
-                                    Some(row) if row.is_active() => {
-                                        brain_metadata::read_source_extraction_receipt(
-                                            txn,
-                                            identity,
-                                            scope,
-                                            source,
-                                            row.subject(),
-                                            read.keys(),
-                                        )
-                                        .map_err(unavailable)?
-                                    }
-                                    _ => None,
-                                };
                                 let settlement = if wait_for_write {
                                     read_write_settlement(txn, write).map_err(unavailable)?
                                 } else {
                                     WriteSettlement::Complete
+                                };
+                                let receipt = match memory {
+                                    Some(row) if row.is_active() && scope.owns(row.namespace_id, row.space_id_bytes) => {
+                                        let failed = brain_metadata::read_failed_derivation_receipt(
+                                            txn, identity, scope, &row, read.keys(),
+                                            brain_protocol::ops::assertion_read::DERIVATION_RECEIPT_MAX_ROWS,
+                                        ).map_err(unavailable)?;
+                                        if failed.is_some() {
+                                            return Ok::<_, OpError>((failed, settlement));
+                                        }
+                                        let payload_key = read.keys().payload_key(row.subject()).map_err(unavailable)?;
+                                        let text = brain_metadata::TextReader::open(txn, Some(payload_key.as_ref()), scope)
+                                            .and_then(|reader| reader.get_string_of_row(&row))
+                                            .map_err(unavailable)?
+                                            .unwrap_or_default();
+                                        brain_metadata::SpaceAssertionTable::for_generation(identity, scope.namespace(), read.keys())
+                                            .read(txn, source, row.subject(), &text)
+                                            .map_err(unavailable)?
+                                            .map(|(_, set)| brain_metadata::project_derivation_receipt(
+                                                &set,
+                                                brain_protocol::ops::assertion_read::DERIVATION_RECEIPT_MAX_ROWS,
+                                            ))
+                                            .transpose()
+                                            .map_err(unavailable)?
+                                    }
+                                    _ => None,
                                 };
                                 Ok::<_, OpError>((receipt, settlement))
                             })
@@ -426,7 +438,6 @@ impl SpaceOperations {
         };
 
         let elapsed = |from: Instant| u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let extraction = super::derivation::project_extraction_receipt(receipt.as_ref());
         let mut stages = Vec::with_capacity(response.pending_stages.len().max(1));
         for kind in response.pending_stages.iter().copied().chain(
             (response.pending_stages.is_empty() && receipt.is_some())
@@ -453,7 +464,7 @@ impl SpaceOperations {
                 status,
                 latency_us: elapsed(began),
                 detail: String::new(),
-                artifact: extraction
+                artifact: receipt
                     .as_ref()
                     .filter(|_| kind == StageKind::Extractor)
                     .map(|receipt| EncodeStageArtifact {

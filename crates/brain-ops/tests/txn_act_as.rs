@@ -205,11 +205,10 @@ fn txn_begun_with_act_as_buffers_encode_under_delegated_identity() {
         let context = fixture.context_for(space);
         let prepared = ValidatedNativeEncode::new(
             EncodeRequest {
-                speaker: None,
                 text: "the acme deployment shipped on friday".into(),
                 session_id: 1,
                 txn_id: Some(txn_id),
-                occurred_at_unix_nanos: None,
+                source_context: None,
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: false,

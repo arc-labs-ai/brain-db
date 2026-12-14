@@ -50,6 +50,21 @@ pub mod text;
 pub mod vector_pointer;
 pub mod worker_checkpoints;
 
+/// A memory's sealed active generation, canonical assertions and stage receipt.
+pub const SPACE_ASSERTION_SETS_TABLE: redb::TableDefinition<[u8; 16], (u64, &[u8])> =
+    redb::TableDefinition::new("__space_assertion_sets");
+
+/// Namespace, space and memory map to grace expiry, publication LSN and sealed set.
+pub type AssertionForgetUndoKey = (u32, [u8; 16], [u8; 16]);
+pub const SPACE_ASSERTION_FORGET_UNDO_TABLE: redb::TableDefinition<
+    AssertionForgetUndoKey,
+    (u64, u64, &[u8]),
+> = redb::TableDefinition::new("__space_assertion_forget_undo");
+
+/// The newest rebuild target and cursor in an exact-space records database.
+pub const SPACE_SCHEMA_REBUILD_STATE_TABLE: redb::TableDefinition<(), &[u8]> =
+    redb::TableDefinition::new("__space_schema_rebuild_state");
+
 /// An invalid archive at a specific durable table address.
 #[derive(Debug, thiserror::Error)]
 #[error("invalid stored row in {table} at key {key}: {source}")]
@@ -344,6 +359,9 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     crate::SpaceCreateReceipt::materialize_table(wtxn)?;
     crate::entity::duplicates::materialize_merge_proposal_tables(wtxn)?;
     crate::space_schema::materialize_space_schema_tables(wtxn)?;
+    let _ = wtxn.open_table(SPACE_SCHEMA_REBUILD_STATE_TABLE)?;
+    let _ = wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
+    let _ = wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?;
     crate::space_usage::materialize_space_usage_tables(wtxn)?;
     crate::space_link::materialize_space_link_tables(wtxn)?;
     crate::space_work_hint::materialize_work_pending_table(wtxn)?;

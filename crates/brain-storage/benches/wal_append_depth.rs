@@ -65,7 +65,7 @@ fn bytes16(seed: u64) -> [u8; 16] {
 
 fn record(ns: u32, slot: u64) -> WalRecord {
     let payload = EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: MemoryId::pack(ns, slot, 1),
         request_id: RequestId::from(bytes16(slot * 7 + u64::from(ns))),
         space_id: SpaceId::from(bytes16(u64::from(ns) * 1_000_003)),
@@ -86,7 +86,6 @@ fn record(ns: u32, slot: u64) -> WalRecord {
         response_payload: vec![],
         deduplicate: false,
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: 1_700_000_000_000_000_000,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,

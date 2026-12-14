@@ -1786,11 +1786,10 @@ mod tests {
         let _ = dispatch_frame(build_hello_frame(), &mut state, &topo);
         // Try an ENCODE while still AwaitingAuth.
         let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: "hello".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
@@ -2010,11 +2009,10 @@ mod tests {
 
     fn encode_op_frame() -> Frame {
         let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: "hello".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
@@ -2412,6 +2410,9 @@ mod tests {
     /// space-derived, which a table-level test cannot see.
     #[test]
     fn two_spaces_of_one_namespace_dispatch_to_the_same_shard() {
+        use brain_core::nodes::source_context::{Locale, SourceContext};
+        use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+
         const SHARDS: u16 = 8;
         let topo = test_topology_shards(SHARDS);
         let routing = topo.routing.load_full();
@@ -2457,15 +2458,27 @@ mod tests {
         }
         let (space_a, space_b) = pair.expect("two space selectors must hash apart across 8 shards");
 
+        let source_context = SourceContext::new(
+            Some(SourceTime::Civil {
+                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                precision: TimePrecision::Minute,
+            }),
+            Some(Locale::new("en-US".into()).unwrap()),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
         // Both spaces dispatch to the namespace's one shard.
         let mut shards_reached = std::collections::HashSet::new();
         for (stream, sel) in [(11u32, &space_a), (13, &space_b)] {
             let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
-                speaker: None,
+                source_context: Some(source_context.clone()),
                 text: "hello".into(),
                 session_id: 0,
                 txn_id: None,
-                occurred_at_unix_nanos: None,
                 act_as: Some(brain_protocol::ActAs {
                     namespace: tenant.to_owned(),
                     space: sel.clone(),
@@ -2479,6 +2492,7 @@ mod tests {
             match dispatch_frame(frame, &mut state, &topo) {
                 Action::OpDispatch(op) => {
                     shards_reached.insert(op.target_shard);
+                    assert_eq!(op.req, body);
                 }
                 _ => panic!("expected OpDispatch for ENCODE on space selector {sel}"),
             }

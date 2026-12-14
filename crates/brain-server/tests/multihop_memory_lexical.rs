@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_core::nodes::source_context::{SourceContext, SourceIdentity};
+use brain_core::time::{SourceTime, TimePoint, TimePrecision};
 use brain_core::{EntityId, SessionId, SpaceId};
 use brain_crypto::{GenerationBindingId, GenerationKeyReader, KeyRing};
 use brain_index::tantivy_shard::{EncryptedDirectory, LexicalCoverage, LexicalFrontier};
@@ -89,16 +91,29 @@ async fn encode(
     text: &str,
     speaker: &str,
     session_id: u64,
-    occurred: u64,
+    said_at: u64,
     txn_id: Option<[u8; 16]>,
 ) -> EncodeResponse {
     match client
         .call(RequestBody::Encode(EncodeRequest {
-            speaker: Some(speaker.into()),
+            source_context: Some(
+                SourceContext::new(
+                    Some(SourceTime::Instant {
+                        nanos: i128::from(said_at),
+                        precision: TimePrecision::Nanos,
+                        zone: None,
+                    }),
+                    None,
+                    Some(SourceIdentity::new(speaker.into()).unwrap()),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap(),
+            ),
             text: text.into(),
             session_id,
             txn_id,
-            occurred_at_unix_nanos: Some(occurred),
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: true,
@@ -504,10 +519,25 @@ fn check_fields(
     assert!(second_score > &0.0);
 
     let record_time = rows[0].created_at_unix_nanos;
-    let event_time = rows[0].occurred_at_unix_nanos.unwrap();
-    assert_ne!(record_time, event_time);
+    let source = rows[0]
+        .open_source_context(Some(generation.keys.as_ref()))
+        .unwrap()
+        .expect("dated memory source");
+    let said_at = *source.said_at().unwrap();
+    assert_eq!(
+        said_at,
+        SourceTime::Instant {
+            nanos: 100,
+            precision: TimePrecision::Nanos,
+            zone: None,
+        }
+    );
+    let TimePoint::Instant(nanos) = said_at.point() else {
+        panic!("source time must be an instant");
+    };
+    let source_time = u64::try_from(nanos).unwrap();
+    assert_ne!(record_time, source_time);
     positional.filters.record_time_ns = Some(record_time..=record_time);
-    positional.filters.event_time_ns = Some(event_time..=event_time);
     assert_eq!(
         generation
             .check_reader(&positional)
@@ -517,9 +547,11 @@ fn check_fields(
             .collect::<Vec<_>>(),
         [adjacent]
     );
-    positional.filters.record_time_ns = Some(event_time..=event_time);
+    positional.filters.record_time_ns = Some(source_time..=source_time);
     assert!(generation.check_reader(&positional).0.is_empty());
     positional.filters.record_time_ns = None;
+    positional.filters.event_time_ns = Some(source_time..=source_time);
+    assert!(generation.check_reader(&positional).0.is_empty());
     positional.filters.event_time_ns = Some(record_time..=record_time);
     assert!(generation.check_reader(&positional).0.is_empty());
     positional.filters.event_time_ns = None;
@@ -536,6 +568,9 @@ async fn assert_committed_id_collision_refused(
     target: u128,
 ) {
     let row = generation.rows(&[target]).remove(0);
+    let source_context = row
+        .open_source_context(Some(generation.keys.as_ref()))
+        .unwrap();
     let store = Arc::new(TxnStore::new());
     let authority = TxnAuthority::new(
         generation.identity,
@@ -551,7 +586,7 @@ async fn assert_committed_id_collision_refused(
     store
         .with_scoped_buffer(TXN, &authority, |buffer| {
             buffer.push_encode(BufferedEncode {
-                speaker: Some(SPEAKER.into()),
+                source_context,
                 memory_id: row.memory_id(),
                 text: REPLACEMENT.into(),
                 vector: [0.0; brain_embed::VECTOR_DIM],
@@ -563,7 +598,6 @@ async fn assert_committed_id_collision_refused(
                 request_id: [4; 16],
                 request_hash: [5; 32],
                 created_at_unix_nanos: row.created_at_unix_nanos,
-                occurred_at_unix_nanos: row.occurred_at_unix_nanos,
                 space_id: generation.address.space(),
                 subject: row.subject().map(|subject| {
                     brain_metadata::tables::memory::MemorySubject::new(subject).unwrap()

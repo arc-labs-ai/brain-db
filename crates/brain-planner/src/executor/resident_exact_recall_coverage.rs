@@ -588,6 +588,8 @@ impl CoverageHit {
 
     pub fn hydrate(self, edges: Option<MemoryEdgePage>, weight: RecallWeight) -> ResidentMemoryHit {
         ResidentMemoryHit {
+            assertion_time: None,
+            said_at: None,
             row: self.row,
             text: self.text,
             ranking: self.ranking,

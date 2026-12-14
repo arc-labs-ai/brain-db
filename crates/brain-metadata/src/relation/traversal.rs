@@ -10,9 +10,10 @@
 
 use std::collections::HashSet;
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{EntityId, RelationId, RelationTypeId};
 
-use super::ops::{relation_list_from, relation_list_to, RelationListFilter, RelationOpError};
+use super::ops::{relation_list_for_expansion, RelationListFilter, RelationOpError};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,8 @@ pub struct TraversalStep {
     pub from: EntityId,
     pub to: EntityId,
     pub relation_type: RelationTypeId,
+    pub polarity: Polarity,
+    pub modality: Modality,
     /// 1-indexed depth from `start`.
     pub depth: u8,
 }
@@ -151,6 +154,8 @@ pub fn traverse(
                     from: n.directed_from,
                     to: n.directed_to,
                     relation_type: n.relation_type,
+                    polarity: n.polarity,
+                    modality: n.modality,
                     depth: current_depth,
                 };
                 let mut new_path = partial.clone();
@@ -180,6 +185,8 @@ pub fn traverse(
 struct Edge {
     relation_id: RelationId,
     relation_type: RelationTypeId,
+    polarity: Polarity,
+    modality: Modality,
     /// The entity on the **other** side of this edge from the
     /// current node. Used for the visited-set check.
     other: EntityId,
@@ -224,38 +231,21 @@ fn expand(
         TraversalDirection::Incoming | TraversalDirection::Both
     );
 
-    if direction_outgoing {
-        for r in relation_list_from(rtxn, scope, node, &list_filter)? {
-            if !want_type(r.relation_type) {
-                continue;
-            }
-            let other = if r.from_entity == node {
-                r.to_entity
-            } else if r.is_symmetric && r.to_entity == node {
-                r.from_entity
-            } else {
-                continue;
-            };
-            if seen.insert((r.id, other)) {
-                out.push(Edge {
-                    relation_id: r.id,
-                    relation_type: r.relation_type,
-                    other,
-                    directed_from: r.from_entity,
-                    directed_to: r.to_entity,
-                });
-            }
+    for (include, outgoing) in [(direction_outgoing, true), (direction_incoming, false)] {
+        if !include {
+            continue;
         }
-    }
-    if direction_incoming {
-        for r in relation_list_to(rtxn, scope, node, &list_filter)? {
-            if !want_type(r.relation_type) {
-                continue;
-            }
-            let other = if r.to_entity == node {
-                r.from_entity
-            } else if r.is_symmetric && r.from_entity == node {
-                r.to_entity
+        for r in relation_list_for_expansion(rtxn, scope, node, &list_filter, outgoing, want_type)?
+        {
+            let (anchor, opposite) = if outgoing {
+                (r.from_entity, r.to_entity)
+            } else {
+                (r.to_entity, r.from_entity)
+            };
+            let other = if anchor == node {
+                opposite
+            } else if r.is_symmetric && opposite == node {
+                anchor
             } else {
                 continue;
             };
@@ -263,6 +253,8 @@ fn expand(
                 out.push(Edge {
                     relation_id: r.id,
                     relation_type: r.relation_type,
+                    polarity: r.polarity,
+                    modality: r.modality,
                     other,
                     directed_from: r.from_entity,
                     directed_to: r.to_entity,

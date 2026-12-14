@@ -1,4 +1,4 @@
-//! LLM extractor — Tier 3.
+//! Provider-backed assertion composition and explicit LLM extractors.
 //!
 //! Wraps an [`brain_llm::LlmClient`] (Anthropic / OpenAI) behind the
 //! [`crate::framework::extractor::Extractor`] trait with a per-shard
@@ -23,5 +23,7 @@ mod cache;
 mod extractor;
 pub mod validation;
 
-pub use extractor::{BuildRequestStats, LlmExtractor, LlmExtractorInner, DEFAULT_LLM_MAX_TOKENS};
+pub use extractor::{
+    BuildRequestStats, LlmComposer, LlmExtractor, LlmExtractorInner, DEFAULT_LLM_MAX_TOKENS,
+};
 pub use validation::ResponseSchema;

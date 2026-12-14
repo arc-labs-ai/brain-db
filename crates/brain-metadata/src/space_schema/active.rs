@@ -29,6 +29,25 @@ pub struct SchemaSnapshotLimits {
 }
 
 impl SchemaSnapshotLimits {
+    /// Format ceiling used when compiling the fixed embedded schema.
+    pub const EMBEDDED: Self = {
+        let bytes = brain_protocol::MAX_PAYLOAD_BYTES;
+        let labels = u16::MAX as usize + 1;
+        Self {
+            view: SchemaViewLimits {
+                max_entries: bytes / size_of::<SchemaItem>(),
+                max_text_bytes: bytes,
+            },
+            max_label_groups: labels,
+            max_labels: labels,
+            max_labels_per_group: labels,
+            max_prompt_tokens: bytes,
+            max_canonical_bytes: bytes,
+            max_snapshot_bytes: bytes,
+            max_preparation_bytes: bytes,
+        }
+    };
+
     fn canonical_cap(self) -> usize {
         self.max_canonical_bytes.min(u32::MAX as usize)
     }
@@ -272,6 +291,14 @@ impl SystemSchemaBaseline {
             document,
             effective,
         })
+    }
+
+    /// The initial effective schema contains exactly the checked embedded declarations.
+    pub fn initial(
+        self: &Arc<Self>,
+        identity: SpaceIdentity,
+    ) -> Result<ActiveSchemaSnapshot, ActiveSchemaError> {
+        ActiveSchemaSnapshot::bind(identity, 0, Arc::clone(self), Arc::clone(&self.effective))
     }
 }
 

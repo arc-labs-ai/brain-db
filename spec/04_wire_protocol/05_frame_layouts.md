@@ -45,15 +45,16 @@ It is honored only if the connection principal holds `can_act_as` and `act_as.na
 
 ### 1. ENCODE_REQ (0x20)
 
-`ENCODE` expresses client **intent only**: the text to remember, where it belongs, and when its content happened. Everything mechanical — the memory `kind`, its `salience`, whether the write deduplicates against an existing row, and which edges get wired — is decided by the write router, server-side. Clients do not (and cannot) dictate that machinery; they say *what* to remember, not *how* to file it.
+`ENCODE` accepts an utterance, its destination and optional source context.
+The write router assigns the memory's kind and salience, applies the dedup
+policy and schedules derivation.
 
 ```rust
 struct EncodeRequest {
-    speaker: Option<String>,                 // normalized turn author; omitted when absent
     text: String,
     session_id: SessionId,                   // 8 bytes / u64; 0 = the default session
     txn_id: Option<TxnId>,                   // 16 bytes; if part of a transaction
-    occurred_at_unix_nanos: Option<u64>,     // client event time; None when unknown
+    source_context: Option<SourceContext>,
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
     wait: WaitMode,                          // Ack (default, omitted) | Derived
     allow_duplicates: bool,                  // default false (omitted); opt out of content dedup
@@ -68,17 +69,45 @@ enum WaitMode {
 Fields:
 
 - `text` — the content to encode. UTF-8. Maximum length is 1 MiB (`MAX_TEXT_BYTES`), fixed in the build: there is no config key for it. Text that is longer than that, or empty **after a Unicode-whitespace trim** — so `" "` is empty — is rejected with `InvalidArgument` naming the `text` field.
-- `speaker` — optional author of the turn. The supplied and normalized forms must each fit in 256 UTF-8 bytes. Empty names and control characters are refused with an invalid-request error naming `speaker`. Names use entity-name normalization.
+- `source_context` — optional [source metadata](#11-source-context), carried
+  separately from the utterance. Event time is derived per assertion.
 - `session_id` — the session to encode into, an opaque client-chosen `u64`. `0` is the default session. A session is a **soft grouping within a space**, never an isolation boundary; see [`../02_data_model/03_sessions.md`](../02_data_model/03_sessions.md).
 - For an idempotent retry, reuse the envelope’s `idempotency_key`.
 - `txn_id` — if non-None, the encode is buffered as part of the transaction and applied at `TXN_COMMIT`.
-- `occurred_at_unix_nanos` — client-supplied **event time**: when the memory's content actually happened, as opposed to `created_at` (the server's write time). `None` when the client doesn't know it. Lets time-aware clients store the real timeline instead of cramming dates into the text; echoed back on `RECALL` (`MemoryResult.occurred_at_unix_nanos`) and carried durably through the WAL so it survives recovery.
-- `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, text and normalized speaker)`: a repeat with byte-identical text and the same speaker returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` when the same text is a genuinely distinct observation that must coexist — e.g. the same fact re-stated at a different `occurred_at`.
+- `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, text and normalized speaker)`: a repeat with byte-identical text and the same speaker returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` to retain a distinct observation with the same text and speaker at a different said-at.
 - `wait` — the single write-completion knob. `Ack` (the wire default, omitted) returns as soon as the WAL record is durable; the async derivation stages (auto-edge / temporal-edge / extractor / HyPE) run in the background. Use the response `lsn` to identify the write in the SUBSCRIBE lifecycle journal. `Derived` blocks until that derivation completes and returns a populated `trace: EncodeTrace` (§37.1) — the per-stage timeline plus every artifact the write produced. `Derived` is bounded by the shard's trace drain window so a stalled worker cannot hang the call; stragglers are marked `Timeout` and still land in `MEMORY_INSPECT` later.
 
 **API convention:** writes take `wait`; reads take `trace: bool`. They are never both on one op. On a write, waiting and the trace payload are one decision — the only reason to wait for async derivation is to observe it — so one knob controls both. On a read there is no async to wait for, so `trace` is a pure observability toggle with no timing effect.
 
 There is no `kind`, `salience_hint`, `edges` or `deduplicate` field. Kind and salience are router-owned (today every text encode files as `Episodic` at a salience floor of 0.5); edges are derived by the auto-edge and temporal-edge stages; dedup is on by default and controlled by `allow_duplicates` above. Explicit edges are written with `LINK`.
+
+#### 1.1 Source context
+
+`source_context` is a CBOR map with the following optional keys.
+
+| Key | Value |
+|---|---|
+| `said_at` | Structured `SourceTime` at the precision known to the source. |
+| `locale` | Validated BCP-47 text tag. Omission leaves locale absent. Only an explicit region that identifies one hemisphere can anchor seasonal arithmetic. |
+| `speaker`, `listener` | Participant names as text. The active schema controls any entity binding. |
+| `document` | Map with text `id` and/or `title`. At least one is required when a document is supplied. |
+| `attachments` | Array of at most 16 maps with required text `kind` and optional text `caption`. Omission means an empty array. |
+
+A `SourceTime` is a single-key map. `Civil` wraps `{dt, precision}`, where
+`dt` contains the Gregorian fields `year`, `month`, `day`, `hour`, `minute`,
+`second` and `nanosecond`. Use it for a wall clock without a known UTC offset.
+`Instant` wraps `{nanos, precision, zone}`, where `nanos` is signed Unix
+nanoseconds and the optional `zone` is a known UTC offset in signed seconds
+east of UTC. An explicit instant with an absent `zone` retains its absolute
+basis. Precision is the supplied `TimePrecision` text discriminant, such as
+`Minute`, `Day` or `Nanos`. Zero-filled finer components in a civil value
+carry only the stated precision. An absent time has no numeric sentinel.
+
+Participant names, document fields and attachment kinds must be nonblank,
+contain no control characters and occupy at most 256 UTF-8 bytes. The locale
+tag has a 256-byte ceiling, and each caption has a 4,096-byte ceiling.
+Malformed time or context values fail request validation. Source fields are
+stored separately and are outside the utterance's byte-offset space.
 
 ### 2. ENCODE_VECTOR_DIRECT_REQ (0x2A)
 
@@ -87,6 +116,7 @@ Admin / bulk-import path — **not** a primary client verb. Brain owns the embed
 ```rust
 struct EncodeVectorDirectRequest {
     text: String,                            // may be empty for multi-modal upstreams
+    source_context: Option<SourceContext>,
     // vector: Vec<f32>                      — NOT in the CBOR map; see below
     model_fingerprint: [u8; 16],             // BLAKE3-derived
     session_id: SessionId,
@@ -114,6 +144,9 @@ The server validates:
 - The vector's L2 norm is approximately 1.0 (within epsilon).
 
 When `text` is empty, the content-hash dedup path hashes the vector bytes instead.
+The optional source context uses the same validation and time semantics as
+`ENCODE`. The opcode requires the `ENCODE` grant. An exact-space request
+returns `ExactSpaceUnsupported`.
 
 ### 3. RECALL_REQ (0x21)
 
@@ -124,7 +157,7 @@ struct RecallRequest {
     max_results: u32,                        // safety cap on returned items; 0 = server default
     confidence_threshold: f32,               // [0, 1]; results below this are excluded
     session_filter: Option<Vec<SessionId>>,  // None = no filter
-    age_bound_unix_nanos: Option<u64>,       // results must be newer than this (event time)
+    age_bound_unix_nanos: Option<u64>,       // inclusive source-time lower bound
     as_of_record_time_unix_nanos: Option<u64>, // bi-temporal time-travel anchor; also the recency reference
     kind_filter: Option<Vec<MemoryKind>>,    // None = all kinds
     salience_floor: f32,                     // [0, 1]; default 0
@@ -154,8 +187,11 @@ Fields:
 - `max_results` — a **safety cap on returned items**, not a ranking knob. A caller-supplied count does not determine the answer's shape. `0` means the server default.
 - `confidence_threshold` — results with confidence below this are filtered out. Default: 0.0.
 - `session_filter` — restrict to specific sessions. `None` means every session in the caller's space.
-- `age_bound_unix_nanos` — only return memories whose event time is after this.
-- `as_of_record_time_unix_nanos` — bi-temporal **time-travel** anchor. When set, statement/relation results are resolved against the state the substrate believed at record-time `t` (`extracted_at <= t AND (record_invalidated_at IS NULL OR record_invalidated_at > t)`), and `t` also becomes the reference point for the recency-ranking decay. `None` is the current-state default. Distinct from `age_bound_unix_nanos` (an event-time lower bound).
+- `age_bound_unix_nanos` — inclusive lower bound for passage source time.
+  The source must supply an instant with `nanos` at or above the bound.
+  Event-targeted constraints use the resolved interval of the assertion
+  being matched.
+- `as_of_record_time_unix_nanos` — bi-temporal **time-travel** anchor. When set, statement/relation results are resolved against the state the substrate believed at record-time `t` (`extracted_at <= t AND (record_invalidated_at IS NULL OR record_invalidated_at > t)`), and `t` also becomes the reference point for the recency-ranking decay. `None` is the current-state default.
 - `kind_filter` — restrict to specific kinds. None means all kinds.
 - `salience_floor` — minimum salience for inclusion. Default 0.0.
 - `include_edges` — if true, each result carries its memory edges. Default false.
@@ -193,9 +229,9 @@ optional `schema_type` (`u32` schema entity-type ID). With `schema_type`, only
 entity objects of that exact type match. Every intersection operand uses the
 one shared projection.
 `interval` carries `start_unix_nanos` and `end_unix_nanos` as `u64` values,
-with `start_unix_nanos < end_unix_nanos`. The window includes resolved event
-intervals that overlap it using half-open bounds. Adjacent intervals and
-unresolved event times do not match. See the [event time model](../02_data_model/07_statement.md#event-identity-time-and-distinct-values).
+with `start_unix_nanos < end_unix_nanos`. The window includes events whose
+promoting assertion supplies a comparable resolved interval that overlaps
+the window. Bounds are half-open. See the [event time model](../02_data_model/07_statement.md#event-identity-time-and-distinct-values).
 
 The first page omits `cursor`. An explicit `page_size` is in `1..=1000`.
 Omission selects the RECALL default of 50. The server also applies its admitted
@@ -475,7 +511,7 @@ struct MemoryListRequest {
     cursor: Vec<u8>,                         // opaque keyset cursor; empty for the first page
     kinds: Vec<MemoryKind>,                  // empty = all kinds
     include_tombstoned: bool,                // default false
-    time_axis: MemoryListTimeAxis,           // Created = 0 | Occurred = 1 — which clock the range applies to
+    time_axis: MemoryListTimeAxis,           // Created = 0 | Occurred = 1 (refused)
     from_unix_nanos: u64,
     to_unix_nanos: u64,
     salience_min: f32,
@@ -485,7 +521,10 @@ struct MemoryListRequest {
 }
 ```
 
-`time_axis` is what makes the time range unambiguous: a range over `Created` filters on the server's write time, a range over `Occurred` filters on the client-supplied event time. The two are genuinely different questions and the request says which one it is asking.
+The scan serves `sort = Created` and `time_axis = Created`. Its inclusive
+range filters on the server's recorded write time. Other declared sort and
+time-axis selectors are refused with `InvalidArgument`. Each item can
+independently carry its structured `said_at`.
 
 The cursor is opaque and keyset-based (not an offset), so a page is stable under concurrent writes. Clients MUST treat it as bytes and MUST NOT construct one. For MEMORY_LIST, graph
 and claims pagination, resume with a token issued for the same scoped request.
@@ -511,9 +550,11 @@ Three outcomes, deliberately kept apart:
 
 A foreign-tenant id is deliberately indistinguishable from a missing one.
 
-`trace = true` requests [scoped inspection diagnostics](#63-memory_inspect_resp-0xa8)
-and an extraction receipt view when available. The same memory authorization
-and liveness checks apply before exposing either projection.
+`trace = true` requests [scoped inspection diagnostics](#63-memory_inspect_resp-0xa8),
+source context and the bounded canonical assertion set with its per-stage
+receipt when available. The effective caller needs `RECALL`. The memory,
+source context, assertion set and receipt are read under the same scope and
+liveness checks.
 
 ### 28a. MEMORY_FEEDBACK_REQ (0x29)
 
@@ -644,9 +685,11 @@ report `unknown/rebuilding`. Missing or corrupt statistics report
 
 ### SPACE_STATUS (0x0060 / 0x00E0)
 
-Read the effective space's settlement snapshot using RECALL. On a
-version-1 connection with a space-bound key, an empty space produces this
+Read the effective space's settlement and schema re-derivation progress
+using `RECALL`. A fresh space queried with a space-bound key produces this
 exchange. The notation shows decoded CBOR items in payload order.
+`generation_bytes` denotes the space's actual 32-byte schema ID as a CBOR
+byte string.
 
 ```text
 C → S  0x0060  stream=5  EOS
@@ -661,7 +704,11 @@ S → C  0x00E0  stream=5  EOS
          "statement_indexing_pending": 0, "lexical_publication_pending": 0,
          "statement_vectors_queued": 0, "statement_vectors_in_flight": 0,
          "auto_edges_pending": 0, "temporal_edges_pending": 0, "failed_writes": 0,
-         "first_failure": null, "latest_failure": null
+         "first_failure": null, "latest_failure": null,
+         "schema_rederivation": {
+           "schema_generation_id": generation_bytes, "state": "idle", "scan_complete": false,
+           "examined": 0, "replaced": 0, "skipped": 0, "pending": 0, "failed": 0
+         }
        }
 ```
 
@@ -669,8 +716,21 @@ For a selector that resolves to a space that has never been created, the
 reply is `ERROR` (0x00FF) with EOS on stream 5. The response envelope's
 receipt has `op=0x0060` and `outcome={kind: "refused", code: 64}`.
 The following error body has `code=64` and a message beginning `space not found`.
-See [status body encoding](02_wire_format.md#space_status-body-maps) and
-[settlement semantics](../05_operations/05_subscribe.md#4-settlement-and-repair).
+
+`schema_rederivation` is required. Its `schema_generation_id` identifies the
+target. The boolean `scan_complete` says whether the scan has finished.
+The `u64` counters `examined`, `replaced`, `skipped`, `pending` and `failed`
+belong to that target. `pending` counts eligible queued or in-flight work.
+`idle` is the initial system-only baseline. A started rebuild reports
+`running` while the scan or its queued work remains outstanding. After the
+scan and work drain, the state is `complete` if `failed` is zero and
+`failed` otherwise. Read progress and the write settlement fields from
+one authorized snapshot. Write settlement and `WAIT_SETTLED` use the write
+frontier independently of schema progress.
+
+See [status body encoding](02_wire_format.md#space_status-body-maps),
+[settlement semantics](../05_operations/05_subscribe.md#4-settlement-and-repair)
+and the [schema activation and rebuild lifecycle](../03_schema/05_versioning.md).
 
 ### RECEIPT_LOOKUP (0x007E / 0x00FE)
 
@@ -853,7 +913,7 @@ struct EncodeStageArtifact {
     record: Option<EncodeStageRecord>,
     keyword_fields: Vec<EncodeStageKeywordField>,
     graph: Option<EncodeStageGraph>,
-    receipt: Option<ExtractionReceiptView>,
+    receipt: Option<DerivationReceiptView>,
 }
 
 struct EncodeStageRecord {
@@ -861,7 +921,7 @@ struct EncodeStageRecord {
     kind: u8,
     salience: f32,
     created_at_unix_nanos: u64,
-    occurred_at_unix_nanos: u64,
+    said_at: Option<SourceTime>,
     vector_dim: u32,
     text_len: u32,
     lsn: u64,
@@ -871,13 +931,13 @@ struct EncodeStageKeywordField { field: String, terms: Vec<String> }
 
 struct EncodeStageGraph {
     nodes: Vec<EncodeGraphNode>,             // { id, name, kind, type_qname }
-    edges: Vec<EncodeGraphEdge>,             // { source, target, predicate, kind, confidence, event_at_unix_nanos }
+    edges: Vec<EncodeGraphEdge>,             // { source, target, predicate, kind, confidence, event_at_unix_nanos, polarity?, modality? }
 }
 
 struct EncodeTraceArtifacts {
     entities: Vec<EncodeTraceEntity>,        // { id, name, type_qname }
     statements: Vec<EncodeTraceStatement>,   // { id, subject_name, predicate, object_name, confidence, event_at_unix_nanos }
-    relations: Vec<EncodeTraceRelation>,     // { source_name, predicate, target_name }
+    relations: Vec<EncodeTraceRelation>,     // { source_name, predicate, target_name, polarity, modality }
     indexes: Vec<EncodeTraceIndex>,          // { name, status } — e.g. memory_hnsw, memory_text, statement_text
     dedup: EncodeTraceDedup,                 // { was_deduplicated, matched_memory_id }
 }
@@ -885,23 +945,32 @@ struct EncodeTraceArtifacts {
 
 `Timeout` is not a failure: it means the stage had not reported by the time the shard's trace drain window closed. The stage keeps running, and its result is visible later through `MEMORY_INSPECT` (§63) or the corresponding completion in the lifecycle journal.
 
-#### 37.2 Extraction receipt view
+Relation entries in stage artifacts retain `polarity` and `modality`. A
+relation edge in a mixed graph array carries both. See
+[relation qualification](08_typed_graph_frames.md) for the wire values.
+
+#### 37.2 Derivation receipt view
 
 `ENCODE(wait: Derived)` can include `receipt` on the extraction stage's
-artifact. `MEMORY_INSPECT(trace: true)` can include it on `artifact` for the
-same authorized source. The key is omitted when the projection is absent.
-`ENCODE(wait: Ack)`, the default, omits `trace` and its stage artifacts.
+artifact. Traced `MEMORY_INSPECT` exposes the stored receipt at
+`assertion_inspect.receipt`. The default `ENCODE(wait: Ack)` omits the trace.
 
-`ExtractionReceiptView` carries a snake_case `status` of `pending`,
-`no_model_output`, `failed`, `incomplete` or `complete`. Optional
-`overflow_count` counts candidates outside admission when they can be counted.
-Optional `stage_totals` and `candidates` use the [diagnostic section](#392-bounded-diagnostic-sections)
-shape. Stage totals give `examined` and `dropped` counters by `stage` (`parse`,
-`resolve`, `normalize`, `dedup`, `apply`). Each sample row carries a stable
-16-byte `candidate_id` and a `disposition` tagged by `status`. `applied`
-marks a published candidate. `dropped` carries the terminal `stage` and a
-typed `reason`. The projection samples recorded outcomes. Attempt status,
-admission overflow and response truncation are independent.
+`DerivationReceiptView` is a CBOR map with a required `schema_generation_id`
+(32-byte byte string) and `detect`, `compose` and `admit` fields. Each stage is
+`not_run`, a single-key map `{failed: reason}`, or a single-key map
+`{completed: data}`. A completed stage can have empty collections.
+
+| Stage | Completed fields |
+|---|---|
+| `detect` | `findings` with per-generation `id` (u32), schema label ordinal `label` (u16), utterance byte `span`, and `score`. |
+| `compose` | `used` and `unused` finding IDs, and `outcomes` by candidate `ordinal` with a decoded or typed rejected outcome. |
+| `admit` | `outcomes` by candidate `ordinal` with an admitted assertion ID or typed drop reason, and `downgrades` by candidate ordinal and slot role with a typed reason. |
+
+Each collection is a map with `rows` (at most 64), `total` and `returned`
+(u32). `returned` equals the array length. `total` is the count before
+response limits. Sample truncation does not change the recorded stage
+outcome. Each candidate has a recorded admission disposition, including
+typed drops for compose rejections such as `malformed_time`.
 
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 
@@ -986,7 +1055,8 @@ struct MemoryResult {
     lsn: u64,
     flags: u32,
     consolidated_at_unix_nanos: Option<u64>,
-    occurred_at_unix_nanos: Option<u64>,     // client event time, echoed from ENCODE; None if not supplied
+    said_at: Option<SourceTime>,
+    event_time: Option<PromotedEventTime>,
     edges_out_count: u32,
     edges_in_count: u32,
     graph: Option<GraphEnrichment>,          // typed-graph enrichment; exact-space RECALL leaves it None (include_graph controls memory-edge expansion)
@@ -1001,7 +1071,8 @@ struct MatchedStatement {
 struct ExchangeMember {
     memory_id: MemoryId,
     text: String,
-    occurred_at_unix_nanos: Option<u64>,
+    said_at: Option<SourceTime>,
+    event_time: Option<PromotedEventTime>,
     created_at_unix_nanos: u64,
     speaker: Option<String>,
     matched: bool,
@@ -1012,7 +1083,7 @@ struct EdgeView { target: MemoryId, kind: EdgeKind, weight: f32 }
 struct GraphEnrichment {
     entities: Vec<EnrichedEntity>,           // { id, name, type_qname }
     statements: Vec<EnrichedStatement>,      // { id, subject_name, predicate, object_label, object_entity_id, confidence, event_at_unix_nanos }
-    relations: Vec<EnrichedRelation>,        // { from_name, predicate, to_name }
+    relations: Vec<EnrichedRelation>,        // { from_name, predicate, to_name, polarity, modality }
 }
 ```
 
@@ -1023,9 +1094,32 @@ and can return fewer when its text allowance runs out.
 
 `exchange` is required. It follows `matched_statements` in the encoded map.
 Its one to three members appear in session apply order. Exactly one has
-`matched: true` and the same memory ID as the hit. Unknown event times and
-speaker names are CBOR null. Total nested text is capped at 2,048 UTF-8 bytes
-per hit.
+`matched: true` and the same memory ID as the hit. An absent speaker is CBOR
+null. Total nested text is capped at 2,048 UTF-8 bytes per hit.
+
+Each memory and exchange member carries its own optional `said_at` in the
+[source time shape](#11-source-context). A result promoted by an assertion
+with resolved event time also carries `event_time`. The matched exchange
+member carries that same promotion. Ordinary hits and contextual neighbors
+have no promoting event time.
+
+`PromotedEventTime` is a CBOR map with `assertion_id`, `interval`, `precision`,
+`approximate`, `quote_span`, `anchor` and optional `quote`.
+`assertion_id` is a map with `memory_id` (packed u128), `generation`
+(nonzero u64 derivation generation) and `ordinal` (u32). The generation and
+ordinal identify the exact assertion selected from that memory. A distinct
+assertion can promote the same memory on another query.
+
+`interval` has `start` and `end`. A specified bound is `{Closed: time_point}`,
+where the point is `{Civil: dt}` or `{Instant: nanos}`. An unspecified
+bound is `Open`. Two specified endpoints use the same basis and form a
+half-open interval. `precision` and the boolean `approximate` preserve the
+resolution of the quoted expression. `anchor` identifies an absolute, said-at
+or cited assertion anchor. `quote_span` has u32 `start` and `end` byte
+offsets in the authorized utterance. `quote` is the exact UTF-8 slice
+when normal text and citation visibility permit the whole slice.
+`include_text = false` omits the quote while retaining the time metadata.
+Missing source or promoted time remains absent.
 
 Results never carry raw vectors: there is no `include_vectors` flag, no `vector_offset` / `vector_dim`, and no raw section on a `RECALL_RESP` frame.
 
@@ -1470,7 +1564,7 @@ For `EventType::StageCompleted`, `stage_kind`, `stage_outcome` and `stage_payloa
 enum StageKind {
     AutoEdge = 0,      // `SimilarTo` edges derived from HNSW k-NN of the new memory
     TemporalEdge = 1,  // `FollowedBy` edges derived from session adjacency
-    Extractor = 2,     // entities/statements/relations extracted via the three-tier pipeline
+    Extractor = 2,     // detect, compose and admit assertions and publish their projections
 }
 
 #[repr(u8)]
@@ -1502,7 +1596,9 @@ struct StageExtractorPayload {
 
 The event discriminant and payload definitions remain in the codec.
 Native SUBSCRIBE reports current write progress through the lifecycle journal
-described in §43.
+described in §43. SUBSCRIBE requires `RECALL` for the effective space.
+The extraction event summarizes the work. The traced inspect receipt carries
+bounded outcomes for individual stages and candidates.
 
 #### 43.3 Edge-change events
 
@@ -1641,7 +1737,7 @@ struct MemoryListItem {
     kind: u8,
     state: u8,                               // live / tombstoned
     created_at_unix_nanos: u64,
-    occurred_at_unix_nanos: u64,
+    said_at: Option<SourceTime>,
     last_accessed_at_unix_nanos: u64,
     salience: f32,
     access_count: u32,
@@ -1652,7 +1748,9 @@ struct MemoryListItem {
 }
 ```
 
-The three derivation counts let a listing show at a glance which memories were actually grounded into the typed graph and which landed as bare text.
+The three derivation counts show typed graph projection counts. `said_at`
+uses the [source time shape](#11-source-context) independently of the
+recorded write time used for enumeration.
 
 ### 63. MEMORY_INSPECT_RESP (0xA8)
 
@@ -1664,7 +1762,29 @@ struct MemoryInspectResponse {
     edges: Vec<MemoryEdgeWire>,
     edge_total_count: Option<u32>,           // edges anchored at this memory, both directions, counted before the cap; absent when the server does not report a total
     edges_truncated: bool,                   // set when `edges` carries only part of that set
+    source_context: Option<SourceContext>,
+    assertion_inspect: Option<AssertionInspectView>,
     diagnostics: Option<MemoryInspectDiagnostics>,
+}
+
+struct AssertionInspectView {
+    assertions: Vec<AssertionInspectRow>,
+    receipt: Option<DerivationReceiptView>,
+    total_assertions: u32,
+    truncated: bool,
+}
+
+struct AssertionInspectRow {
+    assertion_id: AssertionId,
+    schema_generation_id: SchemaGenerationId,
+    fact_type: FactType,
+    predicate: Predicate,
+    reporter: Option<SlotValue>,
+    evidence: Vec<Span>,
+    slots: Slots,
+    polarity: Polarity,
+    modality: Modality,
+    time: AssertionTime,
 }
 
 struct MemoryEdgeWire {
@@ -1679,7 +1799,9 @@ struct MemoryEdgeWire {
 
 `edges` carries **both directions**, each tagged. An inspect that returned only outgoing edges would not answer "what points at this memory?", which is most of what the edge view is for.
 
-`edges` is capped at **256 per direction**, so a memory with a large edge set stays inspectable rather than growing a response past the frame ceiling on a verb with no client knob. `edge_total_count` is the count before the cap and `edges_truncated` says whether the view is partial, so a caller can tell "this memory has two edges" from "two of this memory's edges are shown". Both fields carry a serde default because a client built after these fields exist must still be able to read a response from a server built before them — a missing key costs the caller the entire response, not just the field. The count is an `Option` so "the server did not report a total" stays distinct from "this memory has no edges", while `edges_truncated` defaults to `false` because silence about truncation does mean the view is whole. The complete enumeration is `GRAPH_FETCH`, which paginates.
+`edges` is capped at **256 per direction**. `edge_total_count` is the
+pre-cap count when reported. `edges_truncated` indicates a partial view.
+Use `GRAPH_FETCH` to enumerate with pagination.
 
 The budget is spent per direction rather than across the pair. A single combined cap consumed in walk order would answer a heavily-linked memory with an all-outgoing list and let a reader conclude it has no incoming edges at all.
 
@@ -1692,20 +1814,39 @@ There is no `found: bool` on this response. An absent, foreign or forgotten memo
 
 | Section | Sampled rows |
 |---|---|
-| `occurrences` | Source citation, source-local and canonical occurrence IDs, optional canonical event UUID in `event_id`, kind, optional predicate and event-time bounds, said time, and cited mentions with entity IDs, roles and optional extractor provenance. |
-| `relationships` | Search-document ID, source citation, subject, predicate, object and optional event-time bounds. |
+| `occurrences` | Source citation, source-local and canonical occurrence IDs, optional canonical event UUID in `event_id`, kind, optional predicate, structured `said_at`, optional assertion-bound `event_time`, and cited mentions with entity IDs, roles and optional extractor provenance. |
+| `relationships` | Search-document ID, source citation, subject, predicate, object, polarity, modality and optional event-time bounds. |
 | `sieve` | Typed omission counts by projection and reason, such as pending data, missing live citations or an exhausted sample budget. |
 | `posting_membership` | Physical membership by backend and key, including speaker, term and typed path postings, with a source citation and term frequency when available. |
 | `reader_parity` | Reported backend/index state and records and reader generation/frontier where available. |
 | `neighbours` | Authorized previous or next members in stored exchange order, with session and source citation. |
 
-Source citations identify a memory and a nonempty half-open UTF-8 byte
-range. Cited rows require a live, authorized source in the admitted view.
-The optional [receipt](#372-extraction-receipt-view) is at
-`artifact.receipt`. A live source with pending derivation can return an empty
-base artifact alongside the available diagnostics and pending receipt status.
-Missing, foreign and forgotten sources return `MemoryNotFound` without these
-projections.
+Traced inspection also projects the optional `source_context` and
+`assertion_inspect` from the authorized owner snapshot. The assertion view
+samples a stable prefix in ordinal order, up to 64 rows and subject to the
+trace byte budget. `total_assertions` counts the full set and `truncated`
+is true when fewer rows are returned. The set can be absent while derivation
+is pending. A completed empty set has zero assertions and a stored
+[derivation receipt](#372-derivation-receipt-view).
+
+Every row carries the same scoped assertion identity shape as a promoted
+hit and its recorded `schema_generation_id` as a 32-byte CBOR byte string.
+The receipt provides the set header's schema generation, including for a
+completed empty set. While a schema rebuild is running, these IDs describe
+the last complete set read from storage. See the
+[schema activation and rebuild lifecycle](../03_schema/05_versioning.md).
+
+The predicate is a canonical ID or a cited unresolved surface. The
+reporter and slots preserve typed entities and their provenance, cited
+literals or unresolved spans. `evidence` has at most 16 spans. Source
+citations identify a live, authorized memory and nonempty half-open
+UTF-8 byte ranges in its utterance. A row's `time` preserves
+`event_time` and optional `validity`. Resolved times include the
+interval, precision, approximation, quoted span and anchor. The
+`observed_at` event-time variant refers to the source said-at.
+Unknown values carry typed reasons, including no expression, missing or
+coarse anchor, ambiguity and unsupported input. Missing, foreign and
+forgotten sources return `MemoryNotFound`.
 
 ### 63a. MEMORY_FEEDBACK_RESP (0xA9)
 
@@ -1752,7 +1893,14 @@ struct GraphFetchResponseFrame {
 }
 
 struct GraphNode { id: [u8; 16], kind: u8, label: String, type_qname: String }
-struct GraphEdge { from_id: [u8; 16], to_id: [u8; 16], kind: u8, label: String }
+struct GraphEdge {
+    from_id: [u8; 16],
+    to_id: [u8; 16],
+    kind: u8,
+    label: String,
+    polarity: Option<Polarity>,
+    modality: Option<Modality>,
+}
 
 #[repr(u8)]
 enum GraphNodeKind { Entity = 0, Statement = 1, Memory = 2 }
@@ -1766,7 +1914,11 @@ enum GraphEdgeKind {
 }
 ```
 
-An entity the export reaches through a statement is emitted as a node even when no statement **names** it — otherwise the edge referencing it would dangle, and a client reconstructing the graph would drop the edge or invent a placeholder node.
+A relation edge carries both qualifiers. Other edge kinds omit them. See
+the [typed graph frames](08_typed_graph_frames.md) for relation semantics.
+
+An entity the export reaches through a statement is emitted as a node even
+when the statement has no rendered name for it.
 
 ### 66. MATERIALIZE_PROCEDURAL_RESP (0x1E4)
 

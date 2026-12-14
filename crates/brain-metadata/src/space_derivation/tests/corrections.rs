@@ -1,7 +1,9 @@
 use super::*;
-use crate::entity::duplicates::merge_proposals_of;
+use crate::entity::duplicates::{merge_proposals_of, MergeProposal, ProposalRule};
 use crate::entity::ops::{entity_get, entity_identity_get, entity_resolve_alias_all_types};
 use crate::statement::statement_get;
+use brain_core::nodes::statement::TombstoneReason;
+use brain_core::truth::Currency;
 
 const LATER: u64 = AT + 1_000;
 

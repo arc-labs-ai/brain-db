@@ -53,6 +53,8 @@ pub mod checkpoint;
 pub mod currency;
 mod edge;
 pub mod memory;
+#[cfg(target_os = "linux")]
+pub use memory::purge_source_derivation;
 pub mod phase_bodies;
 mod phases;
 pub mod reclaim;
@@ -82,8 +84,9 @@ impl MetadataSink for MetadataDb {
             WalPayload::UpdateKind(p) => self.apply_update_kind(lsn, timestamp_ns, p),
             WalPayload::UpdateSession(p) => self.apply_update_session(lsn, timestamp_ns, p),
             WalPayload::CheckpointBegin(p) => {
+                self.bump_next_lsn(lsn)?;
                 self.note_checkpoint_begin(p.checkpoint_id, p.started_at_unix_nanos);
-                self.bump_next_lsn(lsn)
+                Ok(())
             }
             WalPayload::CheckpointEnd(p) => self.record_checkpoint_end(lsn, timestamp_ns, p),
             WalPayload::TxnBegin(_) | WalPayload::TxnCommit(_) | WalPayload::TxnAbort(_) => {
@@ -872,7 +875,7 @@ mod tests {
         )
         .expect("the fixture key source holds the space-level payload key");
         EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id,
             request_id: rid(byte),
             space_id: scope.space(),
@@ -890,7 +893,6 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: TS,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -3197,6 +3199,8 @@ mod tests {
             relation_type_id: ty,
             chain_root: relid(rid_byte),
             confidence: 0.92,
+            polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+            modality: brain_core::nodes::assertion::Modality::Actual,
             valid_from_unix_nanos: Some(TS),
             valid_to_unix_nanos: None,
             supersedes: None,

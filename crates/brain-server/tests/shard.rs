@@ -472,7 +472,7 @@ fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> Wal
     )
     .expect("the fixture key source holds the space-level payload key");
     let p = EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: MemoryId::pack(namespace.raw(), slot, 1),
         request_id: RequestId::from([byte; 16]),
         space_id: SpaceId::from([byte; 16]),
@@ -488,7 +488,6 @@ fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> Wal
         edges: vec![],
         request_hash: [byte; 32],
         response_payload: vec![],
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: 1_700_000_000_000_000_000,
         deduplicate: false,
         // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the

@@ -2,9 +2,12 @@
 
 use std::io::{self, Write};
 
+use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::time::SourceTime;
 use serde::{Deserialize, Serialize};
 
 use super::{EdgeDirectionWire, WantWire};
+use crate::ops::assertion_read::PromotedEventTime;
 use crate::{ServerRequestId, WireMemoryId, WireSessionId, WireUuid};
 
 /// Encoded CBOR allowance for each diagnostic projection, including its sections.
@@ -452,9 +455,10 @@ pub struct InspectOccurrence {
     pub kind: InspectOccurrenceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate_id: Option<u32>,
-    pub said_at_unix_nanos: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<TraceTimeBounds>,
+    pub said_at: Option<SourceTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<PromotedEventTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentions: Option<TraceSection<InspectMention>>,
 }
@@ -508,6 +512,8 @@ pub struct InspectRelationshipDocument {
     pub predicate_id: u32,
     #[serde(with = "crate::cbor::byte_array16")]
     pub object_id: WireUuid,
+    pub polarity: Polarity,
+    pub modality: Modality,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_time: Option<TraceTimeBounds>,
 }

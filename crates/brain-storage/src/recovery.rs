@@ -207,7 +207,9 @@ pub trait RecoverySinks {
         ))
     }
 
-    /// Commit one space derivation through its exact generation owner.
+    /// Commit the authenticated derivation and its projections through the exact
+    /// generation owner, which validates the source revision and generation and
+    /// treats replay of a committed generation as an idempotent repeat.
     fn apply_space_derivation(
         &self,
         _lsn: crate::wal::record::Lsn,
@@ -1856,7 +1858,7 @@ mod tests {
         tenant: Arc<InMemoryMetadataSink>,
         unavailable_tenant: bool,
         exact: std::cell::RefCell<Vec<u64>>,
-        exact_transactions: std::cell::RefCell<Vec<(u64, usize)>>,
+        exact_transactions: std::cell::RefCell<Vec<(u64, Vec<Vec<u8>>)>>,
         exact_claims: std::cell::RefCell<Vec<(u64, brain_core::StatementId)>>,
         exact_derivations:
             std::cell::RefCell<Vec<(u64, crate::wal::payload::SpaceDerivationOrigin)>>,
@@ -1951,9 +1953,19 @@ mod tests {
                     "unresolved space transaction".into(),
                 ));
             }
+            let source_seals = record
+                .operations()
+                .iter()
+                .map(|encode| {
+                    let body = encode
+                        .body_for(record.identity(), record.local_namespace())
+                        .unwrap();
+                    body.sealed_source_context.clone()
+                })
+                .collect();
             self.exact_transactions
                 .borrow_mut()
-                .push((lsn.raw(), record.operations().len()));
+                .push((lsn.raw(), source_seals));
             Ok(())
         }
 
@@ -2114,7 +2126,7 @@ mod tests {
     fn encode_record(slot: u64) -> WalRecord {
         let memory_id = MemoryId::pack(1, slot, 1);
         let p = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id,
             request_id: rid(0),
             space_id: aid(0),
@@ -2133,7 +2145,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2176,6 +2187,7 @@ mod tests {
         };
         body.space_id = aid(2);
         body.request_hash = [9; 32];
+        body.sealed_source_context = vec![0xAC; 72];
         let second = SpaceEncodePayload::new(first.identity(), rid(10), body.clone()).unwrap();
         SpaceTransactionPayload::new(first.identity(), tid(9), vec![first, second])
             .unwrap()
@@ -2227,7 +2239,7 @@ mod tests {
         let entry = crate::wal::payload::SpaceDerivationEntry::new(
             derivation_origin(),
             Some([11; 16]),
-            vec![0xAA; 32],
+            crate::wal::payload::SpaceDerivationBody::AssertionSet(vec![0xAA; 32]),
         )
         .unwrap();
         crate::wal::payload::SpaceDerivationPayload::new(
@@ -3037,7 +3049,10 @@ mod tests {
 
         let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
 
-        assert_eq!(*sinks.exact_transactions.borrow(), [(1, 2)]);
+        assert_eq!(
+            *sinks.exact_transactions.borrow(),
+            [(1, vec![Vec::new(), vec![0xAC; 72]])]
+        );
         assert!(sinks.exact.borrow().is_empty());
         assert!(sinks.applied().is_empty());
         assert_eq!(report.records_replayed, 1);

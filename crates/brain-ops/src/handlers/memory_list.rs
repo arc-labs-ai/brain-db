@@ -18,6 +18,7 @@
 //! rejected with a precise `InvalidRequest` rather than served by an
 //! O(N) full scan.
 
+use brain_core::time::SourceTime;
 use brain_metadata::tables::memory::{
     memory_timeline_page, space_timeline_prefix_space, MemoryMetadata, MemoryTimelineFilter,
     SPACE_TIMELINE_KEY_LEN,
@@ -52,22 +53,23 @@ const CURSOR_KEY_OFFSET: usize = 1 + 1 + 8;
 
 const MAX_LIMIT: u32 = 100;
 
-// CBOR allowance for the item map and its field names (205 bytes),
-// fixed values (up to 118 bytes), and the text length prefix (up to 9 bytes).
-const ITEM_OVERHEAD_BYTES: usize = 205 + 118 + 9;
+// CBOR allowance for the item map and field names, fixed values, structured
+// source time and the text length prefix.
+const ITEM_OVERHEAD_BYTES: usize = 205 + 118 + 128 + 9;
 
 /// MEMORY_LIST answered from `rtxn` for a caller in `scope`: one keyset page
-/// of the scope's memory timeline. `text_of` opens one listed row's text.
+/// of the scope's memory timeline. `source_of` opens a listed row's text
+/// and source time.
 ///
 /// # Errors
 /// `InvalidRequest` or `InvalidField` for a limit, sort, axis, filter or
-/// cursor the listing does not serve; the refusal of `text_of` for a text
-/// that does not open; `Internal` on a storage failure.
+/// cursor the listing does not serve; the refusal of `source_of` for an
+/// unreadable payload; `Internal` on a storage failure.
 pub fn memory_list_in(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     req: MemoryListRequest,
-    mut text_of: impl FnMut(&MemoryMetadata) -> Result<Option<String>, OpError>,
+    mut source_of: impl FnMut(&MemoryMetadata) -> Result<(String, Option<SourceTime>), OpError>,
 ) -> Result<MemoryListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
@@ -148,13 +150,10 @@ pub fn memory_list_in(
             has_more = true;
             break;
         }
-        // An unreadable text refuses the page. A listing that rendered an
-        // erased subject's memory with an empty body would report the row as
-        // present and contentless, which is not what a destroyed key means.
-        let text = text_of(row)?.unwrap_or_default();
+        let (text, said_at) = source_of(row)?;
         let (statement_count, entity_count, relation_count) =
             graph_counts(rtxn, scope, row.memory_id_bytes);
-        let mut item = row_to_item(row, text);
+        let mut item = row_to_item(row, text, said_at);
         item.statement_count = statement_count;
         item.entity_count = entity_count;
         item.relation_count = relation_count;
@@ -255,7 +254,7 @@ fn build_filter(req: &MemoryListRequest) -> MemoryTimelineFilter {
     }
 }
 
-fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
+fn row_to_item(row: &MemoryMetadata, text: String, said_at: Option<SourceTime>) -> MemoryListItem {
     MemoryListItem {
         memory_id: u128::from_be_bytes(row.memory_id_bytes),
         space_id: row.space_id_bytes,
@@ -264,7 +263,7 @@ fn row_to_item(row: &MemoryMetadata, text: String) -> MemoryListItem {
         kind: row.kind,
         state: u8::from(!row.is_active()),
         created_at_unix_nanos: row.created_at_unix_nanos,
-        occurred_at_unix_nanos: row.occurred_at_unix_nanos.unwrap_or(0),
+        said_at,
         last_accessed_at_unix_nanos: row.last_accessed_at_unix_nanos,
         salience: row.salience,
         access_count: row.access_count,

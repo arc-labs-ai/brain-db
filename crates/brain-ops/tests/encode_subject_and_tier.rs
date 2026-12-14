@@ -77,11 +77,10 @@ fn caller(fix: &PublishedSpace, subject: SubjectId) -> RequestCaller {
 
 fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 42,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: true,

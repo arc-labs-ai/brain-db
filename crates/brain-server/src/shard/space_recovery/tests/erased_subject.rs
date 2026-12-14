@@ -64,7 +64,7 @@ fn subject_encode(
         WriteId::from_request(request, space),
         space,
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: memory,
             text: SIBLING_TEXT.into(),
             vector: Box::new([0.5; brain_core::VECTOR_DIM]),
@@ -74,7 +74,6 @@ fn subject_encode(
             subject: Some(MemorySubject::new(subject()).unwrap()),
             tier: TrustTier::Observed,
             created_at_unix_nanos: 12,
-            occurred_at_unix_nanos: None,
             arena_slot: memory.slot(),
             embedding_model_fp: MODEL,
             content_hash: None,
@@ -409,7 +408,7 @@ fn derivation_record(
                 SpaceDerivationEntry::new(
                     origin,
                     member.subject().map(SubjectId::to_bytes),
-                    member.seal_body(keys).unwrap(),
+                    member.seal_wal_body(keys).unwrap(),
                 )
                 .unwrap()
             })
@@ -539,12 +538,12 @@ fn derivation_entry_of_a_never_admitted_subject_still_refuses() {
             Some(subject()),
             SessionId(2),
             DERIVED_AT,
-            DerivationSettlement::Abandoned {
-                reason: "withdrawn".into(),
-            },
+            DerivationSettlement::Graph(
+                DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
+            ),
         )
         .unwrap()
-        .seal_body(keys)
+        .seal_wal_body(keys)
         .unwrap();
         let entry = SpaceDerivationEntry::new(
             SpaceDerivationOrigin::Request {

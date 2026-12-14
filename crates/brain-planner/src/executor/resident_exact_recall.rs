@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::SourceTime;
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
@@ -19,7 +21,7 @@ use brain_metadata::tables::statement::{
     subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 use brain_metadata::{
-    predicate_lookup_by_qname, DeclScope, PredicateOpError, QUESTION_PREDICATE,
+    predicate_lookup_by_qname, DeclScope, EventPostingTime, PredicateOpError, QUESTION_PREDICATE,
     RELATION_DOCUMENT_PREDICATE,
 };
 use brain_protocol::envelope::response::{
@@ -53,6 +55,7 @@ use crate::recall_limits::{
     TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
+use crate::retrieval::filters::read_said_at;
 use crate::retrieval::fusion::{
     fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
 };
@@ -121,7 +124,8 @@ fn exchange_member(
     ExchangeMember {
         memory_id: row.memory_id().raw(),
         text: text[..len].to_owned(),
-        occurred_at_unix_nanos: row.occurred_at_unix_nanos,
+        said_at: None,
+        event_time: None,
         created_at_unix_nanos: row.created_at_unix_nanos,
         speaker,
         matched,
@@ -150,6 +154,7 @@ pub struct ExactRecallInputs<'a> {
     salience_floor: f32,
     retrieval_end: Option<&'a mut Option<Instant>>,
     include_text: bool,
+    source_time_filter: Option<&'a dyn Fn(Option<SourceTime>) -> bool>,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -169,7 +174,7 @@ impl Default for RecallLimits {
 }
 
 pub struct PendingEncode {
-    speaker: Option<String>,
+    source_context: Option<SourceContext>,
     row: MemoryMetadata,
     text: String,
     vector: [f32; VECTOR_DIM],
@@ -222,12 +227,21 @@ impl<'a> ExactRecallInputs<'a> {
             salience_floor: 0.0,
             retrieval_end: None,
             include_text: true,
+            source_time_filter: None,
         }
     }
 
     #[must_use]
     pub fn with_text(mut self, include_text: bool) -> Self {
         self.include_text = include_text;
+        self
+    }
+
+    pub fn with_source_time_filter(
+        mut self,
+        filter: &'a dyn Fn(Option<SourceTime>) -> bool,
+    ) -> Self {
+        self.source_time_filter = Some(filter);
         self
     }
 
@@ -360,7 +374,7 @@ impl<'a> ExactRecallInputs<'a> {
         text: String,
         vector: [f32; VECTOR_DIM],
         edges: Vec<(EdgeKind, MemoryId, f32)>,
-        speaker: Option<String>,
+        source_context: Option<SourceContext>,
     ) -> RecallResult<()> {
         let id = metadata.memory_id();
         let analyzed = lexical_terms(&text);
@@ -386,7 +400,7 @@ impl<'a> ExactRecallInputs<'a> {
         overlay.encodes.insert(
             id,
             PendingEncode {
-                speaker,
+                source_context,
                 row: metadata,
                 text,
                 vector,
@@ -592,7 +606,8 @@ impl RecallTxnOverlay {
     fn pending_speaker(&self, id: MemoryId) -> Option<String> {
         self.encodes
             .get(&id)
-            .and_then(|pending| pending.speaker.clone())
+            .and_then(|pending| pending.source_context.as_ref()?.speaker())
+            .map(|speaker| speaker.name().to_owned())
     }
 
     fn pending(&self, id: MemoryId) -> Option<(&MemoryMetadata, &str)> {
@@ -654,9 +669,10 @@ impl RecallTxnOverlay {
             }
             if score == 0.0
                 && pending
-                    .speaker
+                    .source_context
                     .as_ref()
-                    .is_some_and(|name| speakers.is_some_and(|cue| cue.names(name)))
+                    .and_then(SourceContext::speaker)
+                    .is_some_and(|speaker| speakers.is_some_and(|cue| cue.names(speaker.name())))
             {
                 score = 1.0;
             }
@@ -749,6 +765,8 @@ fn overlay_refusal() -> QueryExecutionError {
 /// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks at the best such
 /// score among itself and the sources it replaced in the page.
 pub struct ResidentMemoryHit {
+    said_at: Option<SourceTime>,
+    assertion_time: Option<EventPostingTime>,
     speaker: Option<String>,
     matched_statements: Vec<MatchedStatement>,
     exchange: Vec<ExchangeMember>,
@@ -761,6 +779,13 @@ pub struct ResidentMemoryHit {
 }
 
 impl ResidentMemoryHit {
+    pub fn said_at(&self) -> Option<SourceTime> {
+        self.said_at
+    }
+
+    pub fn assertion_time(&self) -> Option<EventPostingTime> {
+        self.assertion_time
+    }
     /// What the recall read about this hit beyond its fused rank.
     pub fn weight(&self) -> RecallWeight {
         self.weight
@@ -1553,6 +1578,15 @@ where
             .as_ref()
             .expect("payload key acquired for the current subject")
             .1)
+    }
+
+    fn said_at(
+        &mut self,
+        read: RecallRead<'_>,
+        row: &MemoryMetadata,
+    ) -> RecallResult<Option<SourceTime>> {
+        let keys = self.for_subject(read.context, row.subject())?;
+        Ok(read_said_at(row, Some(keys)).map_err(ResidentSpaceRecordsError::from)?)
     }
 }
 
@@ -2413,11 +2447,46 @@ impl ResidentSpaceUse {
                         &mut payload_keys,
                         trace.as_mut(),
                     )?;
-                    let occurrence = occurrences.merge(
+                    let (occurrence, promotions) = occurrences.merge(
                         &mut ranks,
                         pipeline.fusion.candidates() as usize,
                         trace.as_mut(),
                     );
+                    if slots.time().resolved().and_then(|time| time.event_from_unix_nanos).is_some() {
+                        ranks.retain(|item| matches!(item.id, RankedItemId::Memory(id) if promotions.contains_key(&id)));
+                        by_memory.retain(|id, facts| {
+                            let Some(promotion) = promotions.get(id) else { return false };
+                            facts.retain(|fact| *fact == promotion.fact());
+                            !facts.is_empty()
+                        });
+                    }
+                    if let Some(filter) = inputs.source_time_filter {
+                        let mut admitted_ranks = Vec::with_capacity(ranks.len());
+                        for item in ranks {
+                            context.check()?;
+                            let id = memory_id_for_hydration(item.id)?;
+                            let pending = inputs.overlay.as_ref().and_then(|overlay| overlay.pending(id));
+                            let committed;
+                            let row = if let Some((row, _)) = pending {
+                                row
+                            } else {
+                                committed = self.read_memory_from(&table, id)?;
+                                let Some(row) = committed.as_ref() else { continue };
+                                row
+                            };
+                            if row.is_active() && visible(row) {
+                                let source_time = if let Some(pending) = inputs.overlay.as_ref().and_then(|overlay| overlay.encodes.get(&id)) {
+                                    pending.source_context.as_ref().and_then(SourceContext::said_at).copied()
+                                } else {
+                                    payload_keys.said_at(read, row)?
+                                };
+                                if filter(source_time) {
+                                    admitted_ranks.push(item);
+                                }
+                            }
+                        }
+                        ranks = admitted_ranks;
+                    }
                     let mut graph_elapsed = Duration::ZERO;
                     if let (Some(metrics), Some(budget), Some(start)) =
                         (&mut metrics, pipeline.graph_budget, graph_start)
@@ -2633,6 +2702,8 @@ impl ResidentSpaceUse {
                         inputs.overlay.as_ref(),
                         selection,
                         &weights,
+                        &promotions,
+                        &mut payload_keys,
                         metrics.as_mut(),
                     )?;
                     if let Some(metrics) = &mut metrics {
@@ -2828,15 +2899,22 @@ impl ResidentSpaceUse {
         scan
     }
 
-    fn hydrate_recall(
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_recall<K, F>(
         &self,
         read: RecallRead<'_>,
         pipeline: &RecallPipeline<'_, '_>,
         overlay: Option<&RecallTxnOverlay>,
         selection: CoverageSelection,
         weights: &HashMap<MemoryId, RecallWeight>,
+        promotions: &HashMap<MemoryId, occurrences::AssertionPromotion>,
+        keys: &mut RecallKeys<'_, K, F>,
         metrics: Option<&mut ExactRecallMetrics>,
-    ) -> RecallResult<Vec<ResidentMemoryHit>> {
+    ) -> RecallResult<Vec<ResidentMemoryHit>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
         let RecallRead {
             context,
             snapshot,
@@ -2920,7 +2998,29 @@ impl ResidentSpaceUse {
             let weight = *weights
                 .get(&id)
                 .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-            hits.push(hit.hydrate(edges, weight));
+            let mut hit = hit.hydrate(edges, weight);
+            hit.assertion_time = promotions
+                .get(&id)
+                .map(occurrences::AssertionPromotion::time);
+            hit.said_at =
+                if let Some(pending) = overlay.and_then(|overlay| overlay.encodes.get(&id)) {
+                    pending
+                        .source_context
+                        .as_ref()
+                        .and_then(SourceContext::said_at)
+                        .copied()
+                } else {
+                    keys.said_at(read, &hit.row)?
+                };
+            for member in &mut hit.exchange {
+                let member_id = MemoryId::from_raw(member.memory_id);
+                if member_id == id {
+                    member.said_at = hit.said_at;
+                } else if let Some(row) = self.read_memory_from(table, member_id)? {
+                    member.said_at = keys.said_at(read, &row)?;
+                }
+            }
+            hits.push(hit);
         }
         if let (Some(metrics), Some(start)) = (metrics, started) {
             let measured = observation(

@@ -22,8 +22,9 @@ struct Memory {
     space_id: SpaceId,          // 16 bytes; derived UUIDv5 (see §7.2)
 
     // Core content
-    text: String,               // The raw text; persisted alongside
+    text: String,               // Source utterance
     vector: [f32; 384],         // L2-normalized embedding; internal
+    source_context: Option<SourceContext>,
 
     // Classification
     kind: MemoryKind,           // Episodic | Semantic | Consolidated
@@ -33,7 +34,6 @@ struct Memory {
     state: LifecycleState,      // Active | Tombstoned | Reclaimed
     created_at: u64,            // unix_nanoseconds; server write time
     updated_at: u64,            // unix_nanoseconds
-    occurred_at: Option<u64>,   // unix_nanoseconds; client event time, None when unsupplied
     forgot_at: Option<u64>,     // None until forgotten
 
     // Salience
@@ -54,9 +54,34 @@ The fields are detailed in subsequent sections of this spec. This file describes
 
 **Owner scope (`namespace_id` + `space_id`).** Every memory is owned by exactly one `(namespace, space)` tenant pair. `namespace_id` is the outer wall (the company-level tenant); `space_id` is the inner wall (the app). Both are stamped by the writer from the authenticated connection's scope — a row can never be built without naming its owner. This owner namespace is **distinct** from the qname namespace of any *type* the memory's downstream typed-graph rows reference (a memory owned by `acme` may still drive statements against the shared `brain:Person` type). The reserved `brain` system namespace (`NamespaceId::SYSTEM`, id `0`) owns only seeded system rows; it is read-only to users and is **never** a valid owner of user-written data.
 
-**`created_at` vs `occurred_at`.** `created_at` is the *write time* — when the server durably committed the memory — and is always stamped. `occurred_at` is the optional *event time* — when the memory's content actually happened in the world — supplied by the client on `ENCODE` (`occurred_at_unix_nanos`). They are distinct axes: a memory written today about an event in 2020 has `created_at ≈ now` and `occurred_at ≈ 2020`. `occurred_at` is `None` when the client doesn't supply one; it is stored verbatim, carried durably through the WAL (survives recovery), and echoed back on `RECALL`. It lets time-aware clients keep the real timeline instead of cramming dates into the text. `ENCODE_VECTOR_DIRECT` carries no event-time field — those writes default the timeline to write time.
+### Source context and time
 
-**Speaker.** ENCODE can supply the turn's author. The normalized name is sealed under the memory's payload key and carried in the WAL and memory row. RECALL returns it on hits and exchange members, using null for an absent author.
+`ENCODE` and `ENCODE_VECTOR_DIRECT` accept optional `source_context`. Its fields are
+`said_at`, `locale`, `speaker`, `listener`, `document` (ID and/or title), and
+`attachments` (kind and optional caption). The server seals source context under
+the memory's payload key and carries it through the WAL for recovery. The active
+schema determines whether a supplied speaker, listener or document can bind
+an assertion role. An assertion's reporter can differ from the source speaker.
+
+- **Source said-at** records when the utterance was made at the supplied
+  precision. A wall clock with no known UTC offset is civil time. An explicit
+  Unix instant has a known absolute axis and can include its known local UTC
+  offset. An optional validated BCP-47 locale supplies a hemisphere for
+  seasonal resolution only when its explicit region has an unambiguous
+  hemisphere. An omitted said-at stays absent.
+- **Assertion event time** describes the fact expressed by one assertion.
+  Distinct assertions from the same memory can have different resolved
+  intervals. A resolved value retains bounds, precision, approximation, the
+  quoted expression's byte span and its absolute or relative anchor.
+  An observation can refer to the source said-at. When a time cannot be
+  established, the assertion records a typed unknown. Optional validity is a
+  separate field on the assertion and can carry an open bound.
+- **Recorded time** is the server's audit clock. The memory's `created_at`
+  records its write time and is always stamped. Ingest and extraction clocks
+  never supply source, event or validity time.
+
+See the [native source context layout](../04_wire_protocol/05_frame_layouts.md#11-source-context)
+and [memory time read semantics](../05_operations/03_read_pipeline.md#time-axes).
 
 ## 3. Storage size
 
@@ -93,8 +118,10 @@ The text is the human-readable content the agent encoded. It is:
 
 - **Encoding:** UTF-8.
 - **Length:** unbounded (subject to a server-side cap, default 1 MiB).
-- **Content:** opaque to Brain. Brain does not parse, validate, or rewrite the text.
-- **Persisted:** always. The text is stored verbatim; it is the input to embedding and the output of `RECALL`.
+- **Content:** the utterance alone. Source metadata belongs in `source_context`.
+- **Persisted:** the utterance is stored verbatim and supplies embedding input,
+  keyword input and visible `RECALL` text. All assertion citations use
+  half-open UTF-8 byte ranges within the utterance.
 
 The text and the vector are separate rows. Both have their durable home in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §3): the text in the texts table, the vector in the memory-vectors table as a flat little-endian `f32` run. Very large texts spill to a separate text blob store. The arena holds 64-byte slot metadata only and has no plaintext or ciphertext vector copy — see §13.
 
@@ -667,6 +694,7 @@ A memory's fields are mutable in different degrees:
 |---|---|---|
 | `id`, `space_id` | Immutable | Set at encode |
 | `text`, `vector` | Immutable | Set at encode |
+| `source_context` | Immutable | Set at encode |
 | `kind` | Immutable | Set at encode; no reachable surface rewrites it (§11.4) |
 | `session_id` | Immutable | Set at encode; the move opcode is unreachable (§10) |
 | `state` | Mutable | By forget, by reclamation |
@@ -697,6 +725,7 @@ What makes a memory record valid:
 - `namespace_id` references a registered namespace; user-written memories are never owned by the `brain` system namespace (`0`).
 - `space_id` non-zero, and the UUIDv5 derivation of the caller's `(namespace, space_string)` pair (§7.2).
 - `text` valid UTF-8, length within configured cap.
+- `source_context` satisfies the native field and size constraints when present.
 - `vector` exactly 384 elements, L2-normalized by the embedding layer. Brain does not re-check the norm on read; see [`10_failure_modes.md`](10_failure_modes.md) §5.
 - `kind` is one of the three valid values.
 - `session_id` is any `u64`; a session comes into existence by being written to, so no value is invalid ([`10_failure_modes.md`](10_failure_modes.md) §4).

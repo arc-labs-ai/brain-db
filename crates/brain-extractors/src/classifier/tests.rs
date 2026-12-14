@@ -4,71 +4,31 @@
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::{Duration, Instant};
 
-use brain_core::{ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId};
-use brain_protocol::schema::ExtractorTarget;
-use candle_core::Device;
-
-use super::config::{default_xdg_model_dir_with, ClassifierConfig};
-use super::extractor::ClassifierExtractor;
-use super::model::{ClassifiedSpan, ClassifierModel, LocalClassifier};
-use super::{
-    simple_label, DEFAULT_CLASSIFIER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME,
-    NER_MODEL_REQUIRED_FILES,
+use brain_core::nodes::assertion_derivation::{
+    AssertionSchema, DetectFailure, DetectedSpans, DetectionLabel, DetectionLabelGroup,
+    DetectionLabelId, LabelGroupKind, SchemaGenerationId, SchemaViewLimits, SpanId,
 };
-use crate::framework::extractor::ExtractionContext;
-use crate::framework::extractor::{Extractor, ExtractorError};
-use crate::framework::item::ExtractedItem;
-use crate::framework::registry::ExtractorRegistry;
+use brain_core::{EntityTypeId, MemoryId};
+use candle_core::Device;
+use futures_lite::future::block_on;
 
-fn entity_target() -> ExtractorTarget {
-    ExtractorTarget::Entity {
-        entity_type: "brain:Person".into(),
-    }
-}
-
-fn memory(text: &str) -> Memory {
-    Memory {
-        speaker: None,
-        id: MemoryId::pack(0, 1, 0),
-        space: SpaceId::new(),
-        session_id: SessionId(0),
-        kind: MemoryKind::Episodic,
-        salience: Salience::default(),
-        text: Some(text.into()),
-        created_at_unix_ms: 0,
-        last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
-    }
-}
-
-fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
-    ExtractionContext {
-        memory_namespaces: None,
-        declared_entity_types: None,
-        candidate_predicates: None,
-        declared_kinds: None,
-        entity_type_labels: None,
-        llm_cache: None,
-        schema_version: 1,
-        now_unix_nanos: 0,
-        registry: reg,
-        prior_tier_items: None,
-        extractor_context: None,
-    }
-}
-
-fn default_labels() -> Arc<Vec<String>> {
-    Arc::new(vec![
-        "brain:Person".into(),
-        "brain:Organization".into(),
-        "brain:Project".into(),
-        "brain:Event".into(),
-        "brain:Place".into(),
-        "brain:Concept".into(),
-    ])
-}
+use super::config::{default_xdg_model_dir_with, ClassifierConfig, ClassifierDetectionConfig};
+use super::extractor::ClassifierExtractor;
+use super::model::{
+    ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyProgress, GroupedClassifyRequest,
+    LocalClassifier,
+};
+use super::offload::{
+    ClassifiedBatchFuture, ClassifiedOutcomeFuture, ClassifierOffload, GroupedClassifiedFuture,
+};
+use super::{
+    DEFAULT_CLASSIFIER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
+};
+use crate::framework::assertion_stages::{DetectInput, DetectLimits, DetectPort, StageOutput};
+use crate::framework::extractor::ExtractorError;
 
 // ----- ClassifierConfig defaults ----------------------------------------
 
@@ -123,52 +83,126 @@ fn load_returns_error_when_required_files_missing() {
     assert!(matches!(err, ExtractorError::ModelNotFound { .. }));
 }
 
-// ----- Degraded extractor dispatch --------------------------------------
+// ----- Grouped detection ------------------------------------------------
 
-fn degraded_ext() -> ClassifierExtractor {
-    ClassifierExtractor::degraded(
-        ExtractorId::from(42),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        "classifier model not loaded",
+type DetectionResult = Result<StageOutput<DetectedSpans>, DetectFailure>;
+
+type GroupFixture<'a> = (&'a str, LabelGroupKind, &'a [(&'a str, &'a str)]);
+
+fn schema(generation: u8, groups: &[GroupFixture<'_>]) -> AssertionSchema {
+    let mut ordinals = 0u16..;
+    let groups = groups
+        .iter()
+        .map(|&(key, kind, prompts)| DetectionLabelGroup {
+            key: key.into(),
+            kind,
+            labels: prompts
+                .iter()
+                .map(|&(key, prompt)| {
+                    let ordinal = ordinals.next().unwrap();
+                    DetectionLabel {
+                        id: DetectionLabelId(ordinal),
+                        key: key.into(),
+                        prompt: prompt.into(),
+                        entity_type: (kind == LabelGroupKind::Entity)
+                            .then(|| EntityTypeId::from(u32::from(ordinal) + 1)),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    AssertionSchema::new(
+        SchemaGenerationId::from_bytes([generation; 32]),
+        groups,
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 128,
+            max_text_bytes: 8192,
+        },
+    )
+    .unwrap()
+}
+
+fn entity_schema(prompts: &[(&str, &str)]) -> AssertionSchema {
+    schema(1, &[("referents", LabelGroupKind::Entity, prompts)])
+}
+
+struct InlineOffload;
+
+impl ClassifierOffload for InlineOffload {
+    fn predict_grouped(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        mut request: GroupedClassifyRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> GroupedClassifiedFuture {
+        let budget = ClassifyBudget::new(request.deadline(), cancel);
+        Box::pin(async move { model.predict_grouped(&mut request, &budget) })
+    }
+
+    fn predict_batch(
+        &self,
+        _: Arc<dyn ClassifierModel>,
+        _: Vec<String>,
+        _: Vec<String>,
+    ) -> ClassifiedBatchFuture {
+        panic!("expected grouped detection");
+    }
+
+    fn predict_batch_resumable_within(
+        &self,
+        _: Arc<dyn ClassifierModel>,
+        _: Vec<String>,
+        _: Vec<String>,
+        _: Vec<Option<ClassifyProgress>>,
+        _: ClassifyBudget,
+    ) -> ClassifiedOutcomeFuture {
+        panic!("expected grouped detection");
+    }
+}
+
+fn detector(model: Arc<dyn ClassifierModel>, threshold: f32) -> ClassifierExtractor {
+    ClassifierExtractor::new(
+        model,
+        Arc::new(InlineOffload),
+        ClassifierDetectionConfig::new(threshold).unwrap(),
     )
 }
 
-#[test]
-fn degraded_extractor_dispatch_writes_skipped_disabled() {
-    let reg = ExtractorRegistry::new();
-    let ext = degraded_ext();
-    assert!(!ext.is_loaded());
-    let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob")));
-    assert_eq!(
-        r.status,
-        crate::framework::extractor::ExtractionStatus::SkippedDisabled
-    );
-    assert!(r.status_reason.contains("not loaded"));
+fn detect(ext: &ClassifierExtractor, schema: &AssertionSchema, text: &str) -> DetectionResult {
+    detect_with_budget(ext, schema, text, 8)
 }
 
-#[test]
-fn degraded_extractor_returns_zero_items() {
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(degraded_ext().run(&ctx(&reg), &memory("anything")));
-    assert!(r.items.is_empty());
+fn detect_with_budget(
+    ext: &ClassifierExtractor,
+    schema: &AssertionSchema,
+    text: &str,
+    max_group_windows: usize,
+) -> DetectionResult {
+    block_on(ext.detect(DetectInput {
+        memory_id: MemoryId::pack(0, 1, 0),
+        text,
+        schema,
+        deadline: Instant::now() + Duration::from_secs(60),
+        limits: DetectLimits {
+            max_group_windows,
+            max_findings: 128,
+        },
+    }))
 }
 
-// ----- Label snapshotting & projection ---------------------------------
-
-/// Records the labels passed to `predict()` so tests can assert
-/// the snapshot wired through correctly.
 struct LabelCaptureModel {
     seen: parking_lot::Mutex<Vec<Vec<String>>>,
-    spans_per_call: Vec<ClassifiedSpan>,
+    spans: Vec<ClassifiedSpan>,
+    unavailable: bool,
 }
 
 impl LabelCaptureModel {
     fn new(spans: Vec<ClassifiedSpan>) -> Self {
         Self {
             seen: parking_lot::Mutex::new(Vec::new()),
-            spans_per_call: spans,
+            spans,
+            unavailable: false,
         }
     }
 }
@@ -177,263 +211,177 @@ impl ClassifierModel for LabelCaptureModel {
     fn predict(&self, _text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
         self.seen
             .lock()
-            .push(labels.iter().map(|s| (*s).to_string()).collect());
-        Ok(self.spans_per_call.clone())
+            .push(labels.iter().map(|label| (*label).into()).collect());
+        if self.unavailable {
+            return Err(ExtractorError::ModelNotFound {
+                id: "classifier model unavailable".into(),
+            });
+        }
+        Ok(self.spans.clone())
     }
+
     fn version(&self) -> &str {
         "label-capture"
     }
 }
 
-#[test]
-fn simple_label_strips_namespace_prefix() {
-    let cases = [
-        ("brain:Person", "Person"),
-        ("acme:Customer", "Customer"),
-        ("Person", "Person"),
-        ("a:b:c", "b:c"),
-        ("", ""),
-        (":Leading", "Leading"),
-    ];
-    for (input, want) in cases {
-        assert_eq!(simple_label(input), want, "input={input:?}");
+fn span(label: &str, text: &str, start: usize, score: f32) -> ClassifiedSpan {
+    ClassifiedSpan {
+        label: label.into(),
+        text: text.into(),
+        char_start: start,
+        char_end: start + text.len(),
+        confidence: score,
     }
 }
 
 #[test]
-fn predict_passes_stripped_labels_to_model() {
-    let model = Arc::new(LabelCaptureModel::new(Vec::new()));
-    let labels = default_labels();
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        model.clone(),
-        labels.clone(),
-    );
-    let reg = ExtractorRegistry::new();
-    let _ = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("text")));
-    let seen = model.seen.lock();
-    assert_eq!(seen.len(), 1);
-    let want: Vec<String> = labels.iter().map(|q| simple_label(q).to_string()).collect();
-    assert_eq!(seen[0], want);
-    // Belt-and-braces: none of the labels carry a colon.
-    assert!(
-        seen[0].iter().all(|l| !l.contains(':')),
-        "labels={:?}",
-        seen[0]
-    );
+fn unavailable_classifier_returns_typed_failure() {
+    let model = Arc::new(LabelCaptureModel {
+        unavailable: true,
+        ..LabelCaptureModel::new(Vec::new())
+    });
+    let ext = detector(model, 0.5);
+    let schema = entity_schema(&[("fixture:Person", "person name")]);
+    assert_eq!(detect(&ext, &schema, "Alice"), Err(DetectFailure::Provider));
 }
 
 #[test]
-fn per_cycle_ctx_labels_override_construction_labels() {
-    // The classifier is built with the 6 seeded labels, but the worker hands
-    // it a fresh per-cycle label set via the ExtractionContext (e.g. after a
-    // user SCHEMA_UPLOAD adds `Drug`). The model must see the per-cycle labels,
-    // not the frozen construction ones — this is what lets a new entity type
-    // reach the model without a shard restart.
+fn detect_passes_declared_prompts_in_group_order() {
     let model = Arc::new(LabelCaptureModel::new(Vec::new()));
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        model.clone(),
-        default_labels(), // construction-time fallback (the 6 seeds)
+    let ext = detector(model.clone(), 0.5);
+    let schema = schema(
+        1,
+        &[
+            (
+                "referents",
+                LabelGroupKind::Entity,
+                &[("fixture:Person", "person name")],
+            ),
+            (
+                "times",
+                LabelGroupKind::TimeExpression,
+                &[("when", "time expression")],
+            ),
+        ],
     );
-    let reg = ExtractorRegistry::new();
-    let cycle_labels: Vec<String> = vec!["brain:Person".into(), "brain:Drug".into()];
-    let cycle_ctx = ExtractionContext {
-        memory_namespaces: None,
-        declared_entity_types: None,
-        candidate_predicates: None,
-        declared_kinds: None,
-        entity_type_labels: Some(&cycle_labels),
-        llm_cache: None,
-        schema_version: 1,
-        now_unix_nanos: 0,
-        registry: &reg,
-        prior_tier_items: None,
-        extractor_context: None,
-    };
-    let _ = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("text")));
-    let seen = model.seen.lock();
-    assert_eq!(seen.len(), 1);
-    // The model saw the per-cycle labels (stripped), including the new `Drug`,
-    // not the 6 construction-time defaults.
-    assert_eq!(seen[0], vec!["Person".to_string(), "Drug".to_string()]);
+    let result = detect(&ext, &schema, "Alice arrived.").unwrap();
+    assert!(result.value().as_slice().is_empty());
+    assert_eq!(*model.seen.lock(), [["person name"], ["time expression"]]);
 }
 
 #[test]
-fn every_schema_label_is_forwarded_and_later_mentions_are_projected() {
-    let model = Arc::new(LabelCaptureModel::new(vec![ClassifiedSpan {
-        label: "T69".into(),
-        text: "Alice".into(),
-        char_start: 0,
-        char_end: 5,
-        confidence: 0.97,
-    }]));
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        model.clone(),
-        default_labels(),
+fn each_attempt_uses_its_current_schema_label_snapshot() {
+    let model = Arc::new(LabelCaptureModel::new(Vec::new()));
+    let ext = detector(model.clone(), 0.5);
+    let first = entity_schema(&[("fixture:Person", "person name")]);
+    let second = schema(
+        2,
+        &[(
+            "referents",
+            LabelGroupKind::Entity,
+            &[
+                ("fixture:Person", "person name"),
+                ("fixture:Drug", "drug name"),
+            ],
+        )],
     );
-    let reg = ExtractorRegistry::new();
-    let cycle_labels: Vec<String> = (0..70).map(|i| format!("brain:T{i:02}")).collect();
-    let cycle_ctx = ExtractionContext {
-        entity_type_labels: Some(&cycle_labels),
-        ..ctx(&reg)
-    };
-    let first = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("Alice")));
-    let rows = [memory("Alice"), memory("Alice again")];
-    let batch = futures_lite::future::block_on(ext.run_batch(&cycle_ctx, &rows));
-    assert_eq!(batch.len(), 2);
-    for result in std::iter::once(first).chain(batch) {
-        assert!(
-            matches!(result.items.as_slice(), [ExtractedItem::EntityMention(mention)]
-            if mention.entity_type_qname == "brain:T69" && mention.text == "Alice")
-        );
+    for active in [&first, &second] {
+        let result = detect(&ext, active, "text").unwrap();
+        assert_eq!(result.schema_generation_id(), active.schema_generation_id());
     }
-    let labels: Vec<_> = cycle_labels
+    assert_eq!(
+        *model.seen.lock(),
+        [vec!["person name"], vec!["person name", "drug name"]]
+    );
+}
+
+#[test]
+fn every_schema_label_is_forwarded_and_later_findings_keep_their_label() {
+    let prompts: Vec<_> = (0..70).map(|i| format!("fixture:T{i:02}")).collect();
+    let names: Vec<_> = (0..70).map(|i| format!("type {i:02}")).collect();
+    let labels: Vec<_> = prompts
         .iter()
-        .map(|label| simple_label(label).to_string())
+        .zip(&names)
+        .map(|(key, prompt)| (key.as_str(), prompt.as_str()))
         .collect();
-    assert_eq!(*model.seen.lock(), [labels.clone(), labels.clone(), labels]);
-}
+    let schema = entity_schema(&labels);
+    let model = Arc::new(LabelCaptureModel::new(vec![span(
+        &names[69], "Alice", 0, 0.97,
+    )]));
+    let ext = detector(model.clone(), 0.5);
 
-#[test]
-fn predict_remaps_label_back_to_qname_before_projection() {
-    let spans = vec![ClassifiedSpan {
-        label: "Person".into(),
-        text: "Alice".into(),
-        char_start: 0,
-        char_end: 5,
-        confidence: 0.97,
-    }];
-    let model = Arc::new(LabelCaptureModel::new(spans));
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        model,
-        default_labels(),
-    );
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice ...")));
-    assert_eq!(r.items.len(), 1);
-    match &r.items[0] {
-        ExtractedItem::EntityMention(em) => {
-            assert_eq!(em.entity_type_qname, "brain:Person");
-            assert_eq!(em.text, "Alice");
-        }
-        other => panic!("expected EntityMention, got {other:?}"),
+    for text in ["Alice", "Alice again", "Alice here"] {
+        let result = detect(&ext, &schema, text).unwrap();
+        let [finding] = result.value().as_slice() else {
+            panic!("expected one finding");
+        };
+        let label = schema.detection_labels().get(finding.label).unwrap();
+        assert_eq!(finding.label, DetectionLabelId(69));
+        assert_eq!(label.key.as_ref(), prompts[69]);
+        assert_eq!(finding.span.slice(text).unwrap(), "Alice");
     }
+    assert_eq!(*model.seen.lock(), [names.clone(), names.clone(), names]);
 }
 
 #[test]
-fn predict_drops_spans_whose_label_did_not_match_a_known_simple() {
-    let spans = vec![
-        ClassifiedSpan {
-            label: "Animal".into(),
-            text: "Hedwig".into(),
-            char_start: 0,
-            char_end: 6,
-            confidence: 0.95,
-        },
-        ClassifiedSpan {
-            label: "Person".into(),
-            text: "Harry".into(),
-            char_start: 10,
-            char_end: 15,
-            confidence: 0.95,
-        },
-    ];
-    let model = Arc::new(LabelCaptureModel::new(spans));
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        model,
-        default_labels(),
+fn model_prompt_maps_to_declared_label_and_cited_bytes() {
+    let model = Arc::new(LabelCaptureModel::new(vec![span(
+        "person name",
+        "Alice",
+        0,
+        0.97,
+    )]));
+    let ext = detector(model, 0.5);
+    let schema = entity_schema(&[("fixture:Person", "person name")]);
+    let text = "Alice ...";
+    let result = detect(&ext, &schema, text).unwrap();
+    let [finding] = result.value().as_slice() else {
+        panic!("expected one finding");
+    };
+    assert_eq!(finding.label, DetectionLabelId(0));
+    assert_eq!(finding.id, SpanId(0));
+    assert_eq!(finding.span.slice(text).unwrap(), "Alice");
+    assert_eq!(finding.score, 0.97);
+}
+
+#[test]
+fn unknown_model_prompt_refuses_the_grouped_result() {
+    let model = Arc::new(LabelCaptureModel::new(vec![
+        span("animal name", "Hedwig", 0, 0.95),
+        span("person name", "Harry", 10, 0.95),
+    ]));
+    let ext = detector(model, 0.5);
+    let schema = entity_schema(&[("fixture:Person", "person name")]);
+    assert_eq!(
+        detect(&ext, &schema, "Hedwig by Harry"),
+        Err(DetectFailure::InvalidOutput)
     );
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("...")));
-    assert_eq!(r.items.len(), 1, "unknown labels must be dropped");
-    match &r.items[0] {
-        ExtractedItem::EntityMention(em) => {
-            assert_eq!(em.entity_type_qname, "brain:Person");
-            assert_eq!(em.text, "Harry");
-        }
-        other => panic!("expected EntityMention, got {other:?}"),
-    }
 }
 
 #[test]
-fn empty_label_snapshot_yields_skipped() {
+fn empty_schema_completes_without_running_the_model() {
     let model = Arc::new(LabelCaptureModel::new(Vec::new()));
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.5,
-        model.clone(),
-        Arc::new(Vec::new()),
-    );
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("hi")));
-    assert_eq!(
-        r.status,
-        crate::framework::extractor::ExtractionStatus::SkippedDisabled
-    );
-    assert!(model.seen.lock().is_empty(), "model.predict should not run");
+    let ext = detector(model.clone(), 0.5);
+    let result = detect(&ext, &schema(1, &[]), "hi").unwrap();
+    assert!(result.value().as_slice().is_empty());
+    assert!(model.seen.lock().is_empty());
 }
 
 #[test]
-fn run_filters_below_confidence_threshold() {
-    // Spans carry the *simple* label the model would emit — the extractor
-    // remaps them back to the full qname before projection.
-    let spans = vec![
-        ClassifiedSpan {
-            label: "Person".into(),
-            text: "Alice".into(),
-            char_start: 0,
-            char_end: 5,
-            confidence: 0.95,
-        },
-        ClassifiedSpan {
-            label: "Person".into(),
-            text: "Bob".into(),
-            char_start: 10,
-            char_end: 13,
-            confidence: 0.4,
-        },
-    ];
-    let model = Arc::new(LabelCaptureModel::new(spans));
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        0.6,
-        model,
-        default_labels(),
-    );
-    let reg = ExtractorRegistry::new();
-    let r = futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob")));
-    assert_eq!(
-        r.status,
-        crate::framework::extractor::ExtractionStatus::Success
-    );
-    assert_eq!(r.items.len(), 1);
-    match &r.items[0] {
-        ExtractedItem::EntityMention(em) => assert_eq!(em.text, "Alice"),
-        other => panic!("expected EntityMention, got {other:?}"),
-    }
+fn detect_filters_below_confidence_threshold() {
+    let model = Arc::new(LabelCaptureModel::new(vec![
+        span("person name", "Alice", 0, 0.95),
+        span("person name", "Bob", 10, 0.4),
+    ]));
+    let ext = detector(model, 0.6);
+    let schema = entity_schema(&[("fixture:Person", "person name")]);
+    let text = "Alice met Bob";
+    let result = detect(&ext, &schema, text).unwrap();
+    let [finding] = result.value().as_slice() else {
+        panic!("expected one finding");
+    };
+    assert_eq!(finding.span.slice(text).unwrap(), "Alice");
 }
 
 // ----- ClassifierConfig accessors --------------------------------------
@@ -570,143 +518,71 @@ fn default_xdg_model_dir_falls_back_to_home_local_share() {
 
 #[test]
 #[ignore = "requires BRAIN_NER_MODEL_PATH and an operator-provided classifier model"]
-fn real_inference_returns_brain_qnames_for_alice() {
+fn real_inference_returns_schema_findings_for_alice_and_paris() {
     let path = std::env::var_os("BRAIN_NER_MODEL_PATH").expect("installed classifier model path");
     let model = Arc::new(
         LocalClassifier::load(&ClassifierConfig::with_model_path(path.into())).expect("load"),
     );
-    let qualified = Arc::new(vec!["brain:Person".into(), "brain:Place".into()]);
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:classifier".into(),
-        entity_target(),
-        DEFAULT_CLASSIFIER_THRESHOLD,
-        model,
-        qualified,
-    );
-    let reg = ExtractorRegistry::new();
-    let result =
-        futures_lite::future::block_on(ext.run(&ctx(&reg), &memory("Alice met Bob in Paris.")));
-    assert!(result
-        .items
+    let ext = detector(model, DEFAULT_CLASSIFIER_THRESHOLD);
+    let schema = entity_schema(&[("fixture:Person", "Person"), ("fixture:Place", "Place")]);
+    let text = "Alice met Bob in Paris.";
+    let result = detect(&ext, &schema, text).unwrap();
+    let findings = result.value().as_slice();
+    assert!(findings
         .iter()
-        .any(|item| matches!(item, ExtractedItem::EntityMention(mention)
-        if mention.entity_type_qname == "brain:Person" && mention.text == "Alice")));
-    assert!(result
-        .items
+        .any(|finding| finding.label == DetectionLabelId(0)
+            && finding.span.slice(text) == Ok("Alice")));
+    assert!(findings
         .iter()
-        .any(|item| matches!(item, ExtractedItem::EntityMention(mention)
-        if mention.entity_type_qname == "brain:Place" && mention.text == "Paris")));
+        .any(|finding| finding.label == DetectionLabelId(1)
+            && finding.span.slice(text) == Ok("Paris")));
 }
 
 #[test]
-fn classifier_label_splits_camel_case_and_leaves_single_words() {
-    use super::classifier_label;
-    let cases = [
-        ("brain:CloneEnv", "Clone Env"),
-        ("brain:AgentPolicy", "Agent Policy"),
-        ("brain:EvalRun", "Eval Run"),
-        ("brain:TargetApp", "Target App"),
-        ("brain:Person", "Person"),
-        ("brain:Organization", "Organization"),
-        ("acme:Http2Server", "Http2 Server"),
-        ("brain:snake_case", "snake case"),
-    ];
-    for (q, want) in cases {
-        assert_eq!(classifier_label(q), want, "input={q:?}");
-    }
+fn declared_prompts_do_not_filter_cited_surfaces_by_spelling() {
+    let text = "EvalRun EvalRun-42";
+    let model = Arc::new(LabelCaptureModel::new(vec![
+        span("EvalRun", "EvalRun", 0, 0.98),
+        span("EvalRun", "EvalRun-42", 8, 0.98),
+    ]));
+    let ext = detector(model, 0.5);
+    let schema = entity_schema(&[("fixture:EvalRun", "EvalRun")]);
+    let result = detect(&ext, &schema, text).unwrap();
+    let surfaces: Vec<_> = result
+        .value()
+        .as_slice()
+        .iter()
+        .map(|finding| finding.span.slice(text).unwrap())
+        .collect();
+    assert_eq!(surfaces, ["EvalRun", "EvalRun-42"]);
 }
 
-#[cfg(test)]
-mod label_echo_tests {
-    use super::super::extractor::is_label_echo;
-
-    /// The observed failure: "the agent policy CheckoutBot" made the model tag
-    /// the type words as an `AgentPolicy`, so the graph gained an entity
-    /// literally named "agent policy" beside the real CheckoutBot.
-    #[test]
-    fn a_span_that_restates_its_type_is_dropped() {
-        assert!(is_label_echo("agent policy", "mirror:AgentPolicy"));
-        assert!(is_label_echo("Agent Policy", "mirror:AgentPolicy"));
-        assert!(is_label_echo("AgentPolicy", "mirror:AgentPolicy"));
-        assert!(is_label_echo("EvalRun", "mirror:EvalRun"));
-        assert!(is_label_echo("eval run", "mirror:EvalRun"));
-    }
-
-    /// An instance that merely extends the type name must survive — this is
-    /// the one that matters, because "EvalRun-42" is the real referent and
-    /// dropping it would be worse than the bug.
-    #[test]
-    fn an_instance_named_after_its_type_survives() {
-        assert!(!is_label_echo("EvalRun-42", "mirror:EvalRun"));
-        assert!(!is_label_echo("EvalRun 77", "mirror:EvalRun"));
-        assert!(!is_label_echo("CheckoutBot", "mirror:AgentPolicy"));
-        assert!(!is_label_echo("ShopSim", "mirror:CloneEnv"));
-        assert!(!is_label_echo("Priya Raman", "mirror:Builder"));
-    }
-
-    /// Unqualified labels and empty spans must not misbehave.
-    #[test]
-    fn edges_are_handled() {
-        assert!(
-            is_label_echo("Person", "Person"),
-            "bare label, no namespace"
-        );
-        assert!(
-            !is_label_echo("", "mirror:EvalRun"),
-            "empty text is not an echo"
-        );
-        assert!(
-            !is_label_echo("   ", "mirror:EvalRun"),
-            "whitespace is not an echo"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Forward-pass width
-// ---------------------------------------------------------------------------
-
-/// A sizing table with one field moved, so the width rule is exercised
-/// without installing anything process-wide.
-fn bounds_with_classifier_batch(batch: usize) -> brain_core::bounds::MachineBounds {
-    brain_core::bounds::MachineBounds {
-        classifier_batch: batch,
-        ..brain_core::bounds::MachineBounds::default()
-    }
-}
-
-/// The backbone has no amortisation left past the resolved width, so a wider
-/// micro-batch is split into passes of that width rather than run as one.
 #[test]
-fn a_micro_batch_is_split_into_passes_of_the_resolved_width() {
-    for (batch, memories, passes) in [(8usize, 32usize, 4usize), (2, 32, 16), (8, 8, 1), (8, 9, 2)]
-    {
-        let width = super::extractor::pass_width(&bounds_with_classifier_batch(batch));
-        assert_eq!(width, batch);
-        let mems: Vec<usize> = (0..memories).collect();
-        assert_eq!(mems.chunks(width).count(), passes);
-        assert!(
-            mems.chunks(width).all(|c| c.len() <= batch),
-            "no pass may carry more than the resolved width"
-        );
-    }
-}
-
-/// A pass over no memory classifies nothing, so the width never falls to zero
-/// however the table was resolved.
-#[test]
-fn a_forward_pass_always_carries_at_least_one_memory() {
-    assert_eq!(
-        super::extractor::pass_width(&bounds_with_classifier_batch(0)),
-        1
+fn group_window_budget_refuses_dispatch_before_an_incomplete_attempt() {
+    let model = Arc::new(LabelCaptureModel::new(Vec::new()));
+    let ext = detector(model.clone(), 0.5);
+    let schema = schema(
+        1,
+        &[
+            (
+                "referents",
+                LabelGroupKind::Entity,
+                &[("fixture:Person", "person name")],
+            ),
+            (
+                "times",
+                LabelGroupKind::TimeExpression,
+                &[("when", "time expression")],
+            ),
+        ],
     );
-}
-
-/// Whatever is in force in this process, the width is one a pass can run.
-#[test]
-fn the_width_in_force_is_one_a_pass_can_run() {
-    let width = super::extractor::pass_width(brain_core::bounds::active());
-    assert!(width >= 1);
-    assert!(width <= brain_core::bounds::CLASSIFIER_GEMM_SATURATION);
+    for limit in [0, 1] {
+        assert_eq!(
+            detect_with_budget(&ext, &schema, "Alice arrived.", limit),
+            Err(DetectFailure::LimitExceeded)
+        );
+    }
+    assert!(model.seen.lock().is_empty());
+    assert!(detect_with_budget(&ext, &schema, "Alice arrived.", 2).is_ok());
+    assert_eq!(model.seen.lock().len(), 2);
 }

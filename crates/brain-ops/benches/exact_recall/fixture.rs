@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, RwLock};
 
+use brain_core::truth::Polarity;
 use brain_core::{
     EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
-    NamespaceId, Polarity, RequestId, Salience, SessionId, SourceGroup, SpaceId, Statement,
-    StatementId, StatementKind, StatementObject, StatementValue, SubjectId, SubjectRef, TrustTier,
+    NamespaceId, RequestId, Salience, SessionId, SourceGroup, SpaceId, Statement, StatementId,
+    StatementKind, StatementObject, StatementValue, SubjectId, SubjectRef, TrustTier,
     WriterChannel, VECTOR_DIM,
 };
 use brain_crypto::{
@@ -301,7 +302,7 @@ impl SeededSpace {
             WriteId::from_request(request, space),
             space,
             Phase::UpsertMemory {
-                speaker: None,
+                source_context: None,
                 id,
                 text: row_text(slot),
                 vector: Box::new(unit_vector()),
@@ -311,7 +312,6 @@ impl SeededSpace {
                 subject: None,
                 tier: TrustTier::Observed,
                 created_at_unix_nanos: 11 + step,
-                occurred_at_unix_nanos: None,
                 arena_slot: id.slot(),
                 embedding_model_fp: [20; 16],
                 content_hash: None,

@@ -385,11 +385,10 @@ fn subscribe_request(filter: SubscriptionFilter) -> SubscribeRequest {
 
 fn encode_request(text: &str) -> EncodeRequest {
     EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -1652,6 +1651,7 @@ async fn encode_vector_direct_and_get_id(
     vector[slot] = 1.0;
     let request = EncodeVectorDirectRequest {
         text: text.into(),
+        source_context: None,
         vector,
         model_fingerprint: [0; 16],
         session_id: 0,

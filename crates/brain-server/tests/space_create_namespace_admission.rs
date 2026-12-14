@@ -166,11 +166,10 @@ fn space_create(namespace: &str) -> RequestBody {
 
 fn encode(namespace: &str, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: Some(ActAs {
             subject: "fixture-user".to_owned(),
             ..act_as(namespace)

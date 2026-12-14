@@ -18,6 +18,7 @@
 
 use std::path::Path;
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{SpaceId, SubjectId};
 use brain_metadata::api_keys::bits;
 use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
@@ -130,11 +131,10 @@ fn session_delete(space: Space, session: u64, hard: bool) -> RequestBody {
 
 fn encode_request(space: Space, subject: &str, session: u64, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: session,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: space.act_as(subject),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -485,6 +485,10 @@ async fn contents(client: &mut Client, space: Space, seeded: &Seeded) -> Content
         (_, ResponseBody::RelationGet(got)) => got.relation,
         (opcode, body) => panic!("RELATION_GET in {space:?}: opcode={opcode:#06x} {body:?}"),
     };
+    assert_eq!(
+        (relation.polarity, relation.modality),
+        (Polarity::Affirmed, Modality::Actual)
+    );
     let outgoing = match client
         .call(relation_list_from_request(space, seeded.alice))
         .await

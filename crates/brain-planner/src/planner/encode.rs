@@ -42,12 +42,8 @@ pub const DEFAULT_ENCODE_KIND: MemoryKind = MemoryKind::Episodic;
 /// send; the router owns it now.
 pub const DEFAULT_ENCODE_SALIENCE: f32 = 0.5;
 
-/// Build the per-operation ENCODE plan struct for a request.
-///
-/// ENCODE now carries only client *intent* (text / context / when).
-/// The mechanical decisions — kind, salience, dedup, edges — are made
-/// server-side here, not read off the request. The plan therefore
-/// always reports the policy kind/salience, dedup on, and no edges.
+/// Plan ENCODE with the utterance as embedding input and the session as its
+/// write context. Source context belongs to the memory record.
 pub fn plan_encode_inner(
     req: &EncodeRequest,
     request_id: RequestId,
@@ -179,14 +175,14 @@ pub fn validate_vector_direct(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::source_context::{Locale, SourceAttachment, SourceContext};
 
     fn base_request() -> EncodeRequest {
         EncodeRequest {
-            speaker: None,
             text: "hello".into(),
             session_id: 42,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: brain_protocol::ops::memory::WaitMode::Ack,
             allow_duplicates: false,
@@ -195,13 +191,26 @@ mod tests {
 
     #[test]
     fn happy_path_plan_shape() {
+        let mut request = base_request();
+        request.source_context = Some(
+            SourceContext::new(
+                None,
+                Some(Locale::new("en-US".into()).unwrap()),
+                None,
+                None,
+                None,
+                vec![SourceAttachment::new("image".into(), Some("source caption".into())).unwrap()],
+            )
+            .unwrap(),
+        );
         let plan = plan_encode_inner(
-            &base_request(),
+            &request,
             RequestId::from([1u8; 16]),
             &PlannerContext::default(),
         )
         .unwrap();
         assert_eq!(plan.shard, 0);
+        assert_eq!(plan.embedding.text, request.text);
         match plan.context_resolution {
             ContextResolutionStep::Explicit(id) => assert_eq!(id, SessionId(42)),
             other => panic!("expected Explicit, got {other:?}"),

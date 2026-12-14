@@ -659,7 +659,7 @@ fn space_transaction_member(
                 WriteId::from_request(request_id, identity.space()),
                 identity.space(),
                 Phase::UpsertMemory {
-                    speaker: encode.speaker.clone(),
+                    source_context: encode.source_context.clone(),
                     id: encode.memory_id,
                     text: encode.text.clone(),
                     vector: Box::new(encode.vector),
@@ -669,7 +669,6 @@ fn space_transaction_member(
                     subject: encode.subject,
                     tier: encode.tier,
                     created_at_unix_nanos: encode.created_at_unix_nanos,
-                    occurred_at_unix_nanos: encode.occurred_at_unix_nanos,
                     arena_slot: encode.memory_id.slot(),
                     embedding_model_fp: encode.fingerprint,
                     content_hash: None,

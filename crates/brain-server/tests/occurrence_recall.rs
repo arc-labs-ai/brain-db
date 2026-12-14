@@ -317,11 +317,10 @@ async fn encode_batch(
     for text in texts {
         let (_, response) = client
             .call(RequestBody::Encode(EncodeRequest {
-                speaker: None,
                 text,
                 session_id: 0,
                 txn_id: Some(txn_id),
-                occurred_at_unix_nanos: None,
+                source_context: None,
                 act_as: SPACE.act_as(SUBJECT),
                 wait: WaitMode::Ack,
                 allow_duplicates: false,

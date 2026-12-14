@@ -330,7 +330,8 @@ mod tests {
         // Publish the artifact bundle and a durable frame pointer.
         let wtxn = db.write_txn().unwrap();
         let dim = brain_embed::VECTOR_DIM;
-        let record = brain_ops::memory_artifact::sync_record(key, 0, 0.5, 1_000, 0, dim as u32, 11);
+        let record =
+            brain_ops::memory_artifact::sync_record(key, 0, 0.5, 1_000, None, dim as u32, 11);
         brain_ops::memory_artifact::put_sync_artifact(
             &wtxn,
             Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),

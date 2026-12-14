@@ -3,7 +3,7 @@
 use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use super::ops::{normalize_name, strip_leading_determiner, EntityOpError};
+use super::ops::{normalize_name, EntityOpError};
 use crate::tables::entity_mention::{MentionKeyError, NameTag, NameTagKey};
 use crate::tables::scope::RowScope;
 
@@ -23,14 +23,7 @@ pub fn subject_name_tag(
     keys: &(impl NameTagKey + ?Sized),
     spelling: &str,
 ) -> Result<Option<NameTag>, MentionKeyError> {
-    let name = normalize_name(spelling);
-    if name.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(keys.name_tag(
-        EntityTypeId::from(TYPE_FREE_NAME_TAG_TYPE),
-        &name,
-    )?))
+    subject_name_tag_normalized(keys, &normalize_name(spelling))
 }
 
 /// Tags NFC, lowercased, single-space-joined text. For text `t`, the tag of
@@ -39,13 +32,12 @@ pub fn subject_name_tag_normalized(
     keys: &(impl NameTagKey + ?Sized),
     folded: &str,
 ) -> Result<Option<NameTag>, MentionKeyError> {
-    let name = strip_leading_determiner(folded);
-    if name.is_empty() {
+    if folded.is_empty() {
         return Ok(None);
     }
     Ok(Some(keys.name_tag(
         EntityTypeId::from(TYPE_FREE_NAME_TAG_TYPE),
-        name,
+        folded,
     )?))
 }
 

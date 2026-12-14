@@ -54,10 +54,7 @@ pub struct LlmDeps {
 }
 
 impl LlmDeps {
-    /// Merge with the existing classifier model and the snapshotted
-    /// entity-type qname list into a full [`MaterializeDeps`].
-    /// The qname list is what the classifier passes as labels on
-    /// every `predict()` call.
+    /// Combine the classifier resources and provider dependencies.
     ///
     /// The [`disambiguator`](Self::disambiguator) slot is intentionally
     /// dropped here: it's wired directly into the extractor worker, not
@@ -67,12 +64,10 @@ impl LlmDeps {
     pub fn into_materialize_deps(
         self,
         classifier_model: Option<Arc<dyn ClassifierModel>>,
-        entity_type_qnames: Arc<Vec<String>>,
         classifier_offload: Arc<GlommioClassifierOffload>,
     ) -> MaterializeDeps {
         MaterializeDeps {
             classifier_model,
-            entity_type_qnames,
             classifier_offload: Some(classifier_offload),
             credential_resolver: self.resolver,
             llm_cache: self.cache,
@@ -264,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn into_materialize_deps_threads_resolver_cache_and_labels() {
+    fn into_materialize_deps_threads_resolver_cache_and_offload() {
         let dir = tempfile::tempdir().unwrap();
         let deps = LlmDeps {
             max_tokens: None,
@@ -272,13 +267,11 @@ mod tests {
             cache: open_cache(dir.path()),
             disambiguator: None,
         };
-        let labels = Arc::new(vec!["brain:Person".to_string()]);
         let offload = Arc::new(GlommioClassifierOffload::default());
-        let materialize = deps.into_materialize_deps(None, labels.clone(), offload.clone());
+        let materialize = deps.into_materialize_deps(None, offload.clone());
         assert!(materialize.credential_resolver.is_none());
         assert!(materialize.llm_cache.is_some());
         assert!(materialize.classifier_model.is_none());
-        assert_eq!(materialize.entity_type_qnames.as_slice(), labels.as_slice());
         let expected: Arc<dyn brain_extractors::ClassifierOffload> = offload;
         assert!(Arc::ptr_eq(
             materialize.classifier_offload.as_ref().unwrap(),
@@ -332,7 +325,6 @@ mod tests {
         // return value.
         drop(llm_deps);
 
-        let labels = Arc::new(vec!["brain:Person".to_string()]);
         let offload = Arc::new(GlommioClassifierOffload::default());
         let deps_a = LlmDeps {
             max_tokens: None,
@@ -340,14 +332,14 @@ mod tests {
             cache: Some(Arc::clone(&cache_arc)),
             disambiguator: None,
         }
-        .into_materialize_deps(None, labels.clone(), offload.clone());
+        .into_materialize_deps(None, offload.clone());
         let deps_b = LlmDeps {
             max_tokens: None,
             resolver: None,
             cache: Some(Arc::clone(&cache_arc)),
             disambiguator: None,
         }
-        .into_materialize_deps(None, labels.clone(), offload);
+        .into_materialize_deps(None, offload);
 
         // Both deps point at the same redb file via Arc::clone
         // — no second `LlmCacheDb::open` was performed.

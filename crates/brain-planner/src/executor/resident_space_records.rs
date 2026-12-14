@@ -1474,6 +1474,27 @@ impl ResidentSpaceUse {
         )
     }
 
+    /// Prepare canonical rows with the current exact-space owner and write transaction.
+    pub fn prepare_assertions(
+        &self,
+        keys: &dyn EntityKeys,
+        vocabulary: &brain_metadata::schema::declared::ActiveVocabulary,
+        input: brain_metadata::AdmissionInput<'_>,
+    ) -> Result<brain_metadata::PreparedAssertionSet, ResidentSpaceRecordsError> {
+        let txn = self
+            .records
+            .db
+            .statement_write_txn()
+            .map_err(MetadataDbError::from)?;
+        Ok(SpaceDerivation::prepare_assertions(
+            &txn,
+            keys,
+            vocabulary,
+            input,
+            &|role| vocabulary.source_type(role),
+        )?)
+    }
+
     /// Checks a batch for one derivation record, member by member in one
     /// write transaction that is never committed, so each member is checked
     /// against the rows of the accepted members before it. A refused member is

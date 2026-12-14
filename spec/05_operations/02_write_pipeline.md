@@ -1,6 +1,9 @@
 # 05.02 Write Pipeline
 
-The write-side cognitive primitives: ENCODE (store), FORGET (delete), and LINK / UNLINK (relate). These share the single write path, whose four synchronous phases are `validate` → `embed` → `reserve` → `persist`; the ack is inside `persist`, at the WAL fsync. MATERIALIZE_PROCEDURAL (render a space's procedural memory) is documented at the end of this file: it is a structured read — no WAL record — but conceptually belongs with the per-primitive surface and is grouped here for that reason.
+The write-side cognitive primitives are ENCODE (store), FORGET (delete), and
+LINK / UNLINK (relate). ENCODE's synchronous phases are `validate` → `embed` →
+`reserve` → `persist`. The ack follows WAL sync and owner apply.
+MATERIALIZE_PROCEDURAL is a structured read documented below.
 
 Every latency number in this file is a **design target**. No percentile in this
 chapter has been measured; the only measured figures are the reference embedding
@@ -18,22 +21,22 @@ as the contributor.
 ### 1. Semantic contract
 
 ```
-ENCODE(text, session_id, request_id, occurred_at?, wait?, allow_duplicates?, act_as?)
+ENCODE(text, session_id, request_id, source_context?, wait?, allow_duplicates?, act_as?)
   → EncodeResponse
 ```
 
 The request expresses **intent only**: what to remember, which session it
-belongs to, and when its content happened. The write router decides everything
+belongs to, and any known context of the utterance. The write router decides everything
 mechanical — the memory's kind, its salience, whether the write deduplicates,
 which edges get wired. A client cannot dictate that machinery, and there is no
 request field through which to try.
 
 Brain, in order:
 
-1. **`validate`** — checks the text and the session, applies router policy (kind, salience), peeks the idempotency table.
+1. **`validate`** checks the text, source context and session, applies router policy (kind, salience), and peeks the idempotency table.
 2. **`embed`** — BGE-small → the 384-dimension vector.
 3. **`reserve`** — mints the version-stamped `MemoryId` from the shard's slot counter.
-4. **`persist`** — appends and **fsyncs the WAL** (the ack barrier), inserts the memory's HNSW point, commits the redb metadata row.
+4. **`persist`** appends and syncs the WAL, inserts the memory's HNSW point, and commits the source record and pending work in the owner transaction.
 
 After the response, the memory is durable and its vector is in the semantic
 index. What the write *derives* — the lexical index entry and the three post-ack
@@ -48,15 +51,28 @@ character — the check is `trim().is_empty()`, so a lone space, a non-breaking
 space and an ideographic space are all refused — and at most `MAX_TEXT_BYTES`
 = 1 MiB (`crates/brain-planner/src/planner/encode.rs:31,115-131`).
 
-The text is what's embedded; it determines the vector and thus where the memory
-sits in the similarity space.
+The utterance supplies the stored text, embedding input, keyword input and
+byte offsets for citations.
 
 For text longer than the model's input window, the embedder truncates. The full
 text is still stored; only the embedding is truncated.
 
-#### speaker
+#### source_context
 
-Optional turn author. Validate and normalize it before embedding or reserving storage. The WAL carries the sealed speaker into the memory row, including on replay. Lexical indexing includes the name and extraction uses it as the reporter and to resolve first-person roles. Narrated actors retain their own identity.
+Optional for both `ENCODE` and `ENCODE_VECTOR_DIRECT`. It carries optional
+`said_at`, speaker, listener, document, attachments and BCP-47 locale. Validate
+it before embedding or reserving storage. The owner seals it beside the
+utterance with the memory's exact-space and subject scope and restores it from
+the WAL on replay. Headers, speaker names supplied as context and attachment
+captions stay outside the utterance and its lexical input.
+
+`said_at` preserves a civil date-time or an absolute instant at its supplied
+precision, with the zone when known. A zone-free wall clock stays civil and
+missing said-at stays absent. The server's recorded-at clock is for auditing.
+Assertion event time and validity come from structured, cited evidence.
+The active schema can bind typed source identities for the reporter or an
+assertion role. The reporter and the actors described by the utterance are
+separate roles.
 
 #### session_id
 
@@ -64,10 +80,6 @@ The session the memory is filed under, as a resolved `SessionId`. There is no
 name-resolution step and no auto-create on this field: a caller that wants a
 named session calls `SESSION_CREATE` (idempotent, `act_as`-aware, carries an
 optional `title`) and passes the id it gets back.
-
-#### occurred_at_unix_nanos
-
-Optional. The client's event time — see below.
 
 #### wait
 
@@ -114,14 +126,10 @@ This is distinct from `request_id` idempotency (§4), which dedupes exact *repla
 Two fields, opposite polarity, because the two paths have opposite defaults.
 Text `ENCODE` carries `allow_duplicates: bool` (default `false`, so dedup is
 **on**): set it when the same text is a genuinely distinct observation that must
-coexist — the same fact re-stated at a different `occurred_at`.
+coexist, such as identical utterances with different source times.
 `ENCODE_VECTOR_DIRECT` carries `deduplicate: bool` (default `false`, so dedup is
 **off**), because a caller supplying raw vectors owns the "is this a duplicate"
 decision.
-
-#### occurred_at_unix_nanos
-
-Optional, default `None`. The client's **event time** — when the memory's content actually happened — distinct from `created_at` (the server write time stamped during commit). Stored verbatim on the memory row, carried durably through the WAL so it survives recovery, and echoed back on `RECALL` as `MemoryResult.occurred_at_unix_nanos`. It does not affect dedup, slot allocation, or ranking in this slice; it is a recorded fact about the memory's timeline. See [`../02_data_model/02_memory.md`](../02_data_model/02_memory.md) §2 (`created_at` vs `occurred_at`). `ENCODE_VECTOR_DIRECT` has no such field.
 
 ### 3. The response
 
@@ -189,7 +197,7 @@ After ENCODE, Brain has:
 
 - The sealed vector row in redb.
 - The text (in the `texts` table).
-- The metadata (in the `memories` table).
+- The memory metadata, sealed source context and pending derivation work.
 - Edges (in the edge tables).
 - A WAL record describing the encode.
 
@@ -232,8 +240,8 @@ see §17e and [`07_consistency.md`](07_consistency.md) §3.
 
 #### `InvalidArgument` (0x0040)
 
-Whitespace-only text, text over 1 MiB, or a malformed session reference. The
-encode fails; no memory is created.
+Whitespace-only text, text over 1 MiB, a malformed session reference, or
+invalid source context. The request fails before the memory is created.
 
 #### `EmbeddingError` (0x0083)
 
@@ -400,8 +408,8 @@ ENCODE completion is governed by a single argument, `EncodeRequest.wait`
 ([`WaitMode`]) — the one write knob (see the API convention below). It has two
 values:
 
-- **`ack`** (the default, omitted from the wire map): the handler returns as
-  soon as the WAL record is durable — the synchronous ack. The async derivation
+- **`ack`** (the default, omitted from the wire map): the handler returns after
+  the source WAL record is durable and the owner commits it. The async derivation
   runs in the background and flows through SUBSCRIBE; the response carries `lsn`
   + `pending_stages` and `trace` is `None`. The hot path pays nothing: no
   timestamps, no bus receiver, no drain wait.
@@ -423,7 +431,7 @@ op carries both.
 
 #### 17a. The pipeline the trace describes — synchronous then asynchronous
 
-The write is two phases split by the **acknowledgement barrier** (WAL fsync).
+The write has two phases separated by the durable source commit.
 Everything up to and including `persist` is synchronous — the handler blocks and
 the client's `EncodeResponse` is not sent until it completes. Everything after is
 asynchronous derivation, enqueued post-commit and settled by per-shard workers;
@@ -436,7 +444,7 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | `validate` | Input validation + router policy (kind, salience); idempotency peek. | — |
 | `embed` | BGE-small → the 384-dim vector (the memory's semantic key). | the embedding `vector` |
 | `reserve` | Allocates the arena slot + mints the version-stamped `MemoryId`. | (id in `detail`) |
-| `persist` | Writes the vector to the arena, **fsyncs the WAL** (the ack barrier), commits the redb metadata row, inserts the memory HNSW point. | the redb `record` (id, kind, salience, created/occurred time, vector dim, text length, lsn) |
+| `persist` | Syncs the source WAL, inserts the memory HNSW point and commits the sealed source record and work in redb. | the redb `record` (id, kind, salience, recorded-at, optional said-at, vector dim, text length, lsn) |
 
 **Asynchronous stages** (post-ack; the three first-class `StageKind`s that emit
 `StageCompleted` events):
@@ -445,7 +453,7 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 |---|---|---|---|
 | `auto_edge` | `AutoEdge` | HNSW k-NN of the new vector → `SimilarTo` edges. | edges (in `graph`) |
 | `temporal_edge` | `TemporalEdge` | Session adjacency → `FollowedBy` edges. | edges (in `graph`) |
-| `extractor` | `Extractor` | Three-tier pipeline (pattern → classifier → LLM): entities, statements, relations → the typed graph; statement-text indexing. | the knowledge `graph` (nodes + edges), plus the `keyword_fields` (analyzed text-index terms) |
+| `extractor` | `Extractor` | Detect, compose and admit a canonical assertion set. The exact-space owner commits it with receipts, projections and settlement. | the knowledge `graph` (nodes + qualified relation edges), plus the `keyword_fields` (analyzed text-index terms) |
 
 One derivation runs asynchronously but is **not** a `StageKind` (it does not
 emit `StageCompleted`): the `memory_text` tantivy index upsert. Its output
@@ -482,7 +490,7 @@ struct EncodeStageArtifact {
 
 struct EncodeStageRecord {                  // the durable metadata row
     memory_id: [u8; 16], kind: u8, salience: f32,
-    created_at_unix_nanos: u64, occurred_at_unix_nanos: u64,
+    created_at_unix_nanos: u64, said_at: Option<SourceTime>,
     vector_dim: u32, text_len: u32, lsn: u64,
 }
 struct EncodeStageKeywordField { field: String, terms: Vec<String> }
@@ -491,9 +499,9 @@ struct EncodeGraphNode { id: [u8;16], name: String, kind: String, type_qname: St
 struct EncodeGraphEdge { source: [u8;16], target: [u8;16], predicate: String, kind: String, confidence: f32 }
 ```
 
-The top-level `EncodeTrace.artifacts` still carries the resolved
-entities/statements/relations/indexes/dedup summary (unchanged); the per-stage
-`artifact` is the finer-grained "what this step emitted" view layered on top.
+Relation entries in the trace graph retain polarity and modality. The
+top-level `EncodeTrace.artifacts` summarizes the resolved entities,
+statements, relations, indexes and deduplication result.
 
 #### 17c. The synchronous drain window
 
@@ -520,8 +528,9 @@ durable state rather than a transient event:
   transaction on the ack path. The embedding goes to `memory_vectors` in the
   same txn; it is not stored in the bundle (§10.9a), and `MEMORY_INSPECT`
   reads it from there.
-- **async**, off the ack path: the extractor worker merges `graph` after its
-  typed-graph commit; the edge workers merge their edges into it.
+- **async**, off the ack path: the owner publishes the extractor's durable
+  graph projection with its assertion set. The edge workers publish their
+  memory-edge artifacts separately.
 
 Each producer merges its own portion via a read-modify-write inside a single
 redb write txn, so a later stage never clobbers an earlier stage's fields. This
@@ -532,15 +541,20 @@ of a `Timeout` stage in the live trace. The one intentional divergence:
 time), whereas the live trace's `persist` stage carries the real LSN from the
 ack.
 
+Traced `MEMORY_INSPECT` reads bounded canonical assertion rows and the
+matching per-stage receipt from the authorized owner snapshot. It reports
+totals and truncation for the bounded response. A completed empty set has a
+generation and receipt. Pending work with no committed set has no assertion
+set to inspect.
+
 #### 17e. The recommended live-progress pattern (`wait: ack` + scoped SUBSCRIBE)
 
 A client wanting genuine per-stage progress on a write — not the batched,
 post-hoc view `wait: derived` gives, and without paying its blocking cost —
 combines two calls instead of leaning on `wait` alone:
 
-1. `ENCODE` with `wait: ack` (the default). The handler returns as soon as
-   the WAL record is durable, with `memory_id` and `lsn` in hand, before any
-   async stage has even started.
+1. `ENCODE` with `wait: ack` (the default). After durable owner apply the
+   handler returns `memory_id`, `lsn` and `pending_stages`.
 2. Immediately `SUBSCRIBE` with `filter.memory_ids: [that memory_id]` (no
    other filter dimension is needed — the stream only ever concerns this one
    write). Each of the three async stages (`auto_edge`, `temporal_edge`,
@@ -1407,26 +1421,59 @@ Opcode `0x0164` (request) / `0x01E4` (response). Typed-graph namespace. See [`..
 
 ## Exact-space source organization
 
-Generation derivation validates the source, canonicalizes normalized entity
-names, and records accepted claims, questions and edges. The synced derivation
-WAL record precedes the transaction that writes the claims, source ranges, type
-memberships and relationship search records. Live apply and replay derive the
-same record IDs and evidence links from that WAL content. The lexical publisher
-indexes the resulting documents within the generation. The statement-vector
-worker consumes the question text through its existing batch queue. When a
-source is forgotten, source evidence withdrawal and lexical removal use that
-source's generation and ID.
+### Detect, compose and admit
 
-### Occurrence publication
+An extraction attempt captures one source revision and the exact-space active
+schema, which composes the system declarations with the space's uploaded
+schema. Each stage uses that same snapshot.
 
-Extraction puts source-local assertions and role bindings in the sealed
-derivation body. The generation applies the WAL member before acknowledging
-its publication. The derivation transaction writes assertions, validated
-links, role postings and distinct counts with the derivation receipt.
-A repeat of that member returns its receipt.
+1. **Detect** sends one bounded batch of the schema's prompt groups with the
+   utterance to the classifier off the owner thread. Queue capacity, group and
+   window work, returned findings and deadline are bounded. Findings carry
+   stable per-attempt IDs, active labels, checked UTF-8 byte spans and finite
+   scores. A successful empty batch is distinct from deferral or failure.
+2. **Compose** makes one structured provider call per attempt with the
+   utterance, source context, findings and schema. It proposes a cited
+   assertion for each fact, including relationships with ordered roles.
+   Each candidate ordinal has an outcome, including a typed `malformed_time`
+   when structured time is invalid.
+3. **Resolve and admit** deterministically checks citations, local reference
+   cycles and schema role order, cardinality, kinds and endpoint types against
+   the live owner snapshot. Entity binding requires a typed classifier finding
+   or schema-bound source identity. A slot with insufficient entity evidence
+   can remain a cited literal or unresolved referent with a recorded downgrade.
+   Predicates resolve to active declarations or remain explicitly unresolved
+   with a citation. Calendar resolution uses structured time and its cited
+   anchor, preserving basis and precision. Missing or unusable anchors yield
+   typed unknown time.
 
-The search projection sends bounded occurrence text and question keys through
-the source-memory statement document and embedding paths. FORGET removes the
-source assertions, link dependencies and count contributions in the owner
-transaction. Independently supported reports whose canonical source is
-withdrawn regain source-local identities.
+The bounded receipt records detect findings and status, compose's used and
+unused finding IDs and decoded or malformed ordinals, and admit's assertion
+IDs, typed drops and slot downgrades. Every proposed ordinal has a final
+disposition, including proposals that failed to decode. The receipt keeps
+completed, failed and unrun stages distinct and reports deferrals explicitly.
+
+### Projection and settlement
+
+One committed assertion owns each admitted fact. The exact-space owner
+publishes the generation's assertions, receipts, statements, occurrences,
+qualified relations, postings and documents in the same transaction after
+the derivation WAL barrier. Search and embedding workers consume the committed
+projection inputs. Work settlement belongs to the owner and commits with the
+set. A repeat of the committed generation returns its recorded result.
+Interrupted attempts leave the previous complete set available. Background
+schema rebuild progress is reported separately from write settlement.
+
+FORGET and supersession withdraw source contributions using the same
+generation-scoped links. Independently supported occurrence reports can
+retain their own source-local identities when the canonical source is
+withdrawn. See [owner publication and replay](../08_storage/03_write_path.md#assertion-set-publication-and-replay).
+
+In the D29:6 proof case, one source write keeps the civil minute
+`2022-11-11T00:06` and the speaker and listener in context. E1, S1 and R1 are
+separate assertions tied to that memory and its utterance spans. E1's relative
+time resolves to the civil day `[2022-11-10, 2022-11-11)`. S1 preserves its
+habitual modality, and R1 preserves schema role order and qualification.
+Their IDs identify the source of their projections, and the receipt records
+the disposition that produced each ID. This is the expected fixture shape
+for source-linked publication.

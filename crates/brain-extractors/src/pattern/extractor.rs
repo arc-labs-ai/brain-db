@@ -1,8 +1,7 @@
 //! Pattern extractor.
 //!
-//! Compiles a list of regex sources once, runs them over memory
-//! text on every dispatch, projects matches to typed mentions per
-//! the extractor's `target`.
+//! Projects schema-authored regex matches over the utterance to the configured
+//! extractor's target.
 
 use brain_core::{ExtractorId, Memory};
 use brain_core::{ExtractorKind, StatementKind};
@@ -101,16 +100,6 @@ impl PatternExtractor {
 
     fn project(&self, text: String, start: usize, end: usize) -> Option<ExtractedItem> {
         let id_raw = self.id.raw();
-        // A pure date / relative-time span ("Last Friday", "yesterday") names
-        // no entity — drop it before it mints a phantom node. Statement /
-        // relation targets are unaffected (a temporal object stays text).
-        if matches!(
-            self.target,
-            ExtractorTarget::Entity { .. } | ExtractorTarget::EntityOrStatement
-        ) && crate::resolver::is_temporal_expression_surface(&text)
-        {
-            return None;
-        }
         match &self.target {
             ExtractorTarget::Entity { entity_type } => {
                 Some(ExtractedItem::EntityMention(EntityMention {
@@ -272,7 +261,7 @@ mod tests {
 
     fn memory(text: &str) -> Memory {
         Memory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
@@ -281,7 +270,6 @@ mod tests {
             text: Some(text.to_string()),
             created_at_unix_ms: 0,
             last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
         }
     }
 

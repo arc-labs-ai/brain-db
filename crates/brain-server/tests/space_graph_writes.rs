@@ -264,11 +264,10 @@ async fn create_space(client: &mut Client, space: &str) {
 
 async fn encode(client: &mut Client, space: &str, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: act_as(space),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -1617,11 +1616,10 @@ async fn graph_operations_on_a_never_created_space_answer_space_not_found() {
         let who = || act_as_for(namespace, space, SUBJECT);
         let encode_refusal = match svc
             .call(RequestBody::Encode(EncodeRequest {
-                speaker: None,
+                source_context: None,
                 text: "no generation holds this".into(),
                 session_id: 0,
                 txn_id: None,
-                occurred_at_unix_nanos: None,
                 act_as: who(),
                 wait: brain_protocol::WaitMode::Ack,
                 allow_duplicates: false,

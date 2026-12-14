@@ -1,9 +1,13 @@
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
 use brain_storage::wal::payload::EncodePayload;
 use brain_storage::NamespaceUuid;
 
 use super::*;
+use crate::recovery::memory::seal_encode_source_context;
 use crate::space_link::{consolidation_queue, CONSOLIDATION_QUEUE};
+use crate::tables::entity_mention::MintingFixtureKeys;
 use crate::tables::memory::{flags, MemorySubject};
 
 const NAMESPACE: NamespaceId = NamespaceId(7);
@@ -100,7 +104,7 @@ fn memory_payload_with(
 ) -> SpaceEncodePayload {
     let id = mem(slot);
     let body = EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: id,
         request_id: request(tag),
         space_id: identity().space(),
@@ -118,12 +122,31 @@ fn memory_payload_with(
         response_payload: Vec::new(),
         deduplicate: false,
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: AT + 100,
         subject: Some(ALICE.to_bytes()),
         tier: TrustTier::Observed as u8,
     };
     SpaceEncodePayload::new(identity(), request(tag), body).unwrap()
+}
+
+fn dated_source_context() -> SourceContext {
+    let said_at = SourceTime::Instant {
+        nanos: i128::from(AT),
+        precision: TimePrecision::Nanos,
+        zone: None,
+    };
+    SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap()
+}
+
+fn seal_dated_source(keys: &MintingFixtureKeys, slot: u64, source: &SourceContext) -> Vec<u8> {
+    seal_encode_source_context(
+        Some(keys),
+        RowScope::new(NAMESPACE, identity().space()),
+        mem(slot),
+        Some(MemorySubject::new(ALICE).unwrap()),
+        Some(source),
+    )
+    .unwrap()
 }
 
 fn consolidate(
@@ -271,38 +294,18 @@ fn consolidation_refuses_invalid_steps_and_bodies() {
 }
 
 #[test]
-fn consolidation_rejects_a_wal_time_that_differs_from_the_sources() {
+fn consolidation_rejects_source_context_on_a_generated_summary() {
     let (_dir, db) = open();
     seed(&db, &[1, 2]);
-    replace(
-        &db,
-        row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed).with_occurred_at(Some(AT)),
-    );
-    let step = consolidate(7, &[1, 2], &[], Some(30));
-    let calls = std::cell::Cell::new(0);
-    let result =
-        commit_space_consolidation(db.write_txn().unwrap(), &step, Lsn(40), write_row(&calls));
-    assert!(matches!(
-        result,
-        Err(SpaceConsolidationError::SourceTimeMismatch)
-    ));
-    assert_eq!(calls.get(), 0);
-    assert_eq!(queued(&db), [mem(1), mem(2)]);
-}
-
-#[test]
-fn dated_consolidation_requires_the_summary_row_before_linking() {
-    let (_dir, db) = open();
-    seed(&db, &[1, 2]);
-    replace(
-        &db,
-        row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed).with_occurred_at(Some(AT)),
-    );
+    let keys = MintingFixtureKeys::new();
+    let source = dated_source_context();
     let encoded = memory_payload(30, 7);
-    let mut body = encoded.body_for(identity(), NAMESPACE).unwrap().clone();
-    body.occurred_at_unix_nanos = Some(AT);
+    let body = EncodePayload {
+        sealed_source_context: seal_dated_source(&keys, 30, &source),
+        ..encoded.body_for(identity(), NAMESPACE).unwrap().clone()
+    };
     let payload = SpaceEncodePayload::new(identity(), request(7), body).unwrap();
-    let step = SpaceConsolidation::consolidate(
+    let result = SpaceConsolidation::consolidate(
         identity(),
         NAMESPACE,
         request(7),
@@ -310,8 +313,26 @@ fn dated_consolidation_requires_the_summary_row_before_linking() {
         vec![mem(1), mem(2)],
         Vec::new(),
         Some(payload),
-    )
-    .unwrap();
+    );
+    assert!(matches!(
+        result,
+        Err(SpaceConsolidationInvalid::UnexpectedSourceContext)
+    ));
+    assert_eq!(queued(&db), [mem(1), mem(2)]);
+}
+
+#[test]
+fn dated_consolidation_requires_the_summary_row_before_linking() {
+    let (_dir, db) = open();
+    seed(&db, &[1, 2]);
+    let keys = MintingFixtureKeys::new();
+    let source = dated_source_context();
+    replace(
+        &db,
+        row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed)
+            .with_sealed_source_context(seal_dated_source(&keys, 2, &source)),
+    );
+    let step = consolidate(7, &[1, 2], &[], Some(30));
     let txn = db.write_txn().unwrap();
     let result = commit_space_consolidation(txn, &step, Lsn(40), |_, _| Ok(MemoryWrite::Written));
     assert!(matches!(
@@ -333,9 +354,16 @@ fn dated_consolidation_requires_the_summary_row_before_linking() {
         .unwrap()
         .unwrap()
         .value();
-    assert_eq!(summary.occurred_at_unix_nanos, Some(AT));
-    let span = summary.source_time_span().unwrap();
-    assert_eq!((span.earliest(), span.latest()), (AT, AT));
+    assert_eq!(summary.open_source_context(Some(&keys)).unwrap(), None);
+    let contributor = memories
+        .get(&mem(2).to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    assert_eq!(
+        contributor.open_source_context(Some(&keys)).unwrap(),
+        Some(source)
+    );
 }
 
 #[test]
@@ -358,7 +386,6 @@ fn consolidation_fresh_sources_write_the_memory_and_leave_the_queue() {
             ConsolidationSources::Fresh {
                 subject: Some(ALICE),
                 tier: TrustTier::Reported,
-                time_span: None,
             }
         );
     }

@@ -14,6 +14,7 @@ use brain_ops::writer::wal_sink::RecordingWalSink;
 use brain_ops::{EventBus, OpsContext, RealWriterHandle};
 use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::wal::payload::WalPayload;
 use brain_workers::{
     AutoEdgeKnobs, AutoEdgeWorker, Worker, WorkerConfig, WorkerContext, WorkerScheduler,
 };
@@ -123,7 +124,7 @@ async fn seed_memory_with_vec_space(
 
     let id = make_id(slot);
     let phase = Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id,
         text: format!("seed-{slot}"),
         vector: Box::new(vector),
@@ -131,7 +132,6 @@ async fn seed_memory_with_vec_space(
         salience: Salience::default(),
         session_id: SessionId(1),
         created_at_unix_nanos: now_unix_nanos(),
-        occurred_at_unix_nanos: None,
         arena_slot: slot,
         embedding_model_fp: [0; 16],
         content_hash: None,
@@ -214,6 +214,12 @@ fn cycle_writes_link_phase_through_unified_path() {
             !link_records.is_empty(),
             "at least one Link WAL record per derived edge"
         );
+        for record in link_records {
+            assert!(matches!(
+                WalPayload::decode(record.kind, &record.payload).unwrap(),
+                WalPayload::Link(_)
+            ));
+        }
 
         // 2. Subscribe bus saw an EdgeAdded envelope with AUTO_DERIVED origin.
         let mut saw_auto_derived_edge = false;

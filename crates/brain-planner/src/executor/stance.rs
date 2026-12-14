@@ -35,22 +35,26 @@
 //! delimits words.
 
 use redb::ReadableTable;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use brain_core::{MemoryId, Statement, StatementId, StatementObject, SubjectRef};
+use brain_core::nodes::assertion::{Modality, Polarity as AssertionPolarity};
+use brain_core::time::{CivilDateTime, TimePoint};
+use brain_core::{MemoryId, Relation, Statement, StatementId, StatementObject, SubjectRef};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{
     read_evidence_ids, statement_list, statements_contesting, StatementListFilter,
 };
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::{EntityKeys, RowScope};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::{EntityKeys, RowScope, SubjectDataKeys};
 use brain_metadata::{MemoryPayloadError, TextReader};
 
 use super::context::ExecutorContext;
 use super::evidence;
-use super::reasoning_read::ReasoningContext;
+use super::reasoning_read::{ReasoningContext, ReasoningRead};
 use super::ExecError;
 use crate::plan::common::SessionScope;
+use crate::retrieval::filters::{read_said_at, source_time_interval};
 use std::cell::RefCell;
 
 /// Multiplier applied to evidence that is older than the newest evidence
@@ -355,21 +359,84 @@ pub fn memory_text(
     Ok(texts.get_string(id)?.filter(|s| !s.is_empty()))
 }
 
-/// When the memory's event happened (`occurred_at`, falling back to the
-/// record time) — the recency axis for stale-vs-current. `None` when the
-/// row is missing or outside `scope`.
-pub fn memory_time(rtxn: &redb::ReadTransaction, scope: RowScope, id: MemoryId) -> Option<u64> {
+pub fn default_graph_vote(qualifiers: Option<(AssertionPolarity, Modality)>) -> bool {
+    let (polarity, modality) =
+        qualifiers.unwrap_or((AssertionPolarity::Affirmed, Modality::Actual));
+    Relation::is_default_traversable(polarity, modality)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SourceChronology(Option<TimePoint>);
+
+impl SourceChronology {
+    fn open(
+        row: &MemoryMetadata,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<Self, MemoryPayloadError> {
+        Ok(Self(
+            read_said_at(row, keys)?
+                .and_then(source_time_interval)
+                .and_then(|interval| interval.start().point()),
+        ))
+    }
+
+    fn older_than(self, other: Self) -> bool {
+        match (self.0, other.0) {
+            (Some(TimePoint::Civil(left)), Some(TimePoint::Civil(right))) => left < right,
+            (Some(TimePoint::Instant(left)), Some(TimePoint::Instant(right))) => left < right,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LatestSourceTime {
+    civil: Option<CivilDateTime>,
+    instant: Option<i128>,
+}
+
+impl LatestSourceTime {
+    fn from_times(times: impl IntoIterator<Item = SourceChronology>) -> Self {
+        let mut latest = Self::default();
+        for time in times {
+            match time.0 {
+                Some(TimePoint::Civil(at)) => latest.civil = latest.civil.max(Some(at)),
+                Some(TimePoint::Instant(at)) => latest.instant = latest.instant.max(Some(at)),
+                None => {}
+            }
+        }
+        latest
+    }
+
+    fn compare(&self, time: SourceChronology) -> Option<Ordering> {
+        match time.0? {
+            TimePoint::Civil(at) => self.civil.map(|latest| at.cmp(&latest)),
+            TimePoint::Instant(at) => self.instant.map(|latest| at.cmp(&latest)),
+        }
+    }
+}
+
+fn scoped_memory(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    id: MemoryId,
+) -> Option<MemoryMetadata> {
     let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
     let guard = table.get(id.to_be_bytes()).ok()??;
     let row = guard.value();
     if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
         return None;
     }
-    Some(
-        row.occurred_at_unix_nanos
-            .filter(|t| *t > 0)
-            .unwrap_or(row.created_at_unix_nanos),
-    )
+    Some(row)
+}
+
+pub fn memory_time(
+    rtxn: &ReasoningRead<'_>,
+    scope: RowScope,
+    id: MemoryId,
+) -> Option<SourceChronology> {
+    let row = scoped_memory(rtxn, scope, id)?;
+    SourceChronology::open(&row, rtxn.subject_keys()).ok()
 }
 
 enum Admission<'a> {
@@ -460,11 +527,17 @@ impl<'a> StanceRows<'a> {
         }
     }
 
-    fn memory_time(&self, id: MemoryId) -> Option<u64> {
-        if !self.allows_memory(id) {
-            return None;
+    fn memory_time(
+        &self,
+        id: MemoryId,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<Option<SourceChronology>, MemoryPayloadError> {
+        if self.allows_memory(id) {
+            return scoped_memory(self.rtxn, self.scope, id)
+                .map(|row| SourceChronology::open(&row, keys))
+                .transpose();
         }
-        memory_time(self.rtxn, self.scope, id)
+        Ok(None)
     }
 
     fn allows_statement(&self, id: StatementId) -> bool {
@@ -504,7 +577,9 @@ impl<'a> StanceRows<'a> {
         read_evidence_ids(self.rtxn, self.scope, &stmt.evidence)
             .unwrap_or_default()
             .into_iter()
-            .filter(|m| self.memory_time(*m).is_some())
+            .filter(|&id| {
+                self.allows_memory(id) && scoped_memory(self.rtxn, self.scope, id).is_some()
+            })
             .collect()
     }
 }
@@ -542,7 +617,7 @@ pub struct StancedItem {
     pub memory_id: MemoryId,
     pub score: f32,
     pub stance: Stance,
-    pub time: u64,
+    pub time: SourceChronology,
     pub polarity: Polarity,
     pub tokens: HashSet<String>,
 }
@@ -616,7 +691,7 @@ pub fn stance_pass_with(
         let Some(text) = memory_text(&texts, id)? else {
             continue;
         };
-        let Some(time) = rows.memory_time(id) else {
+        let Some(time) = rows.memory_time(id, keys)? else {
             continue;
         };
         let profile = Profile::of(&text);
@@ -644,10 +719,10 @@ pub fn stance_pass_with(
                 stale = true;
             }
             for rival in conflicting_fact_memories(rows, &stmt) {
-                let Some(t) = rows.memory_time(rival) else {
+                let Some(t) = rows.memory_time(rival, keys)? else {
                     continue;
                 };
-                if t <= item.time {
+                if !item.time.older_than(t) {
                     continue;
                 }
                 stale = true;
@@ -687,16 +762,16 @@ pub fn stance_pass_with(
     // Recency: whichever side is older than the newest opposing record is
     // the stale side. "Blocked" at t1 and "fixed" at t2 > t1 means the
     // block is history; the reverse order means the fix regressed.
-    let newest_support = supporting.iter().map(|i| i.time).max();
-    let newest_contra = contradicting.iter().map(|i| i.time).max();
-    if let Some(nc) = newest_contra {
-        for s in supporting.iter_mut().filter(|s| s.time < nc) {
-            s.score *= STALE_FACTOR;
+    let newest_support = LatestSourceTime::from_times(supporting.iter().map(|item| item.time));
+    let newest_contra = LatestSourceTime::from_times(contradicting.iter().map(|item| item.time));
+    for item in &mut supporting {
+        if newest_contra.compare(item.time) == Some(Ordering::Less) {
+            item.score *= STALE_FACTOR;
         }
     }
-    if let Some(ns) = newest_support {
-        for c in contradicting.iter_mut().filter(|c| c.time < ns) {
-            c.score *= STALE_FACTOR;
+    for item in &mut contradicting {
+        if newest_support.compare(item.time) == Some(Ordering::Less) {
+            item.score *= STALE_FACTOR;
         }
     }
     Ok(StancePass {
@@ -834,21 +909,20 @@ pub fn derive_claims_with(
         if evidence.is_empty() {
             continue;
         }
-        let newest_evidence = evidence
-            .iter()
-            .filter_map(|m| rows.memory_time(*m))
-            .max()
-            .unwrap_or(0);
+        let newest_evidence = LatestSourceTime::from_times(
+            evidence
+                .iter()
+                .filter_map(|&id| rows.memory_time(id, Some(keys)).ok().flatten()),
+        );
 
         let mut contradicting: Vec<(MemoryId, f32)> = Vec::new();
         let mut newer_contra = false;
         let mut older_contra = false;
         for rival in conflicting_fact_memories(rows, stmt) {
-            let t = rows.memory_time(rival).unwrap_or(0);
-            if t > newest_evidence {
-                newer_contra = true;
-            } else {
-                older_contra = true;
+            if let Ok(Some(time)) = rows.memory_time(rival, Some(keys)) {
+                let order = newest_evidence.compare(time);
+                newer_contra |= order == Some(Ordering::Greater);
+                older_contra |= matches!(order, Some(Ordering::Less | Ordering::Equal));
             }
             contradicting.push((rival, stmt.confidence));
         }
@@ -861,11 +935,9 @@ pub fn derive_claims_with(
                 {
                     continue;
                 }
-                if item.time > newest_evidence {
-                    newer_contra = true;
-                } else {
-                    older_contra = true;
-                }
+                let order = newest_evidence.compare(item.time);
+                newer_contra |= order == Some(Ordering::Greater);
+                older_contra |= matches!(order, Some(Ordering::Less | Ordering::Equal));
                 contradicting.push((item.memory_id, item.score));
             }
         }

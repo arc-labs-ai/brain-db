@@ -32,8 +32,22 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use brain_core::nodes::assertion::{Modality, Polarity};
-use brain_core::{nodes::EventInterval, EntityId, EntityTypeId, PredicateId};
+use brain_core::nodes::assertion::{
+    Assertion, AssertionTime, FactType, Modality, Polarity, Predicate, Slots,
+};
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, AssertionSetRows,
+    ComposeDisposition, ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey,
+    DerivationReceipt, DetectFindings, SchemaGenerationId, StageState,
+};
+use brain_core::nodes::source_context::{
+    Locale, SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
+};
+use brain_core::time::{
+    Bound, CivilDateTime, EventTime, SourceTime, Span, TimeAnchor, TimeInterval, TimePoint,
+    TimePrecision, ZoneOffset,
+};
+use brain_core::{nodes::EventInterval, EntityId, EntityTypeId, MemoryId, PredicateId};
 use ciborium::Value as Cbor;
 use serde::Serialize;
 
@@ -53,6 +67,11 @@ use brain_protocol::ops::admin::{
     AdminListPendingContradictionsResponse, AdminRejectMergeRequest, AdminRejectMergeResponse,
     ContradictionAuditView, MergeProposalView,
 };
+use brain_protocol::ops::assertion_read::{
+    AdmitReceiptRowView, AdmitReceiptView, AssertionInspectRow, AssertionInspectView,
+    ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
+    PromotedEventTime, ReceiptRows,
+};
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
 };
@@ -64,10 +83,8 @@ use brain_protocol::ops::embed_credential::{
 use brain_protocol::ops::memory::{
     validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
     EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
-    EventWitnessesWire, ExtractionAttemptStatus, ExtractionCandidateDisposition,
-    ExtractionCandidateView, ExtractionDropReason, ExtractionReceiptView, ExtractionStage,
-    ExtractionStageTotal, InspectOccurrence, InspectOccurrenceKind, InspectProjection,
-    InspectSieve, InspectSieveReason, MatchedStatement, MemoryInspectDiagnostics, MemoryResult,
+    EventWitnessesWire, InspectOccurrence, InspectOccurrenceKind, InspectProjection, InspectSieve,
+    InspectSieveReason, MatchedStatement, MemoryInspectDiagnostics, MemoryResult,
     MultihopRecallTrace, RecallTraceDiagnostics, RecallTraceHydration, RecallTraceHydrationOutcome,
     RecallTraceIdentity, RecallTraceOverlay, RecallTraceScore, RecallTraceScorerPromotion,
     TraceCitation, TraceOccurrenceId, TraceSection, TraceSpan,
@@ -80,9 +97,11 @@ use brain_protocol::ops::receipt_lookup::{
     ReceiptLookupBy, ReceiptLookupRequest, ReceiptLookupResponse,
 };
 use brain_protocol::ops::space_state::{
-    Known, SpaceCounts, SpaceStateRequest, SpaceStateResponse, StoreClassBytes, UnknownReason,
+    Known, SpaceCounts, SpaceStateRequest, SpaceStateResponse, SpaceStatusResponse,
+    StoreClassBytes, UnknownReason,
 };
 use brain_protocol::receipt::{Receipt, ReceiptOutcome};
+use brain_protocol::schema::validator::{SourceSpan, ValidationError, ValidationErrorCode};
 use brain_protocol::{
     ActAs, AnswerShapeWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
     ClaimStateWire, ClaimView, ClientPongRequest, EdgeDirectionWire, EdgeKindWire, EmptyReasonWire,
@@ -151,6 +170,9 @@ const SPACE_STR: &str = "support-bot:user123";
 const FP: [u8; 16] = [0x33; 16];
 const EID: [u8; 16] = [0x44; 16];
 const SID: [u8; 16] = [0x55; 16];
+const STORED_SCHEMA_GENERATION: SchemaGenerationId = SchemaGenerationId::from_bytes([0x66; 32]);
+const INSPECT_MEMORY: MemoryId = MemoryId::pack(7, 42, 3);
+const INSPECT_TEXT: &str = "niraj works on brain";
 /// Fixed statement event time — 2026-01-01T00:00:00Z in unix nanos.
 const EVENT_AT: u64 = 1_767_225_600_000_000_000;
 
@@ -433,13 +455,31 @@ fn sample_welcome() -> WelcomePayload {
     }
 }
 
+fn civil_said_at() -> SourceTime {
+    SourceTime::Civil {
+        dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+        precision: TimePrecision::Minute,
+    }
+}
+
+fn sample_source_context() -> SourceContext {
+    SourceContext::new(
+        Some(civil_said_at()),
+        Some(Locale::new("en-US".into()).unwrap()),
+        Some(SourceIdentity::new("alice".into()).unwrap()),
+        Some(SourceIdentity::new("Bo".into()).unwrap()),
+        Some(SourceDocument::new(Some("note-42".into()), None).unwrap()),
+        vec![SourceAttachment::new("image".into(), Some("Observation".into())).unwrap()],
+    )
+    .unwrap()
+}
+
 fn sample_encode() -> EncodeRequest {
     EncodeRequest {
-        speaker: None,
         text: "the sky is blue".into(),
         session_id: 1,
         txn_id: None,
-        occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
+        source_context: Some(sample_source_context()),
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -450,11 +490,10 @@ fn sample_encode() -> EncodeRequest {
 /// the impersonation wire path from a trusted service principal.
 fn sample_encode_act_as() -> EncodeRequest {
     EncodeRequest {
-        speaker: None,
         text: "on behalf of a tenant".into(),
         session_id: 1,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
@@ -469,6 +508,7 @@ fn sample_encode_act_as() -> EncodeRequest {
 fn sample_encode_vector_direct() -> EncodeVectorDirectRequest {
     EncodeVectorDirectRequest {
         text: "precomputed".into(),
+        source_context: Some(sample_source_context()),
         vector: vec![1.0, 0.5, -0.25, 0.125],
         model_fingerprint: FP,
         session_id: 1,
@@ -542,7 +582,7 @@ fn sample_encode_response_trace() -> EncodeResponse {
                         kind: 0,
                         salience: 0.5,
                         created_at_unix_nanos: 1_700_000_000_000_000_000,
-                        occurred_at_unix_nanos: 0,
+                        said_at: Some(civil_said_at()),
                         vector_dim: 384,
                         text_len: 42,
                         lsn: 42,
@@ -582,6 +622,8 @@ fn sample_encode_response_trace() -> EncodeResponse {
                             kind: "statement".into(),
                             confidence: 0.9,
                             event_at_unix_nanos: Some(EVENT_AT),
+                            polarity: None,
+                            modality: None,
                         }],
                     }),
                     ..Default::default()
@@ -613,6 +655,8 @@ fn sample_encode_response_trace() -> EncodeResponse {
                 source_name: Some("niraj".into()),
                 predicate: "org:member_of".into(),
                 target_name: Some("arc-labs".into()),
+                polarity: Polarity::Denied,
+                modality: Modality::Hypothetical,
             }],
             indexes: vec![
                 EncodeTraceIndex {
@@ -997,20 +1041,103 @@ fn sample_memory_inspect_request() -> MemoryInspectRequest {
     }
 }
 
+fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView {
+    let key = DerivationKey::new(INSPECT_MEMORY, DerivationGeneration::new(5).unwrap()).unwrap();
+    let compose = assertions.iter().map(|assertion| ComposeReceiptRow {
+        ordinal: assertion.local_id(),
+        outcome: ComposeDisposition::Decoded,
+    });
+    let admit = assertions.iter().map(|assertion| AdmitReceiptRow {
+        ordinal: assertion.local_id(),
+        disposition: AdmissionDisposition::Admitted(key.assertion_id(assertion.local_id())),
+    });
+    let receipt = DerivationReceipt::new(
+        StageState::Completed(DetectFindings::new(Vec::new()).unwrap()),
+        StageState::Completed(ComposeRows::new(Vec::new(), Vec::new(), compose.collect()).unwrap()),
+        StageState::Completed(AdmitRows::new(admit.collect(), Vec::new()).unwrap()),
+    )
+    .unwrap();
+    let set = AssertionSetRows::new(key, 2, STORED_SCHEMA_GENERATION, assertions, receipt).unwrap();
+    let rows: Vec<_> = set.rows().map(AssertionInspectRow::from).collect();
+    let total = rows.len() as u32;
+    let StageState::Completed(compose) = set.receipt().compose() else {
+        unreachable!("fixture composition completed");
+    };
+    let StageState::Completed(admit) = set.receipt().admit() else {
+        unreachable!("fixture admission completed");
+    };
+    let receipt = DerivationReceiptView {
+        schema_generation_id: set.schema_generation_id(),
+        detect: DetectReceiptView::Completed {
+            findings: ReceiptRows::new(Vec::new(), 0).unwrap(),
+        },
+        compose: ComposeReceiptView::Completed {
+            used: ReceiptRows::new(Vec::new(), 0).unwrap(),
+            unused: ReceiptRows::new(Vec::new(), 0).unwrap(),
+            outcomes: ReceiptRows::new(
+                compose
+                    .outcomes()
+                    .iter()
+                    .map(|row| ComposeReceiptRowView {
+                        ordinal: row.ordinal,
+                        outcome: row.outcome,
+                    })
+                    .collect(),
+                total,
+            )
+            .unwrap(),
+        },
+        admit: AdmitReceiptView::Completed {
+            outcomes: ReceiptRows::new(
+                admit
+                    .outcomes()
+                    .iter()
+                    .map(|row| AdmitReceiptRowView {
+                        ordinal: row.ordinal,
+                        disposition: row.disposition,
+                    })
+                    .collect(),
+                total,
+            )
+            .unwrap(),
+            downgrades: ReceiptRows::new(Vec::new(), 0).unwrap(),
+        },
+    };
+    AssertionInspectView::new(rows, Some(receipt), total).unwrap()
+}
+
 fn sample_memory_inspect_response() -> MemoryInspectResponse {
+    let assertion = Assertion::new(
+        INSPECT_MEMORY,
+        1,
+        vec![Span::new(0, 20).unwrap()],
+        None,
+        Predicate::Unresolved {
+            surface: Span::new(6, 14).unwrap(),
+        },
+        FactType::State,
+        Slots::default(),
+        Polarity::Affirmed,
+        Modality::Actual,
+        AssertionTime::new(EventTime::ObservedAt, None).unwrap(),
+        INSPECT_TEXT,
+    )
+    .unwrap();
     MemoryInspectResponse {
         diagnostics: None,
-        memory_id: mid(),
-        text: "niraj works on brain".into(),
+        source_context: Some(sample_source_context()),
+        assertion_inspect: Some(sample_assertion_inspect(vec![assertion])),
+        memory_id: INSPECT_MEMORY.raw(),
+        text: INSPECT_TEXT.into(),
         artifact: EncodeStageArtifact {
             receipt: None,
             vector: vec![0.1, -0.2, 0.3, 0.4],
             record: Some(EncodeStageRecord {
-                memory_id: mid(),
+                memory_id: INSPECT_MEMORY.raw(),
                 kind: 0,
                 salience: 0.5,
                 created_at_unix_nanos: 1_700_000_000_000_000_000,
-                occurred_at_unix_nanos: 0,
+                said_at: Some(civil_said_at()),
                 vector_dim: 384,
                 text_len: 20,
                 lsn: 42,
@@ -1028,7 +1155,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 }],
                 edges: vec![EncodeGraphEdge {
                     source: EID,
-                    target: mid().to_be_bytes(),
+                    target: INSPECT_MEMORY.to_be_bytes(),
                     predicate: "org:works_on".into(),
                     kind: "statement".into(),
                     confidence: 0.9,
@@ -1036,6 +1163,8 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                     // omitted-key encoding of an event-less edge, the
                     // counterpart to the dated edge in `resp_encode_trace`.
                     event_at_unix_nanos: None,
+                    polarity: None,
+                    modality: None,
                 }],
             }),
         },
@@ -1101,7 +1230,7 @@ fn sample_memory_list_response() -> MemoryListResponseFrame {
             kind: 0,
             state: 0,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
-            occurred_at_unix_nanos: 0,
+            said_at: Some(civil_said_at()),
             last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
             salience: 0.5,
             access_count: 3,
@@ -1172,8 +1301,8 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: RID,
                 kind: 0,
                 label: "brain:works_at".into(),
-                polarity: Some(Polarity::Affirmed),
-                modality: Some(Modality::Actual),
+                polarity: Some(Polarity::Denied),
+                modality: Some(Modality::Scheduled),
             },
             GraphEdge {
                 from_id: MEM_A,
@@ -1289,10 +1418,7 @@ fn corpus() -> Vec<Case> {
     cases.push(req_case("req_auth", RequestBody::Auth(auth.clone()), &auth));
 
     // ---- Memory substrate requests ----
-    let encode = EncodeRequest {
-        speaker: Some("alice".into()),
-        ..sample_encode()
-    };
+    let encode = sample_encode();
     cases.push(req_case(
         "req_encode",
         RequestBody::Encode(encode.clone()),
@@ -1526,6 +1652,33 @@ fn corpus() -> Vec<Case> {
         RequestBody::SchemaUpload(schema_upload.clone()),
         &schema_upload,
     ));
+    let user_schema_upload = SchemaUploadRequest {
+        schema_document: r#"namespace observatory
+define entity_type Instrument {
+    gliner_label: "observing instrument"
+    attributes {}
+}
+define label_group instruments {
+    kind: Entity
+    labels: [instrument: "observing instrument" -> Instrument]
+}
+define predicate calibrated {
+    kind: Event
+    subject: Entity<Instrument>
+    object: Value<text>
+    roles: [subject: required Entity<Instrument>, object: required text, method: optional text]
+}
+"#
+        .into(),
+        dry_run: false,
+        act_as: None,
+        scope: SchemaScope::Space,
+    };
+    cases.push(req_case(
+        "req_schema_upload_user_labels",
+        RequestBody::SchemaUpload(user_schema_upload.clone()),
+        &user_schema_upload,
+    ));
     let materialize = MaterializeProceduralRequest {
         space_id: SPACE,
         session_filter: Some(vec![7]),
@@ -1689,6 +1842,28 @@ fn corpus() -> Vec<Case> {
         &sample_encode_response_trace(),
     ));
     // Ordinary PASSAGES recall with one statement-sourced memory.
+    let recalled_memory = MemoryId::pack(7, 43, 2);
+    let recalled_text = "Ana likes coffee since yesterday";
+    let promoted_event = PromotedEventTime::new(
+        DerivationKey::new(recalled_memory, DerivationGeneration::new(3).unwrap())
+            .unwrap()
+            .assertion_id(2),
+        TimeInterval::new(
+            Bound::Closed(TimePoint::Civil(
+                CivilDateTime::new(2022, 11, 10, 0, 0, 0, 0).unwrap(),
+            )),
+            Bound::Closed(TimePoint::Civil(
+                CivilDateTime::new(2022, 11, 11, 0, 0, 0, 0).unwrap(),
+            )),
+        )
+        .unwrap(),
+        TimePrecision::Day,
+        false,
+        Span::new(23, 32).unwrap(),
+        TimeAnchor::SaidAt,
+        Some(recalled_text),
+    )
+    .unwrap();
     let recall_resp = RecallResponseFrame {
         event_result: None,
         trace: None,
@@ -1702,8 +1877,8 @@ fn corpus() -> Vec<Case> {
         evidence_complete: true,
         memories: vec![MemoryResult {
             speaker: Some("alice".into()),
-            memory_id: mid(),
-            text: "Ana likes coffee".into(),
+            memory_id: recalled_memory.raw(),
+            text: recalled_text.into(),
             similarity_score: 0.0,
             confidence: 0.0,
             salience: 0.0,
@@ -1716,17 +1891,23 @@ fn corpus() -> Vec<Case> {
             contributing_retrievers: vec![RetrieverNameWire::Statement],
             exchange: vec![
                 brain_protocol::ExchangeMember {
-                    memory_id: mid() - 1,
+                    memory_id: MemoryId::pack(7, 42, 2).raw(),
                     text: "What does Ana like?".into(),
-                    occurred_at_unix_nanos: Some(7),
+                    said_at: Some(SourceTime::Instant {
+                        nanos: 7,
+                        precision: TimePrecision::Nanos,
+                        zone: Some(ZoneOffset::UTC),
+                    }),
+                    event_time: None,
                     created_at_unix_nanos: 0,
                     speaker: Some("Bo".into()),
                     matched: false,
                 },
                 brain_protocol::ExchangeMember {
-                    memory_id: mid(),
-                    text: "Ana likes coffee".into(),
-                    occurred_at_unix_nanos: None,
+                    memory_id: recalled_memory.raw(),
+                    text: recalled_text.into(),
+                    said_at: Some(civil_said_at()),
+                    event_time: Some(promoted_event.clone()),
                     created_at_unix_nanos: 0,
                     speaker: None,
                     matched: true,
@@ -1744,7 +1925,8 @@ fn corpus() -> Vec<Case> {
             lsn: 0,
             flags: 1,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
+            said_at: Some(civil_said_at()),
+            event_time: Some(promoted_event),
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
@@ -2024,6 +2206,25 @@ fn corpus() -> Vec<Case> {
         ResponseBody::SchemaUpload(schema_upload_resp.clone()),
         &schema_upload_resp,
     ));
+    let invalid_role = ValidationError {
+        code: ValidationErrorCode::InvalidRoleShape,
+        message: "predicate calibrated: projection role object must be required".into(),
+        source_span: Some(SourceSpan {
+            line: 14,
+            column: 22,
+            length: 6,
+        }),
+    };
+    let schema_upload_invalid_role = SchemaUploadResponse {
+        namespace: "observatory".into(),
+        schema_version: 0,
+        validation_errors: SchemaValidationErrorWire::from_validation_errors([&invalid_role]),
+    };
+    cases.push(resp_case(
+        "resp_schema_upload_invalid_role",
+        ResponseBody::SchemaUpload(schema_upload_invalid_role.clone()),
+        &schema_upload_invalid_role,
+    ));
     let materialize_resp = MaterializeProceduralResponse {
         system_block: "## Behaviors\n- step 1".into(),
         statement_ids: vec![RID],
@@ -2112,6 +2313,7 @@ fn corpus() -> Vec<Case> {
     let memory_inspect_truncated = MemoryInspectResponse {
         edge_total_count: Some(517),
         edges_truncated: true,
+        assertion_inspect: Some(sample_assertion_inspect(Vec::new())),
         ..sample_memory_inspect_response()
     };
     cases.push(resp_case(
@@ -2320,6 +2522,27 @@ fn corpus() -> Vec<Case> {
         "resp_space_state_bytes",
         ResponseBody::SpaceState(space_state_bytes.clone()),
         &space_state_bytes,
+    ));
+    let space_status = SpaceStatusResponse {
+        accepted_write_lsn: 43,
+        settled_through_lsn: 43,
+        settled: true,
+        extraction_pending: 0,
+        entity_resolution_pending: 0,
+        statement_indexing_pending: 0,
+        lexical_publication_pending: 0,
+        statement_vectors_queued: 0,
+        statement_vectors_in_flight: 0,
+        auto_edges_pending: 0,
+        temporal_edges_pending: 0,
+        failed_writes: 0,
+        first_failure: None,
+        latest_failure: None,
+    };
+    cases.push(resp_case(
+        "resp_space_status",
+        ResponseBody::SpaceStatus(space_status.clone()),
+        &space_status,
     ));
     // RECEIPT_LOOKUP pins both selectors and every answer.
     let receipt_lookup_req = ReceiptLookupRequest {
@@ -4272,11 +4495,7 @@ fn corpus() -> Vec<Case> {
         ResponseBody::SchemaList(schema_list_resp.clone()),
         &schema_list_resp,
     ));
-    // The only fixture that populates `SchemaValidationErrorWire` — the nested
-    // struct shared by SCHEMA_UPLOAD_RESP / SCHEMA_VALIDATE_RESP /
-    // SCHEMA_REPLACE_RESP, which is empty in every existing fixture. `line`
-    // (4) / `column` (17) / `length` (11) are three adjacent u32s with
-    // distinct values so a transposition can't hide.
+    // Validation issue coordinates carry distinct line, column and length values.
     let schema_validate_resp = SchemaValidateResponse {
         namespace: "org".into(),
         would_be_version: 0,
@@ -4665,6 +4884,7 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         ("registry.space_create_resp", Opcode::SpaceCreateResp),
         ("registry.space_list", Opcode::SpaceListReq),
         ("registry.space_list_resp", Opcode::SpaceListResp),
+        ("registry.space_status_resp", Opcode::SpaceStatusResp),
         ("registry.space_delete", Opcode::SpaceDeleteReq),
         ("registry.space_delete_resp", Opcode::SpaceDeleteResp),
         ("registry.session_create", Opcode::SessionCreateReq),
@@ -4997,46 +5217,35 @@ fn multihop_diagnostic_matrix() {
     );
     assert!(wire_field(multihop, "slots").is_none());
 
-    let receipt = ExtractionReceiptView {
-        status: ExtractionAttemptStatus::Incomplete,
-        overflow_count: Some(1),
-        stage_totals: Some(trace_sample(
-            1,
-            vec![ExtractionStageTotal {
-                stage: ExtractionStage::Resolve,
-                examined: 2,
-                dropped: 1,
-            }],
-        )),
-        candidates: Some(trace_sample(
-            2,
-            vec![ExtractionCandidateView {
-                candidate_id: SID,
-                disposition: ExtractionCandidateDisposition::Dropped {
-                    stage: ExtractionStage::Resolve,
-                    reason: ExtractionDropReason::AmbiguousEntity,
-                },
-            }],
-        )),
-    };
     let mut inspect = sample_memory_inspect_response();
-    let baseline = response_wire(ResponseBody::MemoryInspect(Box::new(inspect.clone())));
+    let baseline = response_wire(ResponseBody::MemoryInspect(Box::new(
+        MemoryInspectResponse {
+            source_context: None,
+            assertion_inspect: None,
+            ..inspect.clone()
+        },
+    )));
     assert!(wire_field(&baseline, "diagnostics").is_none());
+    assert!(wire_field(&baseline, "source_context").is_none());
+    assert!(wire_field(&baseline, "assertion_inspect").is_none());
     assert!(wire_field(wire_at(&baseline, &["artifact"]), "receipt").is_none());
     inspect.diagnostics = Some(MemoryInspectDiagnostics {
         occurrences: Some(trace_sample(
             1,
             vec![InspectOccurrence {
-                citation,
+                citation: TraceCitation {
+                    memory_id: INSPECT_MEMORY.raw(),
+                    ..citation
+                },
                 local_id: 3,
                 canonical_id: TraceOccurrenceId {
-                    memory_id: mid(),
+                    memory_id: INSPECT_MEMORY.raw(),
                     local_id: 1,
                 },
                 event_id: Some(FP),
                 kind: InspectOccurrenceKind::Occurrence,
                 predicate_id: Some(17),
-                said_at_unix_nanos: EVENT_AT,
+                said_at: Some(civil_said_at()),
                 event_time: None,
                 mentions: None,
             }],
@@ -5051,8 +5260,45 @@ fn multihop_diagnostic_matrix() {
         )),
         ..Default::default()
     });
-    inspect.artifact.receipt = Some(receipt.clone());
+    let receipt = inspect
+        .assertion_inspect
+        .as_mut()
+        .unwrap()
+        .receipt
+        .as_mut()
+        .unwrap();
+    let ComposeReceiptView::Completed { outcomes, .. } = &mut receipt.compose else {
+        panic!("fixture composition completed");
+    };
+    let mut compose_rows = outcomes.rows().to_vec();
+    compose_rows.push(ComposeReceiptRowView {
+        ordinal: 2,
+        outcome: ComposeDisposition::Decoded,
+    });
+    *outcomes = ReceiptRows::new(compose_rows, 2).unwrap();
+    let AdmitReceiptView::Completed { outcomes, .. } = &mut receipt.admit else {
+        panic!("fixture admission completed");
+    };
+    let mut admit_rows = outcomes.rows().to_vec();
+    admit_rows.push(AdmitReceiptRowView {
+        ordinal: 2,
+        disposition: AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
+    });
+    *outcomes = ReceiptRows::new(admit_rows, 2).unwrap();
+    let receipt = receipt.clone();
     let inspected = response_wire(ResponseBody::MemoryInspect(Box::new(inspect)));
+    let assertion_inspect = wire_at(&inspected, &["assertion_inspect"]);
+    let assertion = &wire_rows(assertion_inspect, &["assertions"])[0];
+    assert_wire_bytes(
+        assertion,
+        &["schema_generation_id"],
+        STORED_SCHEMA_GENERATION.as_bytes(),
+    );
+    assert_wire_bytes(
+        assertion_inspect,
+        &["receipt", "schema_generation_id"],
+        STORED_SCHEMA_GENERATION.as_bytes(),
+    );
     let occurrence = &wire_rows(&inspected, &["diagnostics", "occurrences", "rows"])[0];
     assert_wire_bytes(occurrence, &["event_id"], &FP);
 
@@ -5072,10 +5318,13 @@ fn multihop_diagnostic_matrix() {
     let encode_map = response_wire(ResponseBody::Encode(encode));
     let stages = wire_rows(&encode_map, &["trace", "stages"]);
     let receipt = wire_at(&stages[extractor], &["artifact", "receipt"]);
-    assert_eq!(receipt, wire_at(&inspected, &["artifact", "receipt"]));
-    let candidate = &wire_rows(receipt, &["candidates", "rows"])[0];
-    assert_wire_bytes(candidate, &["candidate_id"], &SID);
-    assert_wire_text(candidate, &["disposition", "status"], "dropped");
+    assert_eq!(receipt, wire_at(assertion_inspect, &["receipt"]));
+    let candidate = &wire_rows(receipt, &["admit", "completed", "outcomes", "rows"])[1];
+    assert_eq!(
+        wire_at(candidate, &["ordinal"]).as_integer(),
+        Some(2.into())
+    );
+    assert_wire_text(candidate, &["disposition", "dropped"], "invalid_role_shape");
 }
 
 const EVENT_PAGE_CEILING: u32 = 1_000;

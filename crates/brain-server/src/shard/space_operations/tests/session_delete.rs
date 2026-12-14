@@ -71,7 +71,7 @@ impl Seeder<'_> {
             WriteId::from_request(request, identity.space()),
             identity.space(),
             Phase::UpsertMemory {
-                speaker: None,
+                source_context: None,
                 id: self.fixture.memory(slot),
                 text: format!("{TEXT} {slot}"),
                 vector: Box::new(VECTOR),
@@ -86,7 +86,6 @@ impl Seeder<'_> {
                 .unwrap(),
                 tier: caller.trust_tier(),
                 created_at_unix_nanos: 100,
-                occurred_at_unix_nanos: None,
                 arena_slot: slot,
                 embedding_model_fp: [1; 16],
                 content_hash: None,
@@ -152,7 +151,7 @@ impl Seeder<'_> {
                 let memory_id = self.fixture.memory(slot);
                 let created_at_unix_nanos = 100 + slot;
                 let encode = BufferedEncode {
-                    speaker: None,
+                    source_context: None,
                     memory_id,
                     metadata: MemoryMetadata::new_active(
                         memory_id,
@@ -179,7 +178,6 @@ impl Seeder<'_> {
                     request_id: (u128::from(slot) | (3 << 100)).to_be_bytes(),
                     request_hash: [12; 32],
                     created_at_unix_nanos,
-                    occurred_at_unix_nanos: None,
                     space_id: identity.space(),
                     subject,
                     tier: caller.trust_tier(),
@@ -366,7 +364,8 @@ fn session_forget_members(
     };
     assert!(matches!(
         lifecycle.payload(),
-        SpaceTransactionOperationPayload::DeleteSession { .. }
+        SpaceTransactionOperationPayload::DeleteSession { session_id, .. }
+            if *session_id == DELETED
     ));
     let [member] = members else {
         assert!(members.is_empty());

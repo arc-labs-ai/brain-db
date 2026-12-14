@@ -127,11 +127,10 @@ fn encode() -> RequestBody {
 
 fn encode_text(text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,

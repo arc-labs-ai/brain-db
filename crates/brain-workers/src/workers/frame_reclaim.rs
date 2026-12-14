@@ -876,7 +876,7 @@ mod tests {
 
     fn upsert(n: u64) -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, n, 0),
             text: format!("memory {n}"),
             vector: Box::new([n as f32 / 16.0; VECTOR_DIM]),
@@ -887,7 +887,6 @@ mod tests {
             arena_slot: n,
             embedding_model_fp: [0; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: TrustTier::Observed,

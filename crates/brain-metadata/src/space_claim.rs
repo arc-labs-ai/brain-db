@@ -11,9 +11,13 @@ use std::collections::HashSet;
 
 use brain_core::truth::{Polarity, WriterChannel};
 use brain_core::{
-    AuditId, EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, PredicateId,
-    RequestId, SessionId, Statement, StatementId, StatementKind, StatementObject, SubjectId,
-    SubjectRef, INLINE_EVIDENCE_CAP,
+    AuditId, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    NamespaceId, PredicateId, RequestId, SessionId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectId, SubjectRef, INLINE_EVIDENCE_CAP,
+};
+use brain_protocol::schema::{
+    AttrType, FactTypeAst, ObjectTypeDecl, PredicateDef, RoleMultiplicity, RoleValueShape,
+    SubjectTypeDecl,
 };
 use brain_storage::{
     wal::{
@@ -25,18 +29,19 @@ use brain_storage::{
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::entity::ops::require_live;
+use crate::entity::types::{entity_type_lookup, EntityTypeOpError};
 use crate::schema::predicate::{
-    predicate_intern_or_get, predicate_system_declared, PredicateOpError,
+    predicate_id_by_qname, predicate_system_declared, PredicateOpError,
 };
 use crate::space_schema::{space_predicate_rule, SpacePredicateRule};
 use crate::statement::{
     statement_create_resolved, statement_schema_version, CellEnding, StatementOpError,
 };
-use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+use crate::system_schema::{system_declarations, SystemDeclarationError, SYSTEM_SCHEMA_NAMESPACE};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::MEMORIES_TABLE;
-use crate::tables::scope::{DeclScope, RowScope};
+use crate::tables::scope::{DeclScope, RowScope, TypeScope};
 use crate::tables::statement::OpenStatementRows;
 
 /// Key: `namespace u32 | space id (16) | request id (16)`, so a space's
@@ -77,17 +82,18 @@ pub enum SpaceClaimInvalid {
     ForeignEvidence(MemoryId),
     #[error("claim validity interval is empty")]
     Validity,
-    /// A reserved predicate the system schema does not declare, or a predicate
-    /// the space's active schema does not declare.
     #[error("predicate {0:?} is not declared")]
     UnknownPredicate(String),
-    /// The space's active schema constrains the predicate's claims to one kind.
     #[error("predicate {predicate:?} admits only {declared:?} claims, not {claimed:?}")]
     KindConstraint {
         predicate: String,
         declared: StatementKind,
         claimed: StatementKind,
     },
+    #[error("predicate {0:?} does not admit the claim fact type")]
+    FactTypeConstraint(String),
+    #[error("predicate {0:?} does not admit the claim subject and object in that order")]
+    RoleShape(String),
 }
 
 /// Stored claim data is corrupt when a receipt or statement identity is inconsistent.
@@ -118,6 +124,10 @@ pub enum SpaceClaimError {
     Corruption(#[from] SpaceClaimCorruption),
     #[error("predicate operation: {0}")]
     Predicate(#[from] PredicateOpError),
+    #[error(transparent)]
+    SystemDeclaration(#[from] SystemDeclarationError),
+    #[error(transparent)]
+    EntityType(#[from] EntityTypeOpError),
     #[error("statement operation: {0}")]
     Statement(#[from] StatementOpError),
     #[error("redb table: {0}")]
@@ -378,11 +388,9 @@ pub fn commit_space_claim(
 /// Refused: an LSN of 0; a recorded request id with different content (corruption); a
 /// statement id already in use (corruption); evidence that is not an active memory of this
 /// space; a subject entity that does not reside in this space, is tombstoned, or was merged
-/// into another (the caller names the survivor instead); an undeclared reserved predicate;
-/// a predicate the space's active schema does not declare, or of another kind than the one
-/// it declares, when the space has one; and a claim that breaks the predicate's declared kind, object or entity-type
-/// constraints or names an object outside this space. Every refusal but the last is decided
-/// before anything is written; the caller drops `txn` on any error.
+/// into another; a predicate outside the active vocabulary; or a kind or role
+/// mismatch. The caller drops the transaction on refusal.
+///
 ///
 /// The ladder runs at the claim's operation time, so replaying the record reaches the same
 /// ending.
@@ -432,38 +440,34 @@ pub fn apply_space_claim_in_txn(
             }
         }
     }
-    {
-        let entities = txn.open_table(ENTITIES_TABLE)?;
-        let row = entities
-            .get(&claim.subject.to_bytes())?
-            .map(|row| row.value())
-            .filter(|row| row.scope() == scope)
-            .ok_or(StatementOpError::UnknownSubject(claim.subject))?;
-        require_live(&row).map_err(StatementOpError::EntityOp)?;
-    }
-    if claim.predicate_namespace != SYSTEM_SCHEMA_NAMESPACE {
-        let qname = format!("{}:{}", claim.predicate_namespace, claim.predicate_name);
-        match space_predicate_rule(txn, scope, &qname)? {
-            SpacePredicateRule::Open | SpacePredicateRule::Declared { kind: None } => {}
-            SpacePredicateRule::Declared {
-                kind: Some(declared),
-            } => {
-                if declared != claim.kind {
-                    return Err(SpaceClaimInvalid::KindConstraint {
-                        predicate: qname,
-                        declared,
-                        claimed: claim.kind,
-                    }
-                    .into());
-                }
-            }
-            SpacePredicateRule::Undeclared => {
-                return Err(SpaceClaimInvalid::UnknownPredicate(qname).into());
-            }
+    let entities = txn.open_table(ENTITIES_TABLE)?;
+    let subject = entities
+        .get(&claim.subject.to_bytes())?
+        .map(|row| row.value())
+        .filter(|row| row.scope() == scope)
+        .ok_or(StatementOpError::UnknownSubject(claim.subject))?;
+    require_live(&subject).map_err(StatementOpError::EntityOp)?;
+    let object_type = match claim.object {
+        StatementObject::Entity(id) => {
+            let object = entities
+                .get(&id.to_bytes())?
+                .map(|row| row.value())
+                .filter(|row| row.scope() == scope)
+                .ok_or(StatementOpError::UnknownObjectEntity(id))?;
+            require_live(&object).map_err(StatementOpError::EntityOp)?;
+            Some(EntityTypeId::from(object.entity_type_id))
         }
-    }
+        _ => None,
+    };
+    drop(entities);
 
-    let predicate = claim_predicate(txn, claim, scope, lsn)?;
+    let predicate = claim_predicate(
+        txn,
+        claim,
+        scope,
+        EntityTypeId::from(subject.entity_type_id),
+        object_type,
+    )?;
     let writer = WriterChannel {
         key_id: claim.writer.key_id(),
         source_group_id: claim.writer.source_group_id(),
@@ -537,31 +541,159 @@ pub fn apply_space_claim_in_txn(
     Ok(SpaceClaimOutcome::Inserted(receipt))
 }
 
-/// The predicate a claim names in its space. A reserved `brain:` predicate
-/// must be one the system schema declares; any other namespace is open
-/// vocabulary.
 fn claim_predicate(
     txn: &WriteTransaction,
     claim: &SpaceClaim,
     scope: RowScope,
-    lsn: Lsn,
+    subject_type: EntityTypeId,
+    object_type: Option<EntityTypeId>,
 ) -> Result<PredicateId, SpaceClaimError> {
-    if claim.predicate_namespace == SYSTEM_SCHEMA_NAMESPACE {
-        return predicate_system_declared(txn, &claim.predicate_name)?.ok_or_else(|| {
-            SpaceClaimInvalid::UnknownPredicate(format!(
-                "{}:{}",
-                claim.predicate_namespace, claim.predicate_name
-            ))
-            .into()
-        });
+    let qname = format!("{}:{}", claim.predicate_namespace, claim.predicate_name);
+    let unknown = || SpaceClaimInvalid::UnknownPredicate(qname.clone());
+    if claim.predicate_namespace != SYSTEM_SCHEMA_NAMESPACE {
+        match space_predicate_rule(txn, scope, &qname)? {
+            SpacePredicateRule::Declared { kind } => {
+                if let Some(declared) = kind.filter(|&kind| kind != claim.kind) {
+                    return Err(SpaceClaimInvalid::KindConstraint {
+                        predicate: qname,
+                        declared,
+                        claimed: claim.kind,
+                    }
+                    .into());
+                }
+            }
+            SpacePredicateRule::Open | SpacePredicateRule::Undeclared => {
+                return Err(unknown().into());
+            }
+        }
+        return predicate_id_by_qname(
+            txn,
+            DeclScope::space(&claim.predicate_namespace, scope.space_id_bytes),
+            &claim.predicate_name,
+        )?
+        .ok_or_else(|| unknown().into());
     }
-    Ok(predicate_intern_or_get(
-        txn,
-        DeclScope::space(&claim.predicate_namespace, scope.space_id_bytes),
-        &claim.predicate_name,
-        lsn.raw(),
-        claim.operation_time_unix_nanos,
-    )?)
+
+    let system = system_declarations()?;
+    let definition = system
+        .predicate(&claim.predicate_name)
+        .ok_or_else(&unknown)?;
+    let fact_type = match claim.kind {
+        StatementKind::Fact => FactTypeAst::State,
+        StatementKind::Preference => FactTypeAst::Preference,
+        StatementKind::Event => FactTypeAst::Event,
+        StatementKind::Attribute => FactTypeAst::Attribute,
+        StatementKind::Relation => FactTypeAst::Relationship,
+        StatementKind::Directive => FactTypeAst::Rule,
+        StatementKind::Custom(_) => return Err(SpaceClaimInvalid::FactTypeConstraint(qname).into()),
+    };
+    if !definition.resolved_fact_types().contains(&fact_type) {
+        return Err(SpaceClaimInvalid::FactTypeConstraint(qname).into());
+    }
+    if !validate_system_roles(txn, definition, subject_type, object_type, &claim.object)? {
+        return Err(SpaceClaimInvalid::RoleShape(qname).into());
+    }
+    predicate_system_declared(txn, &definition.name)?.ok_or_else(|| unknown().into())
+}
+
+fn validate_system_roles(
+    txn: &WriteTransaction,
+    predicate: &PredicateDef,
+    subject_type: EntityTypeId,
+    object_type: Option<EntityTypeId>,
+    object: &StatementObject,
+) -> Result<bool, SpaceClaimError> {
+    let matches_type = |name: &str, actual: Option<EntityTypeId>| {
+        let Some(actual) = actual else {
+            return Ok(false);
+        };
+        if name == "Any" {
+            return Ok(true);
+        }
+        let expected = entity_type_lookup(txn, TypeScope::base(NamespaceId::SYSTEM.raw()), name)?;
+        Ok::<_, SpaceClaimError>(expected.is_some_and(|ty| actual.raw() == ty.entity_type_id))
+    };
+    let matches_role = |role: &RoleValueShape, actual, value: Option<&StatementValue>| match role {
+        RoleValueShape::Entity(name) => matches_type(name, actual),
+        RoleValueShape::Scalar(shape) => Ok(value.is_some_and(|v| matches_scalar(shape, v))),
+        RoleValueShape::Union(_) => Ok(false),
+    };
+    if predicate.roles.is_empty() {
+        if let Some(SubjectTypeDecl::Entity { entity_type }) = &predicate.subject {
+            if !matches_type(entity_type, Some(subject_type))? {
+                return Ok(false);
+            }
+        }
+        return match (&predicate.object, object) {
+            (ObjectTypeDecl::Entity { entity_type }, _) => matches_type(entity_type, object_type),
+            (ObjectTypeDecl::Value { value_type }, StatementObject::Value(value)) => {
+                Ok(matches_scalar(value_type, value))
+            }
+            (ObjectTypeDecl::Memory, StatementObject::Memory(_))
+            | (ObjectTypeDecl::Statement, StatementObject::Statement(_)) => Ok(true),
+            (ObjectTypeDecl::Any, object)
+                if predicate.kind == brain_protocol::schema::StatementKindAst::Relation =>
+            {
+                Ok(matches!(object, StatementObject::Entity(_)))
+            }
+            (ObjectTypeDecl::Any, _) => Ok(true),
+            _ => Ok(false),
+        };
+    }
+    let (subject, object_role) = match &predicate.relation {
+        Some(relation) => {
+            let position = |name: &str| predicate.roles.iter().position(|role| role.name == name);
+            let (Some(subject), Some(object)) =
+                (position(&relation.from_role), position(&relation.to_role))
+            else {
+                return Ok(false);
+            };
+            (subject, object)
+        }
+        None => (0, 1),
+    };
+    for (ordinal, role) in predicate.roles.iter().enumerate() {
+        let (actual, value) = if ordinal == subject {
+            (Some(subject_type), None)
+        } else if ordinal == object_role {
+            let value = match object {
+                StatementObject::Value(value) => Some(value),
+                _ => None,
+            };
+            (object_type, value)
+        } else if role.multiplicity == RoleMultiplicity::Optional {
+            continue;
+        } else {
+            return Ok(false);
+        };
+        let alternatives = match &role.shape {
+            RoleValueShape::Union(alternatives) => alternatives.as_slice(),
+            shape => std::slice::from_ref(shape),
+        };
+        let mut matched = false;
+        for alternative in alternatives {
+            if matches_role(alternative, actual, value)? {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn matches_scalar(shape: &AttrType, value: &StatementValue) -> bool {
+    match (shape, value) {
+        (AttrType::Text, StatementValue::Text(_))
+        | (AttrType::Number, StatementValue::Integer(_))
+        | (AttrType::Bool, StatementValue::Bool(_))
+        | (AttrType::Timestamp, StatementValue::UnixNanos(_)) => true,
+        (AttrType::Number, StatementValue::Float(value)) => value.is_finite(),
+        (AttrType::Enum { variants }, StatementValue::Text(value)) => variants.contains(value),
+        _ => false,
+    }
 }
 
 /// Reads a claim receipt only when its owner and request key match the supplied identity.

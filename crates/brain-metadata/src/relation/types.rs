@@ -2030,33 +2030,26 @@ mod tests {
                 t.insert(&7u32, &[1u8, 2u8][..]).unwrap();
             }
             {
-                let metadata = crate::tables::relation::RelationMetadata {
-                    namespace_id: 0,
-                    space_id_bytes: [0u8; 16],
-                    session_id: 0,
-                    from_tag: 0,
-                    from_bytes: [0u8; 16],
-                    to_tag: 0,
-                    to_bytes: [0u8; 16],
-                    relation_type_id: 9,
-                    chain_root_bytes: [0u8; 16],
-                    asserted_by_bytes: None,
-                    sealed_properties: None,
-                    version: 0,
-                    confidence: 0.0,
-                    extractor_id: 0,
-                    extracted_at_unix_nanos: 0,
-                    valid_from_unix_nanos: None,
-                    valid_to_unix_nanos: None,
-                    superseded_by_bytes: None,
-                    supersedes_bytes: None,
-                    evidence_inline: Vec::new(),
-                    tombstoned: 0,
-                    tombstoned_at_unix_nanos: None,
-                    is_current: 0,
-                    is_symmetric: 0,
-                    flags: 0,
-                };
+                let relation = brain_core::Relation::new_root(
+                    brain_core::RelationId::from_bytes([4; 16]),
+                    RelationTypeId::from(9),
+                    brain_core::EntityId::from_bytes([1; 16]),
+                    brain_core::EntityId::from_bytes([2; 16]),
+                    0.0,
+                    Vec::new(),
+                    brain_core::ExtractorId::from(0),
+                    0,
+                    false,
+                );
+                let metadata = crate::tables::relation::metadata_from_relation(
+                    &relation,
+                    crate::tables::scope::RowScope::new(
+                        brain_core::NamespaceId::SYSTEM,
+                        brain_core::SpaceId::from([0; 16]),
+                    ),
+                    &crate::tables::relation::RelationAttribution::Unattributed,
+                )
+                .unwrap();
                 let mut t = wtxn.open_table(RELATION_METADATA_TABLE).unwrap();
                 t.insert(&[4u8; 16], &metadata).unwrap();
             }

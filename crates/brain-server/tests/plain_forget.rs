@@ -196,11 +196,10 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         client,
         stream_id,
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,

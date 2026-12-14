@@ -8,6 +8,7 @@ use crate::truth::claim::TrustTier;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId, SubjectId};
+use crate::nodes::assertion::{Modality, Polarity};
 use crate::nodes::kinds::Cardinality;
 use crate::MemoryId;
 
@@ -77,6 +78,8 @@ pub struct Relation {
     pub relation_type: RelationTypeId,
     pub from_entity: EntityId,
     pub to_entity: EntityId,
+    pub polarity: Polarity,
+    pub modality: Modality,
 
     /// Opaque properties blob, stored and replayed verbatim. The
     /// substrate interprets none of it; relation creates leave it empty.
@@ -156,7 +159,7 @@ impl ValidityInterval {
 }
 
 impl Relation {
-    /// Build a fresh, never-superseded relation. Sets:
+    /// Build an affirmed actual relation at the root of its chain. Sets:
     /// - `chain_root = id`
     /// - `version = 1`
     /// - `superseded_by / supersedes / tombstone fields = None / false`
@@ -179,6 +182,8 @@ impl Relation {
             relation_type,
             from_entity,
             to_entity,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             properties_blob: Vec::new(),
             confidence,
             evidence,
@@ -197,6 +202,15 @@ impl Relation {
             tombstoned_at_unix_nanos: None,
             is_symmetric,
         }
+    }
+
+    /// Default traversal and recall graph votes follow affirmed actual or habitual relations.
+    #[must_use]
+    pub const fn is_default_traversable(polarity: Polarity, modality: Modality) -> bool {
+        matches!(
+            (polarity, modality),
+            (Polarity::Affirmed, Modality::Actual | Modality::Habitual)
+        )
     }
 
     /// Set the validated interval and properties on a relation.

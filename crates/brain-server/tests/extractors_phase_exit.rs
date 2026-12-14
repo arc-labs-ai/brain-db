@@ -135,11 +135,10 @@ async fn round_trip(
 
 fn encode_request(text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -273,7 +272,10 @@ impl Client {
                 .await
                 .into_iter()
                 .filter(|item| memories.contains(&item.memory_id))
-                .map(|item| (item.memory_id, item.entity_count))
+                .map(|item| {
+                    assert_eq!(item.said_at, None, "undated memory {}", item.memory_id);
+                    (item.memory_id, item.entity_count)
+                })
                 .collect();
             if counts.len() == memories.len() && counts.values().all(|count| *count > 0) {
                 return counts;

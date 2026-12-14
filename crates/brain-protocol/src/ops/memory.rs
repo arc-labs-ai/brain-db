@@ -1,7 +1,12 @@
 //! Cognitive-op requests: ENCODE / ENCODE_VECTOR_DIRECT / RECALL / PLAN /
 //! REASON / FORGET.
 
+use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::SourceTime;
+
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
+use crate::ops::assertion_read::{AssertionInspectView, DerivationReceiptView, PromotedEventTime};
 use crate::shared::enums::ClaimStateWire;
 use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
@@ -84,7 +89,7 @@ fn is_zero_u32(v: &u32) -> bool {
 }
 
 /// `ENCODE_REQ` body. Expresses client *intent* only: the text to
-/// remember, where it belongs, and when its content happened. Brain's
+/// remember, where it belongs, and its source context. Brain's
 /// write router decides everything mechanical — the memory kind,
 /// salience, whether the write deduplicates against an existing row, and
 /// which edges get wired — server-side. Clients do not (and cannot)
@@ -92,18 +97,13 @@ fn is_zero_u32(v: &u32) -> bool {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncodeRequest {
-    /// Author of the turn, supplied by the writer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
     pub text: String,
     pub session_id: WireSessionId,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
-    /// Client-supplied event time — when the memory's content actually
-    /// happened, distinct from the server's write time (`created_at`).
-    /// `None` when the client doesn't know it. Lets time-aware clients
-    /// store the real timeline instead of cramming dates into the text.
-    pub occurred_at_unix_nanos: Option<u64>,
+    /// Source metadata supplied separately from the utterance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_context: Option<SourceContext>,
     /// Effective identity this encode runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -133,7 +133,7 @@ pub struct EncodeRequest {
     /// normalized speaker. A repeat returns the existing MemoryId
     /// (was_deduplicated = true) and writes nothing new. Set `true` when the
     /// same text is a genuinely distinct observation that must coexist (e.g. the
-    /// same fact re-stated at a different occurred_at). Omitted on the wire in
+    /// same fact re-stated at a different said-at). Omitted on the wire in
     /// the default (dedup-on) case.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_duplicates: bool,
@@ -207,6 +207,9 @@ pub struct EncodeVectorDirectRequest {
     /// identifier; pass an empty string and the content-hash dedup
     /// path becomes a vector-bytes hash instead.
     pub text: String,
+    /// Source metadata supplied separately from the utterance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_context: Option<SourceContext>,
     /// The L2-normalised embedding (`VECTOR_DIM` floats for the stored
     /// fingerprint Brain ships with). Server validates length matches
     /// `brain_embed::VECTOR_DIM` and the norm is within tolerance.
@@ -542,16 +545,14 @@ pub enum MemoryListDirWire {
 }
 
 /// Which time field a `from`/`to` range filters on. `Created` is the
-/// write time (indexed); `Occurred` is the client-supplied event time
-/// (not indexed for memories yet).
+/// indexed write time. `Occurred` is reserved and refused.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
 #[repr(u8)]
 pub enum MemoryListTimeAxisWire {
     Created = 0,
-    /// Refused: with no index on a memory's occurred_at, a range
-    /// over it would be a full tenant scan.
+    /// Refused: event time belongs to assertions.
     Occurred = 1,
 }
 
@@ -610,6 +611,7 @@ pub struct MemoryListRequest {
 /// enumeration-relevant fields plus relationship-handle counts so a UI
 /// row can show link counts without a second call.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryListItem {
     pub memory_id: WireMemoryId,
     /// Owner space (16-byte storage key) the row belongs to.
@@ -623,8 +625,9 @@ pub struct MemoryListItem {
     /// Lifecycle state byte (0 = active, 1 = tombstoned).
     pub state: u8,
     pub created_at_unix_nanos: u64,
-    /// Client-supplied event time; `0` when the memory has none.
-    pub occurred_at_unix_nanos: u64,
+    /// When the source utterance was said, at the source's precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<SourceTime>,
     pub last_accessed_at_unix_nanos: u64,
     /// Point-in-time salience — it decays, so callers must treat it as a
     /// snapshot, not a stored constant.
@@ -717,6 +720,12 @@ pub struct MemoryInspectResponse {
     /// this verb is a single-shot diagnostic and answers with a bounded view
     /// plus the count it did not show.
     pub edges_truncated: bool,
+    /// Source metadata from the authorized snapshot, projected on traced reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_context: Option<SourceContext>,
+    /// Bounded canonical assertion rows and their receipt, projected on traced reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_inspect: Option<AssertionInspectView>,
     /// Diagnostic sections requested by `MemoryInspectRequest::trace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<MemoryInspectDiagnostics>,
@@ -1186,11 +1195,12 @@ pub struct EncodeStageArtifact {
     pub graph: Option<EncodeStageGraph>,
     /// Extraction attempt and candidate outcomes for an opted-in projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<ExtractionReceiptView>,
+    pub receipt: Option<DerivationReceiptView>,
 }
 
 /// The redb metadata row a `persist` stage wrote — the durable record fields.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncodeStageRecord {
     pub memory_id: WireMemoryId,
     /// Memory kind discriminant (as stored).
@@ -1199,8 +1209,9 @@ pub struct EncodeStageRecord {
     pub salience: f32,
     /// Record (ingest) time, unix nanoseconds.
     pub created_at_unix_nanos: u64,
-    /// Event time, when the caller supplied `occurred_at`; `0` otherwise.
-    pub occurred_at_unix_nanos: u64,
+    /// When the source utterance was said, at the source's precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<SourceTime>,
     /// Stored embedding dimension.
     pub vector_dim: u32,
     /// Byte length of the stored memory text.
@@ -1236,15 +1247,13 @@ pub struct EncodeGraphNode {
 }
 
 /// A directed edge in the knowledge graph an ENCODE produced.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EncodeGraphEdge {
     /// Source node id (subject, or the `SimilarTo`/`FollowedBy` edge's
     /// `from` memory).
-    #[serde(with = "serde_bytes")]
     pub source: [u8; 16],
     /// Target node id (object / relation target, or the `SimilarTo`/
     /// `FollowedBy` edge's `to` memory).
-    #[serde(with = "serde_bytes")]
     pub target: [u8; 16],
     /// Predicate qname for `"statement"`/`"relation"` edges. For the
     /// `"similar_to"`/`"followed_by"` edge kinds (no schema predicate
@@ -1266,8 +1275,10 @@ pub struct EncodeGraphEdge {
     /// `artifacts.statements` list. `None` for an undated statement and
     /// for every non-statement edge kind, and then omitted from the wire
     /// map.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub event_at_unix_nanos: Option<u64>,
+    /// Relation edges carry both qualifiers. Other edge kinds omit them.
+    pub polarity: Option<Polarity>,
+    pub modality: Option<Modality>,
 }
 
 /// The knowledge graph an ENCODE produced — nodes (entities, the memory,
@@ -1370,6 +1381,8 @@ pub struct EncodeTraceRelation {
     pub source_name: Option<String>,
     pub predicate: String,
     pub target_name: Option<String>,
+    pub polarity: Polarity,
+    pub modality: Modality,
 }
 
 /// One index the write landed in.
@@ -2276,10 +2289,15 @@ pub struct MatchedStatement {
 
 /// One source turn in a recalled exchange, in session apply order.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExchangeMember {
     pub memory_id: WireMemoryId,
     pub text: String,
-    pub occurred_at_unix_nanos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<SourceTime>,
+    /// Time of the assertion that promoted this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<PromotedEventTime>,
     pub created_at_unix_nanos: u64,
     pub speaker: Option<String>,
     pub matched: bool,
@@ -2290,6 +2308,7 @@ pub const MAX_EXCHANGE_TEXT_BYTES: usize = 2048;
 
 /// A single recalled memory.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryResult {
     pub speaker: Option<String>,
     pub memory_id: WireMemoryId,
@@ -2354,10 +2373,12 @@ pub struct MemoryResult {
     /// worker (and is therefore a summary, not a raw memory).
     /// `None` for ordinary ENCODE-produced rows.
     pub consolidated_at_unix_nanos: Option<u64>,
-    /// Client-supplied event time (when the memory's content happened),
-    /// echoed from `EncodeRequest.occurred_at_unix_nanos`. `None` when the
-    /// client didn't supply one. Distinct from `created_at` (write time).
-    pub occurred_at_unix_nanos: Option<u64>,
+    /// When the source utterance was said, at the source's precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<SourceTime>,
+    /// Time of the assertion that promoted this hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<PromotedEventTime>,
     /// Denormalised outgoing-edge count (matches the source row's
     /// `edges_out_count`). Cheap connectivity signal even when the
     /// caller didn't ask for `--include-edges`.
@@ -2439,7 +2460,7 @@ pub struct EnrichedStatement {
     /// When the statement's EVENT happened, in unix nanos — the reified
     /// Time slot of an Event-kind statement. `None` for a statement with
     /// no event time, and then omitted from the wire map. Distinct from
-    /// the recalled memory's `occurred_at_unix_nanos` (the message time).
+    /// the recalled memory's `said_at` (the message time).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub event_at_unix_nanos: Option<u64>,
 }
@@ -2454,6 +2475,8 @@ pub struct EnrichedRelation {
     pub from_name: Option<String>,
     pub predicate: String,
     pub to_name: Option<String>,
+    pub polarity: Polarity,
+    pub modality: Modality,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2843,7 +2866,7 @@ mod memory_list_tests {
                 kind: 0,
                 state: 0,
                 created_at_unix_nanos: 1_700_000_000_000_000_000,
-                occurred_at_unix_nanos: 0,
+                said_at: None,
                 last_accessed_at_unix_nanos: 1_700_000_001_000_000_000,
                 salience: 0.5,
                 access_count: 3,
@@ -2950,6 +2973,7 @@ mod serde_smoke {
         let vector: Vec<f32> = vec![1.0, -2.5, 3.25, 0.0, 42.0, -0.125];
         let req = EncodeVectorDirectRequest {
             text: "precomputed".into(),
+            source_context: None,
             vector: vector.clone(),
             model_fingerprint: [0xAB; 16],
             session_id: 9,
@@ -3012,11 +3036,10 @@ mod serde_smoke {
         use crate::envelope::response::ResponseBody;
 
         let req = EncodeRequest {
-            speaker: None,
             text: "trace me".into(),
             session_id: 3,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: WaitMode::Derived,
             allow_duplicates: false,
@@ -3072,6 +3095,8 @@ mod serde_smoke {
                     source_name: Some("niraj".into()),
                     predicate: "org:member_of".into(),
                     target_name: Some("arc-labs".into()),
+                    polarity: Polarity::Affirmed,
+                    modality: Modality::Actual,
                 }],
                 indexes: vec![EncodeTraceIndex {
                     name: "memory_hnsw".into(),

@@ -109,11 +109,10 @@ async fn entity(client: &mut Client, name: &str) -> [u8; 16] {
 async fn encode(client: &mut Client, text: &str, session_id: u64) -> u128 {
     let (_, body) = client
         .call(RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: text.into(),
             session_id,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: SPACE.act_as(SUBJECT),
             wait: WaitMode::Ack,
             allow_duplicates: false,

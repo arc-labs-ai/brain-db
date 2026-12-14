@@ -218,11 +218,10 @@ impl Client {
 
     pub async fn encode(&mut self, space: Space, subject: &str, text: &str) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: space.act_as(subject),
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,

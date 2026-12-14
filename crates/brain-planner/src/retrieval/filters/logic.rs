@@ -7,8 +7,8 @@
 //! Filter order (binding):
 //!
 //! 1. Type — kind_filter (statement) + predicate_filter.
-//! 2. Temporal — time_filter against created_at (memory),
-//!    event_at / valid_from..valid_to (statement, relation).
+//! 2. Temporal — time_filter against source said-at (memory),
+//!    event_at or validity (statement), and validity (relation).
 //! 3. Confidence — `confidence ≥ threshold` on Statement +
 //!    Relation; `salience ≥ threshold` on Memory (the
 //!    substrate's analog, documented inline).
@@ -34,14 +34,20 @@
 //!
 //! Limit applied after all six.
 
+use std::cmp::Ordering;
+
+use brain_core::time::{
+    resolve_absolute, Bound, EventTime, SourceTime, Span, TimeExpression, TimeInterval, TimePoint,
+};
 use brain_core::PredicateId;
 use brain_core::{Statement, StatementKind};
 use brain_index::RankedItemId;
 use brain_metadata::entity::ops::entity_mention_views;
 use brain_metadata::statement::statement_get;
-use brain_metadata::tables::memory::{flags as memory_flags, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{flags as memory_flags, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
-use brain_metadata::MetadataDb;
+use brain_metadata::{MetadataDb, SubjectDataKeys};
 use redb::ReadTransaction;
 use redb::ReadableTable;
 
@@ -132,6 +138,8 @@ pub enum FilterError {
     },
     #[error("metadata: {0}")]
     Metadata(String),
+    #[error("source context read: {0}")]
+    SourceContext(#[from] MemoryPayloadError),
 }
 
 /// Apply the filter chain in order, then truncate to
@@ -172,7 +180,8 @@ pub fn apply_filter_chain(
     stats.after_type = items.len() as u32;
     stats.dropped_by_type = dropped;
 
-    let (items, dropped) = filter_temporal(items, chain, &rtxn, trace_detail)?;
+    let (items, dropped) =
+        filter_temporal(items, chain, &rtxn, metadata.subject_keys(), trace_detail)?;
     stats.after_temporal = items.len() as u32;
     stats.dropped_by_temporal = dropped;
 
@@ -256,23 +265,28 @@ fn filter_temporal(
     items: Vec<FusedItem>,
     chain: &FilterChain,
     rtxn: &ReadTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
     trace_detail: bool,
 ) -> FilterStepResult {
     let Some(range) = chain.time_filter else {
         return Ok((items, Vec::new()));
     };
+    let from = range
+        .from_unix_ms
+        .map(|ms| TimePoint::Instant(i128::from(ms) * 1_000_000));
+    let through = range
+        .to_unix_ms
+        .map(|ms| TimePoint::Instant((i128::from(ms) + 1) * 1_000_000 - 1));
     let mut out = Vec::with_capacity(items.len());
     let mut dropped = Vec::new();
     for item in items {
         let keep = match item.id {
             RankedItemId::Memory(id) => {
-                let Some(ms) = memory_created_at_ms(rtxn, id)? else {
-                    if trace_detail {
-                        dropped.push(item.id);
-                    }
-                    continue;
+                let said_at = match open_memory_row(rtxn, id)? {
+                    Some(row) => read_said_at(&row, keys)?,
+                    None => None,
                 };
-                in_range(&range, ms)
+                source_time_matches(said_at, from, through)
             }
             RankedItemId::Statement(id) => {
                 let Some(stmt) = statement_get(rtxn, id)
@@ -283,7 +297,7 @@ fn filter_temporal(
                     }
                     continue;
                 };
-                statement_temporal_match(&stmt, &range)
+                statement_temporal_match(&stmt, &range, from, through)
             }
             RankedItemId::Relation(id) => {
                 let Some((vf, vt)) = relation_validity_ms(rtxn, id)? else {
@@ -554,12 +568,15 @@ fn entity_recorded_by(
     }))
 }
 
-fn memory_created_at_ms(
-    rtxn: &ReadTransaction,
-    id: brain_core::MemoryId,
-) -> Result<Option<u64>, FilterError> {
-    let row = open_memory_row(rtxn, id)?;
-    Ok(row.map(|m| m.created_at_unix_nanos / 1_000_000))
+pub fn read_said_at(
+    row: &MemoryMetadata,
+    keys: Option<&dyn SubjectDataKeys>,
+) -> Result<Option<SourceTime>, MemoryPayloadError> {
+    let source = row.open_source_context(keys)?;
+    Ok(source
+        .as_ref()
+        .and_then(|context| context.said_at())
+        .copied())
 }
 
 fn memory_salience(
@@ -656,18 +673,73 @@ fn open_relation_row(
 // Range helpers.
 // ---------------------------------------------------------------------------
 
-fn in_range(range: &TimeRange, ms: u64) -> bool {
-    if let Some(lo) = range.from_unix_ms {
-        if ms < lo {
+/// A source-time window matches on the source clock at its stated precision.
+pub fn source_time_matches(
+    said_at: Option<SourceTime>,
+    from: Option<TimePoint>,
+    through: Option<TimePoint>,
+) -> bool {
+    said_at
+        .and_then(source_time_interval)
+        .is_some_and(|interval| time_interval_matches(interval, from, through))
+}
+
+pub fn source_time_interval(source: SourceTime) -> Option<TimeInterval> {
+    let zone_nanos = source
+        .zone()
+        .map_or(0, |zone| i128::from(zone.seconds_east()) * 1_000_000_000);
+    let point = match source.point() {
+        TimePoint::Instant(nanos) => TimePoint::Instant(nanos.checked_add(zone_nanos)?),
+        civil => civil,
+    };
+    let expression = TimeExpression::absolute(point, source.precision(), Span::new(0, 1).ok()?);
+    let EventTime::Resolved { interval, .. } = resolve_absolute(&expression) else {
+        return None;
+    };
+    if zone_nanos == 0 {
+        return Some(interval);
+    }
+    let to_instant = |bound: Bound| match bound.point()? {
+        TimePoint::Instant(nanos) => Some(Bound::Closed(TimePoint::Instant(
+            nanos.checked_sub(zone_nanos)?,
+        ))),
+        TimePoint::Civil(_) => None,
+    };
+    TimeInterval::new(to_instant(interval.start())?, to_instant(interval.end())?).ok()
+}
+
+/// A time window requires both resolved interval bounds on a comparable clock.
+pub fn time_interval_matches(
+    interval: TimeInterval,
+    from: Option<TimePoint>,
+    through: Option<TimePoint>,
+) -> bool {
+    let (Some(start), Some(end)) = (interval.start().point(), interval.end().point()) else {
+        return false;
+    };
+    if let (Some(from), Some(through)) = (from, through) {
+        if !matches!(
+            compare_time(from, through),
+            Some(Ordering::Less | Ordering::Equal)
+        ) {
             return false;
         }
     }
-    if let Some(hi) = range.to_unix_ms {
-        if ms > hi {
-            return false;
-        }
+    from.is_none_or(|from| compare_time(from, end) == Some(Ordering::Less))
+        && through.is_none_or(|through| {
+            matches!(
+                compare_time(start, through),
+                Some(Ordering::Less | Ordering::Equal)
+            )
+        })
+}
+
+fn compare_time(left: TimePoint, right: TimePoint) -> Option<Ordering> {
+    match (left, right) {
+        (TimePoint::Civil(left), TimePoint::Civil(right)) => Some(left.cmp(&right)),
+        (TimePoint::Instant(left), TimePoint::Instant(right)) => Some(left.cmp(&right)),
+        _ => None,
     }
-    true
 }
 
 fn window_overlaps(vf: Option<u64>, vt: Option<u64>, range: &TimeRange) -> bool {
@@ -678,15 +750,21 @@ fn window_overlaps(vf: Option<u64>, vt: Option<u64>, range: &TimeRange) -> bool 
     win_lo <= q_hi && q_lo <= win_hi
 }
 
-fn statement_temporal_match(stmt: &brain_core::Statement, range: &TimeRange) -> bool {
-    // Event kind: filter on event_at if present, else
-    // extracted_at_unix_nanos as fallback (the row will have
-    // one or the other).
+fn statement_temporal_match(
+    stmt: &brain_core::Statement,
+    range: &TimeRange,
+    from: Option<TimePoint>,
+    through: Option<TimePoint>,
+) -> bool {
     if stmt.kind == StatementKind::Event {
-        let nanos = stmt
-            .event_at_unix_nanos
-            .unwrap_or(stmt.extracted_at_unix_nanos);
-        return in_range(range, nanos / 1_000_000);
+        return stmt.event_at_unix_nanos.is_some_and(|nanos| {
+            let nanos = i128::from(nanos);
+            TimeInterval::new(
+                Bound::Closed(TimePoint::Instant(nanos)),
+                Bound::Closed(TimePoint::Instant(nanos + 1)),
+            )
+            .is_ok_and(|interval| time_interval_matches(interval, from, through))
+        });
     }
     // Fact / Preference: validity window. `valid_from` is optional and
     // defaults to `extracted_at` (not epoch 0) — an unset lower bound
@@ -707,14 +785,17 @@ mod tests;
 #[cfg(all(test, not(miri)))]
 mod record_time_tests {
     use super::*;
+    use brain_core::nodes::source_context::SourceContext;
+    use brain_core::time::TimePrecision;
     use brain_core::{
         EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, Relation, RelationId,
         RelationTypeId, SessionId, SpaceId, TrustTier,
     };
     use brain_metadata::entity::ops::{entity_put, MentionWrite};
     use brain_metadata::entity::types::entity_type_intern;
+    use brain_metadata::recovery::memory::seal_encode_source_context;
     use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
-    use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_metadata::tables::memory::MemorySubject;
     use brain_metadata::tables::relation::{metadata_from_relation, RelationAttribution};
     use brain_metadata::{RowScope, TypeScope};
 
@@ -729,29 +810,50 @@ mod record_time_tests {
         }
     }
 
-    /// Record each kind with event times on the opposite side of the anchor.
-    /// Only record time can produce the expected membership.
+    /// Record each kind with source times on the opposite side of the anchor.
     fn record_items(db: &MetadataDb, at: u64, slot: u64) -> [RankedItemId; 2] {
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
         let memory = MemoryId::from_raw(u128::from(slot));
         let entity = EntityId::new();
-        let event_at = if at <= ANCHOR { ANCHOR + 100 } else { 0 };
-        let mut row = MemoryMetadata::new_active(
+        let said_at = if at <= ANCHOR { ANCHOR + 100 } else { 0 };
+        let source = SourceContext::new(
+            Some(SourceTime::Instant {
+                nanos: i128::from(said_at),
+                precision: TimePrecision::Nanos,
+                zone: None,
+            }),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("source context");
+        let subject = MemorySubject::new(FIXTURE_SUBJECT).expect("fixture subject");
+        let sealed = seal_encode_source_context(
+            db.subject_keys(),
+            scope,
+            memory,
+            Some(subject),
+            Some(&source),
+        )
+        .expect("seal source context");
+        let row = MemoryMetadata::new_active(
             memory,
             NamespaceId::SYSTEM,
             SpaceId::from([0xA1; 16]),
             SessionId::DEFAULT,
             memory.slot(),
             memory.version(),
-            None,
+            Some(subject),
             TrustTier::Observed,
             MemoryKind::Episodic,
             [0u8; 16],
             0.5,
             0,
             at,
-        );
-        row.occurred_at_unix_nanos = Some(event_at);
+        )
+        .with_sealed_source_context(sealed);
         let wtxn = db.write_txn().expect("write txn");
         let type_id = entity_type_intern(
             &wtxn,

@@ -19,6 +19,7 @@
 //! `Encode` carries its namespace and its space in the clear so replay can
 //! choose the key tree.
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{
     EdgeKindRef, EdgeKindRefError, EdgeOrigin, MemoryId, MemoryKind, NamespaceId, NodeRef,
     NodeRefError, RelationId, RelationTypeId, RequestId, SessionId, SpaceId, TxnId,
@@ -39,8 +40,8 @@ mod space_retire;
 mod space_subject_erase;
 mod space_transaction;
 pub use assertion_set::{
-    decode_assertion_set_rows, encode_assertion_set_rows, AssertionSetCodecError,
-    AssertionSetCodecLimits,
+    decode_assertion_set_rows, decode_failed_derivation_receipt, encode_assertion_set_rows,
+    encode_failed_derivation_receipt, AssertionSetCodecError, AssertionSetCodecLimits,
 };
 pub use schema_page::{
     decode_schema_page, encode_schema_page, SchemaPage, SchemaPageError, SchemaPageNext,
@@ -50,7 +51,7 @@ pub use space_claim::{
     ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
 };
 pub use space_derivation::{
-    SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+    SpaceDerivationBody, SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
     SpaceDerivationPayloadError, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVATION_RECORD_BYTES,
 };
 pub use space_edit::{
@@ -84,8 +85,8 @@ pub type EmbeddingModelFp = [u8; 16];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodePayload {
-    /// Sealed ENCODE author. Empty when the writer supplied no speaker.
-    pub sealed_speaker: Vec<u8>,
+    /// Owner-validated source context sealed to the memory's scope. Empty when omitted.
+    pub sealed_source_context: Vec<u8>,
     pub memory_id: MemoryId,
     pub request_id: RequestId,
     pub space_id: SpaceId,
@@ -142,11 +143,6 @@ pub struct EncodePayload {
     /// record is sealed. A record that opted in and carries none rebuilds
     /// its memory row with no dedup entry.
     pub content_hash: Option<[u8; 32]>,
-    /// Client-supplied event time (when the content actually happened),
-    /// distinct from the server write time. Carried in the WAL so the
-    /// field survives recovery — without it, replay would rebuild the
-    /// row with `occurred_at = None` and silently lose the timeline.
-    pub occurred_at_unix_nanos: Option<u64>,
     /// Server write time: when the memory came into being. Carried in the
     /// WAL because the row and its timeline-index key are both stamped from
     /// it, and the record header's own timestamp is a later reading. A
@@ -636,6 +632,8 @@ pub struct RelationLinkPayload {
     pub relation_type_id: RelationTypeId,
     pub chain_root: RelationId,
     pub confidence: f32,
+    pub polarity: Polarity,
+    pub modality: Modality,
     pub valid_from_unix_nanos: Option<u64>,
     pub valid_to_unix_nanos: Option<u64>,
     pub supersedes: Option<RelationId>,
@@ -979,6 +977,12 @@ pub enum WalPayloadError {
 
     #[error("option tag byte {0} is not in {{0, 1}}")]
     BadOptionTag(u8),
+
+    #[error("invalid relation polarity tag {0}")]
+    BadRelationPolarity(u8),
+
+    #[error("invalid relation modality tag {0}")]
+    BadRelationModality(u8),
 
     /// The record named the all-zero subject, which is the knowledge base:
     /// no contributing end user, and no erasure reaches it. A write cannot
@@ -1362,12 +1366,11 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     out.extend_from_slice(&p.request_hash);
     put_blob(out, &p.response_payload);
     out.push(u8::from(p.deduplicate));
-    put_option_u64(out, p.occurred_at_unix_nanos);
     put_u64_le(out, p.created_at_unix_nanos);
     put_option_array16(out, p.subject);
     out.push(p.tier);
     put_option_array32(out, p.content_hash);
-    put_sealed(out, &p.sealed_speaker);
+    put_sealed(out, &p.sealed_source_context);
 }
 
 fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadError> {
@@ -1377,16 +1380,15 @@ fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadErr
     // Fixed fields include every length prefix and option tag.
     const ROW: usize = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16;
     const SEALED: usize = 4 + 4 + 4 + 2 + 2 + 4;
-    const REQUEST_AND_METADATA: usize = 32 + 4 + 1 + 1 + 8 + 1 + 1 + 1;
+    const REQUEST_AND_METADATA: usize = 32 + 4 + 1 + 8 + 1 + 1 + 1;
     const EDGE_FIXED_BYTES: usize = 2 * NodeRef::BYTES + 4 + 1;
     let edge_bytes: usize = body
         .edges
         .iter()
         .map(|edge| EDGE_FIXED_BYTES + edge.kind.encoded_len())
         .sum();
-    let optional_bytes = 8 * usize::from(body.occurred_at_unix_nanos.is_some())
-        + 16 * usize::from(body.subject.is_some())
-        + 32 * usize::from(body.content_hash.is_some());
+    let optional_bytes =
+        16 * usize::from(body.subject.is_some()) + 32 * usize::from(body.content_hash.is_some());
     let len = (SPACE_ENCODE_HEADER_BYTES
         + ROW
         + SEALED
@@ -1394,7 +1396,7 @@ fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadErr
         + edge_bytes
         + optional_bytes)
         .saturating_add(body.sealed_text.len())
-        .saturating_add(body.sealed_speaker.len())
+        .saturating_add(body.sealed_source_context.len())
         .saturating_add(body.sealed_vector.len())
         .saturating_add(body.response_payload.len());
     check_space_encode_size(len)?;
@@ -1477,7 +1479,6 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
     };
     let response_payload = read_blob(r)?;
     let deduplicate = r.u8()? != 0;
-    let occurred_at_unix_nanos = read_option_u64(r)?;
     let created_at_unix_nanos = r.u64_le()?;
     // The subject and the tier are read, never defaulted. A record that
     // does not carry them is short here and fails — which is the point: a
@@ -1493,9 +1494,9 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         return Err(WalPayloadError::BadTrustTier(tier));
     }
     let content_hash = read_option_array32(r)?;
-    let sealed_speaker = read_sealed(r)?;
+    let sealed_source_context = read_sealed(r)?;
     Ok(EncodePayload {
-        sealed_speaker,
+        sealed_source_context,
         memory_id,
         request_id,
         space_id,
@@ -1512,7 +1513,6 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         request_hash,
         response_payload,
         deduplicate,
-        occurred_at_unix_nanos,
         created_at_unix_nanos,
         subject,
         tier,
@@ -1778,6 +1778,7 @@ fn encode_relation_link(p: &RelationLinkPayload, out: &mut Vec<u8>) {
     // Layout:
     //   relation_id (16) || from NodeRef (17) || to NodeRef (17) ||
     //   relation_type_id (4 LE) || chain_root (16) || confidence (4 LE) ||
+    //   polarity (1) || modality (1) ||
     //   valid_from Option<u64> (1 or 9) || valid_to Option<u64> (1 or 9) ||
     //   supersedes Option<RelationId> (1 or 17) ||
     //   evidence_count (4 LE) + evidence_ids (16 * N) ||
@@ -1791,6 +1792,19 @@ fn encode_relation_link(p: &RelationLinkPayload, out: &mut Vec<u8>) {
     put_u32_le(out, p.relation_type_id.raw());
     out.extend_from_slice(&p.chain_root.to_bytes());
     put_f32_le(out, p.confidence);
+    out.push(match p.polarity {
+        Polarity::Affirmed => 0,
+        Polarity::Denied => 1,
+    });
+    out.push(match p.modality {
+        Modality::Actual => 0,
+        Modality::Habitual => 1,
+        Modality::Planned => 2,
+        Modality::Scheduled => 3,
+        Modality::Hypothetical => 4,
+        Modality::Permitted => 5,
+        Modality::Desired => 6,
+    });
     put_option_u64(out, p.valid_from_unix_nanos);
     put_option_u64(out, p.valid_to_unix_nanos);
     put_option_relation_id(out, p.supersedes);
@@ -1825,6 +1839,21 @@ fn decode_relation_link(r: &mut Reader<'_>) -> Result<RelationLinkPayload, WalPa
     let relation_type_id = RelationTypeId::from(r.u32_le()?);
     let chain_root = RelationId::from_bytes(r.array16()?);
     let confidence = r.f32_le()?;
+    let polarity = match r.u8()? {
+        0 => Polarity::Affirmed,
+        1 => Polarity::Denied,
+        tag => return Err(WalPayloadError::BadRelationPolarity(tag)),
+    };
+    let modality = match r.u8()? {
+        0 => Modality::Actual,
+        1 => Modality::Habitual,
+        2 => Modality::Planned,
+        3 => Modality::Scheduled,
+        4 => Modality::Hypothetical,
+        5 => Modality::Permitted,
+        6 => Modality::Desired,
+        tag => return Err(WalPayloadError::BadRelationModality(tag)),
+    };
     let valid_from_unix_nanos = read_option_u64(r)?;
     let valid_to_unix_nanos = read_option_u64(r)?;
     let supersedes = read_option_relation_id(r)?;
@@ -1861,6 +1890,8 @@ fn decode_relation_link(r: &mut Reader<'_>) -> Result<RelationLinkPayload, WalPa
         relation_type_id,
         chain_root,
         confidence,
+        polarity,
+        modality,
         valid_from_unix_nanos,
         valid_to_unix_nanos,
         supersedes,
@@ -1980,7 +2011,7 @@ mod tests {
     fn all_variants() -> Vec<WalPayload> {
         vec![
             WalPayload::Encode(EncodePayload {
-                sealed_speaker: Vec::new(),
+                sealed_source_context: Vec::new(),
                 memory_id: mid(7),
                 request_id: rid(1),
                 space_id: aid(2),
@@ -2005,7 +2036,6 @@ mod tests {
                 request_hash: [0x11; 32],
                 response_payload: b"response-bytes".to_vec(),
                 deduplicate: true,
-                occurred_at_unix_nanos: None,
                 created_at_unix_nanos: 0,
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
@@ -2092,6 +2122,8 @@ mod tests {
             relation_type_id: RelationTypeId::from(42),
             chain_root: relid(0xB0),
             confidence: 0.9,
+            polarity: Polarity::Denied,
+            modality: Modality::Planned,
             valid_from_unix_nanos: Some(1_700_000_000_000_000_000),
             valid_to_unix_nanos: None,
             supersedes: Some(relid(0xAA)),
@@ -2291,7 +2323,7 @@ mod tests {
     fn empty_vector_round_trips() {
         // Encode with vector=[] is the "exclude vector" path.
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2308,7 +2340,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2325,7 +2356,7 @@ mod tests {
         // detect a same-id-different-params conflict.
         let hash: [u8; 32] = std::array::from_fn(|i| i as u8);
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2342,7 +2373,6 @@ mod tests {
             request_hash: hash,
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2361,7 +2391,7 @@ mod tests {
         // to a retried client.
         let body: Vec<u8> = (0..256u16).map(|i| (i & 0xFF) as u8).collect();
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2378,7 +2408,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: body.clone(),
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2394,7 +2423,7 @@ mod tests {
     #[test]
     fn truncated_encode_payload_is_rejected() {
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2411,7 +2440,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2599,7 +2627,7 @@ mod tests {
             })
             .collect();
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: rid(1),
             space_id: aid(1),
@@ -2616,7 +2644,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2632,7 +2659,7 @@ mod tests {
     #[test]
     fn sealed_text_bytes_are_not_interpreted_as_utf8() {
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: rid(0),
             space_id: aid(0),
@@ -2649,7 +2676,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2755,7 +2781,7 @@ mod tests {
             ),
         ) {
             let p = WalPayload::Encode(EncodePayload {
-                sealed_speaker: Vec::new(),
+                sealed_source_context: Vec::new(),
                 memory_id: mid(1),
                 request_id: rid(0),
                 space_id: aid(0),
@@ -2772,7 +2798,6 @@ mod tests {
                 request_hash: [0; 32],
                 response_payload: vec![],
                 deduplicate: false,
-                occurred_at_unix_nanos: None,
                 created_at_unix_nanos: 0,
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
@@ -2803,6 +2828,8 @@ mod tests {
                 relation_type_id: RelationTypeId::from(relation_type_id),
                 chain_root: relid(0x02),
                 confidence,
+                polarity: Polarity::Affirmed,
+                modality: Modality::Habitual,
                 valid_from_unix_nanos: valid_from,
                 valid_to_unix_nanos: valid_to,
                 supersedes: None,
@@ -3045,7 +3072,7 @@ mod tests {
     /// any bytes serve — what matters is that they survive the round trip.
     fn encode_payload_fixture() -> EncodePayload {
         EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: MemoryId::pack(1, 1, 1),
             request_id: RequestId::from([1u8; 16]),
             space_id: SpaceId::from([2u8; 16]),
@@ -3062,7 +3089,6 @@ mod tests {
             request_hash: [0u8; 32],
             response_payload: Vec::new(),
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 0,
             subject: None,
             tier: 1,
@@ -3199,9 +3225,8 @@ mod tests {
         let (identity, mut body) = space_encode_fixture();
         body.deduplicate = true;
         body.content_hash = Some([0xAB; 32]);
-        body.sealed_speaker = vec![0xAA; 64];
+        body.sealed_source_context = vec![0xAA; 64];
         body.subject = Some([0xCD; 16]);
-        body.occurred_at_unix_nanos = Some(42);
         body.created_at_unix_nanos = 43;
         body.response_payload = vec![0x12, 0x34];
         body.edges = [
@@ -3444,7 +3469,7 @@ mod tests {
         let sealed_text = (0..200u16).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
         let sealed_vector = (0..4112u16).map(|i| (i % 253) as u8).collect::<Vec<u8>>();
         let p = WalPayload::Encode(EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: vec![0xAB; 72],
             memory_id: MemoryId::pack(3, 9, 2),
             request_id: RequestId::from([7u8; 16]),
             space_id: SpaceId::from([8u8; 16]),
@@ -3461,7 +3486,6 @@ mod tests {
             request_hash: [1u8; 32],
             response_payload: Vec::new(),
             deduplicate: true,
-            occurred_at_unix_nanos: Some(42),
             created_at_unix_nanos: 1_700_000_000_123_456_789,
             subject: Some([5u8; 16]),
             tier: 2,
@@ -3477,6 +3501,7 @@ mod tests {
             "the seal is carried verbatim"
         );
         assert_eq!(back.sealed_vector, sealed_vector);
+        assert_eq!(back.sealed_source_context, vec![0xAB; 72]);
         assert_eq!(back.text_len, 137);
         assert_eq!(back.vector_dims, 1024);
         assert_eq!(back.content_hash, Some([9u8; 32]));

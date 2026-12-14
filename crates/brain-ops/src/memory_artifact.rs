@@ -36,7 +36,12 @@
 //! writes the row outright, because it runs under a freshly reserved memory id
 //! where no bundle can exist yet (see [`put_sync_artifact`]).
 
+use brain_core::nodes::assertion_derivation::{
+    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+};
+use brain_core::nodes::source_context::SourceContext;
 use brain_core::nodes::statement::EvidenceSpan;
+use brain_core::time::{EventTime, SourceTime};
 use brain_core::MemoryId;
 use brain_metadata::tables::lexical_postings::{
     lexical_key, LexicalPostingsError, PostingsReader, LEXICAL_FORWARD_TABLE,
@@ -48,32 +53,33 @@ use brain_metadata::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_META
 use brain_metadata::tables::statement::{
     STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
 };
-use brain_metadata::EventTimeSource;
 use brain_metadata::{
     DerivedDocumentPath, DerivedSearchDocument, EventLookup, EventPosting, EventPostingStart,
-    EventProjection, ExtractionReceipt, MetadataDb, RowScope, SubjectDataKeys, TextReader,
+    EventProjection, MetadataDb, RowScope, SpaceAssertionTable, SubjectDataKeys, TextReader,
 };
 use brain_planner::executor::{TraceBudget, TraceLimits};
 use brain_protocol::envelope::response::{
     EncodeGraphEdge, EncodeGraphNode, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord,
 };
-use brain_protocol::ops::memory::{
-    trace_encoded_len, ExtractionAttemptStatus, ExtractionReceiptView, InspectNeighbour,
-    InspectNeighbourDirection, InspectOccurrence, InspectOccurrenceKind, InspectPostingKey,
-    InspectPostingMembership, InspectProjection, InspectReaderIndex, InspectReaderParity,
-    InspectReaderState, InspectRelationshipDocument, InspectSieve, InspectSieveReason,
-    MemoryInspectDiagnostics, TraceCitation, TraceOccurrenceId, TracePostingField,
-    TraceReadBackend, TraceSection, TraceSpan, TraceTimeBounds, TRACE_MAX_LABEL_BYTES,
-    TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
+use brain_protocol::ops::assertion_read::{
+    AssertionInspectRow, AssertionInspectView, PromotedEventTime, ASSERTION_INSPECT_MAX_ROWS,
+    DERIVATION_RECEIPT_MAX_ROWS,
 };
+use brain_protocol::ops::memory::{
+    trace_encoded_len, InspectNeighbour, InspectNeighbourDirection, InspectOccurrence,
+    InspectOccurrenceKind, InspectPostingKey, InspectPostingMembership, InspectProjection,
+    InspectReaderIndex, InspectReaderParity, InspectReaderState, InspectRelationshipDocument,
+    InspectSieve, InspectSieveReason, MemoryInspectDiagnostics, TraceCitation, TraceOccurrenceId,
+    TracePostingField, TraceReadBackend, TraceSection, TraceSpan, TraceTimeBounds,
+    TRACE_MAX_LABEL_BYTES, TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
+};
+use brain_storage::wal::payload::{AssertionSetCodecLimits, MAX_DERIVATION_RECORD_BYTES};
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable, WriteTransaction};
 
 use crate::apply::{RedbFault, StorageFault};
 use crate::error::OpError;
-
-pub type ReceiptProjection = fn(Option<&ExtractionReceipt>) -> Option<ExtractionReceiptView>;
 
 pub fn inspect_live_row(
     txn: &ReadTransaction,
@@ -117,6 +123,12 @@ pub struct InspectArtifactSource<'a> {
     text: &'a str,
 }
 
+pub struct InspectArtifactProjection {
+    pub source_context: Option<SourceContext>,
+    pub assertion_inspect: Option<AssertionInspectView>,
+    pub diagnostics: MemoryInspectDiagnostics,
+}
+
 impl<'a> InspectArtifactSource<'a> {
     pub fn new(
         txn: &'a ReadTransaction,
@@ -139,45 +151,107 @@ impl<'a> InspectArtifactSource<'a> {
     pub fn project(
         &self,
         artifact: &mut EncodeStageArtifact,
-        project_receipt: ReceiptProjection,
         lexical: Option<&dyn brain_index::LexicalRetriever>,
-    ) -> Result<MemoryInspectDiagnostics, OpError> {
+    ) -> Result<InspectArtifactProjection, OpError> {
         use InspectProjection::*;
         use InspectSieveReason::*;
 
-        let id = self.row.memory_id();
-        let receipt = brain_metadata::read_source_extraction_receipt(
-            self.txn,
-            self.identity,
-            self.scope,
-            id,
-            self.row.subject(),
-            self.keys,
-        )
-        .map_err(inspect_storage)?;
-        artifact.receipt = project_receipt(receipt.as_ref());
+        let source_context = self
+            .row
+            .open_source_context(Some(self.keys))
+            .map_err(inspect_storage)?;
+        let said_at = source_context
+            .as_ref()
+            .and_then(SourceContext::said_at)
+            .copied();
+        if let Some(record) = &mut artifact.record {
+            record.said_at = said_at;
+        }
 
-        let mut sample = InspectSample::new(artifact.receipt.as_ref());
-        match &artifact.receipt {
-            None => sample.omit(Receipt, Unavailable, 1),
-            Some(view) if view.status == ExtractionAttemptStatus::Pending => {
-                sample.omit(Receipt, Pending, 1);
-            }
-            Some(view) => {
-                if let Some(section) = view.candidates.as_ref().filter(|section| section.truncated)
-                {
-                    sample.omit(
-                        Receipt,
-                        RowLimit,
-                        section.observed - section.rows.len() as u64,
-                    );
+        let table = SpaceAssertionTable::new(
+            self.identity,
+            self.scope.namespace(),
+            self.keys,
+            AssertionSetCodecLimits {
+                max_assertions: MAX_DERIVATION_CANDIDATES,
+                max_receipt_rows: 2 * MAX_DETECTED_SPANS
+                    + 2 * MAX_DERIVATION_CANDIDATES
+                    + MAX_SLOT_DOWNGRADES,
+                max_bytes: MAX_DERIVATION_RECORD_BYTES,
+            },
+        );
+        let active = table
+            .read(
+                self.txn,
+                self.row.memory_id(),
+                self.row.subject(),
+                self.text,
+            )
+            .map_err(inspect_storage)?;
+        let assertion_projection = active
+            .as_ref()
+            .map(|(_, set)| {
+                let receipt =
+                    brain_metadata::project_derivation_receipt(set, DERIVATION_RECEIPT_MAX_ROWS)?;
+                let view = AssertionInspectView::new(
+                    Vec::new(),
+                    Some(receipt),
+                    set.assertions().len() as u32,
+                )?;
+                Ok::<_, brain_protocol::ops::assertion_read::AssertionReadError>((set, view))
+            })
+            .transpose()
+            .map_err(inspect_storage)?;
+
+        let failed = if assertion_projection.is_none() {
+            brain_metadata::read_failed_derivation_receipt(
+                self.txn,
+                self.identity,
+                self.scope,
+                self.row,
+                self.keys,
+                DERIVATION_RECEIPT_MAX_ROWS,
+            )
+            .map_err(inspect_storage)?
+            .map(|receipt| AssertionInspectView::new(Vec::new(), Some(receipt), 0))
+            .transpose()
+            .map_err(inspect_storage)?
+        } else {
+            None
+        };
+        let mut sample = InspectSample::new(
+            assertion_projection
+                .as_ref()
+                .map(|(_, view)| view)
+                .or(failed.as_ref()),
+        );
+        let assertion_inspect = if let Some((set, view)) = assertion_projection {
+            let mut section = TraceSection::default();
+            for row in set.rows().take(ASSERTION_INSPECT_MAX_ROWS) {
+                if !sample.budget.record(
+                    &mut section,
+                    1,
+                    AssertionInspectRow::from(row),
+                    trace_encoded_len,
+                ) {
+                    break;
                 }
             }
-        }
+            let total = view.total_assertions();
+            Some(
+                AssertionInspectView::new(section.rows, view.receipt, total)
+                    .map_err(inspect_storage)?,
+            )
+        } else {
+            if failed.is_none() {
+                sample.omit(Receipt, Unavailable, 1);
+            }
+            failed
+        };
 
         let mut occurrences = TraceSection::default();
         let mut relationships = TraceSection::default();
-        self.documents(&mut sample, &mut occurrences, &mut relationships)?;
+        self.documents(&mut sample, &mut occurrences, &mut relationships, said_at)?;
         let (mut posting_membership, indexed_terms, native_state) = self.postings(&mut sample)?;
         self.fact_memberships(&mut sample, &mut posting_membership)?;
         let neighbours = self.neighbours(&mut sample)?;
@@ -191,7 +265,7 @@ impl<'a> InspectArtifactSource<'a> {
             }]
         };
 
-        Ok(MemoryInspectDiagnostics {
+        let diagnostics = MemoryInspectDiagnostics {
             occurrences: (occurrences.observed != 0).then_some(occurrences),
             relationships: (relationships.observed != 0).then_some(relationships),
             posting_membership: Some(posting_membership),
@@ -202,6 +276,11 @@ impl<'a> InspectArtifactSource<'a> {
                 rows: sample.omissions,
                 truncated: false,
             }),
+        };
+        Ok(InspectArtifactProjection {
+            source_context,
+            assertion_inspect,
+            diagnostics,
         })
     }
 
@@ -210,6 +289,7 @@ impl<'a> InspectArtifactSource<'a> {
         sample: &mut InspectSample,
         occurrences: &mut TraceSection<InspectOccurrence>,
         relationships: &mut TraceSection<InspectRelationshipDocument>,
+        said_at: Option<SourceTime>,
     ) -> Result<(), OpError> {
         use InspectProjection::*;
         use InspectSieveReason::*;
@@ -278,10 +358,10 @@ impl<'a> InspectArtifactSource<'a> {
                     let row = match (seed, proof, span) {
                         (_, _, None) => Err(MissingCitation),
                         (Some(seed), Some(proof), Some(span)) => {
-                            self.occurrence(seed, Some(proof), span, sample)?
+                            self.occurrence(seed, Some(proof), span, said_at, sample)?
                         }
                         (Some(seed), None, Some(span)) if event.is_none() => {
-                            self.occurrence(seed, None, span, sample)?
+                            self.occurrence(seed, None, span, said_at, sample)?
                         }
                         (_, None, _) if !events.complete => Err(WorkLimit),
                         (_, None, _) if event.is_some() => Err(NotLive),
@@ -346,6 +426,8 @@ impl<'a> InspectArtifactSource<'a> {
             subject_id: subject.to_bytes(),
             predicate_id: row.relation_type_id,
             object_id: object.to_bytes(),
+            polarity: row.polarity(),
+            modality: row.modality(),
             event_time: (row.valid_from_unix_nanos.is_some() || row.valid_to_unix_nanos.is_some())
                 .then_some(TraceTimeBounds {
                     from_unix_nanos: row.valid_from_unix_nanos,
@@ -359,6 +441,7 @@ impl<'a> InspectArtifactSource<'a> {
         seed: &brain_metadata::OccurrenceSeed,
         proof: Option<&EventPosting>,
         citation: TraceCitation,
+        said_at: Option<SourceTime>,
         sample: &mut InspectSample,
     ) -> Result<Result<InspectOccurrence, InspectSieveReason>, OpError> {
         use brain_metadata::{OccurrenceKind, OccurrenceRole};
@@ -429,7 +512,6 @@ impl<'a> InspectArtifactSource<'a> {
         }
         let mut event_time = None;
         let mut predicate_id = None;
-        let mut said_at_unix_nanos = self.row.created_at_unix_nanos;
         if let Some(proof) = proof {
             let facts = brain_metadata::space_stats::statement_snapshot(self.txn)
                 .map_err(inspect_storage)?;
@@ -450,30 +532,8 @@ impl<'a> InspectArtifactSource<'a> {
             }) {
                 return Ok(Err(MissingCitation));
             }
-            said_at_unix_nanos = proof.said_at_unix_nanos().unwrap_or(said_at_unix_nanos);
             predicate_id = Some(proof.predicate().raw());
-            if let Some((interval, _, basis)) = proof.resolved_time().map_err(inspect_storage)? {
-                let supported = match basis {
-                    EventTimeSource::DeclaredTimestamp {
-                        source: basis_source,
-                    } => basis_source == source,
-                    EventTimeSource::SourceExpression {
-                        expression, anchor, ..
-                    } => {
-                        anchor == source
-                            && expression.memory() == source
-                            && expression.check(self.text).is_ok()
-                    }
-                };
-                if supported {
-                    event_time = Some(TraceTimeBounds {
-                        from_unix_nanos: Some(interval.start_unix_nanos()),
-                        until_unix_nanos: Some(interval.end_unix_nanos()),
-                    });
-                } else {
-                    sample.omit(InspectProjection::Occurrences, MissingCitation, 1);
-                }
-            }
+            event_time = self.occurrence_time(proof)?;
         }
         Ok(Ok(InspectOccurrence {
             citation,
@@ -491,10 +551,40 @@ impl<'a> InspectArtifactSource<'a> {
                 OccurrenceKind::Attribute => InspectOccurrenceKind::Attribute,
             },
             predicate_id,
-            said_at_unix_nanos,
+            said_at,
             event_time,
             mentions: (mentions.observed != 0).then_some(mentions),
         }))
+    }
+
+    fn occurrence_time(&self, proof: &EventPosting) -> Result<Option<PromotedEventTime>, OpError> {
+        let Some(time) = proof.assertion_time() else {
+            return Ok(None);
+        };
+        let Some(EventTime::Resolved {
+            interval,
+            precision,
+            approximate,
+            quote,
+            anchor,
+        }) = time.event_time().map_err(inspect_storage)?
+        else {
+            return Ok(None);
+        };
+        let id = time
+            .assertion_id(self.row.memory_id())
+            .map_err(inspect_storage)?;
+        PromotedEventTime::new(
+            id,
+            interval,
+            precision,
+            approximate,
+            quote,
+            anchor,
+            Some(self.text),
+        )
+        .map(Some)
+        .map_err(inspect_storage)
     }
 
     fn neighbours(
@@ -836,7 +926,7 @@ struct InspectSample {
 }
 
 impl InspectSample {
-    fn new(receipt: Option<&ExtractionReceiptView>) -> Self {
+    fn new(assertion_inspect: Option<&AssertionInspectView>) -> Self {
         let envelope = MemoryInspectDiagnostics {
             occurrences: Some(TraceBudget::section_envelope()),
             relationships: Some(TraceBudget::section_envelope()),
@@ -859,9 +949,11 @@ impl InspectSample {
             })
             + 1
             + TRACE_MAX_SECTION_ROWS * (TRACE_MAX_LABEL_BYTES + 3)
-            + receipt.map_or(0, trace_encoded_len);
+            + assertion_inspect.map_or(0, |view| {
+                trace_encoded_len(&"assertion_inspect") + trace_encoded_len(view)
+            });
         Self {
-            budget: TraceBudget::new(TraceLimits::default(), reserved, 6),
+            budget: TraceBudget::new(TraceLimits::default(), reserved, 7),
             omissions: Vec::new(),
         }
     }
@@ -1263,6 +1355,8 @@ pub fn merge_edge_links(
                 predicate: edge_kind.to_string(),
                 kind: edge_kind.to_string(),
                 confidence: *weight,
+                polarity: None,
+                modality: None,
                 // A derived similarity / adjacency edge records no event.
                 event_at_unix_nanos: None,
             })
@@ -1586,6 +1680,8 @@ fn enrichment_to_graph_counted(
             predicate: s.predicate.clone(),
             kind: "statement".to_string(),
             confidence: s.confidence,
+            polarity: None,
+            modality: None,
             event_at_unix_nanos: s.event_at_unix_nanos,
         });
     }
@@ -1603,6 +1699,8 @@ fn enrichment_to_graph_counted(
             predicate: r.predicate.clone(),
             kind: "relation".to_string(),
             confidence: 1.0,
+            polarity: Some(r.polarity),
+            modality: Some(r.modality),
             // A typed relation row carries no event time of its own.
             event_at_unix_nanos: None,
         });
@@ -1621,7 +1719,7 @@ pub fn sync_record(
     kind_byte: u8,
     salience: f32,
     created_at_unix_nanos: u64,
-    occurred_at_unix_nanos: u64,
+    said_at: Option<SourceTime>,
     vector_dim: u32,
     text_len: u32,
 ) -> EncodeStageRecord {
@@ -1632,7 +1730,7 @@ pub fn sync_record(
         kind: kind_byte,
         salience,
         created_at_unix_nanos,
-        occurred_at_unix_nanos,
+        said_at,
         vector_dim,
         text_len,
         lsn: 0,
@@ -1642,6 +1740,7 @@ pub fn sync_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::assertion::{Modality, Polarity};
     use brain_metadata::db::MetadataReopenCause;
     use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use brain_protocol::envelope::response::{
@@ -1745,7 +1844,7 @@ mod tests {
                 Some(&fixture_keys()),
                 &keying_for(&wtxn, id),
                 id,
-                sync_record(id, 1, 0.5, 100, 0, 1, 4),
+                sync_record(id, 1, 0.5, 100, None, 1, 4),
                 vec![],
             )
             .unwrap();
@@ -1815,7 +1914,7 @@ mod tests {
                 Some(&fixture_keys()),
                 &keying_for(&wtxn, id),
                 id,
-                sync_record(id, 1, 0.5, 100, 0, 1, 4),
+                sync_record(id, 1, 0.5, 100, None, 1, 4),
                 vec![],
             )
             .unwrap();
@@ -1837,7 +1936,7 @@ mod tests {
     fn sync_write_keeps_the_embedding_out_of_the_bundle() {
         let (_dir, db) = open_db();
         let id = [7u8; 16];
-        let record = sync_record(id, 1, 0.5, 100, 0, brain_embed::VECTOR_DIM as u32, 12);
+        let record = sync_record(id, 1, 0.5, 100, None, brain_embed::VECTOR_DIM as u32, 12);
         let keywords = analyze_memory_keywords("The Quick Brown Fox");
 
         let wtxn = db.write_txn().unwrap();
@@ -1870,7 +1969,7 @@ mod tests {
         // record an earlier producer wrote.
         let (_dir, db) = open_db();
         let id = [9u8; 16];
-        let record = sync_record(id, 0, 0.5, 1, 0, brain_embed::VECTOR_DIM as u32, 4);
+        let record = sync_record(id, 0, 0.5, 1, None, brain_embed::VECTOR_DIM as u32, 4);
 
         let wtxn = db.write_txn().unwrap();
         seed_sealed_row(&wtxn, id);
@@ -1904,7 +2003,7 @@ mod tests {
     fn delete_removes_the_bundle_without_a_vector_pointer() {
         let (_dir, db) = open_db();
         let id = [3u8; 16];
-        let record = sync_record(id, 0, 0.5, 1, 0, 1, 1);
+        let record = sync_record(id, 0, 0.5, 1, None, 1, 1);
 
         let wtxn = db.write_txn().unwrap();
         seed_sealed_row(&wtxn, id);
@@ -2084,6 +2183,8 @@ mod tests {
                     predicate: "brain:worksAt".to_string(),
                     kind: "statement".to_string(),
                     confidence: 0.8,
+                    polarity: None,
+                    modality: None,
                     event_at_unix_nanos: None,
                 }],
             ));
@@ -2139,6 +2240,8 @@ mod tests {
                     predicate: "brain:worksAt".to_string(),
                     kind: "statement".to_string(),
                     confidence: 0.8,
+                    polarity: None,
+                    modality: None,
                     event_at_unix_nanos: None,
                 }],
             ));
@@ -2430,11 +2533,15 @@ mod tests {
                     from_name: Some("space:da6ce18abcb75e7bacc022e44956b287".into()),
                     predicate: "brain:works_at".into(),
                     to_name: Some("Northwind".into()),
+                    polarity: Polarity::Affirmed,
+                    modality: Modality::Actual,
                 },
                 EnrichedRelation {
                     from_name: Some("Northwind".into()),
                     predicate: "brain:joined".into(),
                     to_name: Some("Nobody Mentioned".into()),
+                    polarity: Polarity::Affirmed,
+                    modality: Modality::Actual,
                 },
             ],
         };
@@ -2470,6 +2577,8 @@ mod tests {
                 from_name: Some("Priya".into()),
                 predicate: "brain:works_at".into(),
                 to_name: Some("Northwind".into()),
+                polarity: Polarity::Denied,
+                modality: Modality::Actual,
             }],
         };
         let (graph, unresolved) = enrichment_to_graph_counted(Some(enr));
@@ -2477,6 +2586,8 @@ mod tests {
         assert_eq!(graph.edges.len(), 1);
         assert_eq!(graph.edges[0].source, priya_id());
         assert_eq!(graph.edges[0].target, [4u8; 16]);
+        assert_eq!(graph.edges[0].polarity, Some(Polarity::Denied));
+        assert_eq!(graph.edges[0].modality, Some(Modality::Actual));
     }
 
     #[test]
@@ -2521,6 +2632,8 @@ mod tests {
             predicate: p.to_string(),
             kind: "relation".to_string(),
             confidence: 1.0,
+            polarity: Some(Polarity::Affirmed),
+            modality: Some(Modality::Actual),
             event_at_unix_nanos: None,
         };
 
@@ -2586,6 +2699,8 @@ mod tests {
                         predicate: "brain:works_at".into(),
                         kind: "relation".into(),
                         confidence: 1.0,
+                        polarity: Some(Polarity::Affirmed),
+                        modality: Some(Modality::Actual),
                         event_at_unix_nanos: None,
                     }],
                 }),
@@ -2653,6 +2768,8 @@ mod tests {
             predicate: "brain:prefers".to_string(),
             kind: kind.to_string(),
             confidence: 1.0,
+            polarity: (kind == "relation").then_some(Polarity::Affirmed),
+            modality: (kind == "relation").then_some(Modality::Actual),
             event_at_unix_nanos: None,
         }
     }
@@ -2693,7 +2810,7 @@ mod tests {
             Some(&fixture_keys()),
             &keying_for(&wtxn, id),
             id,
-            sync_record(id, 1, 0.5, 100, 0, 1, 4),
+            sync_record(id, 1, 0.5, 100, None, 1, 4),
             vec![],
         )
         .unwrap();

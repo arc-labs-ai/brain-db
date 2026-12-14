@@ -373,7 +373,7 @@ fn encode_payload(subject: Option<[u8; 16]>, tier: TrustTier) -> EncodePayload {
     )
     .expect("the fixture key source mints a subject's key at its first seal");
     EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: mid(50),
         request_id: brain_core::RequestId(uuid::Uuid::from_bytes([0x7A; 16])),
         space_id: record_space(),
@@ -394,7 +394,6 @@ fn encode_payload(subject: Option<[u8; 16]>, tier: TrustTier) -> EncodePayload {
         // in the record precisely because replay can no longer compute one:
         // the text in the record is sealed.
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: T0,
         subject,
         tier: tier as u8,
@@ -419,6 +418,7 @@ fn the_subject_and_the_tier_round_trip_through_the_wal_record() {
             WalPayload::Encode(got) => {
                 assert_eq!(got.subject, subject, "subject did not survive the record");
                 assert_eq!(got.tier, tier as u8, "tier did not survive the record");
+                assert!(got.sealed_source_context.is_empty());
             }
             other => panic!("decoded to the wrong variant: {other:?}"),
         }
@@ -437,11 +437,16 @@ fn the_subject_and_the_tier_round_trip_through_the_wal_record() {
 fn a_wal_record_missing_the_subject_and_tier_is_refused_rather_than_defaulted() {
     let full =
         WalPayload::Encode(encode_payload(Some([0xA1; 16]), TrustTier::Reported)).encode_to_bytes();
-    // The pinned tail is three fields now, in this order: 1 option tag + 16
-    // bytes of subject, 1 tier byte, 1 content-hash option tag — 19 bytes for
-    // a record carrying no content hash. A record written without all three
-    // is exactly this prefix.
-    let truncated = &full[..full.len() - 19];
+    // The subject tag and bytes, tier, and content-hash tag precede the
+    // zero-length source context. Each field must be present for replay.
+    const EMPTY_SOURCE_CONTEXT_BYTES: usize = size_of::<u32>();
+    const NO_CONTENT_HASH_BYTES: usize = 1;
+    const TIER_BYTES: usize = 1;
+    const PRESENT_SUBJECT_BYTES: usize = 1 + size_of::<[u8; 16]>();
+    let content_hash = full.len() - EMPTY_SOURCE_CONTEXT_BYTES - NO_CONTENT_HASH_BYTES;
+    let tier = content_hash - TIER_BYTES;
+    let subject = tier - PRESENT_SUBJECT_BYTES;
+    let truncated = &full[..subject];
     let err = WalPayload::decode(brain_storage::wal::kinds::WalRecordKind::Encode, truncated)
         .expect_err("a record without the subject and the tier must not decode");
     assert!(
@@ -449,15 +454,10 @@ fn a_wal_record_missing_the_subject_and_tier_is_refused_rather_than_defaulted() 
         "expected a short-read refusal, got {err:?}"
     );
 
-    // Two bytes short is still short: the tier is not optional either.
-    let no_tier = &full[..full.len() - 2];
+    let no_tier = &full[..tier];
     assert!(WalPayload::decode(brain_storage::wal::kinds::WalRecordKind::Encode, no_tier).is_err());
 
-    // And one byte short is short: the dedup preimage field is pinned on the
-    // same terms. **I3** carries it because replay cannot compute a BLAKE3
-    // from a sealed text, so a record that omits the field is one replay
-    // cannot reproduce — not one whose dedup is merely off.
-    let no_content_hash = &full[..full.len() - 1];
+    let no_content_hash = &full[..content_hash];
     assert!(WalPayload::decode(
         brain_storage::wal::kinds::WalRecordKind::Encode,
         no_content_hash

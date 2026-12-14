@@ -18,10 +18,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         &["server_timestamp_unix_nanos", "client_timestamp_unix_nanos"],
     ),
     ("EdgeRequest", &["target", "kind", "weight"]),
-    (
-        "EncodeRequest",
-        &["text", "session_id", "txn_id", "occurred_at_unix_nanos"],
-    ),
+    ("EncodeRequest", &["text", "session_id", "txn_id"]),
     (
         "EncodeVectorDirectRequest",
         &[
@@ -303,6 +300,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("SpaceDeleteRequest", &[]),
     ("SpaceListRequest", &["limit"]),
     ("SpaceStateRequest", &[]),
+    ("SpaceStatusRequest", &[]),
     (
         "StatementCreateRequest",
         &[

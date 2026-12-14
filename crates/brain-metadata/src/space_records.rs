@@ -1,12 +1,10 @@
 //! Space records construction on a blocking owner. Publication, key custody,
 //! and the lifecycle lease are supplied by the coordinator.
 
-use std::num::NonZeroUsize;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-
 use brain_core::{MemoryId, NamespaceId, SessionId, SpaceId, SubjectId};
 use brain_storage::recovery::MetadataSinkError;
+use brain_storage::wal::payload::{SchemaActivationRecordError, SchemaScanStart};
+use brain_storage::wal::Lsn;
 use brain_storage::{
     GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
     SpaceGenerationPaths, SpaceIdentity,
@@ -14,14 +12,20 @@ use brain_storage::{
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
+use std::num::NonZeroUsize;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
+use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, VocabularyError};
+use crate::space_schema::{ActiveSchemaError, ActiveSchemaSnapshot, SchemaSnapshotLimits};
 use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
 use crate::tables::lexical_postings::{
     ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
 };
+use crate::tables::memory::{memory_scope_upper, MemoryMetadata, MemoryScopeIndexError};
+use crate::tables::scope::RowScope;
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
-use crate::tables::{memory::MemoryMetadata, scope::RowScope};
 use crate::{
     GenerationKeySnapshot, PlacementState, SpaceCreateReceipt, SpacePlacement,
     SpaceRegistrationError,
@@ -115,6 +119,24 @@ pub enum SpaceRecordsError {
     Database(#[source] redb::DatabaseError),
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),
+    #[error("initial effective schema: {0}")]
+    InitialSchema(#[from] ActiveSchemaError),
+    #[error("exact-space schema generation differs from its effective declarations")]
+    SchemaGenerationMismatch,
+    #[error("exact-space declaration {0} has no stored ID")]
+    SchemaDeclarationMissing(String),
+    #[error(transparent)]
+    EntityType(#[from] crate::entity::types::EntityTypeOpError),
+    #[error(transparent)]
+    Predicate(#[from] crate::schema::predicate::PredicateOpError),
+    #[error(transparent)]
+    RelationType(#[from] crate::relation::types::RelationTypeOpError),
+    #[error(transparent)]
+    Vocabulary(#[from] VocabularyError),
+    #[error("schema rebuild memory index: {0}")]
+    SchemaMemoryIndex(#[from] MemoryScopeIndexError),
+    #[error("schema rebuild scan bound: {0}")]
+    SchemaScanStart(#[from] SchemaActivationRecordError),
 }
 
 /// The text analyzer lexical postings are built with: the port brain-metadata
@@ -165,6 +187,10 @@ impl<'a> LexicalIndexing<'a> {
 }
 
 impl MetadataDb {
+    /// Effective schema epoch and generation ID of the exact-space owner.
+    pub const SPACE_SCHEMA_GENERATION_TABLE: TableDefinition<'static, (), (u64, [u8; 32])> =
+        TableDefinition::new("__space_schema_generation");
+
     /// Borrow the already admitted recall snapshot and its exact row scope.
     #[must_use]
     pub fn generation_records(txn: &ReadTransaction, scope: RowScope) -> GenerationRecords<'_> {
@@ -183,6 +209,10 @@ impl MetadataDb {
         if identity != paths.identity() || snapshot.identity() != identity {
             return Err(SpaceRecordsError::WrongGeneration);
         }
+        let system = crate::system_schema::system_declarations()
+            .map_err(crate::system_schema::SystemSchemaError::from)
+            .map_err(MetadataDbError::from)?;
+        let schema = system.baseline().initial(identity)?;
         let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot);
         let expected = new_records.file_identity();
         let file = new_records.into_file(paths)?;
@@ -199,7 +229,7 @@ impl MetadataDb {
             .set_cache_size(cache_bytes.get())
             .create_with_backend(redb::backends::FileBackend::new(file))
             .map_err(engine_error)?;
-        initialize_space_schema(&db, &owner)?;
+        initialize_space_schema(&db, &owner, &schema)?;
         Ok(Self::from_opened(db, paths.staged_records(), 0))
     }
 }
@@ -211,6 +241,106 @@ pub struct GenerationRecords<'a> {
 }
 
 impl<'a> GenerationRecords<'a> {
+    /// Resolve only declarations in the owner's checked effective snapshot.
+    pub fn assertion_vocabulary(
+        &self,
+        identity: SpaceIdentity,
+    ) -> Result<ActiveVocabulary, SpaceRecordsError> {
+        use std::collections::BTreeMap;
+
+        use crate::tables::scope::{DeclScope, TypeScope};
+        use brain_protocol::schema::SchemaItem;
+
+        if identity.space() != self.scope.space() {
+            return Err(SpaceRecordsError::WrongGeneration);
+        }
+        let system = crate::system_schema::system_declarations()
+            .map_err(crate::system_schema::SystemSchemaError::from)
+            .map_err(MetadataDbError::from)?;
+        let snapshot = system.baseline().initial(identity)?;
+        let generations = self
+            .txn
+            .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+            .map_err(MetadataDbError::from)?;
+        let generation = generations.get(()).map_err(MetadataDbError::from)?;
+        if generation.map(|row| row.value())
+            != Some((
+                snapshot.effective_epoch(),
+                *snapshot.generation_id().as_bytes(),
+            ))
+        {
+            return Err(SpaceRecordsError::SchemaGenerationMismatch);
+        }
+        let mut entities = BTreeMap::new();
+        let mut predicates = BTreeMap::new();
+        let mut relations = BTreeMap::new();
+        for declaration in snapshot.declarations() {
+            match declaration {
+                SchemaItem::EntityType(entity) => {
+                    let (_, local) = entity.name.split_once(':').ok_or_else(|| {
+                        SpaceRecordsError::SchemaDeclarationMissing(entity.name.clone())
+                    })?;
+                    let id = crate::entity::types::entity_type_lookup_rtxn(
+                        self.txn,
+                        TypeScope::base(NamespaceId::SYSTEM.raw()),
+                        local,
+                    )?
+                    .ok_or_else(|| {
+                        SpaceRecordsError::SchemaDeclarationMissing(entity.name.clone())
+                    })?
+                    .id();
+                    entities.insert(entity.name.clone(), id);
+                }
+                SchemaItem::Predicate(predicate) => {
+                    let (owner, local) = predicate.name.split_once(':').ok_or_else(|| {
+                        SpaceRecordsError::SchemaDeclarationMissing(predicate.name.clone())
+                    })?;
+                    let id = crate::schema::predicate::predicate_lookup_by_qname(
+                        self.txn,
+                        DeclScope::base(owner),
+                        local,
+                    )?
+                    .ok_or_else(|| {
+                        SpaceRecordsError::SchemaDeclarationMissing(predicate.name.clone())
+                    })?
+                    .id;
+                    predicates.insert(predicate.name.clone(), id);
+                }
+                SchemaItem::RelationType(relation) => {
+                    let (owner, local) = relation.name.split_once(':').ok_or_else(|| {
+                        SpaceRecordsError::SchemaDeclarationMissing(relation.name.clone())
+                    })?;
+                    let id = crate::relation::types::relation_type_lookup_by_qname(
+                        self.txn,
+                        DeclScope::base(owner),
+                        local,
+                    )?
+                    .ok_or_else(|| {
+                        SpaceRecordsError::SchemaDeclarationMissing(relation.name.clone())
+                    })?
+                    .id;
+                    relations.insert(relation.name.clone(), id);
+                }
+                _ => {}
+            }
+        }
+        Ok(ActiveVocabulary::from_snapshot(
+            &snapshot,
+            &DeclaredSchemaIds::new(entities, predicates, relations),
+            SchemaSnapshotLimits::EMBEDDED.view,
+        )?)
+    }
+
+    /// Bound the rebuild population by the scoped index and the owner's accepted frontier.
+    pub fn schema_scan_start(
+        &self,
+        accepted_frontier: Lsn,
+    ) -> Result<Option<SchemaScanStart>, SpaceRecordsError> {
+        Ok(memory_scope_upper(self.txn, self.scope)?
+            .map(|upper| SchemaScanStart::new(upper, accepted_frontier))
+            .transpose()?)
+    }
+
     /// The mention and source gates use the caller's authorization and overlay.
     #[must_use]
     pub fn recall_inventory(
@@ -479,6 +609,7 @@ const SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS: u64 = 0;
 fn initialize_space_schema(
     db: &Database,
     owner: &SpaceRecordsOwnerRecord,
+    schema: &ActiveSchemaSnapshot,
 ) -> Result<(), SpaceRecordsError> {
     let txn = db.begin_write().map_err(MetadataDbError::from)?;
     txn.open_table(OWNER_TABLE)
@@ -487,6 +618,13 @@ fn initialize_space_schema(
         .map_err(MetadataDbError::from)?;
     crate::tables::materialize_all_tables(&txn).map_err(MetadataDbError::from)?;
     crate::system_schema::seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS)
+        .map_err(MetadataDbError::from)?;
+    txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+        .map_err(MetadataDbError::from)?
+        .insert(
+            (),
+            (schema.effective_epoch(), *schema.generation_id().as_bytes()),
+        )
         .map_err(MetadataDbError::from)?;
     txn.commit().map_err(MetadataDbError::from)?;
     Ok(())
@@ -675,6 +813,8 @@ mod space_encode_commit {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
+    use brain_core::nodes::source_context::SourceContext;
+    use brain_core::time::{SourceTime, TimePrecision};
     use brain_core::{
         EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, MemoryKind, NodeRef, RequestId, SessionId,
         SpaceId, TxnId, VECTOR_DIM,
@@ -689,7 +829,7 @@ mod space_encode_commit {
     use brain_storage::NamespaceCatalog;
 
     use super::*;
-    use crate::recovery::memory::seal_encode_payloads;
+    use crate::recovery::memory::{seal_encode_payloads, seal_encode_source_context};
     use crate::tables::entity_mention::InMemoryEntityKeys;
     use crate::tables::memory::MEMORIES_TABLE;
     use crate::{
@@ -835,17 +975,32 @@ mod space_encode_commit {
         fn body_at(&self, slot: u64, request_byte: u8, text: &str) -> EncodePayload {
             let space = self.pin.identity().space();
             let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
-            let sealed = seal_encode_payloads(
-                self.db.subject_keys(),
-                RowScope::new(NAMESPACE, space),
-                id,
+            let scope = RowScope::new(NAMESPACE, space);
+            let keys = self.db.subject_keys();
+            let sealed =
+                seal_encode_payloads(keys, scope, id, None, text, &[0.25; VECTOR_DIM]).unwrap();
+            let source = SourceContext::new(
+                Some(SourceTime::Instant {
+                    nanos: 193,
+                    precision: TimePrecision::Nanos,
+                    zone: None,
+                }),
                 None,
-                text,
-                &[0.25; VECTOR_DIM],
+                None,
+                None,
+                None,
+                Vec::new(),
             )
             .unwrap();
             EncodePayload {
-                sealed_speaker: Vec::new(),
+                sealed_source_context: seal_encode_source_context(
+                    keys,
+                    scope,
+                    id,
+                    None,
+                    Some(&source),
+                )
+                .unwrap(),
                 memory_id: id,
                 request_id: RequestId::from([request_byte; 16]),
                 space_id: space,
@@ -863,7 +1018,6 @@ mod space_encode_commit {
                 response_payload: Vec::new(),
                 deduplicate: false,
                 content_hash: None,
-                occurred_at_unix_nanos: Some(193),
                 created_at_unix_nanos: CREATED + slot,
                 subject: None,
                 tier: 2,

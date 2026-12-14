@@ -3,12 +3,13 @@
 mod events;
 
 pub use events::{
-    corroborated_event, event_postings, event_time_postings, forget_event_fact,
-    forget_event_source, publish_event, restore_event_source, withdraw_event_source, EventLookup,
-    EventPosting, EventPostingCursor, EventPostingPage, EventPostingStart, EventProjection,
-    EventTimeSource, EventWitness,
+    event_postings, event_time_postings, forget_event_fact, forget_event_source, publish_event,
+    restore_event_source, withdraw_event_source, EventLookup, EventPosting, EventPostingCursor,
+    EventPostingPage, EventPostingStart, EventPostingTime, EventProjection, EventTimeSource,
+    EventWitness,
 };
 
+use brain_core::nodes::assertion::{Assertion, SlotRole, SlotValue};
 use brain_core::{EntityId, MemoryId};
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -107,7 +108,6 @@ pub struct OccurrenceAssertion {
     modality: OccurrenceModality,
     polarity: OccurrencePolarity,
     reporter: Option<SourceSpan>,
-    speaker: Option<String>,
     evidence: SourceSpan,
     roles: Vec<(OccurrenceRole, SourceSpan)>,
     time: Option<OccurrenceTime>,
@@ -183,7 +183,6 @@ impl OccurrenceAssertion {
             predicate: candidate.predicate,
             modality: candidate.modality,
             polarity: candidate.polarity,
-            speaker: None,
             reporter: candidate
                 .reporter
                 .map(|quote| SourceSpan::locate(turn, &quote))
@@ -240,22 +239,6 @@ impl OccurrenceAssertion {
         self.plan_status
     }
 
-    pub fn with_speaker(mut self, speaker: Option<&str>) -> Self {
-        self.speaker = speaker.map(str::to_owned);
-        self
-    }
-
-    pub fn reporter_name<'a>(&'a self, turn: &'a str) -> Option<&'a str> {
-        self.speaker
-            .as_deref()
-            .or_else(|| self.reporter?.text(turn))
-    }
-
-    pub fn role_name<'a>(&'a self, turn: &'a str, span: SourceSpan) -> Option<&'a str> {
-        span.text(turn)
-            .map(|quote| crate::space_derivation::bind_turn_speaker(quote, self.speaker.as_deref()))
-    }
-
     pub fn reporter(&self) -> Option<SourceSpan> {
         self.reporter
     }
@@ -304,58 +287,34 @@ pub struct OccurrenceCitation {
     pub quote: String,
 }
 
-impl OccurrenceCitation {
-    pub fn resolve(&self, turn: &str) -> Result<ResolvedOccurrenceCitation, CandidateRefusal> {
-        Ok(ResolvedOccurrenceCitation {
-            kind: self.kind,
-            source: self.source,
-            span: SourceSpan::locate(turn, &self.quote)?,
-        })
-    }
+/// Witnesses inherit the assertion's ordered roles, typed provenance and citations.
+#[derive(Clone, Copy, Debug)]
+pub struct OccurrenceProjection<'a> {
+    assertion: &'a Assertion,
 }
 
-#[derive(Clone, Copy)]
-pub struct ResolvedOccurrenceCitation {
-    kind: OccurrenceLinkKind,
-    source: [u8; 16],
-    span: SourceSpan,
-}
-
-/// A validated assertion and the entity ordinals supported by its cited roles.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OccurrenceProjection {
-    assertion: OccurrenceAssertion,
-    bindings: Vec<(OccurrenceRole, u16, SourceSpan)>,
-}
-
-impl OccurrenceProjection {
-    pub fn new(
-        assertion: OccurrenceAssertion,
-        turn: &str,
-        mut resolve: impl FnMut(&str) -> Option<u16>,
-    ) -> Self {
-        let bindings = assertion
-            .roles
-            .iter()
-            .filter_map(|(role, span)| {
-                assertion
-                    .role_name(turn, *span)
-                    .and_then(&mut resolve)
-                    .map(|ordinal| (*role, ordinal, *span))
-            })
-            .collect();
-        Self {
-            assertion,
-            bindings,
-        }
+impl<'a> OccurrenceProjection<'a> {
+    pub const fn new(assertion: &'a Assertion) -> Self {
+        Self { assertion }
     }
 
-    pub fn assertion(&self) -> &OccurrenceAssertion {
-        &self.assertion
+    pub const fn assertion(&self) -> &'a Assertion {
+        self.assertion
     }
 
-    pub fn bindings(&self) -> &[(OccurrenceRole, u16, SourceSpan)] {
-        &self.bindings
+    /// The reporter is separate from the schema-declared roles.
+    pub fn witnesses(&self) -> impl Iterator<Item = (Option<SlotRole>, &'a SlotValue)> {
+        self.assertion
+            .reporter()
+            .map(|reporter| (None, reporter))
+            .into_iter()
+            .chain(
+                self.assertion
+                    .slots()
+                    .values()
+                    .iter()
+                    .map(|(role, value)| (Some(*role), value)),
+            )
     }
 }
 
@@ -415,42 +374,6 @@ struct AssertionHeader {
     roles: Vec<ResolvedOccurrenceRole>,
 }
 
-impl AssertionHeader {
-    fn compatible(&self, candidate: &Self, citation: ResolvedOccurrenceCitation) -> bool {
-        let matching_role = self.roles.iter().any(|prior| {
-            candidate
-                .roles
-                .iter()
-                .any(|role| prior.role == role.role && prior.entity == role.entity)
-        });
-        if !matching_role
-            || self.predicate != candidate.predicate
-            || self.kind != candidate.kind
-            || !self.evidence.overlaps(citation.span)
-        {
-            return false;
-        }
-        match citation.kind {
-            OccurrenceLinkKind::SameOccurrence => {
-                self.kind == OccurrenceKind::Occurrence
-                    && self.polarity == OccurrencePolarity::Affirmed
-                    && candidate.polarity == OccurrencePolarity::Affirmed
-                    && self
-                        .end
-                        .zip(candidate.start)
-                        .is_none_or(|(end, start)| end >= start)
-                    && candidate
-                        .end
-                        .zip(self.start)
-                        .is_none_or(|(end, start)| end >= start)
-            }
-            OccurrenceLinkKind::Revises => {
-                self.kind != OccurrenceKind::Occurrence && self.valid_from < candidate.valid_from
-            }
-        }
-    }
-}
-
 type StorageResult<T> = Result<T, crate::SpaceDerivationError>;
 
 fn corruption() -> crate::SpaceDerivationError {
@@ -463,99 +386,6 @@ fn header(bytes: &[u8]) -> StorageResult<AssertionHeader> {
 
 fn key_range(source: [u8; 16]) -> std::ops::RangeInclusive<SourceKey> {
     (source, 0)..=(source, u16::MAX)
-}
-
-fn find_link(
-    txn: &StatementWriteTransaction,
-    citation: ResolvedOccurrenceCitation,
-    candidate: &AssertionHeader,
-) -> StorageResult<Option<(SourceKey, u64)>> {
-    let headers = txn.open_table(HEADERS)?;
-    let links = txn.open_table(LINKS)?;
-    let mut target = None;
-    for entry in headers.range(key_range(citation.source))? {
-        let (key, bytes) = entry?;
-        let prior = header(bytes.value())?;
-        if prior.compatible(candidate, citation) {
-            if target.is_some()
-                || (citation.kind == OccurrenceLinkKind::SameOccurrence
-                    && links.get(key.value())?.is_some())
-            {
-                return Ok(None);
-            }
-            target = Some((key.value(), prior.valid_from));
-        }
-    }
-    Ok(target)
-}
-
-pub fn publish(
-    txn: &StatementWriteTransaction,
-    source: MemoryId,
-    assertion: &OccurrenceAssertion,
-    sealed: &[u8],
-    observed_at: u64,
-    roles: impl IntoIterator<Item = ResolvedOccurrenceRole>,
-    citation: Option<ResolvedOccurrenceCitation>,
-) -> StorageResult<()> {
-    let source = (source.to_be_bytes(), assertion.local_id());
-    let start = assertion.time().and_then(|time| time.start_unix_nanos);
-    let end = assertion.time().and_then(|time| match time.kind {
-        TemporalKind::Point => time.start_unix_nanos,
-        _ => time.end_unix_nanos,
-    });
-    let candidate = AssertionHeader {
-        predicate: assertion.predicate().to_owned(),
-        kind: assertion.kind,
-        polarity: assertion.polarity,
-        evidence: assertion.evidence(),
-        valid_from: start.unwrap_or(observed_at),
-        start,
-        end,
-        roles: roles.into_iter().collect(),
-    };
-
-    let mut identity = source;
-    let mut validity = candidate.valid_from;
-    if let Some(citation) = citation {
-        if let Some((target, target_validity)) = find_link(txn, citation, &candidate)? {
-            let kind = citation.kind as u8;
-            txn.open_table(LINKS)?.insert(source, (target, kind))?;
-            txn.open_table(INCOMING)?.insert((target, source), kind)?;
-            if citation.kind == OccurrenceLinkKind::SameOccurrence {
-                identity = target;
-                validity = target_validity;
-            } else {
-                if !has_revision(txn, target)? {
-                    let prior = load_header(txn, target)?;
-                    update_distinct(txn, target, target, &prior, false)?;
-                }
-                txn.open_table(REVISIONS)?
-                    .insert((target, candidate.valid_from, source), ())?;
-            }
-        }
-    }
-    let encoded = serde_json::to_vec(&candidate).map_err(|_| corruption())?;
-    txn.open_table(HEADERS)?
-        .insert(source, encoded.as_slice())?;
-    txn.open_table(ASSERTIONS)?.insert(source, sealed)?;
-    update_distinct(txn, source, identity, &candidate, true)?;
-    if !assertion.is_asserted_occurrence() {
-        return Ok(());
-    }
-
-    let mut reverse = txn.open_table(SOURCE_POSTINGS)?;
-    for role in &candidate.roles {
-        let dimension = (
-            role.entity.to_bytes(),
-            role.role as u8,
-            candidate.predicate.as_str(),
-        );
-        if reverse.insert((source, dimension, validity), ())?.is_none() {
-            add_member(txn, (dimension, validity, identity), source)?;
-        }
-    }
-    Ok(())
 }
 
 fn load_header(
@@ -732,45 +562,6 @@ fn detach(
             .insert((source, dimension, next), ())?;
     }
     Ok(())
-}
-
-/// Return the prior source span of a uniquely linked occurrence.
-pub fn linked_occurrence_citation(
-    txn: &redb::WriteTransaction,
-    source: MemoryId,
-    span: SourceSpan,
-) -> StorageResult<Option<(MemoryId, SourceSpan)>> {
-    let headers = txn.open_table(HEADERS)?;
-    let links = txn.open_table(LINKS)?;
-    let mut found = None;
-    for entry in headers
-        .range(key_range(source.to_be_bytes()))?
-        .take(MAX_OCCURRENCE_RECORDS + 1)
-    {
-        let (key, raw) = entry?;
-        if header(raw.value())?.evidence != span {
-            continue;
-        }
-        let Some(link) = links.get(key.value())? else {
-            continue;
-        };
-        let (target, kind) = link.value();
-        if kind != OccurrenceLinkKind::SameOccurrence as u8 {
-            continue;
-        }
-        let Some(prior) = headers.get(target)? else {
-            continue;
-        };
-        let candidate = (
-            MemoryId::from_be_bytes(target.0),
-            header(prior.value())?.evidence,
-        );
-        if found.is_some_and(|prior| prior != candidate) {
-            return Ok(None);
-        }
-        found = Some(candidate);
-    }
-    Ok(found)
 }
 
 pub fn forget(txn: &StatementWriteTransaction, source: MemoryId, hard: bool) -> StorageResult<()> {

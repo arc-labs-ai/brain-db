@@ -263,7 +263,14 @@ pub fn relation_list_from(
     entity: EntityId,
     filter: &RelationListFilter,
 ) -> Result<Vec<Relation>, RelationOpError> {
-    list_directional(rtxn, scope, entity, filter, /* outgoing */ true)
+    list_directional(
+        rtxn,
+        scope,
+        entity,
+        filter,
+        /* outgoing */ true,
+        |_| true,
+    )
 }
 
 /// List relations where `entity` is the `to` endpoint.
@@ -273,7 +280,14 @@ pub fn relation_list_to(
     entity: EntityId,
     filter: &RelationListFilter,
 ) -> Result<Vec<Relation>, RelationOpError> {
-    list_directional(rtxn, scope, entity, filter, /* outgoing */ false)
+    list_directional(
+        rtxn,
+        scope,
+        entity,
+        filter,
+        /* outgoing */ false,
+        |_| true,
+    )
 }
 
 /// List the relations extracted within one session, narrowed by
@@ -336,12 +350,27 @@ pub fn relation_list_in_session(
     Ok(out)
 }
 
+pub fn relation_list_for_expansion(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    entity: EntityId,
+    filter: &RelationListFilter,
+    outgoing: bool,
+    type_filter: impl Fn(RelationTypeId) -> bool,
+) -> Result<Vec<Relation>, RelationOpError> {
+    list_directional(rtxn, scope, entity, filter, outgoing, |row| {
+        type_filter(RelationTypeId::from(row.relation_type_id))
+            && Relation::is_default_traversable(row.polarity(), row.modality())
+    })
+}
+
 fn list_directional(
     rtxn: &ReadTransaction,
     scope: RowScope,
     entity: EntityId,
     filter: &RelationListFilter,
     outgoing: bool,
+    include: impl Fn(&RelationMetadata) -> bool,
 ) -> Result<Vec<Relation>, RelationOpError> {
     let cap = if filter.limit == 0 {
         DEFAULT_LIST_LIMIT
@@ -350,23 +379,26 @@ fn list_directional(
     };
 
     let kind_filter = filter.relation_type.map(EdgeKindRef::Typed);
-    let rows = if outgoing {
-        edge::walk_outgoing(rtxn, NodeRef::Entity(entity), kind_filter)?
+    let anchor = NodeRef::Entity(entity);
+    let (lo, hi) = edge::range_bounds(anchor, kind_filter);
+    let table = if outgoing {
+        rtxn.open_table(EDGES_TABLE)?
     } else {
-        edge::walk_incoming(rtxn, NodeRef::Entity(entity), kind_filter)?
+        rtxn.open_table(EDGES_REVERSE_TABLE)?
     };
 
     let sidecar = rtxn.open_table(RELATION_METADATA_TABLE)?;
     let mut out = Vec::new();
-    for (kind, _other, disambiguator, _data) in rows {
-        // Only Typed edges represent typed relations; ignore
-        // substrate Builtin / Mentions edges that might also be
-        // anchored at this entity (none today, future-proof).
-        if !matches!(kind, EdgeKindRef::Typed(_)) {
+    for entry in table.range(lo.as_slice()..=hi.as_slice())? {
+        let (key, _) = entry?;
+        let key = edge::EdgeKey::decode(key.value())?;
+        if key.from != anchor || !matches!(key.kind, EdgeKindRef::Typed(_)) {
             continue;
         }
-        let id = RelationId::from(disambiguator);
-        let Some(meta) = sidecar.get(&disambiguator)?.map(|g| g.value()) else {
+        if kind_filter.is_some_and(|want| key.kind != want) {
+            continue;
+        }
+        let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
             continue;
         };
         // Unconditional scope wall. The shared EDGES_TABLE is not
@@ -384,7 +416,13 @@ fn list_directional(
                 continue;
             }
         }
-        out.push(relation_from_metadata(id, &meta));
+        if !include(&meta) {
+            continue;
+        }
+        out.push(relation_from_metadata(
+            RelationId::from(key.disambiguator),
+            &meta,
+        ));
         if out.len() >= cap {
             break;
         }
@@ -695,15 +733,8 @@ pub fn relation_create(
         to_insert.to_entity = b;
     }
 
-    // Content dedup: a transient LLM failure makes the extractor worker
-    // re-run the whole pipeline and re-apply the already-committed
-    // pattern-tier rows. Cardinality supersession only fires on the sides
-    // a `single`/`One*` cardinality constrains, so a `ManyToMany` (or the
-    // unconstrained side of a `*ToMany`) tuple has nothing to catch a
-    // byte-identical repeat and would leak a duplicate `(from, type, to)`
-    // edge. Skip the insert and return the existing id — a no-op. Distinct
-    // Many tuples (different `from`/`to`) never match here, so legitimate
-    // multi-values are preserved.
+    // An active relation with the same endpoints, type and qualifiers
+    // represents the same qualified fact.
     if let Some(existing) = find_identical_active_relation(wtxn, scope, &to_insert)? {
         // One row, several contributors: the fold is keyed on content
         // with no subject in it, so this subject joins the existing
@@ -858,6 +889,10 @@ fn supersede_relation(
     new_to_insert.superseded_by = None;
     new_to_insert.chain_root = RelationId::from(chain_root_bytes);
     new_to_insert.is_symmetric = old.is_symmetric();
+    if new_to_insert.is_symmetric {
+        (new_to_insert.from_entity, new_to_insert.to_entity) =
+            canonical_pair(new_to_insert.from_entity, new_to_insert.to_entity);
+    }
 
     old.superseded_by_bytes = Some(new_to_insert.id.to_bytes());
     if old.valid_to_unix_nanos.is_none() {
@@ -1075,8 +1110,8 @@ fn resolve_endpoint_direction(
 /// Cardinality probe.
 ///
 /// For each side covered by `cardinality`, walk every current Typed
-/// edge of `r.relation_type` anchored at that endpoint and collect
-/// the conflicting [`RelationId`]s. Caller resolves single-conflict
+/// edge with the same relation type and qualification anchored at that
+/// endpoint and collect its id. Caller resolves single-conflict
 /// → auto-supersede and multi-conflict → `CardinalityViolation`.
 fn find_cardinality_conflicts(
     wtxn: &WriteTransaction,
@@ -1094,9 +1129,8 @@ fn find_cardinality_conflicts(
             wtxn,
             scope,
             NodeRef::Entity(r.from_entity),
-            r.relation_type,
+            r,
             /* outgoing */ true,
-            r.id,
             &mut found,
         )?;
     }
@@ -1105,22 +1139,15 @@ fn find_cardinality_conflicts(
             wtxn,
             scope,
             NodeRef::Entity(r.to_entity),
-            r.relation_type,
+            r,
             /* outgoing */ false,
-            r.id,
             &mut found,
         )?;
     }
     Ok(found)
 }
 
-/// Find a byte-identical active relation for the exact `(from_entity,
-/// relation_type, to_entity)` tuple, regardless of cardinality.
-///
-/// Unlike [`find_cardinality_conflicts`], this matches on the full tuple
-/// (both endpoints), so it only ever fires on an exact repeat — never on a
-/// legitimately-distinct Many-cardinality edge that shares one endpoint.
-/// Used to make relation creation idempotent under extractor retries.
+/// A duplicate must match both endpoints, the relation type and both qualifiers.
 fn find_identical_active_relation(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -1160,29 +1187,31 @@ fn find_identical_active_relation(
         if meta.namespace_id != scope.namespace_id || meta.space_id_bytes != scope.space_id_bytes {
             continue;
         }
-        if meta.is_current() {
+        if meta.is_current() && has_same_qualification(&meta, r) {
             return Ok(Some(candidate));
         }
     }
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn has_same_qualification(row: &RelationMetadata, relation: &Relation) -> bool {
+    (row.polarity(), row.modality()) == (relation.polarity, relation.modality)
+}
+
 fn collect_typed_conflicts(
     wtxn: &WriteTransaction,
     scope: RowScope,
     anchor: NodeRef,
-    rel_type: RelationTypeId,
+    relation: &Relation,
     outgoing: bool,
-    new_id: RelationId,
     out: &mut Vec<RelationId>,
 ) -> Result<(), RelationOpError> {
-    let kind_filter = Some(EdgeKindRef::Typed(rel_type));
+    let kind = EdgeKindRef::Typed(relation.relation_type);
     // walk_outgoing / walk_incoming take a read transaction; reopen
     // the relevant table on the write txn and range-scan directly.
     let key_prefix = anchor.to_bytes().to_vec();
     let mut prefix_with_kind = key_prefix.clone();
-    EdgeKindRef::Typed(rel_type).encode_into(&mut prefix_with_kind);
+    kind.encode_into(&mut prefix_with_kind);
     let mut hi = prefix_with_kind.clone();
     hi.extend_from_slice(&[0xFF; 17 + 16]);
 
@@ -1198,11 +1227,11 @@ fn collect_typed_conflicts(
         if key.from != anchor {
             continue;
         }
-        if !matches!(key.kind, EdgeKindRef::Typed(rt) if rt == rel_type) {
+        if key.kind != kind {
             continue;
         }
         let candidate = RelationId::from(key.disambiguator);
-        if candidate == new_id {
+        if candidate == relation.id {
             continue;
         }
         let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
@@ -1215,13 +1244,11 @@ fn collect_typed_conflicts(
         if meta.namespace_id != scope.namespace_id || meta.space_id_bytes != scope.space_id_bytes {
             continue;
         }
-        if meta.is_current() && !out.contains(&candidate) {
+        if meta.is_current() && has_same_qualification(&meta, relation) && !out.contains(&candidate)
+        {
             out.push(candidate);
         }
     }
-    // Suppress kind_filter unused warning — it's documentation that
-    // we expect typed edges here.
-    let _ = kind_filter;
     Ok(())
 }
 
@@ -2342,7 +2369,11 @@ mod tests {
         );
 
         // Supplied backwards: (Organization, Person).
-        let r = fresh_rel(t, org, person, false);
+        let r = Relation {
+            polarity: brain_core::nodes::assertion::Polarity::Denied,
+            modality: brain_core::nodes::assertion::Modality::Permitted,
+            ..fresh_rel(t, org, person, false)
+        };
         let wtxn = db.write_txn().unwrap();
         let id = relation_create(
             &wtxn,
@@ -2360,22 +2391,17 @@ mod tests {
         let got = relation_get(&rtxn, id).unwrap().unwrap();
         assert_eq!(got.from_entity, person, "from is now the Person");
         assert_eq!(got.to_entity, org, "to is now the Organization");
+        assert_eq!((got.polarity, got.modality), (r.polarity, r.modality));
 
-        // …and the corrected relation is reachable from the corrected
-        // side of the unified edge table, not the supplied one.
-        let out = relation_list_from(
-            &rtxn,
-            test_scope(),
-            person,
-            &RelationListFilter {
-                relation_type: Some(t),
-                current_only: true,
-                limit: 0,
-            },
-        )
-        .unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].id, id);
+        let filter = RelationListFilter {
+            relation_type: Some(t),
+            current_only: true,
+            limit: 0,
+        };
+        let outgoing = relation_list_from(&rtxn, test_scope(), person, &filter).unwrap();
+        let incoming = relation_list_to(&rtxn, test_scope(), org, &filter).unwrap();
+        assert_eq!(outgoing.as_slice(), std::slice::from_ref(&got));
+        assert_eq!(incoming.as_slice(), std::slice::from_ref(&got));
     }
 
     #[test]

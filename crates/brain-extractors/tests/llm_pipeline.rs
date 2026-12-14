@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision, ZoneOffset};
 use brain_core::{ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId};
 use brain_extractors::LlmCacheContext;
 use brain_extractors::{
@@ -113,9 +115,8 @@ fn memory(text: &str) -> Memory {
     memory_in(text, fixed_space(), None)
 }
 
-fn memory_in(text: &str, space: SpaceId, occurred_at_unix_nanos: Option<u64>) -> Memory {
+fn memory_in(text: &str, space: SpaceId, said_at: Option<SourceTime>) -> Memory {
     Memory {
-        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space,
         session_id: SessionId(0),
@@ -124,7 +125,10 @@ fn memory_in(text: &str, space: SpaceId, occurred_at_unix_nanos: Option<u64>) ->
         text: Some(text.into()),
         created_at_unix_ms: 0,
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos,
+        source_context: said_at.map(|time| {
+            SourceContext::new(Some(time), None, None, None, None, Vec::new())
+                .expect("fixture source context")
+        }),
     }
 }
 
@@ -570,17 +574,10 @@ fn ctx_full<'a>(
     declared_entity_types: Option<&'a str>,
 ) -> ExtractionContext<'a> {
     ExtractionContext {
-        memory_namespaces: None,
         declared_entity_types,
-        candidate_predicates: None,
-        declared_kinds: None,
-        entity_type_labels: None,
-        llm_cache: None,
         schema_version,
         now_unix_nanos: 100,
-        registry: reg,
-        prior_tier_items: None,
-        extractor_context: None,
+        ..ctx(reg)
     }
 }
 
@@ -605,8 +602,16 @@ fn build_extractor_prompt(
     )
 }
 
-const ANCHOR_2020: u64 = 1_600_000_000_000_000_000;
-const ANCHOR_2023: u64 = 1_700_000_000_000_000_000;
+const ANCHOR_2020: SourceTime = SourceTime::Instant {
+    nanos: 1_600_000_000_000_000_000,
+    precision: TimePrecision::Nanos,
+    zone: Some(ZoneOffset::UTC),
+};
+const ANCHOR_2023: SourceTime = SourceTime::Instant {
+    nanos: 1_700_000_000_000_000_000,
+    precision: TimePrecision::Nanos,
+    zone: Some(ZoneOffset::UTC),
+};
 
 #[test]
 fn cache_key_is_stable_for_identical_context() {
@@ -621,9 +626,7 @@ fn cache_key_is_stable_for_identical_context() {
 
 #[test]
 fn cache_key_folds_anchor_date() {
-    // Same text, different occurred_at → different anchor date in the
-    // prompt → distinct key, so "next Friday" can't resolve to the
-    // first memory's date.
+    // Identical utterances with different said-at dates have distinct cache keys.
     let client = Arc::new(ScriptedClient::new("claude-haiku-4-5", vec![]));
     let ext = build_extractor_prompt(client, None, "Extract. Anchor: {ANCHOR_DATE}\n{TEXT}");
     let reg = ExtractorRegistry::new();

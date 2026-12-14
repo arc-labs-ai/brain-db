@@ -171,6 +171,7 @@ impl SubjectEraser for StoreSubjectEraser {
     {
         Box::pin(async move {
             let store = self.namespace(namespace)?;
+            // The space owner hard-forgets the subject's sources and their assertions together.
             let refused = match store
                 .shard
                 .erase_space_subject(store.id, SpaceId::from(space), subject, RequestId::new())
@@ -444,11 +445,10 @@ mod tests {
         let response = dispatch(
             shard,
             RequestBody::Encode(EncodeRequest {
-                speaker: None,
+                source_context: None,
                 text: format!("Memory in {name}"),
                 session_id: 1,
                 txn_id: None,
-                occurred_at_unix_nanos: None,
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: true,

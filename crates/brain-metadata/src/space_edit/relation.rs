@@ -2,7 +2,7 @@
 //!
 //! An edit names relations of its own `(namespace, space)`; a relation of
 //! another scope reads as absent. A replacement keeps the old relation's
-//! type and endpoints and carries no properties.
+//! type, ordered endpoints and qualifications and carries no properties.
 
 use std::collections::HashSet;
 
@@ -82,19 +82,23 @@ pub fn supersede(
     let fields = &new.fields;
     let interval = ValidityInterval::new(fields.valid_from_unix_nanos, fields.valid_to_unix_nanos)
         .map_err(|_| SpaceEditInvalid::Validity)?;
-    let mut relation = Relation::new_root(
-        fields.relation_id,
-        RelationTypeId::from(old.relation_type_id),
-        from,
-        to,
-        fields.confidence,
-        fields.evidence.clone(),
-        fields.extractor_id,
-        at_unix_nanos,
-        old.is_symmetric(),
-    )
-    .with_validity_and_properties(interval, Vec::new());
-    relation.asserted_by = subject;
+    let relation = Relation {
+        asserted_by: subject,
+        polarity: old.polarity(),
+        modality: old.modality(),
+        ..Relation::new_root(
+            fields.relation_id,
+            RelationTypeId::from(old.relation_type_id),
+            from,
+            to,
+            fields.confidence,
+            fields.evidence.clone(),
+            fields.extractor_id,
+            at_unix_nanos,
+            old.is_symmetric(),
+        )
+        .with_validity_and_properties(interval, Vec::new())
+    };
     let attribution = RelationAttribution::Sealed {
         subject,
         properties: None,

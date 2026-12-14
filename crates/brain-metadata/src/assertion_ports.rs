@@ -84,7 +84,6 @@ impl<'a> AdmissionInput<'a> {
 }
 
 /// A candidate refused during admission cannot supply time to another candidate.
-#[expect(dead_code)]
 pub fn prepare_candidate_times(
     input: &AdmissionInput<'_>,
     check_admission: impl FnMut(u32, &AssertionTime) -> Result<(), AdmissionReason>,
@@ -143,7 +142,6 @@ impl PreparedAssertionEffects {
     }
 }
 
-#[expect(dead_code)]
 pub fn prepare_effects(
     input: &AdmissionInput<'_>,
     encoded: Box<[u8]>,
@@ -161,7 +159,6 @@ pub fn prepare_effects(
     })
 }
 
-#[expect(dead_code)]
 pub fn prepare_set(
     rows: AssertionSetRows,
     effects: PreparedAssertionEffects,
@@ -230,6 +227,11 @@ pub enum OwnerRefusal {
     EffectsLimit,
     #[error("resolved projection effects belong to a different assertion set")]
     EffectsMismatch,
+    #[error("projection of admitted assertion {ordinal} was refused: {reason:?}")]
+    Projection {
+        ordinal: u32,
+        reason: AdmissionReason,
+    },
     #[error("the rebuild ticket belongs to a different assertion set")]
     TicketMismatch,
     #[error("assertion set publication failed: {0}")]

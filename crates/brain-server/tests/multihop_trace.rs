@@ -5,40 +5,47 @@ mod support_304;
 mod support_derived;
 mod support_exchange;
 mod support_harness;
-mod support_occurrence;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason,
+};
+use brain_core::nodes::source_context::{SourceContext, SourceIdentity};
 use brain_metadata::api_keys::bits;
 use brain_planner::executor::{RecallTraceSink, TraceLimits, TraceRow};
+use brain_protocol::ops::assertion_read::{
+    AdmitReceiptView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
+    DERIVATION_RECEIPT_MAX_ROWS,
+};
 use brain_protocol::{
     AuthCredentials, AuthMethod, AuthPayload, EdgeKindWire, EncodeRequest, EncodeResponse,
-    ErrorCodeWire, EvidenceRefWire, ExtractionAttemptStatus, ExtractionCandidateDisposition,
-    ExtractionDropReason, ExtractionReceiptView, ExtractionStage, Frame, HelloCapabilities,
-    HelloPayload, InspectPostingKey, InspectProjection, InspectSieveReason, LinkRequest,
-    MemoryInspectRequest, MemoryInspectResponse, MultihopRecallTrace, Opcode, RecallRequest,
-    RecallResponseFrame, RecallTraceAdmission, RecallTraceClause, RecallTraceClauseKind,
-    RecallTraceClauseOccurrence, RecallTraceCoverageDecision, RecallTraceCoverageRow,
-    RecallTraceDisposition, RecallTraceHydration, RecallTraceHydrationOutcome, RecallTraceIdentity,
-    RecallTraceLane, RecallTraceLaneBudget, RecallTraceOverlay, RecallTraceRefusal,
-    RecallTraceSlot, RecallTraceSlotResolution, RecallTraceStatementBucket, RecallTraceStop,
-    RecallTraceWork, RequestBody, RequestEnvelope, ResponseBody, ResponseEnvelope, SchemaScope,
-    SchemaUploadRequest, ServerRequestId, SpaceStatusRequest, StatementCreateRequest,
-    StatementKindWire, StatementObjectWire, StatementValueWire, TraceCitation, TraceEvidenceId,
-    TracePostingField, TraceSection, TraceSpan, TxnAbortRequest, TxnBeginRequest, WaitMode,
-    TRACE_MAX_ENCODED_BYTES, TRACE_MAX_LABEL_BYTES, TRACE_MAX_ROW_WITNESSES,
-    TRACE_MAX_SECTION_ROWS,
+    ErrorCodeWire, EvidenceRefWire, Frame, HelloCapabilities, HelloPayload, InspectPostingKey,
+    InspectProjection, InspectSieveReason, LinkRequest, MemoryInspectRequest,
+    MemoryInspectResponse, MultihopRecallTrace, Opcode, RecallRequest, RecallResponseFrame,
+    RecallTraceAdmission, RecallTraceClause, RecallTraceClauseKind, RecallTraceClauseOccurrence,
+    RecallTraceCoverageDecision, RecallTraceCoverageRow, RecallTraceDisposition,
+    RecallTraceHydration, RecallTraceHydrationOutcome, RecallTraceIdentity, RecallTraceLane,
+    RecallTraceLaneBudget, RecallTraceOverlay, RecallTraceRefusal, RecallTraceSlot,
+    RecallTraceSlotResolution, RecallTraceStatementBucket, RecallTraceStop, RecallTraceWork,
+    RequestBody, RequestEnvelope, ResponseBody, ResponseEnvelope, SchemaScope, SchemaUploadRequest,
+    ServerRequestId, SpaceStatusRequest, StatementCreateRequest, StatementKindWire,
+    StatementObjectWire, StatementValueWire, TraceCitation, TraceEvidenceId, TracePostingField,
+    TraceSection, TraceSpan, TxnAbortRequest, TxnBeginRequest, WaitMode, TRACE_MAX_ENCODED_BYTES,
+    TRACE_MAX_LABEL_BYTES, TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
 };
 use brain_server::config;
 use ciborium::Value;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value as JsonValue};
+use support_304::Provider;
 use support_derived::{
     active_records, memory_bytes, read_one_frame, Client, Space, FLAG_EOS, POLL_DEADLINE,
     POLL_INTERVAL,
 };
 use support_harness::{operation_payload, KeywordDispatcher, ProviderKey, Server};
-use support_occurrence::{payload, provider, record};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -148,11 +155,20 @@ fn omitted(value: &Value, name: &str) {
 
 fn encode(space: Space, text: &str, session_id: u64, wait: WaitMode) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: Some("Ada".into()),
+        source_context: Some(
+            SourceContext::new(
+                None,
+                None,
+                Some(SourceIdentity::new("Ada".into()).unwrap()),
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap(),
+        ),
         text: text.into(),
         session_id,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: space.act_as(SUBJECT),
         wait,
         allow_duplicates: false,
@@ -253,44 +269,53 @@ async fn settle(client: &mut Client) {
     .expect("completed publication");
 }
 
-fn receipt_sample(receipt: &ExtractionReceiptView) {
-    assert_eq!(receipt.status, ExtractionAttemptStatus::Complete);
-    assert_eq!(receipt.overflow_count, None);
-    let sample = receipt
-        .candidates
-        .as_ref()
-        .expect("sample of durable candidates");
-    // The occurrence contributes the assertion, its search document and the fact attempt.
-    let total = INVALID_CANDIDATES + NAMES.len() + 3;
-    row_overflow(sample, total);
-    assert_eq!(
-        sample
-            .rows
-            .iter()
-            .map(|row| row.candidate_id)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        sample.rows.len()
-    );
-    assert!(sample.rows.iter().any(|row| matches!(
-        row.disposition,
-        ExtractionCandidateDisposition::Dropped {
-            stage: ExtractionStage::Parse,
-            reason: ExtractionDropReason::InvalidShape,
+fn receipt_sample(receipt: &DerivationReceiptView, source: u128) {
+    let DetectReceiptView::Completed { findings } = &receipt.detect else {
+        panic!("expected completed detection");
+    };
+    assert!(findings.total() as usize >= NAMES.len());
+    let ComposeReceiptView::Completed {
+        outcomes: compose, ..
+    } = &receipt.compose
+    else {
+        panic!("expected completed composition");
+    };
+    let AdmitReceiptView::Completed {
+        outcomes: admit, ..
+    } = &receipt.admit
+    else {
+        panic!("expected completed admission");
+    };
+    let total = (INVALID_CANDIDATES + 1) as u32;
+    assert_eq!(compose.total(), total);
+    assert_eq!(admit.total(), total);
+    assert_eq!(compose.returned() as usize, DERIVATION_RECEIPT_MAX_ROWS);
+    assert_eq!(admit.returned(), compose.returned());
+    for (ordinal, (composed, admitted)) in compose.rows().iter().zip(admit.rows()).enumerate() {
+        assert_eq!(
+            (composed.ordinal, admitted.ordinal),
+            (ordinal as u32, ordinal as u32)
+        );
+        if ordinal == 0 {
+            assert_eq!(composed.outcome, ComposeDisposition::Decoded);
+            let AdmissionDisposition::Admitted(id) = admitted.disposition else {
+                panic!("the occurrence must be admitted");
+            };
+            assert_eq!(id.memory_id().raw(), source);
+            assert_eq!(id.ordinal(), admitted.ordinal);
+        } else {
+            assert_eq!(
+                composed.outcome,
+                ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+            );
+            assert_eq!(
+                admitted.disposition,
+                AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    ComposeReason::MalformedCandidate
+                ))
+            );
         }
-    )));
-    let stages = receipt.stage_totals.as_ref().unwrap();
-    assert_eq!(stages.observed, stages.rows.len() as u64);
-    assert!(!stages.truncated);
-    let parse = stages
-        .rows
-        .iter()
-        .find(|row| row.stage == ExtractionStage::Parse)
-        .unwrap();
-    assert_eq!(
-        (parse.examined, parse.dropped),
-        (total as u64, INVALID_CANDIDATES as u64)
-    );
+    }
 }
 
 async fn inspect_receipt_and_postings(
@@ -307,7 +332,7 @@ async fn inspect_receipt_and_postings(
     let plain = wire.call(request).await;
     assert_eq!(inspected(&plain).text, text);
     omitted(&plain.wire, "diagnostics");
-    omitted(field(&plain.wire, "artifact").unwrap(), "receipt");
+    omitted(&plain.wire, "assertion_inspect");
 
     let derived = wire.call(encode(SPACE, text, 1, WaitMode::Derived)).await;
     let encoded = match &derived.body {
@@ -324,7 +349,7 @@ async fn inspect_receipt_and_postings(
         .iter()
         .find_map(|stage| stage.artifact.as_ref()?.receipt.as_ref())
         .expect("ENCODE derivation receipt");
-    receipt_sample(receipt);
+    receipt_sample(receipt, source);
     let stages = field(field(&derived.wire, "trace").unwrap(), "stages").unwrap();
     let receipt_wire = stages
         .as_array()
@@ -337,7 +362,15 @@ async fn inspect_receipt_and_postings(
     let traced = wire.call(inspect(SPACE, source, true)).await;
     let view = inspected(&traced);
     assert_eq!(view.text, text);
-    assert_eq!(view.artifact.receipt.as_ref(), Some(receipt));
+    let assertion_inspect = view.assertion_inspect.as_ref().expect("scoped assertions");
+    assert_eq!(assertion_inspect.receipt.as_ref(), Some(receipt));
+    assert_eq!(assertion_inspect.total_assertions(), 1);
+    assert!(!assertion_inspect.truncated());
+    assert_eq!(
+        assertion_inspect.assertions()[0].schema_generation_id,
+        receipt.schema_generation_id
+    );
+    assert_eq!(view.source_context.as_ref().unwrap().said_at(), None);
     let diagnostics = view
         .diagnostics
         .as_ref()
@@ -346,7 +379,7 @@ async fn inspect_receipt_and_postings(
     let artifact_wire = field(&traced.wire, "artifact").unwrap();
     assert!(
         cbor_size(diagnostics_wire)
-            + cbor_size(field(artifact_wire, "receipt").unwrap())
+            + cbor_size(field(&traced.wire, "assertion_inspect").unwrap())
             + field(artifact_wire, "keyword_fields").map_or(0, cbor_size)
             <= TRACE_MAX_ENCODED_BYTES
     );
@@ -853,12 +886,77 @@ fn aggregate_trace_budget(identity: &RecallTraceIdentity) {
     }));
 }
 
+fn occurrence_candidates(prompt: &JsonValue, text: &str, evidence: &str) -> JsonValue {
+    let findings = prompt["findings"].as_array().unwrap();
+    let labels = prompt["labels"].as_array().unwrap();
+    let roles: Vec<_> = NAMES
+        .iter()
+        .enumerate()
+        .map(|(role, name)| {
+            let start = evidence.find(name).unwrap();
+            let finding = findings
+                .iter()
+                .find(|finding| {
+                    finding["start"].as_u64() == Some(start as u64)
+                        && finding["end"].as_u64() == Some((start + name.len()) as u64)
+                        && labels.iter().any(|label| {
+                            label["id"] == finding["label"] && !label["entity_type"].is_null()
+                        })
+                })
+                .unwrap_or_else(|| panic!("expected entity evidence for {name}"));
+            json!({"role": role, "value": {"span_id": finding["span_id"]}})
+        })
+        .collect();
+    let predicate_start = text.find("reviewed").unwrap();
+    let occurrence = json!({
+        "evidence": [{"span": {"start": 0, "end": evidence.len()}}],
+        "reporter": null,
+        "predicate_id": null,
+        "predicate_surface": {"span": {"start": predicate_start, "end": predicate_start + "reviewed".len()}},
+        "fact_type": "event",
+        "roles": roles,
+        "quantities": [],
+        "polarity": "affirmed",
+        "modality": "actual",
+        "times": []
+    });
+    let mut candidates = vec![occurrence];
+    candidates.extend(std::iter::repeat_n(JsonValue::Null, INVALID_CANDIDATES));
+    json!({"candidates": candidates})
+}
+
 #[tokio::test]
 async fn native_trace_is_bounded_and_opt_in() {
     support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().unwrap();
     let copies = tempfile::tempdir().unwrap();
-    let (provider, script) = provider().await;
+    let terms = (0..TERM_COUNT)
+        .map(|index| format!("marker{index:03}"))
+        .collect::<Vec<_>>();
+    let evidence = format!("{} reviewed the inventory.", NAMES.join(" "));
+    let text = format!("{evidence} {}", terms.join(" "));
+    let occurrence_calls = Arc::new(AtomicUsize::new(0));
+    let provider = Provider::scripted({
+        let text = text.clone();
+        let evidence = evidence.clone();
+        let occurrence_calls = occurrence_calls.clone();
+        move |request| {
+            let prompt = request["messages"]
+                .as_array()?
+                .iter()
+                .rev()
+                .filter_map(|message| {
+                    serde_json::from_str::<JsonValue>(message["content"].as_str()?).ok()
+                })
+                .find(|prompt| prompt["utterance"].is_string())?;
+            if prompt["utterance"] != text {
+                return Some(json!({"candidates": []}));
+            }
+            occurrence_calls.fetch_add(1, Ordering::Relaxed);
+            Some(occurrence_candidates(&prompt, &text, &evidence))
+        }
+    })
+    .await;
     let embed = KeywordDispatcher::new(&[(CUE, 0)], [0x34; 16]);
     embed.fail_texts(&[CUE, FACT_CUE]);
     let server = support_harness::start_with_real_keystore_and_provider(
@@ -878,19 +976,6 @@ async fn native_trace_is_bounded_and_opt_in() {
     for space in [SPACE, SIBLING] {
         client.create_space(space, SUBJECT).await;
     }
-    let terms = (0..TERM_COUNT)
-        .map(|index| format!("marker{index:03}"))
-        .collect::<Vec<_>>();
-    let evidence = format!("{} reviewed the inventory.", NAMES.join(" "));
-    let text = format!("{evidence} {}", terms.join(" "));
-    let entities = NAMES.map(|name| (name, "brain:Person"));
-    let roles = NAMES.map(|name| ("participant", name));
-    let mut extraction = payload(&entities, vec![record(0, &evidence, "occurrence", &roles)]);
-    extraction["entities"]
-        .as_array_mut()
-        .unwrap()
-        .extend((0..INVALID_CANDIDATES).map(|_| json!({"name": "untyped"})));
-    script.lock().unwrap().insert(text.clone(), extraction);
     let request = encode(SPACE, &text, 1, WaitMode::Ack);
     omitted(
         &ciborium::from_reader(request.encode().as_slice()).unwrap(),
@@ -921,7 +1006,7 @@ async fn native_trace_is_bounded_and_opt_in() {
     )
     .memory_id;
     settle(&mut client).await;
-    assert_eq!(provider.completions(), 1);
+    assert_eq!(occurrence_calls.load(Ordering::Relaxed), 1);
     let accessible = wire.call(inspect(SIBLING, foreign, true)).await;
     assert_eq!(inspected(&accessible).memory_id, foreign);
     let accessible = wire.call(inspect(SPACE, forgotten, true)).await;

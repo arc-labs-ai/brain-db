@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_core::time::{EventTime, SourceTime};
 use brain_core::{nodes::EventDistinctKey, StatementObject};
 use brain_index::RankedItemId;
 use brain_planner::executor::statement_lanes::{
@@ -40,12 +41,13 @@ use brain_protocol::envelope::response::{
     RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
     RecallTraceSpaceRead, RecallTraceStatementSource,
 };
+use brain_protocol::ops::assertion_read::PromotedEventTime;
 use brain_protocol::ops::memory::{
     validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
     EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
     EventWitnessesWire, TraceSpan, EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS,
 };
-use brain_protocol::{RetrieverNameWire, ServerRequestId};
+use brain_protocol::{ExchangeMember, RetrieverNameWire, ServerRequestId};
 
 use brain_planner::resolution::{
     CellReading, DisplacingState, DropReason, EmptyReason, EvidenceGap, Shape, ShapeOutcome, Want,
@@ -1024,6 +1026,9 @@ impl ResidentRecall {
             Some([kind]) => Some((*kind).into()),
             _ => None,
         };
+        let source_time_filter = req
+            .age_bound_unix_nanos
+            .map(|bound| move |said_at| passes_age_bound(bound, said_at));
         let mut inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
@@ -1051,6 +1056,9 @@ impl ResidentRecall {
             kind,
             req.include_graph,
         );
+        if let Some(filter) = &source_time_filter {
+            inputs = inputs.with_source_time_filter(filter);
+        }
         if let Some((build, request)) = self.trace_identity {
             inputs = inputs.with_trace_identity(build, request);
         }
@@ -1080,12 +1088,7 @@ impl ResidentRecall {
             deadline.clone(),
             inputs,
             |row| {
-                passes_age_bound(
-                    req.age_bound_unix_nanos,
-                    row.occurred_at_unix_nanos,
-                    row.created_at_unix_nanos,
-                ) && req
-                    .as_of_record_time_unix_nanos
+                req.as_of_record_time_unix_nanos
                     .is_none_or(|at| row.created_at_unix_nanos <= at)
                     && req
                         .session_filter
@@ -1116,9 +1119,58 @@ impl ResidentRecall {
         for mut hit in matches {
             let (matched_statements, statement_supported) = hit.take_statement_support();
             let weight = hit.weight();
-            let exchange = hit.take_exchange();
+            let mut exchange = hit.take_exchange();
             let speaker = hit.take_speaker();
+            let said_at = hit.said_at();
+            let promotion = hit.assertion_time();
             let (row, text, ranking, edges) = hit.into_parts();
+            let memory_id = row.memory_id();
+            let mut event_time = None;
+            if let Some(posting) = promotion {
+                let posting_error = |error| {
+                    OpError::space_records(
+                        ResidentSpaceRecordsError::from(error),
+                        OpError::RecallRecords,
+                    )
+                };
+                if let Some(EventTime::Resolved {
+                    interval,
+                    precision,
+                    approximate,
+                    quote,
+                    anchor,
+                }) = posting.event_time().map_err(posting_error)?
+                {
+                    let assertion_id = posting.assertion_id(memory_id).map_err(posting_error)?;
+                    let project = |visible_source_text: Option<&str>| {
+                        PromotedEventTime::new(
+                            assertion_id,
+                            interval,
+                            precision,
+                            approximate,
+                            quote,
+                            anchor,
+                            visible_source_text,
+                        )
+                        .map_err(|error| OpError::Internal(format!("event time citation: {error}")))
+                    };
+                    event_time = Some(project(req.include_text.then_some(text.as_str()))?);
+                    exchange = exchange
+                        .into_iter()
+                        .map(|member| {
+                            if !member.matched || member.memory_id != memory_id.raw() {
+                                return Ok(member);
+                            }
+                            let visible =
+                                req.include_text && quote.end() as usize <= member.text.len();
+                            Ok(ExchangeMember {
+                                event_time: Some(project(visible.then_some(member.text.as_str()))?),
+                                ..member
+                            })
+                        })
+                        .collect::<Result<_, OpError>>()?;
+                }
+            }
             let kind = row
                 .kind()
                 .map_err(|_| OpError::Internal("invalid memory kind".into()))?;
@@ -1142,7 +1194,7 @@ impl ResidentRecall {
             ids.push(ranking.id);
             memories.push(MemoryResult {
                 speaker,
-                memory_id: row.memory_id().raw(),
+                memory_id: memory_id.raw(),
                 text,
                 matched_statements,
                 exchange,
@@ -1175,7 +1227,8 @@ impl ResidentRecall {
                 lsn: row.encoded_at_lsn,
                 flags: stale_evidence_flag(row.flags, weight.is_stale()),
                 consolidated_at_unix_nanos: row.consolidated_at_unix_nanos,
-                occurred_at_unix_nanos: row.occurred_at_unix_nanos,
+                said_at,
+                event_time,
                 edges_out_count: row.edges_out_count,
                 edges_in_count: row.edges_in_count,
             });
@@ -1737,15 +1790,9 @@ fn normalize_recall(req: &mut RecallRequest, claim_addressed: bool) -> Result<()
     Ok(())
 }
 
-/// Whether a memory passes the `age_bound` filter. `age_bound` is an
-/// event-time lower bound: a memory passes iff its event time
-/// (`occurred_at`, falling back to `created_at` when unset) is at or after
-/// the bound. A `None` bound admits everything.
-fn passes_age_bound(bound: Option<u64>, occurred_at: Option<u64>, created_at: u64) -> bool {
-    match bound {
-        None => true,
-        Some(b) => occurred_at.unwrap_or(created_at) >= b,
-    }
+/// The Unix lower bound applies to source times on the instant axis.
+fn passes_age_bound(bound: u64, said_at: Option<SourceTime>) -> bool {
+    matches!(said_at, Some(SourceTime::Instant { nanos, .. }) if nanos >= i128::from(bound))
 }
 
 /// Build the response frame from a resolved answer.
@@ -2355,7 +2402,8 @@ pub mod tests {
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
+            said_at: None,
+            event_time: None,
             edges_out_count: 0,
             edges_in_count: 0,
         }
@@ -2518,23 +2566,27 @@ pub mod tests {
     }
 
     #[test]
-    fn age_bound_none_admits_everything() {
-        assert!(passes_age_bound(None, Some(1), 2));
-        assert!(passes_age_bound(None, None, 0));
+    fn age_bound_requires_a_comparable_source_time() {
+        let civil = SourceTime::Civil {
+            dt: brain_core::time::CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+            precision: brain_core::time::TimePrecision::Minute,
+        };
+        assert!(!passes_age_bound(0, Some(civil)));
+        assert!(!passes_age_bound(0, None));
     }
 
     #[test]
-    fn age_bound_filters_on_event_time_not_ingest_time() {
-        let bound = Some(2025);
-        // Ingested in 2026 but the event occurred in 2020: excluded, because
-        // its event time (2020) is before the bound.
-        assert!(!passes_age_bound(bound, Some(2020), 2026));
-        // Back-filled 2026 event with an earlier created_at: included, because
-        // its event time (2026) is at/after the bound.
-        assert!(passes_age_bound(bound, Some(2026), 1990));
-        // No occurred_at: falls back to created_at.
-        assert!(!passes_age_bound(bound, None, 2020));
-        assert!(passes_age_bound(bound, None, 2025));
+    fn age_bound_is_inclusive_on_source_instants() {
+        let instant = |nanos| {
+            Some(SourceTime::Instant {
+                nanos,
+                precision: brain_core::time::TimePrecision::Nanos,
+                zone: None,
+            })
+        };
+        assert!(!passes_age_bound(2025, instant(2020)));
+        assert!(passes_age_bound(2025, instant(2025)));
+        assert!(passes_age_bound(2025, instant(2026)));
     }
 
     #[test]
@@ -2993,7 +3045,11 @@ pub mod tests {
                 lsn: u64::MAX,
                 flags: u32::MAX,
                 consolidated_at_unix_nanos: Some(u64::MAX),
-                occurred_at_unix_nanos: Some(u64::MAX),
+                said_at: Some(SourceTime::Instant {
+                    nanos: i128::from(u64::MAX),
+                    precision: brain_core::time::TimePrecision::Nanos,
+                    zone: None,
+                }),
                 edges_out_count: u32::MAX,
                 edges_in_count: u32::MAX,
                 ..mr_min(u128::MAX)

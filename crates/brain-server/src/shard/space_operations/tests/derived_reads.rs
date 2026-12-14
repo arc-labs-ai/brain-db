@@ -17,7 +17,7 @@ use brain_workers::workers::SpaceDerivationPortError;
 use brain_workers::SpaceLinkProposal;
 use tracing::Instrument;
 
-use super::derivation::{encode, extracted_graph, target};
+use super::derivation::{encode, target};
 use super::*;
 
 const SUBJECT: [u8; 16] = [9; 16];
@@ -318,7 +318,7 @@ fn warm_memory_index_session_forget_advances_the_revision() {
             WriteId::from_request(request, space),
             space,
             Phase::UpsertMemory {
-                speaker: None,
+                source_context: None,
                 id,
                 text: TEXT.into(),
                 vector: Box::new(VECTOR),
@@ -333,7 +333,6 @@ fn warm_memory_index_session_forget_advances_the_revision() {
                 .unwrap(),
                 tier: caller.trust_tier(),
                 created_at_unix_nanos: 100,
-                occurred_at_unix_nanos: None,
                 arena_slot: 1,
                 embedding_model_fp: [1; 16],
                 content_hash: None,
@@ -488,7 +487,7 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
         // A derivation that creates an entity marks the space.
         let derive = glommio::spawn_local(owner.clone().commit_derivations(
             first,
-            vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+            vec![AssertionFixture::ORGANIZATION.load(&owner, first, fixture.memory(1)).await],
         ));
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(2));
@@ -630,7 +629,6 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
 
 #[test]
 fn worker_reads_count_one_acquisition_each() {
-    use brain_metadata::QualifiedName;
     use tracing::Instrument;
 
     let fixture = Fixture::new();
@@ -656,37 +654,17 @@ fn worker_reads_count_one_acquisition_each() {
                 .clone()
                 .commit_derivations(
                     first,
-                    vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+                    vec![
+                        AssertionFixture::ORGANIZATION
+                            .load(&owner, first, fixture.memory(1))
+                            .await,
+                    ],
                 )
                 .in_current_span(),
         );
         let message = receive_append(&drain).await;
         deliver(message, &owner, Lsn(2));
         derive.await.unwrap();
-
-        let reads_before = owner.registry_sample().reads();
-        owner.clone().derivation_vocabulary(first).await.unwrap();
-        assert_eq!(
-            owner.registry_sample().reads(),
-            reads_before + 1,
-            "derivation_vocabulary"
-        );
-
-        let lookups = vec![(
-            QualifiedName::parse("brain:Person").unwrap(),
-            "Acme Corporation".into(),
-        )];
-        let reads_before = owner.registry_sample().reads();
-        owner
-            .clone()
-            .derivation_candidates(first, SubjectId::from_bytes(SUBJECT), lookups)
-            .await
-            .unwrap();
-        assert_eq!(
-            owner.registry_sample().reads(),
-            reads_before + 1,
-            "derivation_candidates"
-        );
 
         let reads_before = owner.registry_sample().reads();
         owner
@@ -716,7 +694,7 @@ fn derivation_read_refused_at_permit_counts_nothing() {
         let before = owner.registry_sample();
         let error = owner
             .clone()
-            .derivation_vocabulary(first)
+            .derivation_inputs(first, limit())
             .await
             .unwrap_err();
         assert!(
@@ -772,7 +750,11 @@ fn entity_embed_load_settles_unnamed_batches() {
                     .clone()
                     .commit_derivations(
                         first,
-                        vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+                        vec![
+                            AssertionFixture::ORGANIZATION
+                                .load(&owner, first, fixture.memory(1))
+                                .await,
+                        ],
                     )
                     .in_current_span(),
             );

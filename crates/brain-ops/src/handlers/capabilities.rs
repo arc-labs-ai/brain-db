@@ -18,9 +18,8 @@
 //!   LLM bit additionally requires the row to be *wired*: a degraded
 //!   row (no API key, unknown model) stays registered for diagnostics
 //!   but reports `false`, which tells the client the tier is mute.
-//! * `schema_namespaces` — the namespaces declared by the effective
-//!   caller's active space schema, excluding the `brain` system namespace
-//!   and empty names. A space without an active schema reports an empty list.
+//! * `schema_namespaces` — the declared namespaces in the caller's active
+//!   space overlay. The system namespace is excluded.
 //! * `vector_dim` — the embedder's output dimensionality. Carried
 //!   as a constant here so the wire response stays accurate even when
 //!   the dispatcher is a per-shard stub (tests).
@@ -47,17 +46,13 @@ pub fn space_schema_namespaces(schema: Option<&ActiveSpaceSchema>) -> Vec<String
         return Vec::new();
     };
     let decls = schema.decls();
-    let names = decls
+    decls
         .entity_types()
+        .chain(decls.label_groups().map(|(name, _)| name))
         .chain(decls.predicates().map(|decl| decl.name()))
-        .chain(decls.relation_types().map(|decl| decl.name()));
-    names
-        .filter_map(|name| {
-            name.as_str()
-                .split_once(':')
-                .map(|(namespace, _)| namespace)
-        })
-        .filter(|namespace| !namespace.is_empty() && *namespace != SYSTEM_SCHEMA_NAMESPACE)
+        .chain(decls.relation_types().map(|decl| decl.name()))
+        .map(|name| name.namespace())
+        .filter(|namespace| *namespace != SYSTEM_SCHEMA_NAMESPACE)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(str::to_owned)
@@ -112,10 +107,11 @@ pub fn capabilities(ctx: &OpsContext, schema_namespaces: Vec<String>) -> GetCapa
 mod tests {
     use brain_core::{NamespaceId, RequestId, SpaceId};
     use brain_metadata::space_schema::{
-        commit_space_schema, read_space_schema, PredicateCardinality, PredicateDecl, QualifiedName,
-        SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin, SpaceSchemaRequest,
+        commit_space_schema, read_space_schema, SpaceSchemaDecls, SpaceSchemaMode,
+        SpaceSchemaOrigin, SpaceSchemaRequest,
     };
     use brain_metadata::{MetadataDb, RowScope};
+    use brain_protocol::schema::{parse_schema, validate};
     use brain_storage::wal::Lsn;
     use brain_storage::{NamespaceUuid, SpaceIdentity};
 
@@ -154,19 +150,24 @@ mod tests {
         };
         assert!(namespaces().is_empty());
 
-        let role = QualifiedName::new("acme:role").unwrap();
-        let decls = SpaceSchemaDecls::new(
-            vec![
-                QualifiedName::new("acme:person").unwrap(),
-                QualifiedName::new("crm:account").unwrap(),
-            ],
-            vec![
-                PredicateDecl::new(role.clone(), PredicateCardinality::Single, false, None)
-                    .unwrap(),
-            ],
-            Vec::new(),
+        let acme = parse_schema(
+            r#"
+            namespace acme
+            define entity_type Person { attributes {} }
+            define predicate role { kind: Any object: Any stateful: true }
+            "#,
         )
         .unwrap();
+        let crm = parse_schema(
+            r#"
+            namespace crm
+            define label_group quantities { kind: Quantity labels: [capacity: "capacity"] }
+            "#,
+        )
+        .unwrap();
+        let acme = SpaceSchemaDecls::from_schema(validate(&acme).unwrap()).unwrap();
+        let crm = SpaceSchemaDecls::from_schema(validate(&crm).unwrap()).unwrap();
+        let decls = acme.merged(&crm);
         commit(&db, identity, SpaceSchemaMode::Merge(decls), 1);
         assert_eq!(namespaces(), ["acme", "crm"]);
 

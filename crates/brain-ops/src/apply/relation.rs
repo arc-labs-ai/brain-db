@@ -3,6 +3,8 @@
 //! Covers UpsertRelation, Tombstone(Relation), and
 //! Supersede(Relation).
 
+#[cfg(test)]
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{Relation, RelationId};
 use brain_metadata::entity::{
     duplicates::MergeProposalError, ops::EntityOpError, trigram::TrigramOpError,
@@ -178,6 +180,8 @@ pub fn apply_upsert_relation(
         session,
         from,
         to,
+        polarity,
+        modality,
         confidence,
         evidence_memories,
         is_symmetric,
@@ -226,20 +230,6 @@ pub fn apply_upsert_relation(
         *is_symmetric
     };
 
-    let mut r = Relation::new_root(
-        *id,
-        resolved_ty,
-        *from,
-        *to,
-        *confidence,
-        evidence_memories.clone(),
-        *extractor,
-        *extracted_at_unix_nanos,
-        effective_is_symmetric,
-    );
-    r.properties_blob = properties_blob.clone();
-    r.valid_from_unix_nanos = *valid_from_unix_nanos;
-    r.valid_to_unix_nanos = *valid_to_unix_nanos;
     // A relation row belongs to the subject whose memory asserted it. With
     // no subject the edge is still written and its properties are refused,
     // because a property blob with no subject has no key an erasure reaches.
@@ -255,16 +245,31 @@ pub fn apply_upsert_relation(
         },
         _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
     };
-    // The domain value mirrors what the row will store, which is the
-    // attribution's subject: with no key source the write is unattributed
-    // whatever the phase named.
-    r.asserted_by = attribution.subject();
+    let relation = Relation {
+        asserted_by: attribution.subject(),
+        polarity: *polarity,
+        modality: *modality,
+        properties_blob: properties_blob.clone(),
+        valid_from_unix_nanos: *valid_from_unix_nanos,
+        valid_to_unix_nanos: *valid_to_unix_nanos,
+        ..Relation::new_root(
+            *id,
+            resolved_ty,
+            *from,
+            *to,
+            *confidence,
+            evidence_memories.clone(),
+            *extractor,
+            *extracted_at_unix_nanos,
+            effective_is_symmetric,
+        )
+    };
     let stored_id = relation_create(
         wtxn,
         scope,
         &attribution,
         *session,
-        &r,
+        &relation,
         *extracted_at_unix_nanos,
     )
     .map_err(|e| relation_op_err("relation_create", e))?;
@@ -339,8 +344,10 @@ pub fn apply_supersede_relation(
     };
     // The replacement is stored under this attribution, so it carries this
     // subject — not whatever the handler left on the phase's relation.
-    let mut replacement_row = new_relation.as_ref().clone();
-    replacement_row.asserted_by = attribution.subject();
+    let replacement_row = Relation {
+        asserted_by: attribution.subject(),
+        ..new_relation.as_ref().clone()
+    };
     relation_supersede(
         wtxn,
         scope,
@@ -620,6 +627,8 @@ mod content_dedup_tests {
             session: SessionId::DEFAULT,
             from,
             to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             confidence: 0.9,
             evidence_memories: Vec::new(),
             is_symmetric: false,
@@ -753,6 +762,8 @@ mod missing_endpoint_tests {
             session: SessionId::DEFAULT,
             from,
             to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             confidence: 0.9,
             evidence_memories: Vec::new(),
             is_symmetric: false,
@@ -1073,6 +1084,8 @@ mod subject_tests {
             session: SessionId::DEFAULT,
             from: f.from,
             to: f.to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             confidence: 0.9,
             evidence_memories: Vec::new(),
             is_symmetric: false,

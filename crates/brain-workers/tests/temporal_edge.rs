@@ -126,7 +126,7 @@ async fn seed_memory_with_vec(
     use brain_ops::{Phase, Write, WriteId};
     let id = make_id(slot);
     let phase = Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id,
         text: format!("seed-{slot}"),
         vector: Box::new(vec),
@@ -134,7 +134,6 @@ async fn seed_memory_with_vec(
         salience: Salience::default(),
         session_id,
         created_at_unix_nanos: created_at,
-        occurred_at_unix_nanos: None,
         arena_slot: slot,
         embedding_model_fp: [0; 16],
         content_hash: None,

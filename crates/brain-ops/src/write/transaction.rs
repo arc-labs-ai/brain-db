@@ -26,9 +26,8 @@ pub struct PendingStage {
     pub stage_kind: brain_protocol::StageKind,
 }
 
-/// One submission to the writer. Owns its phases (no borrowing — the
-/// writer's queue is a `flume::Sender<Write>` and the work crosses
-/// task boundaries).
+/// One submission to the writer. Owns the phases and their source context
+/// and relation qualifiers through WAL mapping and apply.
 #[derive(Clone, Debug)]
 pub struct Write {
     pub write_id: WriteId,
@@ -189,12 +188,27 @@ impl WriteAck {
 mod tests {
     use super::*;
     use crate::write::phase::Phase;
+    use brain_core::nodes::source_context::SourceContext;
+    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::VECTOR_DIM;
 
     fn sample_phase() -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: Some(
+                SourceContext::new(
+                    Some(SourceTime::Civil {
+                        dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                        precision: TimePrecision::Minute,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap(),
+            ),
             id: MemoryId::pack(0, 1, 0),
             text: "test".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -202,7 +216,6 @@ mod tests {
             salience: Salience::default(),
             session_id: SessionId(0),
             created_at_unix_nanos: 1_700_000_000_000,
-            occurred_at_unix_nanos: None,
             arena_slot: 1,
             embedding_model_fp: [0; 16],
             content_hash: None,

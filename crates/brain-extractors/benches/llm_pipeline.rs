@@ -103,7 +103,6 @@ fn memory_text() -> &'static str {
 
 fn build_memory() -> Memory {
     Memory {
-        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),
@@ -112,7 +111,7 @@ fn build_memory() -> Memory {
         text: Some(memory_text().into()),
         created_at_unix_ms: 0,
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     }
 }
 
@@ -225,7 +224,6 @@ fn bench_llm_mock_miss(c: &mut Criterion) {
         b.iter(|| {
             counter = counter.wrapping_add(1);
             let mem = Memory {
-                speaker: None,
                 id: MemoryId::pack(0, counter.wrapping_add(1), 0),
                 space: SpaceId::new(),
                 session_id: SessionId(0),
@@ -234,7 +232,7 @@ fn bench_llm_mock_miss(c: &mut Criterion) {
                 text: Some(format!("{} iteration={counter}", memory_text())),
                 created_at_unix_ms: 0,
                 last_accessed_at_unix_ms: 0,
-                occurred_at_unix_nanos: None,
+                source_context: None,
             };
             let r = block_on(ext.run(&ctx(&reg), black_box(&mem)));
             black_box(r);

@@ -922,11 +922,10 @@ async fn irreparable_statement_records_leave_sibling_space_serving() {
     let (server, mut client) = boot_lexical(data.path()).await;
     let (_, response) = client
         .call(RequestBody::Encode(brain_protocol::EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: MEMORY.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: SPACE.act_as(SUBJECT),
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,

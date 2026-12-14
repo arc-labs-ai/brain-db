@@ -49,7 +49,6 @@ mod row_aad;
 pub mod schema;
 mod schema_extractor_kind;
 pub mod space;
-#[expect(dead_code)]
 mod space_assertion;
 mod space_claim;
 mod space_derivation;
@@ -59,8 +58,8 @@ pub use space_occurrence::{
     has_occurrence_index, occurrence_distinct, occurrence_holder_dimensions,
     occurrence_named_entity, occurrence_peers, occurrence_postings, occurrence_seeds,
     occurrence_validity, publish_event, EventLookup, EventPosting, EventPostingCursor,
-    EventPostingPage, EventPostingStart, EventProjection, EventTimeSource, EventWitness,
-    OccurrenceAssertion, OccurrenceCandidate, OccurrenceCitation, OccurrenceKind,
+    EventPostingPage, EventPostingStart, EventPostingTime, EventProjection, EventTimeSource,
+    EventWitness, OccurrenceAssertion, OccurrenceCandidate, OccurrenceCitation, OccurrenceKind,
     OccurrenceLinkKind, OccurrenceModality, OccurrenceNumber, OccurrencePage, OccurrencePeer,
     OccurrencePeers, OccurrencePolarity, OccurrencePosting, OccurrenceProjection, OccurrenceRole,
     OccurrenceSeed, OccurrenceTime, OccurrenceValidity, PlanStatus, TemporalKind,
@@ -209,6 +208,7 @@ pub use relation::ops::{
     relation_list_to, relation_list_to_page, relation_supersede, relation_tombstone,
     relations_with_evidence, RelationListFilter, RelationOpError, RelationPage,
 };
+pub use space_assertion::{AssertionTableError, SpaceAssertionTable};
 pub use tables::entity::{EntityMetadata, RenderedName};
 pub use tables::entity_mention::{
     EntityKeys, EntityMentionRow, InMemoryEntityKeys, MentionKeyError, MentionPayload, NameTag,
@@ -283,14 +283,11 @@ pub use space_derivation::{
     MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
-    bounded_source_documents, erase_derived_search_documents, erase_extraction_receipts,
-    extraction_entity_verdicts, read_derived_search_document, read_extraction_receipt,
-    read_source_extraction_receipt, read_space_search_documents, retraction_matches,
-    CandidateRefusal, ClaimRoles, DerivationCandidateKey, DerivedDocumentKind, DerivedDocumentPath,
-    DerivedEvent, DerivedSearchDocument, ExtractionAttempt, ExtractionAttemptStatus,
-    ExtractionCandidateDisposition, ExtractionCandidateProposal, ExtractionDropReason,
-    ExtractionDropStage, ExtractionOverflow, ExtractionReceipt, ExtractionTarget, SourceSpan,
-    TimePrecision, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE,
+    bounded_source_documents, erase_derived_search_documents, project_derivation_receipt,
+    read_derived_search_document, read_failed_derivation_lsn, read_failed_derivation_receipt,
+    read_space_search_documents, retraction_matches, CandidateRefusal, ClaimRoles,
+    DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument, SourceSpan, TimePrecision,
+    MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE,
     QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_encode_receipt::{

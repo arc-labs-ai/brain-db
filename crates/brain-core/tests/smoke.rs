@@ -2,6 +2,7 @@
 //!
 //! A smoke test that the public surface is reachable and behaves sanely.
 
+use brain_core::nodes::source_context::SourceContext;
 use brain_core::{
     Edge, EdgeKind, EdgeOrigin, Error, Memory, MemoryId, MemoryKind, RequestId, Salience,
     SessionId, SpaceId, TxnId,
@@ -18,20 +19,22 @@ fn public_types_construct() {
     let _ = MemoryKind::Episodic;
     let _ = EdgeKind::Caused;
     let _ = EdgeOrigin::Explicit;
+    assert!(SourceContext::new(None, None, None, None, None, Vec::new()).is_ok());
 }
 
 #[test]
 fn memory_id_is_routable_after_packing() {
     let id = MemoryId::pack(3, 1234, 7);
-    assert_eq!(id.namespace(), brain_core::NamespaceId::from(3));
-    assert_eq!(id.slot(), 1234);
-    assert_eq!(id.version(), 7);
+    let decoded = MemoryId::from_be_bytes(id.to_be_bytes());
+    assert_eq!(decoded, id);
+    assert_eq!(decoded.namespace(), brain_core::NamespaceId::from(3));
+    assert_eq!(decoded.slot(), 1234);
+    assert_eq!(decoded.version(), 7);
 }
 
 #[test]
 fn memory_can_be_constructed() {
     let m = Memory {
-        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),
@@ -40,10 +43,11 @@ fn memory_can_be_constructed() {
         text: Some("hello".into()),
         created_at_unix_ms: 0,
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     };
     assert_eq!(m.salience.raw(), 0.5);
     assert_eq!(m.text.as_deref(), Some("hello"));
+    assert!(m.source_context.is_none());
 }
 
 #[test]

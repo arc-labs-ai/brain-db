@@ -11,6 +11,11 @@
 //! metadata sink before removing them, because the sink's durable point is
 //! where recovery resumes.
 //!
+//! The exact-space records covered by that durable point include the active
+//! schema and per-memory assertion generation, sealed source context,
+//! assertions, receipts, and their projections and settlement rows. The
+//! records database reserves an empty rebuild-state slot until a scan is active.
+//!
 //! No production call site: the shard's snapshot path writes the same
 //! three steps itself, so that the arena borrow never spans an `.await`.
 //! Only this crate's tests call [`write_checkpoint`].
@@ -174,7 +179,7 @@ mod tests {
     fn encode_record(slot: u64) -> WalRecord {
         let memory_id = MemoryId::pack(FIXTURE_NAMESPACE, slot, 1);
         let p = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: vec![0xAB; 72],
             memory_id,
             request_id: RequestId::from([0u8; 16]),
             space_id: SpaceId::from([0u8; 16]),
@@ -196,7 +201,6 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -327,6 +331,11 @@ mod tests {
         let (report1, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 12);
         assert_eq!(sink.durable_lsn(), 10);
+        let applied = sink.applied_everywhere();
+        let WalPayload::Encode(body) = &applied[&1] else {
+            panic!("expected the source memory before the checkpoint");
+        };
+        assert_eq!(body.sealed_source_context, vec![0xAB; 72]);
 
         let mut arena = fresh_arena(&dir, 32);
         let (report2, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();

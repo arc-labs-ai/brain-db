@@ -1204,13 +1204,11 @@ impl ReplayGeneration {
         let mut erased = 0;
         for entry in record.entries() {
             let subject = entry.subject().map(SubjectId::from_bytes);
-            let opened = SpaceDerivation::open(
+            let opened = SpaceDerivation::open_wal_entry(
                 identity,
                 self.namespace,
-                derivation_origin(entry.origin()),
-                subject,
                 record.derived_at_unix_nanos(),
-                entry.sealed_body(),
+                entry,
                 keys,
             );
             match opened {
@@ -1253,7 +1251,8 @@ impl ReplayGeneration {
         let txn = self.db.read_txn().map_err(unavailable)?;
         for entry in record.entries() {
             let origin = derivation_origin(entry.origin());
-            if !derivation_committed(&txn, identity, origin, lsn)? {
+            let body = entry.body();
+            if !derivation_committed(&txn, identity, origin, lsn, body)? {
                 return Err(scope(format!(
                     "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
                     identity.generation(),
@@ -1768,7 +1767,7 @@ impl ReplayGeneration {
                 && row.slot_version == body.memory_id.version()
                 && row.encoded_at_lsn == lsn.raw()
                 && row.created_at_unix_nanos == body.created_at_unix_nanos
-                && row.occurred_at_unix_nanos == body.occurred_at_unix_nanos
+                && row.sealed_source_context() == body.sealed_source_context
                 && row.subject_bytes == body.subject
                 && row.embedding_model_fp == body.embedding_model_fp
         });
@@ -1794,6 +1793,7 @@ fn derivation_committed(
     identity: brain_storage::SpaceIdentity,
     origin: DerivationOrigin,
     lsn: Lsn,
+    body: &brain_storage::wal::payload::SpaceDerivationBody,
 ) -> Result<bool, MetadataSinkError> {
     let receipt = read_space_derivation_receipt(txn, identity, origin)
         .map_err(|error| derivation_refusal(identity, lsn, error))?;
@@ -1813,7 +1813,19 @@ fn derivation_committed(
     let matches = receipt.is_some_and(|receipt| {
         receipt.identity() == identity && receipt.origin() == origin && receipt.lsn() == lsn
     });
-    Ok(matches && queue_settled)
+    if !queue_settled || matches {
+        return Ok(queue_settled && matches);
+    }
+    if let (
+        DerivationOrigin::Extraction { memory_id },
+        brain_storage::wal::payload::SpaceDerivationBody::TerminalSettlement(_),
+    ) = (origin, body)
+    {
+        let failure = brain_metadata::read_failed_derivation_lsn(txn, memory_id)
+            .map_err(|error| derivation_refusal(identity, lsn, error))?;
+        return Ok(failure == Some(lsn));
+    }
+    Ok(false)
 }
 
 fn derivation_origin(origin: SpaceDerivationOrigin) -> DerivationOrigin {
@@ -1849,6 +1861,10 @@ fn derivation_refusal(
         SpaceDerivationError::Table(_)
         | SpaceDerivationError::Storage(_)
         | SpaceDerivationError::Commit(_)
+        | SpaceDerivationError::AssertionTable(
+            brain_metadata::AssertionTableError::Table(_)
+            | brain_metadata::AssertionTableError::Storage(_),
+        )
         | SpaceDerivationError::Queue(
             ExtractionQueueError::Storage(_) | ExtractionQueueError::Table(_),
         )
@@ -1880,6 +1896,9 @@ fn derivation_refusal(
         | SpaceDerivationError::Corruption(_)
         | SpaceDerivationError::Settlement(_)
         | SpaceDerivationError::StatementVectors(_)
+        | SpaceDerivationError::Assertion(_)
+        | SpaceDerivationError::AssertionTable(_)
+        | SpaceDerivationError::AssertionCodec(_)
         | SpaceDerivationError::EvidenceNotFound(_)
         | SpaceDerivationError::EntityNotFound(_)
         | SpaceDerivationError::Entity(_)
@@ -2393,7 +2412,7 @@ mod tests {
                 WriteId::from_request(request, space),
                 space,
                 Phase::UpsertMemory {
-                    speaker: None,
+                    source_context: None,
                     id: memory,
                     text: text.into(),
                     vector: Box::new(vector),
@@ -2403,7 +2422,6 @@ mod tests {
                     subject: None,
                     tier: TrustTier::Observed,
                     created_at_unix_nanos: 11,
-                    occurred_at_unix_nanos: None,
                     arena_slot: memory.slot(),
                     embedding_model_fp: MODEL,
                     content_hash: deduplicate.then(|| content_hash(text)),
@@ -2598,7 +2616,7 @@ mod tests {
                 WriteId::from_request(request, space),
                 space,
                 Phase::UpsertMemory {
-                    speaker: None,
+                    source_context: None,
                     id: memory,
                     text: text.into(),
                     vector: Box::new([0.25; brain_core::VECTOR_DIM]),
@@ -2608,7 +2626,6 @@ mod tests {
                     subject: Some(MemorySubject::new(subject).unwrap()),
                     tier: TrustTier::Observed,
                     created_at_unix_nanos: 11,
-                    occurred_at_unix_nanos: None,
                     arena_slot: memory.slot(),
                     embedding_model_fp: MODEL,
                     content_hash: None,
@@ -5781,7 +5798,7 @@ mod tests {
                         SpaceDerivationEntry::new(
                             wal_origin(member.origin()),
                             member.subject().map(SubjectId::to_bytes),
-                            member.seal_body(keys).unwrap(),
+                            member.seal_wal_body(keys).unwrap(),
                         )
                         .unwrap()
                     })
@@ -7183,8 +7200,12 @@ mod tests {
                     DerivationSettlement::Graph(graph),
                 )
                 .unwrap();
-                SpaceDerivationEntry::new(wal_origin, None, derivation.seal_body(&keys).unwrap())
-                    .unwrap()
+                SpaceDerivationEntry::new(
+                    wal_origin,
+                    None,
+                    derivation.seal_wal_body(&keys).unwrap(),
+                )
+                .unwrap()
             })
             .collect();
         let derivation = SpaceDerivationPayload::new(identity, namespace, 40, entries).unwrap();

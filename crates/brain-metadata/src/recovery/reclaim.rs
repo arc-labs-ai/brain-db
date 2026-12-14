@@ -26,6 +26,8 @@ use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
+#[cfg(target_os = "linux")]
+use super::purge_source_derivation;
 use super::transient;
 
 impl MetadataDb {
@@ -50,44 +52,46 @@ impl MetadataDb {
             // is gone.
             let key = p.memory_id.to_be_bytes();
             memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
-            let scope = {
-                let mut mems = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                let scope = mems.get(&key).map_err(transient)?.map(|row| {
-                    let row = row.value();
-                    (
-                        row.namespace_id,
-                        row.space_id_bytes,
-                        row.session_id,
-                        row.is_active(),
-                        StatsImage::of(&row),
-                    )
-                });
-                mems.remove(&key).map_err(transient)?;
-                scope
-            };
-            if let Some((namespace_id, space_id_bytes, session_id, was_active, image)) = scope {
-                let _work = record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(image), None)?;
+            let row = wtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(transient)?
+                .get(&key)
+                .map_err(transient)?
+                .map(|row| row.value());
+            if let Some(row) = row {
+                if row.memory_id() != p.memory_id {
+                    return Err(MetadataSinkError::Corruption(
+                        "reclaim source does not match its stored row".into(),
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                purge_source_derivation(&wtxn, &row, p.at_unix_nanos)?;
+
+                wtxn.open_table(MEMORIES_TABLE)
+                    .map_err(transient)?
+                    .remove(&key)
+                    .map_err(transient)?;
+                let namespace_id = row.namespace_id;
+                let space_id_bytes = row.space_id_bytes;
+                let was_active = row.is_active();
+                let _work = record_transition(
+                    &wtxn,
+                    &StatsBudget::PER_SPACE,
+                    Some(StatsImage::of(&row)),
+                    None,
+                )?;
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
                 drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)
                     .map_err(transient)?;
-                drop_session_memory(&wtxn, namespace_id, space_id_bytes, session_id, was_active)
-                    .map_err(transient)?;
-
-                #[cfg(target_os = "linux")]
-                {
-                    let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
-                    crate::statement::evidence::SourceEvidence::withdraw(
-                        &wtxn,
-                        scope,
-                        p.memory_id,
-                        true,
-                        p.at_unix_nanos,
-                    )
-                    .map_err(transient)?;
-                    crate::space_occurrence::forget(&wtxn, p.memory_id, true).map_err(transient)?;
-                    super::memory::erase_source_derivation(&wtxn, scope, p.memory_id)?;
-                }
+                drop_session_memory(
+                    &wtxn,
+                    namespace_id,
+                    space_id_bytes,
+                    row.session_id,
+                    was_active,
+                )
+                .map_err(transient)?;
 
                 strip_evidence_rows(
                     &wtxn,
@@ -343,7 +347,7 @@ mod tests {
         )
         .expect("the fixture key source holds the space-level payload key");
         EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(slot, 1),
             request_id: rid(byte),
             space_id: aid(byte),
@@ -361,7 +365,6 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: TS,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,

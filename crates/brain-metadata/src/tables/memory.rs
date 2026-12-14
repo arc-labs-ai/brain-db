@@ -19,11 +19,14 @@
 
 use std::ops::Bound;
 
+use brain_core::nodes::source_context::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
+use crate::recovery::memory::decode_sealed_payload;
 use crate::tables::entity_mention::SubjectId;
+use crate::tables::memory_payload::{open_of_row, MemoryPayloadClass, MemoryPayloadError};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -126,6 +129,19 @@ pub fn space_timeline_prefix_space_time(
 pub const MEMORIES_BY_SCOPE_TABLE: TableDefinition<'static, (u32, [u8; 16], [u8; 16]), ()> =
     TableDefinition::new("memories_by_scope");
 
+/// Highest memory key held by this exact scope in the current snapshot.
+pub fn memory_scope_upper(
+    txn: &ReadTransaction,
+    scope: RowScope,
+) -> Result<Option<MemoryId>, MemoryScopeIndexError> {
+    let members = txn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    let first = (scope.namespace_id, scope.space_id_bytes, [0; 16]);
+    let last = (scope.namespace_id, scope.space_id_bytes, [u8::MAX; 16]);
+    let mut range = members.range(first..=last)?;
+    let last_member = range.next_back().transpose()?;
+    Ok(last_member.map(|(key, _)| MemoryId::from_be_bytes(key.value().2)))
+}
+
 /// Why a membership-index write could not complete.
 #[derive(thiserror::Error, Debug)]
 pub enum MemoryScopeIndexError {
@@ -188,7 +204,7 @@ pub enum MemoryListError {
 
 /// Row-level predicates applied during a [`memory_timeline_page`] scan.
 /// Time bounds are on the `created_at` axis (the axis the timeline index
-/// orders by); the `occurred_at` axis has no memory index yet.
+/// orders by).
 #[derive(Clone, Debug, Default)]
 pub struct MemoryTimelineFilter {
     /// Empty = all kinds; otherwise only these raw kind bytes (0/1/2) pass.
@@ -603,7 +619,7 @@ pub struct MemoryMetadata {
     /// §12a's inheritance rule exists to stop.
     pub tier: u8,
     pub text_size: u32,
-    sealed_speaker: Vec<u8>,
+    sealed_source_context: Vec<u8>,
 
     // -- Temporal (unix nanoseconds) --
     pub created_at_unix_nanos: u64,
@@ -611,12 +627,6 @@ pub struct MemoryMetadata {
     pub forgot_at_unix_nanos: Option<u64>,
     pub tombstoned_at_unix_nanos: Option<u64>,
     pub consolidated_at_unix_nanos: Option<u64>,
-    /// Client-supplied event time — when the memory's content actually
-    /// happened, distinct from `created_at_unix_nanos` (server write
-    /// time). `None` when the client didn't supply one. Echoed back on
-    /// recall via `MemoryResult.occurred_at_unix_nanos`.
-    pub occurred_at_unix_nanos: Option<u64>,
-    source_time_span: Option<SourceTimeSpan>,
 
     // -- Salience --
     pub salience: f32,
@@ -650,69 +660,47 @@ pub struct MemoryMetadata {
     /// LSN of the `WalPayload::Encode` record that created this
     /// memory. `0` means "unknown".
     ///
-    /// Only WAL recovery replay stamps a real LSN here. The live ENCODE
-    /// apply path does not, so a row written while the engine was up
-    /// carries `0` until a replay rewrites it.
-    ///
-    /// Surfaced on recall results as `MemoryResult.lsn`.
+    /// Exact-space commits and replay record the accepted source revision.
     pub encoded_at_lsn: u64,
 }
 
-/// Inclusive span of the known occurrence times of a summary's sources.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceTimeSpan {
-    earliest: u64,
-    latest: u64,
-}
-
-impl SourceTimeSpan {
-    pub fn include(span: Option<Self>, time: u64) -> Self {
-        span.map_or(
-            Self {
-                earliest: time,
-                latest: time,
-            },
-            |span| Self {
-                earliest: span.earliest.min(time),
-                latest: span.latest.max(time),
-            },
-        )
-    }
-
-    pub fn earliest(self) -> u64 {
-        self.earliest
-    }
-
-    pub fn latest(self) -> u64 {
-        self.latest
-    }
-}
-
 impl MemoryMetadata {
-    pub fn with_sealed_speaker(mut self, sealed: Vec<u8>) -> Self {
-        self.sealed_speaker = sealed;
+    pub fn with_sealed_source_context(mut self, sealed: Vec<u8>) -> Self {
+        self.sealed_source_context = sealed;
         self
     }
 
-    pub fn sealed_speaker(&self) -> &[u8] {
-        &self.sealed_speaker
+    pub fn sealed_source_context(&self) -> &[u8] {
+        &self.sealed_source_context
+    }
+
+    /// Open the context of a row already admitted by the caller's read scope.
+    /// The seal binds the space, memory and contributing subject.
+    pub fn open_source_context(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+    ) -> Result<Option<SourceContext>, MemoryPayloadError> {
+        if self.sealed_source_context.is_empty() {
+            return Ok(None);
+        }
+        let sealed = decode_sealed_payload(&self.sealed_source_context)?;
+        let plaintext = open_of_row(keys, self, MemoryPayloadClass::Speaker, &sealed)?;
+        serde_json::from_slice(&plaintext)
+            .map(Some)
+            .map_err(|_| MemoryPayloadError::Unreadable)
     }
 
     pub fn open_speaker(
         &self,
         keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
-    ) -> Result<Option<String>, super::memory_payload::MemoryPayloadError> {
-        use super::memory_payload::{open_of_row, MemoryPayloadClass, MemoryPayloadError};
-
-        if self.sealed_speaker.is_empty() {
-            return Ok(None);
-        }
-        let sealed = crate::recovery::memory::decode_sealed_payload(&self.sealed_speaker)?;
-        let plaintext = open_of_row(keys, self, MemoryPayloadClass::Speaker, &sealed)?;
-        let speaker =
-            std::str::from_utf8(&plaintext).map_err(|_| MemoryPayloadError::Unreadable)?;
-        Ok(Some(speaker.to_owned()))
+    ) -> Result<Option<String>, MemoryPayloadError> {
+        let source = self.open_source_context(keys)?;
+        Ok(source
+            .as_ref()
+            .and_then(SourceContext::speaker)
+            .map(|speaker| speaker.name().to_owned()))
     }
+
     #[must_use]
     pub fn exchange_neighbours(&self) -> [Option<MemoryId>; 2] {
         self.exchange
@@ -733,16 +721,6 @@ impl MemoryMetadata {
 
     pub fn set_session_ordinal(&mut self, ordinal: u64) {
         self.session_ordinal = Some(ordinal);
-    }
-
-    pub fn with_source_time_span(mut self, span: SourceTimeSpan) -> Self {
-        self.occurred_at_unix_nanos = Some(span.latest());
-        self.source_time_span = Some(span);
-        self
-    }
-
-    pub fn source_time_span(&self) -> Option<SourceTimeSpan> {
-        self.source_time_span
     }
 
     /// Construct a fresh active memory row.
@@ -787,14 +765,12 @@ impl MemoryMetadata {
             slot_version,
             kind: memory_kind_to_u8(kind),
             text_size,
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             created_at_unix_nanos,
             last_accessed_at_unix_nanos: created_at_unix_nanos,
             forgot_at_unix_nanos: None,
             tombstoned_at_unix_nanos: None,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
-            source_time_span: None,
             salience: salience_initial,
             salience_initial,
             access_count: 0,
@@ -803,8 +779,6 @@ impl MemoryMetadata {
             edges_out_count: 0,
             edges_in_count: 0,
             content_hash: None,
-            // 0 = "unknown LSN". Only WAL recovery replay stamps a real
-            // value, via `with_encoded_at_lsn`.
             encoded_at_lsn: 0,
         }
     }
@@ -818,20 +792,9 @@ impl MemoryMetadata {
         self
     }
 
-    /// Stamp the WAL LSN this memory was encoded at. Called only from
-    /// WAL recovery replay, which knows the record's LSN; every other
-    /// writer leaves the field at `0` (unknown).
+    /// Stamp the accepted WAL LSN of the memory's source revision.
     pub fn with_encoded_at_lsn(mut self, lsn: u64) -> Self {
         self.encoded_at_lsn = lsn;
-        self
-    }
-
-    /// Stamp the client-supplied event time on this row. Builder-style so
-    /// `new_active` defaults it to `None` and callers that don't have an
-    /// event time (the common case) need not thread a value through.
-    #[must_use]
-    pub fn with_occurred_at(mut self, occurred_at_unix_nanos: Option<u64>) -> Self {
-        self.occurred_at_unix_nanos = occurred_at_unix_nanos;
         self
     }
 
@@ -909,7 +872,7 @@ impl MemoryMetadata {
         if on {
             self.flags |= mask;
             if mask & flags::HARD_FORGOTTEN != 0 {
-                self.sealed_speaker = Vec::new();
+                self.sealed_source_context = Vec::new();
             }
         } else {
             self.flags &= !mask;

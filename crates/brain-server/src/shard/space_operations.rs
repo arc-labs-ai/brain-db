@@ -50,7 +50,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(test)]
 use {
     brain_core::{EntityId, ExtractorId, StatementId, StatementKind, SubjectId},
-    brain_metadata::{DerivationSettlement, DerivedGraph, DerivedNode, GenerationRootKeys},
+    brain_metadata::GenerationRootKeys,
     brain_ops::write::{Phase, SpaceEncodeIntent},
     brain_protocol::envelope::response::ResponseBody,
     brain_protocol::{EncodeRequest, MemoryInspectRequest, WaitMode},
@@ -1454,7 +1454,7 @@ impl LexicalPublication {
     ) -> Result<Option<Self>, String> {
         let committed = outcomes.iter().filter_map(|outcome| match outcome {
             DerivationMemberOutcome::Committed(committed) => Some(committed),
-            DerivationMemberOutcome::Refused(_) => None,
+            DerivationMemberOutcome::Refused(_) | DerivationMemberOutcome::Stale => None,
         });
         let mut publication = Self {
             facts: Vec::new(),

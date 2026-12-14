@@ -2,7 +2,7 @@
 
 Request/response body schemas for the typed-graph "noun" opcodes — the entity (`0x0130–0x013F`), statement (`0x0140–0x014F`), and relation (`0x0150–0x015F`) ranges. The opcodes in these ranges create, read, mutate, and expire the typed records that ride on top of Brain's substrate memory model.
 
-Brain's wire protocol — 31-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the noun opcodes.
+Brain's wire protocol — 31-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies the CBOR field schemas for the noun opcodes and the qualification fields shared with graph and trace projections.
 
 Cross-references:
 - [`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md) — entity record semantics.
@@ -818,6 +818,19 @@ Responses live at `0x01D0–0x01D6`.
 
 ### Shared relation types
 
+#### Relation qualification
+
+`polarity` and `modality` are CBOR text values from these enums.
+
+| Field | Values |
+|---|---|
+| `polarity` (`Polarity`) | `affirmed`, `denied` |
+| `modality` (`Modality`) | `actual`, `habitual`, `planned`, `scheduled`, `hypothetical`, `permitted`, `desired` |
+
+Both fields are required on every relation row and traversal step. They
+carry the stored values. A missing field, `null`, or an unknown enum value
+is invalid on a row that requires qualification.
+
 #### `RelationPropertiesBlob`
 
 ```rust
@@ -833,6 +846,8 @@ pub struct RelationView {
     pub relation_id: WireUuid,
     pub chain_root: WireUuid,          // the first version in this relation's supersession chain
     pub relation_type: String,         // canonical "namespace:name"
+    pub polarity: Polarity,
+    pub modality: Modality,
     pub from_entity: WireUuid,
     pub to_entity: WireUuid,
     pub properties_blob: RelationPropertiesBlob,
@@ -849,9 +864,9 @@ pub struct RelationView {
     pub tombstoned_at_unix_nanos: u64,
     pub flags: u32,
 }
+```
 
 Relations carry the same `chain_root` / `supersedes` / `superseded_by` triple as statements, so a relation's version chain is walkable in both directions from any member — the same shape, for the same reason.
-```
 
 ### RELATION_CREATE (0x0150)
 
@@ -882,6 +897,9 @@ Semantics:
 6. Write to `relations` + `relations_by_from` + `relations_by_to` indexes inside one redb transaction.
 7. Emit `RELATION_CREATED` event.
 
+An authored create stores `polarity = affirmed` and `modality = actual`.
+`RelationCreateRequest` has no qualification fields.
+
 #### Response — `RelationCreateResponse`
 
 ```rust
@@ -910,6 +928,10 @@ pub struct RelationGetResponse {
     pub returned_via_supersession: bool,
 }
 ```
+
+The returned relation carries its stored pair, including when `follow_supersession`
+selects a different row. Read visibility follows the existing scope and
+lifecycle rules for all qualifier pairs.
 
 Errors: substrate `NotFound` (no typed-graph-specific "relation_not_found" code currently — re-uses `MemoryNotFound` per [`./07_error_handling.md`](./07_error_handling.md) Strategy B until that strategy lands).
 
@@ -961,9 +983,11 @@ pub struct RelationListFromRequest {
 }
 ```
 
-#### Response — streaming `RelationView`
+#### Response — `RelationListFromResponseFrame`
 
-One `RelationView` per match; tail with `next_cursor` and `total_returned`.
+The response page carries `items: Vec<RelationView>`, `next_cursor`,
+`cumulative_count`, and `is_final`. Each matching row keeps both stored
+fields. Traversal eligibility does not filter either directional list.
 
 #### Errors
 
@@ -972,11 +996,15 @@ One `RelationView` per match; tail with `next_cursor` and `total_returned`.
 
 ### RELATION_LIST_TO (0x0155)
 
-Identical shape to `RELATION_LIST_FROM` but filters on `to_entity` via `relations_by_to` index.
+`RelationListToResponseFrame` has the same fields as the outgoing response.
+The request selects incoming rows by `to_entity` using the reverse index.
 
 ### RELATION_TRAVERSE (0x0156)
 
-Graph walk from a starting entity over selected relation types.
+Graph walk from a starting entity over selected relation types. Default
+expansion follows only `affirmed` relations with `actual` or `habitual`
+modality. The eligibility rule applies in every requested direction and when
+the request includes superseded rows.
 
 #### Request
 
@@ -984,7 +1012,7 @@ Graph walk from a starting entity over selected relation types.
 pub struct RelationTraverseRequest {
     pub start_entity: WireUuid,
     pub relation_types: Vec<String>,   // empty = all declared types
-    pub direction: u8,                 // 0=out (LIST_FROM), 1=in (LIST_TO), 2=both
+    pub direction: u8,                 // 0=outgoing, 1=incoming, 2=both
     pub max_depth: u32,                // 1..=8
     pub max_nodes: u32,                // 1..=1000 (caps output size)
     pub time_at_unix_nanos: u64,       // 0 = now; otherwise as-of view
@@ -992,36 +1020,55 @@ pub struct RelationTraverseRequest {
 }
 ```
 
-#### Response — streaming per-frame `RelationTraverseFrame`
+#### Response — `RelationTraverseResponseFrame`
 
 ```rust
 pub struct RelationTraverseResponseFrame {
-    pub paths: Vec<TraversalPath>,
+    pub paths: Vec<TraversalPathWire>,
     pub total_paths: u32,
     pub truncated: bool,               // true if max_depth or max_nodes capped output
     pub is_final: bool,
 }
 
-pub struct TraversalPath {
-    pub steps: Vec<TraversalStep>,
+pub struct TraversalPathWire {
+    pub steps: Vec<TraversalStepWire>,
 }
 
-pub struct TraversalStep {
+pub struct TraversalStepWire {
     pub relation_id: WireUuid,
     pub from: WireUuid,
     pub to: WireUuid,
     pub relation_type: String,
+    pub polarity: Polarity,
+    pub modality: Modality,
     pub depth: u32,                    // 1 = direct neighbour of the start entity
 }
 ```
 
-Traversal order is breadth-first; the server emits one `RelationTraverseFrame` per node visit. Cross-shard traversals fan out at shard boundaries; ordering across shards is **not** guaranteed (the per-shard breadth-first order is preserved, but interleaving is arbitrary).
+The server returns a bounded breadth-first snapshot in one frame. Each step
+reports the relation's stored endpoints and qualifiers, including on an
+incoming walk.
 
 #### Errors
 
 - `ENTITY_NOT_FOUND` — `start_entity` missing.
 - `INVALID_ARGUMENT` — `max_depth` > 8, `max_nodes` > 1000, unknown relation type in `relation_types`.
 - `QUERY_TIMEOUT` — wall-time budget exceeded mid-traversal (substrate `Unavailable`).
+
+### Relation-backed graph and trace rows
+
+`GRAPH_FETCH` is a direct graph export. A `GraphEdge` with `kind = 0`
+(`Relation`) includes `polarity` and `modality` in its CBOR map, including for
+an otherwise visible relation that is ineligible for default expansion.
+Other `GraphEdge` kinds omit both keys. The graph codec rejects a missing
+qualifier on a relation and a qualifier on any other edge kind.
+
+`EnrichedRelation` in recall graph enrichment and relation-backed rows in
+traced graph and evidence views carry the same stored pair. This includes
+`EncodeGraphEdge` when its kind is `relation` and relationship evidence rows
+such as `InspectRelationshipDocument`. Trace scope, evidence visibility and
+result bounds still apply. Substrate memory-to-memory edges omit the relation
+qualification fields.
 
 ### Cardinality enforcement on the wire
 

@@ -1,10 +1,7 @@
 //! ENCODE handler — the write router.
 //!
-//! ENCODE expresses *intent*: the text to remember, where it belongs,
-//! and when its content happened. The mechanical decisions — memory
-//! `kind`, `salience`, whether the write deduplicates, and which edges
-//! get wired — are decided here, server-side, not by the client. The
-//! wire `EncodeRequest` does not carry them.
+//! ENCODE stores the utterance and its optional source context separately.
+//! The router assigns memory kind and salience and applies the dedup policy.
 //!
 //! Without `txn_id`: validate + dedup check + embed + reserve id +
 //! build a single-phase Write (UpsertMemory) and submit.
@@ -71,7 +68,7 @@ fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
         }
     }
     Err(OpError::InvalidField {
-        field: "speaker".into(),
+        field: "source_context.speaker".into(),
         expected: Some(format!(
             "1 to {MAX_SPEAKER_BYTES} UTF-8 bytes without control characters"
         )),
@@ -84,6 +81,7 @@ fn normalize_speaker(speaker: &str) -> Result<String, OpError> {
 pub struct ValidatedNativeEncode {
     request_id: [u8; 16],
     request: EncodeRequest,
+    dedup_speaker: Option<String>,
     namespace_name: String,
     space: SpaceId,
     candidate_subject: Option<SubjectId>,
@@ -92,7 +90,7 @@ pub struct ValidatedNativeEncode {
 
 impl ValidatedNativeEncode {
     pub fn new(
-        mut request: EncodeRequest,
+        request: EncodeRequest,
         caller: &RequestCaller,
         context: &brain_planner::PlannerContext,
     ) -> Result<Self, OpError> {
@@ -112,14 +110,16 @@ impl ValidatedNativeEncode {
             });
         }
         validate_encode_request(&request, context)?;
-        request.speaker = request
-            .speaker
-            .as_deref()
-            .map(normalize_speaker)
+        let dedup_speaker = request
+            .source_context
+            .as_ref()
+            .and_then(|source| source.speaker())
+            .map(|speaker| normalize_speaker(speaker.name()))
             .transpose()?;
         Ok(Self {
             request_id: caller.operation_key()?,
             request,
+            dedup_speaker,
             namespace_name: caller.namespace.clone(),
             space: caller.space_id,
             candidate_subject,
@@ -181,7 +181,7 @@ impl ValidatedNativeEncode {
             self.tier,
         );
         let content_hash = (!self.request.allow_duplicates).then(|| {
-            self.request.speaker.as_deref().map_or_else(
+            self.dedup_speaker.as_deref().map_or_else(
                 || *blake3::hash(self.request.text.as_bytes()).as_bytes(),
                 |speaker| {
                     let mut hash = blake3::Hasher::new_derive_key("brain encode speaker content");
@@ -313,7 +313,7 @@ impl PreparedNativeEncode {
         let write_id = WriteId::from_request(self.request_id(), space);
         let deduplicate = self.deduplicate();
         let phase = Phase::UpsertMemory {
-            speaker: self.request.speaker,
+            source_context: self.request.source_context,
             id: memory_id,
             text: self.request.text,
             vector: Box::new(vector),
@@ -323,7 +323,6 @@ impl PreparedNativeEncode {
             subject: self.subject,
             tier: self.tier,
             created_at_unix_nanos,
-            occurred_at_unix_nanos: self.request.occurred_at_unix_nanos,
             arena_slot: memory_id.slot(),
             embedding_model_fp: self.embedding_model_fp,
             content_hash: self.content_hash,
@@ -370,11 +369,10 @@ impl PreparedNativeEncode {
             DEFAULT_SALIENCE,
             text_size,
             created_at_unix_nanos,
-        )
-        .with_occurred_at(self.request.occurred_at_unix_nanos);
+        );
 
         Ok(BufferedEncode {
-            speaker: self.request.speaker,
+            source_context: self.request.source_context,
             memory_id,
             metadata,
             text: self.request.text,
@@ -387,7 +385,6 @@ impl PreparedNativeEncode {
             request_id: self.request_id,
             request_hash: self.request_digest,
             created_at_unix_nanos,
-            occurred_at_unix_nanos: self.request.occurred_at_unix_nanos,
             space_id,
             subject: self.subject,
             tier: self.tier,
@@ -437,11 +434,6 @@ fn encode_request_hash(
     hash.update(b"brain.encode.operation\0");
     hash.update(&(req.text.len() as u64).to_be_bytes());
     hash.update(req.text.as_bytes());
-    hash.update(&[u8::from(req.speaker.is_some())]);
-    if let Some(speaker) = &req.speaker {
-        hash.update(&(speaker.len() as u64).to_be_bytes());
-        hash.update(speaker.as_bytes());
-    }
     hash.update(&req.session_id.to_be_bytes());
     hash.update(space.0.as_bytes());
     hash.update(&embedding_model_fp);
@@ -460,33 +452,44 @@ fn encode_request_hash(
             hash.update(&[0]);
         }
     }
-    match req.occurred_at_unix_nanos {
-        Some(time) => {
-            hash.update(&[1]);
-            hash.update(&time.to_be_bytes());
-        }
-        None => {
-            hash.update(&[0]);
-        }
-    }
+    serde_json::to_writer(&mut hash, &req.source_context)
+        .expect("checked source context serializes to the request digest");
     *hash.finalize().as_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::source_context::{
+        Locale, SourceAttachment, SourceContext, SourceIdentity,
+    };
+    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
 
     fn digest_request() -> EncodeRequest {
         EncodeRequest {
-            speaker: None,
             text: "first observation".into(),
             session_id: 7,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: brain_protocol::ops::memory::WaitMode::Ack,
             allow_duplicates: false,
         }
+    }
+
+    fn civil_source_context(speaker: Option<SourceIdentity>) -> SourceContext {
+        SourceContext::new(
+            Some(SourceTime::Civil {
+                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                precision: TimePrecision::Minute,
+            }),
+            Some(Locale::new("en-US".into()).unwrap()),
+            speaker,
+            Some(SourceIdentity::new("Joanna".into()).unwrap()),
+            None,
+            vec![SourceAttachment::new("image".into(), Some("source caption".into())).unwrap()],
+        )
+        .unwrap()
     }
 
     fn native_encode_caller(space: SpaceId, permissions: u32) -> RequestCaller {
@@ -512,7 +515,7 @@ mod tests {
         let namespace = NamespaceId::from(17);
         let memory_id = MemoryId::pack(namespace.raw(), 3, 1);
         let body = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id,
             request_id: RequestId::from([9; 16]),
             space_id: space,
@@ -530,7 +533,6 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_000,
             subject: None,
             tier: 1,
@@ -632,7 +634,7 @@ mod tests {
             let caller = native_encode_caller(space, brain_metadata::api_keys::bits::ENCODE);
             let mut request = digest_request();
             request.text = "écriture originale".into();
-            request.occurred_at_unix_nanos = Some(72);
+            request.source_context = Some(civil_source_context(None));
             request.wait = WaitMode::Derived;
             request.txn_id = Some([9; 16]);
             let text_address = request.text.as_ptr() as usize;
@@ -691,7 +693,7 @@ mod tests {
                 subject: phase_subject,
                 tier,
                 created_at_unix_nanos,
-                occurred_at_unix_nanos,
+                source_context,
                 arena_slot,
                 embedding_model_fp,
                 content_hash,
@@ -710,7 +712,7 @@ mod tests {
             assert_eq!(*phase_subject, subject);
             assert_eq!(*tier, TrustTier::Asserted);
             assert_eq!(*created_at_unix_nanos, 100);
-            assert_eq!(*occurred_at_unix_nanos, Some(72));
+            assert_eq!(source_context.as_ref(), Some(&civil_source_context(None)));
             assert_eq!(*arena_slot, memory.slot());
             assert_eq!(*embedding_model_fp, selected_fp);
             assert_eq!(*content_hash, Some(text_digest));
@@ -726,7 +728,9 @@ mod tests {
         let caller = native_encode_caller(space, brain_metadata::api_keys::bits::ENCODE);
         let mut request = digest_request();
         request.text = "buffered exact-space text".into();
-        request.occurred_at_unix_nanos = Some(72);
+        request.source_context = Some(civil_source_context(Some(
+            SourceIdentity::new("Nate".into()).unwrap(),
+        )));
         request.txn_id = Some([9; 16]);
         let selected_fp = [4; 16];
         let subject = MemorySubject::for_scope(namespace, space, caller.mention_subject()).unwrap();
@@ -757,7 +761,7 @@ mod tests {
         assert_eq!(buffered.request_id, caller.operation_key().unwrap());
         assert_eq!(buffered.request_hash, request_hash);
         assert_eq!(buffered.created_at_unix_nanos, 100);
-        assert_eq!(buffered.occurred_at_unix_nanos, Some(72));
+        assert_eq!(buffered.source_context, request.source_context);
         assert_eq!(buffered.space_id, space);
         assert_eq!(buffered.subject, subject);
         assert_eq!(buffered.tier, caller.trust_tier());
@@ -773,7 +777,6 @@ mod tests {
             buffered.metadata.subject_bytes,
             subject.map(MemorySubject::to_bytes)
         );
-        assert_eq!(buffered.metadata.occurred_at_unix_nanos, Some(72));
         assert_eq!(buffered.metadata.text_size, request.text.len() as u32);
 
         let invalid = MemoryId::pack(namespace.raw() + 1, 19, 7);
@@ -863,7 +866,21 @@ mod tests {
         let mut times = std::collections::HashSet::from([original]);
         for time in [0, 1, u64::MAX] {
             changed = request.clone();
-            changed.occurred_at_unix_nanos = Some(time);
+            changed.source_context = Some(
+                SourceContext::new(
+                    Some(SourceTime::Instant {
+                        nanos: i128::from(time),
+                        precision: TimePrecision::Nanos,
+                        zone: None,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
             assert!(times.insert(request_digest(&changed)));
         }
         let mut texts = std::collections::HashSet::new();

@@ -62,7 +62,7 @@ fn encode_marks_no_statement_vector_hint() {
         assert_eq!(wakes.try_recv(), Err(flume::TryRecvError::Empty));
 
         let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
-        let concept = derivation::concept_type(&owner, &caller).await;
+        let concept = derivation::organization_type(&owner, &caller).await;
         let graph_write = glommio::spawn_local(
             owner
                 .clone()

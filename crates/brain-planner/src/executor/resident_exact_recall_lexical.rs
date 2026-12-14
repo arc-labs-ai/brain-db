@@ -12,6 +12,7 @@ use brain_protocol::ops::memory::{
 
 use crate::executor::{QueryExecutionError, RecallTraceSink, TraceRow};
 use crate::plan::recall::RecallSlots;
+use crate::retrieval::{fusion::FusedItem, router::Retriever};
 
 use super::super::postings::{
     CheckedLexicalFrontier, LexicalCoverage, LexicalCoverageRefusal, LexicalOverlay, LOOKUP_STEPS,
@@ -25,6 +26,17 @@ use super::{
 
 const MAX_CONTENT_TERMS: usize = 16;
 const MAX_CONTENT_TERM_BYTES: usize = 256;
+
+pub fn selects_assertion_posting(item: &FusedItem, slots: &RecallSlots) -> bool {
+    slots
+        .time()
+        .resolved()
+        .is_some_and(|time| time.event_from_unix_nanos.is_some())
+        || item
+            .contributing
+            .iter()
+            .any(|vote| vote.retriever == Retriever::Lexical)
+}
 
 pub struct MemoryLexicalSearch<'a> {
     retriever: Option<&'a dyn LexicalRetriever>,
@@ -207,11 +219,6 @@ where
             && time
                 .record_as_of_unix_nanos
                 .is_none_or(|at| row.created_at_unix_nanos <= at)
-            && time.event_from_unix_nanos.is_none_or(|from| {
-                row.occurred_at_unix_nanos
-                    .unwrap_or(row.created_at_unix_nanos)
-                    >= from
-            })
             && accepts_source(row)
     };
     let mut replacements = HashSet::new();
@@ -577,14 +584,6 @@ fn record_tantivy_clauses(trace: &mut RecallTraceSink, query: &LexicalQuery) {
         record_clause(
             trace,
             TracePostingField::RecordTime,
-            RecallTraceClauseKind::Filter,
-            None,
-        );
-    }
-    if query.filters.event_time_ns.is_some() {
-        record_clause(
-            trace,
-            TracePostingField::EventTime,
             RecallTraceClauseKind::Filter,
             None,
         );

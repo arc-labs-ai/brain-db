@@ -1,26 +1,18 @@
-//! System schema bootstrap.
-//!
-//! At `MetadataDb::open`, this module:
-//!
-//! 1. Parses + validates the embedded [`SYSTEM_SCHEMA_SOURCE`].
-//! 2. Reads the current active version for the `brain:` namespace.
-//! 3. If unset (fresh DB), runs `schema_upload` to persist + fan
-//!    out into the entity_type / predicate / relation_type /
-//!    extractor intern paths.
-//! 4. If already active, reconciles the stored vocabulary against the
-//!    embedded definitions. Reconciliation fills missing rows and
-//!    restores built-in extractor definitions in place. Conflicting
-//!    entity types, predicates and relation types cause an error.
-//!
-//! Parse / validate failures **panic** — the source is
-//! `include_str!()` content; a failure is a build bug, not a
-//! runtime condition.
+//! Shared declaration source and registry bootstrap for the system vocabulary.
 
-use brain_protocol::schema::{parse_schema, validate_system_schema, ValidatedSchema};
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+use brain_protocol::schema::validator::{predicate_surface_key, SCHEMA_NAME_MAX_LEN};
+use brain_protocol::schema::{
+    parse_schema, render_schema_verified, validate_system_schema, ExtractorField, ParseError,
+    PredicateDef, SchemaItem, ValidatedSchema, ValidationErrors,
+};
 use redb::{Database, WriteTransaction};
 
 use crate::schema::apply::{apply_schema_definitions, SchemaApplyError};
 use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
+use crate::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
 use crate::tables::scope::DeclScope;
 
 /// The embedded system-schema DSL source. Single source of truth
@@ -30,8 +22,107 @@ pub const SYSTEM_SCHEMA_SOURCE: &str = include_str!("schema.brain");
 /// The namespace name the system schema declares. Reserved.
 pub const SYSTEM_SCHEMA_NAMESPACE: &str = "brain";
 
+const ASSERTION_COMPOSER: &str = "llm_predicate";
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum SystemDeclarationError {
+    #[error("embedded system schema: {0}")]
+    Parse(#[from] ParseError),
+    #[error("embedded system schema failed validation: {0:?}")]
+    Validation(ValidationErrors),
+    #[error("embedded system schema cannot be rendered as equivalent DSL")]
+    Render,
+    #[error("embedded system schema has no assertion composition prompt")]
+    MissingComposePrompt,
+    #[error("embedded effective schema: {0}")]
+    Baseline(Arc<ActiveSchemaError>),
+}
+
+#[derive(Debug)]
+pub struct SystemDeclarations {
+    schema: ValidatedSchema,
+    baseline: Arc<SystemSchemaBaseline>,
+    compose_prompt: Box<str>,
+    predicate_surfaces: BTreeMap<String, usize>,
+}
+
+impl SystemDeclarations {
+    pub fn schema(&self) -> &ValidatedSchema {
+        &self.schema
+    }
+
+    pub fn baseline(&self) -> &Arc<SystemSchemaBaseline> {
+        &self.baseline
+    }
+
+    pub fn compose_prompt(&self) -> &str {
+        &self.compose_prompt
+    }
+
+    pub fn predicate(&self, surface: &str) -> Option<&PredicateDef> {
+        if surface.len() > SCHEMA_NAME_MAX_LEN * char::len_utf8(char::MAX) {
+            return None;
+        }
+        let ordinal = self
+            .predicate_surfaces
+            .get(surface)
+            .or_else(|| self.predicate_surfaces.get(&predicate_surface_key(surface)))?;
+        match &self.schema.as_schema().items[*ordinal] {
+            SchemaItem::Predicate(predicate) => Some(predicate),
+            _ => None,
+        }
+    }
+
+    fn load() -> Result<Arc<Self>, SystemDeclarationError> {
+        let schema = parse_schema(SYSTEM_SCHEMA_SOURCE)?;
+        let schema = validate_system_schema(&schema).map_err(SystemDeclarationError::Validation)?;
+        render_schema_verified(schema.as_schema()).ok_or(SystemDeclarationError::Render)?;
+        let compose_prompt = schema
+            .as_schema()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SchemaItem::Extractor(extractor) if extractor.name == ASSERTION_COMPOSER => {
+                    extractor.fields.iter().find_map(|field| match field {
+                        ExtractorField::Prompt(prompt) => Some(prompt.as_str()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .ok_or(SystemDeclarationError::MissingComposePrompt)?
+            .into();
+        let mut predicate_surfaces = BTreeMap::new();
+        for (ordinal, item) in schema.as_schema().items.iter().enumerate() {
+            if let SchemaItem::Predicate(predicate) = item {
+                for surface in std::iter::once(&predicate.name).chain(&predicate.aliases) {
+                    predicate_surfaces.insert(predicate_surface_key(surface), ordinal);
+                }
+            }
+        }
+        let baseline =
+            SystemSchemaBaseline::new(schema.as_schema(), SchemaSnapshotLimits::EMBEDDED)
+                .map_err(|error| SystemDeclarationError::Baseline(Arc::new(error)))?;
+        Ok(Arc::new(Self {
+            schema,
+            baseline: Arc::new(baseline),
+            compose_prompt,
+            predicate_surfaces,
+        }))
+    }
+}
+
+pub fn system_declarations() -> Result<Arc<SystemDeclarations>, SystemDeclarationError> {
+    static SYSTEM: OnceLock<Result<Arc<SystemDeclarations>, SystemDeclarationError>> =
+        OnceLock::new();
+    SYSTEM.get_or_init(SystemDeclarations::load).clone()
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum SystemSchemaError {
+    #[error(transparent)]
+    Declaration(#[from] SystemDeclarationError),
+
     #[error("redb transaction error: {0}")]
     Transaction(#[from] redb::TransactionError),
 
@@ -94,13 +185,8 @@ pub fn seed_system_schema_in(
     wtxn: &WriteTransaction,
     now_unix_nanos: u64,
 ) -> Result<(), SystemSchemaError> {
-    let schema = parse_schema(SYSTEM_SCHEMA_SOURCE)
-        .expect("system schema must parse — include_str!() content is compile-time");
-    let validated = validate_system_schema(&schema).unwrap_or_else(|errs| {
-        panic!(
-            "system schema must validate — include_str!() content is compile-time. Errors: {errs:?}"
-        )
-    });
+    let system = system_declarations()?;
+    let validated = system.schema();
 
     match schema_active_wtxn(wtxn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))? {
         None => {
@@ -108,13 +194,13 @@ pub fn seed_system_schema_in(
             // one space's. See the note on the other apply call below.
             schema_upload(
                 wtxn,
-                &validated,
+                validated,
                 crate::tables::scope::SPACE_BASE,
                 now_unix_nanos,
             )?;
         }
         Some(version) => {
-            reconcile_system_schema(wtxn, &validated, version, now_unix_nanos)?;
+            reconcile_system_schema(wtxn, validated, version, now_unix_nanos)?;
         }
     }
     Ok(())
@@ -149,7 +235,6 @@ fn reconcile_system_extractors(
     validated: &ValidatedSchema,
     schema_version: u32,
 ) -> Result<(), SystemSchemaError> {
-    use brain_protocol::schema::SchemaItem;
     let schema = validated.as_schema();
     for item in &schema.items {
         let SchemaItem::Extractor(e) = item else {
@@ -181,8 +266,7 @@ mod tests {
 
     #[test]
     fn system_schema_parses_and_validates() {
-        let schema = parse_schema(SYSTEM_SCHEMA_SOURCE).expect("system schema parses");
-        let _ = validate_system_schema(&schema).expect("system schema validates under system mode");
+        system_declarations().expect("system schema parses, validates and renders");
     }
 
     #[test]
@@ -262,9 +346,8 @@ mod tests {
 
         let rtxn = db.begin_read().unwrap();
         let all = crate::extractor::ops::extractor_list(&rtxn).unwrap();
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
         let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"entity_mentions"));
         assert!(names.contains(&"classifier"));
         assert!(names.contains(&"llm_predicate"));
         for ext in &all {
@@ -280,13 +363,6 @@ mod tests {
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let entity_mentions = crate::extractor::ops::extractor_lookup_by_qname(
-            &rtxn,
-            DeclScope::base("brain"),
-            "entity_mentions",
-        )
-        .unwrap()
-        .expect("entity_mentions registered");
         let classifier = crate::extractor::ops::extractor_lookup_by_qname(
             &rtxn,
             DeclScope::base("brain"),
@@ -301,9 +377,8 @@ mod tests {
         )
         .unwrap()
         .expect("llm_predicate registered");
-        assert_eq!(entity_mentions.id().raw(), 1);
-        assert_eq!(classifier.id().raw(), 2);
-        assert_eq!(llm_predicate.id().raw(), 3);
+        assert_eq!(classifier.id().raw(), 1);
+        assert_eq!(llm_predicate.id().raw(), 2);
     }
 
     #[test]
@@ -344,10 +419,6 @@ mod tests {
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        // Predicates are an OPEN vocabulary: the seed declares ONLY the five
-        // `behavior_*` predicates (resolved by qname by MATERIALIZE_PROCEDURAL).
-        // Every domain predicate is coined on the fly at write time and is
-        // deliberately absent from the seed.
         for (expected_id, name) in [
             (1u32, "behavior_tone"),
             (2, "behavior_style"),
@@ -360,14 +431,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("brain:{name} predicate missing"));
             assert_eq!(row.id.raw(), expected_id, "brain:{name}");
         }
-
-        // A removed domain predicate must NOT be pre-seeded.
-        assert!(
-            predicate_lookup_by_qname(&rtxn, DeclScope::base("brain"), "works_at")
-                .unwrap()
-                .is_none(),
-            "brain:works_at must not be seeded — predicates are open-vocab"
-        );
     }
 
     #[test]
@@ -378,31 +441,6 @@ mod tests {
         seed_system_schema(&db).unwrap();
 
         let rtxn = db.begin_read().unwrap();
-        let row = crate::extractor::ops::extractor_lookup_by_qname(
-            &rtxn,
-            DeclScope::base("brain"),
-            "entity_mentions",
-        )
-        .unwrap()
-        .unwrap();
-        let ast: brain_protocol::schema::ExtractorDef =
-            serde_json::from_slice(&row.definition_blob).expect("decode AST");
-        assert_eq!(ast.name, "entity_mentions");
-        assert!(
-            matches!(
-                ast.target,
-                brain_protocol::schema::ExtractorTarget::EntityOrStatement
-            ),
-            "entity_mentions targets the union of entity + statement kinds",
-        );
-        // One pattern: the initials form. The run-of-capitalised-words
-        // pattern was removed — it read a sentence-initial determiner as
-        // part of the following name and cut identifiers at punctuation.
-        let has_patterns = ast.fields.iter().any(
-            |f| matches!(f, brain_protocol::schema::ExtractorField::Patterns(p) if p.len() == 1),
-        );
-        assert!(has_patterns);
-
         let row = crate::extractor::ops::extractor_lookup_by_qname(
             &rtxn,
             DeclScope::base("brain"),
@@ -436,7 +474,7 @@ mod tests {
 
         let rtxn = db.begin_read().unwrap();
         let all = crate::extractor::ops::extractor_list(&rtxn).unwrap();
-        assert_eq!(all.len(), 3, "reopen must not duplicate built-ins");
+        assert_eq!(all.len(), 2, "reopen must not duplicate built-ins");
     }
 
     /// Reopening restores a missing built-in extractor and its name index.
@@ -534,8 +572,8 @@ mod tests {
                 let tampered = ExtractorDefinition::new(
                     brain_core::ExtractorId::from(1),
                     "brain".into(),
-                    "entity_mentions".into(),
-                    brain_core::ExtractorKind::Pattern,
+                    "classifier".into(),
+                    brain_core::ExtractorKind::Classifier,
                     1,
                     b"tampered-definition".to_vec(),
                     0,

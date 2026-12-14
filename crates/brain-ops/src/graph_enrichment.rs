@@ -47,7 +47,7 @@ pub fn fetch_enrichment_for(
     use brain_metadata::relation::types::relation_type_get;
     use brain_metadata::schema::predicate::predicate_get;
     use brain_metadata::tables::edge::{walk_incoming, walk_outgoing};
-    use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
+    use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
     use brain_metadata::tables::statement::{
         statement_from_metadata, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
     };
@@ -215,15 +215,9 @@ pub fn fetch_enrichment_for(
             }
         }
 
-        // 3. Typed relations incident to any mentioned entity. Both
-        // directions; top RELATION_CAP by created_at desc across the
-        // pool. A relation whose BOTH endpoints are mentioned by this
-        // memory is reachable twice — once as an outgoing edge from one
-        // endpoint, once as an incoming edge to the other — so dedup on
-        // the edge identity `(from, type, to)` to emit each relation once.
+        // Emit each current relation once, with its stored endpoint order and qualifiers.
         let mut all_rels: Vec<(u64, EnrichedRelation)> = Vec::new();
-        let mut seen_rels: std::collections::HashSet<([u8; 16], u32, [u8; 16])> =
-            std::collections::HashSet::new();
+        let mut seen_rels = HashSet::new();
         for eid in &entity_ids {
             for outgoing in [true, false] {
                 let rows = if outgoing {
@@ -232,50 +226,53 @@ pub fn fetch_enrichment_for(
                     walk_incoming(rtxn, NodeRef::Entity(*eid), None)
                 }
                 .map_err(|e| OpError::Internal(format!("include_graph: walk relation: {e}")))?;
-                for (kind, other, disamb, data) in rows {
-                    let typed_id = match kind {
-                        EdgeKindRef::Typed(rt_id) => rt_id,
-                        _ => continue,
+                for (kind, other, relation_id, data) in rows {
+                    let (EdgeKindRef::Typed(typed_id), NodeRef::Entity(other_entity)) =
+                        (kind, other)
+                    else {
+                        continue;
                     };
-                    let other_entity = match other {
-                        NodeRef::Entity(oid) => oid,
-                        _ => continue,
-                    };
-                    // Session coherence: the typed-edge disambiguator is the
-                    // relation id, keying its sidecar (which carries the
-                    // per-utterance session). Drop relations outside the
-                    // requested session(s) so a session-scoped read's graph
-                    // matches its memories.
-                    if let Some(sf) = session_filter {
-                        let sidecar: Option<RelationMetadata> = relation_meta_table
-                            .get(&disamb)
-                            .map_err(|e| {
-                                OpError::Internal(format!("include_graph: relation sidecar: {e}"))
-                            })?
-                            .map(|g| g.value());
-                        match sidecar {
-                            Some(rm) if sf.contains(&rm.session_id) => {}
-                            // Drop both a foreign-session relation and one
-                            // whose sidecar is missing (can't prove it belongs).
-                            _ => continue,
-                        }
+                    if seen_rels.contains(&relation_id) {
+                        continue;
                     }
+                    let Some(row) = relation_meta_table
+                        .get(&relation_id)
+                        .map_err(|e| {
+                            OpError::Internal(format!("include_graph: relation row: {e}"))
+                        })?
+                        .map(|entry| entry.value())
+                    else {
+                        continue;
+                    };
+                    if row.scope() != scope
+                        || row.relation_type_id != typed_id.raw()
+                        || !row.is_current()
+                        || row.flags & relation_flags::ARCHIVED != 0
+                        || session_filter
+                            .is_some_and(|sessions| !sessions.contains(&row.session_id))
+                    {
+                        continue;
+                    }
+                    let Some((from_id, to_id)) = row.entity_endpoints() else {
+                        continue;
+                    };
+                    let (head, tail) = if outgoing {
+                        (from_id, to_id)
+                    } else {
+                        (to_id, from_id)
+                    };
+                    if !(head == *eid && tail == other_entity
+                        || row.is_symmetric() && tail == *eid && head == other_entity)
+                    {
+                        continue;
+                    }
+                    seen_rels.insert(relation_id);
                     let Some(rt) = relation_type_get(rtxn, typed_id).map_err(|e| {
                         OpError::Internal(format!("include_graph: relation_type_get: {e}"))
                     })?
                     else {
                         continue;
                     };
-                    let (from_id, to_id) = if outgoing {
-                        (*eid, other_entity)
-                    } else {
-                        (other_entity, *eid)
-                    };
-                    // Skip the mirror image of a relation already recorded
-                    // from its other endpoint.
-                    if !seen_rels.insert((from_id.to_bytes(), typed_id.raw(), to_id.to_bytes())) {
-                        continue;
-                    }
                     let from_name = entity_get(rtxn, keys, from_id)
                         .ok()
                         .flatten()
@@ -290,6 +287,8 @@ pub fn fetch_enrichment_for(
                             from_name,
                             predicate: rt.canonical(),
                             to_name,
+                            polarity: row.polarity(),
+                            modality: row.modality(),
                         },
                     ));
                 }

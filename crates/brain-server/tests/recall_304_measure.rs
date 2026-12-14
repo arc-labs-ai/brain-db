@@ -41,11 +41,10 @@ async fn seed(client: &mut Client) {
             };
             let (_, encoded) = client
                 .call(RequestBody::Encode(EncodeRequest {
-                    speaker: None,
+                    source_context: None,
                     text: format!("{term} record {index}"),
                     session_id: 0,
                     txn_id: Some(txn_id),
-                    occurred_at_unix_nanos: None,
                     act_as: SPACE.act_as(SUBJECT),
                     wait: WaitMode::Ack,
                     allow_duplicates: false,

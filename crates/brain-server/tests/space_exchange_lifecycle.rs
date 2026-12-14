@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use brain_core::nodes::source_context::{SourceContext, SourceIdentity};
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
 use brain_protocol::ops::memory::MAX_EXCHANGE_TEXT_BYTES;
-use brain_protocol::MemoryKindWire;
+use brain_protocol::{EncodeRequest, MemoryKindWire, RequestBody, ResponseBody};
 use brain_server::config;
 use redb::ReadableTable;
 
+mod receipt_support;
 mod support_derived;
 mod support_exchange;
 mod support_harness;
@@ -21,6 +23,7 @@ use support_exchange::{
 };
 
 static FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const SPEAKER: &str = "Álice Quinn";
 
 #[tokio::test]
 async fn exchange_admission_and_replay_preserve_scope_and_order() {
@@ -417,7 +420,7 @@ fn set_neighbour_filter_fixture(data: &std::path::Path, neighbour: u128) {
             source.text_size,
             source.created_at_unix_nanos,
         )
-        .with_occurred_at(source.occurred_at_unix_nanos)
+        .with_sealed_source_context(source.sealed_source_context().to_vec())
         .with_encoded_at_lsn(source.encoded_at_lsn);
         replacement.set_session_ordinal(source.session_ordinal().expect("numbered turn"));
         replacement.set_exchange(source.exchange());
@@ -441,10 +444,8 @@ async fn encode_speaker_round_trips_and_replays() {
     std::fs::copy(&records, &before).expect("snapshot empty generation");
 
     let (server, mut client) = boot(data.path()).await;
-    let (_, response) = client
-        .call(speaker_request(Some("  The ÁLICE  Quinn ")))
-        .await;
-    let brain_protocol::ResponseBody::Encode(response) = response else {
+    let (_, response) = client.call(RequestBody::Encode(speaker_request())).await;
+    let ResponseBody::Encode(response) = response else {
         panic!("ENCODE failed: {response:?}");
     };
     let authored = response.memory_id;
@@ -462,13 +463,13 @@ async fn encode_speaker_round_trips_and_replays() {
 
 #[tokio::test]
 async fn speaker_field_does_not_change_text_statistics() {
-    use brain_protocol::{RequestBody, ResponseBody, RetrieverNameWire};
+    use brain_protocol::RetrieverNameWire;
 
     let _fixture = FIXTURE.lock().await;
     let data = tempfile::tempdir().expect("isolated speaker data");
     let (server, mut client) = boot(data.path()).await;
     client.create_space(SPACE, SUBJECT).await;
-    let (_, response) = client.call(speaker_request(Some("Álice Quinn"))).await;
+    let (_, response) = client.call(RequestBody::Encode(speaker_request())).await;
     let ResponseBody::Encode(response) = response else {
         panic!("ENCODE failed: {response:?}");
     };
@@ -503,7 +504,7 @@ async fn speaker_field_does_not_change_text_statistics() {
             .await
             .speaker
             .as_deref(),
-        Some("álice quinn")
+        Some(SPEAKER)
     );
     server.stop().await;
 }
@@ -511,44 +512,82 @@ async fn speaker_field_does_not_change_text_statistics() {
 async fn assert_speakers(client: &mut Client, authored: u128, anonymous: u128) {
     let result = hit_for(client, "álice quinn", authored).await;
     assert_eq!(result.text, "conversation anchor");
-    assert_eq!(result.speaker.as_deref(), Some("álice quinn"));
+    assert_eq!(result.speaker.as_deref(), Some(SPEAKER));
     exchange(&result, &[authored, anonymous]);
-    assert_eq!(result.exchange[0].speaker.as_deref(), Some("álice quinn"));
+    assert_eq!(result.exchange[0].speaker.as_deref(), Some(SPEAKER));
     assert_eq!(result.exchange[1].speaker, None);
     let result = hit_for(client, "conversation reply", anonymous).await;
     assert_eq!(result.speaker, None);
 }
 
-fn speaker_request(speaker: Option<&str>) -> brain_protocol::RequestBody {
-    brain_protocol::RequestBody::Encode(brain_protocol::EncodeRequest {
-        speaker: speaker.map(str::to_owned),
+fn speaker_request() -> EncodeRequest {
+    let speaker = SourceIdentity::new(SPEAKER.into()).expect("valid speaker");
+    let source_context = SourceContext::new(None, None, Some(speaker), None, None, Vec::new())
+        .expect("valid source context");
+    EncodeRequest {
+        source_context: Some(source_context),
         text: "conversation anchor".into(),
         session_id: SESSION,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: SPACE.act_as(SUBJECT),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
-    })
+    }
 }
 
 #[tokio::test]
 async fn encode_refuses_invalid_speakers() {
+    use brain_protocol::envelope::RequestEnvelope;
+    use brain_protocol::{ErrorCodeWire, Opcode};
+    use ciborium::Value;
+
     let _fixture = FIXTURE.lock().await;
     let data = tempfile::tempdir().expect("isolated speaker data");
-    let (server, mut client) = boot(data.path()).await;
-    client.create_space(SPACE, SUBJECT).await;
-    for speaker in ["é".repeat(129), "alice\nbob".into(), " ".into()] {
-        let (_, response) = client.call(speaker_request(Some(&speaker))).await;
-        let brain_protocol::ResponseBody::Error(error) = response else {
+    let server = support_harness::start_with_real_keystore_drain_disabled(data.path()).await;
+    let mut client = receipt_support::connect(&server).await;
+    receipt_support::create_space(&mut client).await;
+    for (stream_id, speaker) in
+        [3, 5, 7]
+            .into_iter()
+            .zip(["é".repeat(129), "alice\nbob".into(), " ".into()])
+    {
+        let request = EncodeRequest {
+            act_as: None,
+            ..speaker_request()
+        };
+        let mut body = Value::serialized(&request).expect("encode fixture body");
+        let (_, source_context) = body
+            .as_map_mut()
+            .expect("ENCODE body map")
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some("source_context"))
+            .expect("source context field");
+        *source_context = Value::Map(vec![(Value::Text("speaker".into()), Value::Text(speaker))]);
+
+        let mut payload = Vec::new();
+        RequestEnvelope::default()
+            .encode_into(&mut payload)
+            .expect("request envelope");
+        ciborium::into_writer(&body, &mut payload).expect("encode invalid speaker body");
+        let (_, response) =
+            receipt_support::raw_call(&mut client, stream_id, Opcode::EncodeReq, payload).await;
+        let ResponseBody::Error(error) = response else {
             panic!("invalid speaker accepted: {response:?}");
         };
-        assert_eq!(error.code, brain_protocol::ErrorCodeWire::InvalidArgument);
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument);
         assert_eq!(error.details.unwrap().field.as_deref(), Some("speaker"));
     }
-    assert!(recall(&mut client, request("conversation anchor", 10))
-        .await
-        .is_empty());
+    let recall = RequestBody::Recall(brain_protocol::RecallRequest {
+        act_as: None,
+        ..request("conversation anchor", 10)
+    });
+    let (_, response) =
+        receipt_support::call(&mut client, 9, recall, RequestEnvelope::default()).await;
+    let ResponseBody::Recall(response) = response else {
+        panic!("RECALL failed: {response:?}");
+    };
+    assert!(response.is_final);
+    assert!(response.memories.is_empty());
     drop(client);
     server.stop().await;
 }

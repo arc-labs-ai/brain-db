@@ -5,8 +5,10 @@ use std::time::Duration;
 use brain_crypto::{FileReplica, GenerationBindingId};
 use brain_metadata::select_active_space;
 use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceUse};
-use brain_workers::workers::SpaceDerivationTarget;
+use brain_workers::workers::{SpaceDerivationInput, SpaceDerivationTarget};
 
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{MemoryKind, RequestId, Salience, SessionId};
 use brain_metadata::{
     tables::memory::{MemoryMetadata, MemorySubject},
@@ -49,8 +51,24 @@ const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
 const LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
 const NAMESPACE: &str = "resident_fixture";
 const FOREIGN_NAMESPACE: &str = "foreign-fixture";
-const TEXT: &str = "Exact generation retained this café memory.";
+const TEXT: &str = "Exact generation retained this café memory. Acme Corporation end Springfield. Acme Corporation end Shelbyville. Priya Nair affect Google.";
 const VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core::VECTOR_DIM];
+
+fn source_context_at(nanos: i128) -> SourceContext {
+    SourceContext::new(
+        Some(SourceTime::Instant {
+            nanos,
+            precision: TimePrecision::Nanos,
+            zone: None,
+        }),
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap()
+}
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -198,7 +216,7 @@ impl Fixture {
             WriteId::from_request(request, identity.space()),
             identity.space(),
             Phase::UpsertMemory {
-                speaker: None,
+                source_context: None,
                 id: memory_id,
                 text: TEXT.into(),
                 vector: Box::new(VECTOR),
@@ -213,7 +231,6 @@ impl Fixture {
                 .unwrap(),
                 tier: caller.trust_tier(),
                 created_at_unix_nanos: 100,
-                occurred_at_unix_nanos: None,
                 arena_slot: slot,
                 embedding_model_fp: [1; 16],
                 content_hash: deduplicate.then(|| *blake3::hash(TEXT.as_bytes()).as_bytes()),
@@ -276,27 +293,162 @@ impl Fixture {
     }
 }
 
-fn with_attempt(
-    memory: brain_core::MemoryId,
-    settlement: brain_metadata::DerivationSettlement,
-    revision: u64,
-) -> (
-    brain_core::MemoryId,
-    brain_metadata::DerivationSettlement,
-    brain_metadata::ExtractionAttempt,
-) {
-    use brain_metadata::{
-        DerivationSettlement, ExtractionAttempt, ExtractionAttemptStatus, ExtractionOverflow,
+#[derive(Clone, Copy)]
+struct AssertionFixture {
+    referent: &'static str,
+    label: &'static str,
+    predicate: &'static str,
+    object: &'static str,
+    kind: brain_core::nodes::assertion::FactType,
+}
+
+impl AssertionFixture {
+    const ORGANIZATION: Self = Self {
+        referent: "Acme Corporation",
+        label: "organization",
+        predicate: "end",
+        object: "Springfield",
+        kind: brain_core::nodes::assertion::FactType::Event,
     };
-    let status = match &settlement {
-        DerivationSettlement::Graph(_) => ExtractionAttemptStatus::Complete,
-        DerivationSettlement::Abandoned { .. } => ExtractionAttemptStatus::Failed,
+
+    const PERSON: Self = Self {
+        referent: "Priya Nair",
+        label: "person",
+        predicate: "affect",
+        object: "Google",
+        kind: brain_core::nodes::assertion::FactType::State,
     };
-    (
-        memory,
-        settlement,
-        ExtractionAttempt::new(revision, status, ExtractionOverflow::None, Vec::new()).unwrap(),
-    )
+
+    async fn load(
+        self,
+        owner: &Arc<SpaceOperations>,
+        target: SpaceDerivationTarget,
+        memory: MemoryId,
+    ) -> brain_workers::workers::SpaceDerivationMember {
+        let mut inputs = owner
+            .clone()
+            .derivation_tracked_inputs(target, vec![memory])
+            .await
+            .unwrap();
+        let input = inputs.pop().expect("fixture memory is queued");
+        assert!(inputs.is_empty());
+        self.member(&input)
+    }
+
+    fn member(self, input: &SpaceDerivationInput) -> brain_workers::workers::SpaceDerivationMember {
+        use brain_core::nodes::assertion::{AssertionLiteral, Modality, Polarity, SlotRole};
+        use brain_core::nodes::assertion_derivation::{
+            AssertionCandidate, CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot,
+            CitationRef, ComposeLimits, ComposedCandidate, DetectedMatch, SpanId,
+        };
+        use brain_core::time::Span;
+        use brain_extractors::framework::assertion_stages::{
+            ComposeInput, ComposeStageLimits, DetectInput, DetectLimits,
+        };
+
+        let attempt = input.attempt().expect("fixture memory is live");
+        let schema = attempt.schema();
+        let text = input.text();
+        let quote = |needle: &str| {
+            let start = text
+                .find(needle)
+                .expect("fixture contains the quoted surface");
+            Span::new(start as u32, (start + needle.len()) as u32).unwrap()
+        };
+        let label = schema
+            .detection_labels()
+            .groups()
+            .iter()
+            .flat_map(|group| &group.labels)
+            .find(|label| label.key.as_ref() == self.label)
+            .expect("system label exists")
+            .id;
+        let predicate = schema
+            .predicates()
+            .iter()
+            .find(|predicate| {
+                predicate
+                    .key
+                    .rsplit_once(':')
+                    .is_some_and(|(_, name)| name == self.predicate)
+            })
+            .expect("system predicate exists")
+            .id;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let findings = DetectInput {
+            memory_id: input.memory_id(),
+            text,
+            schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: 16,
+                max_findings: 16,
+            },
+        }
+        .complete(vec![DetectedMatch {
+            label,
+            span: quote(self.referent),
+            score: 0.9,
+        }])
+        .unwrap();
+        let object = CitationRef::Text(quote(self.object));
+        let surface = quote(self.predicate);
+        let candidate = AssertionCandidate::new(
+            vec![
+                CitationRef::Finding(SpanId(0)),
+                CitationRef::Text(surface),
+                object,
+            ],
+            None,
+            CandidatePredicate::Declared {
+                id: predicate,
+                surface,
+            },
+            self.kind,
+            vec![
+                CandidateRole {
+                    role: SlotRole::new(0),
+                    value: CandidateSlot::SpanId(SpanId(0)),
+                },
+                CandidateRole {
+                    role: SlotRole::new(1),
+                    value: CandidateSlot::Literal {
+                        citation: object,
+                        value: AssertionLiteral::Text,
+                    },
+                },
+            ],
+            Vec::new(),
+            Polarity::Affirmed,
+            Modality::Actual,
+            Vec::new(),
+        )
+        .unwrap();
+        let composed = ComposeInput::new(
+            text,
+            attempt.source_context(),
+            &findings,
+            schema,
+            deadline,
+            ComposeStageLimits {
+                max_document_bytes: 1024,
+                candidates: ComposeLimits {
+                    max_candidates: 4,
+                    max_roles: 8,
+                },
+            },
+        )
+        .unwrap()
+        .complete(
+            0,
+            vec![ComposedCandidate {
+                ordinal: 0,
+                outcome: CandidateOutcome::Decoded(candidate),
+            }],
+        )
+        .unwrap();
+        brain_workers::workers::SpaceDerivationMember::new(input, findings, composed).unwrap()
+    }
 }
 
 pub fn published_encode_fixture() -> (tempfile::TempDir, Arc<KeystoreKeySources>, RequestCaller) {
@@ -1308,7 +1460,7 @@ fn native_txn_encode_admission() {
             100,
         );
         let buffered = BufferedEncode {
-            speaker: None,
+            source_context: None,
             memory_id,
             metadata,
             text: "scoped native encode".into(),
@@ -1321,7 +1473,6 @@ fn native_txn_encode_admission() {
             request_id,
             request_hash,
             created_at_unix_nanos: 100,
-            occurred_at_unix_nanos: None,
             space_id: fixture.first.space(),
             subject,
             tier: caller.trust_tier(),
@@ -1485,7 +1636,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
         let make_encode = |slot, request_id, request_hash, created_at_unix_nanos| {
             let memory_id = fixture.memory(slot);
             BufferedEncode {
-                speaker: None,
+                source_context: None,
                 memory_id,
                 metadata: MemoryMetadata::new_active(
                     memory_id,
@@ -1512,7 +1663,6 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                 request_id,
                 request_hash,
                 created_at_unix_nanos,
-                occurred_at_unix_nanos: None,
                 space_id: fixture.first.space(),
                 subject,
                 tier: caller.trust_tier(),
@@ -1584,30 +1734,31 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
             brain_storage::wal::payload::SpaceTransactionPayload::decode(&record.payload).unwrap();
         assert_eq!(payload.identity(), fixture.first);
         assert_eq!(payload.operations().len(), 2);
-        assert_eq!(payload.members().len(), 5);
+        let [first, second, link, unlink, forget] = payload.members() else {
+            panic!("expected five transaction members");
+        };
+        for member in [first, second] {
+            let SpaceTransactionOperationPayload::Encode(encoded) = member.payload() else {
+                panic!("the first two members must be ENCODEs");
+            };
+            let body = encoded.body_for(fixture.first, fixture.namespace).unwrap();
+            assert!(body.sealed_source_context.is_empty());
+        }
         assert!(matches!(
-            payload.members()[0].payload(),
-            SpaceTransactionOperationPayload::Encode(_)
-        ));
-        assert!(matches!(
-            payload.members()[1].payload(),
-            SpaceTransactionOperationPayload::Encode(_)
-        ));
-        assert!(matches!(
-            payload.members()[2].payload(),
+            link.payload(),
             SpaceTransactionOperationPayload::Link(_)
         ));
         assert!(matches!(
-            payload.members()[3].payload(),
+            unlink.payload(),
             SpaceTransactionOperationPayload::Unlink(_)
         ));
         assert!(matches!(
-            payload.members()[4].payload(),
+            forget.payload(),
             SpaceTransactionOperationPayload::Forget(_)
         ));
-        assert_eq!(payload.members()[2].created_at_unix_nanos(), 102);
-        assert_eq!(payload.members()[3].created_at_unix_nanos(), 103);
-        assert_eq!(payload.members()[4].created_at_unix_nanos(), 104);
+        assert_eq!(link.created_at_unix_nanos(), 102);
+        assert_eq!(unlink.created_at_unix_nanos(), 103);
+        assert_eq!(forget.created_at_unix_nanos(), 104);
         deliver(message, &owner, Lsn(1));
         let committed = committing.await.unwrap();
         assert_eq!(committed.txn_id, transaction_id);
@@ -1994,11 +2145,10 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     config.rerank.enabled = false;
     let (handle, joiner) = spawn_two_namespace_shard(config);
     let encode = EncodeRequest {
-        speaker: None,
+        source_context: Some(source_context_at(81)),
         text: TEXT.into(),
         session_id: 9,
         txn_id: None,
-        occurred_at_unix_nanos: Some(81),
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,
@@ -2018,6 +2168,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     let refused = [(
         "ENCODE_VECTOR_DIRECT",
         RequestBody::EncodeVectorDirect(brain_protocol::EncodeVectorDirectRequest {
+            source_context: None,
             text: "a vector written beside the generation".into(),
             vector: vec![0.5; brain_core::VECTOR_DIM],
             model_fingerprint: embedder.fingerprint(),
@@ -2160,11 +2311,10 @@ async fn native_memory_routes_require_space() {
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
-                speaker: None,
+                source_context: Some(source_context_at(81)),
                 text: TEXT.into(),
                 session_id: 9,
                 txn_id: None,
-                occurred_at_unix_nanos: Some(81),
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: false,
@@ -2349,6 +2499,7 @@ async fn native_memory_routes_require_space() {
         (
             "ENCODE_VECTOR_DIRECT",
             RequestBody::EncodeVectorDirect(brain_protocol::EncodeVectorDirectRequest {
+                source_context: None,
                 text: TEXT.into(),
                 vector: vec![0.5; brain_core::VECTOR_DIM],
                 model_fingerprint,
@@ -2469,11 +2620,10 @@ async fn native_owner_materialize() {
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
-                speaker: None,
+                source_context: Some(source_context_at(81)),
                 text: TEXT.into(),
                 session_id: 9,
                 txn_id: None,
-                occurred_at_unix_nanos: Some(81),
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: false,
@@ -2503,7 +2653,7 @@ async fn native_owner_materialize() {
     let concept = types
         .items
         .iter()
-        .find(|item| item.type_qname.ends_with(":Concept"))
+        .find(|item| item.type_qname.ends_with(":Organization"))
         .unwrap()
         .entity_type_id;
     let DispatchOutcome::Single(ResponseBody::EntityCreate(behaving)) = handle
@@ -2741,11 +2891,10 @@ async fn native_owner_session() {
     }
 
     let encoded = dispatch(RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: Some(source_context_at(81)),
         text: TEXT.into(),
         session_id: 9,
         txn_id: None,
-        occurred_at_unix_nanos: Some(81),
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,
@@ -3000,11 +3149,10 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         "{declared:?}"
     );
     let request = EncodeRequest {
-        speaker: None,
+        source_context: Some(source_context_at(81)),
         text: TEXT.into(),
         session_id: 9,
         txn_id: None,
-        occurred_at_unix_nanos: Some(81),
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,
@@ -3087,7 +3235,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     };
     assert_eq!(repeated, inserted);
     let mut conflict = request.clone();
-    conflict.occurred_at_unix_nanos = Some(82);
+    conflict.source_context = Some(source_context_at(82));
     assert!(matches!(
         dispatch(conflict, caller.clone(), [40; 16]).await,
         Err(DispatchError::Op(OpError::Conflict(_)))
@@ -3825,7 +3973,6 @@ mod subject_erase;
 
 mod derivation {
     use super::*;
-    use brain_metadata::{DerivedStatement, QualifiedName};
     use brain_protocol::envelope::request::RequestBody;
     use brain_workers::workers::{
         DerivationMemberOutcome, SpaceDerivationInput, SpaceDerivationPort,
@@ -3873,7 +4020,7 @@ mod derivation {
             .unwrap()
     }
 
-    pub async fn concept_type(owner: &Arc<SpaceOperations>, caller: &RequestCaller) -> u32 {
+    pub async fn organization_type(owner: &Arc<SpaceOperations>, caller: &RequestCaller) -> u32 {
         let ResponseBody::EntityTypeList(types) = read(
             owner,
             caller,
@@ -3887,7 +4034,7 @@ mod derivation {
             .items
             .iter()
             .find(|item| item.type_qname.ends_with(":Concept"))
-            .unwrap_or_else(|| panic!("the generation resolves Concept: {:?}", types.items))
+            .unwrap_or_else(|| panic!("the generation resolves Organization: {:?}", types.items))
             .entity_type_id
     }
 
@@ -3925,32 +4072,6 @@ mod derivation {
             .collect()
     }
 
-    pub fn extracted_graph() -> DerivationSettlement {
-        let entity = brain_metadata::DerivedEntity::new(
-            EntityId::new(),
-            QualifiedName::parse("brain:Organization-unknown").unwrap(),
-            "Acme Corporation".into(),
-            Vec::new(),
-            0.9,
-        )
-        .unwrap();
-        let statement = DerivedStatement::new(
-            StatementId::new(),
-            StatementKind::Fact,
-            DerivedNode::Derived(0),
-            QualifiedName::parse("test:located_in").unwrap(),
-            brain_metadata::DerivedObject::Text("Springfield".into()),
-            0.8,
-            ExtractorId::from(1),
-            false,
-            None,
-        )
-        .unwrap();
-        DerivationSettlement::Graph(
-            DerivedGraph::new(vec![entity], vec![statement], Vec::new()).unwrap(),
-        )
-    }
-
     #[test]
     fn derivation_commit_fills_the_space_graph_and_leaves_the_sibling_empty() {
         let fixture = Fixture::new();
@@ -3977,10 +4098,11 @@ mod derivation {
             assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
             assert_eq!(input.namespace_name(), NAMESPACE);
 
-            let commit = glommio::spawn_local(owner.clone().commit_derivations(
-                first,
-                vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
-            ));
+            let commit = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_derivations(first, vec![AssertionFixture::ORGANIZATION.member(input)]),
+            );
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
                 panic!("a derivation issues one WAL record");
@@ -4000,7 +4122,7 @@ mod derivation {
             assert_eq!(owner.watermark.load(), 2);
 
             let caller = subject_caller(&fixture, fixture.first);
-            let concept = concept_type(&owner, &caller).await;
+            let concept = organization_type(&owner, &caller).await;
             let names = entity_names(&owner, &caller, concept).await;
             assert_eq!(names.len(), 1, "{names:?}");
             assert_eq!(names[0].1.as_deref(), Some("Acme Corporation"));
@@ -4076,25 +4198,6 @@ mod derivation {
         });
     }
 
-    /// An extraction relation between two entities no generation holds.
-    fn unknown_endpoints() -> DerivationSettlement {
-        let relation = brain_metadata::DerivedRelation::new(
-            brain_core::RelationId::new(),
-            QualifiedName::parse("brain:related_to").unwrap(),
-            DerivedNode::Existing(EntityId::new()),
-            DerivedNode::Existing(EntityId::new()),
-            0.5,
-            ExtractorId::from(1),
-            Vec::new(),
-            None,
-            None,
-        )
-        .unwrap();
-        DerivationSettlement::Graph(
-            DerivedGraph::new(Vec::new(), Vec::new(), vec![relation]).unwrap(),
-        )
-    }
-
     #[test]
     fn commit_batch_is_one_record() {
         let fixture = Fixture::new();
@@ -4105,12 +4208,39 @@ mod derivation {
             }
             let first = target(&fixture, fixture.first);
             let adapter = SpaceDerivationAdapter::new(owner.clone());
-            let settlements = vec![
-                with_attempt(fixture.memory(1), extracted_graph(), 1),
-                with_attempt(fixture.memory(2), extracted_graph(), 2),
-                with_attempt(fixture.memory(3), unknown_endpoints(), 3),
-                with_attempt(fixture.memory(4), extracted_graph(), 4),
-            ];
+            let mut settlements = Vec::new();
+            for slot in 1..=4 {
+                let memory = fixture.memory(slot);
+                let mut inputs = owner
+                    .clone()
+                    .derivation_tracked_inputs(first, vec![memory])
+                    .await
+                    .unwrap();
+                let input = inputs.pop().unwrap();
+                let input = if slot == 3 {
+                    let attempt = input.attempt().unwrap();
+                    let stale =
+                        brain_core::nodes::assertion_derivation::DerivationAttemptContext::new(
+                            attempt.key(),
+                            1,
+                            attempt.source_context().cloned(),
+                            Arc::new(attempt.schema().clone()),
+                        )
+                        .unwrap();
+                    SpaceDerivationInput::new(
+                        stale,
+                        Arc::clone(input.text()),
+                        NAMESPACE.into(),
+                        input.session_id(),
+                        input.kind(),
+                        input.subject(),
+                        input.created_at_unix_nanos(),
+                    )
+                } else {
+                    input
+                };
+                settlements.push(AssertionFixture::ORGANIZATION.member(&input));
+            }
             let commit = glommio::spawn_local(async move {
                 use brain_workers::workers::SpaceDerivationPort as _;
                 adapter.commit_batch(first, settlements).await
@@ -4132,7 +4262,7 @@ mod derivation {
                         memory_id: fixture.memory(slot),
                     }
                 }),
-                "the refused member is left out of the record"
+                "the stale member is left out of the record"
             );
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
             deliver(message, &owner, Lsn(5));
@@ -4141,10 +4271,8 @@ mod derivation {
             assert_eq!(outcomes.len(), 4, "{outcomes:?}");
             for (index, outcome) in outcomes.iter().enumerate() {
                 match (index, outcome) {
-                    (2, DerivationMemberOutcome::Refused(reason)) => {
-                        assert!(reason.contains("entity"), "{reason}");
-                    }
-                    (2, other) => panic!("the unknown endpoints are refused: {other:?}"),
+                    (2, DerivationMemberOutcome::Stale) => {}
+                    (2, other) => panic!("the stale member must reload: {other:?}"),
                     (_, DerivationMemberOutcome::Committed(committed)) => {
                         assert_eq!(committed.counts().statements, 1);
                     }
@@ -4165,29 +4293,10 @@ mod derivation {
             assert_eq!(
                 queued,
                 [fixture.memory(3)],
-                "only the refused member stays queued"
+                "only the stale member stays queued"
             );
             owner.close().await;
         });
-    }
-
-    /// A fact about `entity`, an entity this settlement does not create.
-    fn fact_about(entity: EntityId) -> DerivationSettlement {
-        let statement = DerivedStatement::new(
-            StatementId::new(),
-            StatementKind::Fact,
-            DerivedNode::Existing(entity),
-            QualifiedName::parse("test:located_in").unwrap(),
-            brain_metadata::DerivedObject::Text("Shelbyville".into()),
-            0.8,
-            ExtractorId::from(1),
-            false,
-            None,
-        )
-        .unwrap();
-        DerivationSettlement::Graph(
-            DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
-        )
     }
 
     #[test]
@@ -4199,29 +4308,20 @@ mod derivation {
                 encode(&fixture, &owner, &drain, slot, slot).await;
             }
             let first = target(&fixture, fixture.first);
-            let created = EntityId::new();
-            let creates = DerivationSettlement::Graph(
-                DerivedGraph::new(
-                    vec![brain_metadata::DerivedEntity::new(
-                        created,
-                        QualifiedName::parse("brain:Organization-unknown").unwrap(),
-                        "Acme Corporation".into(),
-                        Vec::new(),
-                        0.9,
-                    )
-                    .unwrap()],
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .unwrap(),
+            let first_member = AssertionFixture::ORGANIZATION
+                .load(&owner, first, fixture.memory(1))
+                .await;
+            let second_member = AssertionFixture {
+                object: "Shelbyville",
+                ..AssertionFixture::ORGANIZATION
+            }
+            .load(&owner, first, fixture.memory(2))
+            .await;
+            let commit = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_derivations(first, vec![first_member, second_member]),
             );
-            let commit = glommio::spawn_local(owner.clone().commit_derivations(
-                first,
-                vec![
-                    with_attempt(fixture.memory(1), creates, 1),
-                    with_attempt(fixture.memory(2), fact_about(created), 2),
-                ],
-            ));
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
                 panic!("a derivation batch issues one WAL record");
@@ -4350,13 +4450,16 @@ mod derivation {
                     };
                     let settle = glommio::spawn_local(owner.clone().commit_derivations(
                         first,
-                        vec![with_attempt(
-                            input.memory_id(),
-                            DerivationSettlement::Abandoned {
-                                reason: "test drain".into(),
-                            },
-                            input.source_revision().unwrap(),
-                        )],
+                        vec![brain_workers::workers::SpaceDerivationMember::failed(
+                            input,
+                            brain_core::nodes::assertion_derivation::DerivationReceipt::new(
+                                brain_core::nodes::assertion_derivation::StageState::Failed(
+                                    brain_core::nodes::assertion_derivation::DetectFailure::Provider,
+                                ),
+                                brain_core::nodes::assertion_derivation::StageState::NotRun,
+                                brain_core::nodes::assertion_derivation::StageState::NotRun,
+                            ).unwrap(),
+                        ).unwrap()],
                     ));
                     deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3 + cycle));
                     assert!(matches!(
@@ -4683,7 +4786,11 @@ mod derivation {
             let first = target(&fixture, fixture.first);
             let commit = glommio::spawn_local(reopened.clone().commit_derivations(
                 first,
-                vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+                vec![
+                        AssertionFixture::ORGANIZATION
+                            .load(&reopened, first, fixture.memory(1))
+                            .await,
+                    ],
             ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, &reopened, Lsn(3));
@@ -4699,7 +4806,7 @@ mod derivation {
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
             let caller = subject_caller(&fixture, fixture.first);
-            let concept = concept_type(&owner, &caller).await;
+            let concept = organization_type(&owner, &caller).await;
             let create = |name: &str| {
                 RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
                     entity_type_id: concept,
@@ -4783,7 +4890,7 @@ mod derivation {
 
 /// Link batches and entity vectors as background writes of a space.
 mod links {
-    use super::derivation::{encode, extracted_graph, target};
+    use super::derivation::{encode, target};
     use super::*;
     use brain_metadata::{
         link_queue, LinkStageOutcome, SimilarLink, SourceLinks, SpaceLinkBatch, SpaceLinkOutcome,
@@ -5024,10 +5131,11 @@ mod links {
         ) -> brain_metadata::EmbedRequest {
             encode(fixture, owner, drain, 1, 1).await;
             let first = target(fixture, fixture.first);
-            let commit = glommio::spawn_local(owner.clone().commit_derivations(
-                first,
-                vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
-            ));
+            let member = AssertionFixture::ORGANIZATION
+                .load(owner, first, fixture.memory(1))
+                .await;
+            let commit =
+                glommio::spawn_local(owner.clone().commit_derivations(first, vec![member]));
             let message = drain.recv_async().await.unwrap();
             deliver(message, owner, Lsn(2));
             commit.await.unwrap();
@@ -5230,7 +5338,7 @@ impl TxnForgetHarness {
         .unwrap();
         let memory_id = self.fixture.memory(slot);
         brain_ops::handlers::txn::BufferedEncode {
-            speaker: None,
+            source_context: None,
             memory_id,
             metadata: MemoryMetadata::new_active(
                 memory_id,
@@ -5257,7 +5365,6 @@ impl TxnForgetHarness {
             request_id: [tag; 16],
             request_hash: [tag; 32],
             created_at_unix_nanos: 100,
-            occurred_at_unix_nanos: None,
             space_id: self.fixture.first.space(),
             subject,
             tier: self.caller.trust_tier(),
@@ -5508,11 +5615,10 @@ async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
     };
     let encode = |text: &str| {
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: Some(source_context_at(81)),
             text: text.to_owned(),
             session_id: 9,
             txn_id: None,
-            occurred_at_unix_nanos: Some(81),
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,

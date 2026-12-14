@@ -9,7 +9,7 @@ use brain_core::ExtractorId;
 use brain_core::ExtractorKind;
 use brain_core::Memory;
 use brain_core::MemoryId;
-use brain_metadata::{ExtractionDropReason, ExtractionOverflow};
+use brain_metadata::CandidateRefusal;
 
 use crate::classifier::model::{ClassifyBudget, ClassifyProgress};
 use crate::framework::item::ExtractedItem;
@@ -95,9 +95,16 @@ pub struct NeighborMemory {
 /// natively for HTTP calls.
 pub type ExtractionFuture<'a> = Pin<Box<dyn Future<Output = ExtractionResult> + Send + 'a>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtractionOverflow {
+    None,
+    Counted(u64),
+    Uncounted,
+}
+
 pub type TrackedProviderResult = (
     ExtractionResult,
-    Vec<(u32, Result<ExtractedItem, ExtractionDropReason>)>,
+    Vec<(u32, Result<ExtractedItem, CandidateRefusal>)>,
     ExtractionOverflow,
 );
 

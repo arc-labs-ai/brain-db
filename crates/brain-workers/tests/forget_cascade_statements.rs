@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use brain_core::{
-    Entity, EntityType, EvidenceEntry, EvidenceRef, PredicateId, Statement, StatementId,
+    Entity, EntityType, EvidenceEntry, EvidenceRef, Polarity, PredicateId, Statement, StatementId,
     StatementKind, StatementObject, StatementValue, SubjectRef,
 };
 use brain_core::{EntityId, ExtractorId, MemoryId, MemoryKind, NodeRef, Salience, SessionId};
@@ -33,7 +33,7 @@ use smallvec::SmallVec;
 use std::sync::atomic::AtomicBool;
 use tempfile::TempDir;
 
-const NOW: u64 = 1_700_000_000_000_000_000;
+const RECORDED_AT: u64 = 1_700_000_000_000_000_000;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
@@ -109,7 +109,7 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str) -> EntityId {
         EntityType::PERSON_ID,
         name.into(),
         normalize_name(name),
-        NOW,
+        RECORDED_AT,
     );
     let wtxn = metadata.write_txn().unwrap();
     brain_metadata::entity::ops::entity_put_named(
@@ -138,7 +138,7 @@ fn intern_predicate(metadata: &SharedMetadataDb, name: &str) -> PredicateId {
         /* schema_version */ 1,
         "",
         false,
-        NOW,
+        RECORDED_AT,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -158,7 +158,7 @@ fn seed_statement(
                 *m,
                 brain_core::SourceGroup::from_group_id(1),
                 *c,
-                NOW,
+                RECORDED_AT,
                 ExtractorId::from(0),
             )
         })
@@ -175,33 +175,39 @@ fn seed_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("v".into())),
-        brain_core::Polarity::Affirmed,
+        Polarity::Affirmed,
         brain_core::TrustTier::Asserted,
         brain_core::WriterChannel::first_party(1),
         stmt_conf,
         EvidenceRef::Inline(Box::new(SmallVec::from_vec(entries))),
         ExtractorId::from(0),
-        NOW,
+        RECORDED_AT,
         1,
     );
     s.confidence = stmt_conf;
     let wtxn = metadata.statement_write_txn().unwrap();
-    statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+    statement_create(
+        &wtxn,
+        __ts(),
+        brain_core::SessionId::DEFAULT,
+        &s,
+        RECORDED_AT,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
 
 fn upsert_memory(writer: &RealWriterHandle, id: MemoryId) {
     let phase = Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id,
         text: format!("memory-{}", id.slot()),
         vector: Box::new([0.0f32; VECTOR_DIM]),
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         session_id: SessionId::DEFAULT,
-        created_at_unix_nanos: NOW,
-        occurred_at_unix_nanos: None,
+        created_at_unix_nanos: RECORDED_AT,
         arena_slot: id.slot(),
         embedding_model_fp: [0u8; 16],
         content_hash: None,
@@ -224,7 +230,7 @@ fn tombstone_memory(writer: &RealWriterHandle, id: MemoryId, mode: TombstoneMode
     let phase = Phase::Tombstone {
         target: TombstoneTarget::Memory { id, mode },
         reason: 0,
-        at_unix_nanos: NOW + 1,
+        at_unix_nanos: RECORDED_AT + 1,
     };
     let write = Write::single(WriteId::new(), __ts().space(), phase);
     let rt = tokio::runtime::Builder::new_current_thread()

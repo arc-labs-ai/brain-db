@@ -499,7 +499,6 @@ async fn shard_registry_with_real_classifier_persists_entities() {
         llm_max_tokens: None,
         classifier_model: Some(Arc::new(model)),
         classifier_offload: None,
-        entity_type_qnames: Arc::new(entity_type_qnames),
         credential_resolver: None,
         llm_cache: None,
     };

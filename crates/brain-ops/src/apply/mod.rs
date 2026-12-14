@@ -409,18 +409,13 @@ pub fn dispatch(
             phase,
             write,
         ),
-        Phase::UpsertRelation { .. } => {
-            // A relation's properties seal under the asserting subject's data
-            // key. A space with no key source attributes nothing, which the
-            // apply path turns into an unattributed row — the edge is written
-            // and its properties are refused.
-            relation::apply_upsert_relation(
-                wtxn,
-                store.entity_keys().ok().map(|k| k as _),
-                phase,
-                write,
-            )
-        }
+        // The qualified relation row and its graph postings share one write transaction.
+        Phase::UpsertRelation { .. } => relation::apply_upsert_relation(
+            wtxn,
+            store.entity_keys().ok().map(|keys| keys as _),
+            phase,
+            write,
+        ),
         Phase::UpsertSchema { .. } => schema::apply_upsert_schema(wtxn, phase, write),
         Phase::Link { .. } => edge::apply_link(wtxn, phase, write),
         Phase::Unlink { .. } => edge::apply_unlink(wtxn, phase, write),

@@ -8,7 +8,7 @@ use brain_core::nodes::assertion_derivation::{
     RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade, SpanId, VerifiedCitation,
     MAX_SLOT_DOWNGRADES,
 };
-use brain_core::nodes::source_context::{SourceContext, SourceDocument, SourceIdentity};
+use brain_core::nodes::source_context::SourceContext;
 use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
@@ -16,9 +16,7 @@ use crate::assertion_ports::AdmissionInput;
 
 pub enum EntityEvidence<'a> {
     Finding(&'a DetectedSpan),
-    Speaker(&'a SourceIdentity),
-    Listener(&'a SourceIdentity),
-    Document(&'a SourceDocument),
+    Source(SourceRole),
 }
 
 /// All lookups use the admission input's exact space and pinned schema generation.
@@ -379,9 +377,9 @@ fn validate_inverse(
 
 fn source_evidence(source: &SourceContext, role: SourceRole) -> Option<EntityEvidence<'_>> {
     match role {
-        SourceRole::Speaker => source.speaker().map(EntityEvidence::Speaker),
-        SourceRole::Listener => source.listener().map(EntityEvidence::Listener),
-        SourceRole::Document => source.document().map(EntityEvidence::Document),
+        SourceRole::Speaker => source.speaker().map(|_| EntityEvidence::Source(role)),
+        SourceRole::Listener => source.listener().map(|_| EntityEvidence::Source(role)),
+        SourceRole::Document => source.document().map(|_| EntityEvidence::Source(role)),
     }
 }
 

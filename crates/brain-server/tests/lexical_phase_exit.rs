@@ -134,11 +134,10 @@ fn encode_request(text: &str) -> RequestBody {
 
 fn encode_request_in(text: &str, txn_id: Option<[u8; 16]>) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

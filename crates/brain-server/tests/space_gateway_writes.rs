@@ -252,11 +252,10 @@ async fn create_space(client: &mut Client, space: &str) {
 
 fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

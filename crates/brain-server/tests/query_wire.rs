@@ -305,11 +305,10 @@ async fn query_explain_returns_plan_text_without_execution() {
     create_space(&mut client).await;
     let space = SpaceId::from(server.default_space);
     let encode = RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: "Orchard apples ripen in autumn".into(),
         session_id: 73,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,
@@ -557,11 +556,10 @@ async fn query_explain_and_recall_agree_on_session_filters() {
         (74, "Orchard apples grow on trees"),
     ] {
         let encode = RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: text.into(),
             session_id,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -684,11 +682,10 @@ async fn query_explain_enforces_effective_scope() {
         &mut owner,
         3,
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: payload.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -830,11 +827,10 @@ async fn space_refusal_missing_space_families() {
 
     let requests = [
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: "rejected record".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -1034,6 +1030,7 @@ async fn space_refusal_unsupported_exact_space() {
             act_as: None,
         }),
         RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+            source_context: None,
             text: "deployment failed".into(),
             vector,
             model_fingerprint: [0; 16],
@@ -1115,11 +1112,10 @@ async fn space_refusal_relation_properties() {
         &mut owner,
         3,
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: "The owner recorded the graph evidence".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,

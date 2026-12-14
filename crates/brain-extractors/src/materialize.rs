@@ -1,17 +1,4 @@
-//! Convert persisted
-//! [`brain_metadata::tables::extractor::ExtractorDefinition`]
-//! rows into runtime `Arc<dyn Extractor>` instances.
-//!
-//! Called at server / shard startup to populate the in-memory
-//! [`crate::ExtractorRegistry`] from `EXTRACTORS_TABLE` rows, and again
-//! by the extractor worker whenever a `SCHEMA_UPLOAD` marks the registry
-//! dirty. Per-row decode failures are returned alongside the populated
-//! registry — callers log them and proceed; the substrate stays usable
-//! even with one or more broken extractor definitions.
-//!
-//! Only the three row-backed kinds are built here. The native
-//! temporal-expressions extractor has no row, so a caller that wants it
-//! registers it itself after this returns.
+//! Materializes write-time stage adapters and explicitly configured extractors.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,36 +12,21 @@ use brain_protocol::schema::{ExtractorDef, ExtractorField};
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::classifier::{ClassifierExtractor, ClassifierModel, ClassifierOffload};
+use crate::classifier::{
+    ClassifierDetectionConfig, ClassifierExtractor, ClassifierModel, ClassifierOffload,
+};
 use crate::framework::extractor::ExtractorError;
 use crate::framework::registry::ExtractorRegistry;
-use crate::llm::LlmExtractor;
+use crate::llm::{LlmComposer, LlmExtractor};
 use crate::pattern::extractor::PatternExtractor;
 
 const DEFAULT_LLM_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_LLM_CONFIDENCE_THRESHOLD: f32 = 0.7;
 
-/// Bundle of optional dependencies the materializer needs to
-/// build the three extractor kinds.
-///
-/// `entity_type_qnames` snapshots the active schema's entity-type
-/// qnames at shard startup. Classifier extractors use the snapshot
-/// as the per-call label set passed to
-/// [`crate::classifier::ClassifierModel::predict`], so the model
-/// emits spans tagged with the live schema's vocabulary verbatim.
-/// An empty snapshot (e.g. before the system schema is seeded)
-/// produces classifier extractors that skip on every dispatch.
+/// Shared dependencies for materialized extractors.
 #[derive(Clone, Default)]
 pub struct MaterializeDeps {
     pub classifier_model: Option<Arc<dyn ClassifierModel>>,
-    pub entity_type_qnames: Arc<Vec<String>>,
-    /// Where the classifier's batched forward pass runs.
-    ///
-    /// The pass costs 3.82 s per micro-batch and cannot be interrupted, so a
-    /// deployment whose extractor worker shares a thread with its request
-    /// serving supplies an offloader and keeps that thread answering. `None`
-    /// runs the pass on the calling thread, which is what a caller with no
-    /// such thread to protect wants.
     pub classifier_offload: Option<Arc<dyn ClassifierOffload>>,
     /// Resolves the LLM credential for a namespace.
     ///
@@ -68,6 +40,17 @@ pub struct MaterializeDeps {
     /// (`[extractors.llm] max_tokens`). `None` uses
     /// [`crate::llm::DEFAULT_LLM_MAX_TOKENS`].
     pub llm_max_tokens: Option<u32>,
+}
+
+impl MaterializeDeps {
+    /// Composition resolves credentials for the memory's owning namespace.
+    pub fn composer<'a>(&'a self, namespace: &'a str) -> Option<LlmComposer<'a>> {
+        Some(LlmComposer::new(
+            self.credential_resolver.as_deref()?,
+            namespace,
+            self.llm_max_tokens,
+        ))
+    }
 }
 
 /// Materialise a pattern extractor from a persisted row. Decodes
@@ -86,58 +69,16 @@ pub fn materialize_pattern_extractor(
     PatternExtractor::try_new(def.id(), def.qname(), ast.target, &patterns, confidence)
 }
 
-/// Materialise a classifier extractor from a persisted row.
-///
-/// `model` carries the loaded model weights; `entity_type_qnames`
-/// is the per-call label set passed to
-/// [`crate::classifier::ClassifierModel::predict`]. Missing either
-/// produces a degraded extractor whose dispatches skip with an
-/// actionable reason — never silently emit zero results.
-///
-/// `offload` decides which thread the forward pass runs on. It is supplied
-/// here, beside the model, because the answer belongs to the deployment doing
-/// the materialising: only it knows whether the thread that will drive the
-/// tier is also serving requests. A degraded extractor never reaches the
-/// model, so it is wired only into the loaded one.
+/// The detector accepts labels from the pinned schema on each attempt.
 pub fn materialize_classifier_extractor(
-    def: &ExtractorDefinition,
-    model: Option<Arc<dyn ClassifierModel>>,
-    entity_type_qnames: Arc<Vec<String>>,
-    offload: Option<Arc<dyn ClassifierOffload>>,
-) -> Result<ClassifierExtractor, ExtractorError> {
-    if def.kind() != Some(ExtractorKind::Classifier) {
-        return Err(ExtractorError::OutputDecodeFailed {
-            reason: format!("definition kind byte {} is not Classifier", def.kind),
-        });
-    }
-    let ast = decode_definition_blob(&def.definition_blob)?;
-    let threshold = extract_confidence_threshold(&ast).unwrap_or(0.6);
-    let ext = match model {
-        Some(_) if entity_type_qnames.is_empty() => ClassifierExtractor::degraded(
-            def.id(),
-            def.qname(),
-            ast.target,
-            threshold,
-            "no entity-type labels declared by the active schema",
-        ),
-        Some(m) => ClassifierExtractor::new(
-            def.id(),
-            def.qname(),
-            ast.target,
-            threshold,
-            m,
-            entity_type_qnames,
-        )
-        .with_offload(offload),
-        None => ClassifierExtractor::degraded(
-            def.id(),
-            def.qname(),
-            ast.target,
-            threshold,
-            "no classifier configured",
-        ),
-    };
-    Ok(ext)
+    deps: &MaterializeDeps,
+    config: ClassifierDetectionConfig,
+) -> Option<ClassifierExtractor> {
+    Some(ClassifierExtractor::new(
+        Arc::clone(deps.classifier_model.as_ref()?),
+        Arc::clone(deps.classifier_offload.as_ref()?),
+        config,
+    ))
 }
 
 /// Materialise an LLM extractor from a persisted row.
@@ -275,19 +216,7 @@ fn materialize_llm_extractor_core(
     Ok(extractor)
 }
 
-/// Build the extractor registry from the persisted definitions. Walks the
-/// rows, materialises each via the kind-specific path, registers the
-/// runtime instance, and collects per-row errors for diagnostic logging.
-///
-/// Extraction is always-on: every materialisable definition is registered
-/// and there is no per-tier enable/disable gate. An operator-visible LLM
-/// misconfiguration (missing credential, unknown model, uncompilable
-/// schema) registers as `LlmExtractor::degraded` with an actionable
-/// reason rather than being dropped, so only a genuinely corrupt row
-/// — bad JSON blob, unknown kind byte — lands in the error list.
-///
-/// The returned registry MAY be partial — the caller decides what to do
-/// with errors.
+/// Registers explicit extractors. Classifier detection runs through the staged port.
 #[must_use]
 pub fn build_registry_from_definitions(
     defs: &[ExtractorDefinition],
@@ -306,17 +235,7 @@ pub fn build_registry_from_definitions(
                 Ok(p) => registry.register(Arc::new(p)),
                 Err(e) => errors.push((id, e)),
             },
-            Some(ExtractorKind::Classifier) => {
-                match materialize_classifier_extractor(
-                    def,
-                    deps.classifier_model.clone(),
-                    deps.entity_type_qnames.clone(),
-                    deps.classifier_offload.clone(),
-                ) {
-                    Ok(c) => registry.register(Arc::new(c)),
-                    Err(e) => errors.push((id, e)),
-                }
-            }
+            Some(ExtractorKind::Classifier) => {}
             Some(ExtractorKind::Llm) => match materialize_llm_extractor(def, deps) {
                 Ok(l) => registry.register(Arc::new(l)),
                 Err(e) => errors.push((id, e)),
@@ -580,139 +499,26 @@ mod tests {
     }
 
     #[test]
-    fn materialize_classifier_without_model_is_degraded() {
-        let r = row(1, ExtractorKind::Classifier, classifier_def_blob());
-        let labels = Arc::new(vec!["brain:Person".to_string()]);
-        let c = materialize_classifier_extractor(&r, None, labels, None).expect("materialize");
-        assert!(!c.is_loaded());
-    }
-
-    #[test]
-    fn materialize_classifier_with_model_is_loaded() {
-        struct DummyModel;
-        impl ClassifierModel for DummyModel {
-            fn predict(
-                &self,
-                _text: &str,
-                _labels: &[&str],
-            ) -> Result<Vec<crate::classifier::ClassifiedSpan>, ExtractorError> {
-                Ok(vec![])
-            }
-            fn version(&self) -> &str {
-                "dummy"
-            }
-        }
-        let r = row(1, ExtractorKind::Classifier, classifier_def_blob());
-        let labels = Arc::new(vec!["brain:Person".to_string()]);
-        let c =
-            materialize_classifier_extractor(&r, Some(Arc::new(DummyModel)), labels, None).unwrap();
-        assert!(c.is_loaded());
-        assert_eq!(c.target_labels(), &["brain:Person".to_string()]);
-    }
-
-    #[test]
-    fn materialize_classifier_with_model_but_empty_labels_is_degraded() {
-        struct DummyModel;
-        impl ClassifierModel for DummyModel {
-            fn predict(
-                &self,
-                _text: &str,
-                _labels: &[&str],
-            ) -> Result<Vec<crate::classifier::ClassifiedSpan>, ExtractorError> {
-                Ok(vec![])
-            }
-            fn version(&self) -> &str {
-                "dummy"
-            }
-        }
-        let r = row(1, ExtractorKind::Classifier, classifier_def_blob());
-        let c = materialize_classifier_extractor(
-            &r,
-            Some(Arc::new(DummyModel)),
-            Arc::new(Vec::new()),
-            None,
+    fn materialize_classifier_requires_a_model_and_offloader() {
+        assert!(materialize_classifier_extractor(
+            &MaterializeDeps::default(),
+            ClassifierDetectionConfig::default(),
         )
-        .unwrap();
-        assert!(!c.is_loaded(), "empty label snapshot must degrade");
+        .is_none());
     }
 
     #[test]
-    fn materialize_classifier_threads_entity_type_qnames_through_deps() {
-        struct DummyModel;
-        impl ClassifierModel for DummyModel {
-            fn predict(
-                &self,
-                _text: &str,
-                _labels: &[&str],
-            ) -> Result<Vec<crate::classifier::ClassifiedSpan>, ExtractorError> {
-                Ok(vec![])
-            }
-            fn version(&self) -> &str {
-                "dummy"
-            }
-        }
-        let labels = Arc::new(vec![
-            "brain:Person".to_string(),
-            "brain:Organization".to_string(),
-            "brain:Project".to_string(),
-        ]);
-        let deps = MaterializeDeps {
-            llm_max_tokens: None,
-            classifier_model: Some(Arc::new(DummyModel)),
-            classifier_offload: None,
-            entity_type_qnames: labels.clone(),
-            credential_resolver: None,
-            llm_cache: None,
-        };
-        let defs = vec![row(1, ExtractorKind::Classifier, classifier_def_blob())];
-        let (reg, errs) = build_registry_from_definitions(&defs, &deps);
-        assert!(errs.is_empty());
-        let ext = reg.lookup(brain_core::ExtractorId::from(1)).unwrap();
-        // We can't downcast Arc<dyn Extractor>, but we can verify
-        // kind + presence; the label thread-through is exercised in
-        // the classifier::tests label-capture test.
-        assert_eq!(ext.kind(), brain_core::ExtractorKind::Classifier);
-    }
-
-    /// Diagnostic: the seeded system-schema `entity_mentions` pattern
-    /// extractor, materialised verbatim from the DB blob, must emit an
-    /// EntityMention for a surface its patterns cover. This isolates the
-    /// pattern tier from the classifier — if this passes, an `entities=0` ENCODE is
-    /// a write-stage or label-snapshot problem, not a pattern-tier one.
-    ///
-    /// The surface is an initials form, because that is what the seed
-    /// matches. A plain two-word name does not: the seed carries no
-    /// run-of-capitalised-words pattern, since such a pattern reads a
-    /// sentence-initial determiner as part of the name and cuts identifiers
-    /// at punctuation — measured across twelve domains, eight points of
-    /// entity recall.
-    #[cfg(not(miri))]
-    #[test]
-    fn seeded_pattern_extractor_emits_entity_for_an_initials_name() {
+    fn configured_pattern_extractor_emits_a_matched_name() {
         use crate::framework::extractor::ExtractionContext;
         use crate::framework::item::ExtractedItem;
-        use crate::framework::registry::ExtractorRegistry;
         use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
-        use brain_metadata::MetadataDb;
-        use tempfile::TempDir;
 
-        let dir = TempDir::new().unwrap();
-        let db =
-            MetadataDb::open(dir.path().join("metadata.redb")).expect("open seeds system schema");
-        let rtxn = db.read_txn().unwrap();
-        let defs = brain_metadata::extractor_list(&rtxn).expect("extractor_list");
-        drop(rtxn);
-
-        // Find the seeded pattern extractor (brain:entity_mentions).
-        let pattern_def = defs
-            .iter()
-            .find(|d| d.kind() == Some(ExtractorKind::Pattern))
-            .expect("system schema seeds a pattern extractor");
-        let ext = materialize_pattern_extractor(pattern_def)
-            .expect("materialize seeded pattern extractor");
+        let definition = row(1, ExtractorKind::Pattern, pattern_def_blob());
+        let ext =
+            materialize_pattern_extractor(&definition).expect("materialize configured pattern");
 
         let mem = brain_core::Memory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
@@ -721,7 +527,6 @@ mod tests {
             text: Some("P. Sharma joined the platform team as a senior engineer".into()),
             created_at_unix_ms: 0,
             last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
         };
         let reg = ExtractorRegistry::new();
         let ctx = ExtractionContext {
@@ -748,12 +553,12 @@ mod tests {
             .collect();
         assert!(
             !entity_mentions.is_empty(),
-            "seeded pattern extractor must emit at least one entity for entity-rich text; got {:?}",
+            "configured pattern must emit an entity for a matching name; got {:?}",
             result.items,
         );
         assert!(
-            entity_mentions.iter().any(|em| em.text == "P. Sharma"),
-            "expected 'P. Sharma' among emitted mentions; got {:?}",
+            entity_mentions.iter().any(|em| em.text == "Sharma"),
+            "expected 'Sharma' among emitted mentions; got {:?}",
             entity_mentions
                 .iter()
                 .map(|em| &em.text)
@@ -769,7 +574,8 @@ mod tests {
             row(3, ExtractorKind::Classifier, classifier_def_blob()),
         ];
         let (reg, errs) = build_registry_from_definitions(&defs, &MaterializeDeps::default());
-        assert_eq!(reg.len(), 2, "valid rows registered");
+        assert_eq!(reg.len(), 1, "the explicit pattern is registered");
+        assert!(reg.lookup(brain_core::ExtractorId::from(3)).is_none());
         assert_eq!(errs.len(), 1, "bad row produces error");
         assert_eq!(errs[0].0.raw(), 2);
     }
@@ -907,7 +713,7 @@ mod tests {
         );
         let reg = ExtractorRegistry::new();
         let mem = brain_core::Memory {
-            speaker: None,
+            source_context: None,
             id: brain_core::MemoryId::pack(0, 1, 0),
             space: brain_core::SpaceId::new(),
             session_id: brain_core::SessionId(0),
@@ -916,7 +722,6 @@ mod tests {
             text: Some("hi".into()),
             created_at_unix_ms: 0,
             last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
         };
         let ctx = crate::framework::extractor::ExtractionContext {
             memory_namespaces: None,

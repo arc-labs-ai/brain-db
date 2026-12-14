@@ -31,7 +31,7 @@ use brain_protocol::{EdgeDirectionWire, MemoryEdgeWire, MemoryInspectResponse};
 use redb::ReadableTable;
 
 use crate::error::OpError;
-use crate::memory_artifact::{InspectArtifactSource, ReceiptProjection};
+use crate::memory_artifact::{InspectArtifactProjection, InspectArtifactSource};
 
 /// Worst-case CBOR size of one `MemoryEdgeWire` carrying no annotation: the map
 /// header, six text keys with their head bytes, a `u128` peer encoded as a
@@ -72,7 +72,6 @@ pub fn inspect_resident(
     resident: &ResidentSpaceRead,
     keys: &GenerationReadKeys,
     trace: bool,
-    project_receipt: ReceiptProjection,
     lexical: Option<&dyn brain_index::LexicalRetriever>,
 ) -> Result<MemoryInspectResponse, OpError> {
     resident.with_scoped_snapshot(inspect_storage, |txn, scope| {
@@ -104,13 +103,16 @@ pub fn inspect_resident(
             .map_err(inspect_storage)?
             .map_or_else(Vec::new, |v| v.to_vec());
         artifact.receipt = None;
-        let diagnostics = if trace {
-            Some(
-                InspectArtifactSource::new(txn, scope, resident.identity(), keys, &row, &text)
-                    .project(&mut artifact, project_receipt, lexical)?,
-            )
+        let (source_context, assertion_inspect, diagnostics) = if trace {
+            let InspectArtifactProjection {
+                source_context,
+                assertion_inspect,
+                diagnostics,
+            } = InspectArtifactSource::new(txn, scope, resident.identity(), keys, &row, &text)
+                .project(&mut artifact, lexical)?;
+            (source_context, assertion_inspect, Some(diagnostics))
         } else {
-            None
+            (None, None, None)
         };
         let outgoing = list_memory_edges_from(txn, memory_id, None, MAX_EDGES_PER_DIRECTION)
             .map_err(inspect_storage)?;
@@ -138,6 +140,8 @@ pub fn inspect_resident(
             memory_id: memory_id.raw(),
             text,
             artifact,
+            source_context,
+            assertion_inspect,
             edges,
             edge_total_count: Some(edge_total_count),
             edges_truncated,

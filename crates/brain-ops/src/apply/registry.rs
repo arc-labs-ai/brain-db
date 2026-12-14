@@ -40,7 +40,8 @@ fn space_purge_err(e: SpacePurgeError) -> ApplyError {
         | SpacePurgeError::StatementQuestion(_)
         | SpacePurgeError::Aids(_)
         | SpacePurgeError::Namespace(_)
-        | SpacePurgeError::MergeProposal(_) => metadata_fault("space_delete", e),
+        | SpacePurgeError::MergeProposal(_)
+        | SpacePurgeError::SourceDerivation(_) => metadata_fault("space_delete", e),
     }
 }
 

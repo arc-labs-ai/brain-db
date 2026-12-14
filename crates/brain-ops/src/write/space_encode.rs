@@ -146,6 +146,8 @@ impl SpaceEncodeIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::source_context::{Locale, SourceContext};
+    use brain_core::time::{SourceTime, TimePrecision};
     use brain_core::{MemoryKind, Salience, SessionId, SpaceId, TrustTier, MAX_SLOT_INDEX};
 
     const PRIMARY: u32 = 17;
@@ -182,8 +184,21 @@ mod tests {
     }
 
     fn write(identity: SpaceIdentity, namespace: u32, request: RequestId, slot: u64) -> Write {
+        let source_context = SourceContext::new(
+            Some(SourceTime::Instant {
+                nanos: 21,
+                precision: TimePrecision::Nanos,
+                zone: None,
+            }),
+            Some(Locale::new("en-US".into()).unwrap()),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         let phase = Phase::UpsertMemory {
-            speaker: None,
+            source_context: Some(source_context),
             id: MemoryId::pack(namespace, slot, 1),
             text: "quarterly garden plans".into(),
             vector: Box::new([0.25; brain_embed::VECTOR_DIM]),
@@ -193,7 +208,6 @@ mod tests {
             subject: None,
             tier: TrustTier::Observed,
             created_at_unix_nanos: 22,
-            occurred_at_unix_nanos: Some(21),
             arena_slot: slot,
             embedding_model_fp: [59; 16],
             content_hash: None,
@@ -345,7 +359,6 @@ mod tests {
             ] {
                 let mut invalid = write(identity, PRIMARY, request, 1);
                 let Phase::UpsertMemory {
-                    speaker: None,
                     id: memory_id,
                     arena_slot,
                     ..
@@ -384,10 +397,17 @@ mod tests {
             let identity = owner(catalog, PRIMARY, 1, 1);
             let request = RequestId::from([31; 16]);
             let write = write(identity, PRIMARY, request, 0);
-            let [Phase::UpsertMemory { text, vector, .. }] = write.phases.as_slice() else {
+            let [Phase::UpsertMemory {
+                text,
+                vector,
+                source_context,
+                ..
+            }] = write.phases.as_slice()
+            else {
                 unreachable!();
             };
             let buffers = (text.as_ptr(), vector.as_ptr());
+            let expected_source = source_context.clone();
             let intent = SpaceEncodeIntent::new(identity, catalog, request, write).unwrap();
             assert_eq!(intent.namespace(), NamespaceId::from(PRIMARY));
             assert_eq!(intent.memory_id(), MemoryId::pack(PRIMARY, 0, 1));
@@ -403,6 +423,7 @@ mod tests {
             let [Phase::UpsertMemory {
                 text,
                 vector,
+                source_context,
                 arena_slot,
                 ..
             }] = write.phases.as_slice()
@@ -411,6 +432,7 @@ mod tests {
             };
             assert_eq!(buffers, (text.as_ptr(), vector.as_ptr()));
             assert_eq!(text, "quarterly garden plans");
+            assert_eq!(source_context, &expected_source);
             assert_eq!(*arena_slot, 0);
         });
     }

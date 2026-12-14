@@ -339,11 +339,10 @@ impl Conn {
 
 fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -763,6 +762,7 @@ async fn memory_list_filters() {
     let kind = all.items[0].kind;
     assert!(all.items.iter().all(|item| item.kind == kind));
     assert!(all.items.iter().all(|item| item.session_id == 0));
+    assert!(all.items.iter().all(|item| item.said_at.is_none()));
 
     // Kinds: the encoded kind lists everything, another kind lists nothing.
     let wire_kind = match kind {

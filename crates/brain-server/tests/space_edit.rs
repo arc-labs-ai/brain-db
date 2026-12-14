@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
@@ -262,12 +263,10 @@ async fn create_space(client: &mut TcpStream) {
 
 async fn encode(client: &mut TcpStream, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
-
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -833,7 +832,13 @@ async fn relation(client: &mut TcpStream, id: [u8; 16]) -> RelationView {
         act_as: None,
     });
     match call(client, request).await {
-        (_, ResponseBody::RelationGet(got)) => got.relation,
+        (_, ResponseBody::RelationGet(got)) => {
+            assert_eq!(
+                (got.relation.polarity, got.relation.modality),
+                (Polarity::Affirmed, Modality::Actual)
+            );
+            got.relation
+        }
         other => panic!("RELATION_GET failed: {other:?}"),
     }
 }

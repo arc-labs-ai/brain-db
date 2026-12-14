@@ -18,11 +18,10 @@ async fn delegated_encode_requires_a_subject_and_direct_encode_succeeds() {
     service.create_space(space, "reader").await;
 
     let request = EncodeRequest {
-        speaker: None,
         text: "A conversation turn".into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: space.act_as(""),
         wait: WaitMode::Ack,
         allow_duplicates: true,

@@ -1,12 +1,213 @@
-//! Immutable native ENCODE outcomes bound to one exact generation and request.
+//! Native ENCODE outcomes and typed derivation receipts.
 
 use std::num::NonZeroU64;
 use std::ops::Range;
 
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, ComposeDisposition,
+    ComposeReason, ComposedAssertions, DerivationError, DerivationKey, DerivationReceipt,
+    DetectedSpans, SchemaGenerationId, SlotDowngrade, StageState,
+};
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId};
 use brain_storage::wal::payload::{SpaceEncodeEffects, SpaceEncodePayload};
 use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+
+use crate::assertion_ports::OwnerRefusal;
+
+/// Every rejected compose ordinal keeps its reason in the final disposition.
+pub fn build_derivation_receipt(
+    findings: &DetectedSpans,
+    composed: &ComposedAssertions,
+    mut decoded_outcomes: Vec<AdmitReceiptRow>,
+    downgrades: Vec<SlotDowngrade>,
+) -> Result<DerivationReceipt, OwnerRefusal> {
+    let compose = composed.receipt_rows(findings)?;
+    let rejected = compose
+        .outcomes()
+        .iter()
+        .filter_map(|row| match row.outcome {
+            ComposeDisposition::Decoded => None,
+            ComposeDisposition::Rejected(reason) => Some(AdmitReceiptRow {
+                ordinal: row.ordinal,
+                disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    reason,
+                )),
+            }),
+        });
+    if decoded_outcomes.len() != compose.outcomes().len() - rejected.clone().count() {
+        return Err(DerivationError::CandidateCount.into());
+    }
+    decoded_outcomes.extend(rejected);
+    let admit = AdmitRows::new(decoded_outcomes, downgrades)?;
+    Ok(DerivationReceipt::new(
+        StageState::Completed(findings.clone().into_findings()),
+        StageState::Completed(compose),
+        StageState::Completed(admit),
+    )?)
+}
+
+pub struct DerivationSummary<'a> {
+    key: DerivationKey,
+    schema_generation_id: SchemaGenerationId,
+    receipt: Option<&'a DerivationReceipt>,
+}
+
+impl<'a> DerivationSummary<'a> {
+    pub const fn new(
+        key: DerivationKey,
+        schema_generation_id: SchemaGenerationId,
+        receipt: Option<&'a DerivationReceipt>,
+    ) -> Self {
+        Self {
+            key,
+            schema_generation_id,
+            receipt,
+        }
+    }
+
+    pub fn render(self, refusal: Option<&OwnerRefusal>) {
+        use tracing::Level;
+
+        let enabled = if refusal.is_some() {
+            tracing::enabled!(Level::WARN)
+        } else {
+            tracing::enabled!(Level::DEBUG)
+        };
+        if !enabled {
+            return;
+        }
+        let detect = self.receipt.map(DerivationReceipt::detect);
+        let compose = self.receipt.map(DerivationReceipt::compose);
+        let admit = self.receipt.map(DerivationReceipt::admit);
+        let findings = completed(detect).map_or(0, |rows| rows.as_slice().len());
+        let used = completed(compose).map_or(0, |rows| rows.used().len());
+        let unused = completed(compose).map_or(0, |rows| rows.unused().len());
+        let proposed = completed(compose).map_or(0, |rows| rows.outcomes().len());
+        let downgraded = completed(admit).map_or(0, |rows| rows.downgrades().len());
+        let mut counts = AdmissionCounts::default();
+        if let Some(rows) = completed(admit) {
+            for row in rows.outcomes() {
+                counts.record(row.disposition);
+            }
+        }
+        macro_rules! summary_event {
+            ($level:expr) => {
+                tracing::event!(
+                    $level,
+                    memory_id = %format_args!("{:032x}", self.key.memory_id().raw()),
+                    generation = self.key.generation().get(),
+                    schema_generation_id = %blake3::Hash::from_bytes(
+                        *self.schema_generation_id.as_bytes(),
+                    ),
+                    detect = stage_status(detect),
+                    compose = stage_status(compose),
+                    admit = stage_status(admit),
+                    findings,
+                    used,
+                    unused,
+                    proposed,
+                    admitted = counts.admitted,
+                    dropped = counts.dropped,
+                    downgraded,
+                    malformed_candidate = counts.malformed_candidate,
+                    malformed_citation = counts.malformed_citation,
+                    malformed_time = counts.malformed_time,
+                    malformed_quantity = counts.malformed_quantity,
+                    limit_exceeded = counts.limit_exceeded,
+                    invalid_citation = counts.invalid_citation,
+                    invalid_reference = counts.invalid_reference,
+                    cyclic_reference = counts.cyclic_reference,
+                    invalid_role_shape = counts.invalid_role_shape,
+                    incompatible_value = counts.incompatible_value,
+                    invalid_assertion = counts.invalid_assertion,
+                    refusal = refusal.map(refusal_code),
+                    "assertion derivation"
+                );
+            };
+        }
+        if refusal.is_some() {
+            summary_event!(Level::WARN);
+        } else {
+            summary_event!(Level::DEBUG);
+        }
+    }
+}
+
+fn completed<T, E>(stage: Option<&StageState<T, E>>) -> Option<&T> {
+    match stage {
+        Some(StageState::Completed(rows)) => Some(rows),
+        _ => None,
+    }
+}
+
+fn stage_status<T, E>(stage: Option<&StageState<T, E>>) -> Option<&'static str> {
+    Some(match stage? {
+        StageState::NotRun => "not_run",
+        StageState::Failed(_) => "failed",
+        StageState::Completed(_) => "completed",
+    })
+}
+
+fn refusal_code(refusal: &OwnerRefusal) -> &'static str {
+    match refusal {
+        OwnerRefusal::WrongScope => "wrong_scope",
+        OwnerRefusal::SourceNotActive => "source_not_active",
+        OwnerRefusal::StaleSourceRevision => "stale_source_revision",
+        OwnerRefusal::StaleSchemaGeneration => "stale_schema_generation",
+        OwnerRefusal::StaleDerivationGeneration => "stale_derivation_generation",
+        OwnerRefusal::ReservationExpired => "reservation_expired",
+        OwnerRefusal::InvalidRows(_) => "invalid_rows",
+        OwnerRefusal::EffectsLimit => "effects_limit",
+        OwnerRefusal::EffectsMismatch => "effects_mismatch",
+        OwnerRefusal::Projection { .. } => "projection",
+        OwnerRefusal::TicketMismatch => "ticket_mismatch",
+        OwnerRefusal::Publication(_) => "publication",
+    }
+}
+
+#[derive(Default)]
+struct AdmissionCounts {
+    admitted: usize,
+    dropped: usize,
+    malformed_candidate: usize,
+    malformed_citation: usize,
+    malformed_time: usize,
+    malformed_quantity: usize,
+    limit_exceeded: usize,
+    invalid_citation: usize,
+    invalid_reference: usize,
+    cyclic_reference: usize,
+    invalid_role_shape: usize,
+    incompatible_value: usize,
+    invalid_assertion: usize,
+}
+
+impl AdmissionCounts {
+    fn record(&mut self, disposition: AdmissionDisposition) {
+        let AdmissionDisposition::Dropped(reason) = disposition else {
+            self.admitted += 1;
+            return;
+        };
+        self.dropped += 1;
+        let count = match reason {
+            AdmissionReason::ComposeRejected(reason) => match reason {
+                ComposeReason::MalformedCandidate => &mut self.malformed_candidate,
+                ComposeReason::MalformedCitation => &mut self.malformed_citation,
+                ComposeReason::MalformedTime => &mut self.malformed_time,
+                ComposeReason::MalformedQuantity => &mut self.malformed_quantity,
+                ComposeReason::LimitExceeded => &mut self.limit_exceeded,
+            },
+            AdmissionReason::InvalidCitation => &mut self.invalid_citation,
+            AdmissionReason::InvalidReference => &mut self.invalid_reference,
+            AdmissionReason::CyclicReference => &mut self.cyclic_reference,
+            AdmissionReason::InvalidRoleShape => &mut self.invalid_role_shape,
+            AdmissionReason::IncompatibleValue => &mut self.incompatible_value,
+            AdmissionReason::InvalidAssertion => &mut self.invalid_assertion,
+        };
+        *count += 1;
+    }
+}
 
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_encode_receipts");
 
@@ -694,7 +895,7 @@ mod tests {
         use brain_storage::wal::payload::{EncodePayload, SpaceEncodeStage};
         let expected = receipt(identity(1, 2, 3), 5, 123);
         let body = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: expected.memory_id(),
             request_id: RequestId::from([9; 16]),
             space_id: expected.identity().space(),
@@ -712,7 +913,6 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: expected.operation_time_unix_nanos(),
             subject: None,
             tier: 1,

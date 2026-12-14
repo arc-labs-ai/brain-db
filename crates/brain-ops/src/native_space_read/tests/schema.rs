@@ -1,11 +1,12 @@
 use super::*;
-use brain_core::{NamespaceId, SpaceId, StatementKind};
+use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::space_schema::{
-    commit_space_schema, PredicateCardinality, PredicateDecl, QualifiedName, RelationTypeDecl,
-    SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin, SpaceSchemaRequest,
+    commit_space_schema, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin, SpaceSchemaRequest,
 };
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
-use brain_protocol::schema::{parse_schema, ObjectTypeDecl, SchemaItem, StatementKindAst};
+use brain_protocol::schema::{
+    parse_schema, validate, ObjectTypeDecl, SchemaItem, StatementKindAst,
+};
 use brain_protocol::{SchemaGetResponse, SchemaListResponseFrame};
 use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
@@ -58,30 +59,21 @@ fn listed(db: &MetadataDb, scope: RowScope, body: RequestBody) -> SchemaListResp
     }
 }
 
-fn name(qualified: &str) -> QualifiedName {
-    QualifiedName::new(qualified).unwrap()
-}
-
 /// Declares in `scope` an `acme:Team` entity type, a single-valued volatile
 /// `acme:role` constrained to attributes, a multi-valued `acme:likes`, and an
 /// `acme:member_of` relation from any type to `acme:Team`.
 fn declare(db: &MetadataDb, scope: RowScope) {
-    let decls = SpaceSchemaDecls::new(
-        vec![name("acme:Team")],
-        vec![
-            PredicateDecl::new(
-                name("acme:role"),
-                PredicateCardinality::Single,
-                true,
-                Some(StatementKind::Attribute),
-            )
-            .unwrap(),
-            PredicateDecl::new(name("acme:likes"), PredicateCardinality::Multi, false, None)
-                .unwrap(),
-        ],
-        vec![RelationTypeDecl::new(name("acme:member_of"), None, Some("acme:Team")).unwrap()],
+    let schema = parse_schema(
+        r#"
+        namespace acme
+        define entity_type Team { attributes {} }
+        define predicate role { kind: Attribute object: Any stateful: true volatile: true }
+        define predicate likes { kind: Any object: Any stateful: false }
+        define relation_type member_of { from: Any to: Team cardinality: many-to-many }
+        "#,
     )
     .unwrap();
+    let decls = SpaceSchemaDecls::from_schema(validate(&schema).unwrap()).unwrap();
     let identity = SpaceIdentity::new(
         NamespaceUuid::allocate(),
         SpaceId::from(scope.space_id_bytes),

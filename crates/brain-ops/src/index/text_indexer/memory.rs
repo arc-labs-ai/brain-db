@@ -39,7 +39,9 @@ use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
 pub enum MemoryTextOp {
     Upsert {
         id: MemoryId,
+        /// Utterance bytes for the lexical body.
         text: String,
+        /// Source author for the separate speaker field.
         speaker: Option<String>,
         /// The memory's HyPE questions, appended to the indexed body so the
         /// lexical lane matches a cue phrased as a question. Empty at encode
@@ -338,9 +340,8 @@ pub enum ReindexError {
     InvalidKind(String),
     #[error("memory identity is inconsistent with its scoped record")]
     MemoryScope,
-    /// The memory's text is sealed under its subject's data key and could not
-    /// be opened — or no key source is attached. Coarse (**I5**).
-    #[error("memory text payload: {0}")]
+    /// Text and source context require the memory's scoped payload key.
+    #[error("memory payload: {0}")]
     Payload(#[from] brain_metadata::tables::memory_payload::MemoryPayloadError),
     #[error("memory entity binding: {0}")]
     Entity(#[from] EntityOpError),
@@ -408,7 +409,6 @@ pub struct MemoryDocument {
     created_at_unix_ms: u64,
     session: SessionId,
     record_time_ns: Option<u64>,
-    event_time_ns: Option<u64>,
     entities: Vec<EntityId>,
 }
 
@@ -443,17 +443,21 @@ impl MemoryDocument {
         let Some(text) = texts.get_string_of_row(meta)? else {
             return Ok(None);
         };
+        let source_context = meta.open_source_context(keys)?;
+        let speaker = source_context
+            .as_ref()
+            .and_then(|source| source.speaker())
+            .map(|speaker| speaker.name().to_owned());
         Ok(Some(Self {
             id: meta.memory_id(),
             text,
-            speaker: meta.open_speaker(keys)?,
+            speaker,
             questions: Vec::new(),
             space: SpaceId::from(meta.space_id_bytes),
             kind: kind_from_u64(u64::from(meta.kind))?,
             created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
             session: SessionId(meta.session_id),
             record_time_ns: Some(meta.created_at_unix_nanos),
-            event_time_ns: meta.occurred_at_unix_nanos,
             entities: memory_entities(txn, meta, entity_keys)?,
         }))
     }
@@ -582,7 +586,6 @@ pub struct MemoryDocumentFields {
     created_at: Field,
     session: Field,
     record_time: Field,
-    event_time: Field,
     entity: Field,
 }
 
@@ -602,7 +605,6 @@ impl MemoryDocumentFields {
             created_at: get("created_at")?,
             session: get("session")?,
             record_time: get("record_time_ns")?,
-            event_time: get("event_time_ns")?,
             entity: get("entity_id")?,
         })
     }
@@ -623,9 +625,6 @@ impl MemoryDocumentFields {
         doc.add_u64(self.session, memory.session.raw());
         if let Some(time) = memory.record_time_ns {
             doc.add_u64(self.record_time, time);
-        }
-        if let Some(time) = memory.event_time_ns {
-            doc.add_u64(self.event_time, time);
         }
         for entity in &memory.entities {
             doc.add_bytes(self.entity, &entity.to_bytes());
@@ -1375,7 +1374,6 @@ fn apply_unstamped(
                 created_at_unix_ms,
                 session: SessionId(session),
                 record_time_ns: None,
-                event_time_ns: None,
                 entities: Vec::new(),
             };
             upsert_document(writer, fields, &document)?;

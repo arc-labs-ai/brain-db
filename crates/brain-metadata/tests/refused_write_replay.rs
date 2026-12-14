@@ -224,7 +224,7 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
     )
     .expect("the fixture key source holds the space-level payload key");
     EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: mid(slot),
         request_id: rid(slot as u8),
         space_id: aid(byte),
@@ -242,7 +242,6 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
         response_payload: vec![],
         deduplicate: false,
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: T0,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,

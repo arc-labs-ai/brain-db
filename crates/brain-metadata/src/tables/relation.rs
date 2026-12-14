@@ -2,7 +2,7 @@
 //!
 //! The `(from, to, type)` pair lives in the unified
 //! [`crate::tables::edge::EDGES_TABLE`]; this module owns the
-//! per-relation fields that have no substrate analog — confidence,
+//! per-relation fields that have no substrate analog — qualifiers, confidence,
 //! validity window, supersession chain, evidence pointers,
 //! tombstone state, and the per-row properties.
 //!
@@ -65,6 +65,7 @@ use crate::tables::entity_mention::{
     MentionKeyError, MentionSeal, RowAad, SubjectDataKeys, SubjectId,
 };
 use crate::tables::scope::RowScope;
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::Relation;
 use brain_core::{
     EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, RelationId, RelationTypeId, SpaceId,
@@ -449,6 +450,10 @@ pub struct RelationMetadata {
     pub to_tag: u8,
     pub to_bytes: [u8; 16],
     pub relation_type_id: u32,
+    #[rkyv(with = qualification_codec::PolarityTag)]
+    polarity: Polarity,
+    #[rkyv(with = qualification_codec::ModalityTag)]
+    modality: Modality,
     pub chain_root_bytes: [u8; 16],
     /// The subject whose memory asserted this relation. Its data key is
     /// the only key that opens `sealed_properties`, and destroying that
@@ -584,9 +589,65 @@ impl RelationMetadata {
     pub fn is_tombstoned(&self) -> bool {
         self.tombstoned != 0
     }
+
+    #[must_use]
+    pub const fn polarity(&self) -> Polarity {
+        self.polarity
+    }
+
+    #[must_use]
+    pub const fn modality(&self) -> Modality {
+        self.modality
+    }
 }
 
 impl_redb_rkyv_value!(RelationMetadata, "brain_metadata::RelationMetadata");
+
+mod qualification_codec {
+    use brain_core::nodes::assertion::{Modality, Polarity};
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(remote = Polarity)]
+    pub enum PolarityTag {
+        Affirmed,
+        Denied,
+    }
+
+    impl From<PolarityTag> for Polarity {
+        fn from(tag: PolarityTag) -> Self {
+            match tag {
+                PolarityTag::Affirmed => Self::Affirmed,
+                PolarityTag::Denied => Self::Denied,
+            }
+        }
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(remote = Modality)]
+    pub enum ModalityTag {
+        Actual,
+        Habitual,
+        Planned,
+        Scheduled,
+        Hypothetical,
+        Permitted,
+        Desired,
+    }
+
+    impl From<ModalityTag> for Modality {
+        fn from(tag: ModalityTag) -> Self {
+            match tag {
+                ModalityTag::Actual => Self::Actual,
+                ModalityTag::Habitual => Self::Habitual,
+                ModalityTag::Planned => Self::Planned,
+                ModalityTag::Scheduled => Self::Scheduled,
+                ModalityTag::Hypothetical => Self::Hypothetical,
+                ModalityTag::Permitted => Self::Permitted,
+                ModalityTag::Desired => Self::Desired,
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Projections — Relation (brain-core) ↔ RelationMetadata (rkyv row).
@@ -630,6 +691,8 @@ pub fn metadata_from_relation(
         to_tag: NodeRef::Entity(r.to_entity).tag(),
         to_bytes: r.to_entity.to_bytes(),
         relation_type_id: r.relation_type.raw(),
+        polarity: r.polarity,
+        modality: r.modality,
         chain_root_bytes: r.chain_root.to_bytes(),
         asserted_by_bytes: attribution.subject().map(SubjectId::to_bytes),
         sealed_properties,
@@ -676,6 +739,8 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
         relation_type: RelationTypeId::from(m.relation_type_id),
         from_entity,
         to_entity,
+        polarity: m.polarity(),
+        modality: m.modality(),
         properties_blob: Vec::new(),
         confidence: m.confidence,
         evidence,

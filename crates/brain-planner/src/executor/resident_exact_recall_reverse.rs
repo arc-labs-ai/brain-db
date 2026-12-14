@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use brain_core::{
-    EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, PredicateId, RelationId,
+    EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, PredicateId, Relation, RelationId,
     RelationTypeId, StatementId, StatementObject,
 };
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
@@ -483,6 +483,10 @@ impl ReverseLane<'_, '_, '_> {
             }
             if !self.read.opens_relation(id, &row) {
                 self.refuse(RecallTraceRefusal::NotVisible);
+                continue;
+            }
+            if !Relation::is_default_traversable(row.polarity(), row.modality()) {
+                self.refuse(RecallTraceRefusal::RelationMismatch);
                 continue;
             }
             for &memory_bytes in &row.evidence_inline {

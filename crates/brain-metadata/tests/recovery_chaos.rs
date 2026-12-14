@@ -178,7 +178,7 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
     )
     .expect("the fixture key source holds the space-level payload key");
     EncodePayload {
-        sealed_speaker: Vec::new(),
+        sealed_source_context: Vec::new(),
         memory_id: mid(slot, 1),
         request_id: rid(byte),
         space_id: aid(byte),
@@ -199,7 +199,6 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
         // record only for a write that asked to deduplicate, because replay
         // can no longer compute one from a sealed text.
         content_hash: None,
-        occurred_at_unix_nanos: None,
         created_at_unix_nanos: T0,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,
@@ -263,6 +262,8 @@ fn sample_relation_link(rid_byte: u8, ty: RelationTypeId) -> RelationLinkPayload
         relation_type_id: ty,
         chain_root: relid(rid_byte),
         confidence: 0.9,
+        polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+        modality: brain_core::nodes::assertion::Modality::Actual,
         valid_from_unix_nanos: Some(T0),
         valid_to_unix_nanos: None,
         supersedes: None,

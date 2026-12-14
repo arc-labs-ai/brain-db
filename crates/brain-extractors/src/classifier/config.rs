@@ -4,9 +4,47 @@ use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device};
 
+use super::model::GroupedClassifyRequest;
 use super::{
     DEFAULT_CLASSIFIER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
 };
+use crate::framework::{assertion_stages::DetectInput, extractor::ExtractorError};
+
+/// Acceptance settings for active-schema detection.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassifierDetectionConfig {
+    threshold: f32,
+}
+
+impl ClassifierDetectionConfig {
+    pub fn new(threshold: f32) -> Result<Self, ExtractorError> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(ExtractorError::FeatureExtractionFailed {
+                reason: "classifier acceptance threshold must be between zero and one".into(),
+            });
+        }
+        Ok(Self { threshold })
+    }
+
+    pub const fn threshold(self) -> f32 {
+        self.threshold
+    }
+
+    pub fn request(
+        self,
+        input: &DetectInput<'_>,
+    ) -> Result<GroupedClassifyRequest, ExtractorError> {
+        GroupedClassifyRequest::new(input, None)
+    }
+}
+
+impl Default for ClassifierDetectionConfig {
+    fn default() -> Self {
+        Self {
+            threshold: DEFAULT_CLASSIFIER_THRESHOLD,
+        }
+    }
+}
 
 // Runtime fingerprint of the verified packed Multi bundle installed by bootstrap-model.sh.
 const BUNDLED_MODEL_FINGERPRINT: &str = "f7e810605dad8a27f316cfaa1c52d7fa";

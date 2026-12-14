@@ -117,6 +117,8 @@ pub enum PredicateMatch<'a> {
 #[derive(Debug)]
 pub struct ActiveVocabulary {
     schema: Arc<AssertionSchema>,
+    person: Option<EntityTypeId>,
+    work: Option<EntityTypeId>,
     surfaces: BTreeMap<String, PredicateId>,
     options: BTreeMap<PredicateId, PredicateOptions>,
 }
@@ -128,6 +130,17 @@ struct PredicateOptions {
 }
 
 impl ActiveVocabulary {
+    pub fn source_type(
+        &self,
+        role: brain_core::nodes::assertion::SourceRole,
+    ) -> Option<EntityTypeId> {
+        use brain_core::nodes::assertion::SourceRole;
+        match role {
+            SourceRole::Speaker | SourceRole::Listener => self.person,
+            SourceRole::Document => self.work,
+        }
+    }
+
     pub fn schema(&self) -> &Arc<AssertionSchema> {
         &self.schema
     }
@@ -316,6 +329,8 @@ impl ActiveVocabulary {
         )?;
         Ok(Self {
             schema: Arc::new(schema),
+            person: entities.get("brain:Person").copied(),
+            work: entities.get("brain:Work").copied(),
             surfaces,
             options,
         })

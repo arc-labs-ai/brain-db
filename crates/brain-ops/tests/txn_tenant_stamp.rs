@@ -121,11 +121,10 @@ fn txn_buffered_memory_is_stamped_with_caller_namespace() {
 
         let prepared = ValidatedNativeEncode::new(
             EncodeRequest {
-                speaker: None,
                 text: "the acme deployment shipped on friday".into(),
                 session_id: 1,
                 txn_id: Some(txn.id),
-                occurred_at_unix_nanos: None,
+                source_context: None,
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: false,

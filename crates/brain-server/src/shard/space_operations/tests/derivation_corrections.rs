@@ -1,26 +1,21 @@
-//! Extraction self-correction through the derivation port: the duplicate
-//! search over a space's published generation, and recall of retracted
-//! statements at historical cutoffs.
+//! Exact-space entity binding during assertion admission and historical recall
+//! after an explicit statement retraction.
 
 use std::time::Instant;
 
-use brain_core::{ExtractorId, StatementId, StatementKind, SubjectId};
+use brain_core::nodes::statement::TombstoneReason;
+use brain_core::SubjectId;
 use brain_index::{
     LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItemId,
     TantivyLexicalRetriever,
 };
-use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::tables::statement::OpenStatementRows;
-use brain_metadata::{
-    DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject,
-    DerivedRetraction, DerivedStatement, QualifiedName,
-};
 use brain_ops::index::text_indexer::{
     lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalUpdates,
     StatementTextDispatcher,
 };
 use brain_protocol::RetrieverNameWire;
-use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPortError};
+use brain_workers::workers::DerivationMemberOutcome;
 use redb::ReadableTable;
 
 use super::derivation::{encode, target};
@@ -28,49 +23,16 @@ use super::*;
 
 const SUBJECT: [u8; 16] = [9; 16];
 
-fn person(name: &str) -> DerivedEntity {
-    DerivedEntity::new(
-        EntityId::new(),
-        QualifiedName::parse("brain:Person").unwrap(),
-        name.into(),
-        Vec::new(),
-        0.9,
-    )
-    .unwrap()
-}
-
-fn works_at() -> QualifiedName {
-    QualifiedName::parse("test:works_at").unwrap()
-}
-
-fn lookup(name: &str) -> (QualifiedName, String) {
-    (QualifiedName::parse("brain:Person").unwrap(), name.into())
-}
-
 /// Commit one member's settlement at `lsn` and return its outcome.
 async fn commit(
     owner: &Arc<SpaceOperations>,
     drain: &flume::Receiver<WalAppendMessage>,
     target: SpaceDerivationTarget,
-    member: (MemoryId, DerivationSettlement),
+    memory: MemoryId,
     lsn: u64,
 ) -> DerivationMemberOutcome {
-    let commit = glommio::spawn_local(owner.clone().commit_derivations(
-        target,
-        vec![with_attempt(member.0, member.1, {
-            let key = SlotKey::new(target.namespace(), target.space()).unwrap();
-            let (_, read) = owner
-                .registry
-                .acquire_read(key, owner.wait_until(None), None)
-                .await
-                .unwrap();
-            read.records()
-                .memory_get(member.0)
-                .unwrap()
-                .unwrap()
-                .encoded_at_lsn
-        })],
-    ));
+    let member = AssertionFixture::PERSON.load(owner, target, memory).await;
+    let commit = glommio::spawn_local(owner.clone().commit_derivations(target, vec![member]));
     let message = drain.recv_async().await.unwrap();
     deliver(message, owner, Lsn(lsn));
     let mut outcomes = commit.await.unwrap();
@@ -78,59 +40,58 @@ async fn commit(
     outcomes.remove(0)
 }
 
-/// The search reads the published generation of its own space: an exact
-/// name and a same-subject token subset attach to the one entity, an
-/// unrelated surface decides nothing, and the sibling space holds nothing.
+/// Repeated cited names resolve to one entity in the publishing space.
 #[test]
 fn candidates_attach_to_the_spaces_own_entity() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
-        encode(&fixture, &owner, &drain, 1, 1).await;
         let first = target(&fixture, fixture.first);
-        let graph = DerivedGraph::new(vec![person("Priya Nair")], Vec::new(), Vec::new()).unwrap();
-        let outcome = commit(
-            &owner,
-            &drain,
-            first,
-            (fixture.memory(1), DerivationSettlement::Graph(graph)),
-            2,
-        )
-        .await;
-        assert!(matches!(outcome, DerivationMemberOutcome::Committed(_)));
+        for slot in 1..=2 {
+            encode(&fixture, &owner, &drain, slot, slot * 2 - 1).await;
+            let outcome = commit(&owner, &drain, first, fixture.memory(slot), slot * 2).await;
+            let DerivationMemberOutcome::Committed(committed) = outcome else {
+                panic!("named assertion must commit");
+            };
+            assert_eq!(committed.fact_documents()[0].subject_name, "Priya Nair");
+        }
 
-        let subject = SubjectId::from_bytes(SUBJECT);
-        let lookups = vec![lookup("Priya Nair"), lookup("Priya"), lookup("Zed Quill")];
-        let verdicts = owner
-            .clone()
-            .derivation_candidates(first, subject, lookups.clone())
-            .await
-            .unwrap();
-        let [FuzzyVerdict::Attach(exact), FuzzyVerdict::Attach(subset), FuzzyVerdict::None] =
-            verdicts.as_slice()
-        else {
-            panic!("exact and subset attach, the stranger decides nothing: {verdicts:?}");
+        let read_entities = |read: super::super::registry::SlotRead| {
+            read.records()
+                .with_scoped_snapshot(unavailable, |txn, scope| {
+                    brain_metadata::entity::ops::entity_resolve_alias_all_types(
+                        txn,
+                        read.keys(),
+                        scope,
+                        "Priya Nair",
+                    )
+                    .map_err(unavailable)
+                })
+                .unwrap()
         };
-        assert_eq!(exact, subset);
-
-        let sibling = target(&fixture, fixture.sibling);
-        let verdicts = owner
-            .clone()
-            .derivation_candidates(sibling, subject, lookups)
-            .await
-            .unwrap();
+        let first_key = SlotKey::new(first.namespace(), first.space()).unwrap();
+        let sibling_key = SlotKey::new(fixture.namespace, fixture.sibling.space()).unwrap();
         assert_eq!(
-            verdicts,
-            [FuzzyVerdict::None, FuzzyVerdict::None, FuzzyVerdict::None]
+            read_entities(
+                owner
+                    .published(first_key, None)
+                    .await
+                    .unwrap()
+                    .read()
+                    .unwrap()
+            )
+            .len(),
+            1
         );
-
-        assert!(matches!(
+        assert!(read_entities(
             owner
-                .clone()
-                .derivation_candidates(first, subject, Vec::new())
-                .await,
-            Err(SpaceDerivationPortError::Refused(_))
-        ));
+                .published(sibling_key, None)
+                .await
+                .unwrap()
+                .read()
+                .unwrap()
+        )
+        .is_empty());
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.close().await;
     });
@@ -173,32 +134,8 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         encode(&fixture, &owner, &drain, 2, 2).await;
         let first = target(&fixture, fixture.first);
 
-        let claim = StatementId::new();
-        let stated = DerivedGraph::new(
-            vec![person("Priya Nair")],
-            vec![DerivedStatement::new(
-                claim,
-                StatementKind::Fact,
-                DerivedNode::Derived(0),
-                works_at(),
-                DerivedObject::Text("Google".into()),
-                0.9,
-                ExtractorId::from(1),
-                false,
-                None,
-            )
-            .unwrap()],
-            Vec::new(),
-        )
-        .unwrap();
-        let DerivationMemberOutcome::Committed(stated) = commit(
-            &owner,
-            &drain,
-            first,
-            (fixture.memory(1), DerivationSettlement::Graph(stated)),
-            3,
-        )
-        .await
+        let DerivationMemberOutcome::Committed(stated) =
+            commit(&owner, &drain, first, fixture.memory(1), 3).await
         else {
             panic!("the stating member commits");
         };
@@ -207,29 +144,25 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
             .into_documents()
             .try_into()
             .expect("one statement document");
-        assert_eq!(document.id, claim);
+        let claim = document.id;
 
-        let retracting = DerivedGraph::new(vec![person("Priya Nair")], Vec::new(), Vec::new())
-            .unwrap()
-            .with_retractions(vec![DerivedRetraction::new(
-                DerivedNode::Derived(0),
-                works_at(),
-                DerivedObject::Text("google".into()),
-            )
-            .unwrap()])
-            .unwrap();
-        let DerivationMemberOutcome::Committed(retracted) = commit(
-            &owner,
-            &drain,
-            first,
-            (fixture.memory(2), DerivationSettlement::Graph(retracting)),
-            4,
-        )
-        .await
-        else {
-            panic!("the retracting member commits");
-        };
-        assert_eq!(retracted.counts().retracted, 1);
+        let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes(SUBJECT)));
+        let retract = glommio::spawn_local(owner.clone().edit(
+            caller.clone(),
+            brain_protocol::envelope::request::RequestBody::StatementRetract(
+                brain_protocol::StatementRetractRequest {
+                    statement_id: claim.to_bytes(),
+                    reason: TombstoneReason::Retract.as_u8(),
+                    reason_message: "the source claim was withdrawn".into(),
+                    act_as: None,
+                },
+            ),
+        ));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(4));
+        assert!(matches!(
+            retract.await.unwrap(),
+            brain_protocol::envelope::response::ResponseBody::StatementRetract(_)
+        ));
 
         let retriever = Arc::new(TantivyLexicalRetriever::new(indexes));
         let postings = retriever
@@ -279,7 +212,6 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         );
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, fixture._root.path())
             .with_lexical_retriever(retriever);
-        let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes(SUBJECT)));
         let mut request = super::isolation::recall_request(None);
         request.cue_text = "Google".into();
         request.as_of_record_time_unix_nanos = Some(invalidated_at - 1);

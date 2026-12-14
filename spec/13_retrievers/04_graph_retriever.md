@@ -9,6 +9,21 @@ graph laid out in §02 (entities, statements, relations) and
 stored per §10 (table layout). It walks the redb tables for
 entities, statements, and relations.
 
+Default expansion follows only `affirmed` relations whose modality is
+`actual` or `habitual`. Forward and reverse recall graph votes use the
+same `Relation::is_default_traversable` rule. An ineligible relation cannot
+form a hop or contribute a graph vote to recall fusion.
+
+Direct `RELATION_GET`, `RELATION_LIST_FROM`, `RELATION_LIST_TO`, and
+relation-backed `GRAPH_FETCH` rows can expose every qualifier pair under
+their existing scope, filters, and lifecycle rules. Each returned relation
+carries its stored `polarity` and `modality`. A `denied` / `scheduled`
+relation or an `affirmed` / `permitted` relation can therefore appear in
+these reads while contributing zero hops and zero graph votes. See the
+[relation model](../02_data_model/08_relation.md) for admission and the
+[typed graph frames](../04_wire_protocol/08_typed_graph_frames.md#relation-qualification)
+for response fields.
+
 ## 1. Surface
 
 Trait shape:
@@ -23,7 +38,7 @@ pub trait GraphRetriever: Send + Sync {
 }
 
 pub enum GraphQuery {
-    /// BFS from `anchor` outward up to `depth`. Three knobs:
+    /// BFS over eligible relations from `anchor` up to `depth`. Three knobs:
     /// direction of relation traversal, optional whitelist of
     /// relation types, and whether to emit statements about
     /// the visited entities alongside the entities + relations.
@@ -43,7 +58,7 @@ pub enum GraphQuery {
         max_depth: u8,
     },
     /// Closed neighbourhood: every entity / relation /
-    /// statement reachable within `depth` hops of `anchor`.
+    /// statement reachable by eligible hops within `depth` of `anchor`.
     Subgraph {
         anchor: EntityId,
         depth: u8,
@@ -107,7 +122,7 @@ rank, not score (§13/01).
 
 ### Star
 
-BFS from `anchor` along relations matching the optional
+BFS from `anchor` along eligible relations matching the optional
 `relation_types` whitelist in `direction`. At each hop:
 
 1. Expand the current frontier of entities by following
@@ -124,7 +139,7 @@ Loops are broken via a visited-set keyed by `EntityId`.
 
 ### Path
 
-Find paths from `from` to `to` up to `max_depth`. Algorithm:
+Find paths along eligible relations from `from` to `to` up to `max_depth`. Algorithm:
 single-source BFS from `from` with early termination when `to`
 is dequeued; if multiple paths of the same length exist, all
 are emitted (up to `top_k`).
@@ -147,8 +162,8 @@ in §13/05.
 
 ### Subgraph
 
-Closed neighbourhood of `anchor` within `depth` hops. Emits
-every entity, relation, and statement reachable. No
+Closed neighbourhood of `anchor` within `depth` eligible hops. Emits
+reachable entities and statements, and the eligible relations traversed. No
 `relation_types` filter (it's the whole subgraph by
 definition); to filter, use `Star`.
 
@@ -189,6 +204,7 @@ Per §13/05 §"Filter as retriever vs filter":
 
 | Filter | Push-down |
 |---|---|
+| Polarity and modality | Apply default eligibility before a relation enters the frontier or earns a graph vote. |
 | `relation_types` | Pushed into BFS expansion — relations not matching the whitelist are not followed. |
 | `direction` | Same. |
 | `include_statements` | Same — skips the statement table read entirely when false. |

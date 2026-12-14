@@ -166,14 +166,19 @@ impl NativeSpaceRead {
     ) -> Result<ResponseBody, OpError> {
         Ok(match self.0 {
             SpaceRead::MemoryList(request) => {
-                // A text that exists and does not open refuses: an erased
-                // subject's memory is never listed as present and empty.
+                // Unreadable source payloads refuse the page.
                 let texts = TextReader::open(txn, Some(keys), scope)
                     .map_err(|e| OpError::Internal(format!("text read: {e}")))?;
                 ResponseBody::MemoryList(memory_list_in(txn, scope, request, |row| {
-                    texts
+                    let text = texts
                         .get_string_of_row(row)
-                        .map_err(|e| OpError::Internal(format!("text read: {e}")))
+                        .map_err(|e| OpError::Internal(format!("text read: {e}")))?
+                        .unwrap_or_default();
+                    let source = row
+                        .open_source_context(Some(keys))
+                        .map_err(|e| OpError::Internal(format!("source context read: {e}")))?;
+                    let said_at = source.as_ref().and_then(|source| source.said_at()).copied();
+                    Ok((text, said_at))
                 })?)
             }
             SpaceRead::StatementGet(request) => {

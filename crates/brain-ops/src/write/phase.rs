@@ -17,6 +17,8 @@
 //!   no LLM, no network. Strategies (the things that compute derived
 //!   phases) do that ahead of submit; apply functions only mutate redb.
 
+use brain_core::nodes::assertion::{Modality, Polarity};
+use brain_core::nodes::source_context::SourceContext;
 use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, Salience, SessionId, TrustTier};
 use brain_core::{
     Entity, EntityAttributes, EntityId, EntityTypeId, EvidenceEntry, EvidenceOverflowId,
@@ -49,7 +51,8 @@ pub enum Phase {
     /// the encoded text, the embedding vector, and all per-memory
     /// metadata. Wire-level `Encode` produces one of these per request.
     UpsertMemory {
-        speaker: Option<String>,
+        /// Provenance of the utterance, with its own optional said-at.
+        source_context: Option<SourceContext>,
         id: MemoryId,
         text: String,
         vector: Box<[f32; VECTOR_DIM]>,
@@ -73,10 +76,6 @@ pub enum Phase {
         /// claim extracted from the memory takes the `MIN` over it.
         tier: TrustTier,
         created_at_unix_nanos: u64,
-        /// Client-supplied event time (when the content actually
-        /// happened), distinct from `created_at_unix_nanos` (server write
-        /// time). `None` when the client didn't supply one.
-        occurred_at_unix_nanos: Option<u64>,
         /// Slot in the per-shard memory arena.
         arena_slot: u64,
         /// Embedding-model fingerprint stamped on the stored row. The
@@ -202,6 +201,8 @@ pub enum Phase {
         session: SessionId,
         from: EntityId,
         to: EntityId,
+        polarity: Polarity,
+        modality: Modality,
         confidence: f32,
         evidence_memories: Vec<MemoryId>,
         is_symmetric: bool,
@@ -779,10 +780,7 @@ impl Phase {
             Self::UpsertEntity { .. } | Self::UpdateEntity { .. } | Self::RenameEntity { .. } => {
                 true
             }
-            // An ENCODE seals its text and its vector BEFORE the WAL record is
-            // built, so the WAL mapper needs a key source. Without this arm the
-            // resolver returns None, the mapper produces no record, and the
-            // apply still commits -- a durability hole rather than a refusal.
+            // ENCODE seals the utterance, vector and source context before WAL append.
             Self::UpsertMemory { .. } => true,
             // Only an attributed relation needs them outside the knowledge
             // space: the properties seal under the named subject's data key.
@@ -845,12 +843,12 @@ impl Phase {
         let heap = match self {
             Self::UpsertMemory {
                 text,
-                speaker,
+                source_context,
                 vector,
                 ..
             } => {
                 text.len()
-                    + speaker.as_ref().map_or(0, String::len)
+                    + source_context.as_ref().map_or(0, source_context_bytes)
                     + vector.len() * size_of::<f32>()
             }
             Self::UpsertEntity {
@@ -899,13 +897,31 @@ impl Phase {
     }
 }
 
+fn source_context_bytes(source: &SourceContext) -> usize {
+    let locale = source.locale().map_or(0, |locale| locale.as_str().len());
+    let participants = [source.speaker(), source.listener()]
+        .into_iter()
+        .flatten()
+        .map(|identity| identity.name().len())
+        .sum::<usize>();
+    let document = source.document().map_or(0, |document| {
+        document.id().map_or(0, str::len) + document.title().map_or(0, str::len)
+    });
+    let attachments = source
+        .attachments()
+        .iter()
+        .map(|attachment| attachment.kind().len() + attachment.caption().map_or(0, str::len))
+        .sum::<usize>();
+    locale + participants + document + std::mem::size_of_val(source.attachments()) + attachments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample_upsert_memory() -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -913,7 +929,6 @@ mod tests {
             salience: Salience::default(),
             session_id: SessionId(7),
             created_at_unix_nanos: 1_700_000_000_000,
-            occurred_at_unix_nanos: None,
             arena_slot: 42,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -950,7 +965,7 @@ mod tests {
     #[test]
     fn approximate_size_grows_with_text_len() {
         let make = |text: &str| Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: text.into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -958,7 +973,6 @@ mod tests {
             salience: Salience::default(),
             session_id: SessionId(0),
             created_at_unix_nanos: 0,
-            occurred_at_unix_nanos: None,
             arena_slot: 0,
             embedding_model_fp: [0; 16],
             content_hash: None,

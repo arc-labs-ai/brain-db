@@ -634,6 +634,8 @@ mod wal_record_projection {
             relation_type_id: RelationTypeId::from(42),
             chain_root: relid(relation),
             confidence: 0.9,
+            polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+            modality: brain_core::nodes::assertion::Modality::Actual,
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             supersedes: None,
@@ -808,7 +810,7 @@ mod wal_record_projection {
     fn encode_with_edges_emits_encoded_plus_one_edge_added_per_edge() {
         let sealed = sealed_for(mid(1));
         let p = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(1),
             request_id: RequestId::default(),
             space_id: SpaceId::default(),
@@ -844,7 +846,6 @@ mod wal_record_projection {
             // the record only for a write that asked to deduplicate, because
             // replay can no longer compute one from a sealed text.
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -897,7 +898,7 @@ mod wal_record_projection {
     fn a_replayed_encoded_event_carries_no_text_because_the_record_holds_ciphertext() {
         let sealed = sealed_for(mid(9));
         let p = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: mid(9),
             request_id: RequestId::default(),
             space_id: SpaceId::default(),
@@ -915,7 +916,6 @@ mod wal_record_projection {
             response_payload: vec![],
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,

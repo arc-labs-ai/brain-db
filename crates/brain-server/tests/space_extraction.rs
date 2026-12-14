@@ -217,11 +217,10 @@ impl Client {
 
     pub async fn encode(&mut self, space: &str, text: &str) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: act_as(space),
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
@@ -549,6 +548,7 @@ async fn extraction_fills_the_space_graph() {
         .iter()
         .find(|item| item.memory_id == memory)
         .expect("the memory lists");
+    assert!(listed.said_at.is_none(), "the memory has no source time");
     assert_eq!(
         usize::try_from(listed.entity_count).expect("mention count fits usize"),
         view.graph_entities.len(),

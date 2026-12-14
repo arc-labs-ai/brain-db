@@ -49,7 +49,6 @@
 use redb::ReadableTable;
 use std::collections::HashSet;
 
-use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{
     EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId, StatementObject,
     StatementValue, SubjectRef,
@@ -414,6 +413,7 @@ struct GraphBuilder<'k> {
     edges: Vec<GraphEdge>,
     seen_nodes: HashSet<[u8; 16]>,
     seen_edges: HashSet<([u8; 16], [u8; 16], u8)>,
+    seen_relations: HashSet<([u8; 16], EntityId)>,
     /// Entities emitted from the statement spine — the seeds for the
     /// relation/mention walk.
     entities_this_page: Vec<EntityId>,
@@ -450,6 +450,7 @@ impl<'k> GraphBuilder<'k> {
             edges: Vec::new(),
             seen_nodes: HashSet::new(),
             seen_edges: HashSet::new(),
+            seen_relations: HashSet::new(),
             entities_this_page: Vec::new(),
             seen_entity_seeds: HashSet::new(),
             memories_this_page: Vec::new(),
@@ -466,18 +467,13 @@ impl<'k> GraphBuilder<'k> {
 
     fn emit_edge(&mut self, from: [u8; 16], to: [u8; 16], kind: u8, label: String) {
         if self.seen_edges.insert((from, to, kind)) {
-            let (polarity, modality) = if kind == EDGE_RELATION {
-                (Some(Polarity::Affirmed), Some(Modality::Actual))
-            } else {
-                (None, None)
-            };
             self.edges.push(GraphEdge {
                 from_id: from,
                 to_id: to,
                 kind,
                 label,
-                polarity,
-                modality,
+                polarity: None,
+                modality: None,
             });
         }
     }
@@ -562,8 +558,7 @@ impl<'k> GraphBuilder<'k> {
     }
 
     /// Walk the typed relations incident to `eid` (both directions), emitting
-    /// a `Relation` edge and both endpoint entity nodes for each, deduped on
-    /// the edge identity `(from, type, to)`. Bounded by
+    /// a qualified edge for each relation ID and source endpoint. Bounded by
     /// [`MAX_EDGES_PER_ENTITY`].
     fn emit_relations(
         &mut self,
@@ -630,12 +625,16 @@ impl<'k> GraphBuilder<'k> {
                     continue;
                 }
                 walked += 1;
-                self.emit_edge(
-                    from_id.to_bytes(),
-                    to_id.to_bytes(),
-                    EDGE_RELATION,
-                    rt.canonical(),
-                );
+                if self.seen_relations.insert((disamb, from_id)) {
+                    self.edges.push(GraphEdge {
+                        from_id: from_id.to_bytes(),
+                        to_id: to_id.to_bytes(),
+                        kind: EDGE_RELATION,
+                        label: rt.canonical(),
+                        polarity: Some(meta.polarity()),
+                        modality: Some(meta.modality()),
+                    });
+                }
             }
         }
         Ok(())

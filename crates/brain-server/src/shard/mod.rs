@@ -5845,11 +5845,7 @@ fn spawn_shard_with_bounds(
             // layer so ENCODE can reject a namespace with no provider key at
             // the door instead of acking a write it cannot ground.
             let llm_resolver_for_ops = llm_deps.resolver.clone();
-            // Snapshot the disambiguator before `llm_deps` is consumed
-            // by `into_materialize_deps` below — the extractor worker
-            // wires it directly into the resolver path so ambiguous-
-            // band partial matches get a second opinion.
-            let entity_disambiguator_for_worker = llm_deps.disambiguator.clone();
+            let entity_disambiguator_for_worker = llm_deps.disambiguator;
             // Tantivy is opened (and any post-recovery rebuilds run)
             // before the executor closure spawns — see "Tantivy open
             // + recovery" above. We just consume the pre-built handle
@@ -5863,55 +5859,28 @@ fn spawn_shard_with_bounds(
                 model: classifier_model,
             } = classifier;
             let classifier_offload = Arc::new(GlommioClassifierOffload::default());
-            if classifier_model.is_none() {
-                tracing::info!(
-                    target: "brain_server::shard",
-                    "classifier tier inactive; \
-                     only the pattern tier will contribute",
-                );
-            }
-
-            // Captured out of the registry-build block below so the
-            // extractor worker can rebuild the registry live on a
-            // SCHEMA_UPLOAD without a restart (see
-            // `ExtractorWorker::with_registry_rebuild_deps`). Assigned
-            // unconditionally inside the block before it returns.
-            let extractor_rebuild_deps: brain_extractors::MaterializeDeps;
+            let materialize_deps = brain_extractors::MaterializeDeps {
+                classifier_model,
+                classifier_offload: Some(classifier_offload.clone()),
+                credential_resolver: llm_deps.resolver,
+                llm_cache: llm_deps.cache,
+                llm_max_tokens: llm_deps.max_tokens,
+            };
             let extractor_registry = {
                 let rtxn = metadata
                     .read_txn()
                     .expect("read_txn after MetadataDb::open");
                 let defs =
                     brain_metadata::extractor_list(&rtxn).expect("extractor_list at shard startup");
-                // Snapshot the active schema's entity-type qnames.
-                // The classifier is zero-shot: these are the per-call labels
-                // we pass to every `predict()`. Reading once at
-                // startup matches every other registry-shaped state
-                // on the shard.
-                let entity_type_qnames = Arc::new(
-                    snapshot_entity_type_qnames(&rtxn)
-                        .expect("entity-type snapshot at shard startup"),
-                );
                 drop(rtxn);
 
-                let materialize_deps = llm_deps.into_materialize_deps(
-                    classifier_model,
-                    entity_type_qnames,
-                    classifier_offload.clone(),
-                );
-                // Stash a clone for the worker's live rebuild path; the
-                // build below only borrows it.
-                extractor_rebuild_deps = materialize_deps.clone();
-                let (mut reg, errors) =
+                let (registry, errors) =
                     brain_extractors::build_registry_from_definitions(&defs, &materialize_deps);
                 if !errors.is_empty() {
                     // An extractor tier that fails to materialise is a hard
                     // spawn failure, not a silent degrade: a shard serving
                     // with a quietly-missing tier returns wrong audit status
-                    // on every ENCODE and hides the misconfiguration. All
-                    // three tiers are always materialised (extraction is
-                    // always-on), so every error is a genuine init failure or
-                    // a corrupt definition — never an operator opt-out.
+                    // on every ENCODE and hides the misconfiguration.
                     // Fail-stop, the same convention the classifier-model load
                     // above uses.
                     let detail = errors
@@ -5923,14 +5892,7 @@ fn spawn_shard_with_bounds(
                         "enabled extractor tier(s) failed to initialise at shard spawn: {detail}"
                     );
                 }
-                // Register the native built-in temporal-expressions
-                // extractor (pattern tier, deterministic date arithmetic
-                // — not materialisable from a regex schema def). Always
-                // wired; runs under the pattern-tier gate.
-                reg.register(std::sync::Arc::new(
-                    brain_extractors::TemporalExtractor::new(),
-                ));
-                reg
+                registry
             };
 
             // Spawn the per-shard text indexer drain
@@ -6747,9 +6709,7 @@ fn spawn_shard_with_bounds(
             // Register the ExtractorWorker when its channel was
             // created above (i.e. when the extraction pipeline is enabled —
             // ≥1 tier on). The worker drains the writer's post-encode channel
-            // and runs the three-tier extractor pipeline against each memory's
-            // text, writing entities / statements / relations / mention edges
-            // through brain-metadata.
+            // and dispatches derivation work for the memory's owning scope.
             if let Some(rx) = extractor_receiver {
                 let worker_cfg = WorkerConfig {
                     // The receiver only exists when the pipeline is enabled, so
@@ -6786,8 +6746,7 @@ fn spawn_shard_with_bounds(
                     ));
                 // Give the worker the deps to rebuild the registry live when a
                 // SCHEMA_UPLOAD declares a new extractor — no restart needed.
-                extractor_worker =
-                    extractor_worker.with_registry_rebuild_deps(extractor_rebuild_deps.clone());
+                extractor_worker = extractor_worker.with_registry_rebuild_deps(materialize_deps);
                 if let Some(d) = entity_disambiguator_for_worker.clone() {
                     extractor_worker = extractor_worker.with_entity_disambiguator(d);
                 }
@@ -8173,22 +8132,6 @@ fn requeue_selector(
 }
 
 // ---------------------------------------------------------------------------
-// Entity-type snapshot for zero-shot classifier labels
-// ---------------------------------------------------------------------------
-
-/// Snapshot the active schema's entity-type names as classifier labels
-/// (`brain:Person`, …) in stable id-order. Used at shard spawn to seed the
-/// classifier's *fallback* labels; the worker re-reads the same snapshot every
-/// drain cycle (`brain_metadata::entity_type_label_qnames`) so a runtime
-/// `SCHEMA_UPLOAD` reaches the classifier without a restart. Delegates to the
-/// shared helper so the label convention has one source of truth.
-fn snapshot_entity_type_qnames(
-    rtxn: &redb::ReadTransaction,
-) -> Result<Vec<String>, brain_metadata::EntityTypeOpError> {
-    brain_metadata::entity_type_label_qnames(rtxn)
-}
-
-// ---------------------------------------------------------------------------
 // UUID helper
 // ---------------------------------------------------------------------------
 
@@ -9540,11 +9483,10 @@ mod tests {
         let encoded = handle
             .dispatch_op(
                 RequestBody::Encode(EncodeRequest {
-                    speaker: None,
+                    source_context: None,
                     text: text.into(),
                     session_id: 1,
                     txn_id: None,
-                    occurred_at_unix_nanos: None,
                     act_as: None,
                     wait: brain_protocol::WaitMode::Ack,
                     allow_duplicates: true,
@@ -11876,7 +11818,7 @@ mod tests {
         )
         .expect("seal the fixture text under its memory and tenant binding");
         let payload = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id,
             request_id: [1u8; 16].into(),
             space_id: SpaceId::default(),
@@ -11893,7 +11835,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: Vec::new(),
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,

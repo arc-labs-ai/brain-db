@@ -1152,6 +1152,7 @@ async fn wal_append_for_write(
     let mut mapped: Vec<WalPayload> = Vec::with_capacity(write.phases.len());
     for phase in &write.phases {
         match phase_to_wal_payload(phase, write, keys).map_err(|e| match e {
+            WalMapError::EncodeSeal(e) => WriterError::Internal(format!("metadata: {e}")),
             WalMapError::RelationProperties(e) => WriterError::InvalidRequest(format!(
                 "relation properties cannot be sealed and the relation is not written: {e}"
             )),
@@ -3056,7 +3057,7 @@ mod tests {
         let space = SpaceId::new();
 
         let upsert = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3067,7 +3068,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -3131,7 +3131,7 @@ mod tests {
         let lsn_before = bus.current_lsn();
 
         let phase = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3142,7 +3142,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -3165,7 +3164,7 @@ mod tests {
         let (_dir, writer, shared) = build_writer_with_shared();
         let id = MemoryId::pack(0, 1, 0);
         let phase = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id,
             text: "hello".into(),
             vector: Box::new([0.5_f32; VECTOR_DIM]),
@@ -3176,7 +3175,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -3192,7 +3190,7 @@ mod tests {
     /// Build an `UpsertMemory` phase stamped with `fp`.
     fn upsert_stamped(id: MemoryId, fp: [u8; 16]) -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id,
             text: "hello".into(),
             vector: Box::new([0.5_f32; VECTOR_DIM]),
@@ -3203,7 +3201,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: fp,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -3331,7 +3328,7 @@ mod tests {
         let space = SpaceId::new();
         // Set up: insert.
         let upsert = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id,
             text: "hi".into(),
             vector: Box::new([0.5_f32; VECTOR_DIM]),
@@ -3342,7 +3339,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: [0; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -3564,7 +3560,7 @@ mod tests {
         writer = writer.with_wal_sink(sink.clone());
 
         let upsert = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3575,7 +3571,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -3667,7 +3662,7 @@ mod tests {
         writer = writer.with_wal_sink(sink.clone());
 
         let upsert = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -3678,7 +3673,6 @@ mod tests {
             arena_slot: 1,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -4013,7 +4007,7 @@ mod tests {
         // inserts its vector into HNSW, and dispatches its text to the
         // lexical indexer.
         let upsert = Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, 7, 0),
             text: "the ack path pays for four stages".into(),
             vector: Box::new([0.25_f32; VECTOR_DIM]),
@@ -4024,7 +4018,6 @@ mod tests {
             arena_slot: 7,
             embedding_model_fp: [0xCD; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -4104,7 +4097,7 @@ mod tests {
     /// Helper: one `UpsertMemory` phase distinguished by `n`.
     fn upsert_phase(n: u64) -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: MemoryId::pack(0, n, 0),
             text: format!("stage scenario {n}"),
             vector: Box::new([0.25_f32; VECTOR_DIM]),
@@ -4115,7 +4108,6 @@ mod tests {
             arena_slot: n,
             embedding_model_fp: [0xCD; 16],
             content_hash: None,
-            occurred_at_unix_nanos: None,
             deduplicate: false,
             subject: None,
             tier: brain_core::TrustTier::Observed,
@@ -4590,7 +4582,7 @@ mod tests {
             let slot = i;
             let v = i as f32 / WRITES as f32;
             let upsert = Phase::UpsertMemory {
-                speaker: None,
+                source_context: None,
                 id: MemoryId::pack(0, slot, 0),
                 text: format!("ack path latency sample {i}"),
                 vector: Box::new([v; VECTOR_DIM]),
@@ -4601,7 +4593,6 @@ mod tests {
                 arena_slot: slot,
                 embedding_model_fp: [0xCD; 16],
                 content_hash: None,
-                occurred_at_unix_nanos: None,
                 deduplicate: false,
                 subject: None,
                 tier: brain_core::TrustTier::Observed,

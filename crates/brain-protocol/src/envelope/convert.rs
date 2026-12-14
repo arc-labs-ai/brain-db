@@ -1,5 +1,4 @@
-//! Conversions between `brain_core` enum types and `brain_protocol`
-//! wire-mirror enums.
+//! Conversions for native wire values.
 //!
 //! The primitive-aliased conversions (`MemoryId ⇄ WireMemoryId`,
 //! `SessionId ⇄ WireSessionId`, `SpaceId / RequestId / TxnId ⇄ WireUuid`)
@@ -7,15 +6,80 @@
 //! type-aliases for primitives, so the From impls must live where the
 //! domain types are local (orphan rules).
 //!
-//! What stays here are the enum mirrors that exist only in this crate
-//! because the wire needs closed, concrete enums:
-//! `MemoryKindWire`, `EdgeKindWire`. Those map back to `brain_core`'s
-//! `MemoryKind` / `EdgeKind` via the impls below.
-
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{EdgeKind, MemoryKind};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::envelope::request::{EdgeKindWire, MemoryKindWire};
 use crate::ops::graph::GraphEdgeKindWire;
+use crate::ops::memory::EncodeGraphEdge;
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "EncodeGraphEdge")]
+struct EncodeGraphEdgeFields {
+    #[serde(with = "serde_bytes")]
+    source: [u8; 16],
+    #[serde(with = "serde_bytes")]
+    target: [u8; 16],
+    predicate: String,
+    kind: String,
+    confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_at_unix_nanos: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_qualifier"
+    )]
+    polarity: Option<Polarity>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_qualifier"
+    )]
+    modality: Option<Modality>,
+}
+
+fn deserialize_qualifier<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum EncodeGraphQualificationError {
+    #[error("relation stage edges require polarity and modality")]
+    Missing,
+    #[error("only relation stage edges can carry polarity or modality")]
+    Unexpected,
+}
+
+impl EncodeGraphEdge {
+    fn validate_qualification(&self) -> Result<(), EncodeGraphQualificationError> {
+        match (self.kind == "relation", self.polarity, self.modality) {
+            (true, Some(_), Some(_)) | (false, None, None) => Ok(()),
+            (true, _, _) => Err(EncodeGraphQualificationError::Missing),
+            (false, _, _) => Err(EncodeGraphQualificationError::Unexpected),
+        }
+    }
+}
+
+impl Serialize for EncodeGraphEdge {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_qualification()
+            .map_err(serde::ser::Error::custom)?;
+        EncodeGraphEdgeFields::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EncodeGraphEdge {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let edge = EncodeGraphEdgeFields::deserialize(deserializer)?;
+        edge.validate_qualification()
+            .map_err(serde::de::Error::custom)?;
+        Ok(edge)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // MemoryKind  ⇄  MemoryKindWire

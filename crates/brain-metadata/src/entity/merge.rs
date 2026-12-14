@@ -55,9 +55,7 @@ use super::ops::{
     entity_merged_from_inside_wtxn, EntityOpError, MERGE_FAN_IN_MAX, MERGE_REDIRECT_MAX_HOPS,
 };
 use super::trigram::TrigramOpError;
-use crate::tables::edge::{
-    self, derived_by, origin, EdgeData, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
-};
+use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
 use crate::tables::merge::{
     actor_kind, CellResettle, ContestReroute, MergeRecord, RelationReroute, StatementReroute,
@@ -352,13 +350,7 @@ pub fn merge_entity(
         survivor_row.entity_id_bytes,
         now_unix_nanos,
     )?;
-    let rerouted_relations = reroute_relations(
-        wtxn,
-        scope,
-        merged,
-        survivor_row.entity_id_bytes,
-        now_unix_nanos,
-    )?;
+    let rerouted_relations = reroute_relations(wtxn, scope, merged, survivor_row.entity_id_bytes)?;
     let statements_rerouted = u32::try_from(rerouted_statements.len()).unwrap_or(u32::MAX);
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
@@ -480,7 +472,7 @@ pub fn unmerge_entity(
     // 5b. Re-point every re-routed statement / relation back to the merged
     //     entity (exact reversal driven by the audit's recorded diff).
     reverse_statement_reroutes(wtxn, scope, &audit.rerouted_statements, merged, survivor)?;
-    reverse_relation_reroutes(wtxn, &audit.rerouted_relations, now_unix_nanos)?;
+    reverse_relation_reroutes(wtxn, &audit.rerouted_relations)?;
     reverse_contest_reroutes(wtxn, scope, &audit.rerouted_contests, merged, survivor)?;
 
     // 6. Write both rows back.
@@ -976,7 +968,6 @@ fn reroute_relations(
     scope: RowScope,
     merged: EntityId,
     survivor_bytes: [u8; 16],
-    now_unix_nanos: u64,
 ) -> Result<Vec<RelationReroute>, EntityMergeOpError> {
     let merged_b = merged.to_bytes();
     let entity_tag = NodeRef::Entity(merged).tag();
@@ -1004,7 +995,7 @@ fn reroute_relations(
     let mut edges = wtxn.open_table(EDGES_TABLE)?;
     let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let mut sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for (rel_id, m) in affected {
+    for (rel_id, mut m) in affected {
         let from_changed = m.from_tag == entity_tag && m.from_bytes == merged_b;
         let to_changed = m.to_tag == entity_tag && m.to_bytes == merged_b;
         let old_from = m.from_bytes;
@@ -1031,28 +1022,19 @@ fn reroute_relations(
             old_to,
             new_from,
             new_to,
-            now_unix_nanos,
         )?;
 
-        let mut nm = m.clone();
-        nm.from_bytes = new_from;
-        nm.to_bytes = new_to;
-        sidecar.put_graph_row(wtxn, &rel_id.to_bytes(), &nm)?;
+        m.from_bytes = new_from;
+        m.to_bytes = new_to;
+        sidecar.put_graph_row(wtxn, &rel_id.to_bytes(), &m)?;
 
-        // A reroute can collide with an existing current relation of the
-        // same (from, type, to). Edge rows never clash (the disambiguator
-        // is the unique RelationId), so no data is lost, but two current
-        // relations may now violate a One* cardinality. v1 keeps both
-        // pointing at the survivor and logs the collision rather than
-        // tombstoning (which would complicate reversal); a cardinality
-        // sweep is the place to reconcile.
-        if let Some(dupe) = find_current_duplicate(&sidecar, scope, &nm, rel_id)? {
-            tracing::warn!(
+        // Reversible merges retain both relation IDs when a qualified tuple collides.
+        if let Some(dupe) = find_current_duplicate(&edges, &sidecar, &m, rel_id)? {
+            tracing::debug!(
                 target: "brain_metadata::merge",
-                relation = ?rel_id,
-                duplicate = ?dupe,
-                "entity merge re-routed a relation onto an endpoint that already has a \
-                 current relation of the same type; both retained"
+                relation = %rel_id.0.simple(),
+                duplicate = %dupe.0.simple(),
+                "entity merge retained a qualified relation collision"
             );
         }
 
@@ -1075,7 +1057,6 @@ fn reroute_relations(
 fn reverse_relation_reroutes(
     wtxn: &WriteTransaction,
     records: &[RelationReroute],
-    now_unix_nanos: u64,
 ) -> Result<(), EntityMergeOpError> {
     if records.is_empty() {
         return Ok(());
@@ -1084,7 +1065,7 @@ fn reverse_relation_reroutes(
     let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let mut sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
     for r in records {
-        let Some(m) = sidecar.get(&r.relation_id_bytes)?.map(|g| g.value()) else {
+        let Some(mut m) = sidecar.get(&r.relation_id_bytes)?.map(|g| g.value()) else {
             continue;
         };
         let rel_id = RelationId::from(r.relation_id_bytes);
@@ -1099,12 +1080,10 @@ fn reverse_relation_reroutes(
             r.new_to_bytes,
             r.old_from_bytes,
             r.old_to_bytes,
-            now_unix_nanos,
         )?;
-        let mut nm = m.clone();
-        nm.from_bytes = r.old_from_bytes;
-        nm.to_bytes = r.old_to_bytes;
-        sidecar.put_graph_row(wtxn, &r.relation_id_bytes, &nm)?;
+        m.from_bytes = r.old_from_bytes;
+        m.to_bytes = r.old_to_bytes;
+        sidecar.put_graph_row(wtxn, &r.relation_id_bytes, &m)?;
     }
     Ok(())
 }
@@ -1123,33 +1102,20 @@ fn rewrite_relation_edges(
     old_to: [u8; 16],
     new_from: [u8; 16],
     new_to: [u8; 16],
-    now_unix_nanos: u64,
 ) -> Result<(), EntityMergeOpError> {
     let kind = EdgeKindRef::Typed(RelationTypeId::from(m.relation_type_id));
     let disamb = rel_id.to_bytes();
     let old_from_n = NodeRef::Entity(EntityId::from(old_from));
     let old_to_n = NodeRef::Entity(EntityId::from(old_to));
 
-    // Preserve the existing edge weight/provenance if present. `Table`
-    // (write handle) supports point reads, so no separate read txn.
-    let existing_key = edge::EdgeKey {
+    let existing_key = EdgeKey {
         from: old_from_n,
         kind,
         to: old_to_n,
         disambiguator: disamb,
     }
     .encode();
-    let data = edges
-        .get(existing_key.as_slice())?
-        .map(|g| g.value())
-        .unwrap_or_else(|| {
-            EdgeData::new(
-                1.0,
-                origin::AUTO_DERIVED,
-                derived_by::CLIENT,
-                now_unix_nanos,
-            )
-        });
+    let data = edges.get(existing_key.as_slice())?.map(|g| g.value());
 
     let symmetric = m.is_symmetric();
     edge::unlink(edges, reverse, old_from_n, kind, old_to_n, disamb)?;
@@ -1157,6 +1123,10 @@ fn rewrite_relation_edges(
         edge::unlink(edges, reverse, old_to_n, kind, old_from_n, disamb)?;
     }
 
+    // Forgotten relations have no direction postings until their evidence is restored.
+    let Some(data) = data else {
+        return Ok(());
+    };
     let new_from_n = NodeRef::Entity(EntityId::from(new_from));
     let new_to_n = NodeRef::Entity(EntityId::from(new_to));
     edge::link(edges, reverse, new_from_n, kind, new_to_n, disamb, &data)?;
@@ -1166,32 +1136,41 @@ fn rewrite_relation_edges(
     Ok(())
 }
 
-/// Return a current relation that shares `(from, type, to)` with `nm`
-/// but is a different relation id, if one exists — used only to flag a
-/// cardinality collision after a merge reroute.
+/// A merge collision matches the ordered endpoints, type and both qualifications.
 fn find_current_duplicate(
+    edges: &redb::Table<'_, &[u8], EdgeData>,
     sidecar: &redb::Table<'_, [u8; 16], RelationMetadata>,
-    scope: RowScope,
-    nm: &RelationMetadata,
+    row: &RelationMetadata,
     rel_id: RelationId,
 ) -> Result<Option<RelationId>, EntityMergeOpError> {
-    if nm.is_current == 0 {
+    if !row.is_current() {
         return Ok(None);
     }
-    for entry in sidecar.iter()? {
-        let (k, v) = entry?;
-        let other_id = RelationId::from(k.value());
+    let mut key = EdgeKey {
+        from: NodeRef::Entity(EntityId::from(row.from_bytes)),
+        kind: EdgeKindRef::Typed(RelationTypeId::from(row.relation_type_id)),
+        to: NodeRef::Entity(EntityId::from(row.to_bytes)),
+        disambiguator: [0; 16],
+    };
+    let lo = key.encode();
+    key.disambiguator = [u8::MAX; 16];
+    let hi = key.encode();
+    for entry in edges.range(lo.as_slice()..=hi.as_slice())? {
+        let (key, _) = entry?;
+        let bytes = EdgeKey::decode(key.value())
+            .map_err(EdgeOpError::from)?
+            .disambiguator;
+        let other_id = RelationId::from(bytes);
         if other_id == rel_id {
             continue;
         }
-        let o = v.value();
-        if o.namespace_id != scope.namespace_id || o.space_id_bytes != scope.space_id_bytes {
+        let Some(other) = sidecar.get(&bytes)?.map(|guard| guard.value()) else {
             continue;
-        }
-        if o.is_current != 0
-            && o.relation_type_id == nm.relation_type_id
-            && o.from_bytes == nm.from_bytes
-            && o.to_bytes == nm.to_bytes
+        };
+        if other.scope() == row.scope()
+            && other.is_current()
+            && other.polarity() == row.polarity()
+            && other.modality() == row.modality()
         {
             return Ok(Some(other_id));
         }

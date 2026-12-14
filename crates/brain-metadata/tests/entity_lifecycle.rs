@@ -1936,6 +1936,8 @@ fn edge(
         relation_type,
         from_entity: from,
         to_entity: to,
+        polarity: brain_core::nodes::assertion::Polarity::Affirmed,
+        modality: brain_core::nodes::assertion::Modality::Actual,
         properties_blob: Vec::new(),
         confidence: 0.9,
         evidence: vec![evidence],

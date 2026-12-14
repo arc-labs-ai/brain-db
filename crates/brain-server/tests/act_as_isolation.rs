@@ -170,11 +170,10 @@ async fn encode_as(
     act_as: Option<ActAs>,
 ) -> u128 {
     let req = EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -312,11 +311,10 @@ async fn encode_in_txn(
     act_as: Option<ActAs>,
 ) -> u128 {
     let req = EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 0,
         txn_id: Some(txn_id),
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -458,11 +456,10 @@ async fn act_as_without_grant_is_denied() {
     handshake_as(&mut client, &token).await;
 
     let req = EncodeRequest {
-        speaker: None,
         text: "should be rejected before it ever writes".into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: Some(act_as("tenant_a", "space-a")),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -580,11 +577,10 @@ async fn act_as_outside_allowlist_is_denied() {
     handshake_as(&mut svc, &svc_token).await;
 
     let req = EncodeRequest {
-        speaker: None,
         text: "target namespace is not in may_act".into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: Some(act_as("tenant_x", "space-x")),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -624,11 +620,10 @@ async fn malformed_act_as_space_refuses_write_and_subscribe() {
             .0
             .as_bytes();
         let encode = EncodeRequest {
-            speaker: None,
             text: "malformed delegation must leave no memory".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: Some(act_as(namespace, &space)),
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
@@ -1245,11 +1240,10 @@ async fn a_delegated_identity_never_outranks_its_delegator() {
 
     let encode_as = |selector: ActAs| {
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: "delegated write".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: Some(selector),
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
@@ -1451,11 +1445,10 @@ async fn act_as_grant_beyond_delegator_is_denied() {
 
     // The same bound applies to non-schema ops carrying a grant.
     let req = EncodeRequest {
-        speaker: None,
         text: "never written".into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: Some(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

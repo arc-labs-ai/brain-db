@@ -3,12 +3,10 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, NamespaceId, SpaceId, SubjectId};
-use brain_metadata::entity::FuzzyVerdict;
-use brain_metadata::{DerivationSettlement, QualifiedName};
+use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_workers::workers::{
-    DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationPort,
-    SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
+    DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationMember,
+    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
 };
 
 use super::SpaceOperations;
@@ -59,35 +57,14 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         Box::pin(Arc::clone(&self.owner).derivation_tracked_inputs(target, ids))
     }
 
-    /// Reads the target's labels, kinds and schema from its published
-    /// generation, off its write lane.
-    fn vocabulary(&self, target: SpaceDerivationTarget) -> PortFuture<'_, SpaceVocabulary> {
-        Box::pin(Arc::clone(&self.owner).derivation_vocabulary(target))
-    }
-
-    /// Searches the target's published generation for duplicates of the
-    /// lookups, off its write lane.
-    fn candidates(
-        &self,
-        target: SpaceDerivationTarget,
-        subject: SubjectId,
-        lookups: Vec<(QualifiedName, String)>,
-    ) -> PortFuture<'_, Vec<FuzzyVerdict>> {
-        Box::pin(Arc::clone(&self.owner).derivation_candidates(target, subject, lookups))
-    }
-
     /// Commits the members as one derivation record of the target's
     /// generation, a background write of the space, answered in input order.
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
-        settlements: Vec<(
-            MemoryId,
-            DerivationSettlement,
-            brain_metadata::ExtractionAttempt,
-        )>,
+        members: Vec<SpaceDerivationMember>,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
-        Box::pin(Arc::clone(&self.owner).commit_derivations(target, settlements))
+        Box::pin(Arc::clone(&self.owner).commit_derivations(target, members))
     }
 
     fn commit_stale(

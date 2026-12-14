@@ -16,6 +16,8 @@ use std::{
 };
 
 use brain_core::{
+    nodes::source_context::SourceContext,
+    time::{SourceTime, TimePrecision},
     MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, TrustTier, VECTOR_DIM,
 };
 use brain_crypto::{GenerationKeystore, KeyRing, LogSigner, LogVerifier, MemoryReplica};
@@ -23,7 +25,7 @@ use brain_metadata::{
     extraction_queue_drain,
     memory_frames::read_generation_memory_frame,
     read_space_encode_receipt,
-    recovery::memory::seal_encode_payloads,
+    recovery::memory::{seal_encode_payloads, seal_encode_source_context},
     tables::{
         entity_mention::{InMemoryEntityKeys, KEY_LEN},
         fingerprint::{content_hash, FingerprintEntry, DEDUP_MAC_KEYS_TABLE, FINGERPRINTS_TABLE},
@@ -218,6 +220,11 @@ fn fixture_payload(
     let memory_id = MemoryId::pack(LOCAL.raw(), 0, 1);
     let scope = RowScope::new(LOCAL, identity.space());
     let sealed = seal_encode_payloads(Some(&keys), scope, memory_id, None, text, vector).unwrap();
+    let source_context = SourceContext::new(Some(SAID_AT), None, None, None, None, Vec::new())
+        .expect("the fixture source context is valid");
+    let sealed_source_context =
+        seal_encode_source_context(Some(&keys), scope, memory_id, None, Some(&source_context))
+            .expect("the fixture source context seals under the space key");
     let mut write_key = blake3::Hasher::new();
     write_key.update(identity.space().0.as_bytes());
     write_key.update(NATIVE_REQUEST.0.as_bytes());
@@ -244,7 +251,7 @@ fn fixture_payload(
         identity,
         NATIVE_REQUEST,
         EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context,
             memory_id,
             request_id: writer_id,
             space_id: identity.space(),
@@ -262,7 +269,6 @@ fn fixture_payload(
             response_payload: Vec::new(),
             deduplicate,
             content_hash: deduplicate.then(|| content_hash(text)),
-            occurred_at_unix_nanos: Some(77),
             created_at_unix_nanos: 111,
             subject: None,
             tier: TrustTier::Observed as u8,
@@ -273,6 +279,11 @@ fn fixture_payload(
 
 const NATIVE_REQUEST: RequestId = RequestId(Uuid::from_bytes([0x82; 16]));
 const MEMORY: MemoryId = MemoryId::pack(LOCAL.raw(), 0, 1);
+const SAID_AT: SourceTime = SourceTime::Instant {
+    nanos: 77,
+    precision: TimePrecision::Nanos,
+    zone: None,
+};
 
 fn cache() -> NonZeroUsize {
     NonZeroUsize::new(1024 * 1024).unwrap()
@@ -615,9 +626,15 @@ fn expected_memory(
         body.created_at_unix_nanos
     );
     assert_eq!(
-        snapshot.row.occurred_at_unix_nanos,
-        body.occurred_at_unix_nanos
+        snapshot.row.sealed_source_context(),
+        body.sealed_source_context.as_slice()
     );
+    let source = snapshot
+        .row
+        .open_source_context(Some(&owner.payload_keys()))
+        .expect("the durable source context opens under the space key")
+        .expect("commit preserves the source context");
+    assert_eq!(source.said_at(), Some(&SAID_AT));
     assert_eq!(snapshot.text, text.as_bytes());
     assert_eq!(&snapshot.vector, vector);
     assert!(!snapshot.frame_files.is_empty());

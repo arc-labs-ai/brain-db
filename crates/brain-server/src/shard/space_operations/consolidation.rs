@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, RequestId, Salience, SessionId, SubjectId, TrustTier};
 use brain_embed::VECTOR_DIM;
-use brain_metadata::tables::memory::{MemorySubject, SourceTimeSpan};
+use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::tables::scope::RowScope;
 use brain_metadata::{
     check_consolidation_sources, ConsolidationCommitted, ConsolidationSources, GenerationRootKeys,
@@ -193,13 +193,8 @@ impl ConsolidationWrite {
                     .map_err(unavailable)?
                     .is_some();
                 match state {
-                    ConsolidationSources::Fresh {
-                        subject,
-                        tier,
-                        time_span,
-                    } if !written => {
-                        let sealed =
-                            seal_memory(ctx, &bare, subject, tier, time_span, summary, &writer)?;
+                    ConsolidationSources::Fresh { subject, tier } if !written => {
+                        let sealed = seal_memory(ctx, &bare, subject, tier, summary, &writer)?;
                         let step = SpaceConsolidation::consolidate(
                             identity,
                             namespace,
@@ -310,7 +305,6 @@ fn seal_memory(
     bare: &SpaceConsolidation,
     subject: Option<SubjectId>,
     tier: TrustTier,
-    time_span: Option<SourceTimeSpan>,
     summary: ConsolidatedSummary,
     writer: &RealWriterHandle,
 ) -> Result<SealedMemory, StageError> {
@@ -337,7 +331,7 @@ fn seal_memory(
         .map_err(unavailable)?;
     let digest = memory_digest(request_id, bare.sources(), &summary.text);
     let phase = Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id: memory_id,
         text: summary.text,
         vector: summary.vector,
@@ -347,7 +341,6 @@ fn seal_memory(
         subject: memory_subject,
         tier,
         created_at_unix_nanos: bare.at_unix_nanos(),
-        occurred_at_unix_nanos: time_span.map(SourceTimeSpan::latest),
         arena_slot: memory_id.slot(),
         embedding_model_fp: summary.embedding_model_fp,
         content_hash: None,

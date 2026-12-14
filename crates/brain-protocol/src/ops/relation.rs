@@ -227,7 +227,7 @@ pub struct RelationView {
 }
 
 impl RelationView {
-    /// Project an affirmative actual relation with its registry-resolved type.
+    /// Project a relation with its qualifications and registry-resolved type.
     #[must_use]
     pub fn from_relation(r: &Relation, relation_type_qname: String) -> Self {
         let memory_ids: Vec<[u8; 16]> = r.evidence.iter().map(|m| m.to_be_bytes()).collect();
@@ -236,8 +236,8 @@ impl RelationView {
             relation_id: r.id.to_bytes(),
             chain_root: r.chain_root.to_bytes(),
             relation_type: relation_type_qname,
-            polarity: Polarity::Affirmed,
-            modality: Modality::Actual,
+            polarity: r.polarity,
+            modality: r.modality,
             from_entity: r.from_entity.to_bytes(),
             to_entity: r.to_entity.to_bytes(),
             properties_blob: r.properties_blob.clone(),
@@ -285,6 +285,8 @@ impl RelationView {
         Relation {
             id: RelationId::from_bytes(self.relation_id),
             relation_type,
+            polarity: self.polarity,
+            modality: self.modality,
             from_entity: EntityId::from_bytes(self.from_entity),
             to_entity: EntityId::from_bytes(self.to_entity),
             properties_blob: self.properties_blob.clone(),

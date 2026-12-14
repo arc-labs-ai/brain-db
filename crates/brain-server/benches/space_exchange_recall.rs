@@ -146,11 +146,10 @@ mod linux {
                 let term = if i % 101 == 0 { CUE } else { "conversation" };
                 let (_, written) = client
                     .call(RequestBody::Encode(EncodeRequest {
-                        speaker: None,
+                        source_context: None,
                         text: format!("{term} turn {i}: a brief exchange about the schedule"),
                         session_id: SESSION,
                         txn_id: Some(txn_id),
-                        occurred_at_unix_nanos: None,
                         act_as: SPACE.act_as(SUBJECT),
                         wait: WaitMode::Ack,
                         allow_duplicates: true,

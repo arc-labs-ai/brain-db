@@ -228,11 +228,10 @@ async fn encode_with_request_id(
 
 fn encode_request(text: &str, _request_id: [u8; 16]) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -247,11 +246,10 @@ async fn encode_in_transaction(
     txn_id: [u8; 16],
 ) -> (u128, u64) {
     let req = EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 0,
         txn_id: Some(txn_id),
-        occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

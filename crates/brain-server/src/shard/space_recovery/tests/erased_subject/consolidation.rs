@@ -36,7 +36,7 @@ fn subject_consolidation(
         WriteId::from_request(request, space),
         space,
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: memory,
             text: "a summary of both memories".into(),
             vector: Box::new([0.5; brain_core::VECTOR_DIM]),
@@ -46,7 +46,6 @@ fn subject_consolidation(
             subject: Some(MemorySubject::new(subject()).unwrap()),
             tier: TrustTier::Observed,
             created_at_unix_nanos: STEP_AT,
-            occurred_at_unix_nanos: None,
             arena_slot: memory.slot(),
             embedding_model_fp: MODEL,
             content_hash: None,

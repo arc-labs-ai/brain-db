@@ -50,9 +50,12 @@ use crate::space_stats::GraphRowTable;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 
+use brain_core::nodes::assertion::{SourceRole, MAX_SLOT_SPAN_BYTES};
+use brain_core::nodes::assertion_derivation::SpanId;
 use brain_core::{Entity, EntityId, EntityTypeId, MemoryId, SessionId, VECTOR_DIM};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::assertion_ports::AdmissionInput;
 use crate::tables::entity::{
     flags, merged_from_bounds, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata, MergedFromKey,
     RenderedName, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE,
@@ -172,38 +175,10 @@ pub fn fold_name(s: &str) -> String {
         .join(" ")
 }
 
-/// Normalize a name for tagging.
-///
-/// Steps 1–3 are shared with [`fold_name`].
-///
-/// 1. Compose Unicode to NFC, then trim leading and trailing whitespace.
-/// 2. Lowercase using Unicode-aware rules.
-/// 3. Collapse internal whitespace runs to a single ASCII space.
-/// 4. Strip a leading English determiner (`the / a / an / this / that`).
-///
-/// Two spellings that normalise alike produce one tag.
+/// Name tags use the Unicode and whitespace fold of the complete spelling.
 #[must_use]
 pub fn normalize_name(s: &str) -> String {
-    strip_leading_determiner(&fold_name(s)).to_string()
-}
-
-/// Strip a leading English determiner from a lowercase normalized
-/// name. Returns the input unchanged when no determiner matches or
-/// when the residue would be empty (a bare `"the"` stays as
-/// `"the"` rather than collapsing to an empty key).
-pub fn strip_leading_determiner(s: &str) -> &str {
-    const ARTICLES: &[&str] = &["the ", "a ", "an ", "this ", "that "];
-    for art in ARTICLES {
-        if let Some(rest) = s.strip_prefix(art) {
-            // Don't return an empty key — `normalize_name` must
-            // remain a total function whose output is non-empty
-            // whenever the input has any non-whitespace content.
-            if !rest.is_empty() {
-                return rest;
-            }
-        }
-    }
-    s
+    fold_name(s)
 }
 
 /// The name tag of a raw (un-normalised) spelling under `entity_type`.
@@ -2249,6 +2224,111 @@ pub fn entity_put_named(
     entity_put(wtxn, keys, scope, entity.id, entity.entity_type, &mention)
 }
 
+/// Entity evidence referenced by a checked assertion slot.
+#[derive(Clone, Copy)]
+pub enum AssertionEntityEvidence {
+    Finding(SpanId),
+    SourceRole(SourceRole),
+}
+
+pub enum AssertionEntityResolution<'a> {
+    Existing(EntityId),
+    Vacant { tag: NameTag, spelling: &'a str },
+    Unresolved,
+}
+
+/// Resolve cited identity in the attempt's exact space and entity type. Vacant names
+/// can be staged for creation by the owner when the assertion is admitted.
+/// A source role's type comes from its active schema binding.
+pub fn resolve_assertion_entity<'a>(
+    txn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    input: &AdmissionInput<'a>,
+    entity_type: EntityTypeId,
+    evidence: AssertionEntityEvidence,
+) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
+    let spelling = match evidence {
+        AssertionEntityEvidence::Finding(id) => input.findings().get(id).and_then(|finding| {
+            let label = input.schema().detection_labels().get(finding.label)?;
+            (label.entity_type == Some(entity_type))
+                .then(|| finding.span.slice(input.text()).ok())
+                .flatten()
+                .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES)
+        }),
+        AssertionEntityEvidence::SourceRole(role) => {
+            input.source_context().and_then(|source| match role {
+                SourceRole::Speaker => source.speaker().map(|identity| identity.name()),
+                SourceRole::Listener => source.listener().map(|identity| identity.name()),
+                SourceRole::Document => source
+                    .document()
+                    .and_then(|document| document.id().or(document.title())),
+            })
+        }
+    };
+    let Some(spelling) = spelling.filter(|spelling| !spelling.trim().is_empty()) else {
+        return Ok(AssertionEntityResolution::Unresolved);
+    };
+
+    let scope = RowScope::new(input.namespace(), input.identity().space());
+    let tag = name_tag_of(keys, entity_type, spelling)?;
+    let typed_key = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        entity_type.raw(),
+        tag,
+    );
+    let names = txn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+    let canonical = names.get(typed_key)?.map(|entry| entry.value());
+    let aliases = txn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+    let (namespace, space, kind, _) = typed_key;
+    let alias_range =
+        (namespace, space, kind, tag, [0; 16])..=(namespace, space, kind, tag, [255; 16]);
+    let alias_ids = aliases
+        .range(alias_range)?
+        .map(|entry| entry.map(|(key, _)| key.value().4));
+
+    let mut resolved = None;
+    for (index, id) in canonical.into_iter().map(Ok).chain(alias_ids).enumerate() {
+        let id = EntityId::from_bytes(id?);
+        if index > MERGE_FAN_IN_MAX + 1 {
+            return Ok(AssertionEntityResolution::Unresolved);
+        }
+        let Some(survivor) = scoped_assertion_survivor(txn, scope, entity_type, id)? else {
+            return Ok(AssertionEntityResolution::Unresolved);
+        };
+        if resolved.is_some_and(|previous| previous != survivor) {
+            return Ok(AssertionEntityResolution::Unresolved);
+        }
+        resolved = Some(survivor);
+    }
+    Ok(resolved.map_or(
+        AssertionEntityResolution::Vacant { tag, spelling },
+        AssertionEntityResolution::Existing,
+    ))
+}
+
+fn scoped_assertion_survivor(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    id: EntityId,
+) -> Result<Option<EntityId>, EntityOpError> {
+    let mut current = id;
+    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+        let Some(row) = entity_identity_get_inside_wtxn(txn, current)? else {
+            return Ok(None);
+        };
+        if row.scope() != scope || row.entity_type() != entity_type || row.is_tombstoned() {
+            return Ok(None);
+        }
+        let Some(next) = row.merged_into() else {
+            return Ok(Some(current));
+        };
+        current = next;
+    }
+    Err(EntityOpError::MergeRedirectCycle(id))
+}
+
 /// Resolve `spelling` to an existing entity of `entity_type` or create
 /// one, then record `mention` against it. Returns the entity's id.
 ///
@@ -3181,10 +3261,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn normalize_name_is_idempotent_and_folds_the_four_differences_that_matter() {
-        // Every fold here is a pair of spellings the tag must collapse,
-        // because the tag is computed over this function's output and
-        // the constraint cannot distinguish what it collapses.
+    fn normalize_name_is_idempotent_and_preserves_complete_spelling() {
         for s in [
             "  Priya   Patel ",
             "PRIYA PATEL",
@@ -3196,16 +3273,11 @@ mod tests {
         }
         assert_eq!(normalize_name("  Priya   Patel "), "priya patel");
         assert_eq!(normalize_name("PRIYA PATEL"), "priya patel");
-        assert_eq!(normalize_name("the Phoenix Project"), "phoenix project");
-        // Composed vs decomposed: the same real-world name must not
-        // split into two entities on the client's input method.
+        assert_eq!(normalize_name("the Phoenix Project"), "the phoenix project");
         assert_eq!(
             normalize_name("S\u{e3}o Paulo"),
             normalize_name("Sa\u{303}o Paulo")
         );
-        // A bare determiner keeps its own identity rather than
-        // collapsing to an empty key.
-        assert_eq!(normalize_name("the"), "the");
         assert_eq!(normalize_name("  "), "");
     }
 

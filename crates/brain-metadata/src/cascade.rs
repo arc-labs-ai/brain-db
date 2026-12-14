@@ -38,7 +38,7 @@ use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
     INLINE_EVIDENCE_CAP,
 };
-use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId};
+use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId, RelationTypeId};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::evidence_reclaim::rescore_after_evidence_removal;
@@ -46,12 +46,16 @@ use crate::relation::ops::{relation_tombstone, RelationOpError};
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };
-use crate::tables::edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use crate::tables::edge::{
+    self, derived_by, origin, EdgeData, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE,
+};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, outcome as undo_outcome,
     record_kind as undo_record_kind, ForgetUndoRecord, FORGET_UNDO_LOG_TABLE,
 };
-use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
+use crate::tables::relation::{
+    relation_flags, RelationMetadata, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
+};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     evidence_overflow_key, tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow,
@@ -554,7 +558,7 @@ pub struct EdgeCascadeSummary {
     /// `EDGES_REVERSE_TABLE` (paired rows).
     pub substrate_unlinked: u64,
     /// Typed relations the forgotten memory was the SOLE evidence
-    /// for — flipped to tombstoned via `relation_tombstone`.
+    /// for, retired with their forward and reverse postings.
     pub relations_tombstoned: u64,
     /// Typed relations with OTHER evidence — the
     /// `(memory_id, relation_id)` row was dropped from
@@ -576,11 +580,8 @@ pub struct EdgeCascadeSummary {
 /// 3. Walk `RELATION_BY_EVIDENCE_TABLE[(memory_bytes, *)]` — every
 ///    typed relation citing this memory. For each:
 ///    - Drop the `(memory_id, relation_id)` evidence row.
-///    - Reload the sidecar; remove `memory_bytes` from
-///      `evidence_inline`. If the inline list becomes empty AND no
-///      overflow row exists, call `relation_tombstone` (reason left
-///      to the caller's audit pipeline).
-///    - Otherwise persist the shrunken sidecar.
+///    - Remove the memory citation from the relation.
+///    - Retire a relation's direction postings when it loses its last citation.
 pub fn cascade_forget_to_edges(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -607,9 +608,7 @@ pub fn cascade_forget_to_edges(
                 continue;
             }
             if matches!(key.kind, EdgeKindRef::Typed(_)) {
-                // Typed edges are owned by their sidecar; step 3
-                // handles them. The relation tombstone path keeps
-                // the edge row intact.
+                // Typed postings follow their relation's evidence.
                 continue;
             }
             substrate_keys.push(key);
@@ -673,8 +672,8 @@ pub fn cascade_forget_to_edges(
 
 /// The typed-relation half of [`cascade_forget_to_edges`]: every relation of
 /// `scope` that cites `memory_id` through `RELATION_BY_EVIDENCE_TABLE` loses
-/// that evidence, and a relation left with none is tombstoned. Substrate and
-/// mention edges are untouched; `substrate_unlinked` is always zero.
+/// that evidence. A relation left with none is tombstoned and its direction
+/// postings are removed. Substrate and mention edges are untouched.
 pub fn cascade_forget_to_relations(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -727,35 +726,47 @@ pub fn cascade_forget_to_relations(
                 rel_bytes,
             ))?;
             let Some(mut meta) = sidecar.get(&rel_bytes)?.map(|g| g.value()) else {
-                // Sidecar already gone; skip — the BY_EVIDENCE row
-                // was stale.
                 continue;
             };
-            // Snapshot the pre-mutation state for the undo record.
+            if meta.scope() != scope {
+                continue;
+            }
             let prior_confidence = meta.confidence;
             let prior_is_current = meta.is_current;
             let before = meta.evidence_inline.len();
             meta.evidence_inline.retain(|e| *e != mem_bytes);
-            let shrank = meta.evidence_inline.len() < before;
-            if meta.evidence_inline.is_empty() && !meta.is_tombstoned() {
-                // Sole evidence — defer tombstone until after the
-                // sidecar handle is dropped, since
-                // `relation_tombstone` reopens the same table.
+            if meta.evidence_inline.len() == before {
+                continue;
+            }
+            let outcome = if meta.evidence_inline.is_empty() && !meta.is_tombstoned() {
+                let mut edges = wtxn.open_table(EDGES_TABLE)?;
+                let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
+                for key in relation_postings(&meta, rel_bytes) {
+                    edge::unlink(
+                        &mut edges,
+                        &mut reverse,
+                        key.from,
+                        key.kind,
+                        key.to,
+                        rel_bytes,
+                    )?;
+                }
                 to_tombstone.push(*rel_id);
-                relation_undo.push(RelationUndo {
-                    rel_bytes,
-                    prior_confidence,
-                    prior_is_current,
-                    outcome: undo_outcome::TOMBSTONED,
-                });
-            } else if shrank {
-                sidecar.put_graph_row(wtxn, &rel_bytes, &meta)?;
+                undo_outcome::TOMBSTONED
+            } else {
+                if !meta.evidence_inline.is_empty() && !meta.is_tombstoned() {
+                    meta.flags &= !relation_flags::ARCHIVED;
+                }
                 summary.relations_evidence_dropped += 1;
+                undo_outcome::EVIDENCE_DROPPED
+            };
+            sidecar.put_graph_row(wtxn, &rel_bytes, &meta)?;
+            if undo.is_some() {
                 relation_undo.push(RelationUndo {
                     rel_bytes,
                     prior_confidence,
                     prior_is_current,
-                    outcome: undo_outcome::EVIDENCE_DROPPED,
+                    outcome,
                 });
             }
         }
@@ -795,18 +806,35 @@ pub fn cascade_forget_to_relations(
     }
 
     for rel_id in to_tombstone {
-        match relation_tombstone(wtxn, rel_id, now_unix_nanos) {
-            Ok(()) => summary.relations_tombstoned += 1,
-            Err(RelationOpError::NotFound(_)) => {
-                // Sidecar disappeared between snapshot and apply —
-                // benign (concurrent tombstone). Don't fail the
-                // cascade.
-            }
-            Err(e) => return Err(EdgeCascadeError::Relation(e)),
-        }
+        relation_tombstone(wtxn, rel_id, now_unix_nanos)?;
+        summary.relations_tombstoned += 1;
     }
 
     Ok(summary)
+}
+
+fn relation_postings(
+    row: &RelationMetadata,
+    disambiguator: [u8; 16],
+) -> impl Iterator<Item = EdgeKey> {
+    let kind = EdgeKindRef::Typed(RelationTypeId::from(row.relation_type_id));
+    let symmetric = row.is_symmetric();
+    row.entity_endpoints()
+        .into_iter()
+        .flat_map(move |(from, to)| {
+            let forward = EdgeKey {
+                from: NodeRef::Entity(from),
+                kind,
+                to: NodeRef::Entity(to),
+                disambiguator,
+            };
+            let mirror = (symmetric && from != to).then_some(EdgeKey {
+                from: forward.to,
+                to: forward.from,
+                ..forward
+            });
+            std::iter::once(forward).chain(mirror)
+        })
 }
 
 /// One deferred relation-cascade undo entry, collected while the sidecar
@@ -852,6 +880,9 @@ pub enum CascadeRevertError {
 
     #[error("statement op error: {0}")]
     Statement(#[from] StatementOpError),
+
+    #[error("edge op error: {0}")]
+    Edge(#[from] edge::EdgeOpError),
 }
 
 /// Reverse a soft FORGET cascade for `memory_id` in the caller-held scope by replaying its undo
@@ -913,7 +944,7 @@ pub fn cascade_revert_forget(
                 revert_statement(wtxn, dep_bytes, &rec, now_unix_nanos, &mut summary)?;
             }
             undo_record_kind::RELATION => {
-                revert_relation(wtxn, memory_bytes, dep_bytes, &rec, &mut summary)?;
+                revert_relation(wtxn, scope, memory_bytes, dep_bytes, &rec, &mut summary)?;
             }
             _ => {
                 summary.skipped += 1;
@@ -1099,12 +1130,10 @@ fn revert_statement(
     Ok(())
 }
 
-/// Restore one relation from an undo record. Relations carry no
-/// tombstone-reason byte, so the undo record's `outcome == Tombstoned`
-/// (this cascade caused the tombstone) plus "not superseded elsewhere"
-/// is the guard.
+/// Restore evidence and the direction postings retired by a reversible forget.
 fn revert_relation(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     memory_bytes: [u8; 16],
     dep_bytes: [u8; 16],
     rec: &ForgetUndoRecord,
@@ -1115,7 +1144,7 @@ fn revert_relation(
         let guard = t.get(&dep_bytes)?;
         guard.map(|g| g.value())
     };
-    let Some(mut meta) = meta_opt else {
+    let Some(mut meta) = meta_opt.filter(|row| row.scope() == scope) else {
         summary.skipped += 1;
         return Ok(());
     };
@@ -1139,15 +1168,13 @@ fn revert_relation(
         )?;
     }
 
-    // 3. Un-tombstone iff this cascade tombstoned it, it is still
-    //    tombstoned, and nothing else superseded it in the meantime.
-    let untomb = rec.outcome == undo_outcome::TOMBSTONED
-        && meta.is_tombstoned()
-        && meta.superseded_by_bytes.is_none();
-    if untomb {
+    if meta.is_tombstoned()
+        && meta.superseded_by_bytes.is_none()
+        && restore_relation_postings(wtxn, &meta, dep_bytes, rec)?
+    {
         meta.tombstoned = 0;
         meta.tombstoned_at_unix_nanos = None;
-        meta.is_current = u8::from(rec.prior_is_current != 0);
+        meta.is_current = rec.prior_is_current;
         summary.relations_untombstoned += 1;
     }
 
@@ -1158,6 +1185,45 @@ fn revert_relation(
 
     summary.relations_reverted += 1;
     Ok(())
+}
+
+fn restore_relation_postings(
+    wtxn: &WriteTransaction,
+    row: &RelationMetadata,
+    relation_id: [u8; 16],
+    undo: &ForgetUndoRecord,
+) -> Result<bool, CascadeRevertError> {
+    let mut postings = relation_postings(row, relation_id);
+    let Some(forward) = postings.next() else {
+        return Ok(false);
+    };
+    let mut edges = wtxn.open_table(EDGES_TABLE)?;
+    // Restoring any earlier citation revives a relation retired by loss of its last
+    // citation. Explicit tombstones keep their postings.
+    if undo.outcome != undo_outcome::TOMBSTONED
+        && (undo.prior_is_current == 0 || edges.get(forward.encode().as_slice())?.is_some())
+    {
+        return Ok(false);
+    }
+    let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
+    let data = EdgeData::new(
+        1.0,
+        origin::AUTO_DERIVED,
+        derived_by::CLIENT,
+        row.extracted_at_unix_nanos,
+    );
+    for key in std::iter::once(forward).chain(postings) {
+        edge::link(
+            &mut edges,
+            &mut reverse,
+            key.from,
+            key.kind,
+            key.to,
+            relation_id,
+            &data,
+        )?;
+    }
+    Ok(true)
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -1189,6 +1255,7 @@ mod edge_cascade_tests {
     };
     use crate::tables::relation::RelationAttribution;
     use crate::MetadataDb;
+    use brain_core::nodes::assertion::{Modality, Polarity};
     use brain_core::{Cardinality, EntityId, ExtractorId, RelationId, RelationTypeId};
     use brain_core::{Entity, EntityType, Relation};
 
@@ -1419,14 +1486,14 @@ mod edge_cascade_tests {
     }
 
     #[test]
-    fn cascade_leaves_typed_edge_row_intact_on_relation_tombstone() {
+    fn cascade_retires_both_direction_postings_with_the_relation() {
         let (_dir, mut db) = open_db();
         let a = make_entity(&mut db, "a-keep");
         let b = make_entity(&mut db, "b-keep");
         let t = intern_type(&mut db, "knows_keep");
         let mem = MemoryId::pack(1, 40, 1);
 
-        let mut r = Relation::new_root(
+        let r = Relation::new_root(
             RelationId::new(),
             t,
             a,
@@ -1437,7 +1504,6 @@ mod edge_cascade_tests {
             NOW,
             false,
         );
-        r.is_symmetric = false;
 
         let wtxn = db.write_txn().unwrap();
         relation_create(
@@ -1451,31 +1517,18 @@ mod edge_cascade_tests {
         .unwrap();
         wtxn.commit().unwrap();
 
-        let edges_before = {
-            let rtxn = db.read_txn().unwrap();
-            rtxn.open_table(EDGES_TABLE)
-                .unwrap()
-                .iter()
-                .unwrap()
-                .count()
-        };
-
         let wtxn = db.write_txn().unwrap();
         cascade_forget_to_edges(&wtxn, test_scope(), mem, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
 
-        let edges_after = {
-            let rtxn = db.read_txn().unwrap();
-            rtxn.open_table(EDGES_TABLE)
-                .unwrap()
-                .iter()
-                .unwrap()
-                .count()
-        };
-
-        // Typed-relation edge rows survive — tombstoning is a sidecar
-        // operation, not an edge deletion.
-        assert_eq!(edges_before, edges_after);
+        let rtxn = db.read_txn().unwrap();
+        let kind = Some(EdgeKindRef::Typed(t));
+        assert!(edge::walk_outgoing(&rtxn, NodeRef::Entity(a), kind)
+            .unwrap()
+            .is_empty());
+        assert!(edge::walk_incoming(&rtxn, NodeRef::Entity(b), kind)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1489,18 +1542,21 @@ mod edge_cascade_tests {
         let t = intern_type(&mut db, "knows_rev");
         let mem = MemoryId::pack(1, 60, 1);
 
-        let mut r = Relation::new_root(
-            RelationId::new(),
-            t,
-            a,
-            b,
-            0.8,
-            vec![mem],
-            ExtractorId::from(0),
-            NOW,
-            false,
-        );
-        r.is_symmetric = false;
+        let r = Relation {
+            polarity: Polarity::Denied,
+            modality: Modality::Actual,
+            ..Relation::new_root(
+                RelationId::new(),
+                t,
+                a,
+                b,
+                0.8,
+                vec![mem],
+                ExtractorId::from(0),
+                NOW,
+                false,
+            )
+        };
         let rid = r.id;
 
         let wtxn = db.write_txn().unwrap();
@@ -1543,6 +1599,17 @@ mod edge_cascade_tests {
         assert_eq!(meta.tombstoned, 0);
         assert_eq!(meta.is_current, 1);
         assert_eq!(meta.evidence_inline, vec![mem.to_be_bytes()]);
+        assert_eq!(meta.polarity(), Polarity::Denied);
+        assert_eq!(meta.modality(), Modality::Actual);
+        let kind = Some(EdgeKindRef::Typed(t));
+        let outgoing = edge::walk_outgoing(&rtxn, NodeRef::Entity(a), kind).unwrap();
+        let incoming = edge::walk_incoming(&rtxn, NodeRef::Entity(b), kind).unwrap();
+        assert!(
+            matches!(outgoing.as_slice(), [(_, NodeRef::Entity(to), id, _)] if (*to, *id) == (b, rid.to_bytes()))
+        );
+        assert!(
+            matches!(incoming.as_slice(), [(_, NodeRef::Entity(from), id, _)] if (*from, *id) == (a, rid.to_bytes()))
+        );
         // Reverse-index row restored.
         let by_ev = rtxn.open_table(RELATION_BY_EVIDENCE_TABLE).unwrap();
         let sc = test_scope();

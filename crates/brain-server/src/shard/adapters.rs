@@ -2396,7 +2396,7 @@ mod tests {
         use brain_storage::wal::payload::{EncodePayload, WalPayload};
 
         let p = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id: MemoryId::pack(1, slot, 1),
             request_id: [0u8; 16].into(),
             space_id: SpaceId::default(),
@@ -2416,7 +2416,6 @@ mod tests {
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_metadata::statement::resolve::tier_to_byte(brain_core::TrustTier::Asserted),

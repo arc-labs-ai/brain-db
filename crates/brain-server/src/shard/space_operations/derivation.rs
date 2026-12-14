@@ -4,17 +4,20 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use brain_core::nodes::assertion_derivation::{
+    DerivationAttemptContext, DerivationGeneration, DerivationKey,
+};
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
     SessionId, SpaceId, StatementId, StatementKind, SubjectId,
 };
-use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
-    extraction_entity_verdicts, read_space_derivation_receipt, DerivationOrigin,
-    DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
-    ExtractionAttempt, QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceWork,
-    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES,
+    read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
+    DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, MetadataDb,
+    QualifiedName, SpaceAssertionTable, SpaceDerivation, SpaceDerivationApplied, SpaceWork,
+    TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -24,7 +27,6 @@ use brain_ops::index::text_indexer::{
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
-use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
@@ -41,8 +43,8 @@ use brain_storage::wal::{
 };
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::{
-    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
-    SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
+    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
+    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
 };
 
 use redb::ReadableTable;
@@ -88,22 +90,13 @@ pub struct PendingGraph {
 /// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories of one
 /// generation, committed as one WAL record.
 pub enum DerivationBatch {
-    Extracted(Vec<(MemoryId, DerivationSettlement, ExtractionAttempt)>),
+    Extracted(Vec<SpaceDerivationMember>),
     Stale(Vec<MemoryId>),
 }
 
 /// A batch's answer: an outcome per member of the answered prefix, or the
 /// extractor's refusal of the whole batch.
 pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError>;
-
-use crate::request_traces;
-
-/// Project an authorized source's durable extraction outcome.
-pub fn project_extraction_receipt(
-    receipt: Option<&brain_metadata::ExtractionReceipt>,
-) -> Option<brain_protocol::ops::memory::ExtractionReceiptView> {
-    request_traces::extraction_receipt_view(true, receipt)
-}
 
 /// A batch's record waiting for its disposition, with an answer per member
 /// of the answered prefix.
@@ -134,6 +127,7 @@ struct PendingRecord {
 enum MemberAnswer {
     /// The member is in the record; it answers with its applied rows, in record order.
     Recorded,
+    Stale,
     Refused(String),
 }
 
@@ -402,83 +396,6 @@ impl SpaceOperations {
             .await
     }
 
-    /// What extraction in the target reads from its published generation:
-    /// the entity-type labels its namespace sees there, the kind taxonomy and
-    /// the space's own schema, from one snapshot without its writer.
-    pub async fn derivation_vocabulary(
-        self: Arc<Self>,
-        target: SpaceDerivationTarget,
-    ) -> Result<SpaceVocabulary, SpaceDerivationPortError> {
-        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let read = match self
-            .registry
-            .acquire_read(key, self.wait_until(None), None)
-            .await
-        {
-            Ok((_published, read)) => read,
-            Err(error) => return Err(self.port_refusal(target, error).await),
-        };
-        glommio::executor()
-            .spawn_blocking(move || {
-                let namespace = self
-                    .namespace_name(target.namespace())
-                    .map_err(port_error)?;
-                read.records()
-                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                        let labels = brain_metadata::entity_type_labels_for_namespaces(
-                            txn,
-                            &[namespace.as_str()],
-                        )
-                        .map_err(port_unavailable)?
-                        .remove(&namespace)
-                        .unwrap_or_default();
-                        let kinds = brain_metadata::render_declared_kinds_block(txn, &namespace)
-                            .map_err(port_unavailable)?;
-                        let schema = brain_metadata::space_schema::read_space_schema(txn, scope)
-                            .map_err(port_unavailable)?
-                            .map(|active| active.decls().clone());
-                        Ok(SpaceVocabulary::new(labels, kinds, schema))
-                    })
-            })
-            .await
-    }
-
-    /// The duplicate-search verdict of each `(type, spelling)` an extraction
-    /// by `subject` is about to record in the target, in lookup order, read
-    /// from one snapshot of its published generation without its writer.
-    /// Takes 1..=[`MAX_DERIVED_ENTITIES`] lookups.
-    pub async fn derivation_candidates(
-        self: Arc<Self>,
-        target: SpaceDerivationTarget,
-        subject: SubjectId,
-        lookups: Vec<(QualifiedName, String)>,
-    ) -> Result<Vec<FuzzyVerdict>, SpaceDerivationPortError> {
-        if lookups.is_empty() || lookups.len() > MAX_DERIVED_ENTITIES {
-            return Err(SpaceDerivationPortError::Refused(format!(
-                "a duplicate search holds 1..={MAX_DERIVED_ENTITIES} lookups, not {}",
-                lookups.len()
-            )));
-        }
-        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let read = match self
-            .registry
-            .acquire_read(key, self.wait_until(None), None)
-            .await
-        {
-            Ok((_published, read)) => read,
-            Err(error) => return Err(self.port_refusal(target, error).await),
-        };
-        glommio::executor()
-            .spawn_blocking(move || {
-                read.records()
-                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                        extraction_entity_verdicts(txn, read.keys(), scope, Some(subject), &lookups)
-                            .map_err(port_unavailable)
-                    })
-            })
-            .await
-    }
-
     /// Commit 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories' derivations to the
     /// target's generation as one WAL record, answered in input order.
     ///
@@ -492,9 +409,9 @@ impl SpaceOperations {
     pub async fn commit_derivations(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
-        settlements: Vec<(MemoryId, DerivationSettlement, ExtractionAttempt)>,
+        members: Vec<SpaceDerivationMember>,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
-        self.commit_derivation_batch(target, DerivationBatch::Extracted(settlements))
+        self.commit_derivation_batch(target, DerivationBatch::Extracted(members))
             .await
     }
 
@@ -549,39 +466,75 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         queued: Vec<MemoryId>,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
-        let records: &ResidentSpaceRead = read.records();
         if queued.is_empty() {
             return Ok(Vec::new());
         }
+        let records = read.records();
         let namespace_name = self
             .namespace_name(target.namespace())
             .map_err(port_error)?;
-        let mut inputs = Vec::with_capacity(queued.len());
-        for memory_id in queued {
-            let content = records
-                .memory_content_get(memory_id, read.keys())
+        records.with_scoped_snapshot(port_unavailable, |txn, scope| {
+            let vocabulary = MetadataDb::generation_records(txn, scope)
+                .assertion_vocabulary(records.identity())
                 .map_err(port_unavailable)?;
-            let input = match content {
-                Some((row, text, _)) => SpaceDerivationInput::new(
-                    memory_id,
-                    Arc::from(text.unwrap_or_default()),
+            let sets = SpaceAssertionTable::for_generation(
+                records.identity(),
+                scope.namespace(),
+                read.keys(),
+            );
+            let memories = txn.open_table(MEMORIES_TABLE).map_err(port_unavailable)?;
+            let mut inputs = Vec::with_capacity(queued.len());
+            for memory in queued {
+                let row = memories
+                    .get(memory.to_be_bytes())
+                    .map_err(port_unavailable)?
+                    .map(|row| row.value())
+                    .filter(|row| {
+                        row.is_active() && scope.owns(row.namespace_id, row.space_id_bytes)
+                    });
+                let Some(row) = row else {
+                    inputs.push(SpaceDerivationInput::stale(memory));
+                    continue;
+                };
+                let secret = read
+                    .keys()
+                    .payload_key(row.subject())
+                    .map_err(port_unavailable)?;
+                let text = TextReader::open(txn, Some(secret.as_ref()), scope)
+                    .and_then(|reader| reader.get_string_of_row(&row))
+                    .map_err(port_unavailable)?
+                    .unwrap_or_default();
+                let generation = match sets
+                    .read(txn, memory, row.subject(), &text)
+                    .map_err(port_unavailable)?
+                {
+                    Some((_, set)) => set.key().generation().next(),
+                    None => DerivationGeneration::new(1),
+                }
+                .map_err(port_unavailable)?;
+                let key = DerivationKey::new(memory, generation).map_err(port_unavailable)?;
+                let source = row
+                    .open_source_context(Some(read.keys()))
+                    .map_err(port_unavailable)?;
+                let attempt = DerivationAttemptContext::new(
+                    key,
+                    row.encoded_at_lsn,
+                    source,
+                    Arc::clone(vocabulary.schema()),
+                )
+                .map_err(port_unavailable)?;
+                inputs.push(SpaceDerivationInput::new(
+                    attempt,
+                    Arc::from(text),
                     namespace_name.clone(),
                     row.session(),
                     row.kind().unwrap_or(MemoryKind::Episodic),
                     row.subject(),
                     row.created_at_unix_nanos,
-                    row.occurred_at_unix_nanos,
-                )
-                .with_speaker(
-                    row.open_speaker(Some(read.keys()))
-                        .map_err(port_unavailable)?,
-                )
-                .with_extraction_scope(records.identity().generation(), row.encoded_at_lsn),
-                None => SpaceDerivationInput::stale(memory_id),
-            };
-            inputs.push(input);
-        }
-        Ok(inputs)
+                ));
+            }
+            Ok(inputs)
+        })
     }
 
     /// Drop every hint and the backlog of a space that no longer exists.
@@ -873,32 +826,100 @@ impl DerivationBatch {
             Self::Extracted(settlements) => (settlements, Vec::new()),
             Self::Stale(ids) => (Vec::new(), ids),
         };
+        let vocabulary = if extracted.is_empty() {
+            None
+        } else {
+            Some(records.with_scoped_snapshot(unavailable, |txn, scope| {
+                MetadataDb::generation_records(txn, scope)
+                    .assertion_vocabulary(identity)
+                    .map_err(unavailable)
+            })?)
+        };
         let settlements = extracted
-            .into_iter()
-            .map(|(id, settlement, attempt)| (id, Some((settlement, attempt))))
+            .iter()
+            .map(|member| (member.attempt().key().memory_id(), Some(member)))
             .chain(stale.into_iter().map(|id| (id, None)));
         let mut admit_space_key = false;
-        for (memory_id, settlement) in settlements {
-            // A memory forgotten before its drain settles Stale under the
-            // space payload key, which is admitted for it when absent.
+        for (memory_id, member) in settlements {
             let active = records.memory_get(memory_id).map_err(unavailable)?;
-            let (subject, session, settlement, attempt) = match (active, settlement) {
-                (Some(row), Some((settlement, attempt))) => {
-                    if attempt.revision() != row.encoded_at_lsn
-                        || attempt.candidates().iter().any(|(key, _)| {
-                            key.generation() != identity.generation() || key.source() != memory_id
-                        })
+            let origin = DerivationOrigin::Extraction { memory_id };
+            let (prior, queued) = records.with_scoped_snapshot(unavailable, |txn, _| {
+                let prior =
+                    read_space_derivation_receipt(txn, identity, origin).map_err(unavailable)?;
+                let queued = match txn.open_table(EXTRACTION_QUEUE_TABLE) {
+                    Ok(queue) => queue
+                        .get(memory_id.to_be_bytes())
+                        .map_err(unavailable)?
+                        .is_some(),
+                    Err(redb::TableError::TableDoesNotExist(_)) => false,
+                    Err(error) => return Err(unavailable(error)),
+                };
+                Ok((prior, queued))
+            })?;
+            if !queued {
+                if let Some(prior) = prior.filter(|receipt| {
+                    member.is_none_or(|member| {
+                        receipt.extraction_revision() == Some(member.attempt().source_revision())
+                    })
+                }) {
+                    if !members.is_empty() {
+                        break;
+                    }
+                    let mut prefix = refused_only(answers);
+                    prefix.push(DerivationMemberOutcome::Committed(
+                        SpaceDerivationCommitted::new(prior.counts(), Vec::new()),
+                    ));
+                    return Ok(Stage::Answer(Ok(Ok(prefix))));
+                }
+                answers.push(MemberAnswer::Stale);
+                continue;
+            }
+            let (subject, session, settlement) = match (active, member) {
+                (Some(row), Some(member)) => {
+                    let attempt = member.attempt();
+                    let vocabulary = vocabulary
+                        .as_ref()
+                        .expect("a model result carries an active vocabulary");
+                    if attempt.source_revision() != row.encoded_at_lsn
+                        || attempt.schema_generation_id()
+                            != vocabulary.schema().schema_generation_id()
                     {
-                        answers.push(MemberAnswer::Refused(
-                            "extraction source does not match the active generation and revision"
-                                .into(),
-                        ));
+                        answers.push(MemberAnswer::Stale);
                         continue;
                     }
-                    (row.subject(), row.session(), settlement, Some(attempt))
+                    let settlement = match member.stages() {
+                        SpaceDerivationStages::Completed { findings, composed } => {
+                            let text =
+                                records.with_scoped_snapshot(unavailable, |txn, scope| {
+                                    let secret = ctx
+                                        .keys()
+                                        .payload_key(row.subject())
+                                        .map_err(unavailable)?;
+                                    TextReader::open(txn, Some(secret.as_ref()), scope)
+                                        .and_then(|reader| reader.get_string_of_row(&row))
+                                        .map(|text| text.unwrap_or_default())
+                                        .map_err(unavailable)
+                                })?;
+                            let input = AdmissionInput::new(
+                                identity, namespace, attempt, &text, findings, composed,
+                            )
+                            .map_err(|error| invalid_field("assertions", &error))?;
+                            let prepared = records
+                                .prepare_assertions(ctx.keys(), vocabulary, input)
+                                .map_err(derivation_error)?;
+                            DerivationSettlement::Assertions(prepared)
+                        }
+                        SpaceDerivationStages::Failed(receipt) => DerivationSettlement::Failed {
+                            attempt: attempt.clone(),
+                            receipt: receipt.clone(),
+                        },
+                    };
+                    (row.subject(), row.session(), settlement)
                 }
-                // A reactivated memory must be reloaded before extraction.
-                (Some(_), None) => break,
+                (Some(_), None) => {
+                    answers.push(MemberAnswer::Stale);
+                    continue;
+                }
                 (None, _) => {
                     admit_space_key = true;
                     (
@@ -907,36 +928,12 @@ impl DerivationBatch {
                         DerivationSettlement::Abandoned {
                             reason: "memory is no longer active".into(),
                         },
-                        None,
                     )
                 }
             };
-            let origin = DerivationOrigin::Extraction { memory_id };
-            let prior = records.with_scoped_snapshot(unavailable, |txn, _| {
-                read_space_derivation_receipt(txn, identity, origin).map_err(unavailable)
-            })?;
-            if let Some(prior) = prior.filter(|receipt| {
-                attempt
-                    .as_ref()
-                    .is_none_or(|attempt| receipt.extraction_revision() == Some(attempt.revision()))
-            }) {
-                // The WAL publication owns only newly recorded members.
-                if !members.is_empty() {
-                    break;
-                }
-                let mut prefix = refused_only(answers);
-                prefix.push(DerivationMemberOutcome::Committed(
-                    SpaceDerivationCommitted::new(prior.counts(), Vec::new()),
-                ));
-                return Ok(Stage::Answer(Ok(Ok(prefix))));
-            }
             let derivation = SpaceDerivation::new(
                 identity, namespace, origin, subject, session, derived_at, settlement,
-            )
-            .and_then(|derivation| match attempt {
-                Some(attempt) => derivation.with_extraction_attempt(attempt),
-                None => Ok(derivation),
-            });
+            );
             match derivation {
                 Ok(derivation) => {
                     answers.push(MemberAnswer::Recorded);
@@ -1053,6 +1050,7 @@ impl PendingDerivations {
                                 .with_search_documents(search_documents),
                         ))
                     }
+                    MemberAnswer::Stale => Ok(DerivationMemberOutcome::Stale),
                     MemberAnswer::Refused(reason) => Ok(DerivationMemberOutcome::Refused(reason)),
                 })
                 .collect()
@@ -1113,9 +1111,7 @@ fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpEr
 /// Whether applying `members` can queue entities for a vector: some member
 /// derives an entity.
 fn queues_entities(members: &[SpaceDerivation]) -> bool {
-    members.iter().any(|member| {
-        matches!(member.settlement(), DerivationSettlement::Graph(graph) if !graph.entities().is_empty())
-    })
+    members.iter().any(SpaceDerivation::may_queue_entities)
 }
 
 impl PendingRecord {
@@ -1172,6 +1168,7 @@ fn refused_only(answers: Vec<MemberAnswer>) -> Vec<DerivationMemberOutcome> {
     answers
         .into_iter()
         .map(|answer| match answer {
+            MemberAnswer::Stale => DerivationMemberOutcome::Stale,
             MemberAnswer::Refused(reason) => DerivationMemberOutcome::Refused(reason),
             MemberAnswer::Recorded => {
                 unreachable!("a batch with a recorded member stages its record")
@@ -1736,7 +1733,7 @@ fn seal_entry(
     keys: &dyn EntityKeys,
 ) -> Result<SpaceDerivationEntry, OpError> {
     let sealed = derivation
-        .seal_body(keys)
+        .seal_wal_body(keys)
         .map_err(|error| derivation_error(error.into()))?;
     SpaceDerivationEntry::new(
         wal_origin(derivation.origin()),

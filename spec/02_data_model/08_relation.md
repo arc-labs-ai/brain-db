@@ -1,15 +1,15 @@
 # 02.08 Relation
 
-A **Relation** is a typed edge between two entities, carrying its own properties and validity period. This file collects the relation record shape together with the cardinality-driven supersession rules, the symmetric-relation storage / read semantics, and the evidence model that drives its full lifecycle.
+A **Relation** is a typed edge between two entities. It carries polarity, modality, properties, and a validity period. This file collects the relation record shape together with the cardinality-driven supersession rules, the symmetric-relation storage / read semantics, and the evidence model that drives its full lifecycle.
 
 Relations express the graph structure of the data model. They are distinct in meaning from the Memory-to-Memory episodic edges (CAUSED, FOLLOWED_BY, …) defined in [`./05_edges.md`](./05_edges.md).
 
 | Memory-to-Memory edges ([`05_edges.md`](05_edges.md)) | Entity-to-Entity relations |
 |---|---|
 | Connect Memory ↔ Memory | Connect Entity ↔ Entity |
-| Eight fixed built-in kinds | User-declared types, open set |
+| Eight fixed built-in kinds | Types declared by the active schema for assertion-derived relations |
 | No per-edge validity or supersession | Validity window, supersession chain, cardinality |
-| Used for episodic chaining | Used for graph traversal |
+| Used for episodic chaining | Directly readable and used for graph traversal when eligible |
 
 They are distinct **labels in one store**, not separate subsystems. A relation's `(from, type, to)` triple is a row in the same unified edge table pair that holds memory edges and mention edges, under an `EdgeKindRef::Typed(RelationTypeId)` label; what has no memory-edge analogue lives in a `relation_metadata` sidecar. One store means one BFS for traversal, and one structure for recovery, the change feed and the FORGET cascade.
 
@@ -18,7 +18,7 @@ They are distinct **labels in one store**, not separate subsystems. A relation's
 ```rust
 struct Relation {
     id: RelationId,                  // UUIDv7
-    relation_type: RelationTypeId,   // user-declared type
+    relation_type: RelationTypeId,
 
     // Owner scope — stamped from the caller's authenticated (namespace, space)
     namespace_id: NamespaceId,       // owning tenant; 0 = reserved `brain` system namespace
@@ -26,6 +26,8 @@ struct Relation {
 
     from_entity: EntityId,
     to_entity: EntityId,
+    polarity: Polarity,
+    modality: Modality,
 
     // Properties: typed key-value, schema-enforced per relation_type
     properties: BTreeMap<String, Value>,
@@ -49,6 +51,14 @@ struct Relation {
     tombstoned_at: Option<u64>,
 }
 ```
+
+Polarity is `affirmed` or `denied`. Modality is `actual`, `habitual`, `planned`,
+`scheduled`, `hypothetical`, `permitted`, or `desired`. An explicitly authored
+relation starts as `affirmed` and `actual`. An assertion-derived relation
+copies both qualifiers from its admitted assertion. The owner publishes the
+relation with that assertion's generation and preserves the pair in storage,
+replay, and read projections. `extracted_at` records extraction for audit.
+Any derived validity comes from the assertion's cited time bounds.
 
 ## Relation type declaration
 
@@ -86,6 +96,15 @@ define relation_type owns {
 
 **Owner scope (`namespace_id` + `space_id`).** Every relation is owned by exactly one `(namespace, space)` tenant pair, carried on the relation sidecar and stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of `relation_type` — a relation owned by `acme` may use a `brain:`-namespaced type. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written relations.
 
+For derived relations, the effective system and user schema supplies the
+canonical predicate, ordered role shape, and relation projection. Admission
+resolves declared aliases and inverses to the canonical predicate and its
+role order. The predicate's `relation` declaration names the relation type
+and maps `from_role` and `to_role` to the two endpoints. Both roles must bind
+entities of the declared types. A literal, unresolved endpoint, or unresolved
+predicate cannot produce a relation. Directional rows preserve that mapping.
+Only a declaration with `symmetric: true` uses the entity-ID ordering below.
+
 Properties:
 - **`from`, `to`**: entity type constraints. Enforced on write.
 - **`properties`**: typed schema, like entity attributes.
@@ -106,7 +125,9 @@ For `one-to-one`: most restrictive; supersession runs both ways.
 
 ### Relation type origin
 
-Every interned relation type carries a `RelationTypeOrigin` tag:
+Every interned relation type carries a `RelationTypeOrigin` tag. Assertion
+admission uses the `SchemaDeclared` type in the active schema. The implicit
+origin below is specific to explicit writes in a schemaless scope.
 
 ```rust
 enum RelationTypeOrigin {
@@ -126,7 +147,7 @@ Two tables carry a relation, plus the shared edge pair that is its directional i
 
 | Table | Key | Purpose |
 |---|---|---|
-| `relation_metadata` | `RelationId` | The sidecar: `from`, `to`, `relation_type_id`, confidence, validity window, supersession chain, evidence pointers, tombstone state, property blob. Primary lookup — `relation_get(id)` reconstructs a whole `Relation` without scanning the edge table. |
+| `relation_metadata` | `RelationId` | The sidecar: `from`, `to`, `relation_type_id`, polarity, modality, confidence, validity window, supersession chain, evidence pointers, tombstone state, property blob. Primary lookup — `relation_get(id)` reconstructs a whole `Relation` without scanning the edge table. |
 | `relation_by_evidence` | `(namespace_id, space_id, memory_id, relation_id)` | Reverse: which relations cite this memory? Read by the FORGET cascade. |
 | `edges` | `(from, Typed(type), to, RelationId)` | Outgoing: all relations out of an entity, or out of it with one type, as a prefix scan. |
 | `edges_reverse` | `(to, Typed(type), from, RelationId)` | Incoming: the same, from the other endpoint. Carries the full row rather than a pointer, so an incoming scan is one contiguous read. |
@@ -139,7 +160,15 @@ For symmetric relations: stored once, under a deterministic from/to ordering by 
 
 ## Graph queries
 
-Common patterns the planner supports:
+Direct detail and directional list reads return the stored qualifiers on each
+matching row in the authorized scope. Relation-backed graph exports also
+retain both values. The usual type, lifecycle and scope rules apply to these
+reads. Default traversal and recall graph votes share
+`Relation::is_default_traversable`. It admits only `affirmed` relations with
+`actual` or `habitual` modality. A future validity bound becoming current
+does not change the modality of a scheduled relation.
+
+Common graph expansion patterns use the eligible relation set:
 
 ```
 # Outgoing: "Who does Priya manage?"
@@ -202,9 +231,10 @@ The schema designer makes the call when declaring the schema. Wrong calls are no
 ## Operations
 
 - `CREATE_RELATION(from, to, type, properties)` — write.
-- `LIST_RELATIONS_FROM(entity, type?, valid_at?)` — outgoing.
-- `LIST_RELATIONS_TO(entity, type?, valid_at?)` — incoming.
-- `TRAVERSE(start, types, depth, direction)` — BFS/DFS with constraints.
+- `RELATION_GET(id)` — detail with stored qualifiers.
+- `LIST_RELATIONS_FROM(entity, type?, valid_at?)` — qualified outgoing rows.
+- `LIST_RELATIONS_TO(entity, type?, valid_at?)` — qualified incoming rows.
+- `TRAVERSE(start, types, depth, direction)` — breadth-first expansion over eligible relations.
 - `SUPERSEDE_RELATION(old, new)` — version chain.
 - `TOMBSTONE_RELATION(id)` — soft delete.
 
@@ -564,6 +594,7 @@ This section verifies:
 An accepted edge produces a search record for each cited source memory in the
 generation. Its indexed text contains the subject name, the relation's local
 name and the object name. The record is identified by the derivation edge ID
-and source memory and admits the source through the claim evidence checks in
-recall. FORGET withdraws the corresponding records with their source. The
+and source memory. Relation-backed evidence carries the stored polarity and
+modality. Recall applies its claim evidence checks and default graph-vote
+eligibility. FORGET withdraws the corresponding records with their source. The
 generation can replay the edge and its search records from the same derivation.

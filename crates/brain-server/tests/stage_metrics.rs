@@ -186,11 +186,10 @@ impl Client {
     async fn encode(&mut self) -> Receipt {
         self.call(
             RequestBody::Encode(EncodeRequest {
-                speaker: None,
                 text: TEXT.into(),
                 session_id: 0,
                 txn_id: None,
-                occurred_at_unix_nanos: None,
+                source_context: None,
                 act_as: None,
                 wait: brain_protocol::WaitMode::Ack,
                 allow_duplicates: false,

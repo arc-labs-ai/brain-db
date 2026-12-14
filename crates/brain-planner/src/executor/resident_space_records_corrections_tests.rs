@@ -8,8 +8,8 @@ use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::space_edit::{read_space_edit_receipt, SpaceEditOp, SpaceEditOrigin};
 use brain_metadata::space_schema::{
-    read_space_schema, read_space_schema_receipt, PredicateCardinality, PredicateDecl,
-    QualifiedName, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin,
+    read_space_schema, read_space_schema_receipt, SpaceSchemaDecls, SpaceSchemaMode,
+    SpaceSchemaOrigin,
 };
 use brain_metadata::space_usage::{
     commit_space_usage, SpaceUsageBatch, SpaceUsageInvalid, UsageFeedback, UsageTarget,
@@ -203,22 +203,20 @@ mod edit {
 }
 
 mod schema {
+    use brain_protocol::schema::{parse_schema, validate};
+
     use super::*;
 
     fn request(request_id: RequestId, expected_version: u32) -> SpaceSchemaRequest {
-        let role = PredicateDecl::new(
-            QualifiedName::new("org:role").unwrap(),
-            PredicateCardinality::Single,
-            true,
-            None,
+        let schema = parse_schema(
+            r#"
+            namespace org
+            define entity_type Person { gliner_label: "person" attributes {} }
+            define predicate role { kind: Any object: Any stateful: true volatile: true }
+            "#,
         )
         .unwrap();
-        let decls = SpaceSchemaDecls::new(
-            vec![QualifiedName::new("org:person").unwrap()],
-            vec![role],
-            Vec::new(),
-        )
-        .unwrap();
+        let decls = SpaceSchemaDecls::from_schema(validate(&schema).unwrap()).unwrap();
         SpaceSchemaRequest::new(
             SpaceSchemaOrigin {
                 identity: owner(),

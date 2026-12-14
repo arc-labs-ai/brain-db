@@ -1008,11 +1008,10 @@ async fn encode_in_space(
     let space = fixture.space(EXACT_SPACE);
     let caller = fixture.caller(space, bits::FULL);
     let request = brain_protocol::EncodeRequest {
-        speaker: None,
+        source_context: None,
         text: text.into(),
         session_id: 42,
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

@@ -1,10 +1,11 @@
 use brain_core::nodes::assertion::{Assertion, SlotRole};
 use brain_core::nodes::assertion_derivation::{
-    AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, AssertionSetRows,
-    ComposeDisposition, ComposeReason, ComposeReceiptRow, ComposeRows, DerivationError,
-    DerivationGeneration, DerivationKey, DerivationReceipt, DetectFindings, DetectedSpan,
-    DetectionLabelId, DowngradeReason, SchemaGenerationId, SlotDowngrade, SpanId, StageState,
-    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRow, AdmitRows,
+    AssertionSetRows, ComposeDisposition, ComposeFailure, ComposeReason, ComposeReceiptRow,
+    ComposeRows, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
+    DetectFailure, DetectFindings, DetectedSpan, DetectionLabelId, DowngradeReason,
+    SchemaGenerationId, SlotDowngrade, SpanId, StageState, MAX_DERIVATION_CANDIDATES,
+    MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::time::{Span, SpanError};
 
@@ -231,28 +232,8 @@ impl<'a> ReceiptRows<'a> {
     }
 
     fn encode(&self, out: &mut Writer) -> CodecResult<()> {
-        out.count(self.findings.len())?;
-        for finding in self.findings {
-            // Finding IDs are their positions in the ordered findings.
-            out.put(&finding.label.0.to_le_bytes())?;
-            out.put(&finding.span.start().to_le_bytes())?;
-            out.put(&finding.span.end().to_le_bytes())?;
-            out.put(&finding.score.to_le_bytes())?;
-        }
-        for ids in [self.compose.used(), self.compose.unused()] {
-            out.count(ids.len())?;
-            for id in ids {
-                out.put(&id.0.to_le_bytes())?;
-            }
-        }
-        out.count(self.compose.outcomes().len())?;
-        for row in self.compose.outcomes() {
-            out.put(&row.ordinal.to_le_bytes())?;
-            match row.outcome {
-                ComposeDisposition::Decoded => out.byte(0)?,
-                ComposeDisposition::Rejected(reason) => out.put(&[1, compose_tag(reason)])?,
-            }
-        }
+        encode_findings(self.findings, out)?;
+        encode_compose(self.compose, out)?;
         out.count(self.admit.outcomes().len())?;
         for row in self.admit.outcomes() {
             out.put(&row.ordinal.to_le_bytes())?;
@@ -275,6 +256,36 @@ impl<'a> ReceiptRows<'a> {
         }
         Ok(())
     }
+}
+
+fn encode_findings(findings: &[DetectedSpan], out: &mut Writer) -> CodecResult<()> {
+    out.count(findings.len())?;
+    for finding in findings {
+        // Finding IDs are their positions in the ordered findings.
+        out.put(&finding.label.0.to_le_bytes())?;
+        out.put(&finding.span.start().to_le_bytes())?;
+        out.put(&finding.span.end().to_le_bytes())?;
+        out.put(&finding.score.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
+    for ids in [compose.used(), compose.unused()] {
+        out.count(ids.len())?;
+        for id in ids {
+            out.put(&id.0.to_le_bytes())?;
+        }
+    }
+    out.count(compose.outcomes().len())?;
+    for row in compose.outcomes() {
+        out.put(&row.ordinal.to_le_bytes())?;
+        match row.outcome {
+            ComposeDisposition::Decoded => out.byte(0)?,
+            ComposeDisposition::Rejected(reason) => out.put(&[1, compose_tag(reason)])?,
+        }
+    }
+    Ok(())
 }
 
 struct ReceiptReader<'a> {
@@ -311,36 +322,9 @@ fn decode_receipt(
         bytes: Reader::new(bytes),
         remaining_rows: limit,
     };
-    let mut ids = (0..).map(SpanId);
-    let findings = r.rows("findings", MAX_DETECTED_SPANS, 14, |r| {
-        Ok(DetectedSpan {
-            id: ids.next().expect("bounded finding count"),
-            label: DetectionLabelId(r.u16_le()?),
-            span: Span::new(r.u32_le()?, r.u32_le()?)?,
-            score: r.f32_le()?,
-        })
-    })?;
-    let used = r.rows("used finding IDs", findings.len(), 4, |r| {
-        Ok(SpanId(r.u32_le()?))
-    })?;
-    let unused = r.rows("unused finding IDs", findings.len() - used.len(), 4, |r| {
-        Ok(SpanId(r.u32_le()?))
-    })?;
-    let composed = r.rows("compose outcomes", MAX_DERIVATION_CANDIDATES, 5, |r| {
-        let ordinal = r.u32_le()?;
-        let outcome = match r.u8()? {
-            0 => ComposeDisposition::Decoded,
-            1 => ComposeDisposition::Rejected(read_compose_reason(r)?),
-            tag => {
-                return Err(AssertionSetCodecError::Tag {
-                    section: "compose disposition",
-                    tag,
-                })
-            }
-        };
-        Ok(ComposeReceiptRow { ordinal, outcome })
-    })?;
-    let admitted = r.rows("admit outcomes", composed.len(), 5, |r| {
+    let findings = decode_findings(&mut r)?;
+    let compose = decode_compose(&mut r, findings.as_slice().len())?;
+    let admitted = r.rows("admit outcomes", compose.outcomes().len(), 5, |r| {
         let ordinal = r.u32_le()?;
         let disposition = match r.u8()? {
             0 => AdmissionDisposition::Admitted(key.assertion_id(ordinal)),
@@ -367,18 +351,150 @@ fn decode_receipt(
     if !r.bytes.is_at_end() {
         return Err(AssertionSetCodecError::TrailingBytes("receipt"));
     }
-    check_order("used finding IDs", &used, |id| *id)?;
-    check_order("unused finding IDs", &unused, |id| *id)?;
-    check_order("compose outcomes", &composed, |row| row.ordinal)?;
     check_order("admit outcomes", &admitted, |row| row.ordinal)?;
     check_order("slot downgrades", &downgrades, |row| {
         (row.ordinal, row.role)
     })?;
     Ok(DerivationReceipt::new(
-        StageState::Completed(DetectFindings::new(findings)?),
-        StageState::Completed(ComposeRows::new(used, unused, composed)?),
+        StageState::Completed(findings),
+        StageState::Completed(compose),
         StageState::Completed(AdmitRows::new(admitted, downgrades)?),
     )?)
+}
+
+fn decode_findings(reader: &mut ReceiptReader<'_>) -> CodecResult<DetectFindings> {
+    let mut ids = (0..).map(SpanId);
+    let findings = reader.rows("findings", MAX_DETECTED_SPANS, 14, |r| {
+        Ok(DetectedSpan {
+            id: ids.next().expect("bounded finding count"),
+            label: DetectionLabelId(r.u16_le()?),
+            span: Span::new(r.u32_le()?, r.u32_le()?)?,
+            score: r.f32_le()?,
+        })
+    })?;
+    Ok(DetectFindings::new(findings)?)
+}
+
+fn decode_compose(
+    reader: &mut ReceiptReader<'_>,
+    finding_count: usize,
+) -> CodecResult<ComposeRows> {
+    let used = reader.rows("used finding IDs", finding_count, 4, |r| {
+        Ok(SpanId(r.u32_le()?))
+    })?;
+    let unused = reader.rows("unused finding IDs", finding_count - used.len(), 4, |r| {
+        Ok(SpanId(r.u32_le()?))
+    })?;
+    let composed = reader.rows("compose outcomes", MAX_DERIVATION_CANDIDATES, 5, |r| {
+        let ordinal = r.u32_le()?;
+        let outcome = match r.u8()? {
+            0 => ComposeDisposition::Decoded,
+            1 => ComposeDisposition::Rejected(read_compose_reason(r)?),
+            tag => {
+                return Err(AssertionSetCodecError::Tag {
+                    section: "compose disposition",
+                    tag,
+                })
+            }
+        };
+        Ok(ComposeReceiptRow { ordinal, outcome })
+    })?;
+    check_order("used finding IDs", &used, |id| *id)?;
+    check_order("unused finding IDs", &unused, |id| *id)?;
+    check_order("compose outcomes", &composed, |row| row.ordinal)?;
+    Ok(ComposeRows::new(used, unused, composed)?)
+}
+
+/// Encode a terminal stage receipt and its completed prerequisites.
+pub fn encode_failed_derivation_receipt(
+    receipt: &DerivationReceipt,
+    limits: AssertionSetCodecLimits,
+) -> CodecResult<Vec<u8>> {
+    let limits = limits.capped();
+    let mut out = Writer {
+        bytes: Vec::new(),
+        max: limits.max_bytes,
+    };
+    match (receipt.detect(), receipt.compose(), receipt.admit()) {
+        (StageState::Failed(reason), StageState::NotRun, StageState::NotRun) => {
+            out.put(&[0, detect_failure_tag(*reason)])?;
+        }
+        (StageState::Completed(findings), StageState::Failed(reason), StageState::NotRun) => {
+            check_count(
+                "receipt rows",
+                findings.as_slice().len(),
+                limits.max_receipt_rows,
+            )?;
+            out.put(&[1, compose_failure_tag(*reason)])?;
+            encode_findings(findings.as_slice(), &mut out)?;
+        }
+        (
+            StageState::Completed(findings),
+            StageState::Completed(compose),
+            StageState::Failed(reason),
+        ) => {
+            let count = findings.as_slice().len()
+                + compose.used().len()
+                + compose.unused().len()
+                + compose.outcomes().len();
+            check_count("receipt rows", count, limits.max_receipt_rows)?;
+            out.put(&[2, admit_failure_tag(*reason)])?;
+            encode_findings(findings.as_slice(), &mut out)?;
+            encode_compose(compose, &mut out)?;
+        }
+        _ => return Err(DerivationError::StageOrder.into()),
+    }
+    Ok(out.bytes)
+}
+
+pub fn decode_failed_derivation_receipt(
+    bytes: &[u8],
+    limits: AssertionSetCodecLimits,
+) -> CodecResult<DerivationReceipt> {
+    let limits = limits.capped();
+    if bytes.len() > limits.max_bytes {
+        return Err(AssertionSetCodecError::ByteLimit(limits.max_bytes));
+    }
+    let mut r = ReceiptReader {
+        bytes: Reader::new(bytes),
+        remaining_rows: limits.max_receipt_rows,
+    };
+    let receipt = match r.bytes.u8()? {
+        0 => DerivationReceipt::new(
+            StageState::Failed(read_detect_failure(&mut r.bytes)?),
+            StageState::NotRun,
+            StageState::NotRun,
+        ),
+        1 => {
+            let reason = read_compose_failure(&mut r.bytes)?;
+            let findings = decode_findings(&mut r)?;
+            DerivationReceipt::new(
+                StageState::Completed(findings),
+                StageState::Failed(reason),
+                StageState::NotRun,
+            )
+        }
+        2 => {
+            let reason = read_admit_failure(&mut r.bytes)?;
+            let findings = decode_findings(&mut r)?;
+            let compose = decode_compose(&mut r, findings.as_slice().len())?;
+            DerivationReceipt::new(
+                StageState::Completed(findings),
+                StageState::Completed(compose),
+                StageState::Failed(reason),
+            )
+        }
+        tag => {
+            return Err(AssertionSetCodecError::Tag {
+                section: "failed stage",
+                tag,
+            })
+        }
+    }?;
+    if !r.bytes.is_at_end() {
+        return Err(AssertionSetCodecError::TrailingBytes("failure receipt"));
+    }
+    Ok(receipt)
 }
 
 macro_rules! reason_tags {
@@ -398,6 +514,16 @@ macro_rules! reason_tags {
         }
     };
 }
+
+reason_tags!(detect_failure_tag, read_detect_failure, DetectFailure, "detect failure";
+    0 => Deferred, 1 => Deadline, 2 => Provider, 3 => InvalidOutput, 4 => LimitExceeded,
+);
+reason_tags!(compose_failure_tag, read_compose_failure, ComposeFailure, "compose failure";
+    0 => Deferred, 1 => Deadline, 2 => Provider, 3 => InvalidOutput, 4 => LimitExceeded,
+);
+reason_tags!(admit_failure_tag, read_admit_failure, AdmitFailure, "admit failure";
+    0 => Deferred, 1 => Deadline, 2 => StaleAttempt, 3 => OwnerRefused,
+);
 
 reason_tags!(compose_tag, read_compose_reason, ComposeReason, "compose reason";
     0 => MalformedCandidate,

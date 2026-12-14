@@ -20,6 +20,7 @@ pub const MAX_SPACE_TRANSACTION_OPS: usize = 1_000;
 /// Ordered payload carried by one exact-space transaction member.
 #[derive(Debug, PartialEq)]
 pub enum SpaceTransactionOperationPayload {
+    /// The same checked ENCODE body used for standalone writes, including the source seal.
     Encode(Box<SpaceEncodePayload>),
     Forget(ForgetPayload),
     Link(LinkPayload),
@@ -1191,7 +1192,7 @@ mod tests {
         EncodePayload, ForgetMode, ForgetPayload, ForgetReason, LinkPayload, RestorePayload,
         UnlinkPayload,
     };
-    use crate::wal::record::{DecodeOutcome, Lsn, WalRecord};
+    use crate::wal::record::{DecodeOutcome, Lsn, WalRecord, WalRecordError, FOOTER_LEN};
     use brain_core::{EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, RequestId};
     use brain_core::{MemoryKind, SessionId};
 
@@ -1227,7 +1228,7 @@ mod tests {
         sealed_text_len: usize,
     ) -> SpaceEncodePayload {
         let body = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: vec![0xAC; 72],
             memory_id: MemoryId::pack(namespace_id.raw(), memory_slot, 1),
             request_id: RequestId::from([request_byte; 16]),
             space_id: identity.space(),
@@ -1245,7 +1246,6 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 100 + memory_slot,
             subject: None,
             tier: 1,
@@ -1293,6 +1293,14 @@ mod tests {
         assert!(
             SpaceTransactionPayload::decode(&record.payload[..record.payload.len() - 1]).is_err()
         );
+
+        let mut corrupted = frame;
+        let last_source_byte = corrupted.len() - FOOTER_LEN - 1;
+        corrupted[last_source_byte] ^= 1;
+        assert!(matches!(
+            WalRecord::decode_one(&corrupted),
+            Err(WalRecordError::CrcMismatch { .. })
+        ));
     }
 
     #[test]

@@ -29,6 +29,7 @@
 //! the boot completes.
 
 use crate::StatementWriteTransaction;
+use brain_core::nodes::source_context::SourceContext;
 use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
@@ -573,12 +574,12 @@ fn space_encode_memory_row(
             body.tier
         ))
     })?;
-    if !body.sealed_speaker.is_empty() {
+    if !body.sealed_source_context.is_empty() {
         let scope = RowScope::new(body.namespace_id, body.space_id);
-        let payload = decode_payload_in_scope(&body.sealed_speaker, scope)?;
+        let payload = decode_payload_in_scope(&body.sealed_source_context, scope)?;
         if matches!(payload, MemoryPayload::Subject(_)) != subject.is_some() {
             return Err(MetadataSinkError::Corruption(
-                "sealed ENCODE speaker does not match the record's subject".into(),
+                "sealed ENCODE source context does not match the record's subject".into(),
             ));
         }
     }
@@ -598,17 +599,20 @@ fn space_encode_memory_row(
         body.created_at_unix_nanos,
     )
     .with_encoded_at_lsn(lsn)
-    .with_occurred_at(body.occurred_at_unix_nanos)
-    .with_sealed_speaker(body.sealed_speaker.clone()))
+    .with_sealed_source_context(body.sealed_source_context.clone()))
 }
 
-fn encode_stage_record(body: &EncodePayload, lsn: u64) -> EncodeStageRecord {
+fn encode_stage_record(
+    body: &EncodePayload,
+    lsn: u64,
+    source: Option<&SourceContext>,
+) -> EncodeStageRecord {
     EncodeStageRecord {
         memory_id: u128::from_be_bytes(body.memory_id.to_be_bytes()),
         kind: memory_kind_to_u8(body.kind),
         salience: body.salience_initial,
         created_at_unix_nanos: body.created_at_unix_nanos,
-        occurred_at_unix_nanos: body.occurred_at_unix_nanos.unwrap_or(0),
+        said_at: source.and_then(SourceContext::said_at).cloned(),
         vector_dim: u32::from(body.vector_dims),
         text_len: body.text_len,
         lsn,
@@ -658,9 +662,8 @@ fn verify_transaction_encode(
             && row.kind == expected_row.kind
             && row.tier == expected_row.tier
             && row.text_size == expected_row.text_size
-            && row.sealed_speaker() == expected_row.sealed_speaker()
+            && row.sealed_source_context() == expected_row.sealed_source_context()
             && row.created_at_unix_nanos == expected_row.created_at_unix_nanos
-            && row.occurred_at_unix_nanos == expected_row.occurred_at_unix_nanos
             && row.salience_initial == expected_row.salience_initial
             && row.embedding_model_fp == expected_row.embedding_model_fp
             && row.encoded_at_lsn == expected_row.encoded_at_lsn
@@ -764,7 +767,11 @@ fn verify_transaction_encode(
             })?;
         let artifact: EncodeStageArtifact = serde_json::from_slice(artifact.as_slice())
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        if artifact.record.as_ref() != Some(&encode_stage_record(body, lsn.raw())) {
+        let source = row
+            .open_source_context(Some(key))
+            .map_err(source_context_error)?;
+        if artifact.record.as_ref() != Some(&encode_stage_record(body, lsn.raw(), source.as_ref()))
+        {
             return Err(MetadataSinkError::Corruption(
                 "pending repair requires the WAL-derived ENCODE artifact record".into(),
             ));
@@ -1635,25 +1642,28 @@ fn keying_before_the_row(
     MemoryKeying::of_row(scope, &row)
 }
 
-/// Seal the supplied turn author under the same scope and subject as its text.
-pub fn seal_encode_speaker(
+/// Seal source context under the same scope and subject as its utterance.
+pub fn seal_encode_source_context(
     keys: Option<&dyn SubjectDataKeys>,
     scope: RowScope,
     memory_id: brain_core::MemoryId,
     subject: Option<crate::tables::memory::MemorySubject>,
-    speaker: Option<&str>,
+    source: Option<&SourceContext>,
 ) -> Result<Vec<u8>, MemoryPayloadError> {
-    let Some(speaker) = speaker else {
+    let Some(source) = source else {
         return Ok(Vec::new());
     };
     let keying = keying_before_the_row(scope, memory_id, subject)?;
-    let sealed = crate::tables::memory_payload::seal(
-        keys,
-        &keying,
-        MemoryPayloadClass::Speaker,
-        speaker.as_bytes(),
-    )?;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(source).map_err(|_| MemoryPayloadError::Unreadable)?,
+    );
+    let sealed =
+        crate::tables::memory_payload::seal(keys, &keying, MemoryPayloadClass::Speaker, &bytes)?;
     Ok(encode_sealed_payload(scope, &sealed))
+}
+
+fn source_context_error(error: MemoryPayloadError) -> MetadataSinkError {
+    MetadataSinkError::Corruption(format!("sealed ENCODE source context: {error}"))
 }
 
 /// Seal one ENCODE's text and embedding for the WAL record that is about to
@@ -2276,27 +2286,60 @@ pub fn cascade_space_forget(
         crate::space_occurrence::forget(txn, payload.memory_id, hard)
             .map_err(source_cleanup_error)?;
     }
+    if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
+        apply_source_forget(txn, scope, payload.memory_id, transition, timestamp_ns)?;
+    }
     if hard {
         erase_source_derivation(txn, scope, payload.memory_id)?;
-    }
-    if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
-        apply_space_forget_cascade(txn, scope, payload.memory_id, transition, timestamp_ns)
-            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-pub fn erase_source_derivation(
+fn apply_source_forget(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    source: MemoryId,
+    transition: SpaceForgetTransition,
+    timestamp_ns: u64,
+) -> Result<(), MetadataSinkError> {
+    apply_space_forget_cascade(txn, scope, source, transition, timestamp_ns)
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    Ok(())
+}
+
+/// Permanently retire a source and its projections in its owner's mutation.
+#[cfg(target_os = "linux")]
+pub fn purge_source_derivation(
+    txn: &StatementWriteTransaction,
+    row: &MemoryMetadata,
+    timestamp_ns: u64,
+) -> Result<(), MetadataSinkError> {
+    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let source = row.memory_id();
+    let identity = records_generation(txn, scope)?;
+    SourceEvidence::withdraw(txn, scope, source, true, timestamp_ns).map_err(transient)?;
+    crate::space_occurrence::forget(txn, source, true).map_err(transient)?;
+    if identity.is_some() {
+        let transition = if row.is_active() {
+            SpaceForgetTransition::HardFromActive
+        } else {
+            SpaceForgetTransition::HardFromSoft
+        };
+        apply_source_forget(txn, scope, source, transition, timestamp_ns)?;
+    }
+    erase_source_derivation(txn, scope, source)
+}
+
+#[cfg(target_os = "linux")]
+fn erase_source_derivation(
     txn: &redb::WriteTransaction,
     scope: RowScope,
     source: MemoryId,
 ) -> Result<(), MetadataSinkError> {
     crate::erase_derived_search_documents(txn, scope, source).map_err(source_cleanup_error)?;
-    if let Some(identity) = forget_generation(txn, scope)? {
-        crate::erase_extraction_receipts(txn, identity, scope, source)
-            .map_err(source_cleanup_error)?;
-    }
+    crate::space_derivation::discard_failed_derivation_receipt(txn, source)
+        .map_err(source_cleanup_error)?;
     Ok(())
 }
 
@@ -2318,7 +2361,7 @@ fn lexical_replay_error(error: lexical_postings::LexicalPostingsError) -> Metada
 }
 
 #[cfg(target_os = "linux")]
-fn forget_generation(
+fn records_generation(
     txn: &redb::WriteTransaction,
     scope: RowScope,
 ) -> Result<Option<brain_storage::SpaceIdentity>, MetadataSinkError> {
@@ -2336,7 +2379,7 @@ fn forget_generation(
     };
     if *space != scope.space_id_bytes {
         return Err(MetadataSinkError::Corruption(
-            "FORGET scope disagrees with records owner".into(),
+            "source scope disagrees with records owner".into(),
         ));
     }
     brain_storage::SpaceIdentity::new(
@@ -2666,6 +2709,15 @@ impl MetadataDb {
         let scope = RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into());
         let payload_keying = MemoryKeying::of_row(scope, &mem)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let source = match mem.open_source_context(payload_keys) {
+            Ok(source) => source,
+            Err(MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey)
+                if !target.requires_live_keys() =>
+            {
+                None
+            }
+            Err(error) => return Err(source_context_error(error)),
+        };
         let sealed_text = decode_payload_in_scope(&p.sealed_text, scope)?;
         let opened_text = if target.requires_live_keys() {
             Some(
@@ -2709,9 +2761,7 @@ impl MetadataDb {
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
         if let (Some(lexical), Some(text)) = (target.lexical(), text) {
-            let speaker = mem
-                .open_speaker(payload_keys)
-                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+            let speaker = source.as_ref().and_then(SourceContext::speaker);
             lexical_postings::remove_memory(wtxn, memory_id).map_err(lexical_replay_error)?;
             lexical
                 .file(
@@ -2720,7 +2770,7 @@ impl MetadataDb {
                     scope.space(),
                     memory_id,
                     text,
-                    speaker.as_deref(),
+                    speaker.map(|speaker| speaker.name()),
                 )
                 .map_err(lexical_replay_error)?;
         }
@@ -2813,7 +2863,7 @@ impl MetadataDb {
         // The recovered artifact records the same write position as the source row.
         {
             let artifact = EncodeStageArtifact {
-                record: Some(encode_stage_record(p, lsn)),
+                record: Some(encode_stage_record(p, lsn, source.as_ref())),
                 ..Default::default()
             };
             let json = serde_json::to_string(&artifact).map_err(|e| {
@@ -3557,7 +3607,7 @@ mod tests {
         content_hash: [u8; 32],
     ) -> EncodePayload {
         EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id,
             request_id: RequestId::from([request; 16]),
             space_id: space,
@@ -3575,7 +3625,6 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: true,
             content_hash: Some(content_hash),
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 10 + u64::from(request),
             subject: None,
             tier: 0,
@@ -5177,7 +5226,7 @@ mod tests {
         .unwrap();
         let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
         let body = EncodePayload {
-            sealed_speaker: Vec::new(),
+            sealed_source_context: Vec::new(),
             memory_id,
             request_id: RequestId::from([7; 16]),
             space_id: space,
@@ -5195,7 +5244,6 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: false,
             content_hash: None,
-            occurred_at_unix_nanos: None,
             created_at_unix_nanos: 10,
             subject: None,
             tier: 0,
@@ -5241,7 +5289,7 @@ mod tests {
                 identity,
                 RequestId::from([7; 16]),
                 EncodePayload {
-                    sealed_speaker: Vec::new(),
+                    sealed_source_context: Vec::new(),
                     memory_id,
                     request_id: RequestId::from([7; 16]),
                     space_id: space,
@@ -5259,7 +5307,6 @@ mod tests {
                     response_payload: Vec::new(),
                     deduplicate: false,
                     content_hash: None,
-                    occurred_at_unix_nanos: None,
                     created_at_unix_nanos: 10,
                     subject: None,
                     tier: 0,

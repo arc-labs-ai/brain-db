@@ -456,11 +456,10 @@ define predicate hobby {
         .await;
     let ResponseBody::Encode(memory) = svc
         .call(RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: "Priya was an engineer, became a manager, and plays chess and go".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: act_as(TARGET),
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,

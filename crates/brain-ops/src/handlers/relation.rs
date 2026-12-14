@@ -1,6 +1,5 @@
 //! Exact-space relation reads and relation-create request validation.
 
-use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::ops::{
@@ -507,8 +506,8 @@ fn relation_traverse(
                 from: s.from.to_bytes(),
                 to: s.to.to_bytes(),
                 relation_type: qname,
-                polarity: Polarity::Affirmed,
-                modality: Modality::Actual,
+                polarity: s.polarity,
+                modality: s.modality,
                 depth: s.depth as u32,
             });
             total_steps += 1;
@@ -679,8 +678,8 @@ fn project_view(
         read_degrade_metrics().inc(ReadDegradeReason::RelationTypeQnameMissing);
     }
     RelationView {
-        polarity: Polarity::Affirmed,
-        modality: Modality::Actual,
+        polarity: r.polarity,
+        modality: r.modality,
         ..RelationView::from_relation(r, qname)
     }
 }

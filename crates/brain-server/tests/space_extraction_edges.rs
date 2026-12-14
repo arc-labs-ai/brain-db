@@ -43,9 +43,6 @@ const TARGET: &str = "space-target";
 const SIBLING: &str = "space-sibling";
 const POLL_DEADLINE: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Person, Organization, Project, Event, Place and Concept: the system schema
-/// seeds these ids in every store.
-const BUILT_IN_ENTITY_TYPES: [u32; 6] = [1, 2, 3, 4, 5, 6];
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
@@ -233,11 +230,10 @@ impl Client {
         txn_id: Option<[u8; 16]>,
     ) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: text.into(),
             session_id: 0,
             txn_id,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: actor,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
@@ -284,12 +280,10 @@ impl Client {
         }
     }
 
-    /// Every entity of the space, across every listed type and every built-in.
+    /// Every entity of the space, across the types visible in its schema.
     async fn entities(&mut self, space: &str) -> Vec<ListedEntity> {
-        let mut types = self.type_ids(space).await;
-        types.extend(BUILT_IN_ENTITY_TYPES);
         let mut listed = Vec::new();
-        for entity_type_id in types {
+        for entity_type_id in self.type_ids(space).await {
             let request = RequestBody::EntityList(EntityListRequest {
                 entity_type_id,
                 name_prefix: String::new(),
@@ -787,11 +781,10 @@ async fn subjectless_delegated_encode_is_refused_and_named_sentinel_drains() {
         svc.create_space(TARGET).await;
         let (_, response) = svc
             .call(RequestBody::Encode(EncodeRequest {
-                speaker: None,
                 text: "U. Nobody met V. Anyone on 2024-07-01.".into(),
                 session_id: 0,
                 txn_id: None,
-                occurred_at_unix_nanos: None,
+                source_context: None,
                 act_as: act_as_subject(TARGET, ""),
                 wait: brain_protocol::WaitMode::Ack,
                 allow_duplicates: false,

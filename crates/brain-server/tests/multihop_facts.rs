@@ -11,8 +11,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+use brain_core::nodes::assertion::Predicate;
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDisposition, AdmissionReason, AssertionSetRows, ComposeDisposition, ComposeReason,
+    StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+};
 use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan};
-use brain_core::{EntityId, MemoryId, PredicateId, SessionId, StatementId, SubjectRef};
+use brain_core::{MemoryId, PredicateId, SessionId, StatementId, SubjectRef};
 use brain_metadata::api_keys::bits;
 use brain_metadata::statement::{statement_get, write_statement_rows, StatementOpError};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -21,35 +26,32 @@ use brain_metadata::tables::statement::{
     STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
     STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
 };
-use brain_metadata::{
-    read_extraction_receipt, DerivationCandidateKey, ExtractionAttemptStatus as StoredStatus,
-    ExtractionCandidateDisposition as StoredDisposition, ExtractionDropReason as StoredReason,
-    ExtractionDropStage as StoredStage, ExtractionOverflow, ExtractionReceipt, ExtractionTarget,
-    GenerationKeyState, GenerationRootKeys, MetadataDb, MAX_DERIVATION_CANDIDATES,
-};
+use brain_metadata::tables::SPACE_ASSERTION_SETS_TABLE;
+use brain_metadata::{GenerationKeyState, GenerationRootKeys, MetadataDb, SpaceAssertionTable};
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::RequestEnvelope;
-use brain_protocol::ops::memory::{
-    trace_encoded_len, ExtractionAttemptStatus, ExtractionCandidateDisposition,
-    ExtractionDropReason, ExtractionReceiptView, ExtractionStage, InspectPostingKey,
-    TRACE_MAX_ENCODED_BYTES, TRACE_MAX_SECTION_ROWS,
+use brain_protocol::ops::assertion_read::{
+    AdmitReceiptView, AssertionInspectView, ComposeReceiptView, DERIVATION_RECEIPT_MAX_ROWS,
 };
+use brain_protocol::ops::memory::{trace_encoded_len, InspectPostingKey, TRACE_MAX_ENCODED_BYTES};
 use brain_protocol::ops::statement::StatementListResponseFrame;
 use brain_protocol::{
     EncodeRequest, EncodeResponse, ErrorCodeWire, EvidenceRefWire, ForgetMode, ForgetRequest,
-    Frame, MemoryInspectRequest, MemoryInspectResponse, Opcode, RequestBody, ResponseBody,
-    SchemaScope, SchemaUploadRequest, StatementCreateRequest, StatementKindWire,
-    StatementListRequest, StatementObjectWire, StatementRetractRequest, StatementValueWire,
-    StatementView, WaitMode,
+    Frame, LifecycleStage, MemoryInspectRequest, MemoryInspectResponse, Opcode, RequestBody,
+    ResponseBody, SchemaScope, SchemaUploadRequest, SpaceStatusRequest, StatementCreateRequest,
+    StatementKindWire, StatementListRequest, StatementObjectWire, StatementRetractRequest,
+    StatementValueWire, StatementView, WaitMode,
 };
 use brain_server::config;
-use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
+use brain_storage::wal::payload::{
+    AssertionSetCodecLimits, SpaceDerivationOrigin, SpaceDerivationPayload,
+    MAX_DERIVATION_RECORD_BYTES,
+};
 use brain_storage::wal::{Lsn, WalReader, WalRecordKind};
 use brain_storage::SpaceIdentity;
-use brain_workers::workers::SpaceDerivationInput;
-use redb::ReadableTable;
+use redb::{ReadableTable, ReadableTableMetadata};
 use serde_json::{json, Value};
 use support_304::Provider;
 use support_derived::{active_records, namespace_paths, Client, Space, PERSON, POLL_DEADLINE};
@@ -65,7 +67,6 @@ const ENTITY_OBJECT: &str = "jasper";
 const QUOTE: &str = "célia approved jasper";
 const EXTRACTED: &str = "note: célia approved jasper; archived.";
 const AUTHORED: &str = "inventory: café has three labels.";
-const APPROVED: &str = "brain:approved";
 const LABEL_COUNT: &str = "tenant_fact_receipts:label_count";
 const OBSOLETE_LABEL_COUNT: &str = "tenant_fact_receipts:obsolete_label_count";
 const DECLARED_APPROVED: &str = "tenant_fact_receipts:approved";
@@ -76,30 +77,60 @@ define predicate obsolete_label_count { kind: Fact object: Value<number> }
 define predicate approved { kind: Fact object: Any }
 "#;
 
-fn entity(name: &str) -> Value {
-    json!({"name": name, "type": "brain:Person", "confidence": 0.99})
-}
-
-fn claim(actor: &str, verb: &str, object: &str, predicate: &str) -> Value {
-    json!({
-        "kind": "fact",
-        "predicate": predicate,
-        "confidence": 0.98,
-        "roles": {"actor": actor, "predicate": verb, "object": object},
-    })
-}
-
-fn scripted_turn(request: &Value) -> Option<&str> {
+fn compose_prompt(request: &Value) -> Option<Value> {
     request["messages"]
         .as_array()?
         .iter()
         .rev()
-        .find_map(|message| {
-            let (_, input) = message["content"]
-                .as_str()?
-                .rsplit_once("Input text:\n```\n")?;
-            input.split_once("\n```").map(|(turn, _)| turn)
-        })
+        .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+        .find(|prompt| prompt["utterance"].is_string())
+}
+
+fn citation(text: &str, quote: &str) -> Value {
+    let start = text.find(quote).expect("quoted fixture text");
+    json!({"span": {"start": start, "end": start + quote.len()}})
+}
+
+fn entity_slot(prompt: &Value, text: &str, name: &str) -> Value {
+    let span = citation(text, name);
+    let finding =
+        prompt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| {
+                finding["start"] == span["span"]["start"]
+                    && finding["end"] == span["span"]["end"]
+                    && prompt["labels"].as_array().unwrap().iter().any(|label| {
+                        label["id"] == finding["label"] && !label["entity_type"].is_null()
+                    })
+            })
+            .unwrap_or_else(|| panic!("expected entity evidence for {name}"));
+    json!({"span_id": finding["span_id"]})
+}
+
+fn composed_fact(prompt: &Value, text: &str, evidence: &str, object: Value) -> Value {
+    let predicate = prompt["predicates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|predicate| predicate["key"] == DECLARED_APPROVED)
+        .expect("fixture predicate in active schema");
+    json!({
+        "evidence": [citation(text, evidence)],
+        "reporter": null,
+        "predicate_id": predicate["id"],
+        "predicate_surface": citation(text, "approved"),
+        "fact_type": predicate["fact_types"][0],
+        "roles": [
+            {"role": predicate["roles"][0]["ordinal"], "value": entity_slot(prompt, text, ACTOR)},
+            {"role": predicate["roles"][1]["ordinal"], "value": object}
+        ],
+        "quantities": [],
+        "polarity": "affirmed",
+        "modality": "actual",
+        "times": []
+    })
 }
 
 async fn boot(data: &Path, provider: &Provider) -> (Server, Client) {
@@ -157,10 +188,9 @@ async fn settled_inspection(client: &mut Client, source: u128) -> MemoryInspectR
         loop {
             let view = inspected(client, source, true).await;
             if view
-                .artifact
-                .receipt
+                .assertion_inspect
                 .as_ref()
-                .is_some_and(|receipt| receipt.status != ExtractionAttemptStatus::Pending)
+                .is_some_and(|view| view.receipt.is_some())
             {
                 return view;
             }
@@ -317,38 +347,39 @@ fn source_subject(txn: &redb::ReadTransaction, source: MemoryId) -> Option<brain
         .subject()
 }
 
-fn stored_receipts(path: &Path, sources: &[&EncodeResponse]) -> Vec<ExtractionReceipt> {
+fn stored_sets(path: &Path, sources: &[(&EncodeResponse, &str)]) -> Vec<(Lsn, AssertionSetRows)> {
     let (identity, records) = active_records(path, SPACE, None);
     let db = MetadataDb::open(records).expect("open stopped generation");
     let txn = db.read_txn().unwrap();
     with_keys(path, identity, |root, binding| {
         sources
             .iter()
-            .map(|source| {
+            .map(|(source, text)| {
                 let id = MemoryId::from_raw(source.memory_id);
                 let subject = source_subject(&txn, id);
                 let keys = root
                     .replay_payload_key(binding, subject)
                     .expect("existing source key");
-                let receipt = read_extraction_receipt(
-                    &txn,
+                let table = SpaceAssertionTable::new(
                     identity,
-                    scope(source),
-                    id,
-                    source.lsn,
-                    subject,
+                    scope(source).namespace(),
                     &keys,
-                )
-                .expect("read receipt by extraction revision")
-                .expect("terminal receipt");
-                assert_eq!(receipt.revision(), source.lsn);
-                assert!(receipt.operation_lsn().raw() > source.lsn);
-                for (key, _) in receipt.candidates() {
-                    assert_eq!(key.generation(), identity.generation());
-                    assert_eq!(key.source(), id);
-                    assert_eq!(key.revision(), source.lsn);
-                }
-                receipt
+                    AssertionSetCodecLimits {
+                        max_assertions: MAX_DERIVATION_CANDIDATES,
+                        max_receipt_rows: 2 * MAX_DETECTED_SPANS
+                            + 2 * MAX_DERIVATION_CANDIDATES
+                            + MAX_SLOT_DOWNGRADES,
+                        max_bytes: MAX_DERIVATION_RECORD_BYTES,
+                    },
+                );
+                let (lsn, set) = table
+                    .read(&txn, id, subject, text)
+                    .unwrap()
+                    .expect("settled assertion set");
+                assert_eq!(set.source_revision(), source.lsn);
+                assert!(lsn.raw() > source.lsn);
+                assert_eq!(set.key().memory_id(), id);
+                (lsn, set)
             })
             .collect()
     })
@@ -553,11 +584,12 @@ async fn fact_has_entity_subject_and_evidence_span() {
     let data = tempfile::tempdir().expect("isolated fact store");
     let path = data.path();
     let provider = Provider::scripted(|request| {
-        (scripted_turn(request)? == EXTRACTED).then(|| {
-            let mut fact = claim(ACTOR, "approved", ENTITY_OBJECT, DECLARED_APPROVED);
-            fact["object_is_entity"] = json!(true);
-            json!({"entities": [entity(ACTOR), entity(ENTITY_OBJECT)], "statements": [fact]})
-        })
+        let prompt = compose_prompt(request)?;
+        if prompt["utterance"] != EXTRACTED {
+            return Some(json!({"candidates": []}));
+        }
+        let object = entity_slot(&prompt, EXTRACTED, ENTITY_OBJECT);
+        Some(json!({"candidates": [composed_fact(&prompt, EXTRACTED, QUOTE, object)]}))
     })
     .await;
     let (server, mut client) = boot(path, &provider).await;
@@ -691,30 +723,27 @@ async fn fact_has_entity_subject_and_evidence_span() {
     }
     assert_eq!(extracted_postings.object, Some(true));
     assert_invalid_utf8_offset(path, extracted_fact, &source, span);
-    let before = stored_receipts(path, &[&source]);
-    assert!(before[0].candidates().iter().any(|(_, outcome)| {
-        *outcome
-            == StoredDisposition::Applied(ExtractionTarget::Fact(
-                extracted_fact.statement_id.into(),
-            ))
-    }));
-    let projected = extracted_inspection.artifact.receipt.as_ref().unwrap();
-    let sample = projected.candidates.as_ref().unwrap();
-    assert_eq!(before[0].status(), StoredStatus::Complete);
-    assert_eq!(projected.status, ExtractionAttemptStatus::Complete);
-    assert_eq!(sample.observed as usize, before[0].candidates().len());
-    assert!(!sample.truncated);
+    let before = stored_sets(path, &[(&source, EXTRACTED)]);
+    let set = &before[0].1;
+    let projection = extracted_inspection.assertion_inspect.as_ref().unwrap();
+    assert_receipt_projection(projection, set);
+    assert_eq!(projection.total_assertions(), 1);
+    assert!(!projection.truncated());
+    let [assertion] = projection.assertions() else {
+        panic!("expected the assertion that produced the extracted fact");
+    };
     assert_eq!(
-        sample
-            .rows
-            .iter()
-            .map(|row| row.candidate_id)
-            .collect::<Vec<_>>(),
-        before[0]
-            .candidates()
-            .iter()
-            .map(|(key, _)| key.stable_id())
-            .collect::<Vec<_>>()
+        assertion.predicate,
+        Predicate::Canonical(extracted_postings.predicate)
+    );
+    assert_eq!(assertion.evidence()[0].slice(EXTRACTED).unwrap(), QUOTE);
+    let AdmitReceiptView::Completed { outcomes, .. } = &projection.receipt.as_ref().unwrap().admit
+    else {
+        panic!("expected completed admission");
+    };
+    assert_eq!(
+        outcomes.rows()[0].disposition,
+        AdmissionDisposition::Admitted(assertion.assertion_id)
     );
 
     let calls = provider.completions();
@@ -723,8 +752,8 @@ async fn fact_has_entity_subject_and_evidence_span() {
     assert_eq!(two_facts(&mut client, subject).await, facts);
     let replayed = settled_inspection(&mut client, source.memory_id).await;
     assert_eq!(
-        replayed.artifact.receipt,
-        extracted_inspection.artifact.receipt
+        replayed.assertion_inspect,
+        extracted_inspection.assertion_inspect
     );
     assert_inspected_posting(&replayed, extracted_postings.predicate, span, true);
     server.stop().await;
@@ -736,15 +765,15 @@ async fn fact_has_entity_subject_and_evidence_span() {
         fact_postings(path, extracted_fact, &source),
         extracted_postings
     );
-    assert_eq!(stored_receipts(path, &[&source]), before);
+    assert_eq!(stored_sets(path, &[(&source, EXTRACTED)]), before);
     assert_eq!(provider.completions(), calls);
 
     let (server, mut client) = boot(path, &provider).await;
     retract(&server, extracted_fact.statement_id).await;
     let corrected = inspected(&mut client, source.memory_id, true).await;
     assert_eq!(
-        corrected.artifact.receipt,
-        extracted_inspection.artifact.receipt
+        corrected.assertion_inspect,
+        extracted_inspection.assertion_inspect
     );
     assert_inspected_posting(&corrected, extracted_postings.predicate, span, false);
     let remaining = page(&mut client, SPACE, subject, "", Vec::new()).await;
@@ -766,7 +795,7 @@ async fn fact_has_entity_subject_and_evidence_span() {
     let corrected_postings = fact_postings(path, extracted_fact, &source);
     assert!(corrected_postings.citations.is_empty() && !corrected_postings.evidence);
     assert_eq!(corrected_postings.object, Some(false));
-    assert_eq!(stored_receipts(path, &[&source]), before);
+    assert_eq!(stored_sets(path, &[(&source, EXTRACTED)]), before);
 }
 
 const MIXED: &str = "note: célia approved amber; it counted inf.";
@@ -823,11 +852,10 @@ async fn keyed_encode(client: &mut TcpStream, stream: u32, replayed: bool) -> En
         client,
         stream,
         RequestBody::Encode(EncodeRequest {
-            speaker: None,
+            source_context: None,
             text: MIXED.into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
             act_as: SPACE.act_as(OWNER),
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -843,20 +871,6 @@ async fn keyed_encode(client: &mut TcpStream, stream: u32, replayed: bool) -> En
     };
     assert_eq!(envelope.receipt.replayed, replayed);
     response
-}
-
-fn candidate_key(
-    identity: SpaceIdentity,
-    source: &EncodeResponse,
-    position: u32,
-) -> DerivationCandidateKey {
-    SpaceDerivationInput::stale(MemoryId::from_raw(source.memory_id))
-        .with_extraction_scope(identity.generation(), source.lsn)
-        .provider_candidate_key(position)
-}
-
-fn stored_drop(stage: StoredStage, reason: StoredReason) -> StoredDisposition {
-    StoredDisposition::Dropped { stage, reason }
 }
 
 fn extraction_wal(path: &Path) -> BTreeMap<MemoryId, Vec<Lsn>> {
@@ -880,69 +894,141 @@ fn extraction_wal(path: &Path) -> BTreeMap<MemoryId, Vec<Lsn>> {
     writes
 }
 
-fn assert_sample(view: &ExtractionReceiptView, receipt: &ExtractionReceipt) {
-    let sample = view.candidates.as_ref().expect("sampled candidates");
-    assert_eq!(sample.observed as usize, receipt.candidates().len());
-    assert!(sample.truncated);
-    assert!(!sample.rows.is_empty());
-    assert!(sample.rows.len() <= TRACE_MAX_SECTION_ROWS);
-    assert!(sample.rows.len() < receipt.candidates().len());
-    assert!(trace_encoded_len(view) <= TRACE_MAX_ENCODED_BYTES);
-    for (row, (key, _)) in sample.rows.iter().zip(receipt.candidates()) {
-        assert_eq!(row.candidate_id, key.stable_id());
+fn assert_receipt_projection(projection: &AssertionInspectView, set: &AssertionSetRows) {
+    let view = projection.receipt.as_ref().expect("projected receipt");
+    assert_eq!(view.schema_generation_id, set.schema_generation_id());
+    assert_eq!(
+        projection.total_assertions() as usize,
+        set.assertions().len()
+    );
+    for (projected, stored) in projection.assertions().iter().zip(set.rows()) {
+        assert_eq!(projected.assertion_id, stored.id());
+        assert_eq!(projected.schema_generation_id, set.schema_generation_id());
     }
+
+    let ComposeReceiptView::Completed {
+        outcomes: compose, ..
+    } = &view.compose
+    else {
+        panic!("expected completed composition");
+    };
+    let AdmitReceiptView::Completed {
+        outcomes: admit, ..
+    } = &view.admit
+    else {
+        panic!("expected completed admission");
+    };
+    let StageState::Completed(stored_compose) = set.receipt().compose() else {
+        panic!("expected stored composition");
+    };
+    let StageState::Completed(stored_admit) = set.receipt().admit() else {
+        panic!("expected stored admission");
+    };
+
+    assert_eq!(compose.total() as usize, stored_compose.outcomes().len());
+    assert_eq!(admit.total() as usize, stored_admit.outcomes().len());
+    let returned = stored_admit
+        .outcomes()
+        .len()
+        .min(DERIVATION_RECEIPT_MAX_ROWS);
+    assert_eq!(compose.returned() as usize, returned);
+    assert_eq!(admit.returned() as usize, returned);
+    for (row, stored) in compose.rows().iter().zip(stored_compose.outcomes()) {
+        assert_eq!((row.ordinal, row.outcome), (stored.ordinal, stored.outcome));
+    }
+    for (row, stored) in admit.rows().iter().zip(stored_admit.outcomes()) {
+        assert_eq!(
+            (row.ordinal, row.disposition),
+            (stored.ordinal, stored.disposition)
+        );
+    }
+    assert!(trace_encoded_len(projection) <= TRACE_MAX_ENCODED_BYTES);
 }
 
-fn assert_projected_drop(
-    view: &ExtractionReceiptView,
-    key: DerivationCandidateKey,
-    stage: ExtractionStage,
-    reason: ExtractionDropReason,
-) {
-    let sample = view.candidates.as_ref().unwrap();
-    assert!(
-        sample.rows.iter().any(|row| {
-            row.candidate_id == key.stable_id()
-                && row.disposition == (ExtractionCandidateDisposition::Dropped { stage, reason })
-        }),
-        "missing {stage:?}/{reason:?} for {key:?}"
-    );
+async fn failed_extraction(client: &mut Client, lsn: u64) {
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let (_, body) = client
+                .call(RequestBody::SpaceStatus(SpaceStatusRequest {
+                    act_as: SPACE.act_as(OWNER),
+                }))
+                .await;
+            let ResponseBody::SpaceStatus(status) = body else {
+                panic!("SPACE_STATUS: {body:?}");
+            };
+            if let Some(failure) = status
+                .latest_failure
+                .filter(|failure| failure.write_lsn == lsn)
+            {
+                assert_eq!(failure.stage, LifecycleStage::Extraction);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("terminal extraction failure");
 }
 
 #[tokio::test]
 async fn extraction_receipt_records_every_dropped_candidate() {
     let data = tempfile::tempdir().expect("isolated receipt store");
     let path = data.path();
-    let filler = TRACE_MAX_SECTION_ROWS + 9;
+    let filler = DERIVATION_RECEIPT_MAX_ROWS + 9;
     assert!(filler + 7 < MAX_DERIVATION_CANDIDATES);
-    let provider = Provider::scripted(move |request| match scripted_turn(request)? {
-        MIXED => {
-            let accepted = claim(ACTOR, "approved", "amber", APPROVED);
-            let mut no_matching_claim = claim(ACTOR, "approved", "amber", "brain:unrecorded");
-            no_matching_claim["retract"] = json!(true);
-            let mut statements = vec![
-                accepted.clone(),
-                accepted,
-                claim("it", "counted", "inf", "brain:unresolved"),
-                claim(ACTOR, "counted", "inf", "brain:tallied"),
-                no_matching_claim,
-            ];
-            statements.extend(std::iter::repeat_n(Value::Null, filler));
-            Some(json!({"entities": [entity(ACTOR), null], "statements": statements}))
-        }
-        OVERSIZED => Some(
-            json!({"entities": vec![Value::Null; MAX_DERIVATION_CANDIDATES + EXTRA_CANDIDATES]}),
-        ),
-        FAILED => Some(json!({"unexpected": true})),
-        _ => None,
+    let provider = Provider::scripted(move |request| {
+        let prompt = compose_prompt(request)?;
+        let response = match prompt["utterance"].as_str()? {
+            MIXED => {
+                let object = json!({"literal": {"citation": citation(MIXED, "amber"), "value": "text"}});
+                let accepted = composed_fact(&prompt, MIXED, "célia approved amber", object);
+                let mut missing_role = accepted.clone();
+                missing_role["roles"].as_array_mut().unwrap().pop();
+                let mut malformed_quantity = accepted.clone();
+                malformed_quantity["quantities"] = json!([null]);
+                let mut invalid_reference = accepted.clone();
+                invalid_reference["times"] = json!([{"after_assertion": {
+                    "anchor": filler + 5, "quote": citation(MIXED, "counted")
+                }}]);
+                let mut candidates = vec![accepted, Value::Null, missing_role, malformed_quantity, invalid_reference];
+                candidates.extend(std::iter::repeat_n(Value::Null, filler));
+                json!({"candidates": candidates})
+            }
+            OVERSIZED => json!({"candidates": vec![Value::Null; MAX_DERIVATION_CANDIDATES + EXTRA_CANDIDATES]}),
+            FAILED => json!({"unexpected": true}),
+            _ => json!({"candidates": []}),
+        };
+        Some(response)
     })
     .await;
     let (server, mut client) = boot(path, &provider).await;
     client.create_space(SPACE, OWNER).await;
+    let grant = bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD;
+    let token = server.mint_with_may_act(
+        "svc",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | grant,
+        vec![SPACE.namespace.into()],
+    );
+    let mut schema_client = Client::connect_with_token(&server, &token).await;
+    let mut selector = SPACE.act_as(OWNER).unwrap();
+    selector.grant = grant;
+    let (_, uploaded) = schema_client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: SCHEMA.into(),
+            dry_run: false,
+            act_as: Some(selector),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(uploaded, ResponseBody::SchemaUpload(_)),
+        "{uploaded:?}"
+    );
     assert_empty(page(&mut client, SPACE, [0; 16], "", Vec::new()).await);
     server.stop().await;
 
-    let (identity, records) = active_records(path, SPACE, None);
+    let (_, records) = active_records(path, SPACE, None);
     let checkpoint = path.join("before-receipts.redb");
     std::fs::copy(&records, &checkpoint).unwrap();
     let (server, mut client) = boot(path, &provider).await;
@@ -950,35 +1036,36 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     let mixed = keyed_encode(&mut writer, 1, false).await;
     let mixed_inspection = settled_inspection(&mut client, mixed.memory_id).await;
     let off = inspected(&mut client, mixed.memory_id, false).await;
-    assert!(off.artifact.receipt.is_none() && off.diagnostics.is_none());
+    assert!(off.assertion_inspect.is_none() && off.diagnostics.is_none());
 
     let retried = keyed_encode(&mut writer, 3, true).await;
     assert_eq!(retried.memory_id, mixed.memory_id);
     assert_eq!(retried.lsn, mixed.lsn);
-    let mixed_view = mixed_inspection.artifact.receipt.unwrap();
+    let mixed_view = mixed_inspection.assertion_inspect.unwrap();
     assert_eq!(
         inspected(&mut client, mixed.memory_id, true)
             .await
-            .artifact
-            .receipt
+            .assertion_inspect
             .as_ref(),
         Some(&mixed_view)
     );
 
     let oversized = client.encode(SPACE, OWNER, OVERSIZED).await;
-    let absent = client.encode(SPACE, OWNER, EMPTY).await;
+    failed_extraction(&mut client, oversized.lsn).await;
+    let empty = client.encode(SPACE, OWNER, EMPTY).await;
+    let empty_view = settled_inspection(&mut client, empty.memory_id)
+        .await
+        .assertion_inspect
+        .unwrap();
     let failed = client.encode(SPACE, OWNER, FAILED).await;
-    let sources = [&mixed, &oversized, &absent, &failed];
-    let mut projections = vec![mixed_view];
-    for source in &sources[1..] {
-        projections.push(
-            settled_inspection(&mut client, source.memory_id)
-                .await
-                .artifact
-                .receipt
-                .unwrap(),
-        );
+    failed_extraction(&mut client, failed.lsn).await;
+    for source in [&oversized, &failed] {
+        assert!(inspected(&mut client, source.memory_id, true)
+            .await
+            .assertion_inspect
+            .is_none());
     }
+    let sources = [(&mixed, MIXED), (&empty, EMPTY)];
     let facts = page(&mut client, SPACE, [0; 16], "", Vec::new()).await;
     assert_eq!(facts.items.len(), 1);
     assert!(facts.next_cursor.is_empty(), "{facts:?}");
@@ -992,181 +1079,95 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     );
     server.stop().await;
 
-    let stored = stored_receipts(path, &sources);
-    let complete = &stored[0];
-    assert_eq!(complete.status(), StoredStatus::Complete);
-    assert_eq!(complete.overflow(), ExtractionOverflow::None);
-    let StoredDisposition::Applied(ExtractionTarget::Entity(entity_id)) =
-        complete.candidates()[0].1
-    else {
-        panic!(
-            "the fixture's named entity was not applied: {:?}",
-            complete.candidates()[0]
-        );
+    let stored = stored_sets(path, &sources);
+    let mixed_set = &stored[0].1;
+    assert_receipt_projection(&mixed_view, mixed_set);
+    assert_eq!(mixed_set.assertions().len(), 1);
+    let assertion = mixed_set.rows().next().unwrap();
+    assert_eq!(
+        *assertion.assertion().predicate(),
+        Predicate::Canonical(fact_postings(path, fact, &mixed).predicate)
+    );
+    let StageState::Completed(composed) = mixed_set.receipt().compose() else {
+        panic!("expected stored composition");
     };
-    assert_eq!(entity_id, EntityId::from_bytes(subject));
-    let mut expected = vec![
-        StoredDisposition::Applied(ExtractionTarget::Entity(entity_id)),
-        stored_drop(StoredStage::Parse, StoredReason::InvalidShape),
-        StoredDisposition::Applied(ExtractionTarget::Fact(fact.statement_id.into())),
-        stored_drop(StoredStage::Dedup, StoredReason::Duplicate),
-        stored_drop(StoredStage::Resolve, StoredReason::UnknownEntity),
-        stored_drop(StoredStage::Normalize, StoredReason::InvalidValue),
-        stored_drop(StoredStage::Apply, StoredReason::UnknownPredicate),
-    ];
-    expected.extend(std::iter::repeat_n(
-        stored_drop(StoredStage::Parse, StoredReason::InvalidShape),
-        filler,
-    ));
-    let keyed = |source, dispositions: Vec<_>| {
-        dispositions
-            .into_iter()
-            .enumerate()
-            .map(|(i, disposition)| (candidate_key(identity, source, i as u32), disposition))
-            .collect::<Vec<_>>()
+    let StageState::Completed(admitted) = mixed_set.receipt().admit() else {
+        panic!("expected stored admission");
     };
-    assert_eq!(complete.candidates(), keyed(&mixed, expected));
-    assert_eq!(projections[0].status, ExtractionAttemptStatus::Complete);
-    assert_eq!(projections[0].overflow_count, None);
-    assert_sample(&projections[0], complete);
-    let mut examined = complete.candidates().len() as u64;
-    let totals = projections[0]
-        .stage_totals
-        .as_ref()
-        .expect("terminal totals");
-    assert_eq!(totals.observed, 5);
-    assert!(!totals.truncated);
-    assert_eq!(totals.rows.len(), 5);
-    for (total, (stage, dropped)) in totals.rows.iter().zip([
-        (ExtractionStage::Parse, filler as u64 + 1),
-        (ExtractionStage::Resolve, 1),
-        (ExtractionStage::Normalize, 1),
-        (ExtractionStage::Dedup, 1),
-        (ExtractionStage::Apply, 1),
+    assert_eq!(composed.outcomes().len(), filler + 5);
+    assert_eq!(admitted.outcomes().len(), filler + 5);
+    assert_eq!(
+        admitted.outcomes()[0].disposition,
+        AdmissionDisposition::Admitted(assertion.id())
+    );
+    for (index, row) in admitted.outcomes().iter().enumerate() {
+        assert_eq!(row.ordinal as usize, index);
+    }
+    for (row, reason) in admitted.outcomes()[1..5].iter().zip([
+        AdmissionReason::ComposeRejected(ComposeReason::MalformedCandidate),
+        AdmissionReason::InvalidRoleShape,
+        AdmissionReason::ComposeRejected(ComposeReason::MalformedQuantity),
+        AdmissionReason::InvalidReference,
     ]) {
-        assert_eq!(
-            (total.stage, total.examined, total.dropped),
-            (stage, examined, dropped)
-        );
-        examined -= dropped;
+        assert_eq!(row.disposition, AdmissionDisposition::Dropped(reason));
     }
-    assert_eq!(
-        examined, 2,
-        "only the named entity and the fact were applied"
-    );
-    for (position, stage, reason) in [
-        (
-            1,
-            ExtractionStage::Parse,
-            ExtractionDropReason::InvalidShape,
-        ),
-        (3, ExtractionStage::Dedup, ExtractionDropReason::Duplicate),
-        (
-            4,
-            ExtractionStage::Resolve,
-            ExtractionDropReason::UnknownEntity,
-        ),
-        (
-            5,
-            ExtractionStage::Normalize,
-            ExtractionDropReason::InvalidValue,
-        ),
-        (
-            6,
-            ExtractionStage::Apply,
-            ExtractionDropReason::UnknownPredicate,
-        ),
-    ] {
-        assert_projected_drop(
-            &projections[0],
-            candidate_key(identity, &mixed, position),
-            stage,
-            reason,
-        );
-    }
-
-    assert_eq!(stored[1].status(), StoredStatus::Complete);
-    assert_eq!(
-        stored[1].overflow(),
-        ExtractionOverflow::Counted(EXTRA_CANDIDATES as u64)
-    );
-    assert_eq!(
-        stored[1].candidates(),
-        keyed(
-            &oversized,
-            vec![
-                stored_drop(StoredStage::Parse, StoredReason::InvalidShape);
-                MAX_DERIVATION_CANDIDATES
-            ]
-        )
-    );
-    assert_eq!(projections[1].status, ExtractionAttemptStatus::Incomplete);
-    assert_eq!(projections[1].overflow_count, Some(EXTRA_CANDIDATES as u64));
-    assert_sample(&projections[1], &stored[1]);
-    let admitted = MAX_DERIVATION_CANDIDATES as u64;
-    let overflow_totals = projections[1].stage_totals.as_ref().unwrap();
-    assert_eq!(overflow_totals.rows.len(), 1);
-    let total = overflow_totals.rows[0];
-    assert_eq!(
-        (total.stage, total.examined, total.dropped),
-        (ExtractionStage::Parse, admitted, admitted)
-    );
-    assert!(projections[1]
-        .candidates
-        .as_ref()
-        .unwrap()
-        .rows
+    for (compose, admit) in composed.outcomes()[5..]
         .iter()
-        .all(|row| {
-            row.disposition
-                == (ExtractionCandidateDisposition::Dropped {
-                    stage: ExtractionStage::Parse,
-                    reason: ExtractionDropReason::InvalidShape,
-                })
-        }));
-
-    for (index, status, projected) in [
-        (
-            2,
-            StoredStatus::NoModelOutput,
-            ExtractionAttemptStatus::NoModelOutput,
-        ),
-        (3, StoredStatus::Failed, ExtractionAttemptStatus::Failed),
-    ] {
-        assert_eq!(stored[index].status(), status);
-        assert_eq!(stored[index].overflow(), ExtractionOverflow::None);
-        assert!(stored[index].candidates().is_empty());
-        assert_eq!(projections[index].status, projected);
-        assert_eq!(projections[index].overflow_count, None);
-        assert!(projections[index].candidates.is_none());
+        .zip(&admitted.outcomes()[5..])
+    {
+        assert_eq!(
+            compose.outcome,
+            ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+        );
+        assert_eq!(
+            admit.disposition,
+            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                ComposeReason::MalformedCandidate
+            ))
+        );
     }
+
+    assert_receipt_projection(&empty_view, &stored[1].1);
+    assert_eq!(empty_view.total_assertions(), 0);
+    let empty_receipt = empty_view.receipt.as_ref().unwrap();
+    assert!(
+        matches!(&empty_receipt.compose, ComposeReceiptView::Completed { outcomes, .. } if outcomes.total() == 0)
+    );
+    assert!(
+        matches!(&empty_receipt.admit, AdmitReceiptView::Completed { outcomes, .. } if outcomes.total() == 0)
+    );
 
     let calls = provider.calls();
     let wal = extraction_wal(path);
     assert_eq!(wal.len(), sources.len());
-    for (source, receipt) in sources.iter().zip(&stored) {
+    for ((source, _), (publication_lsn, _)) in sources.iter().zip(&stored) {
         assert_eq!(
             wal[&MemoryId::from_raw(source.memory_id)],
-            [receipt.operation_lsn()]
+            [*publication_lsn]
         );
     }
     std::fs::copy(&checkpoint, &records).expect("restore checkpoint before generation receipts");
     let (server, mut client) = boot(path, &provider).await;
-    for (source, view) in sources.iter().zip(&projections) {
+    for ((source, _), view) in sources.iter().zip([&mixed_view, &empty_view]) {
         assert_eq!(
             settled_inspection(&mut client, source.memory_id)
                 .await
-                .artifact
-                .receipt
+                .assertion_inspect
                 .as_ref(),
             Some(view)
         );
+    }
+    for source in [&oversized, &failed] {
+        assert!(inspected(&mut client, source.memory_id, true)
+            .await
+            .assertion_inspect
+            .is_none());
     }
     let replayed = page(&mut client, SPACE, [0; 16], "", Vec::new()).await;
     assert_eq!(replayed.items, facts.items);
     assert_eq!(replayed.next_cursor, facts.next_cursor);
     server.stop().await;
-    assert_eq!(stored_receipts(path, &sources), stored);
+    assert_eq!(stored_sets(path, &sources), stored);
     assert_eq!(extraction_wal(path), wal);
     assert_eq!(provider.calls(), calls);
 
@@ -1181,10 +1182,15 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     server.stop().await;
     let db = MetadataDb::open(records).unwrap();
     assert_eq!(
-        support_derived::table_rows(&db, "__space_extraction_candidate_receipts"),
-        3
+        db.read_txn()
+            .unwrap()
+            .open_table(SPACE_ASSERTION_SETS_TABLE)
+            .unwrap()
+            .len()
+            .unwrap(),
+        1
     );
     drop(db);
-    assert_eq!(stored_receipts(path, &sources[1..]), stored[1..]);
+    assert_eq!(stored_sets(path, &sources[1..]), stored[1..]);
     assert!(!fact_postings(path, fact, &mixed).evidence);
 }

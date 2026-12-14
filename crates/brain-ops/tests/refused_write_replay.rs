@@ -17,6 +17,7 @@
 use redb::ReadableTable;
 use std::sync::Arc;
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{
     Cardinality, EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, ExtractorId, MemoryId,
     MemoryKind, NamespaceId, NodeRef, RelationId, SessionId, SpaceId,
@@ -116,7 +117,7 @@ fn replay_into_fresh_store(
 
 fn memory_upsert_phase(id: MemoryId, arena_slot: u64) -> Phase {
     Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id,
         text: format!("memory {arena_slot}"),
         vector: Box::new([0.0; brain_embed::VECTOR_DIM]),
@@ -126,7 +127,6 @@ fn memory_upsert_phase(id: MemoryId, arena_slot: u64) -> Phase {
         subject: None,
         tier: brain_core::TrustTier::Observed,
         created_at_unix_nanos: NOW + arena_slot,
-        occurred_at_unix_nanos: None,
         arena_slot,
         embedding_model_fp: [0; 16],
         content_hash: None,
@@ -327,6 +327,8 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
             session: SessionId::DEFAULT,
             from,
             to,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             confidence: 0.9,
             evidence_memories: vec![],
             is_symmetric: false,
@@ -822,6 +824,8 @@ fn a_relation_tombstone_from_another_space_leaves_the_sidecar_current_after_repl
                 session: SessionId::DEFAULT,
                 from: endpoints[0],
                 to,
+                polarity: Polarity::Affirmed,
+                modality: Modality::Actual,
                 confidence: 0.9,
                 evidence_memories: vec![],
                 is_symmetric: false,
@@ -1449,7 +1453,7 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
 
 fn upsert_memory_phase(id: brain_core::MemoryId) -> Phase {
     Phase::UpsertMemory {
-        speaker: None,
+        source_context: None,
         id,
         text: format!("memory-{}", id.slot()),
         vector: Box::new([0.0f32; brain_core::VECTOR_DIM]),
@@ -1457,7 +1461,6 @@ fn upsert_memory_phase(id: brain_core::MemoryId) -> Phase {
         salience: brain_core::Salience::default(),
         session_id: SessionId::DEFAULT,
         created_at_unix_nanos: NOW,
-        occurred_at_unix_nanos: None,
         arena_slot: id.slot(),
         embedding_model_fp: [0u8; 16],
         content_hash: None,

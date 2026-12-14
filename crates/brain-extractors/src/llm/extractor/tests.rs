@@ -8,8 +8,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use brain_core::nodes::assertion_derivation::{
+    AssertionSchema, ComposeLimits, SchemaGenerationId, SchemaViewLimits,
+};
+use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{SourceTime, TimePrecision};
 use brain_core::{
     ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, Statement,
     StatementObject, StatementValue, SubjectRef,
@@ -23,9 +28,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::{
-    anchor_date_iso, collect_prior_entities, find_unfilled_placeholder, parse_verdict,
-    relative_time_hint, render_prompt, truncate_chars, LlmExtractor, LlmExtractorInner,
-    LLM_INPUT_TOKEN_BUDGET,
+    collect_prior_entities, find_unfilled_placeholder, parse_verdict, relative_time_hint,
+    render_prompt, truncate_chars, LlmExtractor, LlmExtractorInner, LLM_INPUT_TOKEN_BUDGET,
+};
+use crate::framework::assertion_stages::{
+    ComposeInput, ComposeStageLimits, DetectInput, DetectLimits,
 };
 use crate::framework::extractor::{
     ExtractionContext, ExtractionStatus, Extractor, ExtractorContext, NeighborMemory,
@@ -96,7 +103,6 @@ fn entity_target() -> ExtractorTarget {
 
 fn memory(text: &str) -> Memory {
     Memory {
-        speaker: None,
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
         session_id: SessionId(0),
@@ -105,7 +111,7 @@ fn memory(text: &str) -> Memory {
         text: Some(text.into()),
         created_at_unix_ms: 0,
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     }
 }
 
@@ -609,22 +615,72 @@ fn build_request_anchor_date_empty_when_absent() {
 }
 
 #[test]
-fn anchor_date_iso_prefers_occurred_at_then_created_at() {
-    // occurred_at set -> that date wins over created_at.
-    let mut m = memory("x");
-    m.created_at_unix_ms = 1_700_000_000_000; // 2023-11-14
-    m.occurred_at_unix_nanos = Some(1_684_540_800_000_000_000); // 2023-05-20
-    assert_eq!(anchor_date_iso(&m).as_deref(), Some("2023-05-20"));
+fn compose_input_preserves_said_at_and_omission() {
+    let said_at = SourceTime::Instant {
+        nanos: 1_684_540_800_000_000_000,
+        precision: TimePrecision::Nanos,
+        zone: None,
+    };
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let dated = Memory {
+        created_at_unix_ms: 1_700_000_000_000,
+        source_context: Some(
+            SourceContext::new(Some(said_at), None, None, None, None, Vec::new()).unwrap(),
+        ),
+        ..memory("x")
+    };
+    let recorded_only = Memory {
+        created_at_unix_ms: 1_684_540_800_000,
+        ..memory("x")
+    };
 
-    // No occurred_at -> fall back to created_at.
-    let mut m2 = memory("x");
-    m2.created_at_unix_ms = 1_684_540_800_000; // 2023-05-20 (ms)
-    m2.occurred_at_unix_nanos = None;
-    assert_eq!(anchor_date_iso(&m2).as_deref(), Some("2023-05-20"));
-
-    // Neither usable -> None (placeholder renders empty).
-    let m3 = memory("x"); // created_at_unix_ms = 0, occurred_at = None
-    assert_eq!(anchor_date_iso(&m3), None);
+    for (memory, expected) in [
+        (dated, Some(&said_at)),
+        (recorded_only, None),
+        (memory("x"), None),
+    ] {
+        let text = memory.text.as_deref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let findings = DetectInput {
+            memory_id: memory.id,
+            text,
+            schema: &schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 1,
+            },
+        }
+        .complete(Vec::new())
+        .unwrap();
+        let input = ComposeInput::new(
+            text,
+            memory.source_context.as_ref(),
+            &findings,
+            &schema,
+            deadline,
+            ComposeStageLimits {
+                max_document_bytes: 1024,
+                candidates: ComposeLimits {
+                    max_candidates: 4,
+                    max_roles: 4,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(input.text(), "x");
+        assert_eq!(input.source().and_then(SourceContext::said_at), expected);
+        assert_eq!(input.source().is_some(), expected.is_some());
+    }
 }
 
 #[test]

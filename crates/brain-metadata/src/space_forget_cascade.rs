@@ -14,6 +14,8 @@
 //!   with the FORGET.
 //! - each typed relation citing it loses that evidence; a relation left with
 //!   none is tombstoned.
+//! - its active assertion set and receipt leave the live table. A soft FORGET
+//!   retains the sealed set for a restore during grace.
 //!
 //! Memory-to-memory edges stay: reads hide an edge whose endpoint is not
 //! active, and a restore brings it back with the memory.
@@ -38,6 +40,9 @@ use crate::entity::ops::EntityOpError;
 use crate::statement::StatementOpError;
 use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
 use crate::tables::scope::RowScope;
+use crate::tables::{
+    AssertionForgetUndoKey, SPACE_ASSERTION_FORGET_UNDO_TABLE, SPACE_ASSERTION_SETS_TABLE,
+};
 
 /// How a committed FORGET changed its memory, which decides its cascade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +127,7 @@ pub enum SpaceForgetCascadeError {
 }
 
 /// Apply the cascade of a FORGET of `memory_id` in `scope`, committed at
-/// `forgot_at_unix_nanos`, inside the FORGET's own write transaction.
+/// `forgot_at_unix_nanos`, inside the exact-space owner's write transaction.
 ///
 /// # Errors
 /// Storage errors, and dependent rows that do not decode.
@@ -138,14 +143,20 @@ pub fn apply_space_forget_cascade(
             grace_expiry_unix_nanos: forgot_at_unix_nanos
                 .saturating_add(u64::try_from(FORGET_GRACE.as_nanos()).unwrap_or(u64::MAX)),
         }),
-        SpaceForgetTransition::HardFromActive => None,
-        SpaceForgetTransition::HardFromSoft => {
-            return Ok(SpaceForgetCascade {
-                undo_discarded: discard_forget_undo(wtxn, scope, memory_id)?,
-                ..SpaceForgetCascade::default()
-            });
+        SpaceForgetTransition::HardFromActive | SpaceForgetTransition::HardFromSoft => {
+            discard_source_assertions(wtxn, scope, memory_id)?;
+            None
         }
     };
+    if transition == SpaceForgetTransition::HardFromSoft {
+        return Ok(SpaceForgetCascade {
+            undo_discarded: discard_forget_undo(wtxn, scope, memory_id)?,
+            ..SpaceForgetCascade::default()
+        });
+    }
+    if let Some(undo) = undo {
+        archive_assertions(wtxn, scope, memory_id, undo.grace_expiry_unix_nanos)?;
+    }
     let statements = cascade_forget_to_cited_statements(
         wtxn,
         scope,
@@ -184,6 +195,7 @@ pub fn revert_space_forget(
     let reverted =
         cascade_revert_forget(wtxn, scope, memory_id, restored_at_unix_nanos, usize::MAX)?;
     let mentions = entity_forget_revert(wtxn, scope, memory_id)?;
+    restore_assertions(wtxn, scope, memory_id, restored_at_unix_nanos)?;
     Ok(SpaceForgetRevert {
         statements_reverted: reverted.statements_reverted,
         statements_untombstoned: reverted.statements_untombstoned,
@@ -191,6 +203,64 @@ pub fn revert_space_forget(
         relations_untombstoned: reverted.relations_untombstoned,
         mentions_restored: mentions.archived_mentions,
     })
+}
+
+fn archive_assertions(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    grace_expiry: u64,
+) -> Result<(), SpaceForgetCascadeError> {
+    let mut active = wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
+    if let Some(set) = active.remove(memory.to_be_bytes())? {
+        let (lsn, sealed) = set.value();
+        wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?.insert(
+            assertion_undo_key(scope, memory),
+            (grace_expiry, lsn, sealed),
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_assertions(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    restored_at: u64,
+) -> Result<(), SpaceForgetCascadeError> {
+    let mut undo = wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?;
+    if let Some(set) = undo.remove(assertion_undo_key(scope, memory))? {
+        let (grace_expiry, lsn, sealed) = set.value();
+        if restored_at <= grace_expiry {
+            let mut active = wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
+            let key = memory.to_be_bytes();
+            if active.get(key)?.is_none() {
+                active.insert(key, (lsn, sealed))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Erase the sealed active set and any FORGET undo for an owned source.
+pub fn discard_source_assertions(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<(), SpaceForgetCascadeError> {
+    wtxn.open_table(SPACE_ASSERTION_SETS_TABLE)?
+        .remove(memory.to_be_bytes())?;
+    wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?
+        .remove(assertion_undo_key(scope, memory))?;
+    Ok(())
+}
+
+fn assertion_undo_key(scope: RowScope, memory: MemoryId) -> AssertionForgetUndoKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    )
 }
 
 fn discard_forget_undo(

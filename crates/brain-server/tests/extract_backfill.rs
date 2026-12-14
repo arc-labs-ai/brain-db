@@ -163,11 +163,10 @@ async fn connect_active_space(server: &Server, token: &[u8]) -> TcpStream {
 
 async fn encode_one(client: &mut TcpStream, stream_id: u32, text: &str) -> MemoryId {
     let req = EncodeRequest {
-        speaker: None,
         text: text.into(),
         session_id: 1,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,

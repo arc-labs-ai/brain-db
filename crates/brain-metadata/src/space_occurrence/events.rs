@@ -1,9 +1,17 @@
 use std::ops::Bound::{Excluded, Included};
 
+use brain_core::nodes::assertion::{FactType, Modality, Polarity};
+use brain_core::nodes::assertion_derivation::{
+    AssertionId, AssertionRowRef, DerivationGeneration, DerivationKey,
+};
 use brain_core::nodes::statement::{EvidenceSpan, FactObjectKey, FactValidationError};
 use brain_core::nodes::{
     EpisodeId, EventDistinctKey, EventId, EventIdentity, EventInterval, EventRecord, EventRole,
-    EventTime, EventTimeBasis, EventTimePrecision, EventTimes, UnresolvedEventTimeReason,
+    EventTime, EventTimeBasis, EventTimePrecision, UnresolvedEventTimeReason,
+};
+use brain_core::time::{
+    Bound, CivilDateTime, EventTime as AssertionEventTime, Span, TimeAnchor, TimeInterval,
+    TimePoint, TimePrecision,
 };
 use brain_core::truth::claim::SourceGroup;
 use brain_core::{EntityId, MemoryId, PredicateId, StatementId, StatementObject, StatementValue};
@@ -60,6 +68,226 @@ const TIME_SOURCES: TableDefinition<(Id, MemberKey), ()> =
 
 const WITHDRAWN_MEMBERS: TableDefinition<MemberKey, &[u8]> =
     TableDefinition::new("soft_forgotten_event_witnesses");
+
+/// The assertion identity and resolved time carried by an event witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventPostingTime([u8; EventPostingTime::ENCODED_LEN]);
+
+impl EventPostingTime {
+    pub const ENCODED_LEN: usize = 56;
+    const ABSENT: [u8; Self::ENCODED_LEN] = [0; Self::ENCODED_LEN];
+    const RESOLVED: u8 = 1 << 0;
+    const CIVIL: u8 = 1 << 1;
+    const APPROXIMATE: u8 = 1 << 2;
+    const HAS_START: u8 = 1 << 3;
+    const HAS_END: u8 = 1 << 4;
+    const VALID_FLAGS: u8 =
+        Self::RESOLVED | Self::CIVIL | Self::APPROXIMATE | Self::HAS_START | Self::HAS_END;
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+    pub fn new(id: AssertionId, time: AssertionEventTime) -> StorageResult<Self> {
+        let mut bytes = Self::ABSENT;
+        bytes[..8].copy_from_slice(&id.generation().get().to_le_bytes());
+        bytes[8..12].copy_from_slice(&id.ordinal().to_le_bytes());
+        if let AssertionEventTime::Resolved {
+            interval,
+            precision,
+            approximate,
+            quote,
+            anchor,
+        } = time
+        {
+            let mut flags = Self::RESOLVED;
+            let start = interval.start().point();
+            let end = interval.end().point();
+            if matches!(start.or(end), Some(TimePoint::Civil(_))) {
+                flags |= Self::CIVIL;
+            }
+            if approximate {
+                flags |= Self::APPROXIMATE;
+            }
+            if let Some(start) = start {
+                flags |= Self::HAS_START;
+                bytes[12..24].copy_from_slice(&Self::pack_bound(start)?);
+            }
+            if let Some(end) = end {
+                flags |= Self::HAS_END;
+                bytes[24..36].copy_from_slice(&Self::pack_bound(end)?);
+            }
+            bytes[36..40].copy_from_slice(&quote.start().to_le_bytes());
+            bytes[40..44].copy_from_slice(&quote.end().to_le_bytes());
+            let (kind, first, second) = match anchor {
+                TimeAnchor::Absolute => (0, 0, 0),
+                TimeAnchor::SaidAt => (1, 0, 0),
+                TimeAnchor::RelativeTo(ordinal) => (2, ordinal, 0),
+                TimeAnchor::AfterAssertion(ordinal) => (3, ordinal, 0),
+                TimeAnchor::BetweenAssertions { start, end } => (4, start, end),
+            };
+            bytes[44..48].copy_from_slice(&first.to_le_bytes());
+            bytes[48..52].copy_from_slice(&second.to_le_bytes());
+            bytes[52] = match precision {
+                TimePrecision::Year => 0,
+                TimePrecision::Season => 1,
+                TimePrecision::Month => 2,
+                TimePrecision::Week => 3,
+                TimePrecision::Day => 4,
+                TimePrecision::PartOfDay => 5,
+                TimePrecision::Hour => 6,
+                TimePrecision::Minute => 7,
+                TimePrecision::Second => 8,
+                TimePrecision::Nanos => 9,
+            };
+            bytes[53] = flags;
+            bytes[54] = kind;
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn from_bytes(bytes: [u8; Self::ENCODED_LEN]) -> StorageResult<Self> {
+        let value = Self(bytes);
+        value.generation()?;
+        value.event_time()?;
+        Ok(value)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; Self::ENCODED_LEN] {
+        &self.0
+    }
+
+    pub fn assertion_id(self, memory: MemoryId) -> StorageResult<AssertionId> {
+        let key = DerivationKey::new(memory, self.generation()?).map_err(|_| corruption())?;
+        Ok(key.assertion_id(u32::from_le_bytes(self.0[8..12].try_into().unwrap())))
+    }
+
+    fn generation(self) -> StorageResult<DerivationGeneration> {
+        DerivationGeneration::new(u64::from_le_bytes(self.0[..8].try_into().unwrap()))
+            .map_err(|_| corruption())
+    }
+
+    pub fn event_time(self) -> StorageResult<Option<AssertionEventTime>> {
+        let bytes = &self.0;
+        let flags = bytes[53];
+        if flags & Self::RESOLVED == 0 {
+            return if bytes[12..].iter().all(|&byte| byte == 0) {
+                Ok(None)
+            } else {
+                Err(corruption())
+            };
+        }
+        if flags & !Self::VALID_FLAGS != 0 || bytes[55] != 0 {
+            return Err(corruption());
+        }
+        let civil = flags & Self::CIVIL != 0;
+        let start = Self::unpack_bound(
+            bytes[12..24].try_into().unwrap(),
+            flags & Self::HAS_START != 0,
+            civil,
+        )?;
+        let end = Self::unpack_bound(
+            bytes[24..36].try_into().unwrap(),
+            flags & Self::HAS_END != 0,
+            civil,
+        )?;
+        let interval = TimeInterval::new(start, end).map_err(|_| corruption())?;
+        let quote = Span::new(
+            u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+            u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+        )
+        .map_err(|_| corruption())?;
+        let first = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        let second = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        let anchor = match (bytes[54], first, second) {
+            (0, 0, 0) => TimeAnchor::Absolute,
+            (1, 0, 0) => TimeAnchor::SaidAt,
+            (2, ordinal, 0) => TimeAnchor::RelativeTo(ordinal),
+            (3, ordinal, 0) => TimeAnchor::AfterAssertion(ordinal),
+            (4, start, end) => TimeAnchor::BetweenAssertions { start, end },
+            _ => return Err(corruption()),
+        };
+        let precision = match bytes[52] {
+            0 => TimePrecision::Year,
+            1 => TimePrecision::Season,
+            2 => TimePrecision::Month,
+            3 => TimePrecision::Week,
+            4 => TimePrecision::Day,
+            5 => TimePrecision::PartOfDay,
+            6 => TimePrecision::Hour,
+            7 => TimePrecision::Minute,
+            8 => TimePrecision::Second,
+            9 => TimePrecision::Nanos,
+            _ => return Err(corruption()),
+        };
+        Ok(Some(AssertionEventTime::Resolved {
+            interval,
+            precision,
+            approximate: flags & Self::APPROXIMATE != 0,
+            quote,
+            anchor,
+        }))
+    }
+
+    fn pack_bound(point: TimePoint) -> StorageResult<[u8; 12]> {
+        let mut bytes = [0; 12];
+        match point {
+            TimePoint::Civil(dt) => {
+                let (year, month, day) = dt.date();
+                let (hour, minute, second, nanos) = dt.clock();
+                let remainder = (u64::from(month) << 52)
+                    | (u64::from(day) << 47)
+                    | (u64::from(hour) << 42)
+                    | (u64::from(minute) << 36)
+                    | (u64::from(second) << 30)
+                    | u64::from(nanos);
+                bytes[..4].copy_from_slice(&year.to_le_bytes());
+                bytes[4..].copy_from_slice(&remainder.to_le_bytes());
+            }
+            TimePoint::Instant(nanos) => {
+                let seconds = i64::try_from(nanos.div_euclid(Self::NANOS_PER_SECOND))
+                    .map_err(|_| crate::SpaceDerivationInvalid::Event)?;
+                let remainder = nanos.rem_euclid(Self::NANOS_PER_SECOND) as u32;
+                bytes[..8].copy_from_slice(&seconds.to_le_bytes());
+                bytes[8..].copy_from_slice(&remainder.to_le_bytes());
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn unpack_bound(bytes: [u8; 12], present: bool, civil: bool) -> StorageResult<Bound> {
+        if !present {
+            return if bytes == [0; 12] {
+                Ok(Bound::Open)
+            } else {
+                Err(corruption())
+            };
+        }
+        let point = if civil {
+            let year = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let remainder = u64::from_le_bytes(bytes[4..].try_into().unwrap());
+            if remainder >> 56 != 0 {
+                return Err(corruption());
+            }
+            let dt = CivilDateTime::new(
+                year,
+                ((remainder >> 52) & 0xf) as u8,
+                ((remainder >> 47) & 0x1f) as u8,
+                ((remainder >> 42) & 0x1f) as u8,
+                ((remainder >> 36) & 0x3f) as u8,
+                ((remainder >> 30) & 0x3f) as u8,
+                (remainder & ((1 << 30) - 1)) as u32,
+            )
+            .map_err(|_| corruption())?;
+            TimePoint::Civil(dt)
+        } else {
+            let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let nanos = i128::from(u32::from_le_bytes(bytes[8..].try_into().unwrap()));
+            if nanos >= Self::NANOS_PER_SECOND {
+                return Err(corruption());
+            }
+            TimePoint::Instant(i128::from(seconds) * Self::NANOS_PER_SECOND + nanos)
+        };
+        Ok(Bound::Closed(point))
+    }
+}
 
 /// A stored witness address. Materialization checks it against the live source text.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -232,45 +460,144 @@ impl StoredTime {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct EventMember {
+struct EventMemberBody {
     episode: Option<EpisodeId>,
     predicate: PredicateId,
     participants: Vec<(EntityId, EventRole)>,
     object: StatementObject,
-    time: StoredTime,
     said_at: Option<u64>,
     recorded_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct EventQualifications {
+    polarity: Polarity,
+    modality: Modality,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EventMemberTime {
+    Authored(StoredTime),
+    Assertion {
+        packed: EventPostingTime,
+        qualifications: EventQualifications,
+    },
+}
+
+impl EventMemberTime {
+    fn authored_resolution(self) -> Option<StoredResolution> {
+        match self {
+            Self::Authored(time) => time.resolution(),
+            Self::Assertion { .. } => None,
+        }
+    }
+
+    fn authored_time(self) -> StorageResult<Option<ResolvedTime>> {
+        match self {
+            Self::Authored(time) => time.resolved(),
+            Self::Assertion { .. } => Ok(None),
+        }
+    }
+
+    fn indexed_interval(self) -> StorageResult<Option<EventInterval>> {
+        let Self::Assertion { packed, .. } = self else {
+            return Ok(self.authored_time()?.map(|(interval, _, _)| interval));
+        };
+        let Some(AssertionEventTime::Resolved {
+            interval, anchor, ..
+        }) = packed.event_time()?
+        else {
+            return Ok(None);
+        };
+        if matches!(anchor, TimeAnchor::AfterAssertion(_)) && interval.end() == Bound::Open {
+            return Ok(None);
+        }
+        // Instant windows cover the unsigned Unix nanosecond axis.
+        let instant = |point, limit| match point {
+            Bound::Open => Some(limit),
+            Bound::Closed(TimePoint::Instant(nanos)) => {
+                Some(nanos.clamp(0, i128::from(u64::MAX)) as u64)
+            }
+            Bound::Closed(TimePoint::Civil(_)) => None,
+        };
+        let interval = instant(interval.start(), 0).zip(instant(interval.end(), u64::MAX));
+        Ok(interval.and_then(|(start, end)| EventInterval::new(start, end).ok()))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EventMember {
+    body: EventMemberBody,
+    time: EventMemberTime,
+}
+
 impl EventMember {
-    fn new(event: &EventRecord, object: FactObjectKey, times: EventTimes) -> Self {
+    fn new(event: &EventRecord, object: FactObjectKey, time: EventMemberTime) -> Self {
+        let times = event.times();
         Self {
-            episode: event.episode().map(|episode| episode.id()),
-            predicate: event.predicate(),
-            participants: event
-                .participants()
-                .iter()
-                .map(|participant| (participant.entity(), participant.role()))
-                .collect(),
-            object: object.into(),
-            time: times.event_time().into(),
-            said_at: times.said_at_unix_nanos(),
-            recorded_at: times.recorded_at_unix_nanos(),
+            body: EventMemberBody {
+                episode: event.episode().map(|episode| episode.id()),
+                predicate: event.predicate(),
+                participants: event
+                    .participants()
+                    .iter()
+                    .map(|participant| (participant.entity(), participant.role()))
+                    .collect(),
+                object: object.into(),
+                said_at: match time {
+                    EventMemberTime::Authored(_) => times.said_at_unix_nanos(),
+                    EventMemberTime::Assertion { .. } => None,
+                },
+                recorded_at: times.recorded_at_unix_nanos(),
+            },
+            time,
         }
     }
 
     fn decode(raw: &[u8]) -> StorageResult<Self> {
-        ciborium::from_reader(raw).map_err(|_| corruption())
+        let (packed, raw) = raw
+            .split_first_chunk::<{ EventPostingTime::ENCODED_LEN }>()
+            .ok_or_else(corruption)?;
+        if packed == &EventPostingTime::ABSENT {
+            let (body, time) = ciborium::from_reader(raw).map_err(|_| corruption())?;
+            Ok(Self {
+                body,
+                time: EventMemberTime::Authored(time),
+            })
+        } else {
+            let packed = EventPostingTime::from_bytes(*packed)?;
+            let (body, qualifications) = ciborium::from_reader(raw).map_err(|_| corruption())?;
+            Ok(Self {
+                body,
+                time: EventMemberTime::Assertion {
+                    packed,
+                    qualifications,
+                },
+            })
+        }
     }
 
     fn encode(&self) -> StorageResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        ciborium::into_writer(self, &mut bytes).map_err(|_| corruption())?;
+        let mut bytes = Vec::with_capacity(EventPostingTime::ENCODED_LEN);
+        match self.time {
+            EventMemberTime::Authored(time) => {
+                bytes.extend_from_slice(&EventPostingTime::ABSENT);
+                ciborium::into_writer(&(&self.body, time), &mut bytes)
+            }
+            EventMemberTime::Assertion {
+                packed,
+                qualifications,
+            } => {
+                bytes.extend_from_slice(packed.as_bytes());
+                ciborium::into_writer(&(&self.body, qualifications), &mut bytes)
+            }
+        }
+        .map_err(|_| corruption())?;
         Ok(bytes)
     }
 
     fn value(&self) -> StorageResult<FactObjectKey> {
-        FactObjectKey::try_from(&self.object).map_err(|_| corruption())
+        FactObjectKey::try_from(&self.body.object).map_err(|_| corruption())
     }
 }
 
@@ -387,16 +714,16 @@ fn visit_prefixes(
     visit(PostingDimension::All.key(&[]))?;
     visit(PostingDimension::Event.key(&event))?;
     let mut prior = None;
-    for &(entity, role) in &member.participants {
+    for &(entity, role) in &member.body.participants {
         if prior != Some(entity) {
             visit(PostingDimension::Participant.key(&entity.to_bytes()))?;
             prior = Some(entity);
         }
         visit(PostingDimension::Role.key(&participant_key(entity, role)))?;
     }
-    visit(PostingDimension::Predicate.key(&member.predicate.raw().to_be_bytes()))?;
+    visit(PostingDimension::Predicate.key(&member.body.predicate.raw().to_be_bytes()))?;
     visit(PostingDimension::Value.key(value))?;
-    if let Some(episode) = member.episode {
+    if let Some(episode) = member.body.episode {
         visit(PostingDimension::Episode.key(&episode.to_bytes()))?;
     }
     visit(PostingDimension::Fact.key(&fact))?;
@@ -432,11 +759,11 @@ fn update_postings(
 fn update_time(
     txn: &WriteTransaction,
     key: MemberKey,
-    time: StoredTime,
+    time: EventMemberTime,
     insert: bool,
 ) -> StorageResult<()> {
     update_time_range(txn, key, time, insert)?;
-    if let Some(resolution) = time.resolution() {
+    if let Some(resolution) = time.authored_resolution() {
         let mut sources = txn.open_table(TIME_SOURCES)?;
         update_time_sources(&mut sources, key, resolution.source, insert)?;
     }
@@ -446,10 +773,10 @@ fn update_time(
 fn update_time_range(
     txn: &WriteTransaction,
     key: MemberKey,
-    time: StoredTime,
+    time: EventMemberTime,
     insert: bool,
 ) -> StorageResult<()> {
-    if let Some((interval, _, _)) = time.resolved()? {
+    if let Some(interval) = time.indexed_interval()? {
         let range = (interval.start_unix_nanos(), key);
         let mut times = txn.open_table(TIMES)?;
         if insert {
@@ -484,6 +811,20 @@ pub fn publish_event(
     scope: RowScope,
     event: &EventRecord,
 ) -> StorageResult<()> {
+    publish_member(
+        txn,
+        scope,
+        event,
+        EventMemberTime::Authored(event.times().event_time().into()),
+    )
+}
+
+fn publish_member(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    event: &EventRecord,
+    time: EventMemberTime,
+) -> StorageResult<()> {
     let memories = txn.open_table(MEMORIES_TABLE)?;
     let require_memory = |memory: MemoryId| -> StorageResult<()> {
         if !memories.get(memory.to_be_bytes())?.is_some_and(|row| {
@@ -511,8 +852,7 @@ pub fn publish_event(
     {
         require_memory(citation.memory_id())?;
     }
-    let times = event.times();
-    if let Some((_, _, source)) = StoredTime::from(times.event_time()).resolved()? {
+    if let Some((_, _, source)) = time.authored_time()? {
         for memory in source.memories().into_iter().flatten() {
             require_memory(memory)?;
         }
@@ -524,12 +864,19 @@ pub fn publish_event(
         for contribution in contributions {
             let fact = contribution.fact().to_bytes();
             let source = contribution.source();
+            let (generation, ordinal) = match time {
+                EventMemberTime::Authored(_) => (source.extraction_revision(), source.candidate()),
+                EventMemberTime::Assertion { packed, .. } => {
+                    let id = packed.assertion_id(span.memory_id())?;
+                    (id.generation().get(), id.ordinal())
+                }
+            };
             let key = (
                 EventWitness::from(span).key(),
                 event.event().id().to_bytes(),
                 fact,
-                source.extraction_revision(),
-                source.candidate(),
+                generation,
+                ordinal,
                 contribution.contributor().group_id(),
             );
             let row = facts.get(fact)?.ok_or_else(corruption)?.value();
@@ -538,7 +885,7 @@ pub fn publish_event(
             }
             let object = decode_object(&row.object_blob).ok_or_else(corruption)?;
             let object = FactObjectKey::try_from(&object).map_err(|_| corruption())?;
-            let member = EventMember::new(event, object, times);
+            let member = EventMember::new(event, object, time);
             if let Some(previous) = members.get(key)? {
                 if EventMember::decode(previous.value())? != member {
                     return Err(crate::SpaceDerivationCorruption::ConflictingRepeat.into());
@@ -624,17 +971,17 @@ pub fn withdraw_event_source(
             let row = archive.get(key)?.ok_or_else(corruption)?;
             EventMember::decode(row.value())?
         };
-        let resolution = member.time.resolution().ok_or_else(corruption)?;
+        let resolution = member.time.authored_resolution().ok_or_else(corruption)?;
         if !in_archive {
             update_time_range(txn, key, member.time, false)?;
         }
         let reason = resolution.source.withdrawn_reason(source);
-        member.time = if hard {
+        member.time = EventMemberTime::Authored(if hard {
             update_time_sources(&mut time_sources, key, resolution.source, false)?;
             StoredTime::Unresolved(reason)
         } else {
             StoredTime::Suspended { resolution, reason }
-        };
+        });
         let encoded = member.encode()?;
         let rows = if in_archive {
             &mut archive
@@ -686,7 +1033,9 @@ pub fn restore_event_source(
             txn.open_table(FACTS)?.remove((key.2, key))?;
             continue;
         }
-        member.time = member.time.with_liveness(live)?;
+        if let EventMemberTime::Authored(time) = member.time {
+            member.time = EventMemberTime::Authored(time.with_liveness(live)?);
+        }
         let encoded = member.encode()?;
         members.insert(key, encoded.as_slice())?;
         update_postings(txn, key, &member, true)?;
@@ -704,10 +1053,10 @@ pub fn restore_event_source(
         else {
             continue;
         };
-        if !matches!(member.time, StoredTime::Suspended { .. }) {
+        let EventMemberTime::Authored(time @ StoredTime::Suspended { .. }) = member.time else {
             continue;
-        }
-        let time = member.time.with_liveness(live)?;
+        };
+        let time = EventMemberTime::Authored(time.with_liveness(live)?);
         if time != member.time {
             member.time = time;
             let encoded = member.encode()?;
@@ -750,72 +1099,6 @@ pub fn forget_event_fact(
     Ok(())
 }
 
-/// Resolve a unique current event from a checked citation of its witness.
-pub fn corroborated_event(
-    txn: &WriteTransaction,
-    scope: RowScope,
-    span: EvidenceSpan,
-    predicate: PredicateId,
-    event: Option<EventId>,
-    episode: Option<EpisodeId>,
-) -> StorageResult<Option<(EventId, Option<EpisodeId>)>> {
-    let members = txn.open_table(MEMBERS)?;
-    let facts = txn.open_statement_rows()?;
-    let witness = EventWitness::from(span).key();
-    let first = (
-        witness,
-        FIRST_MEMBER.1,
-        FIRST_MEMBER.2,
-        FIRST_MEMBER.3,
-        FIRST_MEMBER.4,
-        FIRST_MEMBER.5,
-    );
-    let last = (
-        witness,
-        LAST_MEMBER.1,
-        LAST_MEMBER.2,
-        LAST_MEMBER.3,
-        LAST_MEMBER.4,
-        LAST_MEMBER.5,
-    );
-    let mut found = None;
-    for (visited, entry) in members.range(first..=last)?.enumerate() {
-        if visited == MAX_OCCURRENCE_LOOKUP {
-            return Ok(None);
-        }
-        let (key, raw) = entry?;
-        let key = key.value();
-        let id = EventId::from_bytes(key.1);
-        if event.is_some_and(|required| required != id) {
-            continue;
-        }
-        let member = EventMember::decode(raw.value())?;
-        if member.predicate != predicate
-            || episode.is_some_and(|required| Some(required) != member.episode)
-        {
-            continue;
-        }
-        if !facts.get(key.2)?.is_some_and(|row| {
-            let row = row.value();
-            row.scope() == scope
-                && row.is_current()
-                && row.canonical_citations().any(|citation| {
-                    citation.memory_id() == span.memory_id()
-                        && citation.start() == span.start()
-                        && citation.end() == span.end()
-                })
-        }) {
-            continue;
-        }
-        let candidate = (id, member.episode);
-        if found.is_some_and(|prior| prior != candidate) {
-            return Ok(None);
-        }
-        found = Some(candidate);
-    }
-    Ok(found)
-}
-
 /// One independently visible contribution to a projected value.
 #[derive(Clone, Debug)]
 pub struct EventPosting {
@@ -825,6 +1108,35 @@ pub struct EventPosting {
 }
 
 impl EventPosting {
+    /// Publish a checked Event projection and its assertion identity in the owner transaction.
+    pub fn publish_assertion(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        event: &EventRecord,
+        row: AssertionRowRef<'_>,
+    ) -> StorageResult<()> {
+        let assertion = row.assertion();
+        if assertion.fact_type() != FactType::Event
+            || event.witnesses().any(|(witness, _)| {
+                witness.memory_id() != row.id().memory_id()
+                    || !assertion
+                        .evidence()
+                        .iter()
+                        .any(|span| span.start() == witness.start() && span.end() == witness.end())
+            })
+        {
+            return Err(crate::SpaceDerivationInvalid::Event.into());
+        }
+        let time = EventMemberTime::Assertion {
+            packed: EventPostingTime::new(row.id(), *assertion.time().event_time())?,
+            qualifications: EventQualifications {
+                polarity: assertion.polarity(),
+                modality: assertion.modality(),
+            },
+        };
+        publish_member(txn, scope, event, time)
+    }
+
     fn load(
         members: &impl ReadableTable<MemberKey, &'static [u8]>,
         projection: EventProjection,
@@ -832,6 +1144,12 @@ impl EventPosting {
     ) -> StorageResult<Self> {
         let row = members.get(key)?.ok_or_else(corruption)?;
         let member = EventMember::decode(row.value())?;
+        if let EventMemberTime::Assertion { packed, .. } = member.time {
+            let assertion = packed.assertion_id(EventWitness::from_key(key.0).memory())?;
+            if assertion.generation().get() != key.3 || assertion.ordinal() != key.4 {
+                return Err(corruption());
+            }
+        }
         let distinct = projection.distinct(key, &member)?;
         Ok(Self {
             key,
@@ -854,11 +1172,14 @@ impl EventPosting {
             return Ok(false);
         };
         let member = EventMember::decode(row.value())?;
+        if self.assertion_time().is_some() && member.time != self.member.time {
+            return Ok(false);
+        }
         if let Some(source) = time {
             if member.time != self.member.time
                 || member
                     .time
-                    .resolved()?
+                    .authored_time()?
                     .is_none_or(|(_, _, current)| current != source)
             {
                 return Ok(false);
@@ -888,37 +1209,55 @@ impl EventPosting {
     }
 
     pub const fn predicate(&self) -> PredicateId {
-        self.member.predicate
+        self.member.body.predicate
     }
 
     pub const fn episode(&self) -> Option<EpisodeId> {
-        self.member.episode
+        self.member.body.episode
     }
 
     pub fn participants(&self) -> &[(EntityId, EventRole)] {
-        &self.member.participants
+        &self.member.body.participants
     }
 
     pub const fn object(&self) -> &StatementObject {
-        &self.member.object
+        &self.member.body.object
     }
 
     pub const fn said_at_unix_nanos(&self) -> Option<u64> {
-        self.member.said_at
+        self.member.body.said_at
     }
 
     pub const fn recorded_at_unix_nanos(&self) -> u64 {
-        self.member.recorded_at
+        self.member.body.recorded_at
+    }
+
+    pub const fn assertion_time(&self) -> Option<EventPostingTime> {
+        match self.member.time {
+            EventMemberTime::Authored(_) => None,
+            EventMemberTime::Assertion { packed, .. } => Some(packed),
+        }
+    }
+
+    pub const fn qualifications(&self) -> Option<(Polarity, Modality)> {
+        match self.member.time {
+            EventMemberTime::Authored(_) => None,
+            EventMemberTime::Assertion { qualifications, .. } => {
+                Some((qualifications.polarity, qualifications.modality))
+            }
+        }
     }
 
     pub fn resolved_time(&self) -> StorageResult<Option<ResolvedTime>> {
-        self.member.time.resolved()
+        self.member.time.authored_time()
     }
 
     pub const fn unresolved_reason(&self) -> Option<UnresolvedEventTimeReason> {
         match self.member.time {
-            StoredTime::Unresolved(reason) | StoredTime::Suspended { reason, .. } => Some(reason),
-            StoredTime::Resolved(_) => None,
+            EventMemberTime::Authored(
+                StoredTime::Unresolved(reason) | StoredTime::Suspended { reason, .. },
+            ) => Some(reason),
+            _ => None,
         }
     }
 }
@@ -1006,8 +1345,10 @@ pub fn event_postings(
         last = Some(key);
         if let Some(window) = window {
             if !posting
-                .resolved_time()?
-                .is_some_and(|(interval, _, _)| interval.overlaps(&window))
+                .member
+                .time
+                .indexed_interval()?
+                .is_some_and(|interval| interval.overlaps(&window))
             {
                 continue;
             }
@@ -1085,8 +1426,10 @@ pub fn event_time_postings(
         page.resume = Some(EventTimePostingCursor { start, member });
         let posting = EventPosting::load(&members, projection, member)?;
         if posting
-            .resolved_time()?
-            .is_some_and(|(interval, _, _)| interval.overlaps(&window))
+            .member
+            .time
+            .indexed_interval()?
+            .is_some_and(|interval| interval.overlaps(&window))
         {
             page.postings.push(posting);
         }

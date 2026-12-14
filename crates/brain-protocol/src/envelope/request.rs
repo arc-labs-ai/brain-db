@@ -414,6 +414,7 @@ impl RequestBody {
     /// Decode `bytes` as the request body for the given server-bound
     /// `opcode`. Returns [`ProtocolError::UnknownOpcode`] for opcodes that
     /// don't carry a request body (responses, error frames).
+    /// Both ENCODE forms decode source context through its checked domain types.
     pub fn decode(opcode: Opcode, bytes: &[u8]) -> Result<Self, ProtocolError> {
         Ok(match opcode {
             Opcode::Hello => Self::Hello(from_cbor_bytes(bytes)?),
@@ -535,11 +536,10 @@ impl RequestBody {
 /// use brain_protocol::{act_as_of, RequestBody, EncodeRequest, ActAs, WaitMode};
 ///
 /// let no_override = RequestBody::Encode(EncodeRequest {
-///     speaker: None,
 ///     text: "hi".into(),
 ///     session_id: 0,
 ///     txn_id: None,
-///     occurred_at_unix_nanos: None,
+///     source_context: None,
 ///     act_as: None,
 ///     wait: WaitMode::Ack,
 ///     allow_duplicates: false,
@@ -547,11 +547,10 @@ impl RequestBody {
 /// assert!(act_as_of(&no_override).is_none());
 ///
 /// let with_override = RequestBody::Encode(EncodeRequest {
-///     speaker: None,
 ///     text: "hi".into(),
 ///     session_id: 0,
 ///     txn_id: None,
-///     occurred_at_unix_nanos: None,
+///     source_context: None,
 ///     act_as: Some(ActAs {
 ///         namespace: "acme".into(),
 ///         space: "acme:u1".into(),
@@ -698,6 +697,9 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
 
 #[cfg(test)]
 mod tests {
+    use brain_core::nodes::source_context::{Locale, SourceContext};
+    use brain_core::time::{CivilDateTime, SourceTime, TimePrecision};
+
     use super::*;
 
     /// Round-trip a `RequestBody` through encode → decode and assert
@@ -722,14 +724,28 @@ mod tests {
         ((7u128) << 72) | ((42u128) << 56) | 0x12_3456_u128
     }
 
+    fn sample_source_context() -> SourceContext {
+        SourceContext::new(
+            Some(SourceTime::Civil {
+                dt: CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                precision: TimePrecision::Minute,
+            }),
+            Some(Locale::new("en-AU".into()).unwrap()),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn encode_round_trips() {
         round_trip(RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: "hello brain".into(),
             session_id: 1_u64,
             txn_id: Some(sample_uuid(3)),
-            occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
+            source_context: Some(sample_source_context()),
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -739,11 +755,10 @@ mod tests {
     #[test]
     fn encode_round_trips_with_act_as() {
         round_trip(RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: "hello brain".into(),
             session_id: 1_u64,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: Some(ActAs {
                 namespace: "acme".into(),
                 space: "acme:space".into(),
@@ -762,6 +777,7 @@ mod tests {
         // handler and is exercised elsewhere.
         round_trip(RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
             text: "hello brain".into(),
+            source_context: Some(sample_source_context()),
             vector: vec![1.0, 0.0, 0.0, 0.0],
             model_fingerprint: [0xAB; 16],
             session_id: 1_u64,
@@ -1156,11 +1172,10 @@ mod tests {
         };
 
         let encode = RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: "x".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: Some(selector.clone()),
             wait: WaitMode::Ack,
             allow_duplicates: false,
@@ -1539,6 +1554,7 @@ mod tests {
             }),
             RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
                 text: "t".into(),
+                source_context: None,
                 vector: vec![0.0; 4],
                 model_fingerprint: [0u8; 16],
                 session_id: 0,
@@ -1571,11 +1587,10 @@ mod tests {
     fn act_as_of_returns_none_when_absent_or_unsupported() {
         // Supported op, but no override set.
         let encode = RequestBody::Encode(EncodeRequest {
-            speaker: None,
             text: "x".into(),
             session_id: 0,
             txn_id: None,
-            occurred_at_unix_nanos: None,
+            source_context: None,
             act_as: None,
             wait: WaitMode::Ack,
             allow_duplicates: false,

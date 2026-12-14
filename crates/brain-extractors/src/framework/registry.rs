@@ -1,14 +1,8 @@
 //! In-memory extractor registry.
 //!
-//! One per shard. Built from the `EXTRACTORS_TABLE` rows on shard
-//! open and refreshed whenever `SCHEMA_UPLOAD` lands. Reads only —
-//! write access is the shard executor's responsibility. Extraction is
-//! always-on: every registered extractor runs. There is no per-tier
-//! enable/disable gate.
-//!
-//! The registry holds only what was registered into it. A rebuild from
-//! `EXTRACTORS_TABLE` rows alone drops the native temporal-expressions
-//! extractor, which carries no row; the caller re-registers it.
+//! The shard registers configured extractors on open and refreshes the registry
+//! on schema upload. Canonical assertion detection uses the active schema's
+//! typed label groups.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,10 +33,7 @@ impl ExtractorRegistry {
         self.by_id.get(&id)
     }
 
-    /// Iterate every registered extractor. Order is unspecified; the
-    /// dispatcher applies its own ordering rules (e.g. dependency
-    /// topology). Extraction is always-on, so every registered extractor
-    /// is enabled — there is no per-tier gate to filter on.
+    /// Iterate every registered extractor in unspecified order.
     pub fn iter_enabled(&self) -> impl Iterator<Item = &Arc<dyn Extractor>> {
         self.by_id.values()
     }

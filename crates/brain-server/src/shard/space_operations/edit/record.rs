@@ -1,7 +1,7 @@
 //! The body of a `SpaceEdit` record: everything the edit reads that the
 //! generation does not hold, so the owner and replay commit the same rows.
 //!
-//! Layout, schema 2:
+//! Layout:
 //! `schema u8 | digest (32) | writer | subject | op u8 | op body`, where the
 //! writer is `tier u8 | key id u64 | source group u64 | acts_as | asserted_by`
 //! and each optional 16-byte id is a presence byte followed by the id.
@@ -25,8 +25,10 @@
 //! count u8 | count × memory (16, big-endian) | valid from | valid to |
 //! extractor u32 | session u64 | schema version u32`. A relation replacement
 //! is `id (16) | confidence f32 | count u8 | count × memory (16, big-endian) |
-//! valid from | valid to | extractor u32 | session u64`. Bytes are a u32
-//! length and the bytes. Integers are little-endian.
+//! valid from | valid to | extractor u32 | session u64`. The old relation id
+//! identifies the row whose ordered endpoints, polarity and modality the
+//! owner carries into the replacement. Bytes are a u32 length and the bytes.
+//! Integers are little-endian.
 //!
 //! Spellings are a subject's data: they are sealed under the edit subject's
 //! data key, or under the space payload key when the edit names no subject,

@@ -29,7 +29,7 @@ pub fn apply_upsert_memory(
     let Phase::UpsertMemory {
         id,
         text,
-        speaker,
+        source_context,
         vector,
         kind,
         salience,
@@ -37,7 +37,6 @@ pub fn apply_upsert_memory(
         subject,
         tier,
         created_at_unix_nanos,
-        occurred_at_unix_nanos,
         arena_slot,
         embedding_model_fp,
         content_hash,
@@ -47,6 +46,7 @@ pub fn apply_upsert_memory(
         return Err(ApplyError::PhaseMisShape("expected UpsertMemory"));
     };
 
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
     let mut row = MemoryMetadata::new_active(
         *id,
         write.namespace,
@@ -62,14 +62,13 @@ pub fn apply_upsert_memory(
         text.len() as u32,
         *created_at_unix_nanos,
     )
-    .with_occurred_at(*occurred_at_unix_nanos)
-    .with_sealed_speaker(
-        brain_metadata::recovery::memory::seal_encode_speaker(
+    .with_sealed_source_context(
+        brain_metadata::recovery::memory::seal_encode_source_context(
             Some(subject_keys),
-            brain_metadata::RowScope::new(write.namespace, write.space_id),
+            scope,
             *id,
             *subject,
-            speaker.as_deref(),
+            source_context.as_ref(),
         )
         .map_err(|error| ApplyError::Metadata(error.to_string()))?,
     );
@@ -101,10 +100,8 @@ pub fn apply_upsert_memory(
     // the timeline key is namespace-prefixed and must match the row.
     let namespace_id = row.namespace_id;
 
-    // The row the text and the artifact bundle seal against. Taken before the
-    // row is moved into the table, because the subject it names is what picks
-    // the key.
-    let row_for_keying = row.clone();
+    let keying = MemoryKeying::of_row(scope, &row)
+        .map_err(|e| ApplyError::Metadata(format!("memory payload keying: {e}")))?;
 
     // Memory row.
     let memory_is_new = {
@@ -158,11 +155,6 @@ pub fn apply_upsert_memory(
     // landing in the clear: §9a refuses an erasure it cannot honour, and the
     // write side of that rule is the same.
     {
-        let keying = MemoryKeying::of_row(
-            brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes(write.space_id)),
-            &row_for_keying,
-        )
-        .map_err(|e| ApplyError::Metadata(format!("memory text keying: {e}")))?;
         memory_payload::put_text_keyed(wtxn, Some(subject_keys), &keying, *id, text.as_bytes())
             .map_err(|e| ApplyError::Metadata(format!("TEXTS insert: {e}")))?;
     }
@@ -196,16 +188,13 @@ pub fn apply_upsert_memory(
             kind_byte,
             salience.raw(),
             *created_at_unix_nanos,
-            occurred_at_unix_nanos.unwrap_or(0),
+            source_context
+                .as_ref()
+                .and_then(|source| source.said_at().copied()),
             vector.len() as u32,
             text.len() as u32,
         );
         let keyword_fields = crate::memory_artifact::analyze_memory_keywords(text);
-        let keying = MemoryKeying::of_row(
-            brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes(write.space_id)),
-            &row_for_keying,
-        )
-        .map_err(|e| ApplyError::Metadata(format!("artifact keying: {e}")))?;
         crate::memory_artifact::put_sync_artifact(
             wtxn,
             Some(subject_keys),
@@ -226,7 +215,7 @@ pub fn apply_upsert_memory(
         use brain_metadata::tables::fingerprint::{
             fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE,
         };
-        let key = fingerprint_key(write.space_id, row_for_keying.subject(), &digest);
+        let key = fingerprint_key(write.space_id, keying.subject(), &digest);
         let entry = FingerprintEntry::new(*id, *created_at_unix_nanos);
         let mut fp_t = wtxn
             .open_table(FINGERPRINTS_TABLE)
@@ -574,7 +563,7 @@ mod tests {
 
     fn fixture_phase(id: MemoryId) -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id,
             text: "hello world".into(),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -582,7 +571,6 @@ mod tests {
             salience: brain_core::Salience::default(),
             session_id: SessionId(7),
             created_at_unix_nanos: 1_700_000_000_000,
-            occurred_at_unix_nanos: None,
             arena_slot: 42,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,
@@ -1228,7 +1216,7 @@ mod tests {
             for id in [soft_id, hard_id] {
                 let mut p = fixture_phase(id);
                 if let Phase::UpsertMemory {
-                    speaker: None,
+                    source_context: None,
                     id: pid,
                     vector,
                     ..
@@ -1589,7 +1577,7 @@ mod tests {
 
     fn stats_upsert(slot: u64, kind: MemoryKind, session: u64, day: u64) -> Phase {
         Phase::UpsertMemory {
-            speaker: None,
+            source_context: None,
             id: stats_id(slot),
             text: format!("stats memory {slot}"),
             vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -1597,7 +1585,6 @@ mod tests {
             salience: brain_core::Salience::default(),
             session_id: SessionId(session),
             created_at_unix_nanos: day * STATS_DAY + slot,
-            occurred_at_unix_nanos: None,
             arena_slot: slot,
             embedding_model_fp: [0xAA; 16],
             content_hash: None,

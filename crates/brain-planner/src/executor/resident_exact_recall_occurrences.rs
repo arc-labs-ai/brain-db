@@ -1,4 +1,5 @@
 use brain_core::nodes::EventId;
+use brain_core::time::{EventTime, TimePoint};
 use brain_metadata::{
     event_postings, EventLookup, EventPosting, EventPostingStart, EventProjection,
 };
@@ -10,6 +11,7 @@ use brain_protocol::ops::memory::{
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::RecallSlots;
 use crate::recall_limits::GRAPH_DEPTH;
+use crate::retrieval::filters::time_interval_matches;
 
 use super::gate::{
     match_evidence_path, record_vote, EvidenceView, LiveEvidencePath, MatchedOperands,
@@ -17,6 +19,7 @@ use super::gate::{
 };
 use super::statements::{record_relevance_mode, CueTerms, PassageVote};
 use super::*;
+use crate::executor::stance::default_graph_vote;
 
 const RECORD_SEEDS: usize = 4;
 const JOIN_SEEDS: usize = 4;
@@ -43,11 +46,36 @@ pub enum OccurrenceStop {
 struct OccurrenceVote {
     passage: PassageVote,
     score: f64,
+    promotion: Option<AssertionPromotion>,
+}
+
+#[derive(Clone, Copy)]
+pub struct AssertionPromotion {
+    time: EventPostingTime,
+    fact: StatementId,
+}
+
+impl AssertionPromotion {
+    fn from_posting(posting: &EventPosting) -> Option<Self> {
+        Some(Self {
+            time: posting.assertion_time()?,
+            fact: posting.fact_id(),
+        })
+    }
+
+    pub fn time(&self) -> EventPostingTime {
+        self.time
+    }
+
+    pub fn fact(&self) -> StatementId {
+        self.fact
+    }
 }
 
 #[derive(Default)]
 pub struct OccurrenceWalk {
     votes: HashMap<MemoryId, OccurrenceVote>,
+    lexical_promotions: HashMap<MemoryId, AssertionPromotion>,
     trace: OccurrenceRecallTrace,
     first_stop: Option<OccurrenceStop>,
     entry_limit: usize,
@@ -72,13 +100,16 @@ impl OccurrenceWalk {
         ranks: &mut Vec<FusedItem>,
         candidate_limit: usize,
         mut trace: Option<&mut RecallTraceSink>,
-    ) -> OccurrenceRecallTrace {
+    ) -> (OccurrenceRecallTrace, HashMap<MemoryId, AssertionPromotion>) {
         if !self.votes.is_empty() {
             for item in ranks.iter_mut() {
                 if let RankedItemId::Memory(id) = item.id {
                     if let Some(vote) = self.votes.remove(&id) {
                         item.fused_score += vote.score;
                         vote.passage.record(trace.as_deref_mut(), LANE);
+                        if let Some(promotion) = vote.promotion {
+                            self.lexical_promotions.insert(id, promotion);
+                        }
                     }
                 }
             }
@@ -112,6 +143,9 @@ impl OccurrenceWalk {
                     rerank_score: None,
                 });
                 vote.passage.record(trace.as_deref_mut(), LANE);
+                if let Some(promotion) = vote.promotion {
+                    self.lexical_promotions.insert(id, promotion);
+                }
             }
             sort_by_fused_score(ranks);
         }
@@ -142,7 +176,7 @@ impl OccurrenceWalk {
                 first_stop,
             }));
         }
-        self.trace
+        (self.trace, self.lexical_promotions)
     }
 }
 
@@ -271,6 +305,23 @@ impl Walker<'_, '_, '_> {
         if source.created_at_unix_nanos > self.at || weigher.weigh(&source, false)?.is_none() {
             return Ok(Err(VoteRefusal::OutsideTime));
         }
+        if let Some(from) = self
+            .slots
+            .time()
+            .resolved()
+            .and_then(|time| time.event_from_unix_nanos)
+        {
+            let Some(packed) = posting.assertion_time() else {
+                return Ok(Err(VoteRefusal::OutsideTime));
+            };
+            if !matches!(
+                packed.event_time().map_err(storage)?,
+                Some(EventTime::Resolved { interval, .. })
+                    if time_interval_matches(interval, Some(TimePoint::Instant(i128::from(from))), None)
+            ) {
+                return Ok(Err(VoteRefusal::OutsideTime));
+            }
+        }
         if !self.charge(1) {
             return Ok(Err(VoteRefusal::WorkLimit));
         }
@@ -289,11 +340,6 @@ impl Walker<'_, '_, '_> {
             Ok(text) => text,
             Err(reason) => return Ok(Err(reason)),
         };
-        let event_from = self
-            .slots
-            .time()
-            .resolved()
-            .and_then(|time| time.event_from_unix_nanos);
         let mut citation_visits = 0;
         let remaining = self.walk.entry_limit - self.walk.trace.visited;
         let path = self.view.event_path(
@@ -303,7 +349,7 @@ impl Walker<'_, '_, '_> {
             &text,
             None,
             self.at,
-            event_from,
+            None,
             || {
                 if citation_visits == remaining {
                     return false;
@@ -348,11 +394,16 @@ impl Walker<'_, '_, '_> {
         passage: PassageVote,
         row: &MemoryMetadata,
         score: f64,
+        promotion: Option<AssertionPromotion>,
     ) -> RecallResult<bool> {
         let id = row.memory_id();
         if let Some(prior) = self.walk.votes.get_mut(&id) {
             if score > prior.score {
-                *prior = OccurrenceVote { passage, score };
+                *prior = OccurrenceVote {
+                    passage,
+                    score,
+                    promotion,
+                };
             }
             return Ok(true);
         }
@@ -386,9 +437,14 @@ impl Walker<'_, '_, '_> {
             return Ok(false);
         }
         self.bytes += bytes;
-        self.walk
-            .votes
-            .insert(id, OccurrenceVote { passage, score });
+        self.walk.votes.insert(
+            id,
+            OccurrenceVote {
+                passage,
+                score,
+                promotion,
+            },
+        );
         Ok(true)
     }
 
@@ -451,7 +507,25 @@ impl Walker<'_, '_, '_> {
                 return Ok(false);
             }
             entries += 1;
-            let key = (posting.event_id(), posting.fact_id(), posting.witness());
+            if !default_graph_vote(posting.qualifications()) {
+                record_vote(
+                    walk.diagnostics.as_deref_mut(),
+                    LANE,
+                    Err(VoteRefusal::NotLive),
+                );
+                return Ok(true);
+            }
+            let promotion = AssertionPromotion::from_posting(&posting);
+            let assertion = promotion
+                .map(|promotion| promotion.time.assertion_id(posting.witness().memory()))
+                .transpose()
+                .map_err(storage)?;
+            let key = (
+                posting.event_id(),
+                posting.fact_id(),
+                posting.witness(),
+                assertion,
+            );
             let outcome = match seed.check(&posting) {
                 Err(reason) => Err(reason),
                 Ok(()) if !seen.insert(key) => Err(VoteRefusal::Duplicate),
@@ -461,7 +535,7 @@ impl Walker<'_, '_, '_> {
                 .and_then(|(admission, row)| admission.into_vote(seed).map(|vote| (vote, row)))
             {
                 Ok((passage, row)) => {
-                    if !walk.stage(passage, &row, score)? {
+                    if !walk.stage(passage, &row, score, promotion)? {
                         record_vote(
                             walk.diagnostics.as_deref_mut(),
                             LANE,
@@ -477,7 +551,8 @@ impl Walker<'_, '_, '_> {
 
     fn seed_events<K, F>(
         &mut self,
-        memory: MemoryId,
+        item: &FusedItem,
+        expand: bool,
         keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
     ) -> RecallResult<Vec<EventId>>
@@ -485,20 +560,35 @@ impl Walker<'_, '_, '_> {
         K: SubjectDataKeys,
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     {
+        let memory = memory_id_for_hydration(item.id)?;
+        let select_posting = lexical::selects_assertion_posting(item, self.slots);
         let mut events = Vec::new();
         self.scan(EventLookup::Source(memory), |walk, posting| {
-            if walk.walk.trace.seeds == RECORD_SEEDS {
+            if expand && walk.walk.trace.seeds == RECORD_SEEDS {
                 walk.walk.stop(OccurrenceRecallCap::RecordSeeds);
                 return Ok(false);
             }
             walk.walk.trace.seeds += 1;
             match walk.check_posting(&posting, keys, weigher)? {
-                Ok(_) if !events.contains(&posting.event_id()) => events.push(posting.event_id()),
-                Ok(_) => record_vote(
-                    walk.diagnostics.as_deref_mut(),
-                    LANE,
-                    Err(VoteRefusal::Duplicate),
-                ),
+                Ok(_) => {
+                    if select_posting {
+                        if let Some(promotion) = AssertionPromotion::from_posting(&posting) {
+                            walk.walk
+                                .lexical_promotions
+                                .entry(memory)
+                                .or_insert(promotion);
+                            if !expand {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if expand
+                        && default_graph_vote(posting.qualifications())
+                        && !events.contains(&posting.event_id())
+                    {
+                        events.push(posting.event_id());
+                    }
+                }
                 Err(reason) => record_vote(walk.diagnostics.as_deref_mut(), LANE, Err(reason)),
             }
             Ok(walk.walk.first_stop.is_none())
@@ -549,16 +639,27 @@ where
     F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 {
     let mut walk = OccurrenceWalk::default();
-    let Some(graph_budget) = input.graph_budget.filter(|_| GRAPH_DEPTH != 0) else {
+    let graph_budget = input.graph_budget.filter(|_| GRAPH_DEPTH != 0);
+    let event_constrained = input
+        .slots
+        .time()
+        .resolved()
+        .is_some_and(|time| time.event_from_unix_nanos.is_some());
+    if graph_budget.is_none() && !event_constrained {
         walk.first_stop = Some(OccurrenceStop::GraphDisabled);
         return Ok(walk);
-    };
+    }
     if input.slots.filter() == RowPredicateSummary::Contradictory {
         walk.first_stop = Some(OccurrenceStop::FilteredOut);
         return Ok(walk);
     }
-    let limits = GraphWalkLimits::new(graph_budget, input.inputs.limits);
-    walk.entry_limit = limits.edge_entries.min(VISITS);
+    let limits = graph_budget.map(|budget| GraphWalkLimits::new(budget, input.inputs.limits));
+    let entry_limit = limits
+        .as_ref()
+        .map_or(input.inputs.limits.graph_edge_entries, |limits| {
+            limits.edge_entries
+        });
+    walk.entry_limit = entry_limit.min(VISITS);
     let mode = if input.slots.has_structured_match() {
         WalkMode::Structured
     } else {
@@ -569,8 +670,8 @@ where
         }
         WalkMode::RelevanceOnly(terms)
     };
-    let fanout = limits.fanout.min(PEERS);
-    if fanout == 0 || walk.entry_limit < 2 {
+    let fanout = limits.as_ref().map_or(0, |limits| limits.fanout.min(PEERS));
+    if (graph_budget.is_some() && fanout == 0) || walk.entry_limit < 2 {
         walk.stop(if fanout == 0 {
             OccurrenceRecallCap::Peers
         } else {
@@ -601,11 +702,22 @@ where
         deadline: input.deadline,
         at,
         fanout,
-        candidate_limit: (graph_budget.candidates() as usize).min(OCCURRENCE_CANDIDATES),
+        candidate_limit: graph_budget.map_or(0, |budget| {
+            (budget.candidates() as usize).min(OCCURRENCE_CANDIDATES)
+        }),
         walk,
         bytes: 0,
         diagnostics: trace,
     };
+    if graph_budget.is_none() {
+        for item in seeds {
+            if !walker.ready()? {
+                break;
+            }
+            walker.seed_events(item, false, keys, weigher)?;
+        }
+        return Ok(walker.walk);
+    }
     let max_seeds = GRAPH_SEEDS.min(JOIN_SEEDS);
     let memory_seeds = seeds.len().min(max_seeds.saturating_sub(1));
     let score = seeds.first().map_or_else(
@@ -642,7 +754,7 @@ where
             break;
         }
         let memory = memory_id_for_hydration(item.id)?;
-        for event in walker.seed_events(memory, keys, weigher)? {
+        for event in walker.seed_events(item, true, keys, weigher)? {
             walker.follow(
                 WalkSeed::Memory {
                     source: memory,

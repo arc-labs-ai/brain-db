@@ -6,8 +6,8 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 
 | Table name | Key | Value | Purpose |
 |---|---|---|---|
-| `memories` | `MemoryId` (16 B, BE) | `MemoryMetadata` | Per-memory metadata |
-| `texts` | `MemoryId` | `Vec<u8>` | Memory text content (UTF-8) |
+| `memories` | `MemoryId` (16 B, BE) | `MemoryMetadata` | Per-memory metadata and optional source context (§9b) |
+| `texts` | `MemoryId` | `Vec<u8>` | Utterance content (UTF-8) |
 | `memory_vectors` | `MemoryId` | vector bytes | The memory's embedding — its one durable home |
 | `memory_artifacts` | `MemoryId` | `&str` (JSON) | Durable per-memory write-artifact bundle for `MEMORY_INSPECT` (§9a) |
 | `edges` | `(from, kind, to, disambiguator)` (§3) | `EdgeData` | Forward edges — every edge in Brain, not just memory→memory |
@@ -239,9 +239,9 @@ it runs under reserved a fresh MemoryId and so has no bundle to preserve:
   `keyword_fields` (the exact terms the shared `memory_text` analyzer
   produces), plus the embedding into `memory_vectors`. Committed atomically
   with the memory row — no extra transaction on the ack path.
-- **Async**, off the ack path: the extractor worker merges `graph` after its
-  typed-graph commit (read back through the same enrichment resolver RECALL
-  uses); the edge workers merge their edges into it.
+- **Async**, off the ack path: the owner publishes the assertion generation's
+  graph projection with the set. The edge workers merge their memory edges
+  into the artifact separately.
 
 So `MEMORY_INSPECT` returns `found = true` with the sync fields immediately,
 and the graph fills in as the workers settle.
@@ -252,6 +252,17 @@ text on hard FORGET, and alongside the memory row on slot reclamation
 (soft-forget after grace). `record.lsn` is `0` in the durable bundle (the WAL position isn't
 assigned until the ENCODE `submit` append); the live ENCODE trace's `persist`
 stage carries the real LSN.
+
+### 9b. Exact-space source metadata
+
+The memory row carries optional sealed `SourceContext` separately from the
+utterance. The context preserves structured said-at with its known precision
+and zone, typed speaker and listener, document, attachments and locale.
+It is opened under the same exact-space and subject authorization as the
+source record. The utterance alone supplies embedding and keyword input and
+the checked UTF-8 byte spans stored on assertions. The memory's recorded-at
+clock is independent of said-at, and absent said-at remains absent in the row
+and its read projections. Event time and validity belong to assertion rows.
 
 ## 10. Session and space lookup
 
@@ -315,11 +326,11 @@ Each primary table stays id-keyed with the owner scope on the row value; each se
 | `statements_by_evidence` | (namespace_id, space_id, MemoryId, StatementId) | () | Reverse: statements from memory |
 | `statement_chain` | (namespace_id, space_id, chain_root, version) | StatementId | Supersession chain traversal |
 | `evidence_overflow` | EvidenceOverflowId | Vec<MemoryId> (rkyv) | Long evidence lists |
-| `relation_metadata` | RelationId | Relation sidecar (rkyv) | Primary relation table (scope on value) |
+| `relation_metadata` | RelationId | Qualified relation sidecar (rkyv) | Primary relation table (scope on value) |
 | `relation_by_evidence` | (namespace_id, space_id, MemoryId, RelationId) | () | Reverse: relations from memory |
-| `predicates` | PredicateId | Predicate definition | Interned predicates |
+| `predicates` | PredicateId | Predicate definition | Predicate registry. Extraction resolves only active declarations |
 | `entity_types` | EntityTypeId | EntityType definition | Interned entity types |
-| `relation_types` | RelationTypeId | RelationType definition | Interned relation types |
+| `relation_types` | RelationTypeId | RelationType definition | Relation-type registry. Extraction uses only active declarations |
 | `extractors` | ExtractorId | ExtractorDefinition | Active extractors |
 | `schema_versions` | (namespace_id, space_id, version) | SchemaDocument | Schema history, per scope |
 | `extractor_audit` | AuditId | ExtractionAudit | Per-extraction audit |
@@ -940,9 +951,18 @@ sixteen bytes, because an endpoint is a `NodeRef`, not necessarily an entity;
 `relation_type_id`; the supersession chain (`chain_root_bytes`, `version`,
 `supersedes_bytes`, `superseded_by_bytes`); `confidence`, `extractor_id` and
 `extracted_at_unix_nanos`; the validity window (`valid_from_unix_nanos`,
-`valid_to_unix_nanos`); `evidence_inline`; `tombstoned` with
+`valid_to_unix_nanos`); `polarity`, `modality`, `evidence_inline`; `tombstoned` with
 `tombstoned_at_unix_nanos`; the derived `is_current` and `is_symmetric` bytes;
-a `properties_blob`; and a `flags` word for schema-evolution markers.
+a `properties_blob`; and a `flags` word for relation status.
+
+An extracted relationship takes its predicate, endpoint types and direction
+from the assertion's active schema and ordered roles. Only a resolved
+canonical binding with the required endpoints produces a relation projection.
+The sidecar and its forward, reverse and evidence rows carry that relation's
+identity. Generation-scoped projection links identify the supporting source
+assertion. Relation reads and relation-bearing graph views preserve polarity
+and modality. Default traversal and recall graph votes require affirmed
+actual or habitual relations.
 
 Carrying `from`, `to` and `relation_type_id` on the sidecar is what lets
 `relation_get(id)` reconstruct a whole `Relation` without a back-scan over the
@@ -1032,6 +1052,10 @@ Because currency lives on the sidecar rather than in the edge key, supersede and
 tombstone are **sidecar rewrites** — they do not delete and re-insert index
 rows.
 
+For assertion-owned relations, the owner withdraws or replaces the source's
+projection contributions with the canonical set (§21). Separately authored
+relation writes follow their own mutation path.
+
 ### 20.8 Sharding
 
 Relations are sharded by the source endpoint's entity. A relation whose two
@@ -1043,13 +1067,42 @@ path.
 
 *Continue to [`03_substrate_tables.md`](03_substrate_tables.md) for memory metadata, edge, session, idempotency, and text storage details.*
 
-### Occurrence metadata
+## 21. Exact-space assertion, receipt and projection rows
 
-The generation holds sealed occurrence assertions keyed by source turn and
-local ID. A separate header records the assertion's evidence range, role
-bindings and temporal bounds for citation validation. Forward and incoming
-link indexes record same-occurrence and revision edges. Revisions are ordered
-by validity start.
+The records database for one exact-space placement generation materializes
+`__space_assertion_sets`. Its key is the source `MemoryId` (16 bytes, big
+endian). The value carries the publication LSN and a sealed
+`AssertionSetRows` fragment shared with the WAL and checkpoint. The fragment
+header fixes the `DerivationKey` (memory ID and checked derivation generation),
+source revision and schema generation ID. An assertion's ordinal belongs
+to that derivation generation. Each decoded row carries the stored schema
+generation ID and is checked for set membership.
+
+Canonical rows hold fact type, evidence spans, reporter, a canonical predicate
+ID or cited unresolved predicate, typed slots, polarity, modality, event time
+and optional validity. The seal binds the stored set to its exact-space
+identity, source and publication. The owner checks subject access and validates
+citations against the live utterance on read. The receipt shares the same
+header and contains bounded detect findings, compose outcomes and admit
+dispositions, including typed drops and slot downgrades. A successfully
+settled zero-row set retains its header and receipt. Traced inspection reads
+the set and receipt together and reports totals and truncation.
+
+The owner transaction replaces the active set and its statement, event,
+occurrence, qualified relation, posting and document contributions together.
+Forward links identify projections by source assertion; reverse links identify
+the source contributions to withdraw on replacement, FORGET or supersession.
+The metadata transaction records settlement with publication. A soft FORGET
+can retain a sealed set and publication LSN in `__space_assertion_forget_undo`
+under the namespace, space and memory key until grace expiry. A permitted
+restore applies the retained rows under the same scope and lifecycle checks.
+The records layout is initialized on fresh volumes.
+
+### Occurrence projections
+
+Occurrence projections retain citation ranges, role bindings and temporal
+bounds for source validation. Forward and incoming link indexes record
+same-occurrence and revision edges. Revisions are ordered by validity start.
 
 The role index orders distinct canonical occurrences by entity, role,
 predicate, validity start and occurrence ID inside a generation. Membership
@@ -1060,9 +1113,44 @@ The distinct index uses the holder entity, its role, the predicate and an
 optional object type as its dimension within a generation. Object types come
 from the extracted type set of the other bound entities. Occurrence members
 use canonical occurrence IDs. State members use the canonical IDs of the
-related entities. Each member retains its supporting assertion versions.
+related entities. Each member retains its supporting generation-scoped
+assertion identities.
 A cited revision withdraws the superseded assertion's contribution. Removing
 the last such revision restores the contribution if its source survives.
 The stored counter and the member page are read from the same generation
 snapshot. A distinct page is complete only when it contains the entire
 dimension. Bounded posting and peer reads mark a consumed budget as incomplete.
+
+### Event posting time
+
+The posting codec carries a fixed 56-byte `EventPostingTime` alongside the
+existing posting identity. The existing posting key supplies the memory ID.
+The time payload has no alignment padding.
+
+| Byte offset | Bytes | Field |
+|---|---|---|
+| 0 | 8 | Derivation generation, u64 LE |
+| 8 | 4 | Assertion ordinal, u32 LE |
+| 12 | 24 | Start and end bounds, 12 bytes each |
+| 36 | 8 | Quote span, two u32 LE byte offsets |
+| 44 | 8 | Anchor ordinals, two u32 LE |
+| 52 | 1 | Precision |
+| 53 | 1 | Flags for resolved, civil basis, approximate, start present and end present |
+| 54 | 1 | Anchor kind |
+| 55 | 1 | Reserved, zero |
+
+A civil bound packs an i32 year and a 64-bit remainder containing month,
+day, hour, minute, second and nanoseconds in 4/5/5/6/6/30 bits with zero high
+bits. An instant bound packs signed i64 seconds and a u32 nanosecond remainder.
+The codec validates ranges, interval, precision, anchor consistency and
+reserved bits. Open bounds have no value and an untimed posting retains its
+assertion identity with an empty time portion. An unrepresentable absolute
+time gets a typed `Unsupported` result before publication. Inspect preserves
+the canonical unknown or observed-at time. An ordering-only bound cannot
+satisfy an event filter that requires a known interval.
+
+The winning event posting supplies its assertion identity and compact time
+through fusion to the hit or exchange member. The mapper uses the already
+authorized utterance for a permitted quote and needs no per-hit assertion
+table lookup or allocation for the packed time. Ordinary memory chronology
+uses structured said-at.
