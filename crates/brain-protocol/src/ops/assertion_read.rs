@@ -3,8 +3,7 @@
 use std::{fmt, marker::PhantomData};
 
 use brain_core::nodes::assertion::{
-    AssertionTime, FactType, Modality, Polarity, Predicate, SlotRole, SlotValue, Slots,
-    MAX_EVIDENCE_SPANS,
+    AssertionTime, FactText, FactType, Modality, Polarity, Predicate, SlotRole, SlotValue, Slots,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AdmitFailure, AssertionId, AssertionRowRef,
@@ -66,6 +65,7 @@ impl PromotedEventTime {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssertionInspectRow {
     #[serde(with = "assertion_id")]
     pub assertion_id: AssertionId,
@@ -74,17 +74,11 @@ pub struct AssertionInspectRow {
     pub fact_type: FactType,
     pub predicate: Predicate,
     pub reporter: Option<SlotValue>,
-    evidence: BoundedRows<Span, MAX_EVIDENCE_SPANS>,
+    pub fact_text: FactText,
     pub slots: Slots,
     pub polarity: Polarity,
     pub modality: Modality,
     pub time: AssertionTime,
-}
-
-impl AssertionInspectRow {
-    pub fn evidence(&self) -> &[Span] {
-        &self.evidence.0
-    }
 }
 
 impl From<AssertionRowRef<'_>> for AssertionInspectRow {
@@ -94,9 +88,9 @@ impl From<AssertionRowRef<'_>> for AssertionInspectRow {
             assertion_id: row.id(),
             schema_generation_id: row.schema_generation_id(),
             fact_type: assertion.fact_type(),
-            predicate: *assertion.predicate(),
+            predicate: assertion.predicate().clone(),
             reporter: assertion.reporter().copied(),
-            evidence: BoundedRows(assertion.evidence().to_vec()),
+            fact_text: assertion.fact_text().clone(),
             slots: assertion.slots().clone(),
             polarity: assertion.polarity(),
             modality: assertion.modality(),

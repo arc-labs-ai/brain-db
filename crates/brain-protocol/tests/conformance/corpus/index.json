@@ -303,7 +303,7 @@
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 1938
+    "payload_len": 1974
   },
   {
     "name": "resp_memory_inspect_truncated",

@@ -95,17 +95,41 @@ async fn space_state_wire_drops_deleted_generation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn space_state_wire_matches_mixed_write_recount() {
+    use brain_metadata::api_keys::bits;
     use brain_protocol::{
-        EdgeKindWire, EvidenceRefWire, LinkRequest, RelationCreateRequest, SessionCreateRequest,
-        SessionDeleteRequest, StatementCreateRequest, StatementKindWire, StatementObjectWire,
-        StatementSupersedeRequest, StatementTombstoneRequest, StatementValueWire,
+        EdgeKindWire, EvidenceRefWire, LinkRequest, RelationCreateRequest, SchemaScope,
+        SchemaUploadRequest, SessionCreateRequest, SessionDeleteRequest, StatementCreateRequest,
+        StatementKindWire, StatementObjectWire, StatementSupersedeRequest,
+        StatementTombstoneRequest, StatementValueWire,
     };
     use support_derived::{active_records, edges_from, memory_bytes, open_copy, PERSON};
 
     let data = tempfile::tempdir().unwrap();
     let server = start_with_real_keystore_drain_disabled(data.path()).await;
-    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    let token = server.mint_with_may_act(
+        "state-schema-fixture",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+        vec![NAMESPACE.into()],
+    );
+    let mut client = Client::connect_with_token(&server, &token).await;
     client.create_space(SPACE, SUBJECT).await;
+    let mut schema_actor = SPACE.act_as(SUBJECT).unwrap();
+    schema_actor.grant |= bits::SCHEMA_UPLOAD;
+    let (_, uploaded) = client
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: format!(
+                "namespace {NAMESPACE}\ndefine predicate affect {{ kind: Fact object: Value<text> }}"
+            ),
+            dry_run: false,
+            act_as: Some(schema_actor),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    let ResponseBody::SchemaUpload(uploaded) = uploaded else {
+        panic!("{uploaded:?}");
+    };
+    assert!(uploaded.validation_errors.is_empty(), "{uploaded:?}");
     exact_state(&mut client).await;
     let scratch = tempfile::tempdir().unwrap();
     let (_, records) = active_records(data.path(), SPACE, Some(scratch.path()));
@@ -158,7 +182,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
     let claim = |value: &str| StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject: alice,
-        predicate: "brain:affect".into(),
+        predicate: format!("{NAMESPACE}:affect"),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
         confidence: 0.8,
         evidence: evidence(),

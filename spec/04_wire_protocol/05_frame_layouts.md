@@ -1839,11 +1839,18 @@ completed empty set. While a schema rebuild is running, these IDs describe
 the last complete set read from storage. See the
 [schema activation and rebuild lifecycle](../03_schema/05_versioning.md).
 
-The predicate is a canonical ID or a cited unresolved surface. The
-reporter and slots preserve typed entities and their provenance, cited
-literals or unresolved spans. `evidence` has at most 16 spans. Source
-citations identify a live, authorized memory and nonempty half-open
-UTF-8 byte ranges in its utterance. A row's `time` preserves
+The `predicate` is either `{declared: predicate_id}` for a user-schema
+predicate or `{open: {lemma, gloss, surface}}`. The open variant marks
+a generic relation. Lemma and gloss each hold up to 256 UTF-8 bytes, and
+the surface cites up to 256 bytes of the source. `fact_text` is an array
+of one to 16 source spans that state the fact. The reporter and slots
+preserve typed entities and their provenance, cited literals or unresolved
+spans. For open facts the coarse role ordinals 0–9 denote agent,
+patient/theme, recipient, beneficiary, companion, place, purpose, reason,
+manner, and condition, respectively. Time and quantities use their typed
+fields. Declared predicates use their schema's role ordinals. Source
+citations identify a live, authorized memory and nonempty half-open UTF-8
+byte ranges in its utterance. A row's `time` preserves
 `event_time` and optional `validity`. Resolved times include the
 interval, precision, approximation, quoted span and anchor. The
 `observed_at` event-time variant refers to the source said-at.

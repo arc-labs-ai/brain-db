@@ -3,7 +3,7 @@ mod admission_graph;
 
 use brain_core::nodes::assertion::AssertionTime;
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, AssertionSchema, AssertionSetRows, ComposedAssertions,
+    AdmissionReason, AssertionSchema, AssertionSetRows, ComposedAssertions, ComposedCandidate,
     DerivationAttemptContext, DerivationError, DerivationGeneration, DerivationKey, DetectedSpans,
     SchemaGenerationId,
 };
@@ -88,8 +88,29 @@ pub fn prepare_candidate_times(
     input: &AdmissionInput<'_>,
     check_admission: impl FnMut(u32, &AssertionTime) -> Result<(), AdmissionReason>,
 ) -> Vec<(u32, Result<AssertionTime, AdmissionReason>)> {
-    admission_graph::ValidatedCandidateGraph::new(input.composed(), input.text(), input.findings())
-        .resolve_times(input.source_context(), check_admission)
+    admission_graph::ValidatedCandidateGraph::new(
+        input.composed().as_slice(),
+        input.text(),
+        input.findings(),
+    )
+    .resolve_times(input.source_context(), check_admission)
+}
+
+/// Resolve candidate times for compose context. Admission still checks every candidate.
+pub fn preview_candidate_times(
+    rows: &[ComposedCandidate],
+    text: &str,
+    findings: &DetectedSpans,
+    source: Option<&SourceContext>,
+) -> impl DoubleEndedIterator<Item = (u32, brain_core::time::EventTime)> {
+    admission_graph::ValidatedCandidateGraph::new(rows, text, findings)
+        .resolve_times(source, |_, _| Ok(()))
+        .into_iter()
+        .filter_map(|(ordinal, time)| {
+            let event = *time.ok()?.event_time();
+            matches!(event, brain_core::time::EventTime::Resolved { .. })
+                .then_some((ordinal, event))
+        })
 }
 
 /// Encoded resolved entity and projection mutations for one assertion generation.

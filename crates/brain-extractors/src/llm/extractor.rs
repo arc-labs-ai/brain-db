@@ -24,7 +24,7 @@ use brain_core::nodes::assertion_derivation::{
     AssertionSchema, ComposeFailure, ComposedAssertions, RoleValueKind,
 };
 use brain_core::nodes::source_context::SourceContext;
-use brain_core::time::SourceTime;
+use brain_core::time::{EventTime, SourceTime};
 use brain_core::{ExtractorId, Memory};
 use brain_core::{ExtractorKind, Statement, StatementObject, StatementValue, SubjectRef};
 use brain_llm::types::SystemBlock;
@@ -146,7 +146,7 @@ pub struct LlmExtractorInner {
 /// bills for each attempt.
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 
-/// Composes one memory under the namespace's provider credential.
+/// Composes one assertion window under the namespace's provider credential.
 pub struct LlmComposer<'a> {
     resolver: &'a dyn LlmCredentialResolver,
     namespace: &'a str,
@@ -176,12 +176,14 @@ impl ComposePort for LlmComposer<'_> {
             let deadline = input.deadline();
             remaining(deadline)?;
             let message = compose_message(&input)?;
-            if approx_tokens_of(&message) + approx_tokens_of(COMPOSE_ROLE) > LLM_INPUT_TOKEN_BUDGET
+            let role = if input.is_windowed() { WINDOW_ROLE } else { "" };
+            if approx_tokens_of(&message) + approx_tokens_of(COMPOSE_ROLE) + approx_tokens_of(role)
+                > LLM_INPUT_TOKEN_BUDGET
             {
                 return Err(ComposeFailure::LimitExceeded);
             }
             let schema = compose_response_schema(input.schema());
-            let system = format!("{COMPOSE_ROLE}\nResponse JSON Schema:\n{schema}");
+            let system = format!("{COMPOSE_ROLE}{role}\nResponse JSON Schema:\n{schema}");
             let credential = self.resolver.client_for(self.namespace, None).await;
             let timeout = remaining(deadline)?;
             let client = match credential {
@@ -253,6 +255,8 @@ const COMPOSE_ROLE: &str = "Compose one assertion per fact in the supplied utter
     zero-based time reference IDs. Use unknown for an unnormalizable time quote and an empty times \
     array when time is unstated. Return the JSON object only.";
 
+const WINDOW_ROLE: &str = " Compose only facts supported by this utterance window. Add +    window.start to byte offsets within the utterance to cite absolute source positions. +    Carried entity span_id values can bind roles when the window refers to that entity. +    Use carried time assertion_id values for assertion anchors when the window refers to that time.";
+
 #[derive(Serialize)]
 struct ComposePrompt<'a> {
     utterance: &'a str,
@@ -262,6 +266,35 @@ struct ComposePrompt<'a> {
     predicates: Vec<Value>,
     max_candidates: usize,
     max_roles: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<ComposeWindowPrompt<'a>>,
+}
+
+#[derive(Serialize)]
+struct ComposeWindowPrompt<'a> {
+    start: u32,
+    entities: Vec<CarriedEntityPrompt<'a>>,
+    times: Vec<CarriedTimePrompt<'a>>,
+}
+
+#[derive(Serialize)]
+struct CarriedEntityPrompt<'a> {
+    span_id: u32,
+    label: u16,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct CarriedTimePrompt<'a> {
+    assertion_id: u32,
+    quote: &'a str,
+    time: &'a EventTime,
+}
+
+fn context_surface(text: &str) -> &str {
+    text.char_indices()
+        .nth(64)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 #[derive(Serialize)]
@@ -280,8 +313,8 @@ fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailure> {
     let prompt = ComposePrompt {
         utterance: input.text(),
         source: input.source(),
-        findings: input.findings().as_slice().iter().map(|finding| {
-            let text = finding.span.slice(input.text()).map_err(|_| ComposeFailure::InvalidOutput)?;
+        findings: input.window_findings().iter().map(|finding| {
+            let text = finding.span.slice(input.memory_text()).map_err(|_| ComposeFailure::InvalidOutput)?;
             surface_budget = surface_budget
                 .checked_sub(text.chars().count())
                 .ok_or(ComposeFailure::LimitExceeded)?;
@@ -331,6 +364,26 @@ fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailure> {
             brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES
         ),
         max_roles: input.limits().candidates.max_roles,
+        window: input.is_windowed().then(|| ComposeWindowPrompt {
+            start: input.text_start(),
+            entities: input.carried_entities().iter().filter_map(|finding| {
+                Some(CarriedEntityPrompt {
+                    span_id: finding.id.0,
+                    label: finding.label.0,
+                    text: context_surface(finding.span.slice(input.memory_text()).ok()?),
+                })
+            }).collect(),
+            times: input.carried_times().iter().filter_map(|(id, time)| {
+                let EventTime::Resolved { quote, .. } = time else {
+                    return None;
+                };
+                Some(CarriedTimePrompt {
+                    assertion_id: *id,
+                    quote: context_surface(quote.slice(input.memory_text()).ok()?),
+                    time,
+                })
+            }).collect(),
+        }),
     };
     serde_json::to_string(&prompt).map_err(|_| ComposeFailure::InvalidOutput)
 }

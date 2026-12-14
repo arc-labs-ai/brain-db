@@ -86,7 +86,7 @@ fn relative(text: &str, surface: &str, align: Alignment) -> Value {
 fn movement(prompt: &Value) -> Value {
     let mut row = declared_candidate(
         prompt,
-        "brain:move",
+        "assertions:move",
         "took",
         FactType::Event,
         &[
@@ -125,7 +125,7 @@ fn relationship(
 fn ownership(prompt: &Value) -> Value {
     declared_candidate(
         prompt,
-        "brain:owns",
+        "assertions:owns",
         "my",
         FactType::Relationship,
         &[
@@ -162,7 +162,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         event["roles"][3]["value"] = literal(D29, "beach");
         let mut state = declared_candidate(
             prompt,
-            "brain:affect",
+            "assertions:affect",
             "bring",
             FactType::State,
             &[
@@ -185,7 +185,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
             possession,
             relationship(
                 prompt,
-                "brain:located_in",
+                "assertions:located_in",
                 "beach in Tampa",
                 &[("site", "beach"), ("enclosure", "Tampa")],
             ),
@@ -194,7 +194,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
     script.set(ADDRESSED, &[("crate", "item")], |prompt| {
         vec![declared_candidate(
             prompt,
-            "brain:move",
+            "assertions:move",
             "moved",
             FactType::Event,
             &[
@@ -223,7 +223,7 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         provenance,
     };
     for row in [event, state, possession, containment] {
-        assert!(matches!(row.predicate, Predicate::Canonical(_)));
+        assert!(matches!(row.predicate, Predicate::Declared(_)));
     }
     assert_eq!(
         event.slots.values(),
@@ -261,8 +261,8 @@ async fn live_turn_angles_bind_to_schema_findings_and_source_roles() {
         entity(nate, EntityProvenance::SourceRole(SourceRole::Speaker))
     );
     for (from, key, to) in [
-        (nate, "brain:owns", turtles),
-        (beach, "brain:located_in", tampa),
+        (nate, "assertions:owns", turtles),
+        (beach, "assertions:located_in", tampa),
     ] {
         let edges = relations_from(&mut client, from, key).await;
         assert_eq!(edges.len(), 1);
@@ -607,7 +607,7 @@ async fn literals_never_become_entities() {
         |prompt| {
             vec![declared_candidate(
                 prompt,
-                "brain:affect",
+                "assertions:affect",
                 "bring",
                 FactType::State,
                 &[
@@ -691,7 +691,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
         |prompt| {
             let alias = relationship(
                 prompt,
-                "brain:part_of",
+                "assertions:part_of",
                 "is a constituent of",
                 &[("part", "rotor"), ("whole", "Pump 7")],
             );
@@ -700,7 +700,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|row| row["key"] == "brain:located_in")
+                .find(|row| row["key"] == "assertions:located_in")
                 .unwrap();
             conflicting["predicate_id"] = declaration["id"].clone();
             vec![alias, conflicting]
@@ -717,9 +717,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
         };
         assert_eq!(
             row.predicate,
-            Predicate::Unresolved {
-                surface: quote(text, surface)
-            },
+            Predicate::open(surface, surface, quote(text, surface)).unwrap(),
             "{id}"
         );
         assert_eq!(row.fact_type, fact_type, "{id}");
@@ -749,7 +747,7 @@ async fn predicates_resolve_to_declared_vocabulary() {
     let [row] = view.assertions() else {
         panic!("{view:?}")
     };
-    assert!(matches!(row.predicate, Predicate::Canonical(_)));
+    assert!(matches!(row.predicate, Predicate::Declared(_)));
     let diagnostics = inspected.diagnostics.as_ref().unwrap();
     let docs = &diagnostics.relationships.as_ref().unwrap().rows;
     let [doc] = docs.as_slice() else {
@@ -758,12 +756,12 @@ async fn predicates_resolve_to_declared_vocabulary() {
     let rotor = client.extracted_entity(SPACE, "rotor").await.0;
     let pump = client.extracted_entity(SPACE, "Pump 7").await.0;
     assert_eq!((doc.subject_id, doc.object_id), (rotor, pump));
-    let edges = relations_from(&mut client, rotor, "brain:part_of").await;
+    let edges = relations_from(&mut client, rotor, "assertions:part_of").await;
     let [edge] = edges.as_slice() else {
         panic!("{edges:?}")
     };
     assert_eq!((edge.from_entity, edge.to_entity), (rotor, pump));
-    assert_eq!(edge.relation_type, "brain:part_of");
+    assert_eq!(edge.relation_type, "assertions:part_of");
     let AdmitReceiptView::Completed { outcomes, .. } = &view.receipt.as_ref().unwrap().admit else {
         panic!("{view:?}")
     };
@@ -781,13 +779,13 @@ async fn directional_predicates_keep_role_order() {
         vec![
             relationship(
                 prompt,
-                "brain:part_of",
+                "assertions:part_of",
                 "beach in Tampa",
                 &[("whole", "Tampa"), ("part", "beach")],
             ),
             relationship(
                 prompt,
-                "brain:located_in",
+                "assertions:located_in",
                 "beach in Tampa",
                 &[("site", "beach"), ("enclosure", "Tampa")],
             ),
@@ -814,9 +812,9 @@ async fn directional_predicates_keep_role_order() {
     assert_eq!(view.total_assertions(), 3);
     assert_eq!(docs.len(), 3);
     for (row, (key, expected_from, expected_to)) in view.assertions().iter().zip([
-        ("brain:part_of", beach, tampa),
-        ("brain:located_in", beach, tampa),
-        ("brain:owns", nate, turtles),
+        ("assertions:part_of", beach, tampa),
+        ("assertions:located_in", beach, tampa),
+        ("assertions:owns", nate, turtles),
     ]) {
         let [(from_role, SlotValue::Entity { id: from, .. }), (to_role, SlotValue::Entity { id: to, .. })] =
             row.slots.values()
@@ -828,7 +826,7 @@ async fn directional_predicates_keep_role_order() {
             (from.to_bytes(), to.to_bytes()),
             (expected_from, expected_to)
         );
-        assert!(matches!(row.predicate, Predicate::Canonical(_)));
+        assert!(matches!(row.predicate, Predicate::Declared(_)));
         let edges = relations_from(&mut client, expected_from, key).await;
         let [edge] = edges.as_slice() else {
             panic!("{key}: {edges:?}")

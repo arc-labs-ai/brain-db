@@ -1,0 +1,124 @@
+namespace assertions
+
+define relation_type owns {
+    from: Any
+    to: Any
+    cardinality: many-to-many
+    description: "Ownership from holder to holding."
+}
+
+define relation_type owned_by {
+    from: Any
+    to: Any
+    cardinality: many-to-many
+    description: "Ownership from holding to holder."
+}
+
+define predicate owns {
+    kind: Relation
+    object: Entity<Any>
+    fact_types: [Relationship]
+    roles: [
+        owner: required Entity<brain:Person> | Entity<brain:Organization>,
+        holding: required Entity<brain:Animal> | Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Vehicle> | Entity<brain:Work>
+    ]
+    aliases: ["has ownership of"]
+    inverse: { predicate: owned_by roles: [owner, holding] }
+    relation: { relation_type: owns from_role: owner to_role: holding }
+}
+
+define predicate owned_by {
+    kind: Relation
+    object: Entity<Any>
+    fact_types: [Relationship]
+    roles: [
+        holding: required Entity<brain:Animal> | Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Vehicle> | Entity<brain:Work>,
+        owner: required Entity<brain:Person> | Entity<brain:Organization>
+    ]
+    aliases: ["belongs to owner"]
+    inverse: { predicate: owns roles: [holding, owner] }
+    relation: { relation_type: owned_by from_role: holding to_role: owner }
+}
+
+define relation_type located_in {
+    from: brain:Place
+    to: brain:Place
+    cardinality: many-to-many
+    description: "Location from the situated place to its enclosing place."
+}
+
+define relation_type contains_place {
+    from: brain:Place
+    to: brain:Place
+    cardinality: many-to-many
+    description: "Location from the enclosing place to its situated place."
+}
+
+define predicate located_in {
+    kind: Relation
+    subject: Entity<brain:Place>
+    object: Entity<brain:Place>
+    fact_types: [Relationship]
+    roles: [site: required Entity<brain:Place>, enclosure: required Entity<brain:Place>]
+    aliases: ["situated in"]
+    inverse: { predicate: contains_place roles: [site, enclosure] }
+    relation: { relation_type: located_in from_role: site to_role: enclosure }
+}
+
+define predicate contains_place {
+    kind: Relation
+    subject: Entity<brain:Place>
+    object: Entity<brain:Place>
+    fact_types: [Relationship]
+    roles: [enclosure: required Entity<brain:Place>, site: required Entity<brain:Place>]
+    inverse: { predicate: located_in roles: [enclosure, site] }
+    relation: { relation_type: contains_place from_role: enclosure to_role: site }
+}
+
+define relation_type part_of {
+    from: Any
+    to: Any
+    cardinality: many-to-many
+    description: "Composition from a constituent to its whole."
+}
+
+define predicate part_of {
+    kind: Relation
+    object: Entity<Any>
+    fact_types: [Relationship]
+    roles: [
+        part: required Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Work>,
+        whole: required Entity<brain:Place> | Entity<brain:Item> | Entity<brain:Product> | Entity<brain:Work>
+    ]
+    aliases: ["is a constituent of"]
+    relation: { relation_type: part_of from_role: part to_role: whole }
+}
+
+define predicate move {
+    kind: Event
+    object: Any
+    fact_types: [Event]
+    roles: [
+        mover: required Entity<brain:Person> | Entity<brain:Animal> | Entity<brain:Vehicle> | Entity<brain:Item>,
+        movement: required text,
+        patient: optional Entity<brain:Animal> | Entity<brain:Person> | Entity<brain:Item> | text,
+        origin: optional Entity<brain:Place> | text,
+        destination: optional Entity<brain:Place> | text,
+        recipient: optional Entity<brain:Person> | Entity<brain:Organization> | text,
+        condition: optional text
+    ]
+    description: "A change of place by a mover, possibly carrying a patient."
+}
+
+define predicate affect {
+    kind: Fact
+    object: Value<text>
+    fact_types: [State]
+    roles: [
+        cause: required Entity<brain:Animal> | Entity<brain:Person> | Entity<brain:Event> | Entity<brain:Product> | Entity<brain:Item>,
+        effect: required text,
+        experiencer: optional Entity<brain:Person> | Entity<brain:Animal> | Entity<brain:Item> | text,
+        condition: optional text
+    ]
+    description: "An explicitly attributed effect on an experiencer or observed state."
+}

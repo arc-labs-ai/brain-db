@@ -495,6 +495,16 @@ impl TimeExpression {
             Expression::Relative(RelativeExpression { anchor, .. }) => Some(anchor),
         }
     }
+
+    pub fn remap_assertion_anchor(&mut self, map: impl FnOnce(u32) -> u32) {
+        if let Expression::Relative(RelativeExpression {
+            anchor: RelativeAnchor::Assertion(id),
+            ..
+        }) = &mut self.0
+        {
+            *id = map(*id);
+        }
+    }
 }
 
 impl TryFrom<Expression> for TimeExpression {

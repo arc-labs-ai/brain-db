@@ -112,8 +112,8 @@ pub use api_keys::{
     api_key_revoke, api_key_touch_last_used, hash_secret, ApiKeyDb, ApiKeyError, ResolvedScope,
 };
 pub use assertion_ports::{
-    AdmissionInput, AssertionStore, OwnerRefusal, PreparedAssertionEffects, PreparedAssertionSet,
-    ReplaceOutcome, ResolveAdmitPort,
+    preview_candidate_times, AdmissionInput, AssertionStore, OwnerRefusal,
+    PreparedAssertionEffects, PreparedAssertionSet, ReplaceOutcome, ResolveAdmitPort,
 };
 pub use audit::ops::{
     audit_by_extractor, audit_by_memory, audit_get, audit_recent, audit_recent_failures,

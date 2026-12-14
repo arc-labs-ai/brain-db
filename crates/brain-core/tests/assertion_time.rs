@@ -2,10 +2,10 @@ use std::num::NonZeroU32;
 
 use brain_core::ids::{EntityId, MemoryId};
 use brain_core::nodes::assertion::{
-    Assertion, AssertionError, AssertionLiteral, AssertionTime, EntityProvenance, FactType,
-    Modality, Polarity, Predicate, Quantity, SlotCitation, SlotRole, SlotValue, Slots, SourceRole,
-    MAX_EVIDENCE_SPANS, MAX_PREDICATE_SPAN_BYTES, MAX_QUANTITIES, MAX_QUANTITY_UNIT_BYTES,
-    MAX_SLOT_SPAN_BYTES,
+    Assertion, AssertionError, AssertionLiteral, AssertionParts, AssertionTime, EntityProvenance,
+    FactText, FactType, Modality, Polarity, Predicate, Quantity, SlotCitation, SlotRole, SlotValue,
+    Slots, SourceRole, MAX_FACT_TEXT_SPANS, MAX_PREDICATE_SPAN_BYTES, MAX_QUANTITIES,
+    MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES,
 };
 use brain_core::nodes::source_context::{Locale, SourceContext};
 use brain_core::time::{
@@ -313,9 +313,7 @@ fn f05_a1_and_a2_share_an_open_validity_start() {
     ] {
         let mut input = AssertionInput::new(text);
         input.evidence = vec![citation(text, clause), quote];
-        input.predicate = Predicate::Unresolved {
-            surface: citation(text, predicate),
-        };
+        input.predicate = Predicate::open("state", "state", citation(text, predicate)).unwrap();
         input.time = AssertionTime::new(NO_EXPRESSION, Some(validity)).unwrap();
         let assertion = input.build().unwrap();
         assert_eq!(
@@ -921,11 +919,15 @@ struct AssertionInput<'a> {
 impl<'a> AssertionInput<'a> {
     fn new(text: &'a str) -> Self {
         let evidence = span(0, text.len().try_into().unwrap());
+        let first_character = span(
+            0,
+            text.chars().next().unwrap().len_utf8().try_into().unwrap(),
+        );
         Self {
             text,
             evidence: vec![evidence],
             reporter: None,
-            predicate: Predicate::Unresolved { surface: evidence },
+            predicate: Predicate::open("state", "state", first_character).unwrap(),
             fact_type: FactType::State,
             modality: Modality::Actual,
             slots: Slots::default(),
@@ -935,16 +937,18 @@ impl<'a> AssertionInput<'a> {
 
     fn build(self) -> Result<Assertion, AssertionError> {
         Assertion::new(
-            MemoryId::pack(0, 1, 0),
-            0,
-            self.evidence,
-            self.reporter,
-            self.predicate,
-            self.fact_type,
-            self.slots,
-            Polarity::Affirmed,
-            self.modality,
-            self.time,
+            AssertionParts {
+                memory_id: MemoryId::pack(0, 1, 0),
+                local_id: 0,
+                fact_text: FactText::new(self.evidence)?,
+                reporter: self.reporter,
+                predicate: self.predicate,
+                fact_type: self.fact_type,
+                slots: self.slots,
+                polarity: Polarity::Affirmed,
+                modality: self.modality,
+                time: self.time,
+            },
             self.text,
         )
     }
@@ -975,14 +979,14 @@ fn assertion_rejects_out_of_bounds_span() {
     let bad = span(0, 4);
     let mut input = AssertionInput::new(text);
     input.evidence = vec![bad];
-    assert_citation_error(input.build(), "evidence", bad);
+    assert_citation_error(input.build(), "fact text", bad);
 
     let assertion = AssertionInput::new("診断").build().unwrap();
     let decoded: Assertion =
         serde_json::from_str(&serde_json::to_string(&assertion).unwrap()).unwrap();
     decoded.validate_for_text("診断").unwrap();
     let Err(AssertionError::Citation {
-        field: "evidence",
+        field: "fact text",
         span: original,
         ..
     }) = decoded.validate_for_text(text)
@@ -1001,10 +1005,10 @@ fn assertion_rejects_split_utf8_citations() {
     for bad in [span(0, 1), span(1, 2)] {
         let mut input = AssertionInput::new(text);
         input.evidence = vec![bad];
-        assert_citation_error(input.build(), "evidence", bad);
+        assert_citation_error(input.build(), "fact text", bad);
 
         let mut input = AssertionInput::new(text);
-        input.predicate = Predicate::Unresolved { surface: bad };
+        input.predicate = Predicate::open("state", "state", bad).unwrap();
         assert_citation_error(input.build(), "predicate surface", bad);
 
         let mut input = AssertionInput::new(text);
@@ -1093,16 +1097,16 @@ fn assert_limit<T: std::fmt::Debug>(result: Result<T, AssertionError>, field: &s
 
 #[test]
 fn assertion_count_caps_are_inclusive_for_construction_and_decode() {
-    assert_eq!(MAX_EVIDENCE_SPANS, 16);
+    assert_eq!(MAX_FACT_TEXT_SPANS, 16);
     assert_eq!(MAX_QUANTITIES, 8);
     let mut input = AssertionInput::new("1");
     input.evidence.clear();
-    assert!(matches!(input.build(), Err(AssertionError::EmptyEvidence)));
+    assert!(matches!(input.build(), Err(AssertionError::EmptyFactText)));
 
     let evidence = span(0, 1);
     let quantity = Quantity::new(1.0, evidence, None, None, false).unwrap();
     let mut input = AssertionInput::new("1");
-    input.evidence = vec![evidence; MAX_EVIDENCE_SPANS];
+    input.evidence = vec![evidence; MAX_FACT_TEXT_SPANS];
     input.slots = Slots::new(vec![], vec![quantity; MAX_QUANTITIES]).unwrap();
     let at_limit = input.build().unwrap();
     let encoded = serde_json::to_value(&at_limit).unwrap();
@@ -1112,15 +1116,15 @@ fn assertion_count_caps_are_inclusive_for_construction_and_decode() {
     );
 
     let mut input = AssertionInput::new("1");
-    input.evidence = vec![evidence; MAX_EVIDENCE_SPANS + 1];
-    assert_limit(input.build(), "evidence spans", MAX_EVIDENCE_SPANS);
+    input.evidence = vec![evidence; MAX_FACT_TEXT_SPANS + 1];
+    assert_limit(input.build(), "fact text spans", MAX_FACT_TEXT_SPANS);
     assert_limit(
         Slots::new(vec![], vec![quantity; MAX_QUANTITIES + 1]),
         "quantities",
         MAX_QUANTITIES,
     );
     for (path, extra) in [
-        ("/evidence", serde_json::to_value(evidence).unwrap()),
+        ("/fact_text", serde_json::to_value(evidence).unwrap()),
         ("/slots/quantities", serde_json::to_value(quantity).unwrap()),
     ] {
         let mut oversized = encoded.clone();
@@ -1138,6 +1142,43 @@ fn assertion_count_caps_are_inclusive_for_construction_and_decode() {
 }
 
 #[test]
+fn assertion_open_predicate_constructs_and_decodes_the_same_bounds() {
+    use brain_core::nodes::assertion::{MAX_PREDICATE_GLOSS_BYTES, MAX_PREDICATE_LEMMA_BYTES};
+
+    let span = span(0, 2);
+    let lemma = "é".repeat(MAX_PREDICATE_LEMMA_BYTES / 2);
+    let gloss = "é".repeat(MAX_PREDICATE_GLOSS_BYTES / 2);
+    let predicate = Predicate::open(&lemma, &gloss, span).unwrap();
+    assert!(predicate.is_generic_relation());
+    let value = serde_json::to_value(predicate).unwrap();
+    let Predicate::Open(decoded) = serde_json::from_value(value.clone()).unwrap() else {
+        panic!("expected an open predicate");
+    };
+    assert_eq!(
+        (decoded.lemma(), decoded.gloss(), decoded.surface()),
+        (lemma.as_str(), gloss.as_str(), span)
+    );
+    for (field, invalid) in [
+        ("lemma", format!("{lemma}x")),
+        ("gloss", format!("{gloss}x")),
+        ("lemma", String::new()),
+        ("lemma", " é".into()),
+        ("gloss", "x\u{0000}y".into()),
+    ] {
+        let mut malformed = value.clone();
+        malformed["open"][field] = serde_json::json!(invalid);
+        assert!(
+            serde_json::from_value::<Predicate>(malformed).is_err(),
+            "{field}"
+        );
+    }
+    assert!(serde_json::from_value::<Predicate>(
+        serde_json::json!({"unresolved": {"surface": span}})
+    )
+    .is_err());
+}
+
+#[test]
 fn assertion_citation_byte_caps_are_inclusive() {
     assert_eq!(MAX_PREDICATE_SPAN_BYTES, 256);
     assert_eq!(MAX_SLOT_SPAN_BYTES, 1024);
@@ -1146,9 +1187,7 @@ fn assertion_citation_byte_caps_are_inclusive() {
     let text = "é".repeat(MAX_SLOT_SPAN_BYTES / 2) + "x";
     let size = |bytes: usize| span(0, bytes.try_into().unwrap());
     let mut input = AssertionInput::new(&text);
-    input.predicate = Predicate::Unresolved {
-        surface: size(MAX_PREDICATE_SPAN_BYTES),
-    };
+    input.predicate = Predicate::open("state", "state", size(MAX_PREDICATE_SPAN_BYTES)).unwrap();
     input.slots = Slots::new(
         vec![(
             SlotRole::new(0),
@@ -1168,14 +1207,14 @@ fn assertion_citation_byte_caps_are_inclusive() {
     .unwrap();
     input.build().unwrap();
 
-    let mut input = AssertionInput::new(&text);
-    input.predicate = Predicate::Unresolved {
-        surface: size(MAX_PREDICATE_SPAN_BYTES + 1),
-    };
-    assert_limit(input.build(), "predicate surface", MAX_PREDICATE_SPAN_BYTES);
+    assert_limit(
+        Predicate::open("state", "state", size(MAX_PREDICATE_SPAN_BYTES + 1)),
+        "predicate surface",
+        MAX_PREDICATE_SPAN_BYTES,
+    );
 
     let mut input = AssertionInput::new(&text);
-    input.predicate = Predicate::Unresolved { surface: size(2) };
+    input.predicate = Predicate::open("state", "state", size(2)).unwrap();
     input.slots = Slots::new(
         vec![(
             SlotRole::new(0),

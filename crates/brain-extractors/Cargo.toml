@@ -51,6 +51,7 @@ futures-lite = { workspace = true }
 # (`join_all`) — the calls are independent network I/O, so overlapping them
 # turns a serial 8x-latency drain into ~1x. Already a workspace dep.
 futures-util = { workspace = true }
+unicode-segmentation = "1.13.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

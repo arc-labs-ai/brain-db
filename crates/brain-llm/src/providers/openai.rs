@@ -65,6 +65,8 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
 
+type ResponseObserver = Arc<dyn Fn(u16, &[u8]) + Send + Sync>;
+
 pub struct OpenAIClient {
     http: reqwest::Client,
     base_url: String,
@@ -72,6 +74,7 @@ pub struct OpenAIClient {
     model: String,
     model_id_hash: u64,
     tenant_gate: Arc<TenantGate>,
+    response_observer: Option<ResponseObserver>,
 }
 
 impl std::fmt::Debug for OpenAIClient {
@@ -109,6 +112,7 @@ impl OpenAIClient {
             model_id_hash: hash,
             model: model_s,
             tenant_gate: gate,
+            response_observer: None,
         })
     }
 
@@ -129,7 +133,18 @@ impl OpenAIClient {
             model_id_hash: hash,
             model: model_s,
             tenant_gate: gate,
+            response_observer: None,
         }
+    }
+
+    /// Observe the final HTTP response body before decoding. Diagnostic bodies
+    /// are capped at 2 MiB, and authorization headers are never passed here.
+    pub fn with_response_observer(
+        mut self,
+        observer: impl Fn(u16, &[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        self.response_observer = Some(Arc::new(observer));
+        self
     }
 
     /// The endpoint one completion is sent to.
@@ -150,6 +165,7 @@ impl LlmClient for OpenAIClient {
         let api_key = self.api_key.clone();
         let url = self.chat_url();
         let tenant_gate = self.tenant_gate.clone();
+        let observer = self.response_observer.clone();
 
         Box::pin(run_on_provider_runtime(
             request.timeout,
@@ -184,9 +200,24 @@ impl LlmClient for OpenAIClient {
                 // 400 response through unchanged.
                 let negotiated =
                     negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
-                let resp = negotiated.response;
+                let mut resp = negotiated.response;
 
                 let status = resp.status();
+                let observed = if let Some(observer) = observer {
+                    let mut body = Vec::new();
+                    while let Some(chunk) = resp.chunk().await.map_err(LlmError::from)? {
+                        if chunk.len() > (2 * 1024 * 1024usize).saturating_sub(body.len()) {
+                            return Err(LlmError::OutputDecodeFailed {
+                                reason: "openai diagnostic response exceeds 2 MiB".into(),
+                            });
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    observer(status.as_u16(), &body);
+                    Some(body)
+                } else {
+                    None
+                };
                 if status == 401 || status == 403 {
                     return Err(LlmError::Auth {
                         provider: crate::router::PROVIDER_OPENAI,
@@ -197,19 +228,23 @@ impl LlmClient for OpenAIClient {
                     return Err(LlmError::RateLimit { retry_after_ms });
                 }
                 if !status.is_success() {
-                    let message = resp.text().await.unwrap_or_default();
+                    let message = match observed {
+                        Some(body) => String::from_utf8_lossy(&body).into_owned(),
+                        None => resp.text().await.unwrap_or_default(),
+                    };
                     return Err(LlmError::ProviderError {
                         status: status.as_u16(),
                         message,
                     });
                 }
 
-                let payload: OpenAIResponseBody =
-                    resp.json()
-                        .await
-                        .map_err(|e| LlmError::OutputDecodeFailed {
-                            reason: format!("openai response JSON decode: {e}"),
-                        })?;
+                let payload: OpenAIResponseBody = match observed {
+                    Some(body) => serde_json::from_slice(&body).map_err(|e| e.to_string()),
+                    None => resp.json().await.map_err(|e| e.to_string()),
+                }
+                .map_err(|e| LlmError::OutputDecodeFailed {
+                    reason: format!("openai response JSON decode: {e}"),
+                })?;
 
                 decode_openai_response(payload, &request, negotiated.relaxed)
             },

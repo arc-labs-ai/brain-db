@@ -135,7 +135,7 @@ pub mod composition {
     use std::sync::OnceLock;
 
     use brain_core::nodes::assertion::{
-        AssertionLiteral, FactType, Modality, Polarity, SlotRole, SourceRole, MAX_EVIDENCE_SPANS,
+        AssertionLiteral, FactType, Modality, Polarity, SlotRole, SourceRole, MAX_FACT_TEXT_SPANS,
         MAX_QUANTITIES,
     };
     use brain_core::nodes::assertion_derivation::{
@@ -213,7 +213,7 @@ pub mod composition {
         ) -> Result<AssertionCandidate, ComposeReason> {
             let candidate: Self =
                 serde_json::from_value(value).map_err(|_| ComposeReason::MalformedCandidate)?;
-            if candidate.evidence.len() > MAX_EVIDENCE_SPANS
+            if candidate.evidence.len() > MAX_FACT_TEXT_SPANS
                 || candidate.roles.len() > input.limits().candidates.max_roles
             {
                 return Err(ComposeReason::LimitExceeded);
@@ -337,15 +337,14 @@ pub mod composition {
         }
 
         fn span(self, input: &ComposeInput<'_>) -> Result<Span, ComposeReason> {
-            self.into_ref()
-                .verify(input.findings(), input.text())
+            input
+                .verify_citation(self.into_ref())
                 .map(|citation| citation.span())
-                .map_err(|_| ComposeReason::MalformedCitation)
         }
 
         fn time_quote(self, input: &ComposeInput<'_>) -> Option<(CitationRef, Span)> {
             let quote = self.into_ref();
-            let verified = quote.verify(input.findings(), input.text()).ok()?;
+            let verified = input.verify_citation(quote).ok()?;
             if let Some(finding) = verified.finding() {
                 if input.schema().detection_labels().kind(finding.label)
                     != Some(LabelGroupKind::TimeExpression)
@@ -393,7 +392,7 @@ pub mod composition {
                 return Ok(slot);
             };
             let input = self.input;
-            let Ok(quote) = citation.verify(input.findings(), input.text()) else {
+            let Ok(quote) = input.verify_citation(citation) else {
                 return Ok(slot);
             };
             let labels = input.schema().detection_labels();
@@ -408,7 +407,7 @@ pub mod composition {
 
             let span = quote.span();
             let key = |span: Span| (span.start(), span.end());
-            let findings = input.findings().as_slice();
+            let findings = input.window_findings();
             let start = findings.partition_point(|finding| key(finding.span) < key(span));
             let mut entity = None;
             let mut ambiguous = false;
@@ -437,8 +436,9 @@ pub mod composition {
 
         fn is_time_quote(&self, span: Span) -> bool {
             self.times.iter().any(|time| {
-                time.verify_quote(self.input.findings(), self.input.text())
-                    .is_ok_and(|quote| quote.is_some_and(|quote| quote.span() == span))
+                time.citation()
+                    .and_then(|quote| self.input.verify_citation(quote).ok())
+                    .is_some_and(|quote| quote.span() == span)
             })
         }
     }

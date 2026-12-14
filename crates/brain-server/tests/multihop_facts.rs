@@ -734,9 +734,12 @@ async fn fact_has_entity_subject_and_evidence_span() {
     };
     assert_eq!(
         assertion.predicate,
-        Predicate::Canonical(extracted_postings.predicate)
+        Predicate::Declared(extracted_postings.predicate)
     );
-    assert_eq!(assertion.evidence()[0].slice(EXTRACTED).unwrap(), QUOTE);
+    assert_eq!(
+        assertion.fact_text.spans()[0].slice(EXTRACTED).unwrap(),
+        QUOTE
+    );
     let AdmitReceiptView::Completed { outcomes, .. } = &projection.receipt.as_ref().unwrap().admit
     else {
         panic!("expected completed admission");
@@ -1086,7 +1089,7 @@ async fn extraction_receipt_records_every_dropped_candidate() {
     let assertion = mixed_set.rows().next().unwrap();
     assert_eq!(
         *assertion.assertion().predicate(),
-        Predicate::Canonical(fact_postings(path, fact, &mixed).predicate)
+        Predicate::Declared(fact_postings(path, fact, &mixed).predicate)
     );
     let StageState::Completed(composed) = mixed_set.receipt().compose() else {
         panic!("expected stored composition");

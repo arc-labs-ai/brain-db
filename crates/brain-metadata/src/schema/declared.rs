@@ -213,6 +213,14 @@ impl ActiveVocabulary {
                     );
                 }
                 SchemaItem::Predicate(decl) => {
+                    // System predicates are reserved for authored procedural claims.
+                    if decl
+                        .name
+                        .split_once(':')
+                        .is_some_and(|(namespace, _)| namespace == SYSTEM_SCHEMA_NAMESPACE)
+                    {
+                        continue;
+                    }
                     budget.entry(&decl.name)?;
                     predicates.insert(
                         decl.name.as_str(),

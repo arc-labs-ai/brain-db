@@ -1120,7 +1120,8 @@ impl EventPosting {
             || event.witnesses().any(|(witness, _)| {
                 witness.memory_id() != row.id().memory_id()
                     || !assertion
-                        .evidence()
+                        .fact_text()
+                        .spans()
                         .iter()
                         .any(|span| span.start() == witness.start() && span.end() == witness.end())
             })

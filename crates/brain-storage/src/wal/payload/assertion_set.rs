@@ -2,17 +2,23 @@ use brain_core::nodes::assertion::{Assertion, SlotRole};
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRow, AdmitRows,
     AssertionSetRows, ComposeDisposition, ComposeFailure, ComposeReason, ComposeReceiptRow,
-    ComposeRows, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
-    DetectFailure, DetectFindings, DetectedSpan, DetectionLabelId, DowngradeReason,
-    SchemaGenerationId, SlotDowngrade, SpanId, StageState, TimeRejectionPath,
-    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+    ComposeRows, ComposeWindowFailure, DerivationError, DerivationGeneration, DerivationKey,
+    DerivationReceipt, DetectFailure, DetectFindings, DetectedSpan, DetectionLabelId,
+    DowngradeReason, SchemaGenerationId, SlotDowngrade, SpanId, StageState, TimeRejectionPath,
+    MAX_COMPOSE_WINDOWS, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::time::{Span, SpanError};
 
 use super::{is_tenant_memory, Reader, WalPayloadError, MAX_DERIVATION_RECORD_BYTES};
 
-const MAX_RECEIPT_ROWS: usize =
-    2 * MAX_DETECTED_SPANS + 2 * MAX_DERIVATION_CANDIDATES + MAX_SLOT_DOWNGRADES;
+// The four-byte prefix is the reserved system namespace, which cannot
+// begin an unversioned assertion set keyed by a tenant memory.
+const ASSERTION_SET_FORMAT: [u8; 5] = [0, 0, 0, 0, 1];
+
+const MAX_RECEIPT_ROWS: usize = 2 * MAX_DETECTED_SPANS
+    + 2 * MAX_DERIVATION_CANDIDATES
+    + MAX_SLOT_DOWNGRADES
+    + MAX_COMPOSE_WINDOWS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssertionSetCodecLimits {
@@ -33,6 +39,8 @@ impl AssertionSetCodecLimits {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssertionSetCodecError {
+    #[error("unsupported assertion set format")]
+    Format,
     #[error("assertion set exceeds its {0}-byte limit")]
     ByteLimit(usize),
     #[error("{section} count {count} exceeds its limit of {limit}")]
@@ -78,6 +86,7 @@ pub fn encode_assertion_set_rows(
         bytes: Vec::new(),
         max: limits.max_bytes,
     };
+    out.put(&ASSERTION_SET_FORMAT)?;
     out.put(&key.memory_id().to_be_bytes())?;
     out.put(&key.generation().get().to_le_bytes())?;
     out.put(&rows.source_revision().to_le_bytes())?;
@@ -99,6 +108,9 @@ pub fn decode_assertion_set_rows(
         return Err(AssertionSetCodecError::ByteLimit(limits.max_bytes));
     }
     let mut r = Reader::new(bytes);
+    if r.take(ASSERTION_SET_FORMAT.len())? != ASSERTION_SET_FORMAT {
+        return Err(AssertionSetCodecError::Format);
+    }
     let memory_id = r.memory_id()?;
     if !is_tenant_memory(memory_id) {
         return Err(AssertionSetCodecError::Scope);
@@ -221,6 +233,7 @@ impl<'a> ReceiptRows<'a> {
             + compose.used().len()
             + compose.unused().len()
             + compose.outcomes().len()
+            + compose.window_failures().len()
             + admit.outcomes().len()
             + admit.downgrades().len();
         check_count("receipt rows", count, limit)?;
@@ -254,7 +267,7 @@ impl<'a> ReceiptRows<'a> {
             out.put(&row.role.ordinal().to_le_bytes())?;
             out.byte(downgrade_tag(row.reason))?;
         }
-        Ok(())
+        encode_window_failures(self.compose.window_failures(), out)
     }
 }
 
@@ -291,12 +304,42 @@ fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
     Ok(())
 }
 
+fn encode_window_failures(failures: &[ComposeWindowFailure], out: &mut Writer) -> CodecResult<()> {
+    if !failures.is_empty() {
+        out.count(failures.len())?;
+        for failure in failures {
+            out.put(&failure.window.to_le_bytes())?;
+            out.put(&failure.span.start().to_le_bytes())?;
+            out.put(&failure.span.end().to_le_bytes())?;
+            out.byte(compose_failure_tag(failure.reason))?;
+        }
+    }
+    Ok(())
+}
+
 struct ReceiptReader<'a> {
     bytes: Reader<'a>,
     remaining_rows: usize,
 }
 
 impl ReceiptReader<'_> {
+    fn window_failures(&mut self) -> CodecResult<Box<[ComposeWindowFailure]>> {
+        if self.bytes.is_at_end() {
+            return Ok(Box::default());
+        }
+        let failures = self.rows("compose window failures", MAX_COMPOSE_WINDOWS, 13, |r| {
+            Ok(ComposeWindowFailure {
+                window: r.u32_le()?,
+                span: Span::new(r.u32_le()?, r.u32_le()?)?,
+                reason: read_compose_failure(r)?,
+            })
+        })?;
+        if failures.is_empty() {
+            return Err(AssertionSetCodecError::TrailingBytes("receipt"));
+        }
+        Ok(failures.into_boxed_slice())
+    }
+
     fn rows<T>(
         &mut self,
         section: &'static str,
@@ -351,6 +394,7 @@ fn decode_receipt(
             reason: read_downgrade_reason(r)?,
         })
     })?;
+    let compose = compose.with_window_failures(r.window_failures()?)?;
     if !r.bytes.is_at_end() {
         return Err(AssertionSetCodecError::TrailingBytes("receipt"));
     }
@@ -423,13 +467,15 @@ pub fn encode_failed_derivation_receipt(
             out.put(&[0, detect_failure_tag(*reason)])?;
         }
         (StageState::Completed(findings), StageState::Failed(reason), StageState::NotRun) => {
+            let failures = receipt.compose_window_failures();
             check_count(
                 "receipt rows",
-                findings.as_slice().len(),
+                findings.as_slice().len() + failures.len(),
                 limits.max_receipt_rows,
             )?;
             out.put(&[1, compose_failure_tag(*reason)])?;
             encode_findings(findings.as_slice(), &mut out)?;
+            encode_window_failures(failures, &mut out)?;
         }
         (
             StageState::Completed(findings),
@@ -439,11 +485,13 @@ pub fn encode_failed_derivation_receipt(
             let count = findings.as_slice().len()
                 + compose.used().len()
                 + compose.unused().len()
-                + compose.outcomes().len();
+                + compose.outcomes().len()
+                + compose.window_failures().len();
             check_count("receipt rows", count, limits.max_receipt_rows)?;
             out.put(&[2, admit_failure_tag(*reason)])?;
             encode_findings(findings.as_slice(), &mut out)?;
             encode_compose(compose, &mut out)?;
+            encode_window_failures(compose.window_failures(), &mut out)?;
         }
         _ => return Err(DerivationError::StageOrder.into()),
     }
@@ -475,12 +523,14 @@ pub fn decode_failed_derivation_receipt(
                 StageState::Completed(findings),
                 StageState::Failed(reason),
                 StageState::NotRun,
-            )
+            )?
+            .with_failed_compose_windows(r.window_failures()?)
         }
         2 => {
             let reason = read_admit_failure(&mut r.bytes)?;
             let findings = decode_findings(&mut r)?;
             let compose = decode_compose(&mut r, findings.as_slice().len())?;
+            let compose = compose.with_window_failures(r.window_failures()?)?;
             DerivationReceipt::new(
                 StageState::Completed(findings),
                 StageState::Completed(compose),
@@ -768,8 +818,9 @@ mod row {
             Ok(())
         }
 
-        fn serialize_str(self, _: &str) -> CodecResult<()> {
-            Err(unsupported())
+        fn serialize_str(self, value: &str) -> CodecResult<()> {
+            self.0.count(value.len())?;
+            self.0.put(value.as_bytes())
         }
 
         fn serialize_char(self, _: char) -> CodecResult<()> {
@@ -944,6 +995,17 @@ mod row {
             visitor.visit_borrowed_bytes(self.0.take(16)?)
         }
 
+        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
+            let len = self.0.u32_le()? as usize;
+            let text = std::str::from_utf8(self.0.take(len)?)
+                .map_err(|err| Error::Row(err.to_string()))?;
+            visitor.visit_borrowed_str(text)
+        }
+
+        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
+            self.deserialize_str(visitor)
+        }
+
         fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> CodecResult<V::Value> {
             visitor.visit_unit()
         }
@@ -953,7 +1015,7 @@ mod row {
         }
 
         serde::forward_to_deserialize_any! {
-            char str string byte_buf unit_struct tuple_struct map identifier ignored_any
+            char byte_buf unit_struct tuple_struct map identifier ignored_any
         }
     }
 

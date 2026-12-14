@@ -3,12 +3,17 @@ use std::pin::Pin;
 use std::time::Instant;
 
 use brain_core::nodes::assertion_derivation::{
-    AssertionSchema, CandidateOutcome, CandidatePredicate, ComposeFailure, ComposeLimits,
-    ComposeReason, ComposedAssertions, ComposedCandidate, DerivationError, DetectFailure,
-    DetectedMatch, DetectedSpans, DetectionLabels, SchemaGenerationId, MAX_DERIVATION_CANDIDATES,
+    AssertionSchema, CandidateOutcome, CandidatePredicate, CitationRef, ComposeFailure,
+    ComposeLimits, ComposeReason, ComposedAssertions, ComposedCandidate, DerivationError,
+    DetectFailure, DetectedMatch, DetectedSpan, DetectedSpans, DetectionLabels, SchemaGenerationId,
+    SpanId, VerifiedCitation, MAX_DERIVATION_CANDIDATES,
 };
 use brain_core::nodes::source_context::SourceContext;
+use brain_core::time::{EventTime, Span};
 use brain_core::MemoryId;
+
+mod windows;
+pub use windows::{compose_windows, ComposeWindowLimits, ComposeWindowsError};
 
 pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -92,6 +97,14 @@ pub struct ComposeInput<'a> {
     schema: &'a AssertionSchema,
     deadline: Instant,
     limits: ComposeStageLimits,
+    window: Option<ComposeWindowContext<'a>>,
+}
+
+struct ComposeWindowContext<'a> {
+    span: Span,
+    findings: &'a [DetectedSpan],
+    entities: &'a [DetectedSpan],
+    times: &'a [(u32, EventTime)],
 }
 
 impl<'a> ComposeInput<'a> {
@@ -113,11 +126,33 @@ impl<'a> ComposeInput<'a> {
             schema,
             deadline,
             limits,
+            window: None,
         })
     }
 
     #[must_use]
-    pub const fn text(&self) -> &'a str {
+    pub fn text(&self) -> &'a str {
+        self.window.as_ref().map_or(self.text, |window| {
+            window
+                .span
+                .slice(self.text)
+                .expect("window follows sentence boundaries")
+        })
+    }
+
+    /// The offset of the window text in the source's UTF-8 bytes.
+    #[must_use]
+    pub fn text_start(&self) -> u32 {
+        self.window.as_ref().map_or(0, |window| window.span.start())
+    }
+
+    #[must_use]
+    pub const fn is_windowed(&self) -> bool {
+        self.window.is_some()
+    }
+
+    #[must_use]
+    pub const fn memory_text(&self) -> &'a str {
         self.text
     }
 
@@ -127,8 +162,52 @@ impl<'a> ComposeInput<'a> {
     }
 
     #[must_use]
-    pub const fn findings(&self) -> &'a DetectedSpans {
-        self.findings
+    pub fn window_findings(&self) -> &'a [DetectedSpan] {
+        self.window
+            .as_ref()
+            .map_or(self.findings.as_slice(), |window| window.findings)
+    }
+
+    #[must_use]
+    pub fn carried_entities(&self) -> &'a [DetectedSpan] {
+        self.window.as_ref().map_or(&[], |window| window.entities)
+    }
+
+    #[must_use]
+    pub fn carried_times(&self) -> &'a [(u32, EventTime)] {
+        self.window.as_ref().map_or(&[], |window| window.times)
+    }
+
+    pub fn verify_citation(
+        &self,
+        citation: CitationRef,
+    ) -> Result<VerifiedCitation<'a>, ComposeReason> {
+        if let Some(window) = &self.window {
+            let visible = match citation {
+                CitationRef::Finding(id) => {
+                    self.local_finding(id) || window.entities.iter().any(|entity| entity.id == id)
+                }
+                CitationRef::Text(span) => self.local_span(span),
+            };
+            if !visible {
+                return Err(ComposeReason::MalformedCitation);
+            }
+        }
+        citation
+            .verify(self.findings, self.text)
+            .map_err(|_| ComposeReason::MalformedCitation)
+    }
+
+    fn local_finding(&self, id: SpanId) -> bool {
+        self.window_findings()
+            .binary_search_by_key(&id, |row| row.id)
+            .is_ok()
+    }
+
+    fn local_span(&self, span: Span) -> bool {
+        self.window.as_ref().is_none_or(|window| {
+            span.start() >= window.span.start() && span.end() <= window.span.end()
+        })
     }
 
     #[must_use]
@@ -166,7 +245,7 @@ impl<'a> ComposeInput<'a> {
         }
         for row in &mut candidates {
             if let CandidateOutcome::Decoded(candidate) = &row.outcome {
-                if let Err(reason) = self.check_predicate(candidate.predicate()) {
+                if let Err(reason) = self.check_candidate(candidate) {
                     row.outcome = CandidateOutcome::Rejected(reason);
                 }
             }
@@ -181,6 +260,26 @@ impl<'a> ComposeInput<'a> {
         })
     }
 
+    fn check_candidate(
+        &self,
+        candidate: &brain_core::nodes::assertion_derivation::AssertionCandidate,
+    ) -> Result<(), ComposeReason> {
+        self.check_predicate(candidate.predicate())?;
+        if self.is_windowed() {
+            for citation in candidate.citations() {
+                self.verify_citation(citation)?;
+            }
+            // The evidence belongs to this window. Carried IDs can bind its roles.
+            if candidate.evidence().iter().any(|citation| match *citation {
+                CitationRef::Finding(id) => !self.local_finding(id),
+                CitationRef::Text(span) => !self.local_span(span),
+            }) {
+                return Err(ComposeReason::MalformedCitation);
+            }
+        }
+        Ok(())
+    }
+
     fn check_predicate(&self, predicate: CandidatePredicate) -> Result<(), ComposeReason> {
         let surface = match predicate {
             CandidatePredicate::Declared { id, .. } if self.schema.predicate(id).is_none() => {
@@ -189,6 +288,9 @@ impl<'a> ComposeInput<'a> {
             CandidatePredicate::Declared { surface, .. }
             | CandidatePredicate::Unresolved { surface } => surface,
         };
+        if !self.local_span(surface) {
+            return Err(ComposeReason::MalformedCitation);
+        }
         surface
             .slice(self.text)
             .map_err(|_| ComposeReason::MalformedCitation)?;
@@ -197,7 +299,7 @@ impl<'a> ComposeInput<'a> {
 }
 
 pub trait ComposePort {
-    /// One compose attempt makes at most one provider request for the memory.
+    /// Compose one window. Byte citations and finding IDs address the source memory.
     fn compose<'a>(
         &'a self,
         input: ComposeInput<'a>,

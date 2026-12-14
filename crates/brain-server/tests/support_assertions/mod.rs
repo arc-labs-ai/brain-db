@@ -9,6 +9,7 @@ use brain_core::time::Span;
 use brain_core::MemoryId;
 use brain_extractors::classifier::model::ClassifiedSpan;
 use brain_extractors::{ClassifierConfig, ClassifierModel, ExtractorError};
+use brain_metadata::api_keys::bits;
 use brain_protocol::ops::assertion_read::AssertionInspectView;
 use brain_protocol::ops::memory::{
     EncodeRequest, EncodeResponse, ForgetRequest, MemoryInspectRequest, MemoryInspectResponse,
@@ -16,6 +17,7 @@ use brain_protocol::ops::memory::{
 use brain_protocol::ops::relation::{RelationListFromRequest, RelationView};
 use brain_protocol::schema::SchemaItem;
 use brain_protocol::{ErrorCodeWire, ForgetMode, RequestBody, ResponseBody, WaitMode};
+use brain_protocol::{SchemaScope, SchemaUploadRequest};
 use brain_server::shard::{
     credential_resolver::ShardCredentials, ShardClassifier, ShardDeps, ShardSpawnConfig,
 };
@@ -159,6 +161,27 @@ impl Script {
     pub async fn start(&self, path: &Path) -> (Server, Client, Subscription) {
         let (server, mut client) = self.boot(path).await;
         client.create_space(SPACE, SUBJECT).await;
+        let token = server.mint_with_may_act(
+            "schema-fixture",
+            *uuid::Uuid::now_v7().as_bytes(),
+            bits::ACT_AS | bits::SCHEMA_UPLOAD,
+            vec![SPACE.namespace.into()],
+        );
+        let mut schema_client = Client::connect_with_token(&server, &token).await;
+        let mut act_as = SPACE.act_as(SUBJECT).unwrap();
+        act_as.grant = bits::SCHEMA_UPLOAD;
+        let (_, uploaded) = schema_client
+            .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+                schema_document: include_str!("../fixtures/assertion-invariants.brain").into(),
+                dry_run: false,
+                act_as: Some(act_as),
+                scope: SchemaScope::Space,
+            }))
+            .await;
+        let ResponseBody::SchemaUpload(uploaded) = uploaded else {
+            panic!("{uploaded:?}");
+        };
+        assert!(uploaded.validation_errors.is_empty(), "{uploaded:?}");
         let events = Subscription::open(&server, SPACE).await;
         (server, client, events)
     }

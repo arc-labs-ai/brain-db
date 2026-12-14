@@ -13,6 +13,8 @@ pub mod bootstrap;
 #[cfg(target_os = "linux")]
 mod extraction_worker_client;
 #[cfg(target_os = "linux")]
+pub use extraction_worker_client::detect_on_socket;
+#[cfg(target_os = "linux")]
 extern crate self as brain_server;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/space_extraction.rs"]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use brain_core::nodes::assertion::AssertionTime;
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, CandidateOutcome, ComposedAssertions, DetectedSpans, ProposedTime,
+    AdmissionReason, CandidateOutcome, ComposedCandidate, DetectedSpans, ProposedTime,
     ProposedTimeUse, VerifiedCitation,
 };
 use brain_core::nodes::source_context::SourceContext;
@@ -16,14 +16,13 @@ type TimeOutcome = Result<AssertionTime, AdmissionReason>;
 type Dependencies = SmallVec<[usize; 3]>;
 
 pub struct ValidatedCandidateGraph<'a> {
-    composed: &'a ComposedAssertions,
+    rows: &'a [ComposedCandidate],
     times: Vec<Result<CandidateTimes<'a>, AdmissionReason>>,
     order: Vec<usize>,
 }
 
 impl<'a> ValidatedCandidateGraph<'a> {
-    pub fn new(composed: &'a ComposedAssertions, text: &str, findings: &DetectedSpans) -> Self {
-        let rows = composed.as_slice();
+    pub fn new(rows: &'a [ComposedCandidate], text: &str, findings: &DetectedSpans) -> Self {
         let by_ordinal: HashMap<_, _> = rows
             .iter()
             .enumerate()
@@ -53,11 +52,7 @@ impl<'a> ValidatedCandidateGraph<'a> {
             .collect();
         let order = dependency_order(&edges);
         refuse_cycles(&edges, &order, &mut times);
-        Self {
-            composed,
-            times,
-            order,
-        }
+        Self { rows, times, order }
     }
 
     pub fn resolve_times(
@@ -65,7 +60,7 @@ impl<'a> ValidatedCandidateGraph<'a> {
         source: Option<&SourceContext>,
         mut check_admission: impl FnMut(u32, &AssertionTime) -> Result<(), AdmissionReason>,
     ) -> Vec<(u32, TimeOutcome)> {
-        let rows = self.composed.as_slice();
+        let rows = self.rows;
         let calendar = Calendar {
             said_at: source.and_then(SourceContext::said_at),
             hemisphere: source

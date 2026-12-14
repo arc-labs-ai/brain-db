@@ -7,7 +7,9 @@ use thiserror::Error;
 use crate::ids::{EntityId, MemoryId, PredicateId};
 use crate::time::{EventTime, Span, SpanError};
 
-pub const MAX_EVIDENCE_SPANS: usize = 16;
+pub const MAX_FACT_TEXT_SPANS: usize = 16;
+pub const MAX_PREDICATE_LEMMA_BYTES: usize = 256;
+pub const MAX_PREDICATE_GLOSS_BYTES: usize = 256;
 pub const MAX_QUANTITIES: usize = 8;
 pub const MAX_SLOT_SPAN_BYTES: usize = 1024;
 pub const MAX_PREDICATE_SPAN_BYTES: usize = 256;
@@ -17,8 +19,10 @@ const MAX_SLOTS: usize = u16::MAX as usize + 1;
 
 #[derive(Debug, Error)]
 pub enum AssertionError {
-    #[error("evidence must contain at least one span")]
-    EmptyEvidence,
+    #[error("fact text must contain at least one span")]
+    EmptyFactText,
+    #[error("{0} must be nonempty, trimmed text without control characters")]
+    PredicateText(&'static str),
     #[error("{field} exceeds its limit of {limit}")]
     Limit { field: &'static str, limit: usize },
     #[error("invalid {field} citation {span:?}")]
@@ -45,11 +49,125 @@ pub enum AssertionError {
     ObservedValidity,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Predicate {
-    Canonical(PredicateId),
-    Unresolved { surface: Span },
+    Declared(PredicateId),
+    Open(OpenPredicate),
+}
+
+impl Predicate {
+    pub fn open(lemma: &str, gloss: &str, surface: Span) -> Result<Self, AssertionError> {
+        OpenPredicate::new(lemma, gloss, surface).map(Self::Open)
+    }
+
+    /// The open variant marks a fact with a generic relation.
+    #[must_use]
+    pub const fn is_generic_relation(&self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "OpenPredicateFields")]
+pub struct OpenPredicate {
+    lemma: Box<str>,
+    gloss: Box<str>,
+    surface: Span,
+}
+
+impl OpenPredicate {
+    pub fn new(lemma: &str, gloss: &str, surface: Span) -> Result<Self, AssertionError> {
+        Self::validate(lemma, gloss, surface)?;
+        Ok(Self {
+            lemma: lemma.into(),
+            gloss: gloss.into(),
+            surface,
+        })
+    }
+
+    fn validate(lemma: &str, gloss: &str, surface: Span) -> Result<(), AssertionError> {
+        validate_predicate_text(lemma, "predicate lemma", MAX_PREDICATE_LEMMA_BYTES)?;
+        validate_predicate_text(gloss, "predicate gloss", MAX_PREDICATE_GLOSS_BYTES)?;
+        check_span_limit(surface, "predicate surface", MAX_PREDICATE_SPAN_BYTES)
+    }
+
+    #[must_use]
+    pub fn lemma(&self) -> &str {
+        &self.lemma
+    }
+
+    #[must_use]
+    pub fn gloss(&self) -> &str {
+        &self.gloss
+    }
+
+    #[must_use]
+    pub const fn surface(&self) -> Span {
+        self.surface
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenPredicateFields {
+    lemma: Box<str>,
+    gloss: Box<str>,
+    surface: Span,
+}
+
+impl TryFrom<OpenPredicateFields> for OpenPredicate {
+    type Error = AssertionError;
+
+    fn try_from(fields: OpenPredicateFields) -> Result<Self, Self::Error> {
+        Self::validate(&fields.lemma, &fields.gloss, fields.surface)?;
+        Ok(Self {
+            lemma: fields.lemma,
+            gloss: fields.gloss,
+            surface: fields.surface,
+        })
+    }
+}
+
+fn validate_predicate_text(
+    text: &str,
+    field: &'static str,
+    limit: usize,
+) -> Result<(), AssertionError> {
+    if text.len() > limit {
+        return Err(AssertionError::Limit { field, limit });
+    }
+    if text.is_empty() || text.trim() != text || text.chars().any(char::is_control) {
+        return Err(AssertionError::PredicateText(field));
+    }
+    Ok(())
+}
+
+/// Source spans that state the fact, in citation order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "BoundedRows<Span, MAX_FACT_TEXT_SPANS>")]
+pub struct FactText(BoundedRows<Span, MAX_FACT_TEXT_SPANS>);
+
+impl FactText {
+    pub fn new(spans: Vec<Span>) -> Result<Self, AssertionError> {
+        Self::try_from(BoundedRows::new(spans, "fact text spans")?)
+    }
+
+    #[must_use]
+    pub fn spans(&self) -> &[Span] {
+        &self.0 .0
+    }
+}
+
+impl TryFrom<BoundedRows<Span, MAX_FACT_TEXT_SPANS>> for FactText {
+    type Error = AssertionError;
+
+    fn try_from(spans: BoundedRows<Span, MAX_FACT_TEXT_SPANS>) -> Result<Self, Self::Error> {
+        if spans.0.is_empty() {
+            return Err(AssertionError::EmptyFactText);
+        }
+        Ok(Self(spans))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -168,7 +286,31 @@ impl SlotValue {
     }
 }
 
-/// An ordinal in the assertion's ordered roles.
+/// Coarse participants and cited circumstances. Time and quantities have
+/// dedicated typed fields on the assertion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum FactRole {
+    Agent = 0,
+    PatientTheme = 1,
+    Recipient = 2,
+    Beneficiary = 3,
+    Companion = 4,
+    Place = 5,
+    Purpose = 6,
+    Reason = 7,
+    Manner = 8,
+    Condition = 9,
+}
+
+impl From<FactRole> for SlotRole {
+    fn from(role: FactRole) -> Self {
+        Self::new(role as u16)
+    }
+}
+
+/// An ordinal in the assertion's ordered roles. For a declared predicate
+/// the active declaration defines the ordinal.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SlotRole(u16);
@@ -406,39 +548,16 @@ impl TryFrom<AssertionTimeFields> for AssertionTime {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Assertion {
-    fields: AssertionFields,
+    fields: AssertionParts,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AssertionFields {
-    memory_id: MemoryId,
-    local_id: u32,
-    evidence: BoundedRows<Span, MAX_EVIDENCE_SPANS>,
-    reporter: Option<SlotValue>,
-    predicate: Predicate,
-    fact_type: FactType,
-    slots: Slots,
-    polarity: Polarity,
-    modality: Modality,
-    time: AssertionTime,
-}
-
-impl TryFrom<AssertionFields> for Assertion {
-    type Error = AssertionError;
-
-    fn try_from(fields: AssertionFields) -> Result<Self, Self::Error> {
-        if fields.evidence.0.is_empty() {
-            return Err(AssertionError::EmptyEvidence);
-        }
+impl Assertion {
+    fn from_parts(fields: AssertionParts) -> Result<Self, AssertionError> {
         if !fields.fact_type.allows(fields.modality) {
             return Err(AssertionError::InvalidModality {
                 fact_type: fields.fact_type,
                 modality: fields.modality,
             });
-        }
-        if let Predicate::Unresolved { surface } = fields.predicate {
-            check_span_limit(surface, "predicate surface", MAX_PREDICATE_SPAN_BYTES)?;
         }
         let assertion = Self { fields };
         for (field, value) in assertion.slot_values() {
@@ -450,48 +569,39 @@ impl TryFrom<AssertionFields> for Assertion {
 
 impl<'de> Deserialize<'de> for Assertion {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::try_from(AssertionFields::deserialize(deserializer)?).map_err(de::Error::custom)
+        Self::from_parts(AssertionParts::deserialize(deserializer)?).map_err(de::Error::custom)
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionParts {
+    pub memory_id: MemoryId,
+    pub local_id: u32,
+    pub fact_text: FactText,
+    pub reporter: Option<SlotValue>,
+    pub predicate: Predicate,
+    pub fact_type: FactType,
+    pub slots: Slots,
+    pub polarity: Polarity,
+    pub modality: Modality,
+    pub time: AssertionTime,
+}
+
 impl Assertion {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        memory_id: MemoryId,
-        local_id: u32,
-        evidence: Vec<Span>,
-        reporter: Option<SlotValue>,
-        predicate: Predicate,
-        fact_type: FactType,
-        slots: Slots,
-        polarity: Polarity,
-        modality: Modality,
-        time: AssertionTime,
-        memory_text: &str,
-    ) -> Result<Self, AssertionError> {
-        let assertion = Self::try_from(AssertionFields {
-            memory_id,
-            local_id,
-            evidence: BoundedRows::new(evidence, "evidence spans")?,
-            reporter,
-            predicate,
-            fact_type,
-            slots,
-            polarity,
-            modality,
-            time,
-        })?;
+    pub fn new(parts: AssertionParts, memory_text: &str) -> Result<Self, AssertionError> {
+        let assertion = Self::from_parts(parts)?;
         assertion.validate_for_text(memory_text)?;
         Ok(assertion)
     }
 
     /// Decoded assertions require citation checks against the live source before use.
     pub fn validate_for_text(&self, memory_text: &str) -> Result<(), AssertionError> {
-        for &span in self.evidence() {
-            check_citation(span, "evidence", memory_text)?;
+        for &span in self.fact_text().spans() {
+            check_citation(span, "fact text", memory_text)?;
         }
-        if let Predicate::Unresolved { surface } = *self.predicate() {
-            check_citation(surface, "predicate surface", memory_text)?;
+        if let Predicate::Open(open) = self.predicate() {
+            check_citation(open.surface(), "predicate surface", memory_text)?;
         }
         for (field, value) in self.slot_values() {
             if let Some(span) = value.cited_span() {
@@ -527,8 +637,8 @@ impl Assertion {
     }
 
     #[must_use]
-    pub fn evidence(&self) -> &[Span] {
-        &self.fields.evidence.0
+    pub const fn fact_text(&self) -> &FactText {
+        &self.fields.fact_text
     }
 
     #[must_use]

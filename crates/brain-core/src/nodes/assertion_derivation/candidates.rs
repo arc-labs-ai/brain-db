@@ -1,14 +1,14 @@
 use thiserror::Error;
 
 use super::{
-    check_count, sort_ordinals, ComposeDisposition, ComposeReceiptRow, ComposeRows,
-    DerivationError, DetectionLabelId, DetectionLabels, MAX_DERIVATION_CANDIDATES,
-    MAX_DETECTED_SPANS,
+    check_count, check_window_failures, sort_ordinals, ComposeDisposition, ComposeReceiptRow,
+    ComposeRows, ComposeWindowFailure, DerivationError, DetectionLabelId, DetectionLabels,
+    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
 use super::{TimeRejectionPath, MAX_TIME_PROPOSALS};
 use crate::nodes::assertion::{
     AssertionError, AssertionLiteral, FactType, Modality, Polarity, Quantity, SlotRole, SourceRole,
-    MAX_EVIDENCE_SPANS, MAX_QUANTITIES,
+    MAX_FACT_TEXT_SPANS, MAX_QUANTITIES,
 };
 use crate::time::{Span, SpanError, TimeExpression};
 use crate::PredicateId;
@@ -381,7 +381,7 @@ impl AssertionCandidate {
         modality: Modality,
         times: Vec<ProposedTime>,
     ) -> Result<Self, ComposeReason> {
-        if evidence.len() > MAX_EVIDENCE_SPANS
+        if evidence.len() > MAX_FACT_TEXT_SPANS
             || quantities.len() > MAX_QUANTITIES
             || roles.len() > usize::from(u16::MAX) + 1
             || times.len() > MAX_TIME_PROPOSALS
@@ -453,6 +453,22 @@ impl AssertionCandidate {
         &self.times
     }
 
+    pub fn remap_time_references(&mut self, map: impl Fn(u32) -> u32) {
+        for time in &mut self.times {
+            match time {
+                ProposedTime::Expression { expression, .. } => {
+                    expression.remap_assertion_anchor(&map)
+                }
+                ProposedTime::BetweenAssertions { start, end, .. } => {
+                    *start = map(*start);
+                    *end = map(*end);
+                }
+                ProposedTime::AfterAssertion { anchor, .. } => *anchor = map(*anchor),
+                ProposedTime::ObservedAsOf | ProposedTime::Unanchored { .. } => {}
+            }
+        }
+    }
+
     pub fn citations(&self) -> impl Iterator<Item = CitationRef> + '_ {
         let surface = match self.predicate {
             CandidatePredicate::Declared { surface, .. }
@@ -500,7 +516,10 @@ impl ComposedCandidate {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ComposedAssertions(Box<[ComposedCandidate]>);
+pub struct ComposedAssertions {
+    candidates: Box<[ComposedCandidate]>,
+    window_failures: Box<[ComposeWindowFailure]>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ComposeLimits {
@@ -527,12 +546,29 @@ impl ComposedAssertions {
             .sum();
         check_count("composed roles", role_count, limits.max_roles)?;
         sort_ordinals(&mut outcomes, |row| row.ordinal)?;
-        Ok(Self(outcomes.into_boxed_slice()))
+        Ok(Self {
+            candidates: outcomes.into_boxed_slice(),
+            window_failures: Box::default(),
+        })
     }
 
     #[must_use]
     pub fn as_slice(&self) -> &[ComposedCandidate] {
-        &self.0
+        &self.candidates
+    }
+
+    #[must_use]
+    pub fn into_candidates(self) -> Box<[ComposedCandidate]> {
+        self.candidates
+    }
+
+    pub fn with_window_failures(
+        mut self,
+        failures: Box<[ComposeWindowFailure]>,
+    ) -> Result<Self, DerivationError> {
+        check_window_failures(&failures)?;
+        self.window_failures = failures;
+        Ok(self)
     }
 
     /// A finding counts as used when a decoded candidate cites its ID.
@@ -561,6 +597,7 @@ impl ComposedAssertions {
                 .iter()
                 .map(ComposedCandidate::receipt_row)
                 .collect(),
-        )
+        )?
+        .with_window_failures(self.window_failures.clone())
     }
 }

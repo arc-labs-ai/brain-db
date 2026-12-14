@@ -22,6 +22,7 @@ pub use time_path::{TimeRejectionPath, MAX_TIME_PROPOSALS};
 pub const MAX_DERIVATION_CANDIDATES: usize = 512;
 pub const MAX_DETECTED_SPANS: usize = 4096;
 pub const MAX_SLOT_DOWNGRADES: usize = 4096;
+pub const MAX_COMPOSE_WINDOWS: usize = MAX_DERIVATION_CANDIDATES;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SchemaGenerationId([u8; 32]);
@@ -464,6 +465,8 @@ pub enum DerivationError {
     StageOrder,
     #[error("compose receipt must partition all detection findings into used and unused IDs")]
     FindingPartition,
+    #[error("compose window failures must be distinct and in source order")]
+    ComposeWindowOrder,
     #[error("admission disposition disagrees with compose outcome at ordinal {0}")]
     CandidateDisposition(u32),
     #[error("admission does not account for every composed ordinal")]
@@ -512,6 +515,31 @@ pub enum ComposeFailure {
     Provider,
     InvalidOutput,
     LimitExceeded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComposeWindowFailure {
+    pub window: u32,
+    pub span: crate::time::Span,
+    pub reason: ComposeFailure,
+}
+
+fn check_window_failures(failures: &[ComposeWindowFailure]) -> Result<(), DerivationError> {
+    check_count(
+        "compose window failures",
+        failures.len(),
+        MAX_COMPOSE_WINDOWS,
+    )?;
+    if failures
+        .last()
+        .is_some_and(|row| row.window as usize >= MAX_COMPOSE_WINDOWS)
+        || failures.windows(2).any(|rows| {
+            rows[0].window >= rows[1].window || rows[0].span.end() > rows[1].span.start()
+        })
+    {
+        return Err(DerivationError::ComposeWindowOrder);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -575,6 +603,7 @@ pub struct ComposeRows {
     used: Box<[SpanId]>,
     unused: Box<[SpanId]>,
     outcomes: Box<[ComposeReceiptRow]>,
+    window_failures: Box<[ComposeWindowFailure]>,
 }
 
 impl ComposeRows {
@@ -601,6 +630,7 @@ impl ComposeRows {
             used: used.into_boxed_slice(),
             unused: unused.into_boxed_slice(),
             outcomes: outcomes.into_boxed_slice(),
+            window_failures: Box::default(),
         })
     }
 
@@ -624,6 +654,20 @@ impl ComposeRows {
     #[must_use]
     pub fn outcomes(&self) -> &[ComposeReceiptRow] {
         &self.outcomes
+    }
+
+    pub fn with_window_failures(
+        mut self,
+        failures: Box<[ComposeWindowFailure]>,
+    ) -> Result<Self, DerivationError> {
+        check_window_failures(&failures)?;
+        self.window_failures = failures;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn window_failures(&self) -> &[ComposeWindowFailure] {
+        &self.window_failures
     }
 }
 
@@ -745,6 +789,7 @@ pub struct DerivationReceipt {
     detect: DetectReceipt,
     compose: ComposeReceipt,
     admit: AdmitReceipt,
+    failed_compose_windows: Box<[ComposeWindowFailure]>,
 }
 
 impl DerivationReceipt {
@@ -768,6 +813,7 @@ impl DerivationReceipt {
             detect,
             compose,
             admit,
+            failed_compose_windows: Box::default(),
         })
     }
 
@@ -784,6 +830,26 @@ impl DerivationReceipt {
     #[must_use]
     pub const fn admit(&self) -> &AdmitReceipt {
         &self.admit
+    }
+
+    pub fn with_failed_compose_windows(
+        mut self,
+        failures: Box<[ComposeWindowFailure]>,
+    ) -> Result<Self, DerivationError> {
+        if !matches!(self.compose, StageState::Failed(_)) {
+            return Err(DerivationError::StageOrder);
+        }
+        check_window_failures(&failures)?;
+        self.failed_compose_windows = failures;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn compose_window_failures(&self) -> &[ComposeWindowFailure] {
+        match &self.compose {
+            StageState::Completed(rows) => rows.window_failures(),
+            _ => &self.failed_compose_windows,
+        }
     }
 }
 

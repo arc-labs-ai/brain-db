@@ -10,11 +10,13 @@ use brain_core::nodes::assertion::{
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AssertionCandidate, AssertionSchema,
     AssertionSetRows, CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot,
-    CitationRef, ComposeDisposition, ComposeLimits, ComposeReason, ComposeReceiptRow,
-    ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-    DerivationKey, DetectFailure, DetectedMatch, DetectedSpans, DowngradeReason, ProposedTime,
-    ProposedTimeUse, SlotDowngrade, SpanId, StageState, TimeRejectionPath,
+    CitationRef, ComposeDisposition, ComposeFailure, ComposeLimits, ComposeReason,
+    ComposeReceiptRow, ComposeWindowFailure, ComposedAssertions, ComposedCandidate,
+    DerivationAttemptContext, DerivationGeneration, DerivationKey, DetectFailure, DetectedMatch,
+    DetectedSpans, DowngradeReason, ProposedTime, ProposedTimeUse, SlotDowngrade, SpanId,
+    StageState, TimeRejectionPath,
 };
+use brain_core::nodes::source_context::{Locale, SourceContext, SourceIdentity};
 use brain_core::time::{
     Alignment, AnchorFailure, Bound, CivilDateTime, Direction, EventTime, RelativeAnchor, Span,
     TimeAnchor, TimeExpression, TimeExtent, TimeInterval, TimePoint, TimePrecision, TimeUnit,
@@ -34,7 +36,8 @@ use brain_extractors::classifier::{
     ClassifierDetectionConfig, ClassifierExtractor, ClassifierModel, ClassifierOffload,
 };
 use brain_extractors::framework::assertion_stages::{
-    ComposeInput, ComposePort, ComposeStageLimits, DetectInput, DetectLimits, DetectPort,
+    compose_windows, ComposeInput, ComposePort, ComposeStageLimits, ComposeWindowLimits,
+    DetectInput, DetectLimits, DetectPort,
 };
 use brain_extractors::llm::LlmComposer;
 use brain_extractors::ExtractorError;
@@ -108,7 +111,11 @@ const COMPOSE_LIMITS: ComposeLimits = ComposeLimits {
 };
 
 fn quote(text: &str) -> Span {
-    let start = TURN.find(text).unwrap();
+    quote_in(TURN, text)
+}
+
+fn quote_in(source: &str, text: &str) -> Span {
+    let start = source.find(text).unwrap();
     Span::new(
         start.try_into().unwrap(),
         (start + text.len()).try_into().unwrap(),
@@ -232,6 +239,10 @@ impl OwnerFixture {
     }
 
     fn seed_source(&self) {
+        self.seed_source_text(TURN);
+    }
+
+    fn seed_source_text(&self, text: &str) {
         let txn = self.db.write_txn().unwrap();
         let row = MemoryMetadata::new_active(
             self.memory,
@@ -265,7 +276,7 @@ impl OwnerFixture {
             Some(&self.keys),
             self.scope,
             self.memory,
-            TURN.as_bytes(),
+            text.as_bytes(),
         )
         .unwrap();
         extraction_queue_enqueue(&txn, self.memory, RECORDED_AT).unwrap();
@@ -601,13 +612,14 @@ struct ProviderScript {
 impl LlmClient for ProviderScript {
     fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
         Box::pin(async move {
-            assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
+            self.calls.fetch_add(1, Ordering::Relaxed);
             let [message] = request.messages.as_slice() else {
                 panic!("expected one utterance");
             };
             let prompt: Value = serde_json::from_str(&message.content).unwrap();
             assert_eq!(prompt["utterance"], TURN);
             assert_eq!(prompt["source"], Value::Null);
+            assert!(prompt.get("window").is_none());
             let findings = prompt["findings"].as_array().unwrap();
             assert_eq!(findings.len(), 3);
             for (id, text) in ["Lúna", "R7", "2040-03-10"].into_iter().enumerate() {
@@ -617,12 +629,10 @@ impl LlmClient for ProviderScript {
                 assert_eq!(findings[id]["start"], citation.start());
                 assert_eq!(findings[id]["end"], citation.end());
             }
-            let predicate = prompt["predicates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|predicate| predicate["key"] == PREDICATE)
-                .unwrap();
+            let [predicate] = prompt["predicates"].as_array().unwrap().as_slice() else {
+                panic!("expected only the uploaded predicate");
+            };
+            assert_eq!(predicate["key"], PREDICATE);
             assert_eq!(predicate["id"], json!(self.predicate));
             assert_eq!(predicate["relation"]["from_role"], json!(SlotRole::new(0)));
             assert_eq!(predicate["relation"]["to_role"], json!(SlotRole::new(1)));
@@ -1048,9 +1058,7 @@ fn admission_checks_schema_quotes_and_time_references_and_receipts_every_ordinal
     );
     assert_eq!(
         downgraded.predicate(),
-        &Predicate::Unresolved {
-            surface: quote("supplies")
-        }
+        &Predicate::open("supplies", "supplies", quote("supplies")).unwrap()
     );
     assert_eq!(
         downgraded.slots().values()[1],
@@ -1231,4 +1239,371 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
         ))
     ));
     assert_eq!(owner.snapshot(&owner.db.read_txn().unwrap()), published);
+}
+
+const LONG_TURN: &str =
+    "Lúna supplies R7 on 2040-03-10. The weather turned unexpectedly. It supplies Q8 the next day.";
+
+struct WindowProvider {
+    predicate: PredicateId,
+    source: Value,
+    prompts: Mutex<Vec<Value>>,
+    overlap: tokio::sync::Barrier,
+}
+
+impl LlmClient for WindowProvider {
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+        Box::pin(async move {
+            let prompt: Value = serde_json::from_str(&request.messages[0].content).unwrap();
+            let utterance = prompt["utterance"].as_str().unwrap();
+            assert_eq!(prompt["source"], self.source);
+            assert_eq!(
+                prompt["window"]["start"],
+                LONG_TURN.find(utterance).unwrap()
+            );
+            self.prompts.lock().unwrap().push(prompt.clone());
+            let first = utterance.starts_with("Lúna");
+            if !first {
+                // Both later windows must start before either one can complete.
+                self.overlap.wait().await;
+                if utterance.starts_with("The weather") {
+                    return std::future::pending().await;
+                }
+            }
+            let (evidence, object, time) = if first {
+                assert_eq!(prompt["window"]["entities"], json!([]));
+                assert_eq!(prompt["window"]["times"], json!([]));
+                assert_eq!(prompt["findings"].as_array().unwrap().len(), 3);
+                (
+                    "Lúna supplies R7",
+                    1,
+                    json!({"absolute": {
+                        "value": {"civil": CivilDateTime::new(2040, 3, 10, 0, 0, 0, 0).unwrap()},
+                        "precision": TimePrecision::Day,
+                        "use_as": "event",
+                        "quote": {"span_id": 2}
+                    }}),
+                )
+            } else {
+                let entities = prompt["window"]["entities"].as_array().unwrap();
+                assert!(entities
+                    .iter()
+                    .any(|item| item["span_id"] == 0 && item["text"] == "Lúna"));
+                assert_eq!(prompt["findings"].as_array().unwrap().len(), 1);
+                assert_eq!(prompt["findings"][0]["span_id"], 3);
+                let anchor = prompt["window"]["times"][0]["assertion_id"]
+                    .as_u64()
+                    .unwrap();
+                assert_eq!(prompt["window"]["times"][0]["quote"], "2040-03-10");
+                (
+                    "It supplies Q8",
+                    3,
+                    json!({"relative": {
+                        "anchor": RelativeAnchor::Assertion(anchor.try_into().unwrap()),
+                        "offset": 1,
+                        "unit": TimeUnit::Day,
+                        "align": Alignment::None,
+                        "direction": Direction::Future,
+                        "span": "point",
+                        "approximate": false,
+                        "use_as": "event",
+                        "quote": {"span": quote_in(LONG_TURN, "the next day")}
+                    }}),
+                )
+            };
+            let predicate_start = if first {
+                LONG_TURN.find("supplies").unwrap()
+            } else {
+                LONG_TURN.rfind("supplies").unwrap()
+            } as u32;
+            let row = json!({
+                "evidence": [{"span": quote_in(LONG_TURN, evidence)}],
+                "reporter": null,
+                "predicate_id": self.predicate,
+                "predicate_surface": {"span": Span::new(predicate_start, predicate_start + 8).unwrap()},
+                "fact_type": FactType::Relationship,
+                "polarity": Polarity::Affirmed,
+                "modality": Modality::Actual,
+                "roles": [
+                    {"role": 0, "value": {"span_id": 0}},
+                    {"role": 1, "value": {"span_id": object}}
+                ],
+                "quantities": [],
+                "times": [time]
+            });
+            Ok(LlmResponse {
+                content: json!({"candidates": [row.clone(), row]}).to_string(),
+                truncated: false,
+                tokens_in: 1,
+                tokens_out: 1,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                cost_micro_usd: 0,
+                model_version: self.model().into(),
+            })
+        })
+    }
+
+    fn model(&self) -> &str {
+        "window-script"
+    }
+
+    fn model_id_hash(&self) -> u64 {
+        brain_llm::client::model_id_hash(self.model())
+    }
+}
+
+#[tokio::test]
+async fn chunked_compose_admits_surviving_windows_and_persists_the_failed_window() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    owner.seed_source_text(LONG_TURN);
+    let matches = owner.matches().into_iter().chain([DetectedMatch {
+        label: owner.group(REFERENTS).labels[1].id,
+        span: quote_in(LONG_TURN, "Q8"),
+        score: 0.9,
+    }]);
+    let findings = DetectInput {
+        text: LONG_TURN,
+        ..owner.detect_input()
+    }
+    .complete(matches.collect())
+    .unwrap();
+    let source = SourceContext::new(
+        None,
+        Some(Locale::new("en-CA".into()).unwrap()),
+        Some(SourceIdentity::new("Dispatcher".into()).unwrap()),
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    let script = Arc::new(WindowProvider {
+        predicate: owner.predicate(),
+        source: json!(source),
+        prompts: Mutex::default(),
+        overlap: tokio::sync::Barrier::new(2),
+    });
+    let resolver = FixedResolver::new(script.clone());
+    let input = ComposeInput::new(
+        LONG_TURN,
+        Some(&source),
+        &findings,
+        owner.schema(),
+        deadline(),
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: COMPOSE_LIMITS,
+        },
+    )
+    .unwrap();
+    let composed = compose_windows(
+        &LlmComposer::new(&resolver, "fixture", None),
+        input,
+        ComposeWindowLimits::new(36, 3, 2),
+        Duration::from_secs(1),
+        tokio::time::sleep,
+    )
+    .await
+    .unwrap()
+    .into_value();
+    let mut starts = script
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt["window"]["start"].as_u64().unwrap() as usize)
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    assert_eq!(
+        starts,
+        [
+            0,
+            LONG_TURN.find("The weather").unwrap(),
+            LONG_TURN.find("It supplies").unwrap()
+        ]
+    );
+    let prepared = owner
+        .prepare(1, SOURCE_REVISION, LONG_TURN, findings.value(), &composed)
+        .unwrap();
+    let derivation = owner.derivation(prepared);
+    commit_space_derivation(
+        owner.db.statement_write_txn().unwrap(),
+        &derivation,
+        &owner.keys,
+        Lsn(3),
+    )
+    .unwrap();
+    let txn = owner.db.read_txn().unwrap();
+    let (_, rows) =
+        SpaceAssertionTable::for_generation(owner.identity, owner.scope.namespace(), &owner.keys)
+            .read(&txn, owner.memory, Some(SUBJECT), LONG_TURN)
+            .unwrap()
+            .unwrap();
+    let [first, later] = rows.assertions() else {
+        panic!("expected two unique admitted assertions");
+    };
+    for (row, text) in [(first, "Lúna supplies R7"), (later, "It supplies Q8")] {
+        assert_eq!(row.fact_text().spans(), &[quote_in(LONG_TURN, text)]);
+        assert_eq!(row.slots().values()[0].1, first.slots().values()[0].1);
+        assert!(matches!(
+            &row.slots().values()[0].1,
+            SlotValue::Entity { .. }
+        ));
+    }
+    assert_eq!(
+        later.time().event_time(),
+        &EventTime::Resolved {
+            interval: TimeInterval::new(Bound::Closed(day(11)), Bound::Closed(day(12))).unwrap(),
+            precision: TimePrecision::Day,
+            approximate: false,
+            quote: quote_in(LONG_TURN, "the next day"),
+            anchor: TimeAnchor::RelativeTo(first.local_id()),
+        }
+    );
+    let StageState::Completed(receipt) = rows.receipt().compose() else {
+        panic!("expected successful composition with a window failure");
+    };
+    assert_eq!(
+        receipt.window_failures(),
+        &[ComposeWindowFailure {
+            window: 1,
+            span: quote_in(LONG_TURN, "The weather turned unexpectedly. "),
+            reason: ComposeFailure::Deadline,
+        }]
+    );
+}
+
+#[test]
+fn chunked_compose_preserves_the_one_window_request_and_output() {
+    let owner = OwnerFixture::with_uploaded_schema();
+    let findings = owner.detect_input().complete(owner.matches()).unwrap();
+    let input = || {
+        ComposeInput::new(
+            TURN,
+            None,
+            &findings,
+            owner.schema(),
+            deadline(),
+            ComposeStageLimits {
+                max_document_bytes: 8192,
+                candidates: COMPOSE_LIMITS,
+            },
+        )
+        .unwrap()
+    };
+    let script = Arc::new(ProviderScript {
+        response: json!({"candidates": [{
+            "evidence": [{"span": quote(TURN)}],
+            "reporter": null,
+            "predicate_id": owner.predicate(),
+            "predicate_surface": {"span": quote("supplies")},
+            "fact_type": FactType::Relationship,
+            "polarity": Polarity::Affirmed,
+            "modality": Modality::Actual,
+            "roles": [
+                {"role": 0, "value": {"span_id": 0}},
+                {"role": 1, "value": {"span_id": 1}}
+            ],
+            "quantities": [],
+            "times": []
+        }]}),
+        predicate: owner.predicate(),
+        calls: AtomicUsize::new(0),
+    });
+    let resolver = FixedResolver::new(script.clone());
+    let composer = LlmComposer::new(&resolver, "fixture", None);
+    let original = block_on(composer.compose(input())).unwrap();
+    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
+    let windowed = block_on(compose_windows(
+        &composer,
+        input(),
+        ComposeWindowLimits::new(36, 3, 2),
+        Duration::from_secs(30),
+        |_| std::future::pending(),
+    ))
+    .unwrap();
+    assert_eq!(original, windowed);
+    assert_eq!(script.calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn chunked_compose_preserves_failed_stage_when_every_window_fails() {
+    use brain_core::nodes::assertion_derivation::DerivationReceipt;
+    use brain_extractors::framework::assertion_stages::{StageFuture, StageOutput};
+    use brain_storage::wal::payload::{
+        decode_failed_derivation_receipt, encode_failed_derivation_receipt, AssertionSetCodecLimits,
+    };
+
+    struct Refuse;
+    impl ComposePort for Refuse {
+        fn compose<'a>(
+            &'a self,
+            _: ComposeInput<'a>,
+        ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>> {
+            Box::pin(async { Err(ComposeFailure::Provider) })
+        }
+    }
+
+    let owner = OwnerFixture::with_uploaded_schema();
+    let findings = DetectInput {
+        text: LONG_TURN,
+        ..owner.detect_input()
+    }
+    .complete(owner.matches())
+    .unwrap();
+    let input = ComposeInput::new(
+        LONG_TURN,
+        None,
+        &findings,
+        owner.schema(),
+        deadline(),
+        ComposeStageLimits {
+            max_document_bytes: 8192,
+            candidates: COMPOSE_LIMITS,
+        },
+    )
+    .unwrap();
+    let (reason, failures) = block_on(compose_windows(
+        &Refuse,
+        input,
+        ComposeWindowLimits::new(36, 3, 2),
+        Duration::from_secs(30),
+        |_| std::future::pending(),
+    ))
+    .unwrap_err()
+    .into_parts();
+    assert_eq!(reason, ComposeFailure::Provider);
+    assert_eq!(
+        failures
+            .iter()
+            .map(|row| (row.window, row.reason))
+            .collect::<Vec<_>>(),
+        [(0, reason), (1, reason), (2, reason)]
+    );
+    let detected = StageState::Completed(findings.into_value().into_findings());
+    let failed =
+        DerivationReceipt::new(detected, StageState::Failed(reason), StageState::NotRun).unwrap();
+    let mut unordered = failures.clone();
+    unordered.swap(0, 1);
+    assert!(failed
+        .clone()
+        .with_failed_compose_windows(unordered)
+        .is_err());
+    let receipt = failed.with_failed_compose_windows(failures).unwrap();
+    let limits = AssertionSetCodecLimits {
+        max_assertions: 12,
+        max_receipt_rows: 6,
+        max_bytes: 2048,
+    };
+    let encoded = encode_failed_derivation_receipt(&receipt, limits).unwrap();
+    assert_eq!(
+        decode_failed_derivation_receipt(&encoded, limits).unwrap(),
+        receipt
+    );
+    let too_few = AssertionSetCodecLimits {
+        max_receipt_rows: 5,
+        ..limits
+    };
+    assert!(encode_failed_derivation_receipt(&receipt, too_few).is_err());
+    assert!(decode_failed_derivation_receipt(&encoded, too_few).is_err());
 }

@@ -1,6 +1,7 @@
 use brain_core::nodes::assertion::{
-    Assertion, AssertionError, AssertionLiteral, AssertionTime, EntityProvenance, Predicate,
-    SlotCitation, SlotValue, Slots, SourceRole, MAX_SLOT_SPAN_BYTES,
+    Assertion, AssertionError, AssertionLiteral, AssertionParts, AssertionTime, EntityProvenance,
+    FactText, Predicate, SlotCitation, SlotValue, Slots, SourceRole, MAX_PREDICATE_SPAN_BYTES,
+    MAX_SLOT_SPAN_BYTES,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmissionReason, AssertionCandidate, AssertionPredicateDef, AssertionRole, CandidatePredicate,
@@ -77,9 +78,7 @@ impl<'a> AdmissionBindings<'a> {
         time: AssertionTime,
     ) -> Result<BoundCandidate, AdmissionReason> {
         let (surface, binding) = self.bind_predicate(candidate)?;
-        let mut predicate = binding.map_or(Predicate::Unresolved { surface }, |declared| {
-            Predicate::Canonical(declared.id)
-        });
+        let mut declared = binding.map(|definition| definition.id);
         let evidence = candidate
             .evidence()
             .iter()
@@ -126,7 +125,7 @@ impl<'a> AdmissionBindings<'a> {
                         reason,
                     });
                     if !fits_role {
-                        predicate = Predicate::Unresolved { surface };
+                        declared = None;
                     }
                     value
                 }
@@ -134,17 +133,35 @@ impl<'a> AdmissionBindings<'a> {
             values.push((slot.role, value));
         }
         let slots = Slots::new(values, quantities).map_err(assertion_refusal)?;
+        let predicate = match declared {
+            Some(id) => Predicate::Declared(id),
+            None => {
+                let quote = self.citation(CitationRef::Text(surface))?;
+                if quote.text().len() > MAX_PREDICATE_SPAN_BYTES {
+                    return Err(AdmissionReason::InvalidAssertion);
+                }
+                // Compose supplies a cited surface until it proposes a lemma and gloss.
+                let surface_text = quote
+                    .text()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Predicate::open(&surface_text, &surface_text, surface).map_err(assertion_refusal)?
+            }
+        };
         let assertion = Assertion::new(
-            self.input.key().memory_id(),
-            ordinal,
-            evidence,
-            reporter,
-            predicate,
-            candidate.fact_type(),
-            slots,
-            candidate.polarity(),
-            candidate.modality(),
-            time,
+            AssertionParts {
+                memory_id: self.input.key().memory_id(),
+                local_id: ordinal,
+                fact_text: FactText::new(evidence).map_err(assertion_refusal)?,
+                reporter,
+                predicate,
+                fact_type: candidate.fact_type(),
+                slots,
+                polarity: candidate.polarity(),
+                modality: candidate.modality(),
+                time,
+            },
             self.input.text(),
         )
         .map_err(assertion_refusal)?;

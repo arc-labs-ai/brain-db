@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::nodes::assertion_derivation::{DetectedMatch, DetectionLabelId};
+use brain_core::nodes::assertion_derivation::{DetectedMatch, DetectedSpans, DetectionLabelId};
 use brain_core::time::Span as SourceSpan;
 use brain_core::MemoryId;
+use brain_extractors::classifier::config::ClassifierDetectionConfig;
 use brain_extractors::classifier::model::{
     ClassifyBudget, ClassifyOutcome, ClassifyProgress, GroupedClassifyOutcome,
     GroupedClassifyRequest,
 };
+use brain_extractors::framework::assertion_stages::{DetectInput, StageOutput};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -927,6 +929,81 @@ fn transact(
         ));
     }
     Ok(response)
+}
+
+/// Run one grouped detection against an already listening worker socket.
+pub fn detect_on_socket(
+    socket: &Path,
+    model: &str,
+    input: DetectInput<'_>,
+) -> Result<StageOutput<DetectedSpans>, Box<dyn std::error::Error>> {
+    // A diagnostic client uses the same grouped request and response checks as
+    // the managed worker client. It does not own the worker process.
+    let config = ClassifierDetectionConfig::default();
+    let grouped = config.request(&input)?;
+    let item = Input::new(
+        grouped.memory_id(),
+        grouped.text(),
+        grouped.groups().iter().map(|group| {
+            group.iter().map(|label| Label {
+                label_id: label.id.0,
+                prompt: &label.prompt,
+            })
+        }),
+    )?;
+    let deadline = grouped.deadline();
+    let timeout_ms = remaining(deadline)?.as_millis().min(u128::from(u32::MAX)) as u32;
+    let request = Request {
+        batch_id: 1,
+        threshold: config.threshold(),
+        model,
+        items: vec![item],
+    };
+    let mut frame = Vec::new();
+    ciborium::into_writer(
+        &TimedRequest {
+            request: &request,
+            timeout_ms,
+        },
+        &mut frame,
+    )?;
+    if frame.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "classifier request exceeds frame limit",
+        )
+        .into());
+    }
+    let stall = Duration::from_secs(30);
+    let response = transact(
+        UnixStream::connect(socket)?,
+        &frame,
+        deadline,
+        idle_deadline(deadline, stall),
+        stall,
+        request.batch_id,
+    )?;
+    let item = &request.items[0];
+    let groups = match (response.ok, response.err) {
+        (Some(success), None) => match <[Output; 1]>::try_from(success.items) {
+            Ok([row]) if row.memory_id == item.memory_id => row.groups,
+            _ => {
+                return Err(unavailable("internal", "mismatched classifier response memory").into())
+            }
+        },
+        (None, Some(error)) => return Err(error.into_error("batch").into()),
+        _ => return Err(unavailable("internal", "invalid classifier response outcome").into()),
+    };
+    let findings = decode_groups(groups, item, grouped.max_findings(), |finding, _, _| {
+        finding
+    })?
+    .into_iter()
+    .flatten()
+    .filter(|finding| finding.score >= config.threshold())
+    .collect();
+    input
+        .complete(findings)
+        .map_err(|error| io::Error::other(format!("detect: {error:?}")).into())
 }
 
 pub struct ExtractionWorkerClient {

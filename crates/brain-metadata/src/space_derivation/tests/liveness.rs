@@ -39,7 +39,7 @@ define relation_type employed_by {
     cardinality: many-to-many
 }
 define predicate works_at {
-    kind: Fact
+    kind: Relation
     subject: Entity<brain:Person>
     object: Entity<brain:Organization>
     relation: { relation_type: employed_by from_role: subject to_role: object }
@@ -498,7 +498,7 @@ fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
     for ordinal in [0, 1] {
         assert!(matches!(
             rows.assertions()[ordinal].predicate(),
-            AssertionPredicate::Unresolved { .. }
+            AssertionPredicate::Open(_)
         ));
     }
     assert!(stored(&db, &vocabulary, "works_at").is_empty());
@@ -540,7 +540,7 @@ fn extraction_drops_a_statement_of_an_undeclared_kind() {
     assert_eq!(stored(&db, &vocabulary, "likes").len(), 1);
     assert!(matches!(
         rows.assertions().last().unwrap().predicate(),
-        AssertionPredicate::Unresolved { surface } if surface.slice(text).unwrap() == "enjoys"
+        AssertionPredicate::Open(open) if open.surface().slice(text).unwrap() == "enjoys"
     ));
     assert!(!queued(&db, first));
 }

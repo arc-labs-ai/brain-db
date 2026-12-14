@@ -7,8 +7,8 @@ mod support_harness;
 use std::path::Path;
 
 use brain_core::nodes::assertion::{
-    Assertion, AssertionTime, EntityProvenance, FactType, Modality, Polarity, Predicate, SlotRole,
-    SlotValue, Slots,
+    Assertion, AssertionParts, AssertionTime, EntityProvenance, FactText, FactType, Modality,
+    Polarity, Predicate, SlotRole, SlotValue, Slots,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows,
@@ -658,16 +658,18 @@ fn seed_event_assertions(
             )
             .expect("commissioning roles");
             Assertion::new(
-                memory,
-                ordinal,
-                vec![evidence],
-                None,
-                Predicate::Canonical(PredicateId::from(predicate)),
-                FactType::Event,
-                slots,
-                Polarity::Affirmed,
-                Modality::Actual,
-                AssertionTime::new(time, None).unwrap(),
+                AssertionParts {
+                    memory_id: memory,
+                    local_id: ordinal,
+                    fact_text: FactText::new(vec![evidence]).unwrap(),
+                    reporter: None,
+                    predicate: Predicate::Declared(PredicateId::from(predicate)),
+                    fact_type: FactType::Event,
+                    slots,
+                    polarity: Polarity::Affirmed,
+                    modality: Modality::Actual,
+                    time: AssertionTime::new(time, None).unwrap(),
+                },
                 EVENT_TURN,
             )
             .expect("valid cited assertion")
@@ -707,7 +709,7 @@ fn seed_event_assertions(
     for (assertion, fact) in set.rows().zip(facts) {
         let source_key =
             EventSourceKey::new(cited, key.generation().get(), assertion.id().ordinal());
-        let Predicate::Canonical(predicate) = *assertion.assertion().predicate() else {
+        let Predicate::Declared(predicate) = *assertion.assertion().predicate() else {
             panic!("fixture event predicate must be declared");
         };
         let event = EventRecord::new(

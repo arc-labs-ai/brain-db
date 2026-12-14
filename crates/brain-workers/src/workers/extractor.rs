@@ -79,8 +79,8 @@ use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
 use brain_extractors::classifier::ClassifierDetectionConfig;
 use brain_extractors::framework::assertion_stages::{
-    ComposeInput, ComposePort, ComposeStageLimits, DetectInput, DetectLimits, DetectPort,
-    StageOutput,
+    compose_windows, ComposeInput, ComposePort, ComposeStageLimits, ComposeWindowLimits,
+    ComposeWindowsError, DetectInput, DetectLimits, DetectPort, StageOutput,
 };
 use brain_extractors::framework::extractor::BatchRowOutcome;
 use brain_extractors::{
@@ -1479,6 +1479,7 @@ async fn derive_space_chunk(
                 worker.space_detector.as_deref(),
                 composer,
                 worker.space_stage_timeouts,
+                worker.knobs.batch_size,
             ))
             .await;
         let Some(stage_result) = stage_result else {
@@ -1527,6 +1528,7 @@ async fn derive_space_attempt(
     detector: Option<&dyn DetectPort>,
     composer: Option<&dyn ComposePort>,
     timeouts: SpaceStageTimeouts,
+    compose_parallelism: usize,
 ) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
     let attempt = input.attempt().expect("derivation input is active");
     let schema = attempt.schema();
@@ -1566,17 +1568,21 @@ async fn derive_space_attempt(
     ) {
         Ok(compose_input) => match composer {
             Some(composer) => {
-                composer
-                    .compose(compose_input)
-                    .or(async {
-                        sleep(compose_deadline.saturating_duration_since(Instant::now())).await;
-                        Err(ComposeFailure::Deadline)
-                    })
-                    .await
+                compose_windows(
+                    composer,
+                    compose_input,
+                    ComposeWindowLimits::for_prompt(
+                        brain_extractors::llm::LLM_INPUT_TOKEN_BUDGET as usize,
+                        compose_parallelism,
+                    ),
+                    timeouts.compose,
+                    sleep,
+                )
+                .await
             }
-            None => Err(ComposeFailure::Provider),
+            None => Err(ComposeFailure::Provider.into()),
         },
-        Err(failure) => Err(failure),
+        Err(failure) => Err(failure.into()),
     };
     match composed {
         Ok(composed) => Ok((findings, composed)),
@@ -1586,37 +1592,45 @@ async fn derive_space_attempt(
 
 enum SpaceStageFailure {
     Detect(DetectFailure),
-    Compose(DetectedSpans, ComposeFailure),
+    Compose(DetectedSpans, ComposeWindowsError),
 }
 
 impl SpaceStageFailure {
     fn is_deferred(&self) -> bool {
-        matches!(
-            self,
-            Self::Detect(DetectFailure::Deferred) | Self::Compose(_, ComposeFailure::Deferred)
-        )
+        match self {
+            Self::Detect(reason) => *reason == DetectFailure::Deferred,
+            Self::Compose(_, error) => error.reason() == ComposeFailure::Deferred,
+        }
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Detect(DetectFailure::LimitExceeded)
-                | Self::Compose(_, ComposeFailure::LimitExceeded)
-        )
+        match self {
+            Self::Detect(reason) => *reason == DetectFailure::LimitExceeded,
+            Self::Compose(_, error) => error.reason() == ComposeFailure::LimitExceeded,
+        }
     }
 }
 
 fn failed_attempt(
     failure: SpaceStageFailure,
 ) -> Result<DerivationReceipt, SpaceDerivationPortError> {
-    let (detect, compose) = match failure {
-        SpaceStageFailure::Detect(reason) => (StageState::Failed(reason), StageState::NotRun),
-        SpaceStageFailure::Compose(findings, reason) => (
-            StageState::Completed(findings.into_findings()),
+    match failure {
+        SpaceStageFailure::Detect(reason) => DerivationReceipt::new(
             StageState::Failed(reason),
+            StageState::NotRun,
+            StageState::NotRun,
         ),
-    };
-    DerivationReceipt::new(detect, compose, StageState::NotRun).map_err(receipt_refusal)
+        SpaceStageFailure::Compose(findings, error) => {
+            let (reason, windows) = error.into_parts();
+            DerivationReceipt::new(
+                StageState::Completed(findings.into_findings()),
+                StageState::Failed(reason),
+                StageState::NotRun,
+            )
+            .and_then(|receipt| receipt.with_failed_compose_windows(windows))
+        }
+    }
+    .map_err(receipt_refusal)
 }
 
 fn rolled_back_attempt(
@@ -14713,10 +14727,12 @@ define kind audit_entry {
                 Some(&detector),
                 Some(&PendingComposer),
                 timeouts,
+                1,
             ));
-            let Err(SpaceStageFailure::Compose(findings, ComposeFailure::Deadline)) = result else {
+            let Err(SpaceStageFailure::Compose(findings, failure)) = result else {
                 panic!("composition should expire after detection completes");
             };
+            assert_eq!(failure.reason(), ComposeFailure::Deadline);
             assert_eq!(findings.as_slice().len(), 2);
         }
 
@@ -14771,7 +14787,7 @@ define kind audit_entry {
                     let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
                     futures_lite::future::yield_now().await;
                     self.running.store(false, Ordering::SeqCst);
-                    assert_eq!(input.findings().as_slice().len(), 2);
+                    assert_eq!(input.window_findings().len(), 2);
                     if let Some(reason) = self.failure.filter(|_| attempt < self.fail_first) {
                         return Err(reason);
                     }

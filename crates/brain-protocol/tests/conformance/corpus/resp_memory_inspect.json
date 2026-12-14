@@ -270,7 +270,9 @@
           ],
           "fact_type": "state",
           "predicate": {
-            "unresolved": {
+            "open": {
+              "lemma": "observe",
+              "gloss": "state an observation",
               "surface": {
                 "start": 6,
                 "end": 14
@@ -278,7 +280,7 @@
             }
           },
           "reporter": null,
-          "evidence": [
+          "fact_text": [
             {
               "start": 0,
               "end": 20

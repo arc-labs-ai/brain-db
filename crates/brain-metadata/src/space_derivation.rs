@@ -1132,7 +1132,8 @@ pub const ASSERTION_LIMITS: AssertionSetCodecLimits = AssertionSetCodecLimits {
     max_assertions: MAX_DERIVATION_CANDIDATES,
     max_receipt_rows: 2 * brain_core::nodes::assertion_derivation::MAX_DETECTED_SPANS
         + 2 * MAX_DERIVATION_CANDIDATES
-        + brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES,
+        + brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES
+        + brain_core::nodes::assertion_derivation::MAX_COMPOSE_WINDOWS,
     max_bytes: MAX_DERIVATION_RECORD_BYTES,
 };
 
@@ -2817,7 +2818,8 @@ fn apply_prepared_assertion_set(
         let effects = projected.effects;
         let id = row.id();
         let citations = assertion
-            .evidence()
+            .fact_text()
+            .spans()
             .iter()
             .map(|span| EvidenceSpan::new(memory, text, span.start(), span.end()))
             .collect::<Result<Vec<_>, _>>()
@@ -6547,7 +6549,20 @@ mod tests {
         fn space_derivation_receipt_survives_reopen() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("records.redb");
-            let record = extraction(memory(1), graph());
+            let record = SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction {
+                    memory_id: memory(1),
+                },
+                Some(SUBJECT),
+                SessionId(4),
+                AT,
+                DerivationSettlement::Abandoned {
+                    reason: "provider exhausted".into(),
+                },
+            )
+            .unwrap();
             let (receipt, before) = {
                 let db = crate::MetadataDb::open(&path).unwrap();
                 seed_memory(&db, memory(1), Some(SUBJECT));

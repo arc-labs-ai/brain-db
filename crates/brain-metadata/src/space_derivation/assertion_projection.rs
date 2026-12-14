@@ -222,19 +222,20 @@ fn project_row<'a>(
             SlotValue::Literal { .. } | SlotValue::Unresolved { .. } => {}
         }
     }
-    let (statement, edge) = match *assertion.predicate() {
-        Predicate::Canonical(id) => {
+    let (statement, edge) = match assertion.predicate() {
+        Predicate::Declared(id) => {
             let predicate = input
                 .schema()
-                .predicate(id)
+                .predicate(*id)
                 .ok_or(ProjectionRefusal::InvalidRoleShape)?;
             let (statement, edge) = project_predicate(predicate, slots, text)?;
             (Some(statement), edge)
         }
-        Predicate::Unresolved { .. } => (None, None),
+        Predicate::Open(_) => (None, None),
     };
     let document = assertion
-        .evidence()
+        .fact_text()
+        .spans()
         .iter()
         .map(|&span| {
             Ok(DocumentCitation {

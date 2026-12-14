@@ -867,10 +867,7 @@ async fn schema_rederivation_replaces_assertions_atomically() {
         .await;
     wait_view(&mut client, forgotten).await;
     assert_eq!(old.total_assertions(), 1);
-    assert!(matches!(
-        old.assertions()[0].predicate,
-        Predicate::Unresolved { .. }
-    ));
+    assert!(matches!(old.assertions()[0].predicate, Predicate::Open(_)));
     let initial_generation = client.status(TARGET).await.schema_generation_id();
     assert_eq!(old.assertions()[0].schema_generation_id, initial_generation);
     assert_eq!(
@@ -943,7 +940,7 @@ async fn schema_rederivation_replaces_assertions_atomically() {
                 for row in rows {
                     assert_eq!(row.schema_generation_id, latest_generation);
                     assert_eq!(row.polarity, Polarity::Affirmed);
-                    assert!(matches!(row.predicate, Predicate::Canonical(_)));
+                    assert!(matches!(row.predicate, Predicate::Declared(_)));
                 }
                 assert_ne!(rows[0].predicate, rows[1].predicate);
                 assert_eq!(

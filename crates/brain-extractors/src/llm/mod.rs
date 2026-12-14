@@ -25,5 +25,6 @@ pub mod validation;
 
 pub use extractor::{
     BuildRequestStats, LlmComposer, LlmExtractor, LlmExtractorInner, DEFAULT_LLM_MAX_TOKENS,
+    LLM_INPUT_TOKEN_BUDGET,
 };
 pub use validation::ResponseSchema;

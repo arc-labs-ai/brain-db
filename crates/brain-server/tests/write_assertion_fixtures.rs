@@ -1021,14 +1021,17 @@ async fn check_view(
                     (row.fact_type, row.polarity, row.modality),
                     case.qualifiers(ordinal, script)
                 );
-                assert_eq!(row.evidence(), &[span(text, &script.evidence)]);
+                assert_eq!(row.fact_text.spans(), &[span(text, &script.evidence)]);
                 let expected_predicate = match (&script.predicate, &script.downgrade) {
                     (Some(key), None) => {
-                        Predicate::Canonical(decode::<PredicateId>(&declaration(prompt, key)["id"]))
+                        Predicate::Declared(decode::<PredicateId>(&declaration(prompt, key)["id"]))
                     }
-                    _ => Predicate::Unresolved {
-                        surface: span(text, &script.surface),
-                    },
+                    _ => Predicate::open(
+                        &script.surface,
+                        &script.surface,
+                        span(text, &script.surface),
+                    )
+                    .unwrap(),
                 };
                 assert_eq!(row.predicate, expected_predicate);
                 let time = if absent_locale && ordinal < 2 {
@@ -1039,7 +1042,7 @@ async fn check_view(
                     });
                     assert!(cited);
                     if ordinal == 0 {
-                        assert!(row.evidence()[0]
+                        assert!(row.fact_text.spans()[0]
                             .slice(text)
                             .unwrap()
                             .contains(quote.slice(text).unwrap()));

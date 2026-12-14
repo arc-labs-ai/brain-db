@@ -33,7 +33,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use brain_core::nodes::assertion::{
-    Assertion, AssertionTime, FactType, Modality, Polarity, Predicate, Slots,
+    Assertion, AssertionParts, AssertionTime, FactText, FactType, Modality, Polarity, Predicate,
+    Slots,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmissionDisposition, AdmissionReason, AdmitReceiptRow, AdmitRows, AssertionSetRows,
@@ -1109,18 +1110,23 @@ fn sample_assertion_inspect(assertions: Vec<Assertion>) -> AssertionInspectView 
 
 fn sample_memory_inspect_response() -> MemoryInspectResponse {
     let assertion = Assertion::new(
-        INSPECT_MEMORY,
-        1,
-        vec![Span::new(0, 20).unwrap()],
-        None,
-        Predicate::Unresolved {
-            surface: Span::new(6, 14).unwrap(),
+        AssertionParts {
+            memory_id: INSPECT_MEMORY,
+            local_id: 1,
+            fact_text: FactText::new(vec![Span::new(0, 20).unwrap()]).unwrap(),
+            reporter: None,
+            predicate: Predicate::open(
+                "observe",
+                "state an observation",
+                Span::new(6, 14).unwrap(),
+            )
+            .unwrap(),
+            fact_type: FactType::State,
+            slots: Slots::default(),
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
+            time: AssertionTime::new(EventTime::ObservedAt, None).unwrap(),
         },
-        FactType::State,
-        Slots::default(),
-        Polarity::Affirmed,
-        Modality::Actual,
-        AssertionTime::new(EventTime::ObservedAt, None).unwrap(),
         INSPECT_TEXT,
     )
     .unwrap();
@@ -5327,6 +5333,14 @@ fn multihop_diagnostic_matrix() {
     let inspected = response_wire(ResponseBody::MemoryInspect(Box::new(inspect)));
     let assertion_inspect = wire_at(&inspected, &["assertion_inspect"]);
     let assertion = &wire_rows(assertion_inspect, &["assertions"])[0];
+    assert_wire_text(assertion, &["predicate", "open", "lemma"], "observe");
+    assert_wire_text(
+        assertion,
+        &["predicate", "open", "gloss"],
+        "state an observation",
+    );
+    assert_eq!(wire_rows(assertion, &["fact_text"]).len(), 1);
+    assert!(wire_field(assertion, "evidence").is_none());
     assert_wire_bytes(
         assertion,
         &["schema_generation_id"],
