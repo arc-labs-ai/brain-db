@@ -16,6 +16,9 @@
 //! standard graph-render pattern and is what lets the cursor stay a single
 //! keyset position instead of a growing "seen" set.
 
+use brain_core::nodes::assertion::{Modality, Polarity};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use super::memory::ActAs;
 
 // ============================================================
@@ -111,17 +114,85 @@ pub struct GraphNode {
 }
 
 /// One graph edge between two nodes, identified by their 16-byte ids.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Relation edges carry both qualifiers. All other edges omit them.
+#[derive(Clone, Debug, PartialEq)]
 pub struct GraphEdge {
-    #[serde(with = "serde_bytes")]
     pub from_id: [u8; 16],
-    #[serde(with = "serde_bytes")]
     pub to_id: [u8; 16],
     /// 0 = Relation, 1 = Fact, 2 = HasStatement, 3 = Mentions, 4..=11 = the
     /// memory↔memory builtin kinds (see [`GraphEdgeKindWire`]).
     pub kind: u8,
     /// Predicate / relation-type label; empty for `Mentions`.
     pub label: String,
+    pub polarity: Option<Polarity>,
+    pub modality: Option<Modality>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "GraphEdge")]
+struct GraphEdgeFields {
+    #[serde(with = "serde_bytes")]
+    from_id: [u8; 16],
+    #[serde(with = "serde_bytes")]
+    to_id: [u8; 16],
+    kind: u8,
+    label: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_qualifier"
+    )]
+    polarity: Option<Polarity>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_qualifier"
+    )]
+    modality: Option<Modality>,
+}
+
+fn deserialize_qualifier<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum GraphEdgeQualificationError {
+    #[error("relation graph edges require polarity and modality")]
+    Missing,
+    #[error("only relation graph edges can carry polarity or modality")]
+    Unexpected,
+}
+
+impl GraphEdge {
+    fn validate_qualification(&self) -> Result<(), GraphEdgeQualificationError> {
+        let is_relation = self.kind == GraphEdgeKindWire::Relation as u8;
+        match (is_relation, self.polarity, self.modality) {
+            (true, Some(_), Some(_)) | (false, None, None) => Ok(()),
+            (true, _, _) => Err(GraphEdgeQualificationError::Missing),
+            (false, _, _) => Err(GraphEdgeQualificationError::Unexpected),
+        }
+    }
+}
+
+impl Serialize for GraphEdge {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_qualification()
+            .map_err(serde::ser::Error::custom)?;
+        GraphEdgeFields::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GraphEdge {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let edge = GraphEdgeFields::deserialize(deserializer)?;
+        edge.validate_qualification()
+            .map_err(serde::de::Error::custom)?;
+        Ok(edge)
+    }
 }
 
 /// `GRAPH_FETCH` (`0x0163`) — a paginated export of the caller's

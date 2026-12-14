@@ -15,6 +15,13 @@ pub enum ParseError {
         message: String,
     },
 
+    #[error("schema budget exceeded at {line}:{col}: {message}")]
+    BudgetExceeded {
+        line: usize,
+        col: usize,
+        message: String,
+    },
+
     #[error("invalid number at {line}:{col}: {value:?}")]
     InvalidNumber {
         line: usize,

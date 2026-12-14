@@ -874,6 +874,9 @@ fn space_declarations(
             SchemaItem::Kind(kind) => {
                 return Err(unheld(format!("statement kind {:?}", kind.name)));
             }
+            SchemaItem::DetectionLabelGroup(group) => {
+                return Err(unheld(format!("detection label group {:?}", group.name)));
+            }
         }
     }
     SpaceSchemaDecls::new(entity_types, predicates, relation_types)

@@ -4,6 +4,9 @@
 
 use crate::ops::memory::ActAs;
 
+use super::parse_error::ParseError;
+use super::validator::{SourceSpan, ValidationError, ValidationErrorCode};
+
 /// The scope a `SCHEMA_UPLOAD` declares AT.
 ///
 /// Declarations resolve narrowest-first — `(namespace, space)` →
@@ -321,9 +324,8 @@ pub struct SchemaDropResponse {
     pub validation_errors: Vec<SchemaValidationErrorWire>,
 }
 
-/// One structured parse-or-validate error. `code` is the variant
-/// name from `ParseError` / `ValidationErrorCode`. `line` / `col`
-/// are 1-based; `0` if no source position is known.
+/// One structured schema error with a stable machine-readable `code`.
+/// `line` and `column` are 1-based; zero location fields mean unlocated.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemaValidationErrorWire {
     pub code: String,
@@ -333,6 +335,91 @@ pub struct SchemaValidationErrorWire {
     pub length: u32,
     /// `0` info / `1` warning / `2` error. Validation errors use `2`.
     pub severity: u8,
+}
+
+const MAX_VALIDATION_ERRORS: usize = 64;
+const MAX_VALIDATION_MESSAGE_BYTES: usize = 1024;
+const ERROR_SEVERITY: u8 = 2;
+
+impl SchemaValidationErrorWire {
+    /// Return the first validation errors up to the response limit.
+    #[must_use]
+    pub fn from_validation_errors<'a>(
+        errors: impl IntoIterator<Item = &'a ValidationError>,
+    ) -> Vec<Self> {
+        errors
+            .into_iter()
+            .take(MAX_VALIDATION_ERRORS)
+            .map(Self::from)
+            .collect()
+    }
+
+    fn new(code: &str, message: &str, span: Option<SourceSpan>) -> Self {
+        let (line, column, length) = span
+            .filter(|span| span.line != 0 && span.column != 0)
+            .map_or((0, 0, 0), |span| (span.line, span.column, span.length));
+        Self {
+            code: code.to_owned(),
+            message: message[..message.floor_char_boundary(MAX_VALIDATION_MESSAGE_BYTES)]
+                .to_owned(),
+            line,
+            column,
+            length,
+            severity: ERROR_SEVERITY,
+        }
+    }
+}
+
+impl From<&ParseError> for SchemaValidationErrorWire {
+    fn from(error: &ParseError) -> Self {
+        let (code, line, column) = match error {
+            ParseError::Syntax { line, col, .. } => ("Syntax", *line, *col),
+            ParseError::InvalidNumber { line, col, .. } => ("InvalidNumber", *line, *col),
+            ParseError::InvalidJson { line, col, .. } => ("InvalidJson", *line, *col),
+            ParseError::InvalidDuration { line, col, .. } => ("InvalidDuration", *line, *col),
+            ParseError::InvalidCost { line, col, .. } => ("InvalidCost", *line, *col),
+            ParseError::MissingField { line, col, .. } => ("MissingField", *line, *col),
+            ParseError::BudgetExceeded { line, col, .. } => ("SchemaBudgetExceeded", *line, *col),
+        };
+        let span = u32::try_from(line)
+            .ok()
+            .zip(u32::try_from(column).ok())
+            .map(|(line, column)| SourceSpan {
+                line,
+                column,
+                length: 0,
+            });
+        Self::new(code, &error.to_string(), span)
+    }
+}
+
+impl From<&ValidationError> for SchemaValidationErrorWire {
+    fn from(error: &ValidationError) -> Self {
+        let code = match error.code {
+            ValidationErrorCode::NamespaceMissing => "NamespaceMissing",
+            ValidationErrorCode::NamespaceInvalidIdentifier => "NamespaceInvalidIdentifier",
+            ValidationErrorCode::DuplicateDefinition => "DuplicateDefinition",
+            ValidationErrorCode::UnresolvedTypeRef => "UnresolvedTypeRef",
+            ValidationErrorCode::PredicateKindObjectMismatch => "PredicateKindObjectMismatch",
+            ValidationErrorCode::RelationCardinalitySymmetricInvalid => {
+                "RelationCardinalitySymmetricInvalid"
+            }
+            ValidationErrorCode::RelationHierarchyTierTooLow => "RelationHierarchyTierTooLow",
+            ValidationErrorCode::ExtractorMissingRequired => "ExtractorMissingRequired",
+            ValidationErrorCode::ExtractorDuplicateField => "ExtractorDuplicateField",
+            ValidationErrorCode::ExtractorInvalidConfig => "ExtractorInvalidConfig",
+            ValidationErrorCode::AttributeUniqueOnRefType => "AttributeUniqueOnRefType",
+            ValidationErrorCode::DefaultIncompatibleWithType => "DefaultIncompatibleWithType",
+            ValidationErrorCode::NameInvalidIdentifier => "NameInvalidIdentifier",
+            ValidationErrorCode::NameTooLong => "NameTooLong",
+            ValidationErrorCode::SchemaBudgetExceeded => "SchemaBudgetExceeded",
+            ValidationErrorCode::InvalidLabelGroup => "InvalidLabelGroup",
+            ValidationErrorCode::InvalidRoleShape => "InvalidRoleShape",
+            ValidationErrorCode::UnknownSchemaReference => "UnknownSchemaReference",
+            ValidationErrorCode::SchemaNameConflict => "SchemaNameConflict",
+        };
+        Self::new(code, &error.message, error.source_span)
+    }
 }
 
 #[cfg(test)]

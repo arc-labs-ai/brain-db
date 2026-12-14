@@ -1,6 +1,7 @@
 //! Extractor framework: the trait every concrete extractor implements,
 //! the records they emit, and the in-memory registry.
 
+pub mod assertion_stages;
 pub mod extractor;
 pub mod item;
 pub mod registry;

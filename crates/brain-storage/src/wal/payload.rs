@@ -28,6 +28,8 @@ use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
 
 use super::record::MAX_PAYLOAD;
 
+mod assertion_set;
+mod schema_page;
 mod space_claim;
 mod space_derivation;
 mod space_edit;
@@ -36,6 +38,14 @@ mod space_link;
 mod space_retire;
 mod space_subject_erase;
 mod space_transaction;
+pub use assertion_set::{
+    decode_assertion_set_rows, encode_assertion_set_rows, AssertionSetCodecError,
+    AssertionSetCodecLimits,
+};
+pub use schema_page::{
+    decode_schema_page, encode_schema_page, SchemaPage, SchemaPageError, SchemaPageNext,
+    SchemaPageSource, MAX_SCHEMA_PAGE_ROWS,
+};
 pub use space_claim::{
     ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
 };
@@ -44,6 +54,7 @@ pub use space_derivation::{
     SpaceDerivationPayloadError, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVATION_RECORD_BYTES,
 };
 pub use space_edit::{
+    SchemaActivationRecord, SchemaActivationRecordError, SchemaScanStart,
     SpaceConsolidationPayload, SpaceConsolidationRecord, SpaceEditPayload, SpaceEditRecord,
     SpaceRequestPayload, SpaceRequestPayloadError, SpaceRequestRecord, SpaceSchemaPayload,
     SpaceSchemaRecord, SpaceUsagePayload, SpaceUsageRecord, MAX_SPACE_CONSOLIDATION_BODY,
@@ -966,7 +977,7 @@ pub enum WalPayloadError {
     #[error("evidence_count {0} exceeds remaining payload bytes")]
     BadEvidenceCount(u32),
 
-    #[error("Option<u64> tag byte {0} is not in {{0, 1}}")]
+    #[error("option tag byte {0} is not in {{0, 1}}")]
     BadOptionTag(u8),
 
     /// The record named the all-zero subject, which is the knowledge base:
@@ -1055,6 +1066,17 @@ struct Reader<'a> {
     cursor: usize,
 }
 
+fn is_tenant_memory(id: MemoryId) -> bool {
+    !id.is_null() && id.reserved() == 0 && !id.namespace().is_system()
+}
+
+fn put_optional_memory(out: &mut Vec<u8>, memory: Option<MemoryId>) {
+    out.push(u8::from(memory.is_some()));
+    if let Some(id) = memory {
+        out.extend_from_slice(&id.to_be_bytes());
+    }
+}
+
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, cursor: 0 }
@@ -1121,6 +1143,14 @@ impl<'a> Reader<'a> {
 
     fn memory_id(&mut self) -> Result<MemoryId, WalPayloadError> {
         Ok(MemoryId::from_be_bytes(self.array16()?))
+    }
+
+    fn optional_memory(&mut self) -> Result<Option<MemoryId>, WalPayloadError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.memory_id()?)),
+            tag => Err(WalPayloadError::BadOptionTag(tag)),
+        }
     }
 
     fn node_ref(&mut self) -> Result<NodeRef, WalPayloadError> {

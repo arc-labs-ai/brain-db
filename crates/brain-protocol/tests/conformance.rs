@@ -32,6 +32,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{nodes::EventInterval, EntityId, EntityTypeId, PredicateId};
 use ciborium::Value as Cbor;
 use serde::Serialize;
@@ -768,6 +769,8 @@ fn sample_relation_view() -> RelationView {
         relation_id: RID,
         chain_root: RID,
         relation_type: "org:mentors".into(),
+        polarity: Polarity::Affirmed,
+        modality: Modality::Actual,
         from_entity: EID,
         to_entity: SPACE,
         properties_blob: Vec::new(),
@@ -1169,12 +1172,16 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: RID,
                 kind: 0,
                 label: "brain:works_at".into(),
+                polarity: Some(Polarity::Affirmed),
+                modality: Some(Modality::Actual),
             },
             GraphEdge {
                 from_id: MEM_A,
                 to_id: EID,
                 kind: 3,
                 label: String::new(),
+                polarity: None,
+                modality: None,
             },
             // Memory↔memory builtin edges: one symmetric (SimilarTo = 7),
             // one directional (FollowedBy = 5). The kind byte alone tells
@@ -1184,12 +1191,16 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
                 to_id: MEM_B,
                 kind: 7,
                 label: "similar_to".into(),
+                polarity: None,
+                modality: None,
             },
             GraphEdge {
                 from_id: MEM_A,
                 to_id: MEM_B,
                 kind: 5,
                 label: "followed_by".into(),
+                polarity: None,
+                modality: None,
             },
         ],
         // Non-empty: exercises the `Vec<u8>` array-of-ints cursor on the
@@ -3476,6 +3487,8 @@ fn corpus() -> Vec<Case> {
         relation_id: REL_NEW_ID,
         chain_root: REL_ID,
         relation_type: "org:reports_to".into(),
+        polarity: Polarity::Affirmed,
+        modality: Modality::Actual,
         from_entity: EID,
         to_entity: REL_TO_EID,
         properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
@@ -3503,6 +3516,8 @@ fn corpus() -> Vec<Case> {
         relation_id: REL_OLD_ID,
         chain_root: REL_ID,
         relation_type: "org:mentors".into(),
+        polarity: Polarity::Affirmed,
+        modality: Modality::Actual,
         // Reversed endpoints relative to `rel_view_tip`: this is the LIST_TO
         // direction, and swapping `from_entity` / `to_entity` must change bytes.
         from_entity: REL_TO_EID,
@@ -3592,6 +3607,8 @@ fn corpus() -> Vec<Case> {
                         from: EID,
                         to: REL_TO_EID,
                         relation_type: "org:mentors".into(),
+                        polarity: Polarity::Affirmed,
+                        modality: Modality::Actual,
                         depth: 1,
                     },
                     TraversalStepWire {
@@ -3599,6 +3616,8 @@ fn corpus() -> Vec<Case> {
                         from: REL_TO_EID,
                         to: SID,
                         relation_type: "org:reports_to".into(),
+                        polarity: Polarity::Affirmed,
+                        modality: Modality::Actual,
                         depth: 2,
                     },
                 ],
@@ -3609,6 +3628,8 @@ fn corpus() -> Vec<Case> {
                     from: EID,
                     to: SID,
                     relation_type: "org:collaborates_with".into(),
+                    polarity: Polarity::Affirmed,
+                    modality: Modality::Actual,
                     depth: 1,
                 }],
             },

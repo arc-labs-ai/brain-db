@@ -94,27 +94,18 @@ fn item_key(item: &SchemaItem) -> (u8, &str) {
         SchemaItem::RelationType(r) => (2, r.name.as_str()),
         SchemaItem::Extractor(x) => (3, x.name.as_str()),
         SchemaItem::Kind(k) => (4, k.name.as_str()),
+        SchemaItem::DetectionLabelGroup(g) => (5, g.name.as_str()),
     }
 }
 
 /// Union of `active` and `incoming`, preserving `active`'s order and letting
 /// `incoming` win on a same-kind/same-name collision.
 fn merge_schema_items(active: &Schema, incoming: &Schema) -> Vec<SchemaItem> {
-    let incoming_keys: std::collections::HashSet<(u8, String)> = incoming
-        .items
-        .iter()
-        .map(|i| {
-            let (k, n) = item_key(i);
-            (k, n.to_string())
-        })
-        .collect();
+    let incoming_keys: std::collections::HashSet<_> = incoming.items.iter().map(item_key).collect();
     let mut out: Vec<SchemaItem> = active
         .items
         .iter()
-        .filter(|i| {
-            let (k, n) = item_key(i);
-            !incoming_keys.contains(&(k, n.to_string()))
-        })
+        .filter(|item| !incoming_keys.contains(&item_key(item)))
         .cloned()
         .collect();
     out.extend(incoming.items.iter().cloned());
@@ -572,10 +563,21 @@ fn read_active_source_strict(
     let Some(version) = schema_active_exact(rtxn, scope)? else {
         return Ok(None);
     };
-    let Some(row) = schema_get(rtxn, scope, version)? else {
-        return Ok(None);
-    };
-    Ok(Some((decode_source_strict(scope, &row)?, row)))
+    schema_version_ast(rtxn, scope, version)
+}
+
+/// Reads the full declaration AST and its version row at the exact scope.
+///
+/// # Errors
+/// Propagates store failures and refuses malformed or foreign-namespace ASTs.
+pub fn schema_version_ast(
+    rtxn: &ReadTransaction,
+    scope: DeclScope<'_>,
+    version: u32,
+) -> Result<Option<(Schema, SchemaVersionRow)>, EffectiveSchemaError> {
+    schema_get(rtxn, scope, version)?
+        .map(|row| Ok((decode_source_strict(scope, &row)?, row)))
+        .transpose()
 }
 
 fn decode_source_strict(
@@ -1100,24 +1102,35 @@ mod tests {
     #[test]
     fn active_persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
+        let original = validated(
+            r#"namespace acme
+            define entity_type Sample { gliner_label: "sample" }
+            define label_group readings {
+                kind: Quantity
+                labels: [mass: "mass", volume: "volume"]
+            }
+            define predicate has_status {
+                kind: Fact
+                subject: Entity<Sample>
+                object: Value<text>
+                roles: [subject: required Entity<Sample>, object: required text]
+                aliases: ["sample_status"]
+            }"#,
+        );
+        let incoming = validated("namespace acme\ndefine entity_type Instrument {}");
         {
             let db = open_db(&dir);
-            let wtxn = crate::StatementWriteTransaction::begin(&db, None).unwrap();
-            schema_upload(
-                &wtxn,
-                &initial_acme_schema(),
-                crate::tables::scope::SPACE_BASE,
-                1,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
+            assert_eq!(up_at(&db, &original, SPACE_BASE), 1);
+            assert_eq!(up_at(&db, &incoming, SPACE_BASE), 2);
         }
         let db = Database::open(dir.path().join("test.redb")).unwrap();
         let rtxn = db.begin_read().unwrap();
-        assert_eq!(
-            schema_active(&rtxn, DeclScope::base("acme")).unwrap(),
-            Some(1)
-        );
+        let scope = DeclScope::base("acme");
+        let active = effective_schema(&rtxn, scope).unwrap().unwrap();
+        assert_eq!(active.reported_row().version, 2);
+        let mut expected = original.into_schema().items;
+        expected.extend(incoming.into_schema().items);
+        assert_eq!(active.schema().items, expected);
     }
 
     #[test]

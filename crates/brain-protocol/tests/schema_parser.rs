@@ -4,10 +4,11 @@
 //! Unit tests in `crates/brain-protocol/src/schema/parser.rs` cover
 //! small grammar pieces; this file covers full schema documents.
 
+use brain_protocol::schema::ast::{LabelGroupKind, RoleMultiplicity, RoleValueShape};
 use brain_protocol::schema::{
-    parse_schema, AttrType, CardinalityAst, ExtractorField, ExtractorKindAst, ExtractorTarget,
-    HierarchyTierAst, LiteralValue, ObjectTypeDecl, ParseError, SchemaItem, StatementKindAst,
-    TriggerExpr,
+    parse_schema, render_schema_verified, AttrType, CardinalityAst, ExtractorField,
+    ExtractorKindAst, ExtractorTarget, HierarchyTierAst, LiteralValue, ObjectTypeDecl, ParseError,
+    SchemaItem, StatementKindAst, TriggerExpr,
 };
 
 const FULL_SCHEMA: &str = r#"
@@ -19,6 +20,7 @@ namespace acme
 # ─── Entity types ─────────────────────────────────────────────
 
 define entity_type Person {
+    gliner_label: "person"
     attributes {
         email:       text optional unique
         role:        text optional
@@ -39,7 +41,10 @@ define entity_type Project {
 
 define predicate prefers {
     kind: Preference
+    subject: Entity<Person>
     object: Value<text>
+    roles: [subject: required Entity<Person>, object: required text, context: optional text]
+    fact_types: [Preference]
 }
 
 define predicate role {
@@ -101,15 +106,39 @@ define extractor reporting_lines {
     model: "brain-reporting-line-classifier"
     confidence_threshold: 0.8
 }
+
+define label_group referents {
+    kind: Entity
+    labels: [person: "person" -> Person, project: "project" -> Project]
+}
 "#;
 
 #[test]
 fn full_schema_parses() {
     let schema = parse_schema(FULL_SCHEMA).expect("full schema parses");
     assert_eq!(schema.namespace, "acme");
-    // 2 entity types + 3 predicates + 2 relation types + 3 extractors.
-    assert_eq!(schema.items.len(), 10);
+    assert_eq!(schema.items.len(), 11);
     assert!(schema.source.is_some());
+
+    let Some(SchemaItem::DetectionLabelGroup(group)) = schema.items.last() else {
+        panic!("expected the referent label group");
+    };
+    assert_eq!(group.name, "referents");
+    assert_eq!(group.kind, LabelGroupKind::Entity);
+    let labels: Vec<_> = group
+        .labels
+        .iter()
+        .map(|label| (label.key.as_str(), label.entity_type.as_deref()))
+        .collect();
+    assert_eq!(
+        labels,
+        [("person", Some("Person")), ("project", Some("Project"))]
+    );
+
+    let rendered = render_schema_verified(&schema).expect("render the full schema");
+    let reparsed = parse_schema(&rendered).expect("rendered schema parses");
+    assert_eq!(reparsed.namespace, schema.namespace);
+    assert_eq!(reparsed.items, schema.items);
 }
 
 #[test]
@@ -119,6 +148,7 @@ fn entity_type_attributes() {
         panic!("expected first item to be Person entity type")
     };
     assert_eq!(person.name, "Person");
+    assert_eq!(person.gliner_label.as_deref(), Some("person"));
     assert_eq!(person.attributes.len(), 4);
     assert_eq!(person.attributes[0].name, "email");
     assert!(person.attributes[0].unique);
@@ -152,6 +182,11 @@ fn predicates_cover_all_kinds() {
     assert!(kinds.contains(&StatementKindAst::Preference));
     assert!(kinds.contains(&StatementKindAst::Fact));
     assert!(kinds.contains(&StatementKindAst::Event));
+    let roles = &preds[0].roles;
+    let role_names: Vec<_> = roles.iter().map(|role| role.name.as_str()).collect();
+    assert_eq!(role_names, ["subject", "object", "context"]);
+    assert_eq!(roles[0].shape, RoleValueShape::Entity("Person".into()));
+    assert_eq!(roles[2].multiplicity, RoleMultiplicity::Optional);
     for p in &preds {
         assert_eq!(
             p.object,
@@ -418,14 +453,14 @@ fn assert_json_depth_error(field: &str, open: char, suffix: &str) {
         let brackets = open.to_string().repeat(nested);
         let src = format!("{prefix}{brackets}{suffix}");
         match parse_schema(&src).unwrap_err() {
-            ParseError::Syntax { line, col, message } => {
+            ParseError::BudgetExceeded { line, col, message } => {
                 assert_eq!((line, col), (2, column));
                 assert_eq!(
                     message,
                     format!("bracket nesting depth exceeds maximum of {MAX_NESTING_DEPTH}")
                 );
             }
-            other => panic!("expected Syntax depth error, got {other:?}"),
+            other => panic!("expected a nesting budget error, got {other:?}"),
         }
     }
 }

@@ -16,6 +16,7 @@
 mod active_space_selection;
 pub mod aids;
 pub mod api_keys;
+mod assertion_ports;
 pub mod attribution;
 pub mod audit;
 pub mod cascade;
@@ -48,6 +49,8 @@ mod row_aad;
 pub mod schema;
 mod schema_extractor_kind;
 pub mod space;
+#[expect(dead_code)]
+mod space_assertion;
 mod space_claim;
 mod space_derivation;
 mod space_occurrence;
@@ -108,6 +111,10 @@ pub use aids::{AidsCache, AidsCacheError, AIDS_CACHE_FILE};
 pub use api_keys::{
     api_key_create, api_key_list_for_space, api_key_lookup_by_hash, api_key_lookup_by_secret,
     api_key_revoke, api_key_touch_last_used, hash_secret, ApiKeyDb, ApiKeyError, ResolvedScope,
+};
+pub use assertion_ports::{
+    AdmissionInput, AssertionStore, OwnerRefusal, PreparedAssertionEffects, PreparedAssertionSet,
+    ReplaceOutcome, ResolveAdmitPort,
 };
 pub use audit::ops::{
     audit_by_extractor, audit_by_memory, audit_get, audit_recent, audit_recent_failures,

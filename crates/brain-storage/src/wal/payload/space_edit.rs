@@ -3,19 +3,21 @@
 //! (`SpaceSchema`), a batch of usage feedback (`SpaceUsage`), or one consolidation step
 //! (`SpaceConsolidation`). Every record is the same
 //! envelope (the space identity, the shard-local namespace, the request id, the time the request
-//! was staged at) around a body this layer never interprets; the metadata layer owns the body's
-//! encoding. Each kind has its own marker, so the bytes of one kind never decode as another.
+//! was staged at) around its operation body. Each kind has its own marker, so the bytes of one
+//! kind never decode as another.
 //! Replay applies a record only through its generation's owner.
 
 use std::marker::PhantomData;
 
-use brain_core::{NamespaceId, RequestId, SpaceId};
+use brain_core::nodes::assertion_derivation::SchemaGenerationId;
+use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
 use uuid::Uuid;
 
 use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
 
 use super::super::kinds::WalRecordKind;
 use super::super::record::{Lsn, WalRecord};
+use super::{is_tenant_memory, Reader as PayloadReader, WalPayloadError};
 
 const SCHEMA: u8 = 1;
 /// Bytes after the marker and before the body: schema, identity, namespace, request id, time and
@@ -94,6 +96,220 @@ pub type SpaceUsagePayload = SpaceRequestPayload<SpaceUsageRecord>;
 /// The 0x70 record.
 pub type SpaceConsolidationPayload = SpaceRequestPayload<SpaceConsolidationRecord>;
 
+const SCHEMA_REQUEST_DIGEST_BYTES: usize = 32;
+const ACTIVATION_FIXED_BYTES: usize = 4 + 8 + 32 + 4 + 1;
+const SCAN_START_BYTES: usize = 16 + 8;
+
+/// The pinned upper key and accepted-write cutoff of an activation's initial scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SchemaScanStart {
+    upper: MemoryId,
+    cutoff_lsn: Lsn,
+}
+
+impl SchemaScanStart {
+    pub fn new(upper: MemoryId, cutoff_lsn: Lsn) -> Result<Self, SchemaActivationRecordError> {
+        if !is_tenant_memory(upper) {
+            return Err(SchemaActivationRecordError::Scope);
+        }
+        if cutoff_lsn == Lsn::ZERO {
+            return Err(SchemaActivationRecordError::Cutoff);
+        }
+        Ok(Self { upper, cutoff_lsn })
+    }
+
+    pub const fn upper(self) -> MemoryId {
+        self.upper
+    }
+
+    pub const fn cutoff_lsn(self) -> Lsn {
+        self.cutoff_lsn
+    }
+}
+
+/// The checked activation sealed by a SpaceSchema request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaActivationRecord {
+    expected_version: u32,
+    effective_epoch: u64,
+    schema_generation_id: SchemaGenerationId,
+    overlay: Vec<u8>,
+    rebuild: Option<SchemaScanStart>,
+}
+
+impl SchemaActivationRecord {
+    pub fn new(
+        expected_version: u32,
+        effective_epoch: u64,
+        schema_generation_id: SchemaGenerationId,
+        overlay: Vec<u8>,
+        rebuild: Option<SchemaScanStart>,
+    ) -> Result<Self, SchemaActivationRecordError> {
+        let max = activation_overlay_limit(rebuild.is_some());
+        if overlay.len() > max {
+            return Err(SchemaActivationRecordError::OverlayLimit {
+                len: overlay.len(),
+                max,
+            });
+        }
+        if effective_epoch == 0 && rebuild.is_some() {
+            return Err(SchemaActivationRecordError::BaselineScan);
+        }
+        Ok(Self {
+            expected_version,
+            effective_epoch,
+            schema_generation_id,
+            overlay,
+            rebuild,
+        })
+    }
+
+    pub const fn expected_version(&self) -> u32 {
+        self.expected_version
+    }
+
+    pub const fn effective_epoch(&self) -> u64 {
+        self.effective_epoch
+    }
+
+    pub const fn schema_generation_id(&self) -> SchemaGenerationId {
+        self.schema_generation_id
+    }
+
+    pub fn overlay(&self) -> &[u8] {
+        &self.overlay
+    }
+
+    pub const fn rebuild(&self) -> Option<SchemaScanStart> {
+        self.rebuild
+    }
+
+    fn check_namespace(&self, namespace: NamespaceId) -> Result<(), SchemaActivationRecordError> {
+        if self
+            .rebuild
+            .is_some_and(|scan| scan.upper.namespace() != namespace)
+        {
+            return Err(SchemaActivationRecordError::Scope);
+        }
+        Ok(())
+    }
+
+    fn encode_into(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.expected_version.to_le_bytes());
+        bytes.extend_from_slice(&self.effective_epoch.to_le_bytes());
+        bytes.extend_from_slice(self.schema_generation_id.as_bytes());
+        bytes.extend_from_slice(&(self.overlay.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&self.overlay);
+        bytes.push(u8::from(self.rebuild.is_some()));
+        if let Some(scan) = self.rebuild {
+            bytes.extend_from_slice(&scan.upper.to_be_bytes());
+            bytes.extend_from_slice(&scan.cutoff_lsn.raw().to_le_bytes());
+        }
+    }
+
+    fn decode_from(r: &mut PayloadReader<'_>) -> Result<Self, SchemaActivationRecordError> {
+        let expected_version = r.u32_le()?;
+        let effective_epoch = r.u64_le()?;
+        let schema_generation_id = SchemaGenerationId::from_bytes(r.array32()?);
+        let overlay_len = r.u32_le()? as usize;
+        let overlay = r.take(overlay_len)?;
+        let rebuild = match r.u8()? {
+            0 => None,
+            1 => Some(SchemaScanStart::new(r.memory_id()?, Lsn(r.u64_le()?))?),
+            tag => return Err(WalPayloadError::BadOptionTag(tag).into()),
+        };
+        if !r.is_at_end() {
+            return Err(SchemaActivationRecordError::TrailingBytes);
+        }
+        Self::new(
+            expected_version,
+            effective_epoch,
+            schema_generation_id,
+            overlay.to_vec(),
+            rebuild,
+        )
+    }
+}
+
+const fn activation_overlay_limit(rebuild: bool) -> usize {
+    MAX_SPACE_SCHEMA_BODY
+        - SCHEMA_REQUEST_DIGEST_BYTES
+        - ACTIVATION_FIXED_BYTES
+        - if rebuild { SCAN_START_BYTES } else { 0 }
+}
+
+impl SpaceSchemaPayload {
+    /// Binds a checked activation and its request digest to the exact WAL owner.
+    pub fn new_activation(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        request_id: RequestId,
+        at_unix_nanos: u64,
+        request_digest: [u8; SCHEMA_REQUEST_DIGEST_BYTES],
+        activation: &SchemaActivationRecord,
+    ) -> Result<Self, SchemaActivationRecordError> {
+        activation.check_namespace(namespace)?;
+        check_schema_digest(request_digest)?;
+        let mut body = Vec::with_capacity(
+            MAX_SPACE_SCHEMA_BODY - activation_overlay_limit(activation.rebuild.is_some())
+                + activation.overlay.len(),
+        );
+        body.extend_from_slice(&request_digest);
+        activation.encode_into(&mut body);
+        Ok(Self::new(
+            identity,
+            namespace,
+            request_id,
+            at_unix_nanos,
+            body,
+        )?)
+    }
+
+    /// Reads the request digest and the activation validated against this envelope's namespace.
+    pub fn activation_record(
+        &self,
+    ) -> Result<
+        ([u8; SCHEMA_REQUEST_DIGEST_BYTES], SchemaActivationRecord),
+        SchemaActivationRecordError,
+    > {
+        let mut r = PayloadReader::new(self.body());
+        let digest = r.array32()?;
+        check_schema_digest(digest)?;
+        let activation = SchemaActivationRecord::decode_from(&mut r)?;
+        activation.check_namespace(self.local_namespace())?;
+        Ok((digest, activation))
+    }
+}
+
+fn check_schema_digest(
+    digest: [u8; SCHEMA_REQUEST_DIGEST_BYTES],
+) -> Result<(), SchemaActivationRecordError> {
+    if digest == [0; SCHEMA_REQUEST_DIGEST_BYTES] {
+        return Err(SchemaActivationRecordError::ZeroDigest);
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaActivationRecordError {
+    #[error("schema activation request digest is zero")]
+    ZeroDigest,
+    #[error("schema activation scan memory is outside its tenant namespace")]
+    Scope,
+    #[error("schema activation scan requires a nonzero write cutoff")]
+    Cutoff,
+    #[error("the initial baseline cannot start a schema scan")]
+    BaselineScan,
+    #[error("schema overlay of {len} bytes exceeds the activation limit of {max}")]
+    OverlayLimit { len: usize, max: usize },
+    #[error("invalid schema activation bytes: {0}")]
+    Read(#[from] WalPayloadError),
+    #[error("trailing schema activation bytes")]
+    TrailingBytes,
+    #[error("schema activation envelope: {0}")]
+    Envelope(#[from] SpaceRequestPayloadError),
+}
+
 /// A payload guarantees a tenant namespace, a non-nil request id, a non-zero time and a body of
 /// 1..=`R::MAX_BODY` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +372,7 @@ impl<R: SpaceRequestRecord> SpaceRequestPayload<R> {
     pub fn at_unix_nanos(&self) -> u64 {
         self.at_unix_nanos
     }
-    /// The request body, encoded by the metadata layer.
+    /// The encoded operation body.
     pub fn body(&self) -> &[u8] {
         &self.body
     }

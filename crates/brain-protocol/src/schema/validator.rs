@@ -7,14 +7,15 @@
 //! handed a raw `Schema`.
 //!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use brain_core::{validate_namespace_name, NAMESPACE_NAME_MAX_LEN};
 
 use crate::schema::ast::{
-    AttrType, AttributeDecl, CardinalityAst, ExtractorDef, ExtractorField, ExtractorKindAst,
-    ExtractorTarget, KindDef, LiteralValue, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
-    SchemaItem, StatementKindAst, SubjectTypeDecl,
+    AttrType, AttributeDecl, CardinalityAst, DetectionLabelGroup, EntityTypeDef, ExtractorDef,
+    ExtractorField, ExtractorKindAst, ExtractorTarget, FactTypeAst, KindDef, LabelGroupKind,
+    LiteralValue, ObjectTypeDecl, PredicateDef, PredicateRelationDef, RelationTypeDef,
+    RoleMultiplicity, RoleValueShape, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl,
 };
 
 // ---------------------------------------------------------------------------
@@ -69,6 +70,11 @@ pub enum ValidationErrorCode {
     DefaultIncompatibleWithType,
     NameInvalidIdentifier,
     NameTooLong,
+    SchemaBudgetExceeded,
+    InvalidLabelGroup,
+    InvalidRoleShape,
+    UnknownSchemaReference,
+    SchemaNameConflict,
 }
 
 // ---------------------------------------------------------------------------
@@ -80,6 +86,8 @@ const ATTRIBUTE_NAME_MAX_LEN: usize = 64;
 /// Maximum number of Unicode code points in a declared schema name.
 pub const SCHEMA_NAME_MAX_LEN: usize = 64;
 const ANY_TYPE_LITERAL: &str = "Any";
+const ORDINAL_CAPACITY: usize = u16::MAX as usize + 1;
+const MAX_DETECTION_PROMPT_BYTES: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Entry point.
@@ -117,7 +125,20 @@ pub fn validate_with(
     schema: &Schema,
     ctx: &DeclaredContext,
 ) -> Result<ValidatedSchema, ValidationErrors> {
-    validate_inner(schema, ValidatorMode::User, ctx)
+    validate_inner(schema, ValidatorMode::User, ctx, None)
+}
+
+/// Check the complete user overlay against its system baseline.
+pub fn validate_composed(
+    overlay: &Schema,
+    system: &Schema,
+) -> Result<ValidatedSchema, ValidationErrors> {
+    validate_inner(
+        overlay,
+        ValidatorMode::User,
+        &DeclaredContext::default(),
+        Some(system),
+    )
 }
 
 /// Validate the **system schema** — same rules as [`validate`]
@@ -128,7 +149,12 @@ pub fn validate_with(
 /// `system_schema` module). User uploads of `namespace brain`
 /// must continue to be rejected by [`validate`].
 pub fn validate_system_schema(schema: &Schema) -> Result<ValidatedSchema, ValidationErrors> {
-    validate_inner(schema, ValidatorMode::System, &DeclaredContext::default())
+    validate_inner(
+        schema,
+        ValidatorMode::System,
+        &DeclaredContext::default(),
+        None,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -141,36 +167,78 @@ fn validate_inner(
     schema: &Schema,
     mode: ValidatorMode,
     ctx: &DeclaredContext,
+    system: Option<&Schema>,
 ) -> Result<ValidatedSchema, ValidationErrors> {
     let mut errors: ValidationErrors = Vec::new();
 
     check_namespace(schema, &mut errors, mode);
+    if !check_ordinal_capacity(schema, system, &mut errors) {
+        return Err(errors);
+    }
     check_duplicates(schema, &mut errors);
+    let names = SchemaNames::new(schema, system, ctx);
+    let mut label_keys = HashSet::new();
+    let mut entity_prompts = HashSet::new();
+    let mut predicate_names = HashMap::new();
+    for document in system.into_iter().chain(std::iter::once(schema)) {
+        for item in &document.items {
+            if let SchemaItem::Predicate(pred) = item {
+                let key = (document.namespace.as_str(), pred.name.as_str());
+                let surface = predicate_surface_key(&pred.name);
+                if predicate_names
+                    .insert(surface, key)
+                    .is_some_and(|prior| prior != key)
+                {
+                    issue(
+                        &mut errors,
+                        ValidationErrorCode::SchemaNameConflict,
+                        format!(
+                            "predicate {:?}: name collides with another predicate",
+                            pred.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    let mut predicate_surfaces = predicate_names.into_keys().collect();
 
-    // A reference resolves against this document's declarations plus anything
-    // the namespace already has (see [`DeclaredContext`]).
-    let entity_names: Vec<&str> = collect_entity_names(schema)
-        .into_iter()
-        .chain(ctx.entity_types.iter().map(String::as_str))
-        .collect();
-    let relation_names: Vec<&str> = collect_relation_names(schema)
-        .into_iter()
-        .chain(ctx.relation_types.iter().map(String::as_str))
-        .collect();
-
-    for item in &schema.items {
-        match item {
-            SchemaItem::EntityType(e) => check_entity_attributes(e, &mut errors),
-            SchemaItem::Predicate(p) => {
-                check_predicate(p, &entity_names, &mut errors);
+    for document in system.into_iter().chain(std::iter::once(schema)) {
+        let namespace = document.namespace.as_str();
+        for item in &document.items {
+            match item {
+                SchemaItem::EntityType(entity) => {
+                    check_entity_attributes(entity, &mut errors);
+                    check_entity_label(entity, &mut entity_prompts, &mut errors);
+                    if namespace != RESERVED_NAMESPACE
+                        && names.entities.contains(&(RESERVED_NAMESPACE, &entity.name))
+                    {
+                        reserved_name("entity_type", &entity.name, &mut errors);
+                    }
+                }
+                SchemaItem::DetectionLabelGroup(group) => {
+                    check_label_group(group, namespace, &names, &mut label_keys, &mut errors);
+                }
+                SchemaItem::Predicate(predicate) => {
+                    check_predicate(predicate, namespace, &names, &mut errors);
+                    check_aliases(predicate, &mut predicate_surfaces, &mut errors);
+                    check_roles(predicate, namespace, &names, &mut errors);
+                }
+                SchemaItem::RelationType(relation) => {
+                    check_relation(relation, namespace, &names, &mut errors);
+                    if namespace != RESERVED_NAMESPACE
+                        && names
+                            .relations
+                            .contains_key(&(RESERVED_NAMESPACE, &relation.name))
+                    {
+                        reserved_name("relation_type", &relation.name, &mut errors);
+                    }
+                }
+                SchemaItem::Extractor(extractor) => {
+                    check_extractor(extractor, namespace, &names, &mut errors);
+                }
+                SchemaItem::Kind(kind) => check_kind(kind, &mut errors),
             }
-            SchemaItem::RelationType(r) => {
-                check_relation(r, &entity_names, &mut errors);
-            }
-            SchemaItem::Extractor(x) => {
-                check_extractor(x, &entity_names, &relation_names, &mut errors);
-            }
-            SchemaItem::Kind(k) => check_kind(k, &mut errors),
         }
     }
 
@@ -179,6 +247,52 @@ fn validate_inner(
     } else {
         Err(errors)
     }
+}
+
+fn check_ordinal_capacity(
+    schema: &Schema,
+    system: Option<&Schema>,
+    errors: &mut ValidationErrors,
+) -> bool {
+    let mut labels_left = ORDINAL_CAPACITY;
+    for item in system
+        .into_iter()
+        .chain(std::iter::once(schema))
+        .flat_map(|doc| &doc.items)
+    {
+        let message = match item {
+            SchemaItem::DetectionLabelGroup(group) => {
+                match labels_left.checked_sub(group.labels.len()) {
+                    Some(remaining) => {
+                        labels_left = remaining;
+                        continue;
+                    }
+                    None => format!(
+                        "label_group {:?}: effective label ordinals exceed {ORDINAL_CAPACITY}",
+                        group.name
+                    ),
+                }
+            }
+            SchemaItem::Predicate(predicate) if predicate.roles.len() > ORDINAL_CAPACITY => {
+                format!(
+                    "predicate {:?}: role ordinals exceed {ORDINAL_CAPACITY}",
+                    predicate.name
+                )
+            }
+            _ => continue,
+        };
+        issue(errors, ValidationErrorCode::SchemaBudgetExceeded, message);
+        return false;
+    }
+    true
+}
+
+fn reserved_name(kind: &str, name: &str, errors: &mut ValidationErrors) {
+    issue(
+        errors,
+        ValidationErrorCode::SchemaNameConflict,
+        format!("{kind} {name:?}: name is reserved by the system schema"),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +369,7 @@ fn check_duplicates(schema: &Schema, errors: &mut ValidationErrors) {
     let mut relations: HashMap<&str, usize> = HashMap::new();
     let mut extractors: HashMap<&str, usize> = HashMap::new();
     let mut kinds: HashMap<&str, usize> = HashMap::new();
+    let mut groups = HashSet::new();
 
     for item in &schema.items {
         match item {
@@ -265,6 +380,15 @@ fn check_duplicates(schema: &Schema, errors: &mut ValidationErrors) {
                         message: format!("duplicate entity_type {:?}", e.name),
                         source_span: None,
                     });
+                }
+            }
+            SchemaItem::DetectionLabelGroup(group) => {
+                if !groups.insert(group.name.as_str()) {
+                    issue(
+                        errors,
+                        ValidationErrorCode::SchemaNameConflict,
+                        format!("duplicate label_group {:?}", group.name),
+                    );
                 }
             }
             SchemaItem::Predicate(p) => {
@@ -311,30 +435,114 @@ fn check_duplicates(schema: &Schema, errors: &mut ValidationErrors) {
 // Helpers.
 // ---------------------------------------------------------------------------
 
-fn collect_entity_names(schema: &Schema) -> Vec<&str> {
-    schema
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            SchemaItem::EntityType(e) => Some(e.name.as_str()),
-            _ => None,
-        })
-        .collect()
+type SchemaKey<'a> = (&'a str, &'a str);
+
+struct SchemaNames<'a> {
+    entities: HashSet<SchemaKey<'a>>,
+    relations: HashMap<SchemaKey<'a>, Option<&'a RelationTypeDef>>,
+    predicates: HashMap<SchemaKey<'a>, &'a PredicateDef>,
 }
 
-fn collect_relation_names(schema: &Schema) -> Vec<&str> {
-    schema
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            SchemaItem::RelationType(r) => Some(r.name.as_str()),
-            _ => None,
-        })
-        .collect()
+impl<'a> SchemaNames<'a> {
+    fn new(schema: &'a Schema, system: Option<&'a Schema>, ctx: &'a DeclaredContext) -> Self {
+        let namespace = schema.namespace.as_str();
+        let mut names = Self {
+            entities: ctx
+                .entity_types
+                .iter()
+                .map(|name| key(namespace, name))
+                .collect(),
+            relations: ctx
+                .relation_types
+                .iter()
+                .map(|name| (key(namespace, name), None))
+                .collect(),
+            predicates: HashMap::new(),
+        };
+        for document in system.into_iter().chain(std::iter::once(schema)) {
+            let namespace = document.namespace.as_str();
+            for item in &document.items {
+                match item {
+                    SchemaItem::EntityType(entity) => {
+                        names.entities.insert((namespace, &entity.name));
+                    }
+                    SchemaItem::RelationType(relation) => {
+                        names
+                            .relations
+                            .insert((namespace, &relation.name), Some(relation));
+                    }
+                    SchemaItem::Predicate(predicate) => {
+                        names
+                            .predicates
+                            .insert((namespace, &predicate.name), predicate);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    fn entity<'b>(&self, namespace: &'b str, reference: &'b str) -> Option<SchemaKey<'b>> {
+        visible_key(namespace, reference, |name| self.entities.contains(&name))
+    }
+
+    fn relation<'b>(
+        &self,
+        namespace: &'b str,
+        reference: &'b str,
+    ) -> Option<(&'b str, Option<&'a RelationTypeDef>)> {
+        let name = visible_key(namespace, reference, |name| {
+            self.relations.contains_key(&name)
+        })?;
+        Some((name.0, self.relations[&name]))
+    }
+
+    fn predicate<'b>(
+        &self,
+        namespace: &'b str,
+        reference: &'b str,
+    ) -> Option<(&'b str, &'a PredicateDef)> {
+        let name = visible_key(namespace, reference, |name| {
+            self.predicates.contains_key(&name)
+        })?;
+        Some((name.0, self.predicates[&name]))
+    }
+
+    fn same_entity(&self, left_ns: &str, left: &str, right_ns: &str, right: &str) -> bool {
+        if left == ANY_TYPE_LITERAL || right == ANY_TYPE_LITERAL {
+            return left == right;
+        }
+        self.entity(left_ns, left)
+            .is_some_and(|target| Some(target) == self.entity(right_ns, right))
+    }
 }
 
-fn resolves_to_entity(name: &str, entity_names: &[&str]) -> bool {
-    name == ANY_TYPE_LITERAL || entity_names.contains(&name)
+fn key<'a>(namespace: &'a str, reference: &'a str) -> SchemaKey<'a> {
+    reference.split_once(':').unwrap_or((namespace, reference))
+}
+
+fn visible_key<'a>(
+    namespace: &'a str,
+    reference: &'a str,
+    contains: impl Fn(SchemaKey<'a>) -> bool,
+) -> Option<SchemaKey<'a>> {
+    let name = key(namespace, reference);
+    if (name.0 == namespace || name.0 == RESERVED_NAMESPACE) && contains(name) {
+        Some(name)
+    } else if !reference.contains(':') && contains((RESERVED_NAMESPACE, reference)) {
+        Some((RESERVED_NAMESPACE, reference))
+    } else {
+        None
+    }
+}
+
+fn issue(errors: &mut ValidationErrors, code: ValidationErrorCode, message: String) {
+    errors.push(ValidationError {
+        code,
+        message,
+        source_span: None,
+    });
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -422,10 +630,7 @@ fn check_type_name(
 // Entity attributes.
 // ---------------------------------------------------------------------------
 
-fn check_entity_attributes(
-    entity: &crate::schema::ast::EntityTypeDef,
-    errors: &mut ValidationErrors,
-) {
+fn check_entity_attributes(entity: &EntityTypeDef, errors: &mut ValidationErrors) {
     check_type_name(
         &entity.name,
         "entity_type",
@@ -434,6 +639,88 @@ fn check_entity_attributes(
     );
     for attr in &entity.attributes {
         check_attribute_decl(attr, &entity.name, errors);
+    }
+}
+
+fn check_entity_label<'a>(
+    entity: &'a EntityTypeDef,
+    prompts: &mut HashSet<&'a str>,
+    errors: &mut ValidationErrors,
+) {
+    if let Some(prompt) = &entity.gliner_label {
+        if !valid_prompt(prompt) || !prompts.insert(prompt.trim()) {
+            issue(
+                errors,
+                ValidationErrorCode::InvalidLabelGroup,
+                format!(
+                    "entity_type {:?}: gliner_label must be nonempty, bounded and unique",
+                    entity.name
+                ),
+            );
+        }
+    }
+}
+
+fn valid_prompt(prompt: &str) -> bool {
+    !prompt.trim().is_empty()
+        && prompt.len() <= MAX_DETECTION_PROMPT_BYTES
+        && !prompt.contains(char::is_control)
+}
+
+fn valid_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= SCHEMA_NAME_MAX_LEN
+        && bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn check_label_group<'a>(
+    group: &'a DetectionLabelGroup,
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    keys: &mut HashSet<&'a str>,
+    errors: &mut ValidationErrors,
+) {
+    if !valid_identifier(&group.name) || group.labels.is_empty() {
+        issue(
+            errors,
+            ValidationErrorCode::InvalidLabelGroup,
+            format!(
+                "label_group {:?}: requires a valid group name and at least one label",
+                group.name
+            ),
+        );
+    }
+    let mut prompts = HashSet::new();
+    for label in &group.labels {
+        let problem = if !valid_identifier(&label.key) {
+            "must have a valid label key"
+        } else if !keys.insert(&label.key) {
+            "duplicates another label key"
+        } else if !valid_prompt(&label.prompt) || !prompts.insert(label.prompt.trim()) {
+            "must have a nonempty, bounded prompt unique within its group"
+        } else if (group.kind == LabelGroupKind::Entity) != label.entity_type.is_some() {
+            "must declare an entity target exactly when the group kind is Entity"
+        } else {
+            if let Some(target) = &label.entity_type {
+                if names.entity(namespace, target).is_none() {
+                    issue(
+                        errors,
+                        ValidationErrorCode::UnknownSchemaReference,
+                        format!("label_group {:?}: label {:?} references undeclared entity_type {target:?}", group.name, label.key),
+                    );
+                }
+            }
+            continue;
+        };
+        issue(
+            errors,
+            ValidationErrorCode::InvalidLabelGroup,
+            format!(
+                "label_group {:?}: label {:?} {problem}",
+                group.name, label.key
+            ),
+        );
     }
 }
 
@@ -507,7 +794,12 @@ fn default_matches_attr_type(default: &LiteralValue, attr: &AttrType) -> bool {
 // Predicate.
 // ---------------------------------------------------------------------------
 
-fn check_predicate(pred: &PredicateDef, entity_names: &[&str], errors: &mut ValidationErrors) {
+fn check_predicate(
+    pred: &PredicateDef,
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    errors: &mut ValidationErrors,
+) {
     check_type_name(
         &pred.name,
         "predicate",
@@ -517,7 +809,7 @@ fn check_predicate(pred: &PredicateDef, entity_names: &[&str], errors: &mut Vali
 
     // Type ref resolution for Entity<...>.
     if let ObjectTypeDecl::Entity { entity_type } = &pred.object {
-        if !resolves_to_entity(entity_type, entity_names) {
+        if entity_type != ANY_TYPE_LITERAL && names.entity(namespace, entity_type).is_none() {
             errors.push(ValidationError {
                 code: ValidationErrorCode::UnresolvedTypeRef,
                 message: format!(
@@ -533,7 +825,7 @@ fn check_predicate(pred: &PredicateDef, entity_names: &[&str], errors: &mut Vali
     // undeclared type is the mistake this field exists to prevent, so it
     // must fail at upload rather than silently admit every subject.
     if let Some(SubjectTypeDecl::Entity { entity_type }) = &pred.subject {
-        if !resolves_to_entity(entity_type, entity_names) {
+        if entity_type != ANY_TYPE_LITERAL && names.entity(namespace, entity_type).is_none() {
             errors.push(ValidationError {
                 code: ValidationErrorCode::UnresolvedTypeRef,
                 message: format!(
@@ -555,6 +847,445 @@ fn check_predicate(pred: &PredicateDef, entity_names: &[&str], errors: &mut Vali
             ),
             source_span: None,
         });
+    }
+}
+
+/// Canonical spelling for declared predicate names and aliases.
+#[must_use]
+pub fn predicate_surface_key(surface: &str) -> String {
+    surface
+        .split(|ch: char| ch == '_' || ch == '-' || ch.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn check_aliases(
+    predicate: &PredicateDef,
+    surfaces: &mut HashSet<String>,
+    errors: &mut ValidationErrors,
+) {
+    for alias in &predicate.aliases {
+        let key = predicate_surface_key(alias);
+        if validate_schema_name(alias).is_err() || validate_predicate_name(&key).is_err() {
+            issue(
+                errors,
+                ValidationErrorCode::SchemaNameConflict,
+                format!(
+                    "predicate {:?}: alias {alias:?} must be a bounded predicate surface",
+                    predicate.name
+                ),
+            );
+        } else if !surfaces.insert(key) {
+            issue(
+                errors,
+                ValidationErrorCode::SchemaNameConflict,
+                format!(
+                    "predicate {:?}: alias {alias:?} collides with a declared predicate or alias",
+                    predicate.name
+                ),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Role<'a> {
+    name: &'a str,
+    multiplicity: RoleMultiplicity,
+    shape: RoleShape<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum RoleShape<'a> {
+    Compact(ShapeAtom<'a>),
+    Explicit(&'a RoleValueShape),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShapeAtom<'a> {
+    Entity(&'a str),
+    Scalar(&'a AttrType),
+    AnyEntity,
+    AnyObject,
+    Memory,
+    Statement,
+    NestedUnion,
+}
+
+impl<'a> RoleShape<'a> {
+    fn atoms(self) -> impl Iterator<Item = ShapeAtom<'a>> {
+        let (compact, members) = match self {
+            Self::Compact(atom) => (Some(atom), &[][..]),
+            Self::Explicit(RoleValueShape::Union(members)) => (None, members.as_slice()),
+            Self::Explicit(shape) => (None, std::slice::from_ref(shape)),
+        };
+        compact
+            .into_iter()
+            .chain(members.iter().map(|shape| match shape {
+                RoleValueShape::Entity(name) => ShapeAtom::Entity(name),
+                RoleValueShape::Scalar(attr) => ShapeAtom::Scalar(attr),
+                RoleValueShape::Union(_) => ShapeAtom::NestedUnion,
+            }))
+    }
+}
+
+fn projection_subject(predicate: &PredicateDef) -> ShapeAtom<'_> {
+    match &predicate.subject {
+        Some(SubjectTypeDecl::Entity { entity_type }) if entity_type != ANY_TYPE_LITERAL => {
+            ShapeAtom::Entity(entity_type)
+        }
+        _ => ShapeAtom::AnyEntity,
+    }
+}
+
+fn projection_object(predicate: &PredicateDef) -> ShapeAtom<'_> {
+    match &predicate.object {
+        ObjectTypeDecl::Value { value_type } => ShapeAtom::Scalar(value_type),
+        ObjectTypeDecl::Entity { entity_type } if entity_type == ANY_TYPE_LITERAL => {
+            ShapeAtom::AnyEntity
+        }
+        ObjectTypeDecl::Entity { entity_type } => ShapeAtom::Entity(entity_type),
+        ObjectTypeDecl::Any if predicate.kind == StatementKindAst::Relation => ShapeAtom::AnyEntity,
+        ObjectTypeDecl::Any => ShapeAtom::AnyObject,
+        ObjectTypeDecl::Memory => ShapeAtom::Memory,
+        ObjectTypeDecl::Statement => ShapeAtom::Statement,
+    }
+}
+
+fn effective_roles(predicate: &PredicateDef) -> Vec<Role<'_>> {
+    if predicate.roles.is_empty() {
+        return [
+            ("subject", projection_subject(predicate)),
+            ("object", projection_object(predicate)),
+        ]
+        .into_iter()
+        .map(|(name, atom)| Role {
+            name,
+            multiplicity: RoleMultiplicity::Required,
+            shape: RoleShape::Compact(atom),
+        })
+        .collect();
+    }
+    predicate
+        .roles
+        .iter()
+        .map(|role| Role {
+            name: &role.name,
+            multiplicity: role.multiplicity,
+            shape: RoleShape::Explicit(&role.shape),
+        })
+        .collect()
+}
+
+fn projection_indices(predicate: &PredicateDef, roles: &[Role<'_>]) -> Option<(usize, usize)> {
+    let (from, to) = if let Some(relation) = &predicate.relation {
+        (
+            roles
+                .iter()
+                .position(|role| role.name == relation.from_role)?,
+            roles
+                .iter()
+                .position(|role| role.name == relation.to_role)?,
+        )
+    } else {
+        (0, 1)
+    };
+    (from != to && roles.len() > from.max(to)).then_some((from, to))
+}
+
+fn role_issue(predicate: &PredicateDef, field: &str, detail: &str, errors: &mut ValidationErrors) {
+    issue(
+        errors,
+        ValidationErrorCode::InvalidRoleShape,
+        format!("predicate {:?}: {field} {detail}", predicate.name),
+    );
+}
+
+fn check_roles(
+    predicate: &PredicateDef,
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    errors: &mut ValidationErrors,
+) {
+    let mut fact_types = HashSet::new();
+    if predicate
+        .fact_types
+        .iter()
+        .any(|kind| !fact_types.insert(kind))
+    {
+        role_issue(predicate, "fact_types", "must be distinct", errors);
+    }
+
+    if predicate.roles.is_empty() && predicate.relation.is_none() && predicate.inverse.is_none() {
+        return;
+    }
+    let roles = effective_roles(predicate);
+    let mut role_names = HashSet::new();
+    for role in &roles {
+        if !valid_identifier(role.name) || !role_names.insert(role.name) {
+            role_issue(
+                predicate,
+                "roles",
+                &format!("name {:?} must be valid and distinct", role.name),
+                errors,
+            );
+        }
+        if let RoleShape::Explicit(shape) = role.shape {
+            check_role_shape(predicate, role.name, shape, namespace, names, errors);
+        }
+    }
+
+    let Some((from, to)) = projection_indices(predicate, &roles) else {
+        role_issue(
+            predicate,
+            "roles",
+            "must provide distinct subject and object projection roles",
+            errors,
+        );
+        return;
+    };
+    if !role_fits(
+        roles[from],
+        namespace,
+        projection_subject(predicate),
+        namespace,
+        names,
+    ) || !role_fits(
+        roles[to],
+        namespace,
+        projection_object(predicate),
+        namespace,
+        names,
+    ) {
+        role_issue(
+            predicate,
+            "roles",
+            "projection roles must be required and agree with subject and object",
+            errors,
+        );
+    }
+    if let Some(relation) = &predicate.relation {
+        check_relation_binding(
+            predicate,
+            relation,
+            (roles[from], roles[to]),
+            namespace,
+            names,
+            errors,
+        );
+    }
+    check_inverse(predicate, &roles, (from, to), namespace, names, errors);
+}
+
+fn check_role_shape(
+    predicate: &PredicateDef,
+    role: &str,
+    shape: &RoleValueShape,
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    errors: &mut ValidationErrors,
+) {
+    let mut members = HashSet::new();
+    if matches!(shape, RoleValueShape::Union(arms) if arms.is_empty()) {
+        role_issue(
+            predicate,
+            "roles",
+            &format!("name {role:?} must have a nonempty union"),
+            errors,
+        );
+    }
+    for atom in RoleShape::Explicit(shape).atoms() {
+        let valid = match atom {
+            ShapeAtom::Entity(target) => {
+                if names.entity(namespace, target).is_some() {
+                    true
+                } else {
+                    issue(
+                        errors,
+                        ValidationErrorCode::UnknownSchemaReference,
+                        format!("predicate {:?}: roles name {role:?} references undeclared entity_type {target:?}", predicate.name),
+                    );
+                    continue;
+                }
+            }
+            ShapeAtom::Scalar(AttrType::Enum { variants }) => {
+                let mut seen = HashSet::new();
+                !variants.is_empty()
+                    && variants
+                        .iter()
+                        .all(|value| valid_identifier(value) && seen.insert(value))
+            }
+            ShapeAtom::Scalar(AttrType::Ref { .. }) | ShapeAtom::NestedUnion => false,
+            ShapeAtom::Scalar(_) => true,
+            _ => unreachable!("explicit roles only have entity or scalar atoms"),
+        };
+        if !valid || !members.insert(shape_key(atom, namespace, names)) {
+            role_issue(
+                predicate,
+                "roles",
+                &format!(
+                    "name {role:?} must contain distinct scalar or entity shapes in a flat union"
+                ),
+                errors,
+            );
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ShapeKey<'a> {
+    Entity(SchemaKey<'a>),
+    Other(ShapeAtom<'a>),
+}
+
+fn shape_key<'a>(atom: ShapeAtom<'a>, namespace: &'a str, names: &SchemaNames<'_>) -> ShapeKey<'a> {
+    match atom {
+        ShapeAtom::Entity(target) => ShapeKey::Entity(
+            names
+                .entity(namespace, target)
+                .unwrap_or_else(|| key(namespace, target)),
+        ),
+        _ => ShapeKey::Other(atom),
+    }
+}
+
+fn role_fits(
+    role: Role<'_>,
+    namespace: &str,
+    expected: ShapeAtom<'_>,
+    expected_ns: &str,
+    names: &SchemaNames<'_>,
+) -> bool {
+    role.multiplicity == RoleMultiplicity::Required
+        && role.shape.atoms().all(|atom| match expected {
+            ShapeAtom::AnyObject => true,
+            ShapeAtom::AnyEntity => matches!(atom, ShapeAtom::Entity(_) | ShapeAtom::AnyEntity),
+            ShapeAtom::Entity(expected) => match atom {
+                ShapeAtom::Entity(actual) => {
+                    names.same_entity(namespace, actual, expected_ns, expected)
+                }
+                _ => false,
+            },
+            _ => atom == expected,
+        })
+}
+
+fn check_relation_binding(
+    predicate: &PredicateDef,
+    binding: &PredicateRelationDef,
+    (from, to): (Role<'_>, Role<'_>),
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    errors: &mut ValidationErrors,
+) {
+    let relation = names
+        .relation(namespace, &binding.relation_type)
+        .and_then(|(scope, definition)| definition.map(|rel| (scope, rel)));
+    let Some((scope, relation)) = relation else {
+        issue(
+            errors,
+            ValidationErrorCode::UnknownSchemaReference,
+            format!(
+                "predicate {:?}: relation references undeclared relation_type {:?}",
+                predicate.name, binding.relation_type
+            ),
+        );
+        return;
+    };
+    let endpoint = |target| {
+        if target == ANY_TYPE_LITERAL {
+            ShapeAtom::AnyEntity
+        } else {
+            ShapeAtom::Entity(target)
+        }
+    };
+    if !predicate
+        .resolved_fact_types()
+        .contains(&FactTypeAst::Relationship)
+        || !role_fits(from, namespace, ShapeAtom::AnyEntity, namespace, names)
+        || !role_fits(to, namespace, ShapeAtom::AnyEntity, namespace, names)
+        || !role_fits(from, namespace, endpoint(&relation.from_type), scope, names)
+        || !role_fits(to, namespace, endpoint(&relation.to_type), scope, names)
+    {
+        role_issue(predicate, "relation", "requires relationship fact type and required entity roles in the declared endpoint order", errors);
+    }
+}
+
+fn check_inverse(
+    predicate: &PredicateDef,
+    roles: &[Role<'_>],
+    (from, to): (usize, usize),
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    errors: &mut ValidationErrors,
+) {
+    let Some(inverse) = &predicate.inverse else {
+        return;
+    };
+    let Some((target_ns, target)) = names.predicate(namespace, &inverse.predicate) else {
+        issue(
+            errors,
+            ValidationErrorCode::UnknownSchemaReference,
+            format!(
+                "predicate {:?}: inverse references undeclared predicate {:?}",
+                predicate.name, inverse.predicate
+            ),
+        );
+        return;
+    };
+    let compatible = target.inverse.as_ref().is_some_and(|back| {
+        if inverse.roles.len() != roles.len()
+            || back.roles.len() != roles.len()
+            || !names
+                .predicate(target_ns, &back.predicate)
+                .is_some_and(|(scope, reverse)| {
+                    scope == namespace && std::ptr::eq(reverse, predicate)
+                })
+            || predicate.resolved_fact_types().len() != target.resolved_fact_types().len()
+            || !predicate
+                .resolved_fact_types()
+                .iter()
+                .all(|fact| target.resolved_fact_types().contains(fact))
+        {
+            return false;
+        }
+        let target_roles = effective_roles(target);
+        let Some((target_from, target_to)) = projection_indices(target, &target_roles) else {
+            return false;
+        };
+        if target_roles.len() != roles.len()
+            || inverse.roles[from] != target_roles[target_to].name
+            || inverse.roles[to] != target_roles[target_from].name
+        {
+            return false;
+        }
+        let indices: HashMap<_, _> = target_roles
+            .iter()
+            .enumerate()
+            .map(|(idx, role)| (role.name, idx))
+            .collect();
+        roles.iter().zip(&inverse.roles).all(|(role, destination)| {
+            indices.get(destination.as_str()).is_some_and(|&idx| {
+                let target_role = target_roles[idx];
+                back.roles[idx] == role.name
+                    && role.multiplicity == target_role.multiplicity
+                    && role
+                        .shape
+                        .atoms()
+                        .map(|atom| shape_key(atom, namespace, names))
+                        .collect::<HashSet<_>>()
+                        == target_role
+                            .shape
+                            .atoms()
+                            .map(|atom| shape_key(atom, target_ns, names))
+                            .collect()
+            })
+        })
+    });
+    if !compatible {
+        role_issue(predicate, "inverse", "requires a reciprocal role permutation with matching role shapes and reversed endpoints", errors);
     }
 }
 
@@ -619,7 +1350,12 @@ fn check_kind(k: &KindDef, errors: &mut ValidationErrors) {
 // Relation.
 // ---------------------------------------------------------------------------
 
-fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut ValidationErrors) {
+fn check_relation(
+    rel: &RelationTypeDef,
+    namespace: &str,
+    names: &SchemaNames<'_>,
+    errors: &mut ValidationErrors,
+) {
     check_type_name(
         &rel.name,
         "relation_type",
@@ -627,7 +1363,7 @@ fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut Val
         errors,
     );
 
-    if !resolves_to_entity(&rel.from_type, entity_names) {
+    if rel.from_type != ANY_TYPE_LITERAL && names.entity(namespace, &rel.from_type).is_none() {
         errors.push(ValidationError {
             code: ValidationErrorCode::UnresolvedTypeRef,
             message: format!(
@@ -637,7 +1373,7 @@ fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut Val
             source_span: None,
         });
     }
-    if !resolves_to_entity(&rel.to_type, entity_names) {
+    if rel.to_type != ANY_TYPE_LITERAL && names.entity(namespace, &rel.to_type).is_none() {
         errors.push(ValidationError {
             code: ValidationErrorCode::UnresolvedTypeRef,
             message: format!(
@@ -690,8 +1426,8 @@ fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut Val
 
 fn check_extractor(
     ext: &ExtractorDef,
-    entity_names: &[&str],
-    relation_names: &[&str],
+    namespace: &str,
+    names: &SchemaNames<'_>,
     errors: &mut ValidationErrors,
 ) {
     check_type_name(
@@ -704,7 +1440,7 @@ fn check_extractor(
     // Target ref resolution.
     match &ext.target {
         ExtractorTarget::Entity { entity_type } => {
-            if !resolves_to_entity(entity_type, entity_names) {
+            if entity_type != ANY_TYPE_LITERAL && names.entity(namespace, entity_type).is_none() {
                 errors.push(ValidationError {
                     code: ValidationErrorCode::UnresolvedTypeRef,
                     message: format!(
@@ -716,7 +1452,7 @@ fn check_extractor(
             }
         }
         ExtractorTarget::Relation { relation_type } => {
-            if !relation_names.iter().any(|n| *n == relation_type) {
+            if names.relation(namespace, relation_type).is_none() {
                 errors.push(ValidationError {
                     code: ValidationErrorCode::UnresolvedTypeRef,
                     message: format!(
@@ -891,6 +1627,7 @@ mod tests {
             namespace: "acme".into(),
             source: None,
             items: vec![SchemaItem::EntityType(EntityTypeDef {
+                gliner_label: None,
                 name: "Person".into(),
                 attributes: vec![],
             })],
@@ -960,6 +1697,11 @@ mod tests {
     fn overlong_predicate_name_rejected() {
         let mut s = base_schema();
         s.items.push(SchemaItem::Predicate(PredicateDef {
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
             subject: None,
             name: "p".repeat(SCHEMA_NAME_MAX_LEN + 1),
             kind: StatementKindAst::Fact,
@@ -979,6 +1721,11 @@ mod tests {
     fn empty_type_name_rejected() {
         let mut s = base_schema();
         s.items.push(SchemaItem::Predicate(PredicateDef {
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
             subject: None,
             name: String::new(),
             kind: StatementKindAst::Fact,
@@ -998,6 +1745,11 @@ mod tests {
     fn normal_type_name_accepted() {
         let mut s = base_schema();
         s.items.push(SchemaItem::Predicate(PredicateDef {
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
             subject: None,
             name: "works_at".into(),
             kind: StatementKindAst::Fact,
@@ -1046,6 +1798,11 @@ mod tests {
         // the behaviour the author was trying to stop.
         let mut s = base_schema();
         s.items.push(SchemaItem::Predicate(PredicateDef {
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
             subject: Some(SubjectTypeDecl::Entity {
                 entity_type: "NoSuchType".into(),
             }),
@@ -1071,6 +1828,11 @@ mod tests {
         for subject in [None, Some(SubjectTypeDecl::Any)] {
             let mut s = base_schema();
             s.items.push(SchemaItem::Predicate(PredicateDef {
+                roles: Vec::new(),
+                aliases: Vec::new(),
+                inverse: None,
+                relation: None,
+                fact_types: Vec::new(),
                 subject,
                 name: "clone_status".into(),
                 kind: StatementKindAst::Fact,

@@ -11,6 +11,7 @@ fn person_entity() -> SchemaItem {
     SchemaItem::EntityType(EntityTypeDef {
         name: "Person".into(),
         attributes: vec![],
+        gliner_label: None,
     })
 }
 
@@ -100,6 +101,11 @@ fn predicate_name_validation_preserves_unicode_and_character_rules() {
             volatile: false,
             description: None,
             retention: None,
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
         })])
     };
 
@@ -182,6 +188,11 @@ fn duplicate_predicate_fails() {
             volatile: false,
             description: None,
             retention: None,
+            roles: Vec::new(),
+            aliases: Vec::new(),
+            inverse: None,
+            relation: None,
+            fact_types: Vec::new(),
         })
     };
     let s = s_with_items(vec![p(), p()]);
@@ -217,6 +228,11 @@ fn preference_entity_object_mismatches() {
         volatile: false,
         description: None,
         retention: None,
+        roles: Vec::new(),
+        aliases: Vec::new(),
+        inverse: None,
+        relation: None,
+        fact_types: Vec::new(),
     });
     let s = s_with_items(vec![person_entity(), p]);
     assert_has_code(&s, ValidationErrorCode::PredicateKindObjectMismatch);
@@ -233,6 +249,11 @@ fn event_statement_object_mismatches() {
         volatile: false,
         description: None,
         retention: None,
+        roles: Vec::new(),
+        aliases: Vec::new(),
+        inverse: None,
+        relation: None,
+        fact_types: Vec::new(),
     });
     let s = s_with_items(vec![p]);
     assert_has_code(&s, ValidationErrorCode::PredicateKindObjectMismatch);
@@ -258,6 +279,7 @@ fn one_to_many_symmetric_invalid() {
 fn unique_on_ref_invalid() {
     let entity = SchemaItem::EntityType(EntityTypeDef {
         name: "Doc".into(),
+        gliner_label: None,
         attributes: vec![AttributeDecl {
             name: "owner".into(),
             attr_type: AttrType::Ref {
@@ -277,6 +299,7 @@ fn unique_on_ref_invalid() {
 fn default_type_mismatch_fails() {
     let entity = SchemaItem::EntityType(EntityTypeDef {
         name: "Doc".into(),
+        gliner_label: None,
         attributes: vec![AttributeDecl {
             name: "title".into(),
             attr_type: AttrType::Text,

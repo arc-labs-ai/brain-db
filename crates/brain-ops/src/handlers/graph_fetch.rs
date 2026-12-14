@@ -49,6 +49,7 @@
 use redb::ReadableTable;
 use std::collections::HashSet;
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{
     EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId, StatementObject,
     StatementValue, SubjectRef,
@@ -465,11 +466,18 @@ impl<'k> GraphBuilder<'k> {
 
     fn emit_edge(&mut self, from: [u8; 16], to: [u8; 16], kind: u8, label: String) {
         if self.seen_edges.insert((from, to, kind)) {
+            let (polarity, modality) = if kind == EDGE_RELATION {
+                (Some(Polarity::Affirmed), Some(Modality::Actual))
+            } else {
+                (None, None)
+            };
             self.edges.push(GraphEdge {
                 from_id: from,
                 to_id: to,
                 kind,
                 label,
+                polarity,
+                modality,
             });
         }
     }

@@ -1,14 +1,10 @@
-//! Fan-out from a `ValidatedSchema` into the existing
-//! entity_type / predicate / relation_type intern paths.
-//!
-//! Called by [`crate::schema::store::schema_upload`] after the
-//! schema-version row is written. The single code path used both
-//! by the system-schema bootstrap and by every user `SCHEMA_UPLOAD`.
+//! Registry declarations for the system seed and user schema uploads.
 
 use brain_core::StatementKind;
-use brain_core::{Cardinality, EntityTypeId, KindCardinality, TemporalModel};
+use brain_core::{Cardinality, EntityTypeId, KindCardinality, NamespaceId, TemporalModel};
 use brain_protocol::schema::{
-    CardinalityAst, ObjectTypeDecl, SchemaItem, StatementKindAst, SubjectTypeDecl, ValidatedSchema,
+    CardinalityAst, ObjectTypeDecl, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl,
+    ValidatedSchema,
 };
 use redb::WriteTransaction;
 
@@ -24,6 +20,7 @@ use crate::relation::types::{
     relation_type_intern, RelationTypeOpError, RelationTypeRedeclaration,
 };
 use crate::schema_extractor_kind::extractor_kind;
+use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::scope::{DeclScope, TypeScope};
 
 #[derive(thiserror::Error, Debug)]
@@ -58,6 +55,7 @@ pub struct Redeclarations {
 fn resolve_predicate_declaration(
     wtxn: &WriteTransaction,
     type_scope: TypeScope,
+    namespace: &str,
     p: &brain_protocol::schema::PredicateDef,
 ) -> Result<PredicateRedeclaration, SchemaApplyError> {
     // A declared `Entity<Type>` range is carried through to storage so
@@ -65,7 +63,7 @@ fn resolve_predicate_declaration(
     // unresolvable name degrades to "any entity type" rather than failing the
     // upload, matching `resolve_entity_type`'s leniency on the relation path.
     let object_entity_type = match declared_object_entity_type(&p.object) {
-        Some(name) => resolve_entity_type(wtxn, type_scope, name)?,
+        Some(name) => resolve_entity_type(wtxn, type_scope, namespace, name)?,
         None => None,
     };
     let object_constraint = ObjectConstraint {
@@ -77,7 +75,8 @@ fn resolve_predicate_declaration(
         // absent at apply time, the declaration degrades to "any subject"
         // rather than failing the upload, matching the object side.
         Some(SubjectTypeDecl::Entity { entity_type }) => {
-            resolve_entity_type(wtxn, type_scope, entity_type)?.map_or(0, EntityTypeId::raw)
+            resolve_entity_type(wtxn, type_scope, namespace, entity_type)?
+                .map_or(0, EntityTypeId::raw)
         }
         Some(SubjectTypeDecl::Any) | None => 0,
     };
@@ -94,16 +93,31 @@ fn resolve_predicate_declaration(
 fn resolve_relation_type_declaration(
     wtxn: &WriteTransaction,
     type_scope: TypeScope,
+    namespace: &str,
     r: &brain_protocol::schema::RelationTypeDef,
 ) -> Result<RelationTypeRedeclaration, SchemaApplyError> {
     Ok(RelationTypeRedeclaration {
         name: r.name.clone(),
-        from_type: resolve_entity_type(wtxn, type_scope, &r.from_type)?,
-        to_type: resolve_entity_type(wtxn, type_scope, &r.to_type)?,
+        from_type: resolve_entity_type(wtxn, type_scope, namespace, &r.from_type)?,
+        to_type: resolve_entity_type(wtxn, type_scope, namespace, &r.to_type)?,
         cardinality: map_cardinality(r.cardinality),
         is_symmetric: r.symmetric,
         description: r.description.as_deref().unwrap_or("").to_string(),
     })
+}
+
+fn intern_entity_types(
+    wtxn: &WriteTransaction,
+    scope: TypeScope,
+    schema: &Schema,
+    now_unix_nanos: u64,
+) -> Result<(), EntityTypeOpError> {
+    for item in &schema.items {
+        if let SchemaItem::EntityType(entity) = item {
+            entity_type_intern(wtxn, scope, &entity.name, Vec::new(), now_unix_nanos)?;
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the declarations `validated` re-states to the exact storage form
@@ -115,45 +129,37 @@ pub fn resolve_redeclarations(
     now_unix_nanos: u64,
 ) -> Result<Redeclarations, SchemaApplyError> {
     let schema = validated.as_schema();
-    let namespace_id =
-        crate::namespace::namespace_intern_or_get(wtxn, schema.namespace.as_str(), now_unix_nanos)
-            .map_err(|e| SchemaApplyError::ExtractorEncode(format!("namespace resolve: {e}")))?
-            .raw();
+    let namespace = schema.namespace.as_str();
+    let namespace_id = crate::namespace::namespace_intern_or_get(wtxn, namespace, now_unix_nanos)
+        .map_err(|e| SchemaApplyError::ExtractorEncode(format!("namespace resolve: {e}")))?
+        .raw();
     let type_scope = TypeScope::space(namespace_id, space);
-    // Entity types must be interned before resolution: a declared range must
-    // resolve to the id the later fan-out stores, including when a replace
-    // introduces or shadows that entity type.
-    for item in &schema.items {
-        if let SchemaItem::EntityType(e) = item {
-            entity_type_intern(wtxn, type_scope, &e.name, Vec::new(), now_unix_nanos)?;
-        }
-    }
+    intern_entity_types(wtxn, type_scope, schema, now_unix_nanos)?;
     let mut out = Redeclarations {
         predicates: Vec::new(),
         relation_types: Vec::new(),
     };
     for item in &schema.items {
         match item {
-            SchemaItem::Predicate(p) => {
-                out.predicates
-                    .push(resolve_predicate_declaration(wtxn, type_scope, p)?);
-            }
-            SchemaItem::RelationType(r) => out
-                .relation_types
-                .push(resolve_relation_type_declaration(wtxn, type_scope, r)?),
+            SchemaItem::Predicate(p) => out.predicates.push(resolve_predicate_declaration(
+                wtxn, type_scope, namespace, p,
+            )?),
+            SchemaItem::RelationType(r) => out.relation_types.push(
+                resolve_relation_type_declaration(wtxn, type_scope, namespace, r)?,
+            ),
             _ => {}
         }
     }
     Ok(out)
 }
 
-/// Walk `validated.items` in source order and intern each
-/// definition. Extractors are skipped.
-/// `space` is the scope the document is being applied AT:
-/// [`SPACE_BASE`] for the tenant's namespace-wide schema, or a real space
-/// for an overlay that only that space sees. Every definition in one
-/// document lands at one scope — a document is the unit of declaration,
-/// so it cannot be half base and half overlay.
+/// Intern the registry projections in the document's declaration scope.
+/// Entity types bind before predicates and relations resolve their endpoints.
+/// The stored schema document owns labels, roles, aliases, inverses, relation
+/// bindings and applicable fact types.
+///
+/// `space` is [`SPACE_BASE`] for a namespace-wide schema or the exact space
+/// for an overlay.
 ///
 /// [`SPACE_BASE`]: crate::tables::scope::SPACE_BASE
 pub fn apply_schema_definitions(
@@ -175,22 +181,13 @@ pub fn apply_schema_definitions(
     // Entity types are keyed on the interned namespace id, so the scope is
     // built once here rather than reassembled at each declaration.
     let type_scope = TypeScope::space(namespace_id, space);
+    intern_entity_types(wtxn, type_scope, schema, now_unix_nanos)?;
 
     for item in &schema.items {
         match item {
-            SchemaItem::EntityType(e) => {
-                // `schema_blob` left empty — typed accessors will own
-                // the encoding.
-                entity_type_intern(
-                    wtxn,
-                    TypeScope::space(namespace_id, space),
-                    &e.name,
-                    Vec::new(),
-                    now_unix_nanos,
-                )?;
-            }
+            SchemaItem::EntityType(_) | SchemaItem::DetectionLabelGroup(_) => {}
             SchemaItem::Predicate(p) => {
-                let declaration = resolve_predicate_declaration(wtxn, type_scope, p)?;
+                let declaration = resolve_predicate_declaration(wtxn, type_scope, namespace, p)?;
                 let pred_id = predicate_intern_with_subject(
                     wtxn,
                     DeclScope::space(namespace, space),
@@ -213,7 +210,8 @@ pub fn apply_schema_definitions(
                 predicate_set_volatile(wtxn, pred_id, p.volatile)?;
             }
             SchemaItem::RelationType(r) => {
-                let declaration = resolve_relation_type_declaration(wtxn, type_scope, r)?;
+                let declaration =
+                    resolve_relation_type_declaration(wtxn, type_scope, namespace, r)?;
                 let rt_id = relation_type_intern(
                     wtxn,
                     DeclScope::space(namespace, space),
@@ -352,24 +350,30 @@ fn map_cardinality(c: CardinalityAst) -> Cardinality {
     }
 }
 
-/// `"Any"` → `None`; otherwise looks up the entity type by name.
-/// Missing lookups fall through as `None`, preserving the "no
-/// constraint" semantics for unknown / Any targets.
-/// Resolve a declared type NAME to an id, through the full overlay chain.
-///
-/// A document applied at a space may legitimately reference a type its
-/// NAMESPACE declares — that is the point of a base schema — so this
-/// resolves at `(namespace, space)` and lets the chain fall back. It is
-/// not restricted to the scope being written.
+/// An unqualified reference searches the space, namespace and system scopes.
+/// A qualified reference binds only in its named namespace.
 fn resolve_entity_type(
     wtxn: &WriteTransaction,
     scope: TypeScope,
+    namespace: &str,
     name: &str,
 ) -> Result<Option<EntityTypeId>, EntityTypeOpError> {
     if name == "Any" {
         return Ok(None);
     }
-    Ok(entity_type_lookup(wtxn, scope, name)?.map(|d| d.id()))
+    let Some((owner, local)) = name.split_once(':') else {
+        return Ok(entity_type_lookup(wtxn, scope, name)?.map(|declaration| declaration.id()));
+    };
+    let qualified_scope = if owner == SYSTEM_SCHEMA_NAMESPACE {
+        TypeScope::base(NamespaceId::SYSTEM.raw())
+    } else if owner == namespace {
+        scope
+    } else {
+        return Ok(None);
+    };
+    Ok(entity_type_lookup(wtxn, qualified_scope, local)?
+        .filter(|declaration| declaration.namespace_id == qualified_scope.namespace_id())
+        .map(|declaration| declaration.id()))
 }
 
 // ---------------------------------------------------------------------------
@@ -439,11 +443,11 @@ mod tests {
         let src = r#"
             namespace acme
             define entity_type Person { attributes {} }
-            define entity_type Organization { attributes {} }
             define predicate works_at {
                 kind: Fact
-                object: Entity<Organization>
+                object: Entity<acme:Organization>
             }
+            define entity_type Organization { attributes {} }
             define predicate knows {
                 kind: Fact
                 object: Entity<Any>

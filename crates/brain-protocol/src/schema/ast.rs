@@ -27,13 +27,11 @@ pub struct Schema {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaItem {
     EntityType(EntityTypeDef),
+    DetectionLabelGroup(DetectionLabelGroup),
     Predicate(PredicateDef),
     RelationType(RelationTypeDef),
     Extractor(ExtractorDef),
-    /// A user-declared statement kind — the expansion lever. Predicates are
-    /// open-vocab (never declared/gated); the schema instead declares the
-    /// *shape* of facts (cardinality / temporal / polarity) so the
-    /// classifier and the read engine treat them correctly.
+    /// A user-declared statement kind defines cardinality, time and polarity.
     Kind(KindDef),
 }
 
@@ -44,8 +42,32 @@ pub enum SchemaItem {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EntityTypeDef {
     pub name: String,
+    pub gliner_label: Option<String>,
     #[serde(default)]
     pub attributes: Vec<AttributeDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectionLabelGroup {
+    pub name: String,
+    pub kind: LabelGroupKind,
+    pub labels: Vec<DetectionLabelDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectionLabelDef {
+    pub key: String,
+    pub prompt: String,
+    pub entity_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LabelGroupKind {
+    Entity,
+    TimeExpression,
+    Quantity,
+    ActionState,
+    Qualifier,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,7 +84,7 @@ pub struct AttributeDecl {
     pub default: Option<LiteralValue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttrType {
     Text,
     Number,
@@ -98,16 +120,17 @@ pub struct PredicateDef {
     /// Local name; the qname is `{schema.namespace}:{name}`.
     pub name: String,
     pub kind: StatementKindAst,
-    /// Which entity type may be this predicate's SUBJECT.
-    ///
-    /// `None` (the field omitted) means any subject, which is how every
-    /// schema written before this field behaved — so adding it never
-    /// narrows an existing schema. Declaring it lets the store reject a
-    /// statement that hangs a predicate off the wrong kind of thing, which
-    /// `object` alone could never express.
+    /// An omitted subject admits any declared entity type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<SubjectTypeDecl>,
     pub object: ObjectTypeDecl,
+    /// Empty means the compact two-role subject/object shape.
+    pub roles: Vec<PredicateRoleDef>,
+    pub aliases: Vec<String>,
+    pub inverse: Option<PredicateInverseDef>,
+    pub relation: Option<PredicateRelationDef>,
+    /// Empty derives the applicable fact type from `kind`.
+    pub fact_types: Vec<FactTypeAst>,
     /// Explicit per-predicate supersession flag. When set, a new
     /// statement with the same `(subject, predicate)` tombstones the
     /// prior active one; when unset, observations accumulate. `None`
@@ -140,7 +163,60 @@ pub struct PredicateDef {
     pub retention: Option<DurationAst>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateRoleDef {
+    pub name: String,
+    pub multiplicity: RoleMultiplicity,
+    pub shape: RoleValueShape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoleMultiplicity {
+    Required,
+    Optional,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoleValueShape {
+    Entity(String),
+    Scalar(AttrType),
+    Union(Vec<RoleValueShape>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateInverseDef {
+    pub predicate: String,
+    /// Target role names in this predicate's canonical role order.
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateRelationDef {
+    pub relation_type: String,
+    pub from_role: String,
+    pub to_role: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FactTypeAst {
+    Event,
+    State,
+    Preference,
+    Attribute,
+    Relationship,
+    Rule,
+}
+
 impl PredicateDef {
+    #[must_use]
+    pub fn resolved_fact_types(&self) -> &[FactTypeAst] {
+        if self.fact_types.is_empty() {
+            self.kind.default_fact_types()
+        } else {
+            &self.fact_types
+        }
+    }
+
     /// Resolve the `stateful` flag against its kind-derived default.
     /// Only the single-valued kinds (Attribute, Directive) default to
     /// stateful — a newer value supersedes the prior one. Fact, Event and
@@ -173,6 +249,27 @@ pub enum StatementKindAst {
     Relation,
     Directive,
     Any,
+}
+
+impl StatementKindAst {
+    fn default_fact_types(self) -> &'static [FactTypeAst] {
+        match self {
+            Self::Fact => &[FactTypeAst::State],
+            Self::Preference => &[FactTypeAst::Preference],
+            Self::Event => &[FactTypeAst::Event],
+            Self::Attribute => &[FactTypeAst::Attribute],
+            Self::Relation => &[FactTypeAst::Relationship],
+            Self::Directive => &[FactTypeAst::Rule],
+            Self::Any => &[
+                FactTypeAst::Event,
+                FactTypeAst::State,
+                FactTypeAst::Preference,
+                FactTypeAst::Attribute,
+                FactTypeAst::Relationship,
+                FactTypeAst::Rule,
+            ],
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +602,7 @@ mod tests {
             source: None,
             items: vec![
                 SchemaItem::EntityType(EntityTypeDef {
+                    gliner_label: None,
                     name: "Person".into(),
                     attributes: vec![AttributeDecl {
                         name: "email".into(),
@@ -516,6 +614,11 @@ mod tests {
                     }],
                 }),
                 SchemaItem::Predicate(PredicateDef {
+                    roles: Vec::new(),
+                    aliases: Vec::new(),
+                    inverse: None,
+                    relation: None,
+                    fact_types: Vec::new(),
                     subject: None,
                     name: "role".into(),
                     kind: StatementKindAst::Fact,
@@ -528,6 +631,11 @@ mod tests {
                     retention: None,
                 }),
                 SchemaItem::Predicate(PredicateDef {
+                    roles: Vec::new(),
+                    aliases: Vec::new(),
+                    inverse: None,
+                    relation: None,
+                    fact_types: Vec::new(),
                     subject: None,
                     name: "prefers".into(),
                     kind: StatementKindAst::Preference,

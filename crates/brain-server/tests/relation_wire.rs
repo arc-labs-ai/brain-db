@@ -10,6 +10,7 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
@@ -395,6 +396,8 @@ async fn create_asymmetric_round_trips_and_properties_are_refused() {
     assert_eq!(relation.relation_type, "brain:reports_to");
     assert_eq!(relation.from_entity, a);
     assert_eq!(relation.to_entity, b);
+    assert_eq!(relation.polarity, Polarity::Affirmed);
+    assert_eq!(relation.modality, Modality::Actual);
     assert_eq!(relation.version, 1);
     assert!(relation.properties_blob.is_empty());
     assert!(!relation.tombstoned);
@@ -866,7 +869,10 @@ async fn traverse_one_hop() {
         ResponseBody::RelationTraverse(r) => {
             assert_eq!(r.total_paths, 1);
             assert_eq!(r.paths[0].steps.len(), 1);
-            assert_eq!(r.paths[0].steps[0].to, b);
+            let step = &r.paths[0].steps[0];
+            assert_eq!(step.to, b);
+            assert_eq!(step.polarity, Polarity::Affirmed);
+            assert_eq!(step.modality, Modality::Actual);
         }
         other => panic!("{other:?}"),
     }

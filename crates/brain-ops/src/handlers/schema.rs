@@ -2,7 +2,7 @@
 
 use brain_core::StatementKind;
 use brain_metadata::schema::store::{
-    declaring_scope, effective_schema, schema_get, schema_list, EffectiveSchemaError,
+    declaring_scope, effective_schema, schema_list, schema_version_ast, EffectiveSchemaError,
 };
 use brain_metadata::space_schema::{read_space_schema, SpaceSchemaDecls};
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
@@ -116,9 +116,7 @@ fn stored_schema_get(
             .map_err(map_effective_schema_error)?
             .ok_or_else(|| no_active_schema(namespace))?;
         let row = effective.reported_row();
-        let schema_document = render_schema_verified(effective.schema())
-            .or_else(|| row.source_text.clone())
-            .unwrap_or_default();
+        let schema_document = render_schema_document(effective.schema())?;
         return Ok(SchemaGetResponse {
             namespace: namespace.to_owned(),
             schema_version: row.version,
@@ -130,25 +128,13 @@ fn stored_schema_get(
     let read_space = declaring_scope(rtxn, scope)
         .map_err(schema_scope::map_schema_store_error)?
         .unwrap_or(scope.space_id());
-    let row = schema_get(rtxn, DeclScope::space(namespace, read_space), version)
-        .map_err(schema_scope::map_schema_store_error)?
+    let (schema, row) = schema_version_ast(rtxn, DeclScope::space(namespace, read_space), version)
+        .map_err(map_effective_schema_error)?
         .ok_or_else(|| OpError::NotFound {
             what: "schema",
             detail: format!("namespace={namespace:?} version={version}"),
         })?;
-
-    // `source_text` is the single document uploaded for this version. Since
-    // UPLOAD became additive, that document is only a fragment of what the
-    // version actually declares — the merged AST in `source` is the schema —
-    // so the document handed back is rendered from the AST, which is also
-    // what makes `schema get` output re-uploadable. Falls back to the stored
-    // text if the AST holds something the DSL cannot express.
-    let schema_document =
-        serde_json::from_slice::<brain_protocol::schema::ast::Schema>(&row.source)
-            .ok()
-            .and_then(|s| render_schema_verified(&s))
-            .or(row.source_text)
-            .unwrap_or_default();
+    let schema_document = render_schema_document(&schema)?;
 
     Ok(SchemaGetResponse {
         namespace: row.namespace,
@@ -190,6 +176,7 @@ fn render_space_schema(namespace: &str, decls: &SpaceSchemaDecls) -> Result<Stri
             SchemaItem::EntityType(EntityTypeDef {
                 name,
                 attributes: Vec::new(),
+                gliner_label: None,
             })
         })
     });
@@ -206,6 +193,11 @@ fn render_space_schema(namespace: &str, decls: &SpaceSchemaDecls) -> Result<Stri
                 volatile: decl.volatile(),
                 description: None,
                 retention: None,
+                roles: Vec::new(),
+                aliases: Vec::new(),
+                inverse: None,
+                relation: None,
+                fact_types: Vec::new(),
             })
         })
     });
@@ -231,9 +223,14 @@ fn render_space_schema(namespace: &str, decls: &SpaceSchemaDecls) -> Result<Stri
             .collect(),
         source: None,
     };
-    render_schema_verified(&schema).ok_or_else(|| {
+    render_schema_document(&schema)
+}
+
+fn render_schema_document(schema: &Schema) -> Result<String, OpError> {
+    render_schema_verified(schema).ok_or_else(|| {
         OpError::Internal(format!(
-            "the space schema of namespace {namespace:?} is not expressible as a schema document"
+            "the schema of namespace {:?} is not expressible as a schema document",
+            schema.namespace,
         ))
     })
 }

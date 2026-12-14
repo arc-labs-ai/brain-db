@@ -6,6 +6,7 @@
 //! connection-lifecycle ops live under `crate::connection`.
 
 pub mod admin;
+pub mod assertion_read;
 pub mod capabilities;
 pub mod embed_credential;
 pub mod entity;

@@ -178,6 +178,7 @@ pub struct RelationTraverseRequest {
 // Response payloads
 // ============================================================
 
+use brain_core::nodes::assertion::{Modality, Polarity};
 use brain_core::{
     EntityId, ExtractorId, MemoryId, Relation, RelationId, RelationType, RelationTypeId,
 };
@@ -202,6 +203,8 @@ pub struct RelationView {
     #[serde(with = "serde_bytes")]
     pub chain_root: WireUuid,
     pub relation_type: String,
+    pub polarity: Polarity,
+    pub modality: Modality,
     #[serde(with = "serde_bytes")]
     pub from_entity: WireUuid,
     #[serde(with = "serde_bytes")]
@@ -224,8 +227,7 @@ pub struct RelationView {
 }
 
 impl RelationView {
-    /// Build the wire view from a brain-core `Relation`. The handler
-    /// resolves `relation_type_qname` via the registry.
+    /// Project an affirmative actual relation with its registry-resolved type.
     #[must_use]
     pub fn from_relation(r: &Relation, relation_type_qname: String) -> Self {
         let memory_ids: Vec<[u8; 16]> = r.evidence.iter().map(|m| m.to_be_bytes()).collect();
@@ -234,6 +236,8 @@ impl RelationView {
             relation_id: r.id.to_bytes(),
             chain_root: r.chain_root.to_bytes(),
             relation_type: relation_type_qname,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             from_entity: r.from_entity.to_bytes(),
             to_entity: r.to_entity.to_bytes(),
             properties_blob: r.properties_blob.clone(),
@@ -322,6 +326,8 @@ pub struct TraversalStepWire {
     #[serde(with = "serde_bytes")]
     pub to: WireUuid,
     pub relation_type: String,
+    pub polarity: Polarity,
+    pub modality: Modality,
     pub depth: u32,
 }
 
@@ -445,6 +451,8 @@ mod tests {
             relation_id: sample_uuid(10),
             chain_root: sample_uuid(10),
             relation_type: "test:knows".into(),
+            polarity: Polarity::Affirmed,
+            modality: Modality::Actual,
             from_entity: sample_uuid(11),
             to_entity: sample_uuid(12),
             properties_blob: Vec::new(),

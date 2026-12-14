@@ -58,7 +58,9 @@ impl DeclaredVocabulary {
                 SchemaItem::Predicate(p) => predicates.push(p.clone()),
                 SchemaItem::RelationType(r) => relation_types.push(r.clone()),
                 SchemaItem::EntityType(e) => entity_types.push(e.clone()),
-                _ => {}
+                SchemaItem::Extractor(_)
+                | SchemaItem::Kind(_)
+                | SchemaItem::DetectionLabelGroup(_) => {}
             }
         }
         entity_types.sort_by(|a, b| a.name.cmp(&b.name));

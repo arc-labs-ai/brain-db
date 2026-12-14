@@ -21,6 +21,7 @@
 
 mod body;
 mod decl;
+mod rebuild;
 mod receipt;
 mod store;
 
@@ -47,6 +48,9 @@ pub use body::SpaceSchemaBodyError;
 pub use decl::{
     PredicateCardinality, PredicateDecl, QualifiedName, RelationTypeDecl, SpaceSchemaDecls,
     MAX_SPACE_DROP_NAMES, MAX_SPACE_ENTITY_TYPES, MAX_SPACE_PREDICATES, MAX_SPACE_RELATION_TYPES,
+};
+pub use rebuild::{
+    SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaScan, SchemaTicketOutcome,
 };
 pub use receipt::{read_space_schema_receipt, SpaceSchemaReceipt};
 pub use store::ActiveSpaceSchema;
