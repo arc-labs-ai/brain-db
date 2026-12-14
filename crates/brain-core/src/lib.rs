@@ -32,6 +32,7 @@ mod namespace_name;
 pub mod nodes;
 pub mod resolution;
 pub mod retrieval_config;
+pub mod time;
 pub mod truth;
 pub mod worker_state;
 

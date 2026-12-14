@@ -1,13 +1,16 @@
-//! Domain records for memories, entities, statements, events, and relations.
+//! Domain records for memories, assertions, entities, statements, events, and relations.
 //!
 //! These are pure value types. Storage, resolution, and extraction live
 //! elsewhere in the workspace; this module just defines the data shapes.
 
+pub mod assertion;
+pub mod assertion_derivation;
 pub mod entity;
 mod event;
 pub mod kinds;
 pub mod memory;
 pub mod relation;
+pub mod source_context;
 pub mod statement;
 
 pub use entity::{Entity, EntityAttributes, EntityType};
