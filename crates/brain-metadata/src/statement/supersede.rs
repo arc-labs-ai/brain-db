@@ -171,6 +171,10 @@ pub fn statement_supersede(
         t.put_graph_row(&old.statement_id_bytes, &old)?;
     }
 
+    crate::space_occurrence::forget_event_fact(wtxn, old_id, None).map_err(|error| {
+        StatementOpError::Storage(redb::StorageError::Io(std::io::Error::other(error)))
+    })?;
+
     // Flip the by-subject index for old: current -> non-current.
     if old_was_current {
         flip_by_subject_to_noncurrent(

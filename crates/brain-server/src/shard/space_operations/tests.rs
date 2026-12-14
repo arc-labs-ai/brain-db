@@ -276,6 +276,29 @@ impl Fixture {
     }
 }
 
+fn with_attempt(
+    memory: brain_core::MemoryId,
+    settlement: brain_metadata::DerivationSettlement,
+    revision: u64,
+) -> (
+    brain_core::MemoryId,
+    brain_metadata::DerivationSettlement,
+    brain_metadata::ExtractionAttempt,
+) {
+    use brain_metadata::{
+        DerivationSettlement, ExtractionAttempt, ExtractionAttemptStatus, ExtractionOverflow,
+    };
+    let status = match &settlement {
+        DerivationSettlement::Graph(_) => ExtractionAttemptStatus::Complete,
+        DerivationSettlement::Abandoned { .. } => ExtractionAttemptStatus::Failed,
+    };
+    (
+        memory,
+        settlement,
+        ExtractionAttempt::new(revision, status, ExtractionOverflow::None, Vec::new()).unwrap(),
+    )
+}
+
 pub fn published_encode_fixture() -> (tempfile::TempDir, Arc<KeystoreKeySources>, RequestCaller) {
     let fixture = Fixture::new();
     let caller = fixture.caller(fixture.first, None);
@@ -1035,6 +1058,7 @@ fn read_refused_at_permit_counts_nothing() {
                 .inspect(
                     caller.clone(),
                     MemoryInspectRequest {
+                        trace: false,
                         memory_id: fixture.memory(1).raw(),
                         act_as: None,
                     },
@@ -1594,6 +1618,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
             .inspect(
                 caller.clone(),
                 MemoryInspectRequest {
+                    trace: false,
                     memory_id: second_memory.raw(),
                     act_as: None,
                 },
@@ -2049,6 +2074,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     let DispatchOutcome::Single(ResponseBody::MemoryInspect(visible)) = handle
         .dispatch_op(
             RequestBody::MemoryInspect(MemoryInspectRequest {
+                trace: false,
                 memory_id: inserted.memory_id,
                 act_as: None,
             }),
@@ -2678,6 +2704,7 @@ async fn native_owner_session() {
                 ..Default::default()
             },
             brain_telemetry::StageClock::start(),
+            None,
         )
     };
 
@@ -3008,6 +3035,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         Err(DispatchError::Op(OpError::TxnNotFound))
     ));
     let mut derived = request.clone();
+    derived.txn_id = Some([11; 16]);
     derived.wait = WaitMode::Derived;
     assert!(matches!(
         dispatch(derived, caller.clone(), [40; 16]).await,
@@ -3109,6 +3137,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot + 4);
 
     let inspect = RequestBody::MemoryInspect(MemoryInspectRequest {
+        trace: false,
         memory_id: inserted.memory_id,
         act_as: None,
     });
@@ -3233,6 +3262,7 @@ fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
                 .inspect(
                     caller,
                     MemoryInspectRequest {
+                        trace: false,
                         memory_id: fixture.memory(slot).raw(),
                         act_as: None,
                     },
@@ -3273,6 +3303,7 @@ fn never_created_space_is_refused_as_an_invalid_argument_not_as_retryable_storag
                 .inspect(
                     never_created.clone(),
                     MemoryInspectRequest {
+                        trace: false,
                         memory_id: fixture.memory(1).raw(),
                         act_as: None,
                     },
@@ -3548,6 +3579,7 @@ fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
                 .inspect(
                     caller.clone(),
                     MemoryInspectRequest {
+                        trace: false,
                         memory_id: fixture.memory(slot).raw(),
                         act_as: None,
                     },
@@ -3770,6 +3802,7 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
             .inspect(
                 caller,
                 MemoryInspectRequest {
+                    trace: false,
                     memory_id: fixture.memory(1).raw(),
                     act_as: None,
                 },
@@ -3944,11 +3977,10 @@ mod derivation {
             assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
             assert_eq!(input.namespace_name(), NAMESPACE);
 
-            let commit = glommio::spawn_local(
-                owner
-                    .clone()
-                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
-            );
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+            ));
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
                 panic!("a derivation issues one WAL record");
@@ -4074,10 +4106,10 @@ mod derivation {
             let first = target(&fixture, fixture.first);
             let adapter = SpaceDerivationAdapter::new(owner.clone());
             let settlements = vec![
-                (fixture.memory(1), extracted_graph()),
-                (fixture.memory(2), extracted_graph()),
-                (fixture.memory(3), unknown_endpoints()),
-                (fixture.memory(4), extracted_graph()),
+                with_attempt(fixture.memory(1), extracted_graph(), 1),
+                with_attempt(fixture.memory(2), extracted_graph(), 2),
+                with_attempt(fixture.memory(3), unknown_endpoints(), 3),
+                with_attempt(fixture.memory(4), extracted_graph(), 4),
             ];
             let commit = glommio::spawn_local(async move {
                 use brain_workers::workers::SpaceDerivationPort as _;
@@ -4186,8 +4218,8 @@ mod derivation {
             let commit = glommio::spawn_local(owner.clone().commit_derivations(
                 first,
                 vec![
-                    (fixture.memory(1), creates),
-                    (fixture.memory(2), fact_about(created)),
+                    with_attempt(fixture.memory(1), creates, 1),
+                    with_attempt(fixture.memory(2), fact_about(created), 2),
                 ],
             ));
             let message = drain.recv_async().await.unwrap();
@@ -4318,11 +4350,12 @@ mod derivation {
                     };
                     let settle = glommio::spawn_local(owner.clone().commit_derivations(
                         first,
-                        vec![(
+                        vec![with_attempt(
                             input.memory_id(),
                             DerivationSettlement::Abandoned {
                                 reason: "test drain".into(),
                             },
+                            input.source_revision().unwrap(),
                         )],
                     ));
                     deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3 + cycle));
@@ -4648,11 +4681,10 @@ mod derivation {
             assert!(reopened.derivation_backlog().complete());
 
             let first = target(&fixture, fixture.first);
-            let commit = glommio::spawn_local(
-                reopened
-                    .clone()
-                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
-            );
+            let commit = glommio::spawn_local(reopened.clone().commit_derivations(
+                first,
+                vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+            ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, &reopened, Lsn(3));
             commit.await.unwrap();
@@ -4992,11 +5024,10 @@ mod links {
         ) -> brain_metadata::EmbedRequest {
             encode(fixture, owner, drain, 1, 1).await;
             let first = target(fixture, fixture.first);
-            let commit = glommio::spawn_local(
-                owner
-                    .clone()
-                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
-            );
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+            ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, owner, Lsn(2));
             commit.await.unwrap();

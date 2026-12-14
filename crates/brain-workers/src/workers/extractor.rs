@@ -45,7 +45,10 @@
 //!   budget. It is charged to the memory only when the provider is demonstrably
 //!   reachable; an exhausted memory gets a terminal audit row and leaves the
 //!   extraction queue.
-use brain_metadata::StatementWriteTransaction;
+use brain_metadata::{
+    ExtractionAttempt, ExtractionAttemptStatus, ExtractionCandidateProposal, ExtractionDropReason,
+    ExtractionDropStage, ExtractionOverflow, StatementWriteTransaction, MAX_DERIVATION_CANDIDATES,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -59,9 +62,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::cycle_deadline::CycleDeadline;
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
 use super::space_derivation::{
-    plan_space_graph, resolve_planned_entities, DerivationMemberOutcome, SpaceDerivationCommitted,
-    SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
-    SpaceVocabulary, SPACE_TARGETS_PER_CYCLE,
+    plan_tracked_space_graph, resolve_planned_entities, CandidateProjection,
+    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
+    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
+    SPACE_TARGETS_PER_CYCLE,
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use brain_core::{
@@ -1109,7 +1113,7 @@ struct SpaceDrainFailure {
 /// What the pipeline decided for one exact-space memory.
 enum SpaceVerdict {
     Settle {
-        settlement: brain_metadata::DerivationSettlement,
+        member: Box<SpaceDerivationMember>,
         dropped: u32,
     },
     /// Stays queued; a later cycle runs it again.
@@ -1415,12 +1419,27 @@ async fn drain_space(
                     .map_err(|error| SpaceDrainFailure { used, error })?;
                 let id = input.memory_id();
                 match retries.admit(target, id) {
-                    Some(SpaceRetry::PendingAbandonment { reason, .. }) => {
+                    Some(SpaceRetry::PendingAbandonment {
+                        reason, attempt, ..
+                    }) => {
+                        let (attempt, overflow) = match attempt.clone() {
+                            Some(tracked) => tracked,
+                            None => (
+                                failed_attempt(input, ExtractionOverflow::None, std::iter::empty())
+                                    .map_err(|error| SpaceDrainFailure { used, error })?,
+                                ExtractionOverflow::None,
+                            ),
+                        };
                         settles.push((
                             input,
-                            brain_metadata::DerivationSettlement::Abandoned {
-                                reason: reason.clone(),
-                            },
+                            SpaceDerivationMember::new(
+                                id,
+                                brain_metadata::DerivationSettlement::Abandoned {
+                                    reason: reason.clone(),
+                                },
+                                attempt,
+                                overflow,
+                            ),
                         ));
                     }
                     Some(SpaceRetry::Reserved) => {
@@ -1456,11 +1475,11 @@ async fn drain_space(
                 SpaceVerdict::Deferred => report.deferred += 1,
                 SpaceVerdict::BackingOff => report.backing_off += 1,
                 SpaceVerdict::Settle {
-                    mut settlement,
+                    mut member,
                     dropped,
                 } => {
                     report.dropped_items = report.dropped_items.saturating_add(dropped);
-                    if let brain_metadata::DerivationSettlement::Graph(graph) = &mut settlement {
+                    if let Some(graph) = member.graph_mut() {
                         let subject = input
                             .require_contributor()
                             .map_err(|error| SpaceDrainFailure { used, error })?;
@@ -1469,7 +1488,7 @@ async fn drain_space(
                             note_unresolved(target, input.memory_id(), &error);
                         }
                     }
-                    settles.push((input, settlement));
+                    settles.push((input, *member));
                 }
             }
         }
@@ -1680,7 +1699,8 @@ fn space_verdict(
     if outcome.classification != ClassifierDisposition::Complete {
         return SpaceVerdict::Deferred;
     }
-    if outcome.llm == brain_metadata::tier_status::FAILED {
+    let (candidates, overflow) = outcome.derivation_candidates();
+    if outcome.provider.failed || outcome.llm == tier_status::FAILED {
         let mut retries = worker.space_retries.lock();
         let id = input.memory_id();
         if outcome.llm_failure_class != ExtractionFailureClass::Permanent
@@ -1695,7 +1715,12 @@ fn space_verdict(
         }
         let reason = outcome
             .failure_reason
+            .clone()
             .unwrap_or_else(|| "the LLM extraction tier failed".to_owned());
+        let attempt = match failed_attempt(input, overflow, candidates) {
+            Ok(attempt) => attempt,
+            Err(error) => return SpaceVerdict::Fault(error),
+        };
         worker
             .space_classifier_progress
             .lock()
@@ -1705,18 +1730,88 @@ fn space_verdict(
                 id,
             ));
         return SpaceVerdict::Settle {
-            settlement: retries.plan_abandonment(target, id, reason, now),
-            dropped: 0,
+            dropped: attempt.candidates().len() as u32,
+            member: Box::new(retries.plan_abandonment(
+                target,
+                id,
+                reason,
+                (attempt, overflow),
+                now,
+            )),
         };
     }
-    let planned = match plan_space_graph(input, &outcome.items, vocabulary) {
+    let status = match (candidates.len(), overflow, outcome.llm) {
+        (0, ExtractionOverflow::None, tier_status::RAN) => ExtractionAttemptStatus::NoModelOutput,
+        (0, ExtractionOverflow::None, _) => ExtractionAttemptStatus::ProviderAbsent,
+        _ => ExtractionAttemptStatus::Complete,
+    };
+    let planned = match plan_tracked_space_graph(input, candidates, vocabulary, status, overflow) {
         Ok(planned) => planned,
         Err(error) => return SpaceVerdict::Fault(error),
     };
+    let dropped = planned.dropped();
+    let (graph, attempt, overflow) = planned.into_parts();
     SpaceVerdict::Settle {
-        dropped: planned.dropped(),
-        settlement: brain_metadata::DerivationSettlement::Graph(planned.into_graph()),
+        dropped,
+        member: Box::new(SpaceDerivationMember::new(
+            input.memory_id(),
+            brain_metadata::DerivationSettlement::Graph(graph),
+            attempt,
+            overflow,
+        )),
     }
+}
+
+fn failed_attempt<'a>(
+    input: &SpaceDerivationInput,
+    overflow: ExtractionOverflow,
+    candidates: impl Iterator<Item = (u32, CandidateProjection<'a>)>,
+) -> Result<ExtractionAttempt, SpaceDerivationPortError> {
+    let mut dispositions = Vec::new();
+    for (position, result) in candidates {
+        let (stage, reason) = match result {
+            Ok(_) => (ExtractionDropStage::Apply, ExtractionDropReason::Refused),
+            Err(drop) => drop,
+        };
+        dispositions.push((
+            input.provider_candidate_key(position),
+            ExtractionCandidateProposal::Dropped { stage, reason },
+        ));
+    }
+    ExtractionAttempt::new(
+        input.provider_candidate_key(0).revision(),
+        ExtractionAttemptStatus::Failed,
+        overflow,
+        dispositions,
+    )
+    .map_err(|error| SpaceDerivationPortError::Refused(error.to_string()))
+}
+
+fn rolled_back_attempt(
+    attempt: &ExtractionAttempt,
+    overflow: ExtractionOverflow,
+) -> Result<ExtractionAttempt, SpaceDerivationPortError> {
+    let dispositions = attempt
+        .candidates()
+        .iter()
+        .map(|&(key, proposal)| {
+            let proposal = match proposal {
+                ExtractionCandidateProposal::Apply(_) => ExtractionCandidateProposal::Dropped {
+                    stage: ExtractionDropStage::Apply,
+                    reason: ExtractionDropReason::Refused,
+                },
+                drop => drop,
+            };
+            (key, proposal)
+        })
+        .collect();
+    ExtractionAttempt::new(
+        attempt.revision(),
+        ExtractionAttemptStatus::Failed,
+        overflow,
+        dispositions,
+    )
+    .map_err(|error| SpaceDerivationPortError::Refused(error.to_string()))
 }
 
 /// The pipeline's per-namespace inputs for one space's memories, all of one
@@ -1773,10 +1868,7 @@ fn space_vocabulary_inputs(
 }
 
 /// A memory the pipeline settled, waiting for its commit.
-type SpaceSettle<'a> = (
-    &'a SpaceDerivationInput,
-    brain_metadata::DerivationSettlement,
-);
+type SpaceSettle<'a> = (&'a SpaceDerivationInput, SpaceDerivationMember);
 
 async fn commit_stale_batch(
     worker: &ExtractorWorker,
@@ -1832,12 +1924,14 @@ async fn commit_space_batch(
         let mut inputs = Vec::with_capacity(round.len());
         let mut abandoning = Vec::with_capacity(round.len());
         let mut settlements = Vec::with_capacity(round.len());
-        for (input, settlement) in round {
-            abandoning.push(match &settlement {
+        let mut attempts = Vec::with_capacity(round.len());
+        for (input, member) in round {
+            abandoning.push(match member.settlement() {
                 brain_metadata::DerivationSettlement::Abandoned { reason } => Some(reason.clone()),
                 brain_metadata::DerivationSettlement::Graph(_) => None,
             });
-            settlements.push((input.memory_id(), settlement));
+            attempts.push((member.attempt().clone(), member.overflow()));
+            settlements.push(member.into_parts());
             inputs.push(input);
         }
         report.batches += 1;
@@ -1852,7 +1946,9 @@ async fn commit_space_batch(
                     let mut failures = worker.space_retries.lock();
                     let now = now();
                     let reason = abandonment_reason(error.to_string());
-                    for (input, abandonment) in inputs.iter().zip(&abandoning) {
+                    for ((input, abandonment), (attempt, overflow)) in
+                        inputs.iter().zip(&abandoning).zip(&attempts)
+                    {
                         let id = input.memory_id();
                         if let Some(reason) = abandonment {
                             failures
@@ -1864,9 +1960,10 @@ async fn commit_space_batch(
                             now,
                             worker.retry_policy.max_apply_attempts_per_memory,
                         ) {
-                            failures
-                                .member_mut(target, id)
-                                .defer_abandonment(&reason, now);
+                            let attempt = rolled_back_attempt(attempt, *overflow)?;
+                            let member = failures.member_mut(target, id);
+                            member.defer_abandonment(&reason, now);
+                            member.remember_attempt((attempt, *overflow));
                         }
                     }
                 }
@@ -1874,7 +1971,9 @@ async fn commit_space_batch(
             }
         };
         let answered = outcomes.len().min(inputs.len());
-        for ((input, abandoning), outcome) in inputs.iter().zip(abandoning).zip(outcomes) {
+        for (((input, abandoning), attempt), outcome) in
+            inputs.iter().zip(abandoning).zip(attempts).zip(outcomes)
+        {
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
                     settle_committed(
@@ -1894,11 +1993,11 @@ async fn commit_space_batch(
                         worker,
                         target,
                         input.memory_id(),
-                        abandoning.as_deref(),
+                        (abandoning.as_deref(), attempt),
                         &failure,
                         now(),
                         report,
-                    ) {
+                    )? {
                         next.push((*input, settlement));
                     }
                 }
@@ -1956,11 +2055,11 @@ fn commit_failed(
     worker: &ExtractorWorker,
     target: SpaceDerivationTarget,
     memory_id: MemoryId,
-    abandoning: Option<&str>,
+    (abandoning, (attempt, overflow)): (Option<&str>, (ExtractionAttempt, ExtractionOverflow)),
     failure: &SpaceDerivationPortError,
     now: u64,
     report: &mut SpacePhaseReport,
-) -> Option<brain_metadata::DerivationSettlement> {
+) -> Result<Option<SpaceDerivationMember>, SpaceDerivationPortError> {
     warn!(
         target: "brain_workers::extractor",
         memory_id = %format_args!("{:032x}", u128::from(memory_id)),
@@ -1975,9 +2074,16 @@ fn commit_failed(
             .member_mut(target, memory_id)
             .defer_abandonment(reason, now);
         report.backing_off += 1;
-        None
+        Ok(None)
     } else {
-        Some(retries.plan_abandonment(target, memory_id, failure.to_string(), now))
+        let attempt = rolled_back_attempt(&attempt, overflow)?;
+        Ok(Some(retries.plan_abandonment(
+            target,
+            memory_id,
+            failure.to_string(),
+            (attempt, overflow),
+            now,
+        )))
     }
 }
 
@@ -2628,6 +2734,7 @@ enum SpaceRetry {
     },
     PendingAbandonment {
         reason: String,
+        attempt: Option<(ExtractionAttempt, ExtractionOverflow)>,
         attempts: u32,
         due: u64,
     },
@@ -2645,9 +2752,16 @@ impl SpaceRetry {
         if !matches!(self, Self::PendingAbandonment { .. }) {
             *self = Self::PendingAbandonment {
                 reason: reason.to_owned(),
+                attempt: None,
                 attempts: 0,
                 due: now,
             };
+        }
+    }
+
+    fn remember_attempt(&mut self, value: (ExtractionAttempt, ExtractionOverflow)) {
+        if let Self::PendingAbandonment { attempt, .. } = self {
+            *attempt = Some(value);
         }
     }
 
@@ -2725,11 +2839,19 @@ impl SpaceRetries {
         target: SpaceDerivationTarget,
         id: MemoryId,
         reason: String,
+        (attempt, overflow): (ExtractionAttempt, ExtractionOverflow),
         now: u64,
-    ) -> brain_metadata::DerivationSettlement {
+    ) -> SpaceDerivationMember {
         let reason = abandonment_reason(reason);
-        self.member_mut(target, id).abandon(&reason, now);
-        brain_metadata::DerivationSettlement::Abandoned { reason }
+        let member = self.member_mut(target, id);
+        member.abandon(&reason, now);
+        member.remember_attempt((attempt.clone(), overflow));
+        SpaceDerivationMember::new(
+            id,
+            brain_metadata::DerivationSettlement::Abandoned { reason },
+            attempt,
+            overflow,
+        )
     }
 
     fn charge(&mut self, target: SpaceDerivationTarget, id: MemoryId, now: u64, max: u32) -> bool {
@@ -3825,6 +3947,7 @@ struct PipelineOutcome {
     classifier_completed: HashSet<ExtractorId>,
     completed_tiers: HashMap<ExtractorId, CompletedTierResult>,
     items: Vec<ExtractedItem>,
+    provider: ProviderIntake,
     pattern: u8,
     pattern_run: u8,
     classifier: u8,
@@ -3845,6 +3968,131 @@ struct PipelineOutcome {
     llm_cost_micro_usd: u64,
 }
 
+enum ProviderCandidate {
+    Item(usize),
+    ParsedBeforeFailure,
+    Dropped(ExtractionDropReason),
+}
+
+#[derive(Default)]
+struct ProviderIntake {
+    candidates: Vec<(u32, ProviderCandidate)>,
+    start: Option<usize>,
+    next: u32,
+    failed: bool,
+    overflow: Option<ExtractionOverflow>,
+}
+
+impl PipelineOutcome {
+    fn derivation_candidates(
+        &self,
+    ) -> (
+        std::vec::IntoIter<(u32, CandidateProjection<'_>)>,
+        ExtractionOverflow,
+    ) {
+        let local = self.provider.start.unwrap_or(self.items.len());
+        let offers = self.items[..local]
+            .iter()
+            .enumerate()
+            .map(|(position, item)| (position as u32, Ok(item)))
+            .chain(self.provider.candidates.iter().map(|(position, result)| {
+                let result = match *result {
+                    ProviderCandidate::Item(index) => Ok(&self.items[index]),
+                    ProviderCandidate::ParsedBeforeFailure => {
+                        Err((ExtractionDropStage::Apply, ExtractionDropReason::Refused))
+                    }
+                    ProviderCandidate::Dropped(reason) => Err((ExtractionDropStage::Parse, reason)),
+                };
+                (*position, result)
+            }));
+        let candidates = offers.take(MAX_DERIVATION_CANDIDATES).collect::<Vec<_>>();
+        let skipped =
+            (local + self.provider.candidates.len()).saturating_sub(candidates.len()) as u64;
+        let overflow = add_overflow(
+            self.provider.overflow.unwrap_or(ExtractionOverflow::None),
+            skipped,
+        );
+        (candidates.into_iter(), overflow)
+    }
+}
+
+fn add_overflow(overflow: ExtractionOverflow, count: u64) -> ExtractionOverflow {
+    match (overflow, count) {
+        (prior, 0) => prior,
+        (ExtractionOverflow::None, count) => ExtractionOverflow::Counted(count),
+        (ExtractionOverflow::Counted(prior), count) => {
+            ExtractionOverflow::Counted(prior.saturating_add(count))
+        }
+        (ExtractionOverflow::Uncounted, _) => ExtractionOverflow::Uncounted,
+    }
+}
+
+fn fold_provider_result(
+    slot: &mut PipelineOutcome,
+    mut result: ExtractionResult,
+    candidates: impl IntoIterator<Item = (u32, Result<ExtractedItem, ExtractionDropReason>)>,
+    overflow: ExtractionOverflow,
+    memory: MemoryId,
+    extractor: u32,
+) {
+    let provider = &mut slot.provider;
+    if provider.start.is_none() {
+        provider.start = Some(slot.items.len());
+        provider.next = slot.items.len().min(MAX_DERIVATION_CANDIDATES) as u32;
+    }
+    let base = provider.next;
+    let failed = result.status == ExtractionStatus::Failure;
+    if failed && !provider.failed {
+        slot.failure_reason = Some(result.status_reason.clone());
+    }
+    if failed && result.failure_class == ExtractionFailureClass::Permanent {
+        slot.llm_failure_class = ExtractionFailureClass::Permanent;
+    }
+    provider.failed |= failed;
+    let mut skipped = 0u64;
+    for (position, candidate) in candidates {
+        let Some(position) = base
+            .checked_add(position)
+            .filter(|&position| position <= SpaceDerivationInput::MAX_PROVIDER_POSITION)
+        else {
+            skipped += 1;
+            continue;
+        };
+        provider.next = provider.next.max(position + 1);
+        if provider.candidates.len() >= MAX_DERIVATION_CANDIDATES {
+            skipped += 1;
+            continue;
+        }
+        let candidate = match candidate {
+            Ok(_) if failed => ProviderCandidate::ParsedBeforeFailure,
+            Ok(item) => {
+                let index = slot.items.len() + result.items.len();
+                result.items.push(item);
+                ProviderCandidate::Item(index)
+            }
+            Err(reason) => ProviderCandidate::Dropped(reason),
+        };
+        provider.candidates.push((position, candidate));
+    }
+    let prior = provider.overflow.unwrap_or(ExtractionOverflow::None);
+    provider.overflow = Some(match overflow {
+        ExtractionOverflow::Uncounted => ExtractionOverflow::Uncounted,
+        ExtractionOverflow::Counted(count) => add_overflow(prior, count.saturating_add(skipped)),
+        ExtractionOverflow::None => add_overflow(prior, skipped),
+    });
+    let permanent = slot.llm_failure_class == ExtractionFailureClass::Permanent;
+    fold_tier_result(
+        slot,
+        result,
+        brain_core::ExtractorKind::Llm,
+        memory,
+        extractor,
+    );
+    if permanent {
+        slot.llm_failure_class = ExtractionFailureClass::Permanent;
+    }
+}
+
 fn empty_pipeline_outcome() -> PipelineOutcome {
     PipelineOutcome {
         classification: Default::default(),
@@ -3853,6 +4101,7 @@ fn empty_pipeline_outcome() -> PipelineOutcome {
         classifier_seen: HashSet::new(),
         classifier_completed: HashSet::new(),
         completed_tiers: HashMap::new(),
+        provider: Default::default(),
         items: Vec::new(),
         pattern: tier_status::ABSENT,
         classifier: tier_status::ABSENT,
@@ -4096,6 +4345,10 @@ async fn run_pipeline_batch(
             ExtractorKind::Classifier => classifier_exts.push(ext),
             ExtractorKind::Llm => llm_exts.push(ext),
         }
+    }
+
+    for tier in [&mut pattern_exts, &mut classifier_exts, &mut llm_exts] {
+        tier.sort_by_key(|extractor| extractor.id().raw());
     }
 
     // Accumulates `EntityMention`s (and any other prior-tier items) per
@@ -4614,14 +4867,15 @@ async fn run_llm_tier_into(
         if sub_mems.is_empty() {
             continue;
         }
-        let results = ext.run_batch(ctx, &sub_mems).await;
+        let results = ext.run_tracked_batch(ctx, &sub_mems).await;
         debug_assert_eq!(results.len(), sub_mems.len());
-        for (k, result) in results.into_iter().enumerate() {
+        for (k, (result, candidates, overflow)) in results.into_iter().enumerate() {
             let i = sub_idx[k];
-            fold_tier_result(
+            fold_provider_result(
                 &mut outcomes[i],
                 result,
-                ExtractorKind::Llm,
+                candidates,
+                overflow,
                 mems[i].id,
                 ext_id,
             );
@@ -4893,6 +5147,7 @@ struct ApplyBody {
     reason: String,
     causal_enqueues: Vec<brain_core::StatementId>,
     created_statement_ids: Vec<brain_core::StatementId>,
+    lexical_owner: Option<brain_index::LexicalGenerationIdentity>,
     /// Statements an extracted retraction tombstoned in this pass. Drained by
     /// the orchestrator after commit to retire their question points —
     /// post-commit only, because a rolled-back txn must leave a live statement
@@ -5163,6 +5418,7 @@ async fn apply_outcome_in_store(
         reason,
         causal_enqueues,
         created_statement_ids,
+        lexical_owner,
         retracted_statement_ids,
         staged_entity_vectors,
     } = body;
@@ -5215,22 +5471,19 @@ async fn apply_outcome_in_store(
         }
     }
 
-    // Feed every freshly-committed entity-subject statement to the
-    // statement text indexer — mirroring the wire STATEMENT_CREATE
-    // handler — so each space's statement-text index stays in sync with redb for
-    // extractor-driven writes. Post-commit only: a rolled-back txn must
-    // never index a phantom row. Best-effort: a failed dispatch is logged
-    // by the helper and never blocks the durable write.
-    for sid in &created_statement_ids {
+    if let Some(identity) = lexical_owner {
+        let changes = created_statement_ids
+            .iter()
+            .chain(&retracted_statement_ids)
+            .map(
+                |&id| brain_ops::index::text_indexer::LexicalChange::StatementWritten {
+                    namespace: memory_id.namespace(),
+                    id,
+                },
+            );
         ctx.ops
             .lexical
-            .publish(
-                brain_ops::index::text_indexer::LexicalChange::StatementWritten {
-                    namespace: memory_id.namespace(),
-                    id: *sid,
-                },
-                Some(store.as_ref()),
-            )
+            .publish_generation(identity, changes, Some(store.as_ref()))
             .await;
     }
 
@@ -5522,6 +5775,7 @@ fn run_apply_body(
                 reason: NO_MENTION_SUBJECT.to_string(),
                 causal_enqueues: Vec::new(),
                 created_statement_ids: Vec::new(),
+                lexical_owner: None,
                 retracted_statement_ids: Vec::new(),
                 staged_entity_vectors: staged,
             },
@@ -6816,6 +7070,15 @@ fn run_apply_body(
     let input_hash = memory_text_hash(&wtxn, Some(entity_keys), memory_id);
     emit_per_call_extraction_audit(&wtxn, memory_id, namespace, outcome, now, input_hash);
 
+    let lexical_owner = if created_statement_ids.is_empty() && retracted_statement_ids.is_empty() {
+        None
+    } else {
+        brain_ops::index::text_indexer::LexicalUpdates::generation_owner(
+            &wtxn,
+            source_scope.space(),
+        )
+    };
+
     // Hand the uncommitted txn back to the orchestrator, which commits
     // (or, for a plan pass that discovered ambiguity, rolls back) and then
     // fans out the causal-edge + statement-text work post-commit.
@@ -6828,6 +7091,7 @@ fn run_apply_body(
             reason,
             causal_enqueues,
             created_statement_ids,
+            lexical_owner,
             retracted_statement_ids,
             staged_entity_vectors: staged,
         },
@@ -10015,6 +10279,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items: Vec::new(),
             pattern,
             classifier,
@@ -10923,6 +11188,7 @@ mod tests {
                 classifier_seen: HashSet::new(),
                 classifier_completed: HashSet::new(),
                 completed_tiers: HashMap::new(),
+                provider: Default::default(),
                 items: Vec::new(),
                 pattern: tier_status::ABSENT,
                 classifier: tier_status::ABSENT,
@@ -11013,6 +11279,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items: vec![
                 mention(who),
                 mention(whom),
@@ -11422,6 +11689,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items: vec![
                 mention("Priya", "brain:Person"),
                 mention("Dana", "brain:Person"),
@@ -11807,6 +12075,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items: vec![
                 mention("李明", "brain:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
@@ -12080,6 +12349,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items: vec![
                 mention("Alice"),
                 // Entity object (Tokyo) the LLM flags but that wasn't separately
@@ -12435,6 +12705,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -12652,6 +12923,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -12807,6 +13079,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items: vec![
                 ExtractedItem::EntityMention(EntityMention {
                     entity_type_qname: "brain:Person".into(),
@@ -13368,6 +13641,7 @@ mod tests {
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
             completed_tiers: HashMap::new(),
+            provider: Default::default(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::ABSENT,
@@ -16117,9 +16391,13 @@ define kind audit_entry {
         }
 
         fn input(slot: u64) -> SpaceDerivationInput {
+            input_with_text(slot, format!("Alice Johnson met Bob Smith ({slot})"))
+        }
+
+        fn input_with_text(slot: u64, text: impl Into<Arc<str>>) -> SpaceDerivationInput {
             SpaceDerivationInput::new(
                 MemoryId::pack(7, slot, 1),
-                format!("Alice Johnson met Bob Smith ({slot})").into(),
+                text.into(),
                 "acme".into(),
                 SessionId::from(3),
                 MemoryKind::Episodic,
@@ -16403,10 +16681,14 @@ define kind audit_entry {
             fn commit_batch(
                 &self,
                 target: SpaceDerivationTarget,
-                settlements: Vec<(MemoryId, DerivationSettlement)>,
+                settlements: Vec<(
+                    MemoryId,
+                    DerivationSettlement,
+                    brain_metadata::ExtractionAttempt,
+                )>,
             ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
                 Box::pin(async move {
-                    for (_, settlement) in &settlements {
+                    for (_, settlement, _) in &settlements {
                         if let DerivationSettlement::Graph(graph) = settlement {
                             self.predicates.borrow_mut().extend(
                                 graph
@@ -16418,7 +16700,7 @@ define kind audit_entry {
                     }
                     let members: Vec<Member> = settlements
                         .iter()
-                        .map(|(memory_id, settlement)| {
+                        .map(|(memory_id, settlement, _)| {
                             let (abandoned, entities, attached) = match settlement {
                                 DerivationSettlement::Abandoned { reason } => {
                                     (Some(reason.clone()), 0, 0)
@@ -16516,7 +16798,7 @@ define kind audit_entry {
             fn run<'a>(
                 &'a self,
                 _ctx: &'a ExtractionContext<'a>,
-                _mem: &'a super::super::CoreMemory,
+                mem: &'a super::super::CoreMemory,
             ) -> brain_extractors::ExtractionFuture<'a> {
                 Box::pin(async move {
                     self.running.store(true, Ordering::SeqCst);
@@ -16528,11 +16810,13 @@ define kind audit_entry {
                             .with_failure_class(class);
                     }
                     let mention = |text: &str| {
+                        let source = mem.text.as_deref().expect("fixture memory text");
+                        let start = source.find(text).expect("name in fixture memory text");
                         ExtractedItem::EntityMention(EntityMention {
                             entity_type_qname: "brain:Person".into(),
                             text: text.into(),
-                            start: 0,
-                            end: text.len(),
+                            start,
+                            end: start + text.len(),
                             confidence: 0.9,
                             extractor_id: 61,
                         })
@@ -16990,7 +17274,8 @@ define kind audit_entry {
                 running: Arc::new(AtomicBool::new(false)),
                 runs: Arc::new(AtomicUsize::new(0)),
             };
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            let source = input_with_text(1, "Alice Johnson is an engineer and plays chess.");
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![source])]);
             let role = PredicateDecl::new(
                 SchemaName::new("acme:role").unwrap(),
                 PredicateCardinality::Single,
@@ -18011,6 +18296,7 @@ define kind audit_entry {
                     .member_mut(target(), input(1).memory_id()) =
                     super::super::SpaceRetry::PendingAbandonment {
                         reason: "pending".into(),
+                        attempt: None,
                         attempts: 0,
                         due: 0,
                     };

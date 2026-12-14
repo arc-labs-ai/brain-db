@@ -19,6 +19,7 @@
 
 use crate::impl_redb_rkyv_value;
 use crate::tables::scope::RowScope;
+use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::{
     EntityId, EvidenceOverflowId, ExtractorId, MemoryId, NamespaceId, PredicateId, SpaceId,
     StatementId, StatementKind,
@@ -340,6 +341,38 @@ impl EvidenceEntryRow {
     }
 }
 
+/// Byte coordinates checked against the source memory at publication.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementCitation {
+    memory_id_bytes: [u8; 16],
+    start: u32,
+    end: u32,
+}
+
+impl From<EvidenceSpan> for StatementCitation {
+    fn from(span: EvidenceSpan) -> Self {
+        Self {
+            memory_id_bytes: span.memory_id().to_be_bytes(),
+            start: span.start(),
+            end: span.end(),
+        }
+    }
+}
+
+impl StatementCitation {
+    pub fn memory_id(&self) -> MemoryId {
+        MemoryId::from_be_bytes(self.memory_id_bytes)
+    }
+
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    pub fn end(&self) -> u32 {
+        self.end
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Object encoding shim — keeps brain-core rkyv-free.
 // ---------------------------------------------------------------------------
@@ -568,6 +601,7 @@ pub struct StatementMetadata {
     /// [`EVIDENCE_OVERFLOW_TABLE`].
     pub evidence_inline: Vec<EvidenceEntryRow>,
     pub evidence_overflow_id_bytes: Option<[u8; 16]>,
+    citation_spans: Vec<StatementCitation>,
     pub tombstoned: u8,
     pub tombstoned_at_unix_nanos: Option<u64>,
     pub tombstone_reason: u8,
@@ -625,6 +659,37 @@ pub mod statement_flags {
 }
 
 impl StatementMetadata {
+    /// Canonical citations for an entity assertion, in insertion order.
+    pub fn canonical_citations(&self) -> impl Iterator<Item = &StatementCitation> {
+        let entity_fact = self.subject_kind == subject_kind_byte::ENTITY
+            && matches!(self.object_discriminant, 1 | 2);
+        self.citation_spans.iter().filter(move |citation| {
+            entity_fact
+                && citation.start < citation.end
+                && citation.memory_id().namespace().raw() == self.namespace_id
+                && (self.evidence_overflow_id_bytes.is_some()
+                    || self
+                        .evidence_inline
+                        .iter()
+                        .any(|entry| entry.memory_id_bytes == citation.memory_id_bytes))
+        })
+    }
+
+    /// Contributor identity and confidence are stored independently of citation coordinates.
+    pub fn extend_canonical_citations(&mut self, spans: &[EvidenceSpan]) {
+        for citation in spans.iter().copied().map(StatementCitation::from) {
+            if !self.citation_spans.contains(&citation) {
+                self.citation_spans.push(citation);
+            }
+        }
+    }
+
+    pub fn remove_canonical_citations(&mut self, memory: MemoryId) {
+        let memory = memory.to_be_bytes();
+        self.citation_spans
+            .retain(|citation| citation.memory_id_bytes != memory);
+    }
+
     #[must_use]
     pub fn statement_id(&self) -> StatementId {
         StatementId::from(self.statement_id_bytes)
@@ -921,6 +986,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         supersedes_bytes: s.supersedes.map(StatementId::to_bytes),
         evidence_inline,
         evidence_overflow_id_bytes,
+        citation_spans: Vec::new(),
         tombstoned,
         tombstoned_at_unix_nanos: s.tombstoned_at_unix_nanos,
         tombstone_reason,

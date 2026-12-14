@@ -19,15 +19,15 @@
 //! cargo bench -p brain-index --bench lexical_retrieve -- --quick
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use brain_core::StatementKind;
 use brain_core::{MemoryId, MemoryKind, SpaceId, StatementId};
 use brain_index::{
-    LexicalDirs, LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever,
-    WriterPermits, DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
+    LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
+    LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever, WriterPermits,
+    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
 };
 use criterion::{black_box, criterion_group, Criterion};
 use tantivy::TantivyDocument;
@@ -44,34 +44,14 @@ fn home_address() -> SpaceAddress {
     SpaceAddress::new(NS, home())
 }
 
-#[derive(Debug)]
-struct TestDirs {
-    root: PathBuf,
-}
-
-impl LexicalDirs for TestDirs {
-    fn dir(
-        &self,
-        space: SpaceAddress,
-        scope: LexicalScope,
-    ) -> Result<PathBuf, brain_index::LexicalOpenError> {
-        let leaf = match scope {
-            LexicalScope::MemoryText => "memory-text",
-            LexicalScope::StatementText => "statement-text",
-        };
-        Ok(self
-            .root
-            .join(space.namespace().raw().to_string())
-            .join(space.space().0.to_string())
-            .join(leaf))
-    }
-}
+use ::brain_index;
+#[path = "../tests/support/lexical.rs"]
+mod fixture;
+use fixture::TestDirs;
 
 fn registry(root: &Path) -> Arc<LexicalIndexes> {
     Arc::new(LexicalIndexes::new(
-        Arc::new(TestDirs {
-            root: root.to_path_buf(),
-        }),
+        Arc::new(TestDirs::at(root)),
         // Above the spaces this bench touches, so no index is ever closed
         // and reopened mid-run: a reopen hands the retriever fresh readers and
         // shows up as a latency step the bench itself caused.
@@ -144,6 +124,7 @@ fn build_statement_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>)
         doc.add_bytes(stmt_id, &id.to_bytes());
         doc.add_text(subj, format!("Subject {}", i));
         doc.add_text(pred_name, "lives_in");
+        doc.add_u64(schema.get_field("document_kind").unwrap(), 0);
         doc.add_u64(pred_id, 1);
         let object_text = if i % 100 == 0 {
             "Paris".to_string()

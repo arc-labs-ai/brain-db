@@ -14,6 +14,8 @@ mod path;
 mod query_context;
 pub mod reason;
 mod reasoning_read;
+mod recall_trace;
+mod resident_event_operators;
 mod resident_space_links;
 mod resident_space_records;
 mod resident_space_vectors;
@@ -33,15 +35,21 @@ pub use path::{execute_path, execute_path_stream, path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
 pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, reason_stream};
 pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
+pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimits, TraceRow};
+pub use resident_event_operators::{
+    execute_event_operator, EventDistinctProjection, EventIncompleteReason, EventOperand,
+    EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome, EventPageValue,
+};
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };
 pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
-    ExactRecallOutput, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,
-    RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead,
-    ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
+    ExactRecallOutput, PinnedRecordsSnapshot, ProcessLexicalAnalyzer, RecallLaneMetrics,
+    RecallReadPolicy, RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle,
+    ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
 };
 pub use resident_space_vectors::{
     with_vector_snapshot, EntityHits, MemoryChange, MemoryRevision, ResidentSpaceVectors,

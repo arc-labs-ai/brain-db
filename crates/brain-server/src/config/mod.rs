@@ -1490,10 +1490,6 @@ pub struct RetrievalConfig {
     /// Memory lexical ranking parameters under `[retrieval.bm25]`.
     #[serde(default)]
     pub bm25: brain_core::Bm25Config,
-    /// Cosine similarity at which exact recall defers near duplicates.
-    /// Zero disables diversity.
-    #[serde(default = "default_diversity_threshold")]
-    pub diversity_threshold: f32,
     /// How long a recall's query-cue embed may stay open before one identical
     /// request is sent through the same embedder, and whichever answers first
     /// is used. `0` sends no hedge. Write-path embeds are never hedged.
@@ -1501,9 +1497,6 @@ pub struct RetrievalConfig {
     /// [`brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS`].
     #[serde(default = "default_query_embed_hedge_ms")]
     pub query_embed_hedge_ms: u64,
-    /// Subject recall bounds under `[retrieval.subject_recall]`; validated when the shards are built.
-    #[serde(default)]
-    pub subject_recall: SubjectRecallSettings,
 }
 
 impl Default for RetrievalConfig {
@@ -1512,68 +1505,9 @@ impl Default for RetrievalConfig {
             ef_occupancy_scaling: false,
             lexical_language: default_lexical_language(),
             bm25: brain_core::Bm25Config::default(),
-            diversity_threshold: default_diversity_threshold(),
             query_embed_hedge_ms: default_query_embed_hedge_ms(),
-            subject_recall: SubjectRecallSettings::default(),
         }
     }
-}
-
-/// Bounds for the subject recall lane.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SubjectRecallSettings {
-    /// Maximum subjects selected for a recall request.
-    #[serde(default = "default_subject_max_subjects")]
-    pub max_subjects: usize,
-    /// Maximum cue tokens used for subject detection.
-    #[serde(default = "default_subject_max_cue_tokens")]
-    pub max_cue_tokens: usize,
-    /// Maximum name probes per recall request.
-    #[serde(default = "default_subject_max_name_probes")]
-    pub max_name_probes: usize,
-    /// Maximum statements scored per subject.
-    #[serde(default = "default_subject_per_subject_window")]
-    pub per_subject_window: usize,
-    /// Maximum statements scored per recall request.
-    #[serde(default = "default_subject_request_window")]
-    pub request_window: usize,
-}
-
-impl Default for SubjectRecallSettings {
-    fn default() -> Self {
-        Self {
-            max_subjects: default_subject_max_subjects(),
-            max_cue_tokens: default_subject_max_cue_tokens(),
-            max_name_probes: default_subject_max_name_probes(),
-            per_subject_window: default_subject_per_subject_window(),
-            request_window: default_subject_request_window(),
-        }
-    }
-}
-
-fn default_subject_max_subjects() -> usize {
-    4
-}
-
-fn default_subject_max_cue_tokens() -> usize {
-    32
-}
-
-fn default_subject_max_name_probes() -> usize {
-    256
-}
-
-fn default_subject_per_subject_window() -> usize {
-    64
-}
-
-fn default_subject_request_window() -> usize {
-    128
-}
-
-fn default_diversity_threshold() -> f32 {
-    0.95
 }
 
 impl RetrievalConfig {
@@ -2582,11 +2516,6 @@ impl Config {
         // A range that is not a block, or one with no reason, stops the boot
         // rather than silently widening nothing.
         self.egress.policy()?;
-        if !(0.0..=1.0).contains(&self.retrieval.diversity_threshold) {
-            return Err(ConfigError::Invariant(
-                "retrieval.diversity_threshold must be in [0, 1]".into(),
-            ));
-        }
         self.retrieval.query_embed_hedge()?;
         let width = self.statement_vectors.width;
         #[cfg(target_os = "linux")]
@@ -4043,20 +3972,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             failed.to_string().contains("must state a reason"),
             "{failed}"
         );
-    }
-
-    #[test]
-    fn invalid_diversity_threshold_stops_boot() {
-        let mut cfg = Config::for_tests();
-        for value in [0.0, 1.0] {
-            cfg.retrieval.diversity_threshold = value;
-            assert!(cfg.validate_post().is_ok());
-        }
-        for value in [-0.01, 1.01, f32::NAN] {
-            cfg.retrieval.diversity_threshold = value;
-            let error = cfg.validate_post().expect_err("invalid cosine threshold");
-            assert!(error.to_string().contains("retrieval.diversity_threshold"));
-        }
     }
 
     /// A range the boot cannot act on stops the boot, rather than loading a

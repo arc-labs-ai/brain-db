@@ -12,20 +12,29 @@ use std::path::{Path, PathBuf};
 /// The suffix a deleted space's index directory carries while it is removed.
 pub const TOMBSTONE_SUFFIX: &str = "erasing";
 
-/// Remove one index directory of a deleted space. An absent directory is
-/// already erased; a tombstone a crash left behind is removed first.
+/// Remove the live index of a deleted space after its writer has closed.
+/// Requires the caller to hold the deletion boundary through removal.
 pub fn erase_index_dir(dir: &Path) -> io::Result<()> {
     let tombstone = tombstone_of(dir);
-    remove_if_present(&tombstone)?;
+    let removed_tombstone = remove_if_present(&tombstone)?;
     match std::fs::rename(dir, &tombstone) {
         Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound && removed_tombstone => {
+            return sync_parent(dir);
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
+    sync_parent(dir)?;
+    remove_if_present(&tombstone)?;
+    sync_parent(dir)
+}
+
+fn sync_parent(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
-    remove_if_present(&tombstone)
+    Ok(())
 }
 
 fn tombstone_of(dir: &Path) -> PathBuf {
@@ -35,10 +44,11 @@ fn tombstone_of(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-fn remove_if_present(dir: &Path) -> io::Result<()> {
+fn remove_if_present(dir: &Path) -> io::Result<bool> {
     match std::fs::remove_dir_all(dir) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

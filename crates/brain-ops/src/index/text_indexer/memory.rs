@@ -7,24 +7,31 @@
 
 use redb::ReadableTable;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::{MemoryId, MemoryKind, SpaceId};
-use brain_index::{schema_payload_json, IndexHandle};
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::MetadataDb;
-use brain_metadata::TextReader;
+use brain_core::{EntityId, MemoryId, MemoryKind, SessionId, SpaceId};
+#[cfg(target_os = "linux")]
+use brain_index::tantivy_shard::LexicalCoverage;
+use brain_index::{LexicalGenerationIdentity, SpaceAddress};
+use brain_metadata::entity::ops::{entity_identity_get, resolve_survivor, EntityOpError};
+use brain_metadata::tables::entity_mention::{
+    citation_key_of_by_memory, mentions_of_memory_bounds, EntityKeys, SubjectDataKeys,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::{MetadataDb, RowScope, TextReader};
 use flume::{bounded, Receiver, Sender};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
-use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
+use tantivy::{Index, IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
 #[cfg(target_os = "linux")]
 use tracing::Instrument as _;
 use tracing::{error, warn};
 
+#[cfg(target_os = "linux")]
+use super::rebuild::{MemoryRepairAck, MemoryRepairRequest};
 use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
 
 /// Per-shard event consumed by the memory text indexer.
@@ -45,6 +52,11 @@ pub enum MemoryTextOp {
         /// field so the read funnel can pre-filter on it.
         session: u64,
     },
+    /// A record projection delivered without an authoritative WAL interval.
+    Project(MemoryDocument),
+    /// A complete source interval with its lexical effects in WAL order.
+    ApplyBatch(MemoryLexicalBatch),
+    Scoped(ScopedMemoryTextOp),
     Forget {
         id: MemoryId,
         /// The space that owns the memory, and so the index its document is in.
@@ -58,17 +70,202 @@ pub enum MemoryTextOp {
         /// recoverable within the grace window.
         hard: bool,
     },
-    /// Erase the space's memory-text index. Its writer is closed and its
-    /// directory removed before the ack, so an erased space is no longer
-    /// searchable and its plaintext is off the disk.
-    ///
-    /// The namespace is carried rather than derived: a `SpaceId` is a bare
-    /// UUID that names no namespace.
-    PurgeSpace {
+    /// Release a space's writer and unpublished batch before records retirement.
+    CloseSpace {
         namespace: brain_core::NamespaceId,
         space: SpaceId,
         ack: flume::Sender<()>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopedMemoryTextOp {
+    identity: LexicalGenerationIdentity,
+    op: Box<MemoryTextOp>,
+}
+
+impl MemoryTextOp {
+    pub fn for_generation(self, identity: LexicalGenerationIdentity) -> Self {
+        Self::Scoped(ScopedMemoryTextOp {
+            identity,
+            op: Box::new(self),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hard_delete(&self) -> bool {
+        match self {
+            Self::Forget { hard, .. } => *hard,
+            Self::ApplyBatch(batch) => batch.has_hard_delete(),
+            Self::Scoped(scoped) => scoped.op.hard_delete(),
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stamped_batch(&self) -> Option<&MemoryLexicalBatch> {
+        match self {
+            Self::ApplyBatch(batch) => Some(batch),
+            Self::Scoped(scoped) => scoped.op.stamped_batch(),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn empty_batch_mut(&mut self) -> Option<&mut MemoryLexicalBatch> {
+        match self {
+            Self::ApplyBatch(batch) if batch.deltas.is_empty() => Some(batch),
+            Self::Scoped(scoped) => {
+                let identity = scoped.identity;
+                scoped
+                    .op
+                    .empty_batch_mut()
+                    .filter(|batch| batch.identity == identity)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn generation(&self) -> Option<LexicalGenerationIdentity> {
+        match self {
+            Self::Scoped(scoped) => Some(scoped.identity),
+            Self::ApplyBatch(batch) => Some(batch.identity),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn admit(self, identity: LexicalGenerationIdentity) -> Option<Self> {
+        match self {
+            Self::Scoped(scoped) if scoped.identity == identity => scoped.op.admit(identity),
+            Self::Scoped(_) => None,
+            Self::ApplyBatch(batch) if batch.identity != identity => None,
+            op => Some(op),
+        }
+    }
+}
+
+const MAX_BATCH_DELTAS: usize = 128;
+const MAX_BATCH_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct MemoryLexicalBatch {
+    space: SpaceAddress,
+    identity: LexicalGenerationIdentity,
+    previous: u64,
+    through: u64,
+    deltas: Vec<MemoryLexicalDelta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryLexicalDelta {
+    lsn: u64,
+    change: MemoryLexicalChange,
+}
+
+#[derive(Debug, Clone)]
+enum MemoryLexicalChange {
+    Upsert(MemoryDocument),
+    Delete { id: MemoryId, hard: bool },
+}
+
+impl MemoryLexicalDelta {
+    #[must_use]
+    pub fn upsert(lsn: u64, document: MemoryDocument) -> Self {
+        Self {
+            lsn,
+            change: MemoryLexicalChange::Upsert(document),
+        }
+    }
+
+    #[must_use]
+    pub const fn delete(lsn: u64, id: MemoryId, hard: bool) -> Self {
+        Self {
+            lsn,
+            change: MemoryLexicalChange::Delete { id, hard },
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum MemoryLexicalBatchError {
+    #[error("memory lexical batch crosses its generation scope")]
+    Scope,
+    #[error("memory lexical deltas must be ordered within a nonempty WAL interval")]
+    Order,
+    #[error("memory lexical batch exceeds its delta or text budget")]
+    Limit,
+}
+
+impl MemoryLexicalBatch {
+    /// The producer attests that the deltas cover every lexical effect in `(previous, through]`.
+    pub fn new(
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        previous: u64,
+        through: u64,
+        deltas: Vec<MemoryLexicalDelta>,
+    ) -> Result<Self, MemoryLexicalBatchError> {
+        if identity.space() != space.space().0.as_bytes() {
+            return Err(MemoryLexicalBatchError::Scope);
+        }
+        if through <= previous {
+            return Err(MemoryLexicalBatchError::Order);
+        }
+        if deltas.len() > MAX_BATCH_DELTAS {
+            return Err(MemoryLexicalBatchError::Limit);
+        }
+        let mut last = previous;
+        let mut bytes = 0usize;
+        for delta in &deltas {
+            if delta.lsn <= previous || delta.lsn < last || delta.lsn > through {
+                return Err(MemoryLexicalBatchError::Order);
+            }
+            last = delta.lsn;
+            match &delta.change {
+                MemoryLexicalChange::Upsert(document) => {
+                    if document.address() != space {
+                        return Err(MemoryLexicalBatchError::Scope);
+                    }
+                    bytes = bytes.saturating_add(document.text_bytes());
+                }
+                MemoryLexicalChange::Delete { id, .. } if id.namespace() != space.namespace() => {
+                    return Err(MemoryLexicalBatchError::Scope);
+                }
+                MemoryLexicalChange::Delete { .. } => {}
+            }
+        }
+        if bytes > MAX_BATCH_TEXT_BYTES {
+            return Err(MemoryLexicalBatchError::Limit);
+        }
+        Ok(Self {
+            space,
+            identity,
+            previous,
+            through,
+            deltas,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_hard_delete(&self) -> bool {
+        self.deltas
+            .iter()
+            .any(|delta| matches!(delta.change, MemoryLexicalChange::Delete { hard: true, .. }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn extend_empty_interval(&mut self, next: &Self) -> bool {
+        if self.identity != next.identity
+            || self.space != next.space
+            || !(self.previous..=self.through).contains(&next.previous)
+        {
+            return false;
+        }
+        self.through = self.through.max(next.through);
+        true
+    }
 }
 
 /// The space whose index this op is written to. An `Upsert` and a `Forget`
@@ -78,9 +275,12 @@ pub enum MemoryTextOp {
 fn op_space(op: &MemoryTextOp) -> brain_index::SpaceAddress {
     match op {
         MemoryTextOp::Upsert { id, space, .. } | MemoryTextOp::Forget { id, space, .. } => {
-            brain_index::SpaceAddress::new(id.namespace(), *space)
+            SpaceAddress::new(id.namespace(), *space)
         }
-        MemoryTextOp::PurgeSpace {
+        MemoryTextOp::Project(document) => document.address(),
+        MemoryTextOp::Scoped(scoped) => op_space(&scoped.op),
+        MemoryTextOp::ApplyBatch(batch) => batch.space,
+        MemoryTextOp::CloseSpace {
             namespace, space, ..
         } => brain_index::SpaceAddress::new(*namespace, *space),
     }
@@ -136,10 +336,18 @@ pub enum ReindexError {
     Storage(#[from] redb::StorageError),
     #[error("invalid memory kind: {0}")]
     InvalidKind(String),
+    #[error("memory identity is inconsistent with its scoped record")]
+    MemoryScope,
     /// The memory's text is sealed under its subject's data key and could not
     /// be opened — or no key source is attached. Coarse (**I5**).
     #[error("memory text payload: {0}")]
-    Payload(String),
+    Payload(#[from] brain_metadata::tables::memory_payload::MemoryPayloadError),
+    #[error("memory entity binding: {0}")]
+    Entity(#[from] EntityOpError),
+    #[error("memory entity binding is inconsistent with its scoped record")]
+    EntityScope,
+    #[error("memory entity bindings exceed the projection budget")]
+    EntityLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +367,7 @@ pub enum ReindexOutcome {
 pub async fn reindex_with_questions(
     metadata: &MetadataDb,
     updates: &super::LexicalUpdates,
+    identity: LexicalGenerationIdentity,
     id: MemoryId,
     questions: Vec<String>,
 ) -> Result<ReindexOutcome, ReindexError> {
@@ -167,7 +376,11 @@ pub async fn reindex_with_questions(
         Err(outcome) => return Ok(outcome),
     };
     updates
-        .publish(document.into_change(), Some(metadata))
+        .publish_generation(
+            identity,
+            std::iter::once(document.into_change()),
+            Some(metadata),
+        )
         .await;
     Ok(ReindexOutcome::Dispatched)
 }
@@ -180,11 +393,12 @@ pub fn memory_document(
 ) -> Result<Option<MemoryTextOp>, ReindexError> {
     Ok(read_document(metadata, id, Vec::new())?
         .ok()
-        .map(MemoryDocument::into_op))
+        .map(MemoryTextOp::Project))
 }
 
 /// One memory's lexical document, read from its namespace's records.
-struct MemoryDocument {
+#[derive(Debug, Clone)]
+pub struct MemoryDocument {
     id: MemoryId,
     text: String,
     speaker: Option<String>,
@@ -192,21 +406,56 @@ struct MemoryDocument {
     space: SpaceId,
     kind: MemoryKind,
     created_at_unix_ms: u64,
-    session: u64,
+    session: SessionId,
+    record_time_ns: Option<u64>,
+    event_time_ns: Option<u64>,
+    entities: Vec<EntityId>,
 }
 
 impl MemoryDocument {
-    fn into_op(self) -> MemoryTextOp {
-        MemoryTextOp::Upsert {
-            id: self.id,
-            text: self.text,
-            speaker: self.speaker,
-            questions: self.questions,
-            space: self.space,
-            kind: self.kind,
-            created_at_unix_ms: self.created_at_unix_ms,
-            session: self.session,
+    fn address(&self) -> SpaceAddress {
+        SpaceAddress::new(self.id.namespace(), self.space)
+    }
+
+    fn text_bytes(&self) -> usize {
+        self.questions.iter().fold(
+            self.text
+                .len()
+                .saturating_add(self.speaker.as_ref().map_or(0, String::len)),
+            |total, question| total.saturating_add(question.len()).saturating_add(1),
+        )
+    }
+
+    /// Project an admitted row and its live entity bindings from one records snapshot.
+    pub fn from_records(
+        txn: &redb::ReadTransaction,
+        texts: &TextReader<'_>,
+        keys: Option<&dyn SubjectDataKeys>,
+        entity_keys: Option<&dyn EntityKeys>,
+        meta: &MemoryMetadata,
+    ) -> Result<Option<Self>, ReindexError> {
+        if !meta.is_active() {
+            return Ok(None);
         }
+        if meta.memory_id().namespace().raw() != meta.namespace_id {
+            return Err(ReindexError::MemoryScope);
+        }
+        let Some(text) = texts.get_string_of_row(meta)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id: meta.memory_id(),
+            text,
+            speaker: meta.open_speaker(keys)?,
+            questions: Vec::new(),
+            space: SpaceId::from(meta.space_id_bytes),
+            kind: kind_from_u64(u64::from(meta.kind))?,
+            created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
+            session: SessionId(meta.session_id),
+            record_time_ns: Some(meta.created_at_unix_nanos),
+            event_time_ns: meta.occurred_at_unix_nanos,
+            entities: memory_entities(txn, meta, entity_keys)?,
+        }))
     }
 
     fn into_change(self) -> super::LexicalChange {
@@ -218,9 +467,70 @@ impl MemoryDocument {
             questions: self.questions,
             kind: self.kind,
             created_at_unix_ms: self.created_at_unix_ms,
-            session: self.session,
+            session: self.session.raw(),
         }
     }
+}
+
+fn memory_entities(
+    txn: &redb::ReadTransaction,
+    meta: &MemoryMetadata,
+    keys: Option<&dyn EntityKeys>,
+) -> Result<Vec<EntityId>, ReindexError> {
+    const MAX_BINDING_VISITS: usize = 1024;
+    let scope = RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes);
+    let (first, last) = mentions_of_memory_bounds(scope, meta.memory_id());
+    let mentions = txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let citations = txn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let mut entities = Vec::new();
+    let mut last_live_entity = None;
+    for (visit, entry) in mentions.range(first..=last)?.enumerate() {
+        if visit == MAX_BINDING_VISITS {
+            return Err(ReindexError::EntityLimit);
+        }
+        let (key, _) = entry?;
+        let key = key.value();
+        let id = EntityId::from(key.3);
+        if last_live_entity == Some(id) {
+            continue;
+        }
+        let citation_key = citation_key_of_by_memory(key);
+        let citation = citations
+            .get(citation_key)?
+            .ok_or(ReindexError::EntityScope)?
+            .value();
+        if citation.key() != citation_key {
+            return Err(ReindexError::EntityScope);
+        }
+        if citation.is_archived() {
+            continue;
+        }
+        let row = entity_identity_get(txn, id)?.ok_or(ReindexError::EntityScope)?;
+        if row.scope() != scope || row.entity_id() != id {
+            return Err(ReindexError::EntityScope);
+        }
+        last_live_entity = Some(id);
+        if row.merged_into().is_some() {
+            let keys = keys.ok_or(ReindexError::EntityScope)?;
+            match resolve_survivor(txn, keys, id) {
+                Ok(survivor) => {
+                    let row =
+                        entity_identity_get(txn, survivor)?.ok_or(ReindexError::EntityScope)?;
+                    if row.scope() != scope || row.entity_id() != survivor {
+                        return Err(ReindexError::EntityScope);
+                    }
+                    entities.push(survivor);
+                }
+                Err(EntityOpError::Tombstoned(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else if !row.is_tombstoned() {
+            entities.push(id);
+        }
+    }
+    entities.sort_unstable();
+    entities.dedup();
+    Ok(entities)
 }
 
 /// The memory's document, with `questions` appended to its body. The outcome
@@ -237,55 +547,48 @@ fn read_document(
         return Ok(Err(ReindexOutcome::MemoryAbsent));
     };
     let meta = meta_guard.value();
+    if meta.memory_id() != id {
+        return Err(ReindexError::MemoryScope);
+    }
     if !meta.is_active() {
         return Ok(Err(ReindexOutcome::MemoryInactive));
     }
-    // The text is sealed under this memory's own subject, so the re-index
-    // needs the key source. A text that exists and does not open refuses:
-    // re-indexing an erased subject's memory as `TextMissing` would quietly
-    // rebuild its lexical doc from nothing.
+    let keys = metadata.subject_keys();
     let texts = TextReader::open(
         &rtxn,
-        metadata.subject_keys(),
-        brain_metadata::RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes),
-    )
-    .map_err(|e| ReindexError::Payload(e.to_string()))?;
-    let Some(text) = texts
-        .get_string(id)
-        .map_err(|e| ReindexError::Payload(e.to_string()))?
+        keys,
+        RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes),
+    )?;
+    let entity_keys = metadata
+        .entity_keys()
+        .ok()
+        .map(|keys| keys as &dyn EntityKeys);
+    let Some(mut document) = MemoryDocument::from_records(&rtxn, &texts, keys, entity_keys, &meta)?
     else {
         return Ok(Err(ReindexOutcome::TextMissing));
     };
-    let speaker = meta
-        .open_speaker(metadata.subject_keys())
-        .map_err(|error| ReindexError::Payload(error.to_string()))?;
-    Ok(Ok(MemoryDocument {
-        id,
-        text,
-        speaker,
-        questions,
-        space: SpaceId::from(meta.space_id_bytes),
-        kind: kind_from_u64(u64::from(meta.kind))?,
-        created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
-        session: meta.session_id,
-    }))
+    document.questions = questions;
+    Ok(Ok(document))
 }
 
 /// Resolved schema fields, looked up once at worker construction
 /// time so the hot path is allocation-free.
 #[derive(Clone, Copy)]
-struct MemoryFields {
+pub struct MemoryDocumentFields {
     memory_id: Field,
     text: Field,
     speaker: Field,
     kind: Field,
     created_at: Field,
     session: Field,
+    record_time: Field,
+    event_time: Field,
+    entity: Field,
 }
 
-impl MemoryFields {
-    fn resolve(handle: &IndexHandle) -> Result<Self, IndexerError> {
-        let schema = handle.index.schema();
+impl MemoryDocumentFields {
+    pub fn resolve(index: &Index) -> Result<Self, IndexerError> {
+        let schema = index.schema();
         let get = |name: &'static str| -> Result<Field, IndexerError> {
             schema
                 .get_field(name)
@@ -298,8 +601,200 @@ impl MemoryFields {
             kind: get("kind")?,
             created_at: get("created_at")?,
             session: get("session")?,
+            record_time: get("record_time_ns")?,
+            event_time: get("event_time_ns")?,
+            entity: get("entity_id")?,
         })
     }
+
+    pub fn document(&self, memory: &MemoryDocument) -> TantivyDocument {
+        let mut doc = TantivyDocument::default();
+        doc.add_bytes(self.memory_id, &memory.id.to_be_bytes());
+        let body = brain_index::expanded_memory_body(&memory.text, &memory.questions);
+        doc.add_text(self.text, body);
+        if let Some(speaker) = &memory.speaker {
+            let speaker = brain_index::tantivy_shard::normalize_speaker_name(speaker);
+            if !speaker.is_empty() {
+                doc.add_text(self.speaker, speaker);
+            }
+        }
+        doc.add_u64(self.kind, kind_to_u64(memory.kind));
+        doc.add_u64(self.created_at, memory.created_at_unix_ms);
+        doc.add_u64(self.session, memory.session.raw());
+        if let Some(time) = memory.record_time_ns {
+            doc.add_u64(self.record_time, time);
+        }
+        if let Some(time) = memory.event_time_ns {
+            doc.add_u64(self.event_time, time);
+        }
+        for entity in &memory.entities {
+            doc.add_bytes(self.entity, &entity.to_bytes());
+        }
+        doc
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct MemoryWriterFields {
+    document: MemoryDocumentFields,
+    handle: brain_index::IndexHandle,
+}
+
+#[cfg(target_os = "linux")]
+const CHECKOUT_RETRIES: u32 = 8;
+#[cfg(target_os = "linux")]
+const CHECKOUT_RETRY_BASE_MS: u64 = 25;
+#[cfg(target_os = "linux")]
+const CHECKOUT_RETRY_CAP_MS: u64 = 1_000;
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+enum PendingCheckout {
+    #[default]
+    Ready,
+    Retry {
+        attempts: u32,
+        at: Instant,
+    },
+    RebuildRequired(RepairBackoff),
+    Repairing,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingCheckout {
+    fn retry_at(&self, can_request_repair: bool) -> Option<Instant> {
+        match self {
+            Self::Retry { at, .. } => Some(*at),
+            Self::RebuildRequired(repair) if can_request_repair => Some(repair.at),
+            _ => None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::Retry { at, .. } => Instant::now() >= *at,
+            Self::RebuildRequired(_) | Self::Repairing => false,
+        }
+    }
+
+    fn failed(
+        &mut self,
+        space: SpaceAddress,
+        head: Option<&MemoryLexicalBatch>,
+        error: super::writers::CheckoutError,
+    ) {
+        use super::writers::CheckoutError;
+
+        let attempts = match self {
+            Self::Retry { attempts, .. } => *attempts,
+            _ => 0,
+        };
+        if matches!(error, CheckoutError::CustodyUnavailable(_)) && attempts < CHECKOUT_RETRIES {
+            let delay_ms = (CHECKOUT_RETRY_BASE_MS << attempts).min(CHECKOUT_RETRY_CAP_MS);
+            *self = Self::Retry {
+                attempts: attempts + 1,
+                at: Instant::now() + Duration::from_millis(delay_ms),
+            };
+            tracing::debug!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                previous_wal_lsn = head.map(|batch| batch.previous),
+                through_wal_lsn = head.map(|batch| batch.through),
+                retry_in_ms = delay_ms,
+                %error,
+                "memory text writer checkout deferred",
+            );
+        } else {
+            *self = Self::RebuildRequired(RepairBackoff::new());
+            warn!(
+                target: "brain_ops::text_indexer",
+                namespace = space.namespace().raw(),
+                space = %space.space().0,
+                previous_wal_lsn = head.map(|batch| batch.previous),
+                through_wal_lsn = head.map(|batch| batch.through),
+                retries = attempts,
+                %error,
+                "memory text projection requires a keyed rebuild",
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct RepairBackoff {
+    at: Instant,
+    delay: Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl RepairBackoff {
+    fn new() -> Self {
+        Self {
+            at: Instant::now(),
+            delay: Duration::from_millis(100),
+        }
+    }
+
+    fn retry(self) -> Self {
+        Self {
+            at: Instant::now() + self.delay,
+            delay: (self.delay * 2).min(Duration::from_secs(5)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PendingSpace {
+    ops: Vec<MemoryTextOp>,
+    checkout: PendingCheckout,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingSpace {
+    /// Retain each contiguous empty prefix as proof for a later authenticated commit.
+    fn consume_empty_prefix(&mut self) -> (usize, usize) {
+        let mut proofs = 0;
+        let mut scanned = 0;
+        while scanned < self.ops.len() {
+            let (prefix, rest) = self.ops.split_at_mut(scanned);
+            let op = &mut rest[0];
+            if !op
+                .stamped_batch()
+                .is_some_and(|batch| batch.deltas.is_empty())
+            {
+                break;
+            }
+            let extended = prefix[..proofs]
+                .last_mut()
+                .and_then(MemoryTextOp::empty_batch_mut)
+                .zip(op.empty_batch_mut())
+                .is_some_and(|(prefix, next)| prefix.extend_empty_interval(next));
+            if !extended {
+                self.ops.swap(proofs, scanned);
+                proofs += 1;
+            }
+            scanned += 1;
+        }
+        let released = scanned - proofs;
+        if released != 0 {
+            self.ops.drain(proofs..scanned);
+            self.ops.shrink_to(self.ops.len().next_power_of_two());
+        }
+        (proofs, released)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RepairFlight {
+    space: SpaceAddress,
+    identity: LexicalGenerationIdentity,
+    covered_prefix_len: usize,
+    backoff: RepairBackoff,
+    ack: Receiver<MemoryRepairAck>,
 }
 
 /// Spawn the drain loop using `glommio::spawn_local` and hand the
@@ -324,10 +819,19 @@ pub fn spawn_memory_text_indexer_local(
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
+    repair: Sender<MemoryRepairRequest>,
 ) -> glommio::Task<()> {
     glommio::spawn_local(
         async move {
-            run_memory_text_indexer(indexes, rx, policy, shutdown, control).await;
+            run_loop(
+                super::SpaceWriters::new(indexes, brain_index::LexicalScope::MemoryText),
+                rx,
+                policy,
+                shutdown,
+                control,
+                Some(repair),
+            )
+            .await;
         }
         .in_current_span(),
     )
@@ -351,6 +855,7 @@ pub async fn run_memory_text_indexer(
         policy,
         shutdown,
         control,
+        None,
     )
     .await;
 }
@@ -376,6 +881,8 @@ enum NextOp<T> {
     /// resume). Handled between ops so the writer lock is released and
     /// reacquired at a batch boundary.
     Control(super::IndexerControl),
+    #[cfg(target_os = "linux")]
+    Repair(MemoryRepairAck),
 }
 
 /// Wait for the next op or the commit deadline. Glommio-only — both
@@ -385,13 +892,17 @@ enum NextOp<T> {
 /// reactor (see `crates/brain-ops/src/test_support.rs`).
 #[cfg(target_os = "linux")]
 async fn wait_next<T: 'static>(
-    rx: &Receiver<T>,
+    rx: Option<&Receiver<T>>,
     shutdown: &Receiver<()>,
     control: &Receiver<super::IndexerControl>,
+    repair: Option<&Receiver<MemoryRepairAck>>,
     remaining: Duration,
 ) -> NextOp<T> {
     use futures_lite::FutureExt;
     let recv = async {
+        let Some(rx) = rx else {
+            return std::future::pending().await;
+        };
         match rx.recv_async().await {
             Ok(op) => NextOp::Op(op),
             Err(_) => NextOp::Disconnected,
@@ -419,76 +930,129 @@ async fn wait_next<T: 'static>(
         glommio::timer::sleep(remaining).await;
         NextOp::DeadlineHit
     };
-    recv.or(stop).or(ctrl).or(timer).await
+    let repair = async {
+        let Some(repair) = repair else {
+            return std::future::pending().await;
+        };
+        NextOp::Repair(repair.recv_async().await.unwrap_or(MemoryRepairAck::Retry))
+    };
+    stop.or(ctrl).or(repair).or(timer).or(recv).await
 }
 
 #[cfg(target_os = "linux")]
 async fn run_loop(
-    mut writers: super::SpaceWriters<MemoryFields>,
+    mut writers: super::SpaceWriters<MemoryWriterFields>,
     rx: Receiver<MemoryTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
+    repair: Option<Sender<MemoryRepairRequest>>,
 ) {
-    let mut pending: HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>> = HashMap::new();
+    let mut pending: HashMap<SpaceAddress, PendingSpace> = HashMap::new();
+    // A retained empty proof and its following document change can share a batch.
+    let capacity = rx.capacity().unwrap_or(DEFAULT_QUEUE_CAPACITY).max(2);
     let mut pending_total: usize = 0;
+    let mut writes_since_flush = 0;
     let mut last_commit = Instant::now();
+    let mut next_retry: Option<Instant> = None;
+    let mut repair_flight: Option<RepairFlight> = None;
 
     loop {
+        let repair_sender = repair
+            .as_ref()
+            .filter(|sender| repair_flight.is_none() && !sender.is_disconnected());
         let deadline = last_commit + policy.interval;
+        let deadline = next_retry.map_or(deadline, |at| deadline.min(at));
         let remaining = deadline.saturating_duration_since(Instant::now());
 
-        match wait_next(&rx, &shutdown, &control, remaining).await {
-            NextOp::Op(MemoryTextOp::PurgeSpace {
+        let next = if rx.is_disconnected() {
+            NextOp::Disconnected
+        } else {
+            let recv = (pending_total < capacity).then_some(&rx);
+            let ack = repair_flight.as_ref().map(|flight| &flight.ack);
+            wait_next(recv, &shutdown, &control, ack, remaining).await
+        };
+        match next {
+            NextOp::Op(MemoryTextOp::CloseSpace {
                 namespace,
                 space,
                 ack,
             }) => {
                 let space = brain_index::SpaceAddress::new(namespace, space);
-                erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                close_space(&mut writers, &mut pending, &mut pending_total, space);
                 let _ = ack.send(());
             }
             NextOp::Op(op) => {
                 let space = op_space(&op);
-                let urgent = matches!(op, MemoryTextOp::Forget { hard: true, .. });
-                pending.entry(space).or_default().push(op);
+                let urgent = op.hard_delete();
+                pending.entry(space).or_default().ops.push(op);
                 pending_total += 1;
+                writes_since_flush += 1;
                 if urgent {
-                    if !flush_space(&mut writers, &mut pending, &mut pending_total, space, true)
-                        .await
-                    {
+                    if !flush_space(&mut writers, &mut pending, &mut pending_total, space).await {
                         return;
                     }
-                } else if pending_total >= policy.n_writes {
+                    if let Some(at) = pending
+                        .get(&space)
+                        .and_then(|batch| batch.checkout.retry_at(repair_sender.is_some()))
+                    {
+                        next_retry = Some(next_retry.map_or(at, |next| next.min(at)));
+                    }
+                } else if writes_since_flush >= policy.n_writes || pending_total == capacity {
                     if !flush_all(&mut writers, &mut pending, &mut pending_total).await {
                         return;
                     }
+                    next_retry = next_pending_retry(&pending, repair_sender.is_some());
+                    writes_since_flush = 0;
                     last_commit = Instant::now();
                 }
             }
             NextOp::Disconnected | NextOp::Shutdown => {
+                if let Some(flight) = repair_flight.take() {
+                    let ack = flight.ack.try_recv().unwrap_or(MemoryRepairAck::Retry);
+                    settle_repair(&mut pending, &mut pending_total, flight, ack);
+                }
                 // Teardown. Anything still sitting in the queue was
                 // accepted from a caller that already got its ack, so
                 // drain it before the final commit rather than dropping
                 // it — a FORGET's lexical delete is typically the last
                 // op enqueued and would otherwise be the one lost.
-                while let Ok(op) = rx.try_recv() {
-                    if let MemoryTextOp::PurgeSpace {
+                for op in (0..rx.len()).map_while(|_| rx.try_recv().ok()) {
+                    if let MemoryTextOp::CloseSpace {
                         namespace,
                         space,
                         ack,
                     } = op
                     {
                         let space = brain_index::SpaceAddress::new(namespace, space);
-                        erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                        close_space(&mut writers, &mut pending, &mut pending_total, space);
                         let _ = ack.send(());
                         continue;
                     }
                     let space = op_space(&op);
-                    pending.entry(space).or_default().push(op);
+                    pending.entry(space).or_default().ops.push(op);
                     pending_total += 1;
                 }
-                let _ = flush_all(&mut writers, &mut pending, &mut pending_total).await;
+                let retry_until = Instant::now()
+                    + Duration::from_millis(u64::from(CHECKOUT_RETRIES) * CHECKOUT_RETRY_CAP_MS);
+                loop {
+                    if !flush_all(&mut writers, &mut pending, &mut pending_total).await {
+                        break;
+                    }
+                    let Some(at) =
+                        next_pending_retry(&pending, false).filter(|at| *at <= retry_until)
+                    else {
+                        break;
+                    };
+                    glommio::timer::sleep(at.saturating_duration_since(Instant::now())).await;
+                }
+                if pending_total > 0 {
+                    warn!(
+                        target: "brain_ops::text_indexer",
+                        pending = pending_total,
+                        "memory text publications remain uncommitted at shutdown",
+                    );
+                }
                 return;
             }
             NextOp::DeadlineHit => {
@@ -498,67 +1062,228 @@ async fn run_loop(
                     return;
                 }
                 writers.release_idle();
+                if let Some(sender) = repair_sender {
+                    repair_flight =
+                        request_repair(writers.indexes(), &mut pending, &mut pending_total, sender)
+                            .await;
+                }
+                let can_request_repair = repair_flight.is_none()
+                    && repair_sender.is_some_and(|sender| !sender.is_disconnected());
+                next_retry = next_pending_retry(&pending, can_request_repair);
+                writes_since_flush = 0;
                 last_commit = Instant::now();
             }
             NextOp::Control(super::IndexerControl::Quiesce { space, ack }) => {
-                // The discarded batch is reconstructible because every op in
-                // it was applied after its redb commit.
+                // Stamped batches survive the swap and replay only past its committed frontier.
                 writers.quiesce(space);
-                if let Some(ops) = pending.remove(&space) {
-                    pending_total = pending_total.saturating_sub(ops.len());
+                if let Some(batch) = pending
+                    .get_mut(&space)
+                    .filter(|batch| !matches!(batch.checkout, PendingCheckout::Repairing))
+                {
+                    let len = batch.ops.len();
+                    batch.ops.retain(|op| op.stamped_batch().is_some());
+                    pending_total -= len - batch.ops.len();
+                    if batch.ops.is_empty() {
+                        pending.remove(&space);
+                    }
                 }
                 let _ = ack.send_async(()).await;
             }
             NextOp::Control(super::IndexerControl::Resume { space, ack }) => {
-                writers.resume(space);
+                let resumed = writers.resume(space);
+                if let Some(batch) = pending.get_mut(&space).filter(|batch| {
+                    resumed && !matches!(batch.checkout, PendingCheckout::Repairing)
+                }) {
+                    batch.checkout = PendingCheckout::Ready;
+                }
                 let _ = ack.send_async(()).await;
+                if resumed {
+                    if !flush_space(&mut writers, &mut pending, &mut pending_total, space).await {
+                        return;
+                    }
+                    next_retry = next_pending_retry(&pending, repair_sender.is_some());
+                }
+            }
+            NextOp::Repair(ack) => {
+                let flight = repair_flight.take().expect("repair ack requires a request");
+                let space = flight.space;
+                settle_repair(&mut pending, &mut pending_total, flight, ack);
+                if !flush_space(&mut writers, &mut pending, &mut pending_total, space).await {
+                    return;
+                }
+                next_retry = next_pending_retry(
+                    &pending,
+                    repair
+                        .as_ref()
+                        .is_some_and(|sender| !sender.is_disconnected()),
+                );
             }
         }
     }
 }
 
-/// Erase a deleted space's memory-text index: its pending batch is dropped
-/// (the rows it would index are gone), its writer is closed and its directory
-/// removed.
 #[cfg(target_os = "linux")]
-async fn erase_space(
-    writers: &mut super::SpaceWriters<MemoryFields>,
-    pending: &mut HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>>,
+fn next_pending_retry(
+    pending: &HashMap<SpaceAddress, PendingSpace>,
+    can_request_repair: bool,
+) -> Option<Instant> {
+    pending
+        .values()
+        .filter_map(|batch| batch.checkout.retry_at(can_request_repair))
+        .min()
+}
+
+#[cfg(target_os = "linux")]
+async fn request_repair(
+    indexes: &Arc<brain_index::LexicalIndexes>,
+    pending: &mut HashMap<SpaceAddress, PendingSpace>,
+    pending_total: &mut usize,
+    sender: &Sender<MemoryRepairRequest>,
+) -> Option<RepairFlight> {
+    let (&space, backoff) = pending
+        .iter()
+        .filter_map(|(space, batch)| match batch.checkout {
+            PendingCheckout::RebuildRequired(backoff) => Some((space, backoff)),
+            _ => None,
+        })
+        .min_by_key(|(_, backoff)| backoff.at)
+        .filter(|(_, backoff)| backoff.at <= Instant::now())?;
+    let batch = pending.get_mut(&space).expect("selected pending repair");
+    let identity = match batch.ops.iter().rev().find_map(MemoryTextOp::generation) {
+        Some(identity) => identity,
+        None => {
+            let dirs = Arc::clone(indexes.dirs());
+            match glommio::executor()
+                .spawn_blocking(move || dirs.generation(space))
+                .await
+            {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    *pending_total -= batch.ops.len();
+                    pending.remove(&space);
+                    return None;
+                }
+                Err(error) => {
+                    batch.checkout = PendingCheckout::RebuildRequired(backoff.retry());
+                    warn!(%space, %error, "memory text repair could not resolve the generation");
+                    return None;
+                }
+            }
+        }
+    };
+    let (request, ack) = MemoryRepairRequest::new(space, identity);
+    if sender.try_send(request).is_err() {
+        batch.checkout = PendingCheckout::RebuildRequired(backoff.retry());
+        return None;
+    }
+    batch.checkout = PendingCheckout::Repairing;
+    Some(RepairFlight {
+        space,
+        identity,
+        covered_prefix_len: batch.ops.len(),
+        backoff,
+        ack,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn settle_repair(
+    pending: &mut HashMap<SpaceAddress, PendingSpace>,
+    pending_total: &mut usize,
+    flight: RepairFlight,
+    ack: MemoryRepairAck,
+) {
+    let Some(batch) = pending
+        .get_mut(&flight.space)
+        .filter(|batch| matches!(batch.checkout, PendingCheckout::Repairing))
+    else {
+        return;
+    };
+    if let MemoryRepairAck::Retry = ack {
+        batch.checkout = PendingCheckout::RebuildRequired(flight.backoff.retry());
+        return;
+    }
+
+    // The snapshot covers admitted unstamped work queued before the request and stamped work through its frontier.
+    let len = batch.ops.len();
+    let mut position = 0;
+    batch.ops.retain(|op| {
+        position += 1;
+        if op
+            .generation()
+            .is_some_and(|identity| identity != flight.identity)
+        {
+            return true;
+        }
+        match (op.stamped_batch(), &ack) {
+            (Some(batch), MemoryRepairAck::Committed(through)) => batch.through > *through,
+            (_, MemoryRepairAck::Obsolete) if op.generation().is_some() => false,
+            _ => position > flight.covered_prefix_len,
+        }
+    });
+    *pending_total -= len - batch.ops.len();
+    batch.checkout = PendingCheckout::Ready;
+    if batch.ops.is_empty() {
+        pending.remove(&flight.space);
+    }
+}
+
+/// Drop the pending work and release the retiring space's index handles.
+#[cfg(target_os = "linux")]
+fn close_space(
+    writers: &mut super::SpaceWriters<MemoryWriterFields>,
+    pending: &mut HashMap<SpaceAddress, PendingSpace>,
     pending_total: &mut usize,
     space: brain_index::SpaceAddress,
 ) {
-    if let Some(ops) = pending.remove(&space) {
-        *pending_total = pending_total.saturating_sub(ops.len());
+    if let Some(batch) = pending.remove(&space) {
+        *pending_total -= batch.ops.len();
     }
     writers.close(space);
-    let indexes = Arc::clone(writers.indexes());
-    super::erase_space_index(&indexes, space, writers.scope()).await;
+    writers.indexes().release(space);
 }
 
 /// Flush one space's batch. Returns `false` only when its commit failed
 /// twice, which is shard-fatal.
 #[cfg(target_os = "linux")]
 async fn flush_space(
-    writers: &mut super::SpaceWriters<MemoryFields>,
-    pending: &mut HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>>,
+    writers: &mut super::SpaceWriters<MemoryWriterFields>,
+    pending: &mut HashMap<SpaceAddress, PendingSpace>,
     pending_total: &mut usize,
     space: brain_index::SpaceAddress,
-    purge_now: bool,
 ) -> bool {
-    match pending.get(&space) {
-        None => return true,
-        Some(ops) if ops.is_empty() => return true,
-        Some(_) => {}
+    use super::writers::CheckoutError;
+
+    let Some(batch) = pending.get_mut(&space) else {
+        return true;
+    };
+    if !batch.checkout.ready() {
+        return true;
     }
+    let (proofs, released) = batch.consume_empty_prefix();
+    *pending_total -= released;
+    let Some(first_change) = batch.ops.get(proofs) else {
+        return true;
+    };
 
     let open = match writers
-        .checkout(space, |handle| {
-            MemoryFields::resolve(handle).map_err(|error| error.to_string())
+        .checkout(space, |handle| -> Result<_, CheckoutError> {
+            Ok(MemoryWriterFields {
+                document: MemoryDocumentFields::resolve(&handle.index)
+                    .map_err(|error| CheckoutError::Schema(Box::new(error)))?,
+                handle: handle.clone(),
+            })
         })
         .await
     {
-        super::Checkout::Quiesced => return true,
+        super::Checkout::Quiesced => {
+            batch.checkout = PendingCheckout::Ready;
+            return true;
+        }
         super::Checkout::NoPermit => {
+            if let PendingCheckout::Retry { at, .. } = &mut batch.checkout {
+                *at = Instant::now() + Duration::from_millis(CHECKOUT_RETRY_BASE_MS);
+            }
             tracing::debug!(
                 target: "brain_ops::text_indexer",
                 namespace = space.namespace().raw(),
@@ -567,31 +1292,24 @@ async fn flush_space(
             );
             return true;
         }
-        super::Checkout::Failed(message) => {
-            if let Some(ops) = pending.remove(&space) {
-                *pending_total = pending_total.saturating_sub(ops.len());
-            }
-            error!(
-                target: "brain_ops::text_indexer",
-                namespace = space.namespace().raw(),
-                space = %space.space().0,
-                error = %message,
-                "space lexical index could not be written; batch dropped",
-            );
+        super::Checkout::Failed(error) => {
+            batch
+                .checkout
+                .failed(space, first_change.stamped_batch(), error);
             return true;
         }
         super::Checkout::Ready(open) => *open,
     };
 
-    let ops = pending.remove(&space).unwrap_or_default();
-    *pending_total = pending_total.saturating_sub(ops.len());
-    let (mut open, ok) = flush_off_reactor(open, ops).await;
+    let ops = pending
+        .remove(&space)
+        .expect("checked out a pending batch")
+        .ops;
+    *pending_total -= ops.len();
+    let (open, ok) = flush_off_reactor(open, ops).await;
     if !ok {
         writers.discard(open);
         return false;
-    }
-    if purge_now {
-        purge_merged_deletes(&mut open.writer).await;
     }
     writers.give_back(space, open);
     true
@@ -601,61 +1319,129 @@ async fn flush_space(
 /// space whose commit failed twice.
 #[cfg(target_os = "linux")]
 async fn flush_all(
-    writers: &mut super::SpaceWriters<MemoryFields>,
-    pending: &mut HashMap<brain_index::SpaceAddress, Vec<MemoryTextOp>>,
+    writers: &mut super::SpaceWriters<MemoryWriterFields>,
+    pending: &mut HashMap<SpaceAddress, PendingSpace>,
     pending_total: &mut usize,
 ) -> bool {
     let spaces: Vec<_> = pending.keys().copied().collect();
     for space in spaces {
-        if !flush_space(writers, pending, pending_total, space, false).await {
+        if !flush_space(writers, pending, pending_total, space).await {
             return false;
         }
     }
     true
 }
 
-fn apply_op(
-    writer: &mut IndexWriter,
-    fields: &MemoryFields,
-    op: &MemoryTextOp,
-) -> Result<(), TantivyError> {
-    let id = match op {
-        MemoryTextOp::Upsert { id, .. } | MemoryTextOp::Forget { id, .. } => *id,
-        // A space erase removes the space's whole index directory and never
-        // rides a batch.
-        MemoryTextOp::PurgeSpace { .. } => return Ok(()),
-    };
-    let id_bytes = memory_id_bytes(id);
-    let term = Term::from_field_bytes(fields.memory_id, &id_bytes);
-    writer.delete_term(term);
+#[cfg(target_os = "linux")]
+fn delete_document(writer: &mut IndexWriter, fields: &MemoryDocumentFields, id: MemoryId) {
+    writer.delete_term(Term::from_field_bytes(fields.memory_id, &id.to_be_bytes()));
+}
 
-    if let MemoryTextOp::Upsert {
-        text,
-        speaker,
-        questions,
-        kind,
-        created_at_unix_ms,
-        session,
-        ..
-    } = op
-    {
-        let mut doc = TantivyDocument::default();
-        doc.add_bytes(fields.memory_id, &id_bytes);
-        let body = brain_index::expanded_memory_body(text, questions);
-        doc.add_text(fields.text, &body);
-        if let Some(speaker) = speaker {
-            doc.add_text(fields.speaker, speaker);
-        }
-        doc.add_u64(fields.kind, kind_to_u64(*kind));
-        doc.add_u64(fields.created_at, *created_at_unix_ms);
-        doc.add_u64(fields.session, *session);
-        writer.add_document(doc)?;
-    }
+#[cfg(target_os = "linux")]
+fn upsert_document(
+    writer: &mut IndexWriter,
+    fields: &MemoryDocumentFields,
+    document: &MemoryDocument,
+) -> Result<(), TantivyError> {
+    delete_document(writer, fields, document.id);
+    writer.add_document(fields.document(document))?;
     Ok(())
 }
 
-fn memory_id_bytes(id: MemoryId) -> [u8; 16] {
-    id.raw().to_be_bytes()
+#[cfg(target_os = "linux")]
+fn apply_unstamped(
+    writer: &mut IndexWriter,
+    fields: &MemoryDocumentFields,
+    op: MemoryTextOp,
+) -> Result<bool, TantivyError> {
+    match op {
+        MemoryTextOp::Upsert {
+            id,
+            text,
+            speaker,
+            questions,
+            space,
+            kind,
+            created_at_unix_ms,
+            session,
+        } => {
+            let document = MemoryDocument {
+                id,
+                text,
+                speaker,
+                questions,
+                space,
+                kind,
+                created_at_unix_ms,
+                session: SessionId(session),
+                record_time_ns: None,
+                event_time_ns: None,
+                entities: Vec::new(),
+            };
+            upsert_document(writer, fields, &document)?;
+            Ok(false)
+        }
+        MemoryTextOp::Project(document) => {
+            upsert_document(writer, fields, &document)?;
+            Ok(false)
+        }
+        MemoryTextOp::Forget { id, hard, .. } => {
+            delete_document(writer, fields, id);
+            Ok(hard)
+        }
+        MemoryTextOp::ApplyBatch(_) | MemoryTextOp::Scoped(_) | MemoryTextOp::CloseSpace { .. } => {
+            unreachable!("only unstamped document changes reach this writer");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_batch(
+    writer: &mut IndexWriter,
+    fields: &MemoryWriterFields,
+    coverage: &mut LexicalCoverage,
+    batch: MemoryLexicalBatch,
+) -> bool {
+    if batch.identity != fields.handle.identity() {
+        return false;
+    }
+    let (mut applied, already_applied) = match *coverage {
+        LexicalCoverage::Complete(lsn) => {
+            if batch.through <= lsn {
+                return false;
+            }
+            let next = if batch.previous <= lsn {
+                LexicalCoverage::Complete(batch.through)
+            } else {
+                LexicalCoverage::Unavailable
+            };
+            (next, lsn)
+        }
+        LexicalCoverage::Unavailable if batch.previous == 0 => {
+            (LexicalCoverage::Complete(batch.through), 0)
+        }
+        LexicalCoverage::Unavailable => (LexicalCoverage::Unavailable, 0),
+    };
+    let mut purge = false;
+    for delta in batch
+        .deltas
+        .into_iter()
+        .filter(|delta| delta.lsn > already_applied)
+    {
+        match delta.change {
+            MemoryLexicalChange::Upsert(document) => {
+                if let Err(error) = upsert_document(writer, &fields.document, &document) {
+                    fail_coverage(&mut applied, &error);
+                }
+            }
+            MemoryLexicalChange::Delete { id, hard } => {
+                delete_document(writer, &fields.document, id);
+                purge |= hard;
+            }
+        }
+    }
+    *coverage = applied;
+    purge
 }
 
 fn kind_to_u64(kind: MemoryKind) -> u64 {
@@ -677,98 +1463,98 @@ fn kind_from_u64(kind: u64) -> Result<MemoryKind, ReindexError> {
     }
 }
 
-/// Commit, retry once on failure, then escalate.
-///
-/// `PreparedCommit` is single-use; on retry we re-prepare. Adds /
-/// deletes since the failed `commit()` remain in the
-/// `IndexWriter` buffer per tantivy semantics.
-///
-/// Returns `Err(())` on the **second** failure, signalling that the caller
-/// should terminate the drain loop. Text indexing is correctness, not
-/// best-effort, so a dead indexer is shard-fatal. NOTE: a runtime supervisor
-/// that observes this task's completion outside teardown and fail-stops the
-/// shard is not yet wired (follow-up); today the dead loop is only noticed at
-/// the next shutdown join or by a rebuild's control ack failing.
-fn commit_with_retry(writer: &mut IndexWriter, commit_gen: &AtomicU64) -> Result<(), ()> {
-    match attempt_commit(writer) {
-        Ok(()) => {
-            commit_gen.fetch_add(1, Ordering::Release);
-            Ok(())
-        }
-        Err(first) => {
-            warn!(
-                target: "brain_ops::text_indexer",
-                error = %first,
-                "memory text indexer commit failed; retrying",
-            );
-            match attempt_commit(writer) {
-                Ok(()) => {
-                    commit_gen.fetch_add(1, Ordering::Release);
-                    Ok(())
-                }
-                Err(second) => {
-                    error!(
-                        target: "brain_ops::text_indexer",
-                        error = %second,
-                        "memory text indexer commit failed twice; shard fatal",
-                    );
-                    Err(())
-                }
-            }
-        }
+/// Signal reload only after a durable commit. An uncertain commit cannot certify progress.
+#[cfg(target_os = "linux")]
+fn commit_with_retry(
+    writer: &mut IndexWriter,
+    handle: &brain_index::IndexHandle,
+    coverage: LexicalCoverage,
+) -> Result<(), TantivyError> {
+    if let Err(error) = handle.commit_memory(writer, coverage) {
+        warn!(
+            target: "brain_ops::text_indexer",
+            %error,
+            "memory text indexer commit failed; retrying with coverage unavailable",
+        );
+        handle.commit_memory(writer, LexicalCoverage::Unavailable)?;
     }
-}
-
-fn attempt_commit(writer: &mut IndexWriter) -> Result<(), TantivyError> {
-    let mut prepared = writer.prepare_commit()?;
-    prepared.set_payload(&schema_payload_json());
-    prepared.commit()?;
     Ok(())
 }
 
-/// Physically evict deleted docs after a hard forget.
-///
-/// `delete_term` only tombstones the doc — its term postings and stored
-/// text stay in the on-disk segment until an incidental merge, which may
-/// never come (there is no scheduled force-merge elsewhere). Hard forget
-/// promises immediate purge, so this:
-///
-/// 1. commits the pending delete (so it's reflected in segment metadata),
-/// 2. force-merges every segment that now carries deletes — rewriting them
-///    without the deleted docs' bytes,
-/// 3. garbage-collects the superseded segment files off disk.
-///
-/// Best-effort past the commit: a merge/GC failure is logged, not fatal —
-/// the delete itself is durable (the doc is gone from queries) and a later
-/// merge still reclaims the bytes. Only a failed commit terminates the
-/// drain loop (`Err(())`), matching [`commit_with_retry`].
-/// Apply `ops` and group-commit, entirely off the shard's reactor thread.
-/// Every `IndexWriter` call blocks on tantivy's own threads, and making those
-/// calls inside the glommio executor stalls the whole shard.
 #[cfg(target_os = "linux")]
 async fn flush_off_reactor(
-    open: super::OpenWriter<MemoryFields>,
+    open: super::OpenWriter<MemoryWriterFields>,
     ops: Vec<MemoryTextOp>,
-) -> (super::OpenWriter<MemoryFields>, bool) {
+) -> (super::OpenWriter<MemoryWriterFields>, bool) {
     glommio::executor()
         .spawn_blocking(move || {
             let mut open = open;
-            for op in &ops {
-                if let Err(err) = apply_op(&mut open.writer, &open.fields, op) {
-                    warn!(
+            let ok = match flush_documents(&mut open, ops) {
+                Ok(()) => true,
+                Err(error) => {
+                    error!(
                         target: "brain_ops::text_indexer",
-                        error = %err,
-                        "memory text indexer write failed; skipping op",
+                        %error,
+                        "memory text indexer could not publish a commit",
                     );
+                    false
                 }
-            }
-            let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
+            };
             (open, ok)
         })
         .await
 }
 
-async fn purge_merged_deletes(writer: &mut IndexWriter) {
+#[cfg(target_os = "linux")]
+fn flush_documents(
+    open: &mut super::OpenWriter<MemoryWriterFields>,
+    ops: Vec<MemoryTextOp>,
+) -> Result<(), TantivyError> {
+    let identity = open.fields.handle.identity();
+    let mut coverage = LexicalCoverage::load(
+        open.writer.index(),
+        identity,
+        brain_index::LexicalScope::MemoryText,
+    )?;
+    let mut purge = false;
+    let mut admitted = false;
+    for op in ops.into_iter().filter_map(|op| op.admit(identity)) {
+        admitted = true;
+        match op {
+            MemoryTextOp::ApplyBatch(batch) => {
+                purge |= apply_batch(&mut open.writer, &open.fields, &mut coverage, batch);
+            }
+            op => {
+                coverage = LexicalCoverage::Unavailable;
+                match apply_unstamped(&mut open.writer, &open.fields.document, op) {
+                    Ok(hard) => purge |= hard,
+                    Err(error) => fail_coverage(&mut coverage, &error),
+                }
+            }
+        }
+    }
+    if admitted {
+        commit_with_retry(&mut open.writer, &open.fields.handle, coverage)?;
+    }
+    if purge {
+        purge_merged_deletes(&mut open.writer);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fail_coverage(coverage: &mut LexicalCoverage, error: &TantivyError) {
+    *coverage = LexicalCoverage::Unavailable;
+    warn!(
+        target: "brain_ops::text_indexer",
+        %error,
+        "memory text indexer write failed; coverage unavailable",
+    );
+}
+
+/// Rewrite segments carrying hard-forgotten documents after committing their deletions.
+#[cfg(target_os = "linux")]
+fn purge_merged_deletes(writer: &mut IndexWriter) {
     let with_deletes: Vec<SegmentId> = match writer.index().searchable_segment_metas() {
         Ok(metas) => metas
             .iter()
@@ -792,7 +1578,7 @@ async fn purge_merged_deletes(writer: &mut IndexWriter) {
         return;
     }
 
-    if let Err(err) = writer.merge(&with_deletes).await {
+    if let Err(err) = writer.merge(&with_deletes).wait() {
         warn!(
             target: "brain_ops::text_indexer",
             error = %err,
@@ -801,7 +1587,7 @@ async fn purge_merged_deletes(writer: &mut IndexWriter) {
         return;
     }
 
-    if let Err(err) = writer.garbage_collect_files().await {
+    if let Err(err) = writer.garbage_collect_files().wait() {
         warn!(
             target: "brain_ops::text_indexer",
             error = %err,

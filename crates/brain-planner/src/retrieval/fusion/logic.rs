@@ -105,9 +105,8 @@ pub struct RetrieverContribution {
 /// Fuse multiple ranked lists into a single ranked list.
 ///
 /// `outputs`: one `(Retriever, ranked_items)` pair per
-/// retriever. The same retriever should not appear twice —
-/// duplicates silently sum their contributions (caller bug;
-/// the planner won't construct such inputs).
+/// retriever. Multiple structured sources can contribute independently.
+/// Each item receives at most one lexical contribution.
 ///
 /// `k`: configured smoothing constant, defaulting to [`DEFAULT_K`] (30)
 /// when the caller supplies no `k`; smaller values
@@ -128,11 +127,47 @@ pub fn fuse_rrf(
     k: u32,
     weights: &PerRetrieverWeights,
 ) -> Vec<FusedItem> {
+    fuse_ranked(
+        outputs
+            .iter()
+            .map(|(source, items)| (*source, items.as_slice())),
+        k,
+        weights,
+    )
+}
+
+/// Exact recall contributes one merged passage lexical ranking and one independent
+/// ranking of reverse-index witnesses. Both structured sources use the Statement
+/// contribution family on the wire.
+pub fn fuse_recall_rrf(
+    semantic: &[RankedItem],
+    lexical: &[RankedItem],
+    statements: &[RankedItem],
+    reverse: &[RankedItem],
+    k: u32,
+) -> Vec<FusedItem> {
+    fuse_ranked(
+        [
+            (Retriever::Semantic, semantic),
+            (Retriever::Lexical, lexical),
+            (Retriever::Statement, statements),
+            (Retriever::Statement, reverse),
+        ],
+        k,
+        &PerRetrieverWeights::default(),
+    )
+}
+
+fn fuse_ranked<'a>(
+    outputs: impl IntoIterator<Item = (Retriever, &'a [RankedItem])>,
+    k: u32,
+    weights: &PerRetrieverWeights,
+) -> Vec<FusedItem> {
     let k_f = f64::from(k);
     let mut accum: HashMap<RankedItemId, FusedItem> = HashMap::new();
 
     for (retriever, items) in outputs {
-        let w = f64::from(weight_for(*retriever, weights));
+        let w = f64::from(weight_for(retriever, weights));
         for item in items {
             let rank = f64::from(item.rank);
             let contribution = w / (k_f + rank);
@@ -142,9 +177,17 @@ pub fn fuse_rrf(
                 contributing: Vec::new(),
                 rerank_score: None,
             });
+            if retriever == Retriever::Lexical
+                && entry
+                    .contributing
+                    .iter()
+                    .any(|vote| vote.retriever == retriever)
+            {
+                continue;
+            }
             entry.fused_score += contribution;
             entry.contributing.push(RetrieverContribution {
-                retriever: *retriever,
+                retriever,
                 rank: item.rank,
                 raw_score: item.score,
             });

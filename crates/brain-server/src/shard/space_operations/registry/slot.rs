@@ -538,7 +538,6 @@ pub struct PublishedRead {
     records: Arc<ResidentSpaceRecords>,
     keys: Arc<GenerationReadKeys>,
     vectors: Arc<ResidentSpaceVectors>,
-    #[cfg_attr(not(test), expect(dead_code))]
     applied_lsn: Lsn,
     epoch: u64,
     withdrawal: WithdrawGuard,
@@ -663,7 +662,6 @@ impl PublishedRead {
     }
 
     /// The last LSN this slot applied.
-    #[cfg(test)]
     pub fn applied_lsn(&self) -> Lsn {
         self.applied_lsn
     }

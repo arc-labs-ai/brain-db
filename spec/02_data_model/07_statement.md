@@ -233,6 +233,36 @@ The unified row averages ~256 bytes (fixed fields ~160, object tagged union typi
 
 **Owner scope (`namespace_id` + `space_id`).** Every statement is owned by exactly one `(namespace, space)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of the statement's `predicate` — a statement owned by `acme` may use the shared `brain:role` predicate. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written statements. The scope is the leading prefix of every statement secondary index, so a range scan for one tenant can never traverse another's rows.
 
+### Canonical entity-subject facts
+
+A `CanonicalFact` carries a resolved `EntityId` subject, the workspace's
+interned `PredicateId`, an entity or typed scalar `StatementObject`, and at
+least one distinct `EvidenceSpan`. The predicate's declaration governs object
+typing and normalization. Entity IDs and scalar variants retain their tags in
+`FactObjectKey`, so an integer, a float and a timestamp with the same numeric
+value have distinct identities. Float identity requires a finite value and
+canonicalizes signed zero. Memory and statement references remain available
+to the explicit cell API where its schema allows them.
+
+An `EvidenceSpan` identifies a source `MemoryId` and a half-open `[start, end)`
+range of `u32` byte offsets into that memory's original UTF-8 text. Construction
+requires `start < end`, `end` within the source and both offsets on character
+boundaries. Invalid or unrepresentable offsets reject the canonical write.
+An authored whole-memory citation covers the full checked text range.
+Extracted citations use checked source offsets. Duplicate `(memory, start,
+end)` citations collapse in first-seen order.
+
+Canonical assertions retain statement lifecycle, contributor confidence and
+record-time validity. The canonical row and its validated source references
+drive subject, predicate, entity-object, event-time and reverse evidence
+postings within the same lifecycle update. Corrections, withdrawal and forget
+update those references and postings as evidence changes. The
+[native list](../04_wire_protocol/08_typed_graph_frames.md#statement_list-0x0146)
+and reverse reads require canonical membership, scope and eligible live
+evidence before counting a row. Unresolved entity candidates stay in the
+resolution and receipt path. Occurrence, relationship and generated-question
+search documents carry separate identities and source references.
+
 ### Source roles in exact-space extraction
 
 A derived claim can carry source byte ranges for actor, predicate and object,
@@ -1122,3 +1152,36 @@ in a different session, compatible predicate and time, and a shared resolved
 role. A single supported target supplies the canonical occurrence identity.
 A cited revision adds a validity boundary to the prior version while the prior
 assertion remains available for as-of lookup.
+
+### Event identity, time and distinct values
+
+An event record links a stable `EventId` and optional `EpisodeId` to a
+canonical predicate, typed participants and roles, fact and contributor
+references, and distinct memory/span witnesses. Source identity includes the
+memory, span and extraction revision or candidate identity so replay preserves
+the same occurrence. An existing event or episode assignment requires a
+canonical ID or corroborated identity. Sharing a phrase, actor or date alone
+leaves occurrences distinct.
+
+`recorded_at_unix_nanos` records when the account entered the substrate.
+Optional `said_at_unix_nanos` records when the source described the event.
+Event time separately represents when the event occurred. A resolved event
+time carries an interval, precision and basis. The basis is a declared source
+timestamp or a uniquely supported source expression with a cited anchor and
+the required timezone. Absent, ambiguous or contradictory times, and
+expressions missing a required timezone or anchor, carry an explicit
+unresolved reason. Record and said times cannot substitute for unresolved
+event time. These occurrence records coexist with the authored Event
+statement kind and its point-time `event_at` field.
+
+Resolved intervals are half-open, with `start_unix_nanos < end_unix_nanos`.
+Intervals `a` and `b` overlap when `a.start < b.end` and `b.start < a.end`.
+Adjacent intervals and unresolved times are outside resolved-window matches.
+
+Explicit event queries use a tagged distinct key, either `EventId` or
+`FactObjectKey`. Value projection uses the same typed equality and stable
+ordering as canonical fact objects. Event IDs and object values occupy
+separate key variants. A projected key has authorized live source witnesses,
+deduplicated by `(memory, start, end)`. A value shared by an intersection
+must have a witness from each operand. The [wire result](../04_wire_protocol/05_frame_layouts.md#39-recall_resp-0xa1)
+reports bounded samples, with an exact count only when the scan completes.

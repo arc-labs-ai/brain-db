@@ -24,7 +24,7 @@
 //!   directory after the delete commits, so its plaintext leaves the disk
 //!   before the purge is acked.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 mod erase;
 pub mod memory;
 pub mod rebuild;
@@ -37,11 +37,23 @@ mod writers;
 pub use memory::{
     reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
 };
-pub use rebuild::{rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport};
+pub use rebuild::{
+    rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport, RebuildSnapshot,
+};
 pub use statement::{StatementTextDispatcher, StatementTextOp};
 pub use updates::{LexicalChange, LexicalUpdates};
 #[cfg(target_os = "linux")]
 use writers::{Checkout, OpenWriter, SpaceWriters};
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use brain_index::tantivy_shard::KeyedLexicalDirectory;
+use brain_index::{
+    LexicalCipher, LexicalCipherError, LexicalDirs, LexicalGenerationIdentity, LexicalOpenError,
+    LexicalScope, SpaceAddress,
+};
 
 /// Resolves a space's lexical index directories through the shard's storage
 /// layout. A space's lexical index directories sit inside that space's own
@@ -49,51 +61,139 @@ use writers::{Checkout, OpenWriter, SpaceWriters};
 /// `namespaces.catalog` holds for it; `brain_storage`'s layout is the single
 /// definition of where. Two spaces never resolve to one directory.
 #[derive(Debug, Clone)]
-pub struct ShardLexicalDirs {
-    catalog: std::sync::Arc<brain_storage::NamespaceCatalog>,
+pub struct ShardLexicalLayout {
+    catalog: Arc<brain_storage::NamespaceCatalog>,
 }
 
-impl ShardLexicalDirs {
-    /// Resolve addresses using the shard's live catalog.
+impl ShardLexicalLayout {
     #[must_use]
-    pub fn from_catalog(catalog: std::sync::Arc<brain_storage::NamespaceCatalog>) -> Self {
+    pub fn new(catalog: Arc<brain_storage::NamespaceCatalog>) -> Self {
         Self { catalog }
     }
 
-    #[must_use]
-    pub fn shard_root(&self) -> &std::path::Path {
-        self.catalog.shard_root()
-    }
-}
-
-impl brain_index::LexicalDirs for ShardLexicalDirs {
     fn dir(
         &self,
-        space: brain_index::SpaceAddress,
-        scope: brain_index::LexicalScope,
-    ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
-        let paths = self.catalog.lookup(space.namespace()).ok_or_else(|| {
-            brain_index::LexicalOpenError::Unaddressed {
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Result<PathBuf, LexicalOpenError> {
+        use brain_storage::layout::{MEMORY_TEXT_TANTIVY_DIR, STATEMENTS_TANTIVY_DIR};
+        use brain_storage::{NamespaceUuid, SpaceGenerationPaths, SpaceIdentity};
+
+        let paths = self.namespace_paths(space)?;
+        let refuse = |reason| LexicalOpenError::Unaddressed { space, reason };
+        let generation = SpaceIdentity::new(
+            NamespaceUuid::from_bytes(*identity.namespace()),
+            space.space(),
+            uuid::Uuid::from_bytes(*identity.generation()),
+        )
+        .map_err(|error| refuse(error.to_string()))?;
+        let paths = SpaceGenerationPaths::new(self.catalog.shard_root(), &paths, generation)
+            .map_err(|error| refuse(error.to_string()))?;
+        let leaf = match scope {
+            LexicalScope::MemoryText => MEMORY_TEXT_TANTIVY_DIR,
+            LexicalScope::StatementText => STATEMENTS_TANTIVY_DIR,
+        };
+        Ok(paths.derived().join(leaf))
+    }
+
+    fn namespace_paths(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<brain_storage::NamespacePaths, LexicalOpenError> {
+        self.catalog
+            .lookup(space.namespace())
+            .ok_or_else(|| LexicalOpenError::Unaddressed {
                 space,
                 reason: brain_storage::NamespaceCatalogError::UnknownNamespace(
                     space.namespace().raw(),
                 )
                 .to_string(),
-            }
-        })?;
-        let space_paths = paths.space(space.space());
-        Ok(match scope {
-            brain_index::LexicalScope::MemoryText => space_paths.memory_text_tantivy(),
-            brain_index::LexicalScope::StatementText => space_paths.statements_tantivy(),
-        })
+            })
+    }
+}
+
+/// Resolves the shard's active placement and existing generation custody.
+pub trait ShardLexicalKeys: fmt::Debug + Send + Sync {
+    fn generation(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<Option<LexicalGenerationIdentity>, LexicalOpenError>;
+
+    fn cipher(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Result<Arc<dyn LexicalCipher>, LexicalOpenError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct ShardLexicalDirs {
+    layout: ShardLexicalLayout,
+    keys: Arc<dyn ShardLexicalKeys>,
+}
+
+impl ShardLexicalDirs {
+    #[must_use]
+    pub fn new(layout: ShardLexicalLayout, keys: Arc<dyn ShardLexicalKeys>) -> Self {
+        Self { layout, keys }
+    }
+}
+
+impl LexicalDirs for ShardLexicalDirs {
+    fn dir(&self, space: SpaceAddress, scope: LexicalScope) -> Result<PathBuf, LexicalOpenError> {
+        let identity = self
+            .generation(space)?
+            .ok_or_else(|| LexicalOpenError::Unaddressed {
+                space,
+                reason: "space has no active lexical generation".into(),
+            })?;
+        self.layout.dir(space, identity, scope)
+    }
+
+    fn generation(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<Option<LexicalGenerationIdentity>, LexicalOpenError> {
+        let paths = self.layout.namespace_paths(space)?;
+        let identity = self.keys.generation(space)?;
+        if identity.is_some_and(|identity| {
+            identity.namespace() != paths.uuid().as_bytes()
+                || identity.space() != space.space().0.as_bytes()
+        }) {
+            return Err(LexicalOpenError::Unaddressed {
+                space,
+                reason: "physical lexical owner disagrees with the catalog address".into(),
+            });
+        }
+        Ok(identity)
+    }
+
+    fn admit(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Result<KeyedLexicalDirectory, LexicalOpenError> {
+        if self.generation(space)? != Some(identity) {
+            return Err(LexicalOpenError::Key {
+                space,
+                scope,
+                source: LexicalCipherError::ScopeMismatch,
+            });
+        }
+        let path = self.layout.dir(space, identity, scope)?;
+        let cipher = self.keys.cipher(space, identity, scope)?;
+        KeyedLexicalDirectory::new(path, space, identity, scope, cipher)
     }
 }
 
 /// A registry using the supplied shard address resolver.
 #[must_use]
-pub fn lexical_indexes(dirs: ShardLexicalDirs) -> std::sync::Arc<brain_index::LexicalIndexes> {
-    std::sync::Arc::new(brain_index::LexicalIndexes::new(
-        std::sync::Arc::new(dirs),
+pub fn lexical_indexes(dirs: Arc<ShardLexicalDirs>) -> Arc<brain_index::LexicalIndexes> {
+    Arc::new(brain_index::LexicalIndexes::new(
+        dirs,
         brain_index::DEFAULT_RESIDENT_SPACES,
         brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
     ))
@@ -138,51 +238,6 @@ pub enum IndexerControl {
         space: brain_index::SpaceAddress,
         ack: flume::Sender<()>,
     },
-}
-
-/// Remove one scope's index directory of a deleted space, off the reactor.
-/// The space's records are already committed as deleted; see [`erase`] for
-/// what a crash during removal leaves.
-///
-/// The caller has already closed the space's writer. The resident entry is
-/// released before and after the removal, so a handle opened in between is not
-/// left serving a directory that no longer exists. An absent directory is
-/// already erased.
-#[cfg(target_os = "linux")]
-async fn erase_space_index(
-    indexes: &std::sync::Arc<brain_index::LexicalIndexes>,
-    space: brain_index::SpaceAddress,
-    scope: brain_index::LexicalScope,
-) {
-    indexes.release(space);
-    let dir = match indexes.dirs().dir(space, scope) {
-        Ok(dir) => dir,
-        Err(error) => {
-            tracing::error!(
-                target: "brain_ops::text_indexer",
-                namespace = space.namespace().raw(),
-                space = %space.space().0,
-                ?scope,
-                %error,
-                "deleted space's lexical index could not be located; its directory remains",
-            );
-            return;
-        }
-    };
-    let removed = glommio::executor()
-        .spawn_blocking(move || erase::erase_index_dir(&dir))
-        .await;
-    indexes.release(space);
-    if let Err(error) = removed {
-        tracing::error!(
-            target: "brain_ops::text_indexer",
-            namespace = space.namespace().raw(),
-            space = %space.space().0,
-            ?scope,
-            %error,
-            "deleted space's lexical index could not be removed",
-        );
-    }
 }
 
 /// An indexer that has stopped takes no more operations.
@@ -241,41 +296,84 @@ mod tests {
         brain_core::SpaceId::from([raw; 16])
     }
 
+    fn generation(
+        catalog: &brain_storage::NamespaceCatalog,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+    ) -> (
+        LexicalGenerationIdentity,
+        brain_storage::SpaceGenerationPaths,
+    ) {
+        let paths = catalog.resolve(namespace).unwrap();
+        let generation = uuid::Uuid::from_bytes([3; 16]);
+        let identity = brain_storage::SpaceIdentity::new(paths.uuid(), space, generation).unwrap();
+        let lexical = LexicalGenerationIdentity::new(
+            *paths.uuid().as_bytes(),
+            *space.0.as_bytes(),
+            *generation.as_bytes(),
+        )
+        .unwrap();
+        let paths =
+            brain_storage::SpaceGenerationPaths::new(catalog.shard_root(), &paths, identity)
+                .unwrap();
+        (lexical, paths)
+    }
+
+    #[derive(Debug)]
+    struct Unplaced;
+
+    impl ShardLexicalKeys for Unplaced {
+        fn generation(
+            &self,
+            _: SpaceAddress,
+        ) -> Result<Option<LexicalGenerationIdentity>, LexicalOpenError> {
+            Ok(None)
+        }
+
+        fn cipher(
+            &self,
+            space: SpaceAddress,
+            _: LexicalGenerationIdentity,
+            scope: LexicalScope,
+        ) -> Result<Arc<dyn LexicalCipher>, LexicalOpenError> {
+            Err(LexicalOpenError::Key {
+                space,
+                scope,
+                source: LexicalCipherError::Unavailable,
+            })
+        }
+    }
+
     #[test]
     fn an_unaddressed_namespace_is_refused_and_caches_nothing() {
         let root = tempfile::tempdir().expect("a shard root");
         let namespace = brain_core::NamespaceId::from(1);
-        let address = brain_index::SpaceAddress::new(namespace, space(1));
+        let address = SpaceAddress::new(namespace, space(1));
         let catalog =
             brain_storage::NamespaceCatalog::reconcile(root.path(), &[(2, "other".into())])
                 .expect("seed namespace addresses");
-        let indexes = lexical_indexes(ShardLexicalDirs::from_catalog(catalog.clone()));
-        indexes
-            .get(brain_index::SpaceAddress::new(
-                brain_core::NamespaceId::from(2),
-                space(1),
-            ))
-            .expect("an addressable namespace opens");
+        let layout = ShardLexicalLayout::new(catalog.clone());
+        let indexes = lexical_indexes(Arc::new(ShardLexicalDirs::new(
+            layout.clone(),
+            Arc::new(Unplaced),
+        )));
         let refused = indexes.get(address);
-        assert!(
-            matches!(
-                refused,
-                Err(brain_index::LexicalOpenError::Unaddressed { .. })
-            ),
-            "an unaddressable namespace must be refused, got {refused:?}",
-        );
+        assert!(matches!(refused, Err(LexicalOpenError::Unaddressed { .. })));
         assert!(!indexes.is_resident(address));
-        let expected = catalog
-            .resolve(namespace)
-            .unwrap()
-            .space(space(1))
-            .memory_text_tantivy();
+        let identity =
+            LexicalGenerationIdentity::new([1; 16], *address.space().0.as_bytes(), [3; 16])
+                .unwrap();
+        assert!(matches!(
+            layout.dir(address, identity, LexicalScope::MemoryText),
+            Err(LexicalOpenError::Unaddressed { .. })
+        ));
+        assert!(indexes.get_existing(address).unwrap().is_none());
+        assert!(!indexes.is_resident(address));
+        let (_, paths) = generation(&catalog, namespace, address.space());
+        let expected = paths
+            .derived()
+            .join(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR);
         assert!(!expected.exists());
-        indexes
-            .get(address)
-            .expect("open after address publication");
-        assert!(indexes.is_resident(address));
-        assert!(expected.is_dir());
     }
 
     #[test]
@@ -284,21 +382,21 @@ mod tests {
         let namespace = brain_core::NamespaceId::from(1);
         let catalog =
             brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
-        let expected = catalog
-            .resolve(namespace)
-            .unwrap()
-            .space(space(1))
-            .memory_text_tantivy();
-        let dirs = ShardLexicalDirs::from_catalog(catalog);
+        let (identity, paths) = generation(&catalog, namespace, space(1));
+        let expected = paths
+            .derived()
+            .join(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR);
+        let layout = ShardLexicalLayout::new(catalog);
         std::fs::remove_file(brain_storage::ShardPaths::at(root.path()).namespace_catalog())
             .unwrap();
         assert_eq!(
-            brain_index::LexicalDirs::dir(
-                &dirs,
-                brain_index::SpaceAddress::new(namespace, space(1)),
-                brain_index::LexicalScope::MemoryText,
-            )
-            .unwrap(),
+            layout
+                .dir(
+                    SpaceAddress::new(namespace, space(1)),
+                    identity,
+                    LexicalScope::MemoryText
+                )
+                .unwrap(),
             expected,
         );
     }
@@ -313,14 +411,12 @@ mod tests {
         let catalog =
             brain_storage::NamespaceCatalog::reconcile(root.path(), &[(1, "acme".into())]).unwrap();
         let namespace_root = catalog.resolve(namespace).unwrap().root().to_path_buf();
-        let dirs = ShardLexicalDirs::from_catalog(catalog);
+        let layout = ShardLexicalLayout::new(catalog.clone());
         let resolve = |raw, scope| {
-            brain_index::LexicalDirs::dir(
-                &dirs,
-                brain_index::SpaceAddress::new(namespace, space(raw)),
-                scope,
-            )
-            .unwrap()
+            let (identity, _) = generation(&catalog, namespace, space(raw));
+            layout
+                .dir(SpaceAddress::new(namespace, space(raw)), identity, scope)
+                .unwrap()
         };
         for scope in [
             brain_index::LexicalScope::MemoryText,

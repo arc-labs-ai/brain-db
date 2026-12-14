@@ -52,12 +52,15 @@ mod space_claim;
 mod space_derivation;
 mod space_occurrence;
 pub use space_occurrence::{
+    event_postings, event_time_postings, forget_event_fact, forget_event_source,
     has_occurrence_index, occurrence_distinct, occurrence_holder_dimensions,
     occurrence_named_entity, occurrence_peers, occurrence_postings, occurrence_seeds,
-    occurrence_validity, OccurrenceAssertion, OccurrenceCandidate, OccurrenceCitation,
-    OccurrenceKind, OccurrenceLinkKind, OccurrenceModality, OccurrenceNumber, OccurrencePage,
-    OccurrencePeer, OccurrencePeers, OccurrencePolarity, OccurrencePosting, OccurrenceProjection,
-    OccurrenceRole, OccurrenceSeed, OccurrenceTime, OccurrenceValidity, PlanStatus, TemporalKind,
+    occurrence_validity, publish_event, EventLookup, EventPosting, EventPostingCursor,
+    EventPostingPage, EventPostingStart, EventProjection, EventTimeSource, EventWitness,
+    OccurrenceAssertion, OccurrenceCandidate, OccurrenceCitation, OccurrenceKind,
+    OccurrenceLinkKind, OccurrenceModality, OccurrenceNumber, OccurrencePage, OccurrencePeer,
+    OccurrencePeers, OccurrencePolarity, OccurrencePosting, OccurrenceProjection, OccurrenceRole,
+    OccurrenceSeed, OccurrenceTime, OccurrenceValidity, PlanStatus, TemporalKind,
     MAX_OCCURRENCE_LOOKUP, MAX_OCCURRENCE_RECORDS, MAX_OCCURRENCE_ROLES,
 };
 pub mod space_edit;
@@ -174,7 +177,8 @@ pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimRepor
 pub use generation_keys::{
     GenerationCredentialKey, GenerationCredentialRoute, GenerationKeyDestruction,
     GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
-    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys, GenerationSubjectDestruction,
+    GenerationLexicalKey, GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys,
+    GenerationSubjectDestruction,
 };
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
@@ -272,8 +276,14 @@ pub use space_derivation::{
     MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
-    extraction_entity_verdicts, read_space_search_documents, retraction_matches, CandidateRefusal,
-    ClaimRoles, SourceSpan, TimePrecision, MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE,
+    bounded_source_documents, erase_derived_search_documents, erase_extraction_receipts,
+    extraction_entity_verdicts, read_derived_search_document, read_extraction_receipt,
+    read_source_extraction_receipt, read_space_search_documents, retraction_matches,
+    CandidateRefusal, ClaimRoles, DerivationCandidateKey, DerivedDocumentKind, DerivedDocumentPath,
+    DerivedEvent, DerivedSearchDocument, ExtractionAttempt, ExtractionAttemptStatus,
+    ExtractionCandidateDisposition, ExtractionCandidateProposal, ExtractionDropReason,
+    ExtractionDropStage, ExtractionOverflow, ExtractionReceipt, ExtractionTarget, SourceSpan,
+    TimePrecision, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS, OCCURRENCE_DOCUMENT_PREDICATE,
     QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_encode_receipt::{
@@ -329,9 +339,10 @@ pub use space_retirement::{
 };
 pub use space_session_index::{select_session_forget, session_memories_first_n};
 pub use space_settlement::{
-    apply_transition, initialize_settlement, read_events, read_status, EventPage, Failure,
-    FailureCause, JournalItem, MissedEvents, Obligation, ProgressChange, SettlementError,
-    SpaceSettlement, Stage, StageCounts, Transition, WriteEvent, WriteKey,
+    apply_transition, initialize_settlement, read_events, read_status, read_write_settlement,
+    EventPage, Failure, FailureCause, JournalItem, MissedEvents, Obligation, ProgressChange,
+    SettlementError, SpaceSettlement, Stage, StageCounts, Transition, WriteEvent, WriteKey,
+    WriteSettlement,
 };
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,

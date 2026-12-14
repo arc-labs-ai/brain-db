@@ -14,16 +14,18 @@ use brain_core::{
 use brain_index::{build_analyzer, IndexStatus, LexicalScope, BRAIN_TOKENIZER_NAME};
 use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
-use brain_metadata::statement::{statement_create, statement_tombstone};
+use brain_metadata::statement::statement_tombstone;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
-use tantivy::Index;
+use tantivy::{Directory, Index};
 use tempfile::TempDir;
 
-use super::{rebuild_memory_text, rebuild_statements};
+use super::{RebuildError, RebuildReport, RebuildSnapshot};
+use brain_metadata::GenerationReadKeys;
+use std::sync::Arc;
 
 const PERSON_TYPE: &str = "brain:Person";
 
@@ -46,11 +48,90 @@ fn other() -> brain_index::SpaceAddress {
     brain_index::SpaceAddress::new(NS, SpaceId::from(OTHER_SPACE))
 }
 
-fn lexical_dirs(dir: &TempDir) -> crate::index::text_indexer::ShardLexicalDirs {
+struct RebuildFixture {
+    dirs: Arc<crate::index::text_indexer::ShardLexicalDirs>,
+    keys: [Arc<GenerationReadKeys>; 2],
+}
+
+impl std::ops::Deref for RebuildFixture {
+    type Target = crate::index::text_indexer::ShardLexicalDirs;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dirs
+    }
+}
+
+fn lexical_dirs(dir: &TempDir) -> RebuildFixture {
     let catalog =
         brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
             .expect("reconcile fresh shard catalog");
-    crate::index::text_indexer::ShardLexicalDirs::from_catalog(catalog)
+    let keys = [home(), other()]
+        .map(|address| crate::test_support::lexical_generation_for_tests(&catalog, address));
+    let dirs = crate::test_support::lexical_dirs_for_tests(
+        catalog,
+        keys.iter().map(|keys| (NS, keys.clone())),
+    );
+    RebuildFixture { dirs, keys }
+}
+
+impl RebuildFixture {
+    fn keys(&self, space: SpaceId) -> &Arc<GenerationReadKeys> {
+        self.keys
+            .iter()
+            .find(|keys| keys.identity().space() == space)
+            .expect("fixture scope")
+    }
+
+    fn snapshot<T>(
+        &self,
+        address: brain_index::SpaceAddress,
+        metadata: &MetadataDb,
+        run: impl FnOnce(&RebuildSnapshot<'_>) -> Result<T, RebuildError>,
+    ) -> Result<T, RebuildError> {
+        let keys = self.keys(address.space());
+        let identity = keys.identity();
+        let txn = metadata.write_txn().unwrap();
+        let stamp = [
+            identity.namespace().as_bytes().as_slice(),
+            identity.space().0.as_bytes().as_slice(),
+            identity.generation().as_bytes().as_slice(),
+            keys.binding().as_bytes().as_slice(),
+        ]
+        .concat();
+        txn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", stamp.as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = metadata.read_txn().unwrap();
+        let snapshot = RebuildSnapshot::new(
+            identity,
+            brain_metadata::RowScope::new(address.namespace(), address.space()),
+            &txn,
+            keys,
+        )?;
+        run(&snapshot)
+    }
+}
+
+fn rebuild_memory_text(
+    dirs: &RebuildFixture,
+    address: brain_index::SpaceAddress,
+    metadata: &MetadataDb,
+) -> Result<RebuildReport, RebuildError> {
+    dirs.snapshot(address, metadata, |snapshot| {
+        super::rebuild_memory_text(&**dirs, snapshot)
+    })
+}
+
+fn rebuild_statements(
+    dirs: &RebuildFixture,
+    address: brain_index::SpaceAddress,
+    metadata: &MetadataDb,
+) -> Result<RebuildReport, RebuildError> {
+    dirs.snapshot(address, metadata, |snapshot| {
+        super::rebuild_statements(&**dirs, snapshot)
+    })
 }
 
 fn path_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
@@ -97,7 +178,7 @@ fn put_entity(metadata: &mut MetadataDb, name: &str, type_id: EntityTypeId) -> E
     let wtxn = metadata.write_txn().expect("wtxn");
     brain_metadata::entity::ops::entity_put_named(
         &wtxn,
-        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        metadata.entity_keys().unwrap(),
         __ts(),
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
@@ -112,12 +193,19 @@ fn put_entity(metadata: &mut MetadataDb, name: &str, type_id: EntityTypeId) -> E
 
 /// Seed an active memory row in `MEMORIES_TABLE` + its text in
 /// `TEXTS_TABLE`, mirroring what the apply layer writes at ENCODE.
-fn put_memory(metadata: &mut MetadataDb, slot: u64, text: &str, kind: MemoryKind) -> MemoryId {
-    put_memory_in(metadata, SPACE, slot, text, kind)
+fn put_memory(
+    metadata: &mut MetadataDb,
+    dirs: &RebuildFixture,
+    slot: u64,
+    text: &str,
+    kind: MemoryKind,
+) -> MemoryId {
+    put_memory_in(metadata, dirs, SPACE, slot, text, kind)
 }
 
 fn put_memory_in(
     metadata: &mut MetadataDb,
+    dirs: &RebuildFixture,
     space: [u8; 16],
     slot: u64,
     text: &str,
@@ -146,7 +234,7 @@ fn put_memory_in(
         drop(m);
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
-            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+            Some(dirs.keys(SpaceId::from(space)).as_ref()),
             id,
             text.as_bytes(),
         )
@@ -176,6 +264,36 @@ fn create_statement(
     confidence: f32,
 ) -> StatementId {
     let id = StatementId::new();
+    let source = MemoryId::pack(NS.raw(), 500, 1);
+    let mut memory = MemoryMetadata::new_active(
+        source,
+        NS,
+        home().space(),
+        SessionId::DEFAULT,
+        500,
+        1,
+        None,
+        brain_core::TrustTier::Observed,
+        MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        8,
+        1,
+    );
+    let txn = metadata.write_txn().unwrap();
+    memory.text_size = 8;
+    txn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(source.to_be_bytes(), &memory)
+        .unwrap();
+    brain_metadata::tables::memory_payload::put_text_self_scoped(
+        &txn,
+        Some(metadata.entity_keys().unwrap()),
+        source,
+        b"evidence",
+    )
+    .unwrap();
+    txn.commit().unwrap();
     let stmt = Statement::new_root(
         id,
         kind,
@@ -186,14 +304,28 @@ fn create_statement(
         brain_core::TrustTier::Asserted,
         brain_core::WriterChannel::first_party(1),
         confidence,
-        EvidenceRef::default(),
+        EvidenceRef::inline_from_slice(&[brain_core::nodes::statement::EvidenceEntry::from_parts(
+            source,
+            brain_core::SourceGroup::from_group_id(1),
+            confidence,
+            1,
+            ExtractorId::default(),
+        )]),
         ExtractorId::from(0),
         0,
         1,
     );
     let wtxn = metadata.statement_write_txn().expect("wtxn");
-    let created =
-        statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, 0).expect("create");
+    let created = wtxn
+        .create_authored_fact(
+            __ts(),
+            brain_core::SessionId::DEFAULT,
+            &stmt,
+            metadata.entity_keys().unwrap(),
+            0,
+        )
+        .expect("create")
+        .stored_id(id);
     wtxn.commit().expect("commit");
     created
 }
@@ -227,7 +359,7 @@ fn rebuild_memory_text_empty_db_yields_empty_index() {
     assert_eq!(report.scope, LexicalScope::MemoryText);
     assert_eq!(report.rows_processed, 0);
 
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open after rebuild");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open after rebuild");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert!(
         matches!(
@@ -243,32 +375,36 @@ fn rebuild_memory_text_empty_db_yields_empty_index() {
 #[test]
 fn rebuild_memory_text_round_trip() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
 
     put_memory(
         &mut metadata,
+        &dirs,
         1,
         "Sarah leads the payments platform team at Aurora",
         MemoryKind::Semantic,
     );
     put_memory(
         &mut metadata,
+        &dirs,
         2,
         "Cello practice happens every morning before work",
         MemoryKind::Episodic,
     );
 
-    let dirs = lexical_dirs(&dir);
     let report = rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.scope, LexicalScope::MemoryText);
     assert_eq!(report.rows_processed, 2, "both active memories indexed");
 
     // Re-open the rebuilt index and confirm each is lexically findable.
-    let index = Index::open_in_dir(
-        brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
-            .expect("a lexical directory"),
-    )
-    .expect("open index");
+    let index = brain_index::SpaceLexical::open(&*dirs, home())
+        .expect("open index")
+        .lexical
+        .memory_text
+        .index
+        .clone();
     index
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
@@ -280,15 +416,19 @@ fn rebuild_memory_text_round_trip() {
 #[test]
 fn rebuild_memory_text_indexes_the_memory_text_alone() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
     let with_bundle = put_memory(
         &mut metadata,
+        &dirs,
         3,
         "ordinary memory prose",
         MemoryKind::Semantic,
     );
     let _without_bundle = put_memory(
         &mut metadata,
+        &dirs,
         4,
         "distinctive original wording",
         MemoryKind::Episodic,
@@ -313,13 +453,13 @@ fn rebuild_memory_text_indexes_the_memory_text_alone() {
     .expect("insert artifact");
     wtxn.commit().expect("commit");
 
-    let dirs = lexical_dirs(&dir);
     rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
-    let index = Index::open_in_dir(
-        brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
-            .expect("a lexical directory"),
-    )
-    .expect("open index");
+    let index = brain_index::SpaceLexical::open(&*dirs, home())
+        .expect("open index")
+        .lexical
+        .memory_text
+        .index
+        .clone();
     index
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
@@ -336,28 +476,39 @@ fn rebuild_memory_text_indexes_the_memory_text_alone() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rebuild_statements_indexes_a_memory_anchored_event() {
+fn rebuild_statements_indexes_an_event_fact_with_a_source_citation() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
     let memory = put_memory(
         &mut metadata,
+        &dirs,
         1,
         "The meeting was on March 1.",
         MemoryKind::Episodic,
     );
     let predicate = intern_predicate(&mut metadata, "brain", "occurred_at");
     let at = 1_709_251_200_000_000_000_u64;
+    let entity_type = ensure_person_type(&mut metadata);
+    let actor = put_entity(&mut metadata, "Speaker", entity_type);
     let mut event = Statement::new_root(
         StatementId::new(),
         StatementKind::Event,
-        SubjectRef::Memory(memory),
+        SubjectRef::Entity(actor),
         predicate,
         StatementObject::Value(StatementValue::Text(at.to_string())),
         brain_core::Polarity::Affirmed,
         brain_core::TrustTier::Observed,
         brain_core::WriterChannel::first_party(1),
         0.9,
-        EvidenceRef::default(),
+        EvidenceRef::inline_from_slice(&[brain_core::nodes::statement::EvidenceEntry::from_parts(
+            memory,
+            brain_core::SourceGroup::from_group_id(1),
+            0.9,
+            at,
+            ExtractorId::default(),
+        )]),
         ExtractorId::from(0),
         at,
         1,
@@ -366,13 +517,19 @@ fn rebuild_statements_indexes_a_memory_anchored_event() {
     let wtxn = metadata
         .statement_write_txn()
         .expect("statement transaction");
-    statement_create(&wtxn, __ts(), SessionId::DEFAULT, &event, at).expect("create event");
+    wtxn.create_authored_fact(
+        __ts(),
+        SessionId::DEFAULT,
+        &event,
+        metadata.entity_keys().unwrap(),
+        at,
+    )
+    .expect("create event");
     wtxn.commit().expect("commit event");
 
-    let dirs = lexical_dirs(&dir);
     let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild statements");
     assert_eq!(report.rows_processed, 1);
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open rebuilt index");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open rebuilt index");
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
     assert_eq!(
         count_text_hits(
@@ -387,7 +544,9 @@ fn rebuild_statements_indexes_a_memory_anchored_event() {
 #[test]
 fn rebuild_statements_full_round_trip() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
 
     let type_id = ensure_person_type(&mut metadata);
     let alice = put_entity(&mut metadata, "Alice Wong", type_id);
@@ -403,13 +562,12 @@ fn rebuild_statements_full_round_trip() {
         0.85,
     );
 
-    let dirs = lexical_dirs(&dir);
     let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.scope, LexicalScope::StatementText);
     assert_eq!(report.rows_processed, 1);
 
     // Read the rebuilt space indexes back through the lexical resolver.
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open");
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "subject_name", "alice"), 1);
@@ -423,7 +581,9 @@ fn rebuild_statements_full_round_trip() {
 #[test]
 fn rebuild_statements_skips_tombstoned() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
 
     let type_id = ensure_person_type(&mut metadata);
     let bob = put_entity(&mut metadata, "Bob", type_id);
@@ -466,11 +626,10 @@ fn rebuild_statements_skips_tombstoned() {
     }
     let _ = live;
 
-    let dirs = lexical_dirs(&dir);
     let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open");
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "object_text", "english"), 1);
     assert_eq!(count_text_hits(index, "object_text", "skateboard"), 0);
@@ -479,7 +638,9 @@ fn rebuild_statements_skips_tombstoned() {
 #[test]
 fn rebuild_statements_preserves_record_time_history() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
     let type_id = ensure_person_type(&mut metadata);
     let bob = put_entity(&mut metadata, "Bob", type_id);
     let predicate = intern_predicate(&mut metadata, "brain", "speaks");
@@ -500,10 +661,9 @@ fn rebuild_statements_preserves_record_time_history() {
         0.6,
     );
 
-    let dirs = lexical_dirs(&dir);
     rebuild_statements(&dirs, home(), &metadata).expect("initial rebuild");
     {
-        let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open initial index");
+        let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open initial index");
         assert_eq!(
             count_text_hits(&startup.lexical.statements.index, "object_text", "spanish"),
             1
@@ -525,7 +685,7 @@ fn rebuild_statements_preserves_record_time_history() {
     wtxn.commit().expect("commit");
 
     rebuild_statements(&dirs, home(), &metadata).expect("rebuild after invalidation and removal");
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open rebuilt index");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open rebuilt index");
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "object_text", "english"), 1);
     assert_eq!(count_text_hits(index, "object_text", "spanish"), 0);
@@ -552,7 +712,7 @@ fn atomic_swap_leaves_no_stale_dirs() {
 
     let dirs = lexical_dirs(&dir);
     rebuild_memory_text(&dirs, home(), &metadata).expect("rebuild");
-    let live = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
+    let live = brain_index::LexicalDirs::dir(&*dirs, home(), LexicalScope::MemoryText)
         .expect("a lexical directory");
     assert!(live.is_dir());
     assert!(!path_with_suffix(&live, ".backup").exists());
@@ -567,21 +727,31 @@ fn rebuild_after_corrupt_live_replaces_it() {
     // First-time rebuild creates a valid live dir.
     let dirs = lexical_dirs(&dir);
     rebuild_memory_text(&dirs, home(), &metadata).expect("first");
-    let meta_path = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
+    let meta_path = brain_index::LexicalDirs::dir(&*dirs, home(), LexicalScope::MemoryText)
         .expect("a lexical directory")
         .join("meta.json");
     assert!(meta_path.exists());
 
-    // Corrupt the meta.json.
-    fs::write(&meta_path, b"not-json").expect("corrupt");
+    let committed = fs::read(&meta_path).expect("sealed metadata");
+    fs::write(&meta_path, b"not-json").expect("unsealed corruption");
+    assert!(rebuild_memory_text(&dirs, home(), &metadata).is_err());
+    assert_eq!(fs::read(&meta_path).unwrap(), b"not-json");
 
-    // Pre-check: space lexical open would now report
-    // NeedsRebuild — but we can rebuild directly without going
-    // through space lexical open.
+    fs::write(&meta_path, committed).expect("restore sealed metadata");
+    let identity = brain_index::LexicalDirs::generation(&*dirs, home())
+        .unwrap()
+        .unwrap();
+    let admission =
+        brain_index::LexicalDirs::admit(&*dirs, home(), identity, LexicalScope::MemoryText)
+            .unwrap();
+    let directory = brain_index::tantivy_shard::EncryptedDirectory::open(admission).unwrap();
+    directory
+        .atomic_write(Path::new("meta.json"), b"not-json")
+        .expect("seal invalid Tantivy metadata under the current owner");
     rebuild_memory_text(&dirs, home(), &metadata).expect("second");
 
     // Re-open via space lexical open; status must be Ready.
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
 }
 
@@ -594,7 +764,7 @@ fn rebuild_creates_payload_for_reopen() {
     rebuild_statements(&dirs, home(), &metadata).expect("rebuild stmts");
 
     // The whole point: space lexical open sees Ready after a rebuild.
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
 }
@@ -613,9 +783,12 @@ fn __ts() -> brain_metadata::RowScope {
 #[test]
 fn rebuild_recreates_a_space_index_from_that_space_rows_only() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
     put_memory_in(
         &mut metadata,
+        &dirs,
         SPACE,
         1,
         "the harbour lighthouse keeper",
@@ -623,14 +796,14 @@ fn rebuild_recreates_a_space_index_from_that_space_rows_only() {
     );
     put_memory_in(
         &mut metadata,
+        &dirs,
         OTHER_SPACE,
         2,
         "the mountain observatory keeper",
         MemoryKind::Semantic,
     );
 
-    let dirs = lexical_dirs(&dir);
-    let live = brain_index::LexicalDirs::dir(&dirs, home(), LexicalScope::MemoryText)
+    let live = brain_index::LexicalDirs::dir(&*dirs, home(), LexicalScope::MemoryText)
         .expect("a lexical directory");
     rebuild_memory_text(&dirs, home(), &metadata).expect("first rebuild");
     fs::remove_dir_all(&live).expect("drop the space's index");
@@ -640,7 +813,7 @@ fn rebuild_recreates_a_space_index_from_that_space_rows_only() {
     assert_eq!(report.rows_processed, 1, "only the space's own memory");
     assert!(live.join("meta.json").is_file(), "the index is recreated");
 
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     let index = &startup.lexical.memory_text.index;
     assert_eq!(count_text_hits(index, "text", "lighthouse"), 1);
@@ -649,7 +822,7 @@ fn rebuild_recreates_a_space_index_from_that_space_rows_only() {
 
     let other_report = rebuild_memory_text(&dirs, other(), &metadata).expect("rebuild other");
     assert_eq!(other_report.rows_processed, 1);
-    let other_dir = brain_index::LexicalDirs::dir(&dirs, other(), LexicalScope::MemoryText)
+    let other_dir = brain_index::LexicalDirs::dir(&*dirs, other(), LexicalScope::MemoryText)
         .expect("a lexical directory");
     assert_ne!(other_dir, live);
 }
@@ -658,7 +831,9 @@ fn rebuild_recreates_a_space_index_from_that_space_rows_only() {
 #[test]
 fn rebuild_statements_reads_only_the_space_rows() {
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
     let type_id = ensure_person_type(&mut metadata);
     let dana = put_entity(&mut metadata, "Dana", type_id);
     let predicate = intern_predicate(&mut metadata, "brain", "speaks");
@@ -671,12 +846,12 @@ fn rebuild_statements_reads_only_the_space_rows() {
         0.9,
     );
 
-    let report = rebuild_statements(&lexical_dirs(&dir), other(), &metadata).expect("rebuild");
+    let report = rebuild_statements(&dirs, other(), &metadata).expect("rebuild");
     assert_eq!(
         report.rows_processed, 0,
         "the statement belongs to another space"
     );
-    let report = rebuild_statements(&lexical_dirs(&dir), home(), &metadata).expect("rebuild");
+    let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 }
 
@@ -721,7 +896,9 @@ fn rebuild_confidence_one_lands_in_bucket_ten_matching_live() {
     );
 
     let dir = TempDir::new().expect("tempdir");
-    let mut metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let mut metadata =
+        fresh_metadata(dir.path()).with_entity_keys(dirs.keys(home().space()).clone());
 
     let type_id = ensure_person_type(&mut metadata);
     let carol = put_entity(&mut metadata, "Carol", type_id);
@@ -735,11 +912,10 @@ fn rebuild_confidence_one_lands_in_bucket_ten_matching_live() {
         1.0,
     );
 
-    let dirs = lexical_dirs(&dir);
     let report = rebuild_statements(&dirs, home(), &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 
-    let startup = brain_index::SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = brain_index::SpaceLexical::open(&*dirs, home()).expect("open");
     let index = &startup.lexical.statements.index;
     assert_eq!(
         count_bucket_hits(index, 10),

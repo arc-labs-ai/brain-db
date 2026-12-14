@@ -26,9 +26,10 @@ pub mod evidence;
 pub mod list;
 mod live;
 pub use live::{has_no_withdrawal, withdrawn_by_operation, StatementEligibility};
+#[cfg(test)]
+mod canonical_citation_tests;
 pub mod resolve;
 mod row_write;
-mod subject_postings;
 pub mod supersede;
 pub mod tombstone;
 pub mod vector_frames;
@@ -59,10 +60,6 @@ pub use resolve::{
     cell_resettle, cell_resettle_revert, contest_audit_id, contest_claims, contest_list_open,
     contest_names, contest_record, contest_resolve, contest_restore, contest_resubject,
     currency_from_byte, currency_to_byte, CellEnding, ContestMoved,
-};
-pub use subject_postings::{
-    SubjectPosting, SubjectPostingKey, SubjectPostings, SubjectPostingsMaintainer,
-    SUBJECT_POSTINGS_TABLE,
 };
 pub use supersede::{
     statement_supersede, JudgeError, JudgeFuture, JudgeVerdict, StatementJudge,

@@ -175,7 +175,9 @@ impl Fixture {
         bounds: RegistryBounds,
         hooks: Arc<dyn GenerationHooks<HeldWrite>>,
     ) -> Arc<SpaceRegistry<HeldWrite>> {
-        Arc::new(SpaceRegistry::new(self.source(), self.custody(), bounds, hooks).unwrap())
+        Arc::new(
+            SpaceRegistry::new(self.source(), Arc::new(self.custody()), bounds, hooks).unwrap(),
+        )
     }
 }
 
@@ -654,9 +656,13 @@ fn registry_sample_includes_retired_replay_skips() {
             SlotSource::new(stores, RedbCommittedWatermark::new()).with_reconciled_wal(proof);
         let bounds = bounds(GIB, 16);
         let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
-        let registry =
-            SpaceRegistry::<HeldWrite>::new(source, CustodyCache::new(Some(keys)), bounds, hooks)
-                .unwrap();
+        let registry = SpaceRegistry::<HeldWrite>::new(
+            source,
+            Arc::new(CustodyCache::new(Some(keys))),
+            bounds,
+            hooks,
+        )
+        .unwrap();
         assert_eq!(registry.sample().replay_retired_skipped(), 1);
     });
 }

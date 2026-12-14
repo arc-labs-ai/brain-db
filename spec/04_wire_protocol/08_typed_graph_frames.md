@@ -728,6 +728,15 @@ Pagination is keyset (seek), keyed on the **immutable `version` number** of the 
 
 ### STATEMENT_LIST (0x0146)
 
+Lists [canonical entity-subject facts](../02_data_model/07_statement.md#canonical-entity-subject-facts)
+in the effective `(namespace, space)`. Each row has a resolved entity
+subject, a canonical predicate and typed object, and at least one live scoped
+citation. Pending subjects and occurrence, relationship and generated-question
+search documents occupy no list positions. Use opt-in
+[`MEMORY_INSPECT`](05_frame_layouts.md#28-memory_inspect_req-0x28) on the source memory
+for cited occurrence and relationship documents and their mention provenance.
+The list uses the existing `StatementView.evidence` memory reference projection.
+
 #### Request — `StatementListRequest`
 
 ```rust
@@ -752,24 +761,42 @@ Filter semantics:
 - `time_range_*`: for Events, matches `event_at`; for Fact / Preference, matches `valid_*` overlap with the range.
 - `only_current`: short-circuits to `superseded_by_is_null = true` predicate; equivalent to "current state" queries from [`../02_data_model/07_statement.md`](../02_data_model/07_statement.md).
 
-#### Response — streaming `StatementView`
+The server applies canonical membership and the requested filters before
+filling a page, counting rows or advancing the cursor. Skipped rows consume
+no result slots. The cursor marks the last returned canonical row when
+another matching row exists, and is bound to the effective scope and filter
+set. Existing ordering, state, time and access checks apply.
 
-Same shape as `STATEMENT_HISTORY` — one `StatementView` per match, tail frame carries `next_cursor` + `total_returned`.
+#### Response — `StatementListResponseFrame`
+
+The final frame carries `items: Vec<StatementView>`, `next_cursor: Vec<u8>`,
+`cumulative_count: u32` and `is_final: true` with EOS. `cumulative_count`
+counts projected rows in this response. A page with no matches succeeds with
+empty `items`, an empty `next_cursor` and `cumulative_count: 0`. An empty
+cursor marks the end of the list.
 
 #### Errors
 
-- `INVALID_ARGUMENT` — `limit` > 1000, malformed cursor, invalid kind byte.
+- `INVALID_ARGUMENT` — `limit` outside `1..=1000`, malformed or mismatched cursor, malformed predicate or invalid kind byte.
 - `ENTITY_NOT_FOUND` — `subject != [0;16]` but no such entity (server short-circuits).
+- `PREDICATE_NOT_IN_SCHEMA` — the requested predicate is unknown under an active schema. In schemaless scope an unknown predicate gives an empty page.
+
+Scope and access failures use the existing native
+[error envelope](07_error_handling.md).
 
 ### Pending subjects on the wire
 
-A statement with `subject_pending_audit_id != [0;16]` indicates the subject is unresolved (an ambiguity audit is pending). Clients should treat such statements as **queryable but excluded from graph joins on subject** until the binding is decided. Deciding it is the merge-review trio: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`), `ADMIN_APPROVE_MERGE` (`0x0171`) and `ADMIN_REJECT_MERGE` (`0x0172`), dispatched and `ADMIN`-gated — body schemas in [`./09_typed_graph_admin.md`](./09_typed_graph_admin.md) §"Admin frames". There is no `ADMIN_RESOLVE_AMBIGUITY` opcode; these three are what the earlier single verb became, and a reader who remembers the handlers as unreachable should stop treating that surface as unbuilt. A pending subject also resolves without an operator: the ambiguity-resolver worker re-scores the queue on its own cadence.
-
-`STATEMENT_LIST` does not filter pending subjects by default; clients that want only resolved subjects filter client-side on `flags & 1 == 0`.
+A statement view with `subject_pending_audit_id != [0;16]` indicates an
+unresolved subject. Pending rows are ineligible for subject joins and
+`STATEMENT_LIST`. The ambiguity-resolver worker re-scores pending bindings.
+Operators can review them through `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`),
+`ADMIN_APPROVE_MERGE` (`0x0171`) and `ADMIN_REJECT_MERGE` (`0x0172`). See
+the [ADMIN-gated schemas](09_typed_graph_admin.md#admin-frames).
 
 ### Cross-shard / sharding (statements)
 
-Statements are sharded by `subject` EntityId. `STATEMENT_LIST` with a `subject` filter routes to the subject's shard. Without a subject filter the query fans out to all shards and merges client-side (or via the planner).
+`STATEMENT_LIST` enumerates the admitted exact space on its owning shard.
+The optional `subject` filter narrows the scan within that space.
 
 ## Relation frames
 

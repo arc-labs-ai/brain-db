@@ -11,6 +11,7 @@ use redb::{ReadTransaction, ReadableTable};
 use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::statement::{
     cell_index_bounds, statement_from_metadata, OpenStatementRows, StatementMetadata,
     STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
@@ -622,6 +623,7 @@ pub fn statement_list_in_session(
     let want = session.raw();
     let by_session = rtxn.open_table(STATEMENTS_BY_SESSION_TABLE)?;
     let s_table = rtxn.open_statement_rows()?;
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
     let lo = (ns, ag, want, [0u8; 16]);
     let hi = (ns, ag, want, [0xffu8; 16]);
     let mut out = Vec::new();
@@ -631,13 +633,8 @@ pub fn statement_list_in_session(
         let Some(m) = s_table.get(&id)?.map(|g| g.value()) else {
             continue;
         };
-        if m.session_id != want || !statement_row_admits(&m, ns, ag, filter, extra) {
+        if m.session_id != want || !statement_row_admits(&m, scope, filter, extra, &memories)? {
             continue;
-        }
-        if let Some(subject) = filter.subject {
-            if m.subject_entity_bytes != subject.to_bytes() {
-                continue;
-            }
         }
         out.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
         if out.len() >= cap {
@@ -715,50 +712,76 @@ fn statement_time_admits(m: &StatementMetadata, lo: u64, hi: u64) -> bool {
     }
 }
 
-/// Decide whether a fully-loaded metadata row is visible on the wire for
-/// the given filter (scope wall + current / tombstone / confidence /
-/// kind / time). Shared by every index shape below.
+/// A canonical row is visible only while at least one checked citation names a live memory in scope.
+pub fn statement_has_live_citation(
+    m: &StatementMetadata,
+    scope: RowScope,
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+) -> Result<bool, StatementOpError> {
+    if m.scope() != scope {
+        return Ok(false);
+    }
+    for citation in m.canonical_citations() {
+        let id = citation.memory_id().to_be_bytes();
+        if memories.get(id)?.is_some_and(|source| {
+            let source = source.value();
+            source.memory_id_bytes == id
+                && super::row_write::memory_in_scope(&source, scope)
+                && source.is_active()
+                && citation.end() <= source.text_size
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn statement_row_admits(
     m: &StatementMetadata,
-    ns: u32,
-    ag: [u8; 16],
+    scope: RowScope,
     filter: &StatementListFilter,
     extra: &StatementPageExtra,
-) -> bool {
-    if m.namespace_id != ns || m.space_id_bytes != ag {
-        return false;
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+) -> Result<bool, StatementOpError> {
+    if m.scope() != scope {
+        return Ok(false);
     }
     // Tombstoned rows are hidden unless explicitly requested, and always
     // hidden under current_only.
     if m.is_tombstoned() && (!extra.include_tombstoned || filter.current_only) {
-        return false;
+        return Ok(false);
     }
     if filter.current_only && m.is_current == 0 {
-        return false;
+        return Ok(false);
+    }
+    if let Some(subject) = filter.subject {
+        if m.subject_entity_bytes != subject.to_bytes() {
+            return Ok(false);
+        }
     }
     if let Some(min) = filter.min_confidence {
         if m.confidence < min {
-            return false;
+            return Ok(false);
         }
     }
     if let Some(want_kind) = filter.kind {
         if m.kind != want_kind.as_u8() {
-            return false;
+            return Ok(false);
         }
     }
     // Predicate is no longer a resume-key column on the paged walk (it
     // pages by immutable id), so narrow on the row here.
     if let Some(want_pred) = filter.predicate {
         if m.predicate_id != want_pred.raw() {
-            return false;
+            return Ok(false);
         }
     }
     if let Some((lo, hi)) = extra.time_range {
         if !statement_time_admits(m, lo, hi) {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    statement_has_live_citation(m, scope, memories)
 }
 
 /// Keyset (seek) page over the statements matching `filter`, resuming
@@ -808,6 +831,7 @@ pub fn statement_list_page(
     }
 
     let s_table = rtxn.open_statement_rows()?;
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
 
     // Push one admitted row; evaluates to `Ok(true)` when the page is now
     // full and a further admitted row was seen (so the caller should stop).
@@ -822,12 +846,12 @@ pub fn statement_list_page(
     macro_rules! try_push {
         ($m:expr) => {{
             let m: StatementMetadata = $m;
-            if statement_row_admits(&m, ns, ag, filter, extra) {
+            if statement_row_admits(&m, scope, filter, extra, &memories)? {
+                let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
                 if rows.len() == limit {
                     has_more = true;
                     Ok::<bool, StatementOpError>(true)
                 } else {
-                    let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
                     last = Some(StatementListCursor::from_row(&m));
                     rows.push(s);
                     Ok::<bool, StatementOpError>(false)
@@ -979,24 +1003,64 @@ pub fn statements_citing_memory(
 // ---------------------------------------------------------------------------
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use super::super::crud::{rekey_predicate_index, statement_create};
+    use super::super::crud::rekey_predicate_index;
     use super::super::supersede::statement_supersede;
     use super::*;
     use crate::schema::predicate::predicate_intern;
+    use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use crate::tables::memory::MemorySubject;
+    use crate::tables::memory_payload::put_text_self_scoped;
     use crate::tables::statement::OpenStatementRows;
+    use brain_core::nodes::statement::EvidenceSpan;
     use brain_core::{
-        Entity, EntityType, EvidenceRef, ExtractorId, SessionId, StatementObject, SubjectRef,
+        Entity, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryKind, NamespaceId,
+        SessionId, SourceGroup, SpaceId, StatementObject, SubjectRef, TrustTier,
     };
 
     const T0: u64 = 1_700_000_000_000_000_000;
+    const SOURCE_TEXT: &str = "supporting text";
 
     fn test_scope() -> RowScope {
-        RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+        RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    fn source_id() -> MemoryId {
+        MemoryId::pack(test_scope().namespace_id, 1, 1)
     }
 
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let scope = test_scope();
+        let source = source_id();
+        let wtxn = db.write_txn().unwrap();
+        let row = MemoryMetadata::new_active(
+            source,
+            NamespaceId::SYSTEM,
+            SpaceId::from(scope.space_id_bytes),
+            SessionId::DEFAULT,
+            1,
+            1,
+            Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            SOURCE_TEXT.len() as u32,
+            T0,
+        );
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(source.to_be_bytes(), row)
+            .unwrap();
+        put_text_self_scoped(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            source,
+            SOURCE_TEXT.as_bytes(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
         (dir, db)
     }
 
@@ -1056,7 +1120,13 @@ mod tests {
             brain_core::TrustTier::Observed,
             brain_core::WriterChannel::first_party(1),
             confidence,
-            EvidenceRef::default(),
+            EvidenceRef::inline_from_slice(&[EvidenceEntry {
+                memory_id: source_id(),
+                source_group: SourceGroup::from_group_id(1),
+                confidence_milli: 0,
+                timestamp_unix_nanos: T0,
+                extractor_id: ExtractorId::default(),
+            }]),
             ExtractorId::from(0),
             T0,
             1,
@@ -1064,15 +1134,15 @@ mod tests {
     }
 
     fn create(db: &crate::MetadataDb, s: &Statement) -> StatementId {
-        let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, T0).unwrap();
-        wtxn.commit().unwrap();
-        id
+        create_in_session(db, SessionId::DEFAULT, s)
     }
 
     fn create_in_session(db: &crate::MetadataDb, session: SessionId, s: &Statement) -> StatementId {
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, test_scope(), session, s, T0).unwrap();
+        let id = wtxn
+            .create_authored_fact(test_scope(), session, s, &fixture_entity_keys(), T0)
+            .unwrap()
+            .stored_id(s.id);
         wtxn.commit().unwrap();
         id
     }
@@ -1257,6 +1327,15 @@ mod tests {
                 T0,
             )
             .unwrap();
+            let id_bytes = id.to_bytes();
+            {
+                let mut rows = wtxn.open_statement_rows_mut().unwrap();
+                let mut row = rows.get(id_bytes).unwrap().unwrap().value();
+                row.extend_canonical_citations(&[
+                    EvidenceSpan::whole(source_id(), SOURCE_TEXT).unwrap()
+                ]);
+                rows.put_graph_row(&id_bytes, &row).unwrap();
+            }
             wtxn.commit().unwrap();
             id
         };

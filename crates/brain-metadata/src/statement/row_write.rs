@@ -3,18 +3,26 @@
 //! the confidence recompute over evidence, and the flip of a claim to
 //! non-current.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::StatementWriteTransaction;
-use brain_core::{EvidenceEntry, EvidenceRef, Statement, StatementKind, SubjectRef};
+use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan, FactValidationError};
+use brain_core::{
+    EvidenceEntry, EvidenceRef, MemoryId, SessionId, Statement, StatementId, StatementKind,
+    StatementObject, SubjectRef,
+};
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory_payload::{open_text_in_write, MemoryPayloadError};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     evidence_overflow_key, EvidenceOverflow, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
 };
 
-use super::crud::{cell_index_set_current, write_statement_rows};
-use super::StatementOpError;
+use super::crud::{cell_index_set_current, statement_create_resolved, write_statement_rows};
+use super::{CellEnding, StatementOpError};
 
 /// Per-kind invariants validated before any storage access.
 pub fn validate_statement_shape(s: &Statement) -> Result<(), StatementOpError> {
@@ -71,6 +79,239 @@ pub fn insert_new_statement(
     // subject or reverse-evidence index entry may name a foreign memory.
     require_resident_memories(wtxn, scope, s)?;
     write_statement_rows(wtxn, scope, session, s)
+}
+
+impl StatementWriteTransaction {
+    /// Publish an extracted fact and its checked citation spans through the statement lifecycle.
+    pub fn create_canonical_statement(
+        &self,
+        scope: RowScope,
+        session: SessionId,
+        statement: &Statement,
+        fact: &CanonicalFact,
+        keys: &dyn SubjectDataKeys,
+        now_unix_nanos: u64,
+    ) -> Result<StatementId, StatementOpError> {
+        validate_canonical_statement_shape(statement, fact)?;
+        let entries = resolve_evidence_entries(self, scope, &statement.evidence)?;
+        let mut by_source = HashMap::<MemoryId, Vec<&EvidenceSpan>>::new();
+        for span in fact.evidence() {
+            by_source.entry(span.memory_id()).or_default().push(span);
+        }
+        let mismatched_evidence = StatementOpError::InvalidArgument(
+            "fact citations and evidence contributors must name the same memories",
+        );
+        if entries
+            .iter()
+            .any(|entry| !by_source.contains_key(&entry.memory_id))
+        {
+            return Err(mismatched_evidence);
+        }
+        for entry in entries {
+            let id = entry.memory_id;
+            let Some(spans) = by_source.remove(&id) else {
+                continue;
+            };
+            with_source_text(self, scope, keys, id, |text| {
+                for span in spans {
+                    EvidenceSpan::new(id, text, span.start(), span.end())?;
+                }
+                Ok(())
+            })?;
+        }
+        if !by_source.is_empty() {
+            return Err(mismatched_evidence);
+        }
+        insert_canonical_statement(self, scope, session, statement, fact, now_unix_nanos)
+            .map(|ending| ending.stored_id(statement.id))
+    }
+
+    /// Publish an authored fact whose contributor references cite entire source memories.
+    pub fn create_authored_fact(
+        &self,
+        scope: RowScope,
+        session: SessionId,
+        statement: &Statement,
+        keys: &dyn SubjectDataKeys,
+        now_unix_nanos: u64,
+    ) -> Result<CellEnding, StatementOpError> {
+        validate_statement_shape(statement)?;
+        let SubjectRef::Entity(subject) = statement.subject else {
+            return Err(StatementOpError::InvalidArgument(
+                "a canonical fact requires an entity subject",
+            ));
+        };
+        let spans = self.authored_spans(scope, statement, keys)?;
+        let fact = CanonicalFact::new(
+            subject,
+            statement.predicate,
+            statement.object.clone(),
+            spans,
+        )
+        .map_err(invalid_fact)?;
+        insert_canonical_statement(self, scope, session, statement, &fact, now_unix_nanos)
+    }
+
+    fn authored_spans(
+        &self,
+        scope: RowScope,
+        statement: &Statement,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<Vec<EvidenceSpan>, StatementOpError> {
+        let entries = resolve_evidence_entries(self, scope, &statement.evidence)?;
+        let mut seen = HashSet::new();
+        let mut spans = Vec::new();
+        for entry in entries {
+            let id = entry.memory_id;
+            if seen.insert(id) {
+                spans.push(with_source_text(self, scope, keys, id, |text| {
+                    EvidenceSpan::whole(id, text)
+                })?);
+            }
+        }
+        Ok(spans)
+    }
+
+    /// Resolve source coordinates before writing an authored replacement.
+    pub fn authored_citations(
+        &self,
+        scope: RowScope,
+        statement: &Statement,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<Vec<EvidenceSpan>, StatementOpError> {
+        use brain_core::nodes::statement::FactObjectKey;
+        if !matches!(statement.subject, SubjectRef::Entity(_))
+            || statement.evidence.is_empty()
+            || FactObjectKey::try_from(&statement.object).is_err()
+        {
+            return Ok(Vec::new());
+        }
+        let keys = keys.ok_or(StatementOpError::InvalidArgument(
+            "canonical citation keys are unavailable",
+        ))?;
+        self.authored_spans(scope, statement, keys)
+    }
+
+    /// Attach checked citations to the revision that owns the surviving contributors.
+    pub fn attach_authored_citations(
+        &self,
+        scope: RowScope,
+        id: StatementId,
+        spans: &[EvidenceSpan],
+    ) -> Result<(), StatementOpError> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let mut rows = self.open_statement_rows_mut()?;
+        let key = id.to_bytes();
+        let mut row = rows
+            .get(key)?
+            .map(|row| row.value())
+            .filter(|row| row.scope() == scope)
+            .ok_or(StatementOpError::NotFound(id))?;
+        row.extend_canonical_citations(spans);
+        rows.put_graph_row(&key, &row)?;
+        Ok(())
+    }
+}
+
+fn validate_canonical_statement_shape(
+    statement: &Statement,
+    fact: &CanonicalFact,
+) -> Result<(), StatementOpError> {
+    validate_statement_shape(statement)?;
+    if statement.subject != SubjectRef::Entity(fact.subject())
+        || statement.predicate != fact.predicate()
+        || &statement.object != fact.object()
+    {
+        return Err(StatementOpError::InvalidArgument(
+            "canonical fact must match the statement subject, predicate, and object",
+        ));
+    }
+    Ok(())
+}
+
+fn with_source_text<T>(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    keys: &dyn SubjectDataKeys,
+    id: MemoryId,
+    validate: impl FnOnce(&str) -> Result<T, FactValidationError>,
+) -> Result<T, StatementOpError> {
+    let memory = {
+        let memories = wtxn.open_table(MEMORIES_TABLE)?;
+        let row = memories.get(id.to_be_bytes())?;
+        row.map(|row| row.value())
+    };
+    if id.namespace().raw() != scope.namespace_id
+        || !memory.is_some_and(|row| {
+            row.memory_id_bytes == id.to_be_bytes()
+                && memory_in_scope(&row, scope)
+                && row.is_active()
+        })
+    {
+        return Err(StatementOpError::UnknownEvidenceMemory(id));
+    }
+    let bytes = open_text_in_write(wtxn, Some(keys), id)
+        .map_err(|error| match error {
+            MemoryPayloadError::Storage(_) => {
+                redb::StorageError::Io(std::io::Error::other(error)).into()
+            }
+            _ => StatementOpError::UnknownEvidenceMemory(id),
+        })?
+        .ok_or(StatementOpError::UnknownEvidenceMemory(id))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| StatementOpError::DecodeFailed)?;
+    validate(text).map_err(invalid_fact)
+}
+
+fn invalid_fact(error: FactValidationError) -> StatementOpError {
+    let message = match error {
+        FactValidationError::InvalidEvidenceRange => "fact citation start must precede its end",
+        FactValidationError::EvidenceOffsetOverflow => "fact citation offset is too large",
+        FactValidationError::EvidenceOutOfBounds => "fact citation exceeds its source text",
+        FactValidationError::EvidenceNotCharBoundary => {
+            "fact citation must align to UTF-8 boundaries"
+        }
+        FactValidationError::MissingEvidence => "a canonical fact requires a citation",
+        FactValidationError::UnsupportedObject => {
+            "a canonical fact object must be an entity or scalar"
+        }
+        FactValidationError::NonFiniteFloat => "a canonical fact float must be finite",
+    };
+    StatementOpError::InvalidArgument(message)
+}
+
+fn insert_canonical_statement(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    session: SessionId,
+    statement: &Statement,
+    fact: &CanonicalFact,
+    now_unix_nanos: u64,
+) -> Result<CellEnding, StatementOpError> {
+    if let StatementObject::Entity(object) = fact.object() {
+        let entities = wtxn.open_table(crate::tables::entity::ENTITIES_TABLE)?;
+        let row = entities
+            .get(object.to_bytes())?
+            .map(|row| row.value())
+            .filter(|row| row.scope() == scope)
+            .ok_or(StatementOpError::UnknownObjectEntity(*object))?;
+        crate::entity::ops::require_live(&row)?;
+    }
+    let ending = statement_create_resolved(wtxn, scope, session, statement, now_unix_nanos)?;
+    let id = ending.stored_id(statement.id);
+    if id != statement.id && statement.kind == StatementKind::Event {
+        super::cell::fold_evidence_into(wtxn, id, statement, now_unix_nanos)?;
+    }
+    let mut rows = wtxn.open_statement_rows_mut()?;
+    let id_bytes = id.to_bytes();
+    let mut row = rows
+        .get(id_bytes)?
+        .map(|row| row.value())
+        .ok_or(StatementOpError::NotFound(id))?;
+    row.extend_canonical_citations(fact.evidence());
+    rows.put_graph_row(&id_bytes, &row)?;
+    Ok(ending)
 }
 
 /// Recompute a statement's confidence via noisy-OR over its evidence,

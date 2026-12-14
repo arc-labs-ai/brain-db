@@ -20,17 +20,18 @@
 //! Both the view and the count exclude edges to missing or tombstoned peers.
 //! This applies at the FORGET acknowledgment, before the cascade deletes the rows.
 
-use std::num::NonZeroUsize;
-
-use brain_core::{EdgeKind, MemoryId, SubjectId};
-use brain_metadata::tables::edge::MemoryEdgePage;
-use brain_metadata::{GenerationKeyError, SubjectDataKeys};
+use brain_core::{EdgeKind, MemoryId};
+use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to, MemoryEdgePage};
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::{ArtifactReader, GenerationReadKeys, TextReader};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_protocol::shared::primitives::EdgeKindWire;
 use brain_protocol::{EdgeDirectionWire, MemoryEdgeWire, MemoryInspectResponse};
+use redb::ReadableTable;
 
 use crate::error::OpError;
+use crate::memory_artifact::{InspectArtifactSource, ReceiptProjection};
 
 /// Worst-case CBOR size of one `MemoryEdgeWire` carrying no annotation: the map
 /// header, six text keys with their head bytes, a `u128` peer encoded as a
@@ -66,35 +67,89 @@ const MAX_EDGES_PER_DIRECTION: usize = 256;
 const _: () = assert!(MAX_EDGES_PER_DIRECTION <= FRAME_EDGE_CEILING_PER_DIRECTION);
 
 /// Project an inspection through one read permit on the caller's generation.
-pub fn inspect_resident<K: SubjectDataKeys>(
+pub fn inspect_resident(
     memory_id: MemoryId,
     resident: &ResidentSpaceRead,
-    keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    keys: &GenerationReadKeys,
+    trace: bool,
+    project_receipt: ReceiptProjection,
+    lexical: Option<&dyn brain_index::LexicalRetriever>,
 ) -> Result<MemoryInspectResponse, OpError> {
-    let limit = NonZeroUsize::new(MAX_EDGES_PER_DIRECTION).unwrap();
-    let inspection = resident
-        .inspect_memory(memory_id, limit, keys, |bytes| {
-            serde_json::from_slice::<EncodeStageArtifact>(bytes).ok()
+    resident.with_scoped_snapshot(inspect_storage, |txn, scope| {
+        let row =
+            crate::memory_artifact::inspect_live_row(txn, scope, memory_id)?.ok_or_else(|| {
+                OpError::NotFound {
+                    what: "memory",
+                    detail: format!("memory {} does not exist", memory_id.raw()),
+                }
+            })?;
+        let payload_key = keys.payload_key(row.subject()).map_err(inspect_storage)?;
+        let text = TextReader::open(txn, Some(payload_key.as_ref()), scope)
+            .and_then(|reader| reader.get_string_of_row(&row))
+            .map_err(inspect_storage)?
+            .unwrap_or_default();
+        if text.len() != row.text_size as usize {
+            return Err(inspect_storage(
+                brain_metadata::MemoryPayloadError::Unreadable,
+            ));
+        }
+        let (vector, _) =
+            resident.with_frame_reader(txn, 0, |reader| reader.read(&row, payload_key.as_ref()));
+        let mut artifact = ArtifactReader::open(txn, Some(payload_key.as_ref()), scope)
+            .and_then(|reader| reader.get(memory_id))
+            .map_err(inspect_storage)?
+            .and_then(|bytes| serde_json::from_slice::<EncodeStageArtifact>(&bytes).ok())
+            .unwrap_or_default();
+        artifact.vector = vector
+            .map_err(inspect_storage)?
+            .map_or_else(Vec::new, |v| v.to_vec());
+        artifact.receipt = None;
+        let diagnostics = if trace {
+            Some(
+                InspectArtifactSource::new(txn, scope, resident.identity(), keys, &row, &text)
+                    .project(&mut artifact, project_receipt, lexical)?,
+            )
+        } else {
+            None
+        };
+        let outgoing = list_memory_edges_from(txn, memory_id, None, MAX_EDGES_PER_DIRECTION)
+            .map_err(inspect_storage)?;
+        let incoming = list_memory_edges_to(txn, memory_id, None, MAX_EDGES_PER_DIRECTION)
+            .map_err(inspect_storage)?;
+        let memories = txn.open_table(MEMORIES_TABLE).map_err(inspect_storage)?;
+        for (_, peer, _) in outgoing.rows.iter().chain(&incoming.rows) {
+            let owned = memories
+                .get(peer.to_be_bytes())
+                .map_err(inspect_storage)?
+                .is_some_and(|row| {
+                    let row = row.value();
+                    peer.namespace() == scope.namespace()
+                        && row.memory_id() == *peer
+                        && scope.owns(row.namespace_id, row.space_id_bytes)
+                });
+            if !owned {
+                return Err(inspect_storage(
+                    "edge peer belongs to a different records owner",
+                ));
+            }
+        }
+        let (edges, edge_total_count, edges_truncated) = bounded_edges(outgoing, incoming);
+        Ok(MemoryInspectResponse {
+            memory_id: memory_id.raw(),
+            text,
+            artifact,
+            edges,
+            edge_total_count: Some(edge_total_count),
+            edges_truncated,
+            diagnostics,
         })
-        .map_err(|error| OpError::NamespaceStorageUnavailable {
-            detail: error.to_string(),
-        })?
-        .ok_or_else(|| OpError::NotFound {
-            what: "memory",
-            detail: format!("memory {} does not exist", memory_id.raw()),
-        })?;
-    let (text, vector, artifact, outgoing, incoming) = inspection.into_parts();
-    let mut artifact = artifact.unwrap_or_default();
-    artifact.vector = vector.map(|vector| vector.to_vec()).unwrap_or_default();
-    let (edges, edge_total_count, edges_truncated) = bounded_edges(outgoing, incoming);
-    Ok(MemoryInspectResponse {
-        memory_id: memory_id.raw(),
-        text,
-        artifact,
-        edges,
-        edge_total_count: Some(edge_total_count),
-        edges_truncated,
     })
+}
+
+fn inspect_storage(error: impl std::fmt::Display) -> OpError {
+    OpError::NamespaceStorageUnavailable {
+        detail: error.to_string(),
+    }
 }
 
 /// Project capped edge reads onto the wire and report the full count of edges

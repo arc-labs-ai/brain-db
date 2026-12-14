@@ -90,6 +90,7 @@ mod plan_reason_space {
                 want: None,
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
+                event_operator: None,
             };
             let recall = ResidentRecall::prepare(request, &caller, self.context())
                 .await

@@ -1770,6 +1770,7 @@ async fn recall_ids_with_txn(
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
     assert_eq!(
@@ -1924,6 +1925,7 @@ fn recall_request_for_test(cue: &str) -> RecallRequest {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     }
 }
 
@@ -2160,6 +2162,7 @@ async fn txn_recall_write_hits_queue_deadline_while_pending() {
 
 async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> ResponseBody {
     let request = MemoryInspectRequest {
+        trace: false,
         memory_id,
         act_as: None,
     };

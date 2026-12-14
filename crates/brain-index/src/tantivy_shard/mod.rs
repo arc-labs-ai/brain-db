@@ -6,23 +6,32 @@
 //! borrowed from a bounded pool because their heap has a hard floor.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
+use tantivy::directory::{error::OpenReadError, Directory, META_LOCK};
+use tantivy::index::SegmentComponent;
 use tantivy::schema::{Schema, FAST, INDEXED, STORED, STRING, TEXT};
-use tantivy::Index;
+use tantivy::{Index, IndexMeta, TantivyError};
 use thiserror::Error;
 
+use crate::{LexicalCipher, LexicalCipherError, LexicalGenerationIdentity};
+
+mod encrypted_directory;
 pub mod retriever;
+mod sealed_file;
+mod sealed_writer;
 pub mod tokenizer;
 
+pub use encrypted_directory::EncryptedDirectory;
 pub use retriever::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
-    RankedItem, RankedItemId, TantivyLexicalRetriever,
+    MemoryLexicalResult, RankedItem, RankedItemId, TantivyLexicalRetriever,
 };
 pub use tokenizer::{
     active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
@@ -34,9 +43,13 @@ pub const REBUILD_SUFFIX: &str = ".rebuild";
 /// Suffix for the directory holding the live index during a rebuild swap.
 pub const BACKUP_SUFFIX: &str = ".backup";
 
+const META_FILE: &str = "meta.json";
+const MANAGED_FILE: &str = ".managed.json";
+
 /// Scope tag carried alongside each [`IndexHandle`] so retrievers
 /// can dispatch without an extra lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LexicalScope {
     /// The space's memory-text index directory — `RankedItem.id` is a `MemoryId`.
     MemoryText,
@@ -78,21 +91,114 @@ impl std::fmt::Display for SpaceAddress {
     }
 }
 
-/// The one directory question this crate cannot answer about itself. A lexical
-/// index directory belongs to one space and its name is defined in the storage
-/// layout, which sits below this crate in the dependency graph; an implementor
-/// resolves `(space, scope)` to that directory and is the only thing that knows
-/// the spelling. Two spaces must never resolve to one directory.
-///
-/// An implementor either names the space's own directory or refuses; it never
-/// names a stand-in. The registry caches the index it opens under the space and
-/// will not notice the directory was a placeholder, so a stand-in returned
-/// during a transient fault would stay in service after the fault cleared.
+/// Resolves the physical generation from the owning records and admits its index scopes.
 pub trait LexicalDirs: std::fmt::Debug + Send + Sync {
-    /// # Errors
-    /// [`LexicalOpenError::Unaddressed`] when the space's directory cannot be
-    /// named right now.
+    /// Raw placement for disposal of a quiesced index.
     fn dir(&self, space: SpaceAddress, scope: LexicalScope) -> Result<PathBuf, LexicalOpenError>;
+
+    /// The current owning generation, if the logical address has active records.
+    fn generation(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<Option<LexicalGenerationIdentity>, LexicalOpenError>;
+
+    /// Admit the requested scope only while the records and custody match the owner.
+    fn admit(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Result<KeyedLexicalDirectory, LexicalOpenError>;
+}
+
+/// Filesystem placement and counted custody for one admitted generation and scope.
+#[derive(Clone)]
+pub struct KeyedLexicalDirectory {
+    path: PathBuf,
+    space: SpaceAddress,
+    identity: LexicalGenerationIdentity,
+    scope: LexicalScope,
+    cipher: Arc<dyn LexicalCipher>,
+}
+
+impl KeyedLexicalDirectory {
+    pub fn new(
+        path: PathBuf,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+        cipher: Arc<dyn LexicalCipher>,
+    ) -> Result<Self, LexicalOpenError> {
+        if identity.space() != space.space().0.as_bytes()
+            || cipher.identity() != identity
+            || cipher.scope() != scope
+        {
+            return Err(LexicalOpenError::Key {
+                space,
+                scope,
+                source: LexicalCipherError::ScopeMismatch,
+            });
+        }
+        Ok(Self {
+            path,
+            space,
+            identity,
+            scope,
+            cipher,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn identity(&self) -> LexicalGenerationIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> LexicalScope {
+        self.scope
+    }
+
+    #[must_use]
+    pub fn rebuild(&self) -> Self {
+        self.sibling(REBUILD_SUFFIX)
+    }
+
+    fn sibling(&self, suffix: &str) -> Self {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(suffix);
+        Self {
+            path: PathBuf::from(name),
+            ..self.clone()
+        }
+    }
+
+    fn cipher(&self) -> Arc<dyn LexicalCipher> {
+        Arc::clone(&self.cipher)
+    }
+
+    fn open_error(&self, source: impl Into<TantivyError>) -> LexicalOpenError {
+        LexicalOpenError::Open {
+            space: self.space,
+            scope: self.scope,
+            path: self.path.clone(),
+            source: source.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyedLexicalDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyedLexicalDirectory")
+            .field("path", &self.path)
+            .field("identity", &self.identity)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An open tantivy `Index` plus the scope and space it serves.
@@ -115,19 +221,28 @@ pub struct IndexHandle {
     pub index: Index,
     pub scope: LexicalScope,
     pub space: SpaceAddress,
+    admission: KeyedLexicalDirectory,
     commit_generation: Arc<AtomicU64>,
+    commit_uncertain: Arc<AtomicBool>,
 }
 
 impl IndexHandle {
     /// Build a handle with a fresh commit-generation counter (starts at 0).
     #[must_use]
-    pub fn new(index: Index, scope: LexicalScope, space: SpaceAddress) -> Self {
+    fn new(index: Index, admission: KeyedLexicalDirectory) -> Self {
         Self {
             index,
-            scope,
-            space,
+            scope: admission.scope,
+            space: admission.space,
+            admission,
             commit_generation: Arc::new(AtomicU64::new(0)),
+            commit_uncertain: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[must_use]
+    pub const fn identity(&self) -> LexicalGenerationIdentity {
+        self.admission.identity
     }
 
     /// Current commit generation. Advances by one on every successful commit
@@ -158,6 +273,7 @@ impl std::fmt::Debug for IndexHandle {
         f.debug_struct("IndexHandle")
             .field("scope", &self.scope)
             .field("space", &self.space)
+            .field("identity", &self.identity())
             .field("commit_generation", &self.commit_generation())
             .finish()
     }
@@ -233,38 +349,49 @@ pub enum LexicalOpenError {
         #[source]
         source: tantivy::TantivyError,
     },
-    /// The space's directory could not be named, so nothing was opened and
-    /// nothing is cached. A later call retries.
+    #[error("lexical custody for {scope:?} in space `{space}`: {source}")]
+    Key {
+        space: SpaceAddress,
+        scope: LexicalScope,
+        #[source]
+        source: LexicalCipherError,
+    },
+    #[error("open {scope:?} index for space `{space}` at `{path}`: {source}")]
+    Open {
+        space: SpaceAddress,
+        scope: LexicalScope,
+        path: PathBuf,
+        #[source]
+        source: TantivyError,
+    },
+    #[error("reconcile lexical index for space `{space}` at `{path}`: {source}")]
+    Reconcile {
+        space: SpaceAddress,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("the lexical index directory for space `{space}` cannot be named: {reason}")]
     Unaddressed { space: SpaceAddress, reason: String },
 }
 
-#[derive(Debug)]
-enum OpenError {
-    Mkdir {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    Create {
-        path: PathBuf,
-        source: tantivy::TantivyError,
-    },
-}
+impl LexicalOpenError {
+    pub fn is_authentication_failure(&self) -> bool {
+        use tantivy::directory::error::OpenReadError;
 
-impl OpenError {
-    fn into_public(self, space: SpaceAddress) -> LexicalOpenError {
-        match self {
-            Self::Mkdir { path, source } => LexicalOpenError::Mkdir {
-                space,
-                path,
-                source,
-            },
-            Self::Create { path, source } => LexicalOpenError::Create {
-                space,
-                path,
-                source,
-            },
-        }
+        let source = match self {
+            Self::Open { source, .. } | Self::Create { source, .. } => source,
+            _ => return false,
+        };
+        let io_error = match source {
+            TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. })
+            | TantivyError::IoError(io_error) => io_error,
+            _ => return false,
+        };
+        io_error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<LexicalCipherError>())
+            == Some(&LexicalCipherError::AuthenticationFailed)
     }
 }
 
@@ -290,6 +417,9 @@ pub fn memory_text_schema() -> Schema {
     // any expensive stage runs. INDEXED for exact term filter, FAST
     // for selectivity-driven set ops.
     sb.add_u64_field("session", INDEXED | FAST);
+    sb.add_u64_field("record_time_ns", INDEXED | FAST);
+    sb.add_u64_field("event_time_ns", INDEXED | FAST);
+    sb.add_bytes_field("entity_id", INDEXED);
     sb.build()
 }
 
@@ -391,8 +521,7 @@ pub fn expanded_memory_body(text: &str, questions: &[String]) -> String {
     body
 }
 
-/// Schema for a space's statement-text index. The index's location names its
-/// space, so no document carries one.
+/// Schema for a space's canonical facts and derived search documents.
 #[must_use]
 pub fn statements_schema() -> Schema {
     let mut sb = Schema::builder();
@@ -415,6 +544,13 @@ pub fn statements_schema() -> Schema {
     // 0 means the statement carries no session and is never admitted by a
     // filter naming a session.
     sb.add_u64_field("session", INDEXED | FAST);
+    sb.add_u64_field("document_kind", INDEXED | STORED);
+    sb.add_bytes_field("fact_source", INDEXED | STORED);
+    sb.add_bytes_field("derived_document_id", INDEXED | STORED);
+    sb.add_bytes_field("derived_source", INDEXED | STORED);
+    sb.add_text_field("derived_text", TEXT);
+    sb.add_u64_field("derived_session", INDEXED | FAST);
+    sb.add_u64_field("derived_recorded_at", INDEXED | FAST);
     sb.build()
 }
 
@@ -430,286 +566,571 @@ pub struct BrainSchemaPayload {
     pub lexical_language: String,
 }
 
+/// The complete source WAL prefix represented by an admitted searcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LexicalFrontier {
+    identity: LexicalGenerationIdentity,
+    through_lsn: u64,
+}
+
+impl LexicalFrontier {
+    #[must_use]
+    pub const fn identity(self) -> LexicalGenerationIdentity {
+        self.identity
+    }
+
+    #[must_use]
+    pub const fn through_lsn(self) -> u64 {
+        self.through_lsn
+    }
+
+    /// A reader may cover only its own generation and a prefix of the pinned records.
+    #[must_use]
+    pub fn through_for(self, identity: LexicalGenerationIdentity, pinned_lsn: u64) -> Option<u64> {
+        (self.identity == identity && self.through_lsn <= pinned_lsn).then_some(self.through_lsn)
+    }
+}
+
+/// Source progress committed in the authenticated lexical index metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LexicalCoverage {
+    Complete(u64),
+    /// A complete rebuild is required to establish a replay base.
+    Unavailable,
+}
+
+impl LexicalCoverage {
+    /// Read the writer's committed base under its exclusive writer lock.
+    pub fn load(
+        index: &Index,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> tantivy::Result<Self> {
+        Ok(Self::from_meta(&index.load_metas()?, identity, scope))
+    }
+
+    fn from_meta(
+        meta: &IndexMeta,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Self {
+        let commit = meta
+            .payload
+            .as_deref()
+            .and_then(|payload| serde_json::from_str::<LexicalCommitPayload>(payload).ok());
+        match commit {
+            Some(commit) if commit.lexical_language == active_lexical_language() => commit
+                .source
+                .filter(|stamp| stamp.owner == commit_owner(identity) && stamp.scope == scope)
+                .map_or(Self::Unavailable, |stamp| stamp.coverage),
+            _ => Self::Unavailable,
+        }
+    }
+
+    #[must_use]
+    pub fn payload(self, identity: LexicalGenerationIdentity, scope: LexicalScope) -> String {
+        serde_json::to_string(&LexicalCommitPayload {
+            lexical_language: active_lexical_language().to_owned(),
+            source: Some(LexicalCommitStamp {
+                owner: commit_owner(identity),
+                scope,
+                coverage: self,
+            }),
+        })
+        .expect("lexical commit payload serializes")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LexicalCommitPayload {
+    lexical_language: String,
+    source: Option<LexicalCommitStamp>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LexicalCommitStamp {
+    owner: [[u8; 16]; 3],
+    scope: LexicalScope,
+    coverage: LexicalCoverage,
+}
+
+fn commit_owner(identity: LexicalGenerationIdentity) -> [[u8; 16]; 3] {
+    [
+        *identity.namespace(),
+        *identity.space(),
+        *identity.generation(),
+    ]
+}
+
+impl IndexHandle {
+    /// Publish memory documents and coverage together before signalling reload.
+    pub fn commit_memory(
+        &self,
+        writer: &mut tantivy::IndexWriter,
+        coverage: LexicalCoverage,
+    ) -> tantivy::Result<()> {
+        if self.scope != LexicalScope::MemoryText {
+            return Err(TantivyError::InvalidArgument(
+                "memory coverage requires a memory text writer".into(),
+            ));
+        }
+        self.commit_uncertain.store(true, Ordering::Release);
+        let mut prepared = writer.prepare_commit()?;
+        prepared.set_payload(&coverage.payload(self.identity(), self.scope));
+        prepared.commit()?;
+        self.commit_uncertain.store(false, Ordering::Release);
+        self.bump_commit_generation();
+        Ok(())
+    }
+
+    fn reload_covered_searcher(
+        &self,
+        reader: &tantivy::IndexReader,
+    ) -> tantivy::Result<Option<(tantivy::Searcher, Option<LexicalFrontier>)>> {
+        if self.commit_uncertain.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let before = self.index.load_metas()?;
+        reader.reload()?;
+        let searcher = reader.searcher();
+        let after = self.index.load_metas()?;
+        let segments = searcher.generation().segments();
+        // Match the commit and delete generations that the searcher actually opened.
+        let matched = before.opstamp == after.opstamp
+            && before.payload == after.payload
+            && segments.len() == after.segments.len()
+            && after
+                .segments
+                .iter()
+                .all(|segment| segments.get(&segment.id()) == Some(&segment.delete_opstamp()));
+        if !matched || self.commit_uncertain.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let frontier = match LexicalCoverage::from_meta(&after, self.identity(), self.scope) {
+            LexicalCoverage::Complete(through_lsn) => Some(LexicalFrontier {
+                identity: self.identity(),
+                through_lsn,
+            }),
+            _ => None,
+        };
+        Ok(Some((searcher, frontier)))
+    }
+}
+
 impl SpaceLexical {
-    /// Open (or create) the space's two index directories.
-    ///
-    /// * If a directory is absent: create a fresh `Index` with the
-    ///   bound schema. Payload stays empty until the first commit
-    ///   by the indexer worker — status reports `NeedsRebuild`.
-    /// * If a directory exists and opens cleanly: parse the
-    ///   `meta.json` payload. Match → `Ready`. Mismatch / corrupt
-    ///   → `NeedsRebuild`.
-    /// * If `tantivy::Index::open_in_dir` fails: `NeedsRebuild` with
-    ///   the `tantivy::TantivyError` message attached.
+    #[must_use]
+    pub const fn identity(&self) -> LexicalGenerationIdentity {
+        self.memory_text.identity()
+    }
+
+    /// Open or create both scopes of the owning generation.
     pub fn open(
         dirs: &dyn LexicalDirs,
         space: SpaceAddress,
     ) -> Result<SpaceLexicalStartup, LexicalOpenError> {
-        let memory_dir = dirs.dir(space, LexicalScope::MemoryText)?;
-        let statement_dir = dirs.dir(space, LexicalScope::StatementText)?;
-        let (memory_index, memory_status) = open_or_create(&memory_dir, memory_text_schema())
-            .map_err(|error| error.into_public(space))?;
-        let (statements_index, statements_status) =
-            open_or_create(&statement_dir, statements_schema())
-                .map_err(|error| error.into_public(space))?;
-
-        // Both indexes' TEXT fields use the brain analyzer registered as `"default"`.
-        memory_index
-            .tokenizers()
-            .register(BRAIN_TOKENIZER_NAME, build_analyzer());
-        statements_index
-            .tokenizers()
-            .register(BRAIN_TOKENIZER_NAME, build_analyzer());
-
-        let lexical = Arc::new(SpaceLexical {
-            space,
-            memory_text: IndexHandle::new(memory_index, LexicalScope::MemoryText, space),
-            statements: IndexHandle::new(statements_index, LexicalScope::StatementText, space),
-        });
-
-        Ok(SpaceLexicalStartup {
-            lexical,
-            memory_status,
-            statements_status,
-        })
+        let identity = require_generation(dirs, space)?;
+        Self::open_generation(dirs, space, identity)
     }
 
-    /// Open the space's two index directories for reading only.
-    ///
-    /// Creates, renames and removes nothing. A space whose index directories
-    /// do not both hold an index has no lexical documents to read, so the
-    /// answer is `None` and the caller answers an empty result. Only a write or
-    /// a rebuild brings a space's index directories into existence.
+    /// Open or create both scopes for the caller's checked owning generation.
+    pub fn open_generation(
+        dirs: &dyn LexicalDirs,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> Result<SpaceLexicalStartup, LexicalOpenError> {
+        let (memory, statements) = admit_scopes(dirs, space, identity)?;
+        let memory_schema = memory_text_schema();
+        let statements_schema = statements_schema();
+        let memory_swap = recover_interrupted_swap(&memory, &memory_schema)?;
+        let statements_swap = recover_interrupted_swap(&statements, &statements_schema)?;
+        confirm_generation(dirs, space, identity)?;
+        let opened_memory = memory_swap.apply(&memory_schema)?;
+        let opened_statements = statements_swap.apply(&statements_schema)?;
+        let memory = open_or_create(memory, memory_schema, opened_memory)?;
+        let statements = open_or_create(statements, statements_schema, opened_statements)?;
+        Ok(Self::startup(space, memory, statements))
+    }
+
+    /// Open both indexes without creating directories or applying swap recovery.
     pub fn open_existing(
         dirs: &dyn LexicalDirs,
         space: SpaceAddress,
     ) -> Result<Option<SpaceLexicalStartup>, LexicalOpenError> {
-        let memory_dir = dirs.dir(space, LexicalScope::MemoryText)?;
-        let statement_dir = dirs.dir(space, LexicalScope::StatementText)?;
-        let (Some((memory_index, memory_status)), Some((statements_index, statements_status))) = (
-            open_present(&memory_dir, memory_text_schema()),
-            open_present(&statement_dir, statements_schema()),
-        ) else {
+        let Some(identity) = dirs.generation(space)? else {
             return Ok(None);
         };
-        memory_index
-            .tokenizers()
-            .register(BRAIN_TOKENIZER_NAME, build_analyzer());
-        statements_index
-            .tokenizers()
-            .register(BRAIN_TOKENIZER_NAME, build_analyzer());
-        Ok(Some(SpaceLexicalStartup {
-            lexical: Arc::new(SpaceLexical {
+        Self::open_existing_generation(dirs, space, identity)
+    }
+
+    /// Open existing indexes for the caller's checked owning generation.
+    pub fn open_existing_generation(
+        dirs: &dyn LexicalDirs,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> Result<Option<SpaceLexicalStartup>, LexicalOpenError> {
+        let (memory, statements) = admit_scopes(dirs, space, identity)?;
+        let memory = open_present(&memory, &memory_text_schema(), IndexProbe::Metadata)?
+            .map(|(index, status)| (IndexHandle::new(index, memory), status));
+        let statements = open_present(&statements, &statements_schema(), IndexProbe::Metadata)?
+            .map(|(index, status)| (IndexHandle::new(index, statements), status));
+        confirm_generation(dirs, space, identity)?;
+        Ok(match (memory, statements) {
+            (Some(memory), Some(statements)) => Some(Self::startup(space, memory, statements)),
+            _ => None,
+        })
+    }
+
+    fn startup(
+        space: SpaceAddress,
+        (memory_text, memory_status): (IndexHandle, IndexStatus),
+        (statements, statements_status): (IndexHandle, IndexStatus),
+    ) -> SpaceLexicalStartup {
+        for handle in [&memory_text, &statements] {
+            handle
+                .index
+                .tokenizers()
+                .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+        }
+        SpaceLexicalStartup {
+            lexical: Arc::new(Self {
                 space,
-                memory_text: IndexHandle::new(memory_index, LexicalScope::MemoryText, space),
-                statements: IndexHandle::new(statements_index, LexicalScope::StatementText, space),
+                memory_text,
+                statements,
             }),
             memory_status,
             statements_status,
-        }))
-    }
-}
-
-/// Open the index held in `dir` without creating anything. `None` when the
-/// directory holds no index. An index that is present and will not open
-/// answers reads from an empty in-memory placeholder and reports
-/// `NeedsRebuild`, as [`open_or_create`] does.
-fn open_present(dir: &Path, schema: Schema) -> Option<(Index, IndexStatus)> {
-    if !dir.join("meta.json").is_file() {
-        return None;
-    }
-    Some(match Index::open_in_dir(dir) {
-        Ok(index) => inspect_opened_index(index, schema),
-        Err(err) => (
-            Index::create_in_ram(schema),
-            IndexStatus::NeedsRebuild {
-                reason: RebuildReason::OpenFailed(err.to_string()),
-            },
-        ),
-    })
-}
-
-/// Returns `(Index, IndexStatus)`. The `Index` value is always returned
-/// (created fresh on `OpenFailed` so the rebuild worker can rebuild into
-/// the live dir without re-creating it); the status drives whether reads
-/// are allowed.
-fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), OpenError> {
-    // Crash recovery: the rebuild worker swaps a freshly-built index over
-    // the live directory with two non-atomic renames (live→`.backup`, then
-    // `.rebuild`→live). A crash between them leaves the live directory
-    // absent while a complete replacement sits in `.rebuild` (or the backed-up
-    // data in `.backup`). Reconcile *before* the create-or-open decision below,
-    // otherwise this open would mistake the missing live dir for a fresh
-    // shard and create an empty index — silently discarding the completed
-    // rebuild (invariant #7). This is a no-op unless a leftover swap dir is
-    // present.
-    recover_interrupted_swap(dir, &schema).map_err(|source| OpenError::Mkdir {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    fs::create_dir_all(dir).map_err(|source| OpenError::Mkdir {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-
-    // Tantivy creates metadata before any documents are committed.
-    let needs_create = !dir.join("meta.json").exists();
-
-    if needs_create {
-        let index = create_fresh(dir, schema)?;
-        return Ok((
-            index,
-            IndexStatus::NeedsRebuild {
-                reason: RebuildReason::FreshDirectory,
-            },
-        ));
-    }
-
-    match Index::open_in_dir(dir) {
-        Ok(index) => {
-            let (index, status) = inspect_opened_index(index, schema);
-            Ok((index, status))
-        }
-        Err(err) => {
-            // Existing directory is unopenable (DataCorruption,
-            // missing segments, schema deserialise failure …).
-            // Return an empty RAM-backed placeholder index that
-            // satisfies the type contract: reads against it are not
-            // refused, they match nothing, and the corrupt directory
-            // is left untouched on disk. `NeedsRebuild` is reported
-            // to the caller, which must act on it; the rebuild worker
-            // rebuilds into `<live>.rebuild/` and atomic-swaps over
-            // the corrupt directory.
-            let placeholder = Index::create_in_ram(schema);
-            Ok((
-                placeholder,
-                IndexStatus::NeedsRebuild {
-                    reason: RebuildReason::OpenFailed(err.to_string()),
-                },
-            ))
         }
     }
 }
 
-/// Complete or roll back an interrupted rebuild swap for a single
-/// index directory.
-///
-/// The rebuild worker replaces `live` with two non-atomic renames:
-/// `live`→`<live>.backup`, then `<live>.rebuild`→`live`, then it removes
-/// `<live>.backup`. A crash anywhere in that sequence can leave the `live`
-/// directory missing (or present-but-empty) with the real data stranded
-/// in a sibling. This resolves that state deterministically to the
-/// newest *complete* index:
-///
-/// - If `live` is not a completed index and `<live>.rebuild` is complete,
-///   promote `.rebuild` → `live` (the swap had reached the point where the
-///   replacement index was fully committed).
-/// - Else if `live` is not complete and `<live>.backup` is complete, restore
-///   `.backup` → `live` (the swap failed before the replacement index committed).
-/// - Any leftover `.rebuild` / `.backup` directories are removed afterward.
-///
-/// Recovery promotes only indexes with the expected schema and a complete
-/// commit payload for the active stemming language.
-fn recover_interrupted_swap(live: &Path, schema: &Schema) -> std::io::Result<()> {
-    let rebuild = path_with_suffix(live, REBUILD_SUFFIX);
-    let backup = path_with_suffix(live, BACKUP_SUFFIX);
+fn require_generation(
+    dirs: &dyn LexicalDirs,
+    space: SpaceAddress,
+) -> Result<LexicalGenerationIdentity, LexicalOpenError> {
+    dirs.generation(space)?
+        .ok_or_else(|| LexicalOpenError::Unaddressed {
+            space,
+            reason: "space has no active generation".to_owned(),
+        })
+}
 
-    // Nothing to reconcile unless a swap sibling is lying around.
-    if !rebuild.exists() && !backup.exists() {
-        return Ok(());
-    }
-
-    if !is_completed_index(live, schema) {
-        if is_completed_index(&rebuild, schema) {
-            promote_swap_dir(&rebuild, live)?;
-        } else if is_completed_index(&backup, schema) {
-            promote_swap_dir(&backup, live)?;
-        }
-    }
-
-    // Clean up whatever remains so a later run starts from a clean slate.
-    if rebuild.exists() {
-        fs::remove_dir_all(&rebuild)?;
-    }
-    if backup.exists() {
-        fs::remove_dir_all(&backup)?;
+fn confirm_generation(
+    dirs: &dyn LexicalDirs,
+    space: SpaceAddress,
+    identity: LexicalGenerationIdentity,
+) -> Result<(), LexicalOpenError> {
+    if dirs.generation(space)? != Some(identity) {
+        return Err(LexicalOpenError::Unaddressed {
+            space,
+            reason: "space generation changed during lexical open".to_owned(),
+        });
     }
     Ok(())
 }
 
-/// Move `src` onto `live`, replacing any incomplete `live` directory.
-fn promote_swap_dir(src: &Path, live: &Path) -> std::io::Result<()> {
-    if live.exists() {
-        fs::remove_dir_all(live)?;
-    }
-    fs::rename(src, live)
-}
-
-/// Append `suffix` to a path's final component (e.g. `foo` → `foo.rebuild`).
-fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
-    let mut buf = p.as_os_str().to_owned();
-    buf.push(suffix);
-    PathBuf::from(buf)
-}
-
-/// True iff `dir` is a fully-committed brain index: it opens as a tantivy
-/// index and its `meta.json` carries a payload this build can query.
-/// A freshly-created-but-never-committed index (no payload) reads as
-/// incomplete, which is exactly what keeps a half-built `.rebuild` from
-/// being promoted over live data.
-fn is_completed_index(dir: &Path, schema: &Schema) -> bool {
-    if !dir.join("meta.json").is_file() {
-        return false;
-    }
-    let Ok(index) = Index::open_in_dir(dir) else {
-        return false;
+fn admit_scopes(
+    dirs: &dyn LexicalDirs,
+    space: SpaceAddress,
+    identity: LexicalGenerationIdentity,
+) -> Result<(KeyedLexicalDirectory, KeyedLexicalDirectory), LexicalOpenError> {
+    let admit = |scope| {
+        let directory = dirs.admit(space, identity, scope)?;
+        if directory.space != space || directory.identity != identity || directory.scope != scope {
+            return Err(LexicalOpenError::Key {
+                space,
+                scope,
+                source: LexicalCipherError::ScopeMismatch,
+            });
+        }
+        Ok(directory)
     };
-    matches!(inspect_index(&index, schema), IndexStatus::Ready)
+    let memory = admit(LexicalScope::MemoryText)?;
+    let statements = admit(LexicalScope::StatementText)?;
+    if memory.path == statements.path {
+        return Err(LexicalOpenError::Unaddressed {
+            space,
+            reason: "lexical scopes share a directory".to_owned(),
+        });
+    }
+    Ok((memory, statements))
 }
 
-/// Keep a schema-mismatched index off the query path.
-fn inspect_opened_index(index: Index, schema: Schema) -> (Index, IndexStatus) {
-    let status = inspect_index(&index, &schema);
+#[derive(Clone, Copy)]
+enum IndexProbe {
+    Metadata,
+    SwapCandidate,
+}
+
+fn open_present(
+    admission: &KeyedLexicalDirectory,
+    schema: &Schema,
+    probe: IndexProbe,
+) -> Result<Option<(Index, IndexStatus)>, LexicalOpenError> {
+    let directory = match EncryptedDirectory::open(admission.clone()) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(admission.open_error(error)),
+    };
+    if !directory
+        .exists(Path::new(META_FILE))
+        .map_err(|error| admission.open_error(error))?
+    {
+        // Interrupted creation can publish the manifest before the first commit metadata.
+        match directory.atomic_read(Path::new(MANAGED_FILE)) {
+            Ok(_) | Err(OpenReadError::FileDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(admission.open_error(error)),
+        }
+    }
+    let has_manifest = directory
+        .exists(Path::new(MANAGED_FILE))
+        .map_err(|error| admission.open_error(error))?;
+    let index = match Index::open(directory.clone()) {
+        Ok(index) => index,
+        Err(error @ TantivyError::DataCorruption(_)) => {
+            directory
+                .atomic_read(Path::new(META_FILE))
+                .map_err(|error| admission.open_error(error))?;
+            return Ok(Some((
+                Index::create_in_ram(schema.clone()),
+                IndexStatus::NeedsRebuild {
+                    reason: RebuildReason::OpenFailed(error.to_string()),
+                },
+            )));
+        }
+        Err(error) => return Err(admission.open_error(error)),
+    };
+    let meta = index
+        .load_metas()
+        .map_err(|error| admission.open_error(error))?;
+    let complete_components = match probe {
+        IndexProbe::Metadata => true,
+        IndexProbe::SwapCandidate => has_committed_components(admission, &index, &meta)?,
+    };
+    let status = if !has_manifest {
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::OpenFailed("managed file manifest is missing".to_owned()),
+        }
+    } else if !complete_components {
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::OpenFailed("committed segment component is missing".to_owned()),
+        }
+    } else {
+        inspect_index(&meta, schema)
+    };
     let index = if matches!(
         status,
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::SchemaMismatch
         }
     ) {
-        Index::create_in_ram(schema)
+        Index::create_in_ram(schema.clone())
     } else {
         index
     };
-    (index, status)
+    Ok(Some((index, status)))
+}
+
+fn open_or_create(
+    admission: KeyedLexicalDirectory,
+    schema: Schema,
+    opened: Option<(Index, IndexStatus)>,
+) -> Result<(IndexHandle, IndexStatus), LexicalOpenError> {
+    let (index, status) = match opened {
+        Some(opened) => opened,
+        None => match create_fresh(admission.clone(), schema.clone()) {
+            Ok(index) => (
+                index,
+                IndexStatus::NeedsRebuild {
+                    reason: RebuildReason::FreshDirectory,
+                },
+            ),
+            Err(
+                error @ LexicalOpenError::Create {
+                    source: TantivyError::IndexAlreadyExists,
+                    ..
+                },
+            ) => open_present(&admission, &schema, IndexProbe::Metadata)?.ok_or(error)?,
+            Err(error) => return Err(error),
+        },
+    };
+    Ok((IndexHandle::new(index, admission), status))
+}
+
+#[derive(Clone, Copy)]
+enum SwapWinner {
+    Live,
+    Rebuild,
+    Backup,
+}
+
+struct SwapRecovery<'a> {
+    live: &'a KeyedLexicalDirectory,
+    rebuild: KeyedLexicalDirectory,
+    backup: KeyedLexicalDirectory,
+    winner: Option<SwapWinner>,
+    opened_live: Option<(Index, IndexStatus)>,
+}
+
+impl SwapRecovery<'_> {
+    fn apply(self, schema: &Schema) -> Result<Option<(Index, IndexStatus)>, LexicalOpenError> {
+        let Some(winner) = self.winner else {
+            return Ok(self.opened_live);
+        };
+        let live = self.live.path();
+        let backup = self.backup.path();
+        let rebuild = self.rebuild.path();
+        let failure = |source| LexicalOpenError::Reconcile {
+            space: self.live.space,
+            path: live.to_path_buf(),
+            source,
+        };
+        let parent = File::open(parent_directory(live).map_err(failure)?).map_err(failure)?;
+        let promoted = match winner {
+            SwapWinner::Live => None,
+            SwapWinner::Rebuild => Some(rebuild),
+            SwapWinner::Backup => Some(backup),
+        };
+        if let Some(source) = promoted {
+            remove_swap_dir(live).map_err(failure)?;
+            fs::rename(source, live).map_err(failure)?;
+        }
+        parent.sync_all().map_err(failure)?;
+        let opened = if promoted.is_some() {
+            let opened = open_present(self.live, schema, IndexProbe::Metadata)?;
+            if !is_completed_index(&opened) {
+                return Err(self.live.open_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "promoted lexical index is no longer complete",
+                )));
+            }
+            opened
+        } else {
+            self.opened_live
+        };
+        remove_swap_dir(rebuild).map_err(failure)?;
+        remove_swap_dir(backup).map_err(failure)?;
+        parent.sync_all().map_err(failure)?;
+        Ok(opened)
+    }
+}
+
+/// Check all swap candidates before authorizing any rename or removal.
+fn recover_interrupted_swap<'a>(
+    live: &'a KeyedLexicalDirectory,
+    schema: &Schema,
+) -> Result<SwapRecovery<'a>, LexicalOpenError> {
+    let rebuild = live.rebuild();
+    let backup = live.sibling(BACKUP_SUFFIX);
+    let has_rebuild = swap_dir_exists(&rebuild)?;
+    let has_backup = swap_dir_exists(&backup)?;
+    let probe = if has_rebuild || has_backup {
+        IndexProbe::SwapCandidate
+    } else {
+        IndexProbe::Metadata
+    };
+    let opened_live = open_present(live, schema, probe)?;
+    let winner = if matches!(probe, IndexProbe::SwapCandidate) {
+        let rebuild_complete = is_completed_index(&open_present(&rebuild, schema, probe)?);
+        let backup_complete = is_completed_index(&open_present(&backup, schema, probe)?);
+        if is_completed_index(&opened_live) {
+            Some(SwapWinner::Live)
+        } else if rebuild_complete {
+            Some(SwapWinner::Rebuild)
+        } else if backup_complete {
+            Some(SwapWinner::Backup)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(SwapRecovery {
+        live,
+        rebuild,
+        backup,
+        winner,
+        opened_live,
+    })
+}
+
+fn swap_dir_exists(admission: &KeyedLexicalDirectory) -> Result<bool, LexicalOpenError> {
+    match fs::symlink_metadata(admission.path()) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(admission.open_error(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "lexical swap path is not a directory",
+        ))),
+        Err(error) => Err(admission.open_error(error)),
+    }
+}
+
+fn remove_swap_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn parent_directory(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "index path has no parent"))
+}
+
+fn is_completed_index(opened: &Option<(Index, IndexStatus)>) -> bool {
+    // The directory authenticates the owning generation on every metadata record.
+    matches!(opened, Some((_, IndexStatus::Ready)))
+}
+
+fn has_committed_components(
+    admission: &KeyedLexicalDirectory,
+    index: &Index,
+    meta: &IndexMeta,
+) -> Result<bool, LexicalOpenError> {
+    let mut complete = true;
+    for segment in &meta.segments {
+        let components = [
+            SegmentComponent::Terms,
+            SegmentComponent::Store,
+            SegmentComponent::Postings,
+            SegmentComponent::Positions,
+            SegmentComponent::FastFields,
+            SegmentComponent::FieldNorms,
+        ];
+        for component in components
+            .into_iter()
+            .chain(segment.has_deletes().then_some(SegmentComponent::Delete))
+        {
+            match index
+                .directory()
+                .open_read(&segment.relative_path(component))
+            {
+                Ok(_) => {}
+                Err(OpenReadError::FileDoesNotExist(_)) => complete = false,
+                Err(error) => return Err(admission.open_error(error)),
+            }
+        }
+    }
+    Ok(complete)
 }
 
 /// A committed index carries the stemming language used for its terms.
-fn inspect_index(index: &Index, schema: &Schema) -> IndexStatus {
-    if &index.schema() != schema {
+fn inspect_index(meta: &IndexMeta, schema: &Schema) -> IndexStatus {
+    if &meta.schema != schema {
         return IndexStatus::NeedsRebuild {
             reason: RebuildReason::SchemaMismatch,
         };
     }
-    let meta = match index.load_metas() {
-        Ok(m) => m,
-        Err(err) => {
-            return IndexStatus::NeedsRebuild {
-                reason: RebuildReason::OpenFailed(err.to_string()),
-            };
-        }
-    };
-
     let Some(raw) = meta.payload.as_ref() else {
-        // Created and never committed against. Reads are not refused — they
-        // match nothing — but the space's rows are not in this index and
-        // nothing but a rebuild can put them there.
         return IndexStatus::NeedsRebuild {
             reason: RebuildReason::FreshDirectory,
         };
     };
-
-    let parsed: Result<BrainSchemaPayload, _> = serde_json::from_str(raw);
+    let parsed: Result<LexicalCommitPayload, _> = serde_json::from_str(raw);
     match parsed {
         Ok(payload) if payload.lexical_language != tokenizer::active_lexical_language() => {
             IndexStatus::NeedsRebuild {
@@ -726,9 +1147,38 @@ fn inspect_index(index: &Index, schema: &Schema) -> IndexStatus {
     }
 }
 
-fn create_fresh(dir: &Path, schema: Schema) -> Result<Index, OpenError> {
-    Index::create_in_dir(dir, schema).map_err(|source| OpenError::Create {
-        path: dir.to_path_buf(),
+/// Create an index in an admitted live or rebuild directory.
+pub fn create_fresh(
+    admission: KeyedLexicalDirectory,
+    schema: Schema,
+) -> Result<Index, LexicalOpenError> {
+    let space = admission.space;
+    let path = admission.path.clone();
+    fs::create_dir_all(&path).map_err(|source| LexicalOpenError::Mkdir {
+        space,
+        path: path.clone(),
+        source,
+    })?;
+    let create = || -> tantivy::Result<Index> {
+        let directory = EncryptedDirectory::open(admission)?;
+        if Index::exists(&directory)? {
+            return Err(TantivyError::IndexAlreadyExists);
+        }
+        match directory.atomic_read(Path::new(MANAGED_FILE)) {
+            Ok(_) | Err(OpenReadError::FileDoesNotExist(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = directory.acquire_lock(&META_LOCK)?;
+        if Index::exists(&directory)? {
+            return Err(TantivyError::IndexAlreadyExists);
+        }
+        let index = Index::create(directory, schema, Default::default())?;
+        File::open(parent_directory(&path)?)?.sync_all()?;
+        Ok(index)
+    };
+    create().map_err(|source| LexicalOpenError::Create {
+        space,
+        path,
         source,
     })
 }
@@ -860,6 +1310,7 @@ pub struct LexicalIndexes {
     writers: WriterPermits,
     resident: RwLock<Resident>,
     clock: AtomicU64,
+    withdrawal: AtomicU64,
 }
 
 struct Resident {
@@ -882,6 +1333,7 @@ impl LexicalIndexes {
                 open: HashMap::new(),
             }),
             clock: AtomicU64::new(0),
+            withdrawal: AtomicU64::new(0),
         }
     }
 
@@ -918,66 +1370,59 @@ impl LexicalIndexes {
         resident.open.contains_key(&space)
     }
 
-    /// The space's indexes, opened on first touch.
-    ///
-    /// A cached hit takes a read guard and touches one atomic, so a read in
-    /// one space is never serialised behind a read in another.
-    pub fn get(&self, space: SpaceAddress) -> Result<Arc<SpaceLexical>, LexicalOpenError> {
-        {
-            let resident = self
-                .resident
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = resident.open.get(&space) {
-                let lexical = Arc::clone(&entry.lexical);
-                entry.last_used.store(self.tick(), Ordering::Relaxed);
-                return Ok(lexical);
-            }
-        }
-
-        let startup = SpaceLexical::open(self.dirs.as_ref(), space)?;
-        self.record_status(space, LexicalScope::MemoryText, &startup.memory_status);
-        self.record_status(
-            space,
-            LexicalScope::StatementText,
-            &startup.statements_status,
-        );
-        let lexical = startup.lexical;
-        self.insert(Arc::clone(&lexical));
-        Ok(lexical)
+    /// Check that the cache still owns the specific admitted bundle.
+    pub fn owns(&self, bundle: &Arc<SpaceLexical>) -> bool {
+        self.resident
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open
+            .get(&bundle.space)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.lexical, bundle))
     }
 
-    /// The space's indexes for a read: the resident entry, or the indexes
-    /// already on disk. Creates nothing. `None` when the space has no index
-    /// directories, which a reader answers as no lexical documents.
+    /// The current generation's indexes, opened on first touch.
+    pub fn get(&self, space: SpaceAddress) -> Result<Arc<SpaceLexical>, LexicalOpenError> {
+        let identity = require_generation(self.dirs.as_ref(), space)?;
+        if let Some(lexical) = self.cached(space, identity) {
+            return Ok(lexical);
+        }
+        let withdrawal = self.withdrawal.load(Ordering::Acquire);
+        let startup = SpaceLexical::open_generation(self.dirs.as_ref(), space, identity)?;
+        self.record_startup(&startup);
+        self.insert(startup.lexical, false, withdrawal)
+    }
+
+    /// Return only an existing resident or on-disk index for the current generation.
     pub fn get_existing(
         &self,
         space: SpaceAddress,
     ) -> Result<Option<Arc<SpaceLexical>>, LexicalOpenError> {
-        {
-            let resident = self
-                .resident
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = resident.open.get(&space) {
-                let lexical = Arc::clone(&entry.lexical);
-                entry.last_used.store(self.tick(), Ordering::Relaxed);
-                return Ok(Some(lexical));
-            }
-        }
-
-        let Some(startup) = SpaceLexical::open_existing(self.dirs.as_ref(), space)? else {
+        let Some(identity) = self.dirs.generation(space)? else {
             return Ok(None);
         };
-        self.record_status(space, LexicalScope::MemoryText, &startup.memory_status);
-        self.record_status(
-            space,
-            LexicalScope::StatementText,
-            &startup.statements_status,
-        );
-        let lexical = startup.lexical;
-        self.insert(Arc::clone(&lexical));
-        Ok(Some(lexical))
+        self.get_existing_generation(space, identity)
+    }
+
+    /// Return a reader bundle only for the caller's pinned physical generation.
+    pub fn get_existing_generation(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> Result<Option<Arc<SpaceLexical>>, LexicalOpenError> {
+        if self.dirs.generation(space)? != Some(identity) {
+            return Ok(None);
+        }
+        if let Some(lexical) = self.cached(space, identity) {
+            return Ok(Some(lexical));
+        }
+        let withdrawal = self.withdrawal.load(Ordering::Acquire);
+        let Some(startup) =
+            SpaceLexical::open_existing_generation(self.dirs.as_ref(), space, identity)?
+        else {
+            return Ok(None);
+        };
+        self.record_startup(&startup);
+        self.insert(startup.lexical, false, withdrawal).map(Some)
     }
 
     pub fn open_with_status(
@@ -985,18 +1430,41 @@ impl LexicalIndexes {
         space: SpaceAddress,
     ) -> Result<SpaceLexicalStartup, LexicalOpenError> {
         let startup = SpaceLexical::open(self.dirs.as_ref(), space)?;
+        self.replace(Arc::clone(&startup.lexical))?;
+        self.record_startup(&startup);
+        Ok(startup)
+    }
+
+    pub fn replace(&self, lexical: Arc<SpaceLexical>) -> Result<(), LexicalOpenError> {
+        self.insert(lexical, true, self.withdrawal.load(Ordering::Acquire))
+            .map(drop)
+    }
+
+    fn cached(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> Option<Arc<SpaceLexical>> {
+        let resident = self
+            .resident
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = resident.open.get(&space)?;
+        if entry.lexical.identity() != identity {
+            return None;
+        }
+        entry.last_used.store(self.tick(), Ordering::Relaxed);
+        Some(Arc::clone(&entry.lexical))
+    }
+
+    fn record_startup(&self, startup: &SpaceLexicalStartup) {
+        let space = startup.lexical.space;
         self.record_status(space, LexicalScope::MemoryText, &startup.memory_status);
         self.record_status(
             space,
             LexicalScope::StatementText,
             &startup.statements_status,
         );
-        self.replace(Arc::clone(&startup.lexical));
-        Ok(startup)
-    }
-
-    pub fn replace(&self, lexical: Arc<SpaceLexical>) {
-        self.insert(lexical);
     }
 
     /// Drop the space's resident entry. A holder that already took the `Arc`
@@ -1009,17 +1477,64 @@ impl LexicalIndexes {
         resident.open.remove(&space).is_some()
     }
 
-    fn insert(&self, lexical: Arc<SpaceLexical>) {
+    /// Invalidate an admitted generation and any opens already in flight.
+    pub fn withdraw_generation(&self, space: SpaceAddress, identity: LexicalGenerationIdentity) {
         let mut resident = self
             .resident
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.withdrawal.fetch_add(1, Ordering::Release);
+        if resident
+            .open
+            .get(&space)
+            .is_some_and(|entry| entry.lexical.identity() == identity)
+        {
+            resident.open.remove(&space);
+        }
+    }
+
+    pub fn contains_generation(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> bool {
+        self.resident
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open
+            .get(&space)
+            .is_some_and(|entry| entry.lexical.identity() == identity)
+    }
+
+    fn insert(
+        &self,
+        lexical: Arc<SpaceLexical>,
+        replace: bool,
+        withdrawal: u64,
+    ) -> Result<Arc<SpaceLexical>, LexicalOpenError> {
         let space = lexical.space;
+        confirm_generation(self.dirs.as_ref(), space, lexical.identity())?;
+        let mut resident = self
+            .resident
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.withdrawal.load(Ordering::Acquire) != withdrawal {
+            return Err(LexicalOpenError::Unaddressed {
+                space,
+                reason: "lexical admission was withdrawn during open".into(),
+            });
+        }
         let last_used = self.tick();
+        if let Some(entry) = resident.open.get(&space) {
+            if !replace && entry.lexical.identity() == lexical.identity() {
+                entry.last_used.store(last_used, Ordering::Relaxed);
+                return Ok(Arc::clone(&entry.lexical));
+            }
+        }
         resident.open.insert(
             space,
             Entry {
-                lexical,
+                lexical: Arc::clone(&lexical),
                 last_used: AtomicU64::new(last_used),
             },
         );
@@ -1034,6 +1549,7 @@ impl LexicalIndexes {
             // drops it; the resident set is the cap plus in-flight holders.
             resident.open.remove(&evict);
         }
+        Ok(lexical)
     }
 
     fn tick(&self) -> u64 {
@@ -1090,6 +1606,14 @@ pub fn schema_payload_json() -> String {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use crate as brain_index;
+#[cfg(test)]
+#[path = "../../tests/support/lexical.rs"]
+mod fixture;
+#[cfg(test)]
+use fixture::{admission as lexical_test_admission, TestDirs};
+
 /// Measured per-unit storage floor for the lexical indexes: what the two
 /// tantivy directories cost EMPTY, before a single document. Multiplied by the
 /// unit count, this is the number that decides how finely physical storage can
@@ -1115,12 +1639,60 @@ mod tantivy_floor {
         total
     }
 
+    struct FloorCipher(LexicalGenerationIdentity);
+
+    impl LexicalCipher for FloorCipher {
+        fn identity(&self) -> LexicalGenerationIdentity {
+            self.0
+        }
+
+        fn scope(&self) -> LexicalScope {
+            LexicalScope::StatementText
+        }
+
+        fn new_file_id(&self) -> Result<[u8; 16], LexicalCipherError> {
+            Ok(*brain_core::SpaceId::new().0.as_bytes())
+        }
+
+        fn seal(
+            &self,
+            _: &crate::LexicalFileRecord<'_>,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, LexicalCipherError> {
+            let mut file_bytes = vec![0; self.sealed_overhead()];
+            file_bytes.extend_from_slice(plaintext);
+            Ok(file_bytes)
+        }
+
+        fn open(
+            &self,
+            _: &crate::LexicalFileRecord<'_>,
+            sealed: &[u8],
+        ) -> Result<Vec<u8>, LexicalCipherError> {
+            sealed
+                .get(self.sealed_overhead()..)
+                .map(<[u8]>::to_vec)
+                .ok_or(LexicalCipherError::MalformedEnvelope)
+        }
+    }
+
     #[test]
     fn an_empty_lexical_index_floor() {
         let dir = tempfile::tempdir().unwrap();
         let stmts = dir.path().join("statements");
-        std::fs::create_dir_all(&stmts).unwrap();
-        let idx = create_fresh(&stmts, statements_schema()).expect("create");
+        let space = SpaceAddress::new(1.into(), brain_core::SpaceId::new());
+        let identity =
+            LexicalGenerationIdentity::new([1; 16], *space.space().0.as_bytes(), [2; 16])
+                .expect("fixture generation");
+        let admission = KeyedLexicalDirectory::new(
+            stmts.clone(),
+            space,
+            identity,
+            LexicalScope::StatementText,
+            Arc::new(FloorCipher(identity)),
+        )
+        .expect("fixture admission");
+        let idx = create_fresh(admission, statements_schema()).expect("create");
         // A writer is what a live shard holds open; its heap is the real
         // per-unit RAM cost, separate from the bytes on disk.
         let writer = idx.writer::<tantivy::TantivyDocument>(15_000_000);

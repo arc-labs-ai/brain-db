@@ -12,6 +12,7 @@ description = "Cognitive operations: encode, recall, plan, reason, forget."
 rerank = ["dep:brain-rerank", "brain-planner/rerank"]
 
 [dependencies]
+brain-crypto = { path = "../brain-crypto" }
 brain-core = { path = "../brain-core" }
 brain-protocol = { path = "../brain-protocol" }
 brain-planner = { path = "../brain-planner" }
@@ -61,7 +62,6 @@ glommio = { workspace = true }
 futures-lite = { workspace = true }
 
 [dev-dependencies]
-brain-crypto = { path = "../brain-crypto" }
 criterion.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

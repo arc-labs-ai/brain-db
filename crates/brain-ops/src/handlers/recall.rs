@@ -7,22 +7,24 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_core::{nodes::EventDistinctKey, StatementObject};
 use brain_index::RankedItemId;
-use brain_planner::config::StatementCandidateLimit;
 use brain_planner::executor::statement_lanes::{
     StatementExhaustion, StatementLane, StatementLanes,
 };
 use brain_planner::executor::{
-    statement_vector_cue, ExactRecallInputs, ExactRecallMetrics, QueryDeadline,
-    QueryExecutionError, RecallLaneMetrics, ResidentSpaceRead, ResidentSpaceRecordsError,
-    ResidentSpaceVectors, ResidentStatementVectorScorer, StatementVectorAdmission,
-    StatementVectorWidth,
+    execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
+    EventOperand, EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome,
+    ExactRecallInputs, ExactRecallMetrics, QueryDeadline, QueryExecutionError, RecallLaneMetrics,
+    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors,
+    ResidentStatementVectorScorer, StatementVectorAdmission, StatementVectorWidth,
 };
+use brain_planner::plan::recall::ScopedRecallLoweringError;
 use brain_planner::query::{
     AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse, GraphExpand, Hydrate,
-    LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorMetrics, PhysicalPlan,
-    PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan, SpacePlanContext, SpaceStats,
-    EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
+    LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget, OperatorMetrics,
+    PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan, SpacePlanContext,
+    SpaceStats, EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -38,7 +40,12 @@ use brain_protocol::envelope::response::{
     RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
     RecallTraceSpaceRead, RecallTraceStatementSource,
 };
-use brain_protocol::RetrieverNameWire;
+use brain_protocol::ops::memory::{
+    validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
+    EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
+    EventWitnessesWire, TraceSpan, EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS,
+};
+use brain_protocol::{RetrieverNameWire, ServerRequestId};
 
 use brain_planner::resolution::{
     CellReading, DisplacingState, DropReason, EmptyReason, EvidenceGap, Shape, ShapeOutcome, Want,
@@ -46,7 +53,7 @@ use brain_planner::resolution::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::limits;
+use crate::handlers::{cursor::PageBudget, limits};
 
 pub use brain_planner::query::MAX_RECALL_RESULTS;
 
@@ -63,6 +70,332 @@ pub const DEFAULT_RECALL_RESULTS: u32 = 50;
 /// `HashSet` for the post-filter pass. The bound is generous — far above any
 /// legitimate scoping need.
 pub const MAX_RECALL_FILTER_ENTRIES: usize = 1024;
+
+const EVENT_SCAN_ROWS: u64 = 4_096;
+const EVENT_WORK: OperatorBudget = OperatorBudget::new(
+    EVENT_SCAN_ROWS,
+    EVENT_SCAN_ROWS,
+    (brain_protocol::MAX_PAYLOAD_BYTES / 2) as u64,
+    (EVENT_MAX_INTERSECT_OPERANDS * EVENT_MAX_FILTERS_PER_KIND) as u64,
+);
+
+/// An explicit operator validated for the exact-space RECALL path.
+pub struct EventRecall {
+    operator: EventOperator,
+    page_size: usize,
+}
+
+type PreparedEventRecall<'a> = (EventRecall, Option<&'a [u8]>);
+
+impl EventRecall {
+    pub fn prepare(req: &RecallRequest) -> Result<Option<PreparedEventRecall<'_>>, OpError> {
+        let Some(event) = &req.event_operator else {
+            return Ok(None);
+        };
+        require_exact_recall_scope(req)?;
+        validate_event_operator(req, MAX_RECALL_RESULTS).map_err(event_input_error)?;
+        if !req.claims_cursor.is_empty() {
+            return Err(OpError::InvalidRequest(
+                "recall: claims_cursor needs want Set".into(),
+            ));
+        }
+        let (operation, projection, page_size, cursor) = match event {
+            EventOperatorWire::List {
+                operand,
+                projection,
+                page_size,
+                cursor,
+            } => (
+                EventOperation::List(event_operand(operand)?),
+                projection,
+                *page_size,
+                cursor.as_ref(),
+            ),
+            EventOperatorWire::CountDistinct {
+                operand,
+                projection,
+            } => (
+                EventOperation::CountDistinct(event_operand(operand)?),
+                projection,
+                None,
+                None,
+            ),
+            EventOperatorWire::Intersect {
+                operands,
+                projection,
+                page_size,
+                cursor,
+            } => (
+                EventOperation::Intersect(
+                    operands
+                        .iter()
+                        .map(event_operand)
+                        .collect::<Result<_, _>>()?,
+                ),
+                projection,
+                *page_size,
+                cursor.as_ref(),
+            ),
+            EventOperatorWire::TimeWindow {
+                operand,
+                interval,
+                projection,
+                page_size,
+                cursor,
+            } => (
+                EventOperation::TimeWindow {
+                    operand: event_operand(operand)?,
+                    interval: *interval,
+                },
+                projection,
+                *page_size,
+                cursor.as_ref(),
+            ),
+        };
+        let projection = match projection {
+            EventProjectionWire::EventId {} => EventDistinctProjection::EventId,
+            EventProjectionWire::Value { schema_type } => EventDistinctProjection::Value {
+                schema_type: *schema_type,
+            },
+        };
+        let operator = EventOperator::new(operation, projection).map_err(event_input_error)?;
+        let page_size = page_size.unwrap_or(DEFAULT_RECALL_RESULTS) as usize;
+        Ok(Some((
+            Self {
+                operator,
+                page_size,
+            },
+            cursor.map(AsRef::as_ref),
+        )))
+    }
+
+    /// Bind continuation to the normalized operands, projection and window.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"brain-db:event-operator");
+        let operands = match self.operator.operation() {
+            EventOperation::List(operand) => {
+                digest.update(&[0]);
+                std::slice::from_ref(operand)
+            }
+            EventOperation::CountDistinct(operand) => {
+                digest.update(&[1]);
+                std::slice::from_ref(operand)
+            }
+            EventOperation::Intersect(operands) => {
+                digest.update(&[2]);
+                operands.as_slice()
+            }
+            EventOperation::TimeWindow { operand, interval } => {
+                digest.update(&[3]);
+                digest.update(&interval.start_unix_nanos().to_be_bytes());
+                digest.update(&interval.end_unix_nanos().to_be_bytes());
+                std::slice::from_ref(operand)
+            }
+        };
+        match self.operator.projection() {
+            EventDistinctProjection::EventId => digest.update(&[0]),
+            EventDistinctProjection::Value { schema_type: None } => digest.update(&[1]),
+            EventDistinctProjection::Value {
+                schema_type: Some(id),
+            } => {
+                digest.update(&[2]);
+                digest.update(&id.raw().to_be_bytes())
+            }
+        };
+        digest.update(&[operands.len() as u8]);
+        for operand in operands {
+            digest.update(&[operand.entities().len() as u8]);
+            for entity in operand.entities() {
+                digest.update(&entity.to_bytes());
+            }
+            digest.update(&[operand.predicates().len() as u8]);
+            for predicate in operand.predicates() {
+                digest.update(&predicate.raw().to_be_bytes());
+            }
+        }
+        *digest.finalize().as_bytes()
+    }
+
+    pub fn execute(
+        self,
+        pinned: &ResidentRecallRead<'_>,
+        after: Option<&EventDistinctKey>,
+        visible: impl FnMut(
+            &brain_metadata::EventPosting,
+            Option<brain_metadata::EventTimeSource>,
+        ) -> Result<bool, OpError>,
+    ) -> Result<EventRecallOutcome, OpError> {
+        if EXACT_RECALL_BUDGET.admit(&[EVENT_WORK]).is_err() {
+            return Ok(EventRecallOutcome::incomplete(
+                EventIncompleteReasonWire::WorkBudgetExhausted,
+            ));
+        }
+        let mut fill = PageBudget::for_response(self.page_size).start();
+        let mut encoded = Vec::new();
+        let mut projection_failure = None;
+        let outcome =
+            execute_event_operator(pinned, &self.operator, after, EVENT_WORK, visible, |row| {
+                let projected = (|| {
+                    let value = event_page_value(row.key().clone(), row.witnesses())?;
+                    encoded.clear();
+                    ciborium::into_writer(&value, &mut encoded)
+                        .map_err(|error| OpError::Internal(format!("event row encoding: {error}")))
+                })();
+                match projected {
+                    Ok(()) => fill.admit_bounded(encoded.len()),
+                    Err(error) => {
+                        projection_failure = Some(error);
+                        false
+                    }
+                }
+            })
+            .map_err(event_execution_error)?;
+        if let Some(error) = projection_failure {
+            return Err(error);
+        }
+        match outcome {
+            EventOperatorOutcome::CompletePage { values, next_after } => {
+                let values = values
+                    .into_iter()
+                    .map(|row| {
+                        let (key, witnesses) = row.into_parts();
+                        event_page_value(key, &witnesses)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(EventRecallOutcome(EventRecallCompletion::Page {
+                    values,
+                    next_after,
+                }))
+            }
+            EventOperatorOutcome::CompleteCount {
+                total,
+                witnesses,
+                more_witnesses,
+            } => Ok(EventRecallOutcome(EventRecallCompletion::Terminal(
+                EventResultWire::CompleteCount {
+                    total,
+                    witnesses: event_witnesses(&witnesses)?,
+                    more_witnesses,
+                },
+            ))),
+            EventOperatorOutcome::Incomplete(reason) => {
+                let reason = match reason {
+                    EventIncompleteReason::WorkBudgetExhausted => {
+                        EventIncompleteReasonWire::WorkBudgetExhausted
+                    }
+                    EventIncompleteReason::DeadlineExceeded => {
+                        EventIncompleteReasonWire::DeadlineExceeded
+                    }
+                    EventIncompleteReason::PageBudgetExhausted => {
+                        EventIncompleteReasonWire::PageBudgetExhausted
+                    }
+                };
+                Ok(EventRecallOutcome::incomplete(reason))
+            }
+        }
+    }
+}
+
+pub struct EventRecallOutcome(EventRecallCompletion);
+
+enum EventRecallCompletion {
+    Page {
+        values: Vec<EventPageValueWire>,
+        next_after: Option<EventDistinctKey>,
+    },
+    Terminal(EventResultWire),
+}
+
+impl EventRecallOutcome {
+    pub fn incomplete(reason: EventIncompleteReasonWire) -> Self {
+        Self(EventRecallCompletion::Terminal(
+            EventResultWire::Incomplete { reason },
+        ))
+    }
+
+    pub fn respond(
+        self,
+        release: impl FnOnce(Option<EventDistinctKey>) -> Result<Option<Vec<u8>>, OpError>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        let result = match self.0 {
+            EventRecallCompletion::Page { values, next_after } => EventResultWire::CompletePage {
+                values,
+                next_cursor: release(next_after)?.map(Into::into),
+            },
+            EventRecallCompletion::Terminal(result) => {
+                release(None)?;
+                result
+            }
+        };
+        Ok(RecallResponseFrame::for_event(result, None))
+    }
+}
+
+fn event_operand(operand: &EventOperandWire) -> Result<EventOperand, OpError> {
+    EventOperand::new(
+        operand.entity_ids().collect(),
+        operand.predicate_ids().to_vec(),
+    )
+    .map_err(event_input_error)
+}
+
+fn event_input_error(error: brain_core::Error) -> OpError {
+    match error {
+        brain_core::Error::InvalidArgument(message) => OpError::InvalidRequest(message),
+        error => OpError::Internal(error.to_string()),
+    }
+}
+
+fn event_execution_error(error: EventOperatorError<OpError>) -> OpError {
+    match error {
+        EventOperatorError::InvalidContinuation => {
+            OpError::InvalidRequest("event cursor is invalid or stale".into())
+        }
+        EventOperatorError::Interrupted(cause) => OpError::RecallInterrupted(cause),
+        EventOperatorError::Records(cause) => OpError::Internal(format!("event records: {cause}")),
+        EventOperatorError::Visibility(cause) => cause,
+    }
+}
+
+fn event_page_value(
+    key: EventDistinctKey,
+    witnesses: &[brain_metadata::EventWitness],
+) -> Result<EventPageValueWire, OpError> {
+    let value = match key {
+        EventDistinctKey::EventId(id) => EventValueWire::EventId {
+            event_id: id.to_bytes(),
+        },
+        EventDistinctKey::Value(key) => match StatementObject::from(key) {
+            StatementObject::Entity(entity_id) => EventValueWire::Entity {
+                entity_id: entity_id.into(),
+            },
+            StatementObject::Value(value) => EventValueWire::Scalar {
+                value: brain_protocol::statement_value_to_wire(&value),
+            },
+            _ => return Err(OpError::Internal("invalid stored event value".into())),
+        },
+    };
+    EventPageValueWire::new(value, event_witnesses(witnesses)?)
+        .map_err(|error| OpError::Internal(error.to_string()))
+}
+
+fn event_witnesses(
+    witnesses: &[brain_metadata::EventWitness],
+) -> Result<EventWitnessesWire, OpError> {
+    let witnesses = witnesses
+        .iter()
+        .map(|witness| {
+            let span = TraceSpan::new(witness.start(), witness.end())
+                .map_err(|error| OpError::Internal(error.to_string()))?;
+            Ok(EventWitnessWire {
+                memory_id: witness.memory().to_be_bytes(),
+                span,
+            })
+        })
+        .collect::<Result<Vec<_>, OpError>>()?;
+    EventWitnessesWire::try_from(witnesses).map_err(|error| OpError::Internal(error.to_string()))
+}
 
 /// A claim request: the caller-declared cell, the claim shape asked for and,
 /// for a paged `SET`, where the previous page ended.
@@ -120,6 +453,15 @@ impl ClaimCursor {
     }
 }
 
+fn require_exact_recall_scope(req: &RecallRequest) -> Result<(), OpError> {
+    if req.scope != RecallScopeWire::Space {
+        return Err(OpError::InvalidRequest(
+            "recall requires exactly one space".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates the exact-space shape of a recall and extracts its claim request.
 ///
 /// A claim request is addressed only by `resolved_cell`; the cue and
@@ -129,9 +471,10 @@ impl ClaimCursor {
 fn refuse_unsupported_resident_recall(
     req: &mut RecallRequest,
 ) -> Result<Option<ClaimRequest>, OpError> {
-    if req.scope != RecallScopeWire::Space {
+    require_exact_recall_scope(req)?;
+    if req.event_operator.is_some() {
         return Err(OpError::InvalidRequest(
-            "recall requires exactly one space".into(),
+            "event_operator requires event recall dispatch".into(),
         ));
     }
     req.session_filter = req
@@ -274,7 +617,6 @@ fn resident_recall_plan(
 
 /// A passage query normalized for the exact space read owner.
 pub struct ResidentRecall {
-    diversity_threshold: f32,
     request: RecallRequest,
     claim: Option<ClaimRequest>,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
@@ -282,7 +624,9 @@ pub struct ResidentRecall {
     statement_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
     statement_lanes: StatementLanes<'static>,
     occurrence_names: Option<Arc<brain_metadata::GenerationReadKeys>>,
-    statement_candidates: StatementCandidateLimit,
+    memory_retriever: Option<Arc<dyn brain_index::LexicalRetriever>>,
+    planner_config: PlannerConfig,
+    trace_identity: Option<(&'static str, ServerRequestId)>,
 }
 
 /// How a recall's query-cue embed went, as its trace reports it.
@@ -308,6 +652,21 @@ fn exact_resident_recall_plan(
     context: &SpacePlanContext<'_>,
     deadline: Instant,
 ) -> Result<(std::num::NonZeroUsize, PlannedRecall), OpError> {
+    let (bound, logical, lookup) =
+        resident_recall_binding(req, claim, semantic, identity, deadline)?;
+    Ok((
+        bound.limit(),
+        lower_resident_recall(&bound, &logical, lookup.as_ref(), context)?,
+    ))
+}
+
+fn resident_recall_binding(
+    req: &RecallRequest,
+    claim: Option<&ClaimRequest>,
+    semantic: SemanticInput,
+    identity: brain_storage::SpaceIdentity,
+    deadline: Instant,
+) -> Result<(BoundQuery, LogicalPlan, Option<ClaimLookup>), OpError> {
     let dimension = match semantic {
         SemanticInput::Present | SemanticInput::Deferred => Some(brain_embed::VECTOR_DIM),
         SemanticInput::Absent => None,
@@ -322,10 +681,7 @@ fn exact_resident_recall_plan(
                 .map_err(|error| OpError::InvalidRequest(format!("recall: {error}")))
         })
         .transpose()?;
-    Ok((
-        bound.limit(),
-        lower_resident_recall(&bound, &logical, lookup.as_ref(), context)?,
-    ))
+    Ok((bound, logical, lookup))
 }
 
 /// Inspect exact passage RECALL against the generation's statistics: the plan shows
@@ -491,15 +847,16 @@ impl ResidentRecall {
             (None, CueEmbedReport::default())
         };
         Ok(Self {
-            diversity_threshold: ctx.recall_diversity_threshold(),
             request: req,
             claim,
             query_vector,
             cue_embed,
-            statement_retriever: None,
+            statement_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
+            memory_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
+            trace_identity: None,
             occurrence_names: None,
             statement_lanes: StatementLanes::default(),
-            statement_candidates: ctx.planner_ctx.config.statement_candidates,
+            planner_config: ctx.planner_ctx.config,
         })
     }
 
@@ -554,31 +911,54 @@ impl ResidentRecall {
         }
     }
 
-    /// Plans this recall against [`resident_recall_stats`] of its cue, refusing a
-    /// plan over the cost budget or the exact scan cap before any row is read.
-    fn plan<K: brain_metadata::SubjectDataKeys>(
+    pub fn with_trace_identity(mut self, build: &'static str, request: ServerRequestId) -> Self {
+        if self.request.trace {
+            self.trace_identity = Some((build, request));
+        }
+        self
+    }
+
+    fn plan(
         &self,
-        resident: &ResidentSpaceRead,
+        identity: brain_storage::SpaceIdentity,
         deadline: &QueryDeadline,
-        keys: impl FnOnce(
-            Option<brain_core::SubjectId>,
-        ) -> Result<K, brain_metadata::GenerationKeyError>,
-    ) -> Result<(std::num::NonZeroUsize, PlannedRecall), OpError> {
+        stats: SpaceStats,
+        admitted: Option<&ResidentRecallRead<'_>>,
+    ) -> Result<PlannedRecall, OpError> {
         let semantic = if self.query_vector.is_some() {
             SemanticInput::Present
         } else {
             SemanticInput::Absent
         };
-        let stats = resident_recall_stats(resident, &self.request.cue_text, keys)?;
-        let config = PlannerConfig::default();
-        let (limit, planned) = exact_resident_recall_plan(
+        let (bound, logical, lookup) = resident_recall_binding(
             &self.request,
             self.claim.as_ref(),
             semantic,
-            resident.identity(),
-            &recall_plan_context(&config, stats),
+            identity,
             deadline.expires_at(),
         )?;
+        let context = recall_plan_context(&self.planner_config, stats);
+        let planned = match admitted {
+            Some(read) => read
+                .with_inventory(|inventory| {
+                    let slots = self.subject_slot_input(bound.scope(), inventory);
+                    PhysicalPlan::lower_exact_recall_planned_with_inventory(
+                        &bound,
+                        &logical,
+                        lookup.as_ref(),
+                        &context,
+                        &slots,
+                    )
+                })
+                .map_err(|error| match error {
+                    ScopedRecallLoweringError::Plan(error) => OpError::from(error),
+                    ScopedRecallLoweringError::Inventory(error) => OpError::space_records(
+                        ResidentSpaceRecordsError::SearchIndex(error.to_string()),
+                        OpError::RecallRecords,
+                    ),
+                })?,
+            None => lower_resident_recall(&bound, &logical, lookup.as_ref(), &context)?,
+        };
         let estimates = RecallEstimates::read(&ResidentRecallStats(&stats));
         tracing::debug!(
             estimated_cost_ms = planned.estimated_cost_ms(),
@@ -588,7 +968,7 @@ impl ResidentRecall {
             lexical_postings_precision = estimates.lexical_postings().label(),
             "recall planned"
         );
-        Ok((limit, planned))
+        Ok(planned)
     }
 
     pub fn execute<K: brain_metadata::SubjectDataKeys>(
@@ -613,25 +993,37 @@ impl ResidentRecall {
     }
 
     fn execute_inner<K: brain_metadata::SubjectDataKeys>(
-        self,
+        mut self,
         resident: &ResidentSpaceRead,
         deadline: QueryDeadline,
         txn_context: Option<RecallTxnContext>,
-        mut keys: impl FnMut(
-            Option<brain_core::SubjectId>,
-        ) -> Result<K, brain_metadata::GenerationKeyError>,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
         mut stages: Option<&mut ResidentRecallStages>,
     ) -> Result<RecallResponseFrame, OpError> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
-        let planned = self.plan(resident, &deadline, &mut keys);
-        if let Some(stages) = stages.as_deref_mut() {
-            stages.plan_end = Some(Instant::now());
+        let identity = resident.identity();
+        if self
+            .occurrence_names
+            .as_ref()
+            .is_some_and(|keys| keys.identity() != identity)
+        {
+            return Err(resident_recall_execution_error(
+                identity,
+                QueryExecutionError::ScopeMismatch,
+            ));
         }
-        let (limit, planned) = planned?;
-        let plan = planned.plan();
-        let identity = plan.scope().identity();
-        let req = self.request;
+        let statement_lanes = std::mem::take(&mut self.statement_lanes);
+        let req = &self.request;
+        let limit = req.max_results as usize;
         let now = crate::clock::now_unix_nanos();
+        let sessions = req.session_filter.as_deref().unwrap_or_default();
+        let admits_mention = |_, session: brain_core::SessionId| {
+            sessions.is_empty() || sessions.contains(&session.raw())
+        };
+        let kind = match req.kind_filter.as_deref() {
+            Some([kind]) => Some((*kind).into()),
+            _ => None,
+        };
         let mut inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
@@ -648,8 +1040,20 @@ impl ResidentRecall {
         )
         .with_salience_floor(req.salience_floor)
         .with_text(req.include_text)
-        .with_diversity_threshold(self.diversity_threshold)
-        .with_statement_lanes(self.statement_lanes, self.statement_candidates);
+        .with_statement_lanes(statement_lanes, self.planner_config.statement_candidates)
+        .with_passage_search(
+            self.occurrence_names
+                .as_deref()
+                .map(|keys| keys as &dyn brain_metadata::EntityKeys),
+            &admits_mention,
+            self.memory_retriever.as_deref(),
+            sessions,
+            kind,
+            req.include_graph,
+        );
+        if let Some((build, request)) = self.trace_identity {
+            inputs = inputs.with_trace_identity(build, request);
+        }
         if let Some(retriever) = self.statement_retriever.as_deref() {
             inputs = inputs.with_statement_search(
                 retriever,
@@ -658,42 +1062,53 @@ impl ResidentRecall {
             );
         }
         if let Some(txn) = txn_context {
-            crate::state::txn_lens::attach_recall_overlay(
+            inputs = crate::state::txn_lens::attach_recall_overlay(
                 &txn.store,
                 &txn.authority,
                 txn.txn_id,
-                &mut inputs,
+                inputs,
             )?;
         }
-        if let Some(stages) = stages.as_deref_mut() {
-            inputs = inputs.recording_retrieval_end(&mut stages.retrieve_end);
+        let (plan_end, retrieve_end) = match stages.as_deref_mut() {
+            Some(stages) => (Some(&mut stages.plan_end), Some(&mut stages.retrieve_end)),
+            None => (None, None),
+        };
+        if let Some(end) = retrieve_end {
+            inputs = inputs.recording_retrieval_end(end);
         }
-        let mut output = resident
-            .execute_exact_recall(
-                plan,
-                deadline.clone(),
-                inputs,
-                |row| {
-                    passes_age_bound(
-                        req.age_bound_unix_nanos,
-                        row.occurred_at_unix_nanos,
-                        row.created_at_unix_nanos,
-                    ) && req
-                        .as_of_record_time_unix_nanos
-                        .is_none_or(|at| row.created_at_unix_nanos <= at)
-                        && req
-                            .session_filter
-                            .as_ref()
-                            .is_none_or(|filter| filter.contains(&row.session_id))
-                        && req.kind_filter.as_ref().is_none_or(|filter| {
-                            row.kind()
-                                .is_ok_and(|kind| filter.contains(&MemoryKindWire::from(kind)))
-                        })
+        let mut output = resident.plan_and_execute_recall(
+            deadline.clone(),
+            inputs,
+            |row| {
+                passes_age_bound(
+                    req.age_bound_unix_nanos,
+                    row.occurred_at_unix_nanos,
+                    row.created_at_unix_nanos,
+                ) && req
+                    .as_of_record_time_unix_nanos
+                    .is_none_or(|at| row.created_at_unix_nanos <= at)
+                    && req
+                        .session_filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.contains(&row.session_id))
+                    && req.kind_filter.as_ref().is_none_or(|filter| {
+                        row.kind()
+                            .is_ok_and(|kind| filter.contains(&MemoryKindWire::from(kind)))
+                    })
+            },
+            keys,
+            req.trace,
+            (
+                |stats, admitted| {
+                    let planned = self.plan(identity, &deadline, stats, admitted);
+                    if let Some(end) = plan_end {
+                        *end = Some(Instant::now());
+                    }
+                    planned
                 },
-                keys,
-                req.trace,
-            )
-            .map_err(|error| resident_recall_execution_error(identity, error))?;
+                |error| resident_recall_execution_error(identity, error),
+            ),
+        )?;
         let claim_outcome = output.take_claim();
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
@@ -712,11 +1127,13 @@ impl ResidentRecall {
                 .iter()
                 .find(|entry| entry.retriever == Retriever::Semantic)
                 .map_or(0.0, |entry| entry.raw_score);
-            let mut contributing_retrievers: Vec<_> = ranking
-                .contributing
-                .iter()
-                .map(|entry| retriever_to_wire_name(entry.retriever))
-                .collect();
+            let mut contributing_retrievers = Vec::new();
+            for entry in &ranking.contributing {
+                let source = retriever_to_wire_name(entry.retriever);
+                if !contributing_retrievers.contains(&source) {
+                    contributing_retrievers.push(source);
+                }
+            }
             if statement_supported
                 && !contributing_retrievers.contains(&RetrieverNameWire::Statement)
             {
@@ -778,7 +1195,7 @@ impl ResidentRecall {
                     outcome.reading(),
                     claim.want,
                     &ids,
-                    Some(limit.get()),
+                    Some(limit),
                     now,
                 )?;
                 page_claims(
@@ -786,11 +1203,11 @@ impl ResidentRecall {
                     outcome.reading(),
                     claim.after.as_ref(),
                     identity,
-                    limit.get(),
+                    limit,
                 );
                 answer
             }
-            _ => crate::resolution::resolve_passages(&ids, Some(limit.get()), now, &[])?,
+            _ => crate::resolution::resolve_passages(&ids, Some(limit), now, &[])?,
         };
         let trace = resident_recall_trace(
             metrics.as_ref().map(ResidentTraceStages::from),
@@ -952,6 +1369,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
+    lexical_source: Option<&'static str>,
     statements: Vec<ResidentTraceLane<'a>>,
     statement_sources: &'a [RecallTraceStatementSource],
     semantic: Option<ResidentTraceLane<'a>>,
@@ -975,6 +1393,7 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             .map(|(_, lane)| ResidentTraceLane::from(lane));
         Self {
             lexical: metrics.lexical().map(ResidentTraceLane::from),
+            lexical_source: metrics.lexical_source(),
             statements: metrics
                 .lanes()
                 .filter(|(retriever, _)| *retriever == Retriever::Statement)
@@ -1127,6 +1546,9 @@ fn resident_recall_trace(
             .collect(),
     });
     let mut lexical = resident_trace_retriever(Retriever::Lexical, stages.lexical.as_ref());
+    if let Some(source) = stages.lexical_source {
+        write!(lexical.status_detail, " source={source}").expect("writing to String");
+    }
     lexical.status_detail.push_str(" | ");
     lexical.status_detail.push_str(&stages.operators);
     let mut retrievers = vec![
@@ -1382,6 +1804,7 @@ fn recall_frame(
         cumulative_count,
         estimated_remaining: None,
         trace,
+        event_result: None,
     }
 }
 
@@ -2194,6 +2617,7 @@ pub mod tests {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            event_operator: None,
         }
     }
 
@@ -2218,6 +2642,7 @@ pub mod tests {
             statements: Vec::new(),
             statement_sources: &[],
             lexical: None,
+            lexical_source: None,
             semantic: None,
             graph: Some(ResidentTraceLane {
                 operator,
@@ -2268,6 +2693,7 @@ pub mod tests {
             statements: Vec::new(),
             statement_sources: &[],
             lexical: None,
+            lexical_source: None,
             semantic: None,
             graph: None,
             graph_only: &[],
@@ -2336,6 +2762,7 @@ pub mod tests {
             statements: Vec::new(),
             statement_sources: &[],
             lexical: None,
+            lexical_source: None,
             graph: None,
             graph_only: &[],
             diagnostics: None,
@@ -2835,7 +3262,6 @@ pub mod tests {
         // refusal made while planning answers with the row quota.
         request.confidence_threshold = 2.0;
         let recall = ResidentRecall {
-            diversity_threshold: 0.0,
             request,
             claim,
             query_vector: Some(([1; 16], [0.5; brain_embed::VECTOR_DIM])),
@@ -2843,7 +3269,9 @@ pub mod tests {
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
             statement_lanes: StatementLanes::default(),
-            statement_candidates: StatementCandidateLimit::default(),
+            memory_retriever: None,
+            planner_config: PlannerConfig::default(),
+            trace_identity: None,
         };
         let deadline = QueryDeadline::new(
             Instant::now() + Duration::from_secs(30),
@@ -2919,7 +3347,6 @@ pub mod tests {
         request.cue_text = cue.into();
         let claim = refuse_unsupported_resident_recall(&mut request).unwrap();
         ResidentRecall {
-            diversity_threshold: 0.0,
             request,
             claim,
             query_vector: None,
@@ -2927,7 +3354,9 @@ pub mod tests {
             statement_retriever: Some(Arc::new(NoStatements)),
             occurrence_names: None,
             statement_lanes: StatementLanes::default(),
-            statement_candidates: StatementCandidateLimit::default(),
+            memory_retriever: None,
+            planner_config: PlannerConfig::default(),
+            trace_identity: None,
         }
     }
 
@@ -2978,8 +3407,9 @@ pub mod tests {
             assert_eq!(stats.lexical_postings(), Some(postings), "{cue}");
         }
 
-        let (_, needle) = passage_recall("needle")
-            .plan(&permit, &deadline, recall_test_space_key)
+        let stats = resident_recall_stats(&permit, "needle", recall_test_space_key).unwrap();
+        let needle = passage_recall("needle")
+            .plan(permit.identity(), &deadline, stats, None)
             .unwrap();
         let (_, unfiltered) = exact_resident_recall_plan(
             &passage_recall("needle").request,

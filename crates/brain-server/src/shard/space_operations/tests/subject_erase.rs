@@ -58,6 +58,7 @@ async fn inspect(
         .inspect(
             caller.clone(),
             MemoryInspectRequest {
+                trace: false,
                 memory_id: memory.raw(),
                 act_as: None,
             },
@@ -713,11 +714,10 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
         let limit = NonZeroUsize::new(16).unwrap();
         // Memory 1 is the only mention of its derived entity.
         encode(&fixture, &owner, &drain, 1, 1).await;
-        let derive = glommio::spawn_local(
-            owner
-                .clone()
-                .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
-        );
+        let derive = glommio::spawn_local(owner.clone().commit_derivations(
+            first,
+            vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+        ));
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
         derive.await.unwrap();
         let load = when_free(|| owner.clone().entity_embed_load(first, limit))

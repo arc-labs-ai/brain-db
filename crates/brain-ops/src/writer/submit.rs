@@ -792,6 +792,9 @@ impl RealWriterHandle {
                 .map(Phase::write_phase)
                 .collect::<Vec<_>>()
         });
+        let lexical_changes = crate::index::text_indexer::LexicalChange::of_write(&write);
+        let needs_lexical_owner = !lexical_changes.is_empty()
+            && (self.lexical.memory_enabled() || self.lexical.indexes_statements());
         let apply_metrics = metrics.clone();
         let apply = move || {
             let metrics = apply_metrics;
@@ -903,6 +906,14 @@ impl RealWriterHandle {
                 return Err(e);
             }
 
+            let lexical_owner = needs_lexical_owner
+                .then(|| {
+                    crate::index::text_indexer::LexicalUpdates::generation_owner(
+                        &wtxn,
+                        write.space_id,
+                    )
+                })
+                .flatten();
             drop(apply_timer);
 
             // Stage timer: the redb commit — B-tree page writes plus
@@ -942,9 +953,9 @@ impl RealWriterHandle {
                 execute_hnsw_side_effects(statement_question_index.as_deref(), &store, &write);
             }
             drop(frame_write);
-            Ok((write, durable_ack, lifecycle, store))
+            Ok((write, durable_ack, lifecycle, store, lexical_owner))
         };
-        let (write, mut durable_ack, _lifecycle, store) = match purge_admission
+        let (write, mut durable_ack, _lifecycle, store, lexical_owner) = match purge_admission
             .zip(purge_phase_tags)
         {
             Some((admission, phase_tags)) => admission.run(apply).await.map_err(|error| {
@@ -1045,12 +1056,13 @@ impl RealWriterHandle {
         // lexical documents is handed to its indexer. The hand-off awaits on
         // a full indexer queue, so a saturated indexer shows up in this
         // stage's time; the index write itself commits off the ack path.
-        let lexical_changes = crate::index::text_indexer::LexicalChange::of_write(&write);
         if !lexical_changes.is_empty() {
             let started = Instant::now();
-            self.lexical
-                .publish_all(lexical_changes, Some(&store))
-                .await;
+            if let Some(identity) = lexical_owner {
+                self.lexical
+                    .publish_generation(identity, lexical_changes, Some(&store))
+                    .await;
+            }
             metrics
                 .stages()
                 .record(WriteStage::TantivyIndex, started.elapsed());

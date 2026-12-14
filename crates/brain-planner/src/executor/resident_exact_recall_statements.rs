@@ -1,29 +1,115 @@
-use std::{cell::Cell, rc::Rc};
+use std::collections::VecDeque;
 
-use brain_core::{EvidenceOverflowId, EvidenceRef, StatementId};
-use brain_index::{LexicalFilters, LexicalQuery, LexicalRetrieverConfig, LexicalScope};
+use brain_core::{nodes::statement::EvidenceSpan, RelationId, StatementId};
+use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
+use brain_index::tantivy_shard::tokenizer::lexical_query_terms;
+use brain_index::{
+    LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig, SpaceAddress,
+};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::embed_text::bound_embed_text;
 use brain_metadata::statement::resolve::polarity_from_byte;
-use brain_metadata::statement::{read_evidence_ids, StatementEligibility};
 use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, mention_key_of_by_memory, MentionKeyError, MentionPayload,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use brain_metadata::tables::statement::{
-    decode_object, subject_kind_byte, EvidenceEntryRow, OpenStatementRows,
-};
+use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
+use brain_metadata::tables::statement::decode_object;
 use brain_metadata::{
-    OCCURRENCE_DOCUMENT_PREDICATE, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
+    event_postings, read_derived_search_document, DerivedDocumentKind, DerivedDocumentPath,
+    EventLookup, EventPostingStart, EventProjection, SpaceDerivationError,
+};
+use brain_protocol::ops::memory::{
+    RecallTraceAdmission, RecallTraceClause, RecallTraceClauseKind, RecallTraceClauseOccurrence,
+    RecallTraceDisposition, RecallTraceLane, RecallTraceLaneBudget, RecallTraceStatementBucket,
+    RecallTraceStop, RecallTraceWork, TraceDocumentKind, TracePostingField,
 };
 use brain_protocol::MatchedStatement;
 
 use crate::executor::claim_text::{claim_object_display, fact_text};
-use crate::recall_limits::{STATEMENT_DECODED_CITATIONS, STATEMENT_EVIDENCE_LOOKUPS};
+use crate::executor::{RecallTraceSink, TraceRow};
+use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
+
+use super::gate::{
+    match_evidence_path, record_vote, EvidenceRoute, EvidenceView, LiveEvidencePath, VoteAdmission,
+    VoteRefusal,
+};
 
 use super::*;
 
 pub type StatementEvidencePair = (StatementId, MemoryId);
+
+pub struct CueTerms(Vec<String>);
+
+impl CueTerms {
+    pub fn new(cue: &str) -> Self {
+        Self(lexical_query_terms(cue))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        lexical_query_terms(text)
+            .iter()
+            .any(|term| self.0.binary_search(term).is_ok())
+    }
+}
+
+pub enum PassageVote {
+    Structured(LiveEvidencePath),
+    RelevanceOnly(MemoryId),
+}
+
+impl PassageVote {
+    pub fn record(&self, trace: Option<&mut RecallTraceSink>, lane: RecallTraceLane) {
+        match self {
+            Self::Structured(path) => record_vote(trace, lane, Ok(path)),
+            Self::RelevanceOnly(source) => {
+                if let Some(trace) = trace {
+                    trace.record(TraceRow::Disposition(RecallTraceDisposition {
+                        lane,
+                        admission: RecallTraceAdmission::Admitted,
+                        count: 1,
+                        source_memory_id: Some(source.raw()),
+                        document_id: None,
+                        document_kind: None,
+                        evidence: None,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+pub fn record_relevance_mode(
+    trace: Option<&mut RecallTraceSink>,
+    lane: RecallTraceLane,
+    slots: &RecallSlots,
+) {
+    let Some(trace) = trace else {
+        return;
+    };
+    let Some(unresolved) = slots.unresolved_slots() else {
+        return;
+    };
+    for (missing, field) in [
+        (unresolved.subject(), TracePostingField::Subject),
+        (unresolved.relation(), TracePostingField::Predicate),
+        (unresolved.direction(), TracePostingField::Role),
+    ] {
+        if missing {
+            trace.record(TraceRow::Clause(RecallTraceClause {
+                lane,
+                field,
+                occurrence: RecallTraceClauseOccurrence::Optional,
+                kind: RecallTraceClauseKind::Filter,
+                label: Some("relevance_only".into()),
+            }));
+        }
+    }
+}
 
 /// One fusion ranking over the source memories promoted by statement scorers.
 #[derive(Default)]
@@ -79,6 +165,7 @@ impl ClaimEvidenceRanking {
 pub struct StatementMatches {
     pub candidates_read: u64,
     pub ranked: Vec<RankedItem>,
+    pub exhaustion: Option<StatementExhaustion>,
     by_memory: HashMap<MemoryId, Vec<StatementId>>,
     promotions: Vec<StatementEvidencePair>,
     support: Vec<StatementEvidencePair>,
@@ -96,6 +183,16 @@ impl StatementMatches {
     /// Takes eligible statement IDs per cited memory in lane rank order.
     pub fn take_support(&mut self) -> HashMap<MemoryId, Vec<StatementId>> {
         std::mem::take(&mut self.by_memory)
+    }
+
+    fn record_support(&mut self, memory: MemoryId, fact: StatementId, capture_trace: bool) {
+        let facts = self.by_memory.entry(memory).or_default();
+        if !facts.contains(&fact) {
+            facts.push(fact);
+            if capture_trace && self.support.len() < TRACE_SAMPLE {
+                self.support.push((fact, memory));
+            }
+        }
     }
 }
 
@@ -186,6 +283,23 @@ struct LexicalStatementScorer<'a> {
     pub sessions: &'a [u64],
 }
 
+impl LexicalStatementScorer<'_> {
+    fn lexical_query(&self, cue: &str) -> Option<LexicalQuery> {
+        let terms = lexical_query_terms(cue);
+        if terms.is_empty() {
+            return None;
+        }
+        Some(LexicalQuery {
+            terms,
+            filters: LexicalFilters {
+                session_ids: self.sessions.to_vec(),
+                ..LexicalFilters::default()
+            },
+            ..LexicalQuery::default()
+        })
+    }
+}
+
 /// The snapshot and key access shared by all statement scorers in this recall.
 pub struct StatementScoreQuery<'a, 'snapshot> {
     cue: &'a str,
@@ -246,42 +360,144 @@ where
     }
 }
 
+/// A shortlist hit names the durable document and the source that owns it.
+#[derive(Clone, Copy, Debug)]
+pub struct DerivedStatementHit {
+    source: MemoryId,
+    id: StatementId,
+    kind: DerivedDocumentKind,
+    rank: u32,
+    score: f32,
+}
+
+impl DerivedStatementHit {
+    pub fn new(
+        source: MemoryId,
+        id: StatementId,
+        kind: DerivedDocumentKind,
+        rank: u32,
+        score: f32,
+    ) -> Self {
+        Self {
+            source,
+            id,
+            kind,
+            rank,
+            score,
+        }
+    }
+}
+
 pub trait StatementScorer: Send + Sync {
     fn score(
         &self,
         query: &mut StatementScoreQuery<'_, '_>,
     ) -> Result<Vec<RankedItem>, QueryExecutionError>;
+
+    fn supports_facts(&self) -> bool {
+        true
+    }
+
+    fn supports_documents(&self, _bucket: StatementBucket) -> bool {
+        false
+    }
+
+    fn score_documents(
+        &self,
+        _bucket: StatementBucket,
+        _query: &mut StatementScoreQuery<'_, '_>,
+    ) -> Result<Vec<DerivedStatementHit>, QueryExecutionError> {
+        Ok(Vec::new())
+    }
 }
 
 impl StatementScorer for LexicalStatementScorer<'_> {
     fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
-        let terms = brain_index::tantivy_shard::tokenizer::lexical_query_terms(query.cue);
-        if terms.is_empty() {
+        let Some(lexical) = self.lexical_query(query.cue) else {
             return Ok(Vec::new());
-        }
-        let top_k = query.budget.candidates() as usize;
+        };
+        let owner = query.read.context.scope().identity();
+        let identity = LexicalGenerationIdentity::new(
+            *owner.namespace().as_bytes(),
+            *owner.space().0.as_bytes(),
+            *owner.generation().as_bytes(),
+        )
+        .map_err(index_error)?;
         let candidates = self
             .retriever
-            .retrieve(
-                brain_core::NamespaceId::from(query.scope.namespace_id),
-                &[query.space],
-                &LexicalQuery {
-                    terms,
-                    filters: LexicalFilters {
-                        session_ids: self.sessions.to_vec(),
-                        ..LexicalFilters::default()
-                    },
-                    ..LexicalQuery::default()
-                },
-                LexicalScope::StatementText,
+            .retrieve_facts(
+                SpaceAddress::new(query.scope.namespace(), query.space),
+                identity,
+                &lexical,
                 &LexicalRetrieverConfig {
-                    top_k,
+                    top_k: query.budget.candidates() as usize,
                     ..LexicalRetrieverConfig::default()
                 },
             )
             .map_err(index_error)?;
         query.check()?;
         Ok(candidates)
+    }
+
+    fn supports_documents(&self, bucket: StatementBucket) -> bool {
+        matches!(
+            bucket,
+            StatementBucket::OccurrencesAndRelationships | StatementBucket::GeneratedQuestions
+        )
+    }
+
+    fn score_documents(
+        &self,
+        bucket: StatementBucket,
+        query: &mut StatementScoreQuery<'_, '_>,
+    ) -> RecallResult<Vec<DerivedStatementHit>> {
+        let kinds: &[LexicalDocumentKind] = match bucket {
+            StatementBucket::OccurrencesAndRelationships => &[
+                LexicalDocumentKind::Occurrence,
+                LexicalDocumentKind::Relationship,
+            ],
+            StatementBucket::GeneratedQuestions => &[LexicalDocumentKind::GeneratedQuestion],
+            StatementBucket::Facts => return Ok(Vec::new()),
+        };
+        let Some(lexical) = self.lexical_query(query.cue) else {
+            return Ok(Vec::new());
+        };
+        let owner = query.read.context.scope().identity();
+        let identity = LexicalGenerationIdentity::new(
+            *owner.namespace().as_bytes(),
+            *owner.space().0.as_bytes(),
+            *owner.generation().as_bytes(),
+        )
+        .map_err(index_error)?;
+        query.check()?;
+        let candidates = self
+            .retriever
+            .retrieve_derived_statements(
+                SpaceAddress::new(query.scope.namespace(), query.space),
+                identity,
+                &lexical,
+                kinds,
+                &LexicalRetrieverConfig {
+                    top_k: query.budget.candidates() as usize,
+                    ..LexicalRetrieverConfig::default()
+                },
+            )
+            .map_err(index_error)?;
+        query.check()?;
+        Ok(candidates
+            .into_iter()
+            .map(|candidate| {
+                let (source, id, kind, rank, score) = candidate.into_parts();
+                let kind = match kind {
+                    LexicalDocumentKind::Occurrence => DerivedDocumentKind::Occurrence,
+                    LexicalDocumentKind::Relationship => DerivedDocumentKind::Relationship,
+                    LexicalDocumentKind::GeneratedQuestion => {
+                        DerivedDocumentKind::GeneratedQuestion
+                    }
+                };
+                DerivedStatementHit::new(source, id, kind, rank, score)
+            })
+            .collect())
     }
 }
 
@@ -291,12 +507,12 @@ enum Scorer<'a> {
     Owned(std::sync::Arc<dyn StatementScorer>),
 }
 
-impl StatementScorer for Scorer<'_> {
-    fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
+impl Scorer<'_> {
+    fn scorer(&self) -> &dyn StatementScorer {
         match self {
-            Self::Lexical(scorer) => scorer.score(query),
-            Self::Custom(scorer) => scorer.score(query),
-            Self::Owned(scorer) => scorer.score(query),
+            Self::Lexical(scorer) => scorer,
+            Self::Custom(scorer) => *scorer,
+            Self::Owned(scorer) => scorer.as_ref(),
         }
     }
 }
@@ -389,69 +605,111 @@ impl<'a> StatementLanes<'a> {
         Ok(())
     }
 
-    pub fn admit(&self, total: u64) -> RecallResult<Vec<AdmittedStatementLane<'_, 'a>>> {
-        let count = self.lanes.len() as u64;
-        if count == 0 {
+    pub fn admit(
+        &self,
+        budgets: StatementKindBudgets,
+    ) -> RecallResult<Vec<AdmittedStatementLane<'_, 'a>>> {
+        if self.lanes.is_empty() {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
-        enforce_ceiling(count, STATEMENT_CANDIDATES)?;
-        let evidence = Rc::new(Cell::new(StatementEvidenceAllowance::new()));
+        enforce_ceiling(self.lanes.len() as u64, STATEMENT_CANDIDATES)?;
+        let counts = BUCKETS.map(|bucket| {
+            self.lanes
+                .iter()
+                .filter(|lane| lane.supports(bucket))
+                .count() as u64
+        });
+        let demand = counts.map(|count| {
+            if count == 0 {
+                StatementWork::default()
+            } else {
+                budgets.total()
+            }
+        });
+        let budgets = budgets.redistribute(demand[0], demand[1], demand[2]);
+        let mut assigned = [0; BUCKETS.len()];
         Ok(self
             .lanes
             .iter()
-            .enumerate()
-            .filter_map(|(index, lane)| {
-                let budget = statement_lane_budget(total, count, index as u64);
-                (budget.candidates() > 0).then(|| AdmittedStatementLane {
-                    lane,
-                    budget,
-                    evidence: Rc::clone(&evidence),
-                })
+            .filter_map(|lane| {
+                let shares = std::array::from_fn(|index| {
+                    let kind = BUCKETS[index];
+                    if !lane.supports(kind) {
+                        return 0;
+                    }
+                    let position = assigned[index];
+                    assigned[index] += 1;
+                    let count = counts[index];
+                    let total = budgets.allowance(kind).candidates();
+                    total / count + u64::from(position < total % count)
+                });
+                shares
+                    .iter()
+                    .any(|&share| share != 0)
+                    .then_some(AdmittedStatementLane {
+                        lane,
+                        shares,
+                        kinds: budgets,
+                    })
             })
             .collect())
     }
 }
 
-/// Split the statement allowance evenly. Earlier lanes receive the remainder;
-/// lanes with a zero share do no work.
-fn statement_lane_budget(total: u64, count: u64, index: u64) -> OperatorBudget {
-    let share = total / count + u64::from(index < total % count);
-    OperatorBudget::new(share, share, 0, 0)
+const BUCKETS: [StatementBucket; 3] = [
+    StatementBucket::Facts,
+    StatementBucket::OccurrencesAndRelationships,
+    StatementBucket::GeneratedQuestions,
+];
+
+impl StatementLane<'_> {
+    fn supports(&self, bucket: StatementBucket) -> bool {
+        let scorer = self.scorer.scorer();
+        match bucket {
+            StatementBucket::Facts => scorer.supports_facts(),
+            _ => scorer.supports_documents(bucket),
+        }
+    }
+
+    fn trace_lane(&self) -> RecallTraceLane {
+        match self.tag {
+            "statement_vector" => RecallTraceLane::StatementVector,
+            "subject" => RecallTraceLane::StatementSubject,
+            _ => RecallTraceLane::StatementLexical,
+        }
+    }
 }
 
 pub struct AdmittedStatementLane<'a, 'inputs> {
     lane: &'a StatementLane<'inputs>,
-    budget: OperatorBudget,
-    evidence: Rc<Cell<StatementEvidenceAllowance>>,
+    shares: [u64; BUCKETS.len()],
+    kinds: StatementKindBudgets,
 }
 
 impl AdmittedStatementLane<'_, '_> {
     pub fn budget(&self) -> OperatorBudget {
-        self.budget
+        let total = self.shares.iter().sum();
+        OperatorBudget::new(total, total, 0, 0)
     }
 
     pub fn tag(&self) -> &'static str {
         self.lane.tag()
     }
-
-    /// Returns the exhausted evidence allowance shared across admitted statement lanes.
-    pub fn exhaustion(&self) -> Option<StatementExhaustion> {
-        self.evidence.get().stopped
-    }
 }
 
-/// The allowance that stopped statement retrieval or fact projection.
+/// The first allowance that stopped statement retrieval or fact projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatementExhaustion {
+    Candidates,
     EvidenceLookups,
     DecodedCitations,
     TextBytes,
 }
 
 impl StatementExhaustion {
-    /// Returns the reason used in recall trace status detail.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Candidates => "candidates",
             Self::EvidenceLookups => "evidence_lookups",
             Self::DecodedCitations => "decoded_citations",
             Self::TextBytes => "text_bytes",
@@ -460,203 +718,818 @@ impl StatementExhaustion {
 }
 
 #[derive(Clone, Copy)]
-struct StatementEvidenceAllowance {
-    lookups: usize,
-    citations: usize,
-    stopped: Option<StatementExhaustion>,
+enum Candidate {
+    Fact(StatementId),
+    Document(DerivedStatementHit),
 }
 
-impl StatementEvidenceAllowance {
-    fn new() -> Self {
+impl Candidate {
+    fn id(self) -> StatementId {
+        match self {
+            Self::Fact(id) => id,
+            Self::Document(hit) => hit.id,
+        }
+    }
+
+    fn source(self) -> Option<MemoryId> {
+        match self {
+            Self::Fact(_) => None,
+            Self::Document(hit) => Some(hit.source),
+        }
+    }
+}
+
+struct PendingCandidate {
+    address: Candidate,
+    lane: usize,
+    rank: u32,
+    score: f32,
+}
+
+#[derive(Default)]
+struct EvidenceAllowance {
+    lookups: u64,
+    citations: u64,
+    first_stop: Option<StatementExhaustion>,
+}
+
+impl EvidenceAllowance {
+    fn from_work(work: StatementWork) -> Self {
         Self {
-            lookups: STATEMENT_EVIDENCE_LOOKUPS,
-            citations: STATEMENT_DECODED_CITATIONS,
-            stopped: None,
+            lookups: work.evidence_lookups(),
+            citations: work.decoded_citations(),
+            first_stop: None,
         }
     }
 
-    fn ready(shared: &Cell<Self>) -> bool {
-        let mut allowance = shared.get();
-        if allowance.stopped.is_none() {
-            allowance.stopped = if allowance.lookups == 0 {
-                Some(StatementExhaustion::EvidenceLookups)
-            } else if allowance.citations == 0 {
-                Some(StatementExhaustion::DecodedCitations)
-            } else {
-                None
+    fn charge_lookup(&mut self) -> bool {
+        Self::charge(
+            &mut self.lookups,
+            &mut self.first_stop,
+            StatementExhaustion::EvidenceLookups,
+        )
+    }
+
+    fn charge_citation(&mut self) -> bool {
+        Self::charge(
+            &mut self.citations,
+            &mut self.first_stop,
+            StatementExhaustion::DecodedCitations,
+        )
+    }
+
+    fn charge(
+        remaining: &mut u64,
+        first_stop: &mut Option<StatementExhaustion>,
+        reason: StatementExhaustion,
+    ) -> bool {
+        let Some(next) = remaining.checked_sub(1) else {
+            first_stop.get_or_insert(reason);
+            return false;
+        };
+        *remaining = next;
+        true
+    }
+
+    fn drain_to(&mut self, destination: &mut Self) {
+        destination.lookups += std::mem::take(&mut self.lookups);
+        destination.citations += std::mem::take(&mut self.citations);
+    }
+}
+
+struct BucketRun {
+    pending: VecDeque<PendingCandidate>,
+    promoted: HashSet<(usize, MemoryId)>,
+    seen: HashSet<(usize, Option<MemoryId>, StatementId)>,
+    remaining: EvidenceAllowance,
+    ceiling: StatementWork,
+    charged_lookups: u64,
+    charged_citations: u64,
+    trace_lane: Option<RecallTraceLane>,
+}
+
+impl BucketRun {
+    fn new(work: StatementWork) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            promoted: HashSet::new(),
+            seen: HashSet::new(),
+            remaining: EvidenceAllowance::from_work(work),
+            ceiling: work,
+            charged_lookups: 0,
+            charged_citations: 0,
+            trace_lane: None,
+        }
+    }
+
+    fn run(
+        &mut self,
+        mut check: impl FnMut(
+            &PendingCandidate,
+            &mut EvidenceAllowance,
+            bool,
+            &mut HashSet<(usize, MemoryId)>,
+        ) -> RecallResult<()>,
+    ) -> RecallResult<()> {
+        let before = (self.remaining.lookups, self.remaining.citations);
+        while self.remaining.lookups != 0 && self.remaining.citations != 0 {
+            let Some(candidate) = self.pending.pop_front() else {
+                break;
             };
-            shared.set(allowance);
+            let fresh = self.seen.insert((
+                candidate.lane,
+                candidate.address.source(),
+                candidate.address.id(),
+            ));
+            check(&candidate, &mut self.remaining, fresh, &mut self.promoted)?;
         }
-        allowance.stopped.is_none()
+        if !self.pending.is_empty() {
+            let stop = if self.remaining.lookups == 0 {
+                StatementExhaustion::EvidenceLookups
+            } else {
+                StatementExhaustion::DecodedCitations
+            };
+            self.remaining.first_stop.get_or_insert(stop);
+        }
+        self.charged_lookups += before.0 - self.remaining.lookups;
+        self.charged_citations += before.1 - self.remaining.citations;
+        Ok(())
+    }
+}
+
+/// Slots and evidence are read from the same admitted generation and overlay.
+pub struct StatementMatchRead<'a, 'snapshot> {
+    space: &'a ResidentSpaceUse,
+    read: RecallRead<'snapshot>,
+    inputs: &'a ExactRecallInputs<'a>,
+    slots: &'a RecallSlots,
+    evidence: EvidenceView<'a, 'snapshot>,
+    scope: RowScope,
+}
+
+struct CandidateRead<'a> {
+    at: u64,
+    admission: CandidateAdmission<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum CandidateAdmission<'a> {
+    Structured(&'a RecallSlots),
+    RelevanceOnly { terms: Option<&'a CueTerms> },
+}
+
+impl CandidateAdmission<'_> {
+    fn admit(self, path: LiveEvidencePath, text: &str) -> Result<PassageVote, VoteRefusal> {
+        match self {
+            Self::Structured(slots) => match match_evidence_path(slots, &path) {
+                VoteAdmission::Admitted(_) => Ok(PassageVote::Structured(path)),
+                VoteAdmission::Refused(reason) => Err(reason),
+            },
+            Self::RelevanceOnly { .. } => self.relevance(path.witness().memory_id(), text),
+        }
     }
 
-    fn first_source<T>(
-        shared: &Cell<Self>,
-        inline: &[EvidenceEntryRow],
-        load_overflow: impl FnOnce() -> RecallResult<Vec<MemoryId>>,
-        mut source: impl FnMut(MemoryId) -> RecallResult<Option<T>>,
-    ) -> RecallResult<Option<T>> {
-        if !Self::ready(shared) {
-            return Ok(None);
-        }
-        let mut allowance = shared.get();
-        allowance.lookups -= 1;
-        shared.set(allowance);
-        let overflow = load_overflow()?;
-        let decoded = inline.len() + overflow.len();
-        if decoded > allowance.citations {
-            allowance.stopped = Some(StatementExhaustion::DecodedCitations);
-            shared.set(allowance);
-            return Ok(None);
-        }
-        allowance.citations -= decoded;
-        shared.set(allowance);
-        let mut first = None;
-        for memory in inline
-            .iter()
-            .map(|entry| MemoryId::from_be_bytes(entry.memory_id_bytes))
-            .chain(overflow)
-        {
-            let eligible = source(memory)?;
-            if first.is_none() {
-                first = eligible;
+    fn relevance(self, source: MemoryId, text: &str) -> Result<PassageVote, VoteRefusal> {
+        match self {
+            Self::RelevanceOnly { terms } if terms.is_none_or(|terms| terms.matches(text)) => {
+                Ok(PassageVote::RelevanceOnly(source))
             }
+            _ => Err(VoteRefusal::MissingEvidence),
         }
-        Ok(first)
+    }
+}
+
+impl<'a, 'snapshot> StatementMatchRead<'a, 'snapshot> {
+    pub fn new(
+        space: &'a ResidentSpaceUse,
+        read: RecallRead<'snapshot>,
+        inputs: &'a ExactRecallInputs<'a>,
+        slots: &'a RecallSlots,
+        accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
+    ) -> Self {
+        Self {
+            space,
+            read,
+            inputs,
+            slots,
+            evidence: EvidenceView::new(space, read, inputs, accepts),
+            scope: RowScope::new(space.records.namespace, space.identity().space()),
+        }
+    }
+
+    fn record_time(&self, lane: &StatementLane<'_>) -> u64 {
+        self.slots
+            .time()
+            .resolved()
+            .and_then(|time| time.record_as_of_unix_nanos)
+            .or(lane.record_time)
+            .unwrap_or(if self.inputs.read_at_unix_nanos == 0 {
+                u64::MAX
+            } else {
+                self.inputs.read_at_unix_nanos
+            })
+    }
+
+    fn event_from(&self) -> Option<u64> {
+        self.slots
+            .time()
+            .resolved()
+            .and_then(|time| time.event_from_unix_nanos)
+    }
+
+    fn open(&self) -> RecallResult<redb::ReadOnlyTable<[u8; 16], StatementMetadata>> {
+        Ok(
+            brain_metadata::space_stats::statement_snapshot(self.read.snapshot.txn)
+                .map_err(index_error)?,
+        )
     }
 }
 
 pub fn statement_matches<K, F>(
-    space: &ResidentSpaceUse,
-    read: RecallRead<'_>,
-    inputs: &ExactRecallInputs<'_>,
-    admitted: &AdmittedStatementLane<'_, '_>,
-    accepts: &impl Fn(&MemoryMetadata) -> bool,
+    view: &StatementMatchRead<'_, '_>,
+    admitted: &[AdmittedStatementLane<'_, '_>],
     keys: &mut RecallKeys<'_, K, F>,
     capture_trace: bool,
-) -> RecallResult<StatementMatches>
+    mut trace: Option<&mut RecallTraceSink>,
+) -> RecallResult<Vec<StatementMatches>>
 where
     K: SubjectDataKeys,
     F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 {
-    let mut result = StatementMatches::default();
-    if !StatementEvidenceAllowance::ready(&admitted.evidence) {
-        return Ok(result);
-    }
-    let scope = RowScope::new(space.records.namespace, space.identity().space());
-    let lane = admitted.lane;
-    let effective_record_time = lane.record_time.unwrap_or(inputs.read_at_unix_nanos);
-    let top_k = admitted.budget.candidates() as usize;
-    let mut query = StatementScoreQuery {
-        cue: inputs.cue,
-        record_time: effective_record_time,
-        scope,
-        space: space.identity().space(),
-        budget: admitted.budget,
-        read,
-        keys,
+    let mut results: Vec<_> = admitted
+        .iter()
+        .map(|_| StatementMatches::default())
+        .collect();
+    let Some(first) = admitted.first() else {
+        return Ok(results);
     };
-    let candidates = lane.scorer.score(&mut query)?;
-    if candidates.is_empty() {
-        return Ok(result);
+    if view.slots.filter() == RowPredicateSummary::Contradictory {
+        return Ok(results);
     }
-    let txn = read.snapshot.txn;
-    let statements = txn.open_statement_rows().map_err(index_error)?;
-    let mut seen = HashSet::new();
-    let mut promoted = HashSet::new();
-    let mut cited = HashSet::new();
-    for candidate in candidates.into_iter().take(top_k) {
-        read.context.check()?;
-        if !StatementEvidenceAllowance::ready(&admitted.evidence) {
-            break;
+    let cue_terms = (!view.slots.has_structured_match()).then(|| CueTerms::new(view.inputs.cue));
+    if let Some(terms) = &cue_terms {
+        for lane in admitted {
+            record_relevance_mode(trace.as_deref_mut(), lane.lane.trace_lane(), view.slots);
         }
-        result.candidates_read += 1;
-        let RankedItemId::Statement(id) = candidate.id else {
-            return Err(QueryExecutionError::InvalidRecallPlan);
-        };
-        if !seen.insert(id) {
-            continue;
+        if terms.is_empty() {
+            return Ok(results);
         }
-        let Some(statement) = statements.get(id.to_bytes()).map_err(index_error)? else {
-            continue;
-        };
-        let statement = statement.value();
-        let Some(eligible) = StatementEligibility::at(&statement, scope, effective_record_time)
-        else {
-            continue;
-        };
-        let search_document = if statement.subject_kind == subject_kind_byte::MEMORY {
-            let predicate = predicate_get(txn, PredicateId::from(statement.predicate_id))
-                .map_err(index_error)?
-                .ok_or_else(|| index_error("statement predicate missing"))?;
-            predicate.namespace == "brain"
-                && matches!(
-                    predicate.name.as_str(),
-                    QUESTION_PREDICATE
-                        | RELATION_DOCUMENT_PREDICATE
-                        | OCCURRENCE_DOCUMENT_PREDICATE
-                )
-        } else {
-            false
-        };
-        cited.clear();
-        let Some(memory) = StatementEvidenceAllowance::first_source(
-            &admitted.evidence,
-            &statement.evidence_inline,
-            || {
-                let Some(bytes) = statement.evidence_overflow_id_bytes else {
-                    return Ok(Vec::new());
-                };
-                let reference = EvidenceRef::Overflow(EvidenceOverflowId::from(bytes));
-                Ok(read_evidence_ids(txn, scope, &reference).map_err(index_error)?)
-            },
-            |memory| {
-                read.context.check()?;
-                if !cited.insert(memory)
-                    || inputs
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|overlay| overlay.is_tombstoned(memory))
-                {
-                    return Ok(None);
+    }
+    let mut runs = BUCKETS.map(|bucket| BucketRun::new(first.kinds.allowance(bucket)));
+    for (lane_at, admitted) in admitted.iter().enumerate() {
+        let lane = admitted.lane;
+        for ((kind, run), &share) in BUCKETS.into_iter().zip(&mut runs).zip(&admitted.shares) {
+            if share == 0 {
+                continue;
+            }
+            view.read.context.check()?;
+            let trace_lane = lane.trace_lane();
+            run.trace_lane.get_or_insert(trace_lane);
+            let before = results[lane_at].candidates_read;
+            let mut query = StatementScoreQuery {
+                cue: view.inputs.cue,
+                record_time: view.record_time(lane),
+                scope: view.scope,
+                space: view.space.identity().space(),
+                budget: OperatorBudget::new(share, share, 0, 0),
+                read: view.read,
+                keys,
+            };
+            let mut add = |address, rank, score| {
+                run.pending.push_back(PendingCandidate {
+                    address,
+                    lane: lane_at,
+                    rank,
+                    score,
+                });
+                results[lane_at].candidates_read += 1;
+            };
+            let scorer = lane.scorer.scorer();
+            let limit = share as usize;
+            let over = if kind == StatementBucket::Facts {
+                let hits = scorer.score(&mut query)?;
+                let over = hits.len() > limit;
+                for hit in hits.into_iter().take(limit) {
+                    let RankedItemId::Statement(id) = hit.id else {
+                        return Err(QueryExecutionError::InvalidRecallPlan);
+                    };
+                    add(Candidate::Fact(id), hit.rank, hit.score);
                 }
-                let row = match space.read_memory_row_from(read.table, memory) {
-                    Ok(row) => row,
-                    // A citation into another space is ineligible.
-                    Err(ResidentSpaceRecordsError::MemoryOwnerMismatch) => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                };
-                if row.is_some_and(|row| {
-                    eligible.accepts_source(&row, memory, scope) && accepts(&row)
-                }) {
-                    if !search_document {
-                        result.by_memory.entry(memory).or_default().push(id);
-                        if capture_trace {
-                            result.support.push((id, memory));
-                        }
+                over
+            } else {
+                let hits = scorer.score_documents(kind, &mut query)?;
+                let over = hits.len() > limit;
+                for hit in hits.into_iter().take(limit) {
+                    if document_bucket(hit.kind) != kind {
+                        return Err(QueryExecutionError::InvalidRecallPlan);
                     }
-                    Ok(Some(memory))
-                } else {
-                    Ok(None)
+                    add(Candidate::Document(hit), hit.rank, hit.score);
                 }
-            },
-        )?
-        else {
-            continue;
-        };
-        if capture_trace {
-            result.promotions.push((id, memory));
-        }
-        if promoted.insert(memory) {
-            result.ranked.push(RankedItem {
-                id: RankedItemId::Memory(memory),
-                rank: result.ranked.len() as u32 + 1,
-                score: candidate.score,
-                snippet: None,
-            });
+                over
+            };
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.record(TraceRow::Lane(RecallTraceLaneBudget {
+                    lexical_fallback: None,
+                    lane: trace_lane,
+                    statement_bucket: Some(trace_bucket(kind)),
+                    backend: None,
+                    work: RecallTraceWork::Candidates,
+                    ceiling: share,
+                    consumed: results[lane_at].candidates_read - before,
+                    first_stop: over.then_some(RecallTraceStop::CandidateLimit),
+                }));
+            }
+            if over {
+                results[lane_at]
+                    .exhaustion
+                    .get_or_insert(StatementExhaustion::Candidates);
+            }
         }
     }
-    Ok(result)
+    if runs.iter().all(|run| run.pending.is_empty()) {
+        return Ok(results);
+    }
+    let rows = view.open()?;
+    let mut rankings = vec![Vec::new(); admitted.len()];
+    let mut spare = EvidenceAllowance::default();
+    for run in &mut runs {
+        if run.pending.is_empty() {
+            run.remaining.drain_to(&mut spare);
+        }
+    }
+    for redistribute in [false, true] {
+        for run in &mut runs {
+            if run.pending.is_empty() {
+                continue;
+            }
+            if redistribute {
+                spare.drain_to(&mut run.remaining);
+            }
+            run.run(|candidate, allowance, fresh, promoted| {
+                let lane = admitted[candidate.lane].lane;
+                let trace_lane = lane.trace_lane();
+                let result = &mut results[candidate.lane];
+                let prior_stop = allowance.first_stop;
+                let outcome = if fresh {
+                    let admission = match &cue_terms {
+                        None => CandidateAdmission::Structured(view.slots),
+                        Some(terms) => CandidateAdmission::RelevanceOnly {
+                            terms: match &lane.scorer {
+                                Scorer::Lexical(_) => None,
+                                _ => Some(terms),
+                            },
+                        },
+                    };
+                    resolve_candidate(
+                        view,
+                        &rows,
+                        candidate.address,
+                        CandidateRead {
+                            at: view.record_time(lane),
+                            admission,
+                        },
+                        keys,
+                        allowance,
+                        |memory, fact| result.record_support(memory, fact, capture_trace),
+                    )?
+                } else {
+                    Err(VoteRefusal::Duplicate)
+                };
+                if allowance.first_stop != prior_stop {
+                    result.exhaustion = result.exhaustion.or(allowance.first_stop);
+                }
+                let vote = match outcome {
+                    Ok(vote) => vote,
+                    Err(refusal) => {
+                        if refusal == VoteRefusal::WorkLimit {
+                            result.exhaustion = result.exhaustion.or(allowance.first_stop);
+                        }
+                        record_vote(trace.as_deref_mut(), trace_lane, Err(refusal));
+                        return Ok(());
+                    }
+                };
+                let memory = match &vote {
+                    PassageVote::Structured(path) => {
+                        let memory = path.witness().memory_id();
+                        if let EvidenceRoute::Document { fact, .. }
+                        | EvidenceRoute::Occurrence { fact, .. } = path.route()
+                        {
+                            result.record_support(memory, fact, capture_trace);
+                        }
+                        memory
+                    }
+                    PassageVote::RelevanceOnly(memory) => *memory,
+                };
+                if !promoted.insert((candidate.lane, memory)) {
+                    record_vote(
+                        trace.as_deref_mut(),
+                        trace_lane,
+                        Err(VoteRefusal::Duplicate),
+                    );
+                    return Ok(());
+                }
+                vote.record(trace.as_deref_mut(), trace_lane);
+                if let (true, PassageVote::Structured(path)) = (
+                    capture_trace && result.promotions.len() < TRACE_SAMPLE,
+                    vote,
+                ) {
+                    if let EvidenceRoute::Fact(id) = path.route() {
+                        result.promotions.push((id, memory));
+                    }
+                }
+                rankings[candidate.lane].push((candidate.rank, memory, candidate.score));
+                Ok(())
+            })?;
+            if let Some(stop) = run.remaining.first_stop {
+                for candidate in &run.pending {
+                    results[candidate.lane].exhaustion.get_or_insert(stop);
+                }
+            }
+            if run.pending.is_empty() || redistribute {
+                run.remaining.drain_to(&mut spare);
+            }
+        }
+    }
+    for (kind, run) in BUCKETS.into_iter().zip(&runs) {
+        for candidate in &run.pending {
+            record_vote(
+                trace.as_deref_mut(),
+                admitted[candidate.lane].lane.trace_lane(),
+                Err(VoteRefusal::WorkLimit),
+            );
+        }
+        if let (Some(trace), Some(lane)) = (trace.as_deref_mut(), run.trace_lane) {
+            let statement_bucket = Some(trace_bucket(kind));
+            for (work, ceiling, consumed, stop) in [
+                (
+                    RecallTraceWork::EvidenceLookups,
+                    run.ceiling.evidence_lookups(),
+                    run.charged_lookups,
+                    StatementExhaustion::EvidenceLookups,
+                ),
+                (
+                    RecallTraceWork::DecodedCitations,
+                    run.ceiling.decoded_citations(),
+                    run.charged_citations,
+                    StatementExhaustion::DecodedCitations,
+                ),
+            ] {
+                trace.record(TraceRow::Lane(RecallTraceLaneBudget {
+                    lexical_fallback: None,
+                    lane,
+                    statement_bucket,
+                    backend: None,
+                    work,
+                    ceiling: ceiling.max(consumed),
+                    consumed,
+                    first_stop: (run.remaining.first_stop == Some(stop))
+                        .then_some(RecallTraceStop::EvidenceLimit),
+                }));
+            }
+        }
+    }
+    for (result, mut ranking) in results.iter_mut().zip(rankings) {
+        ranking.sort_by_key(|&(rank, id, _)| (rank, id));
+        let mut seen = HashSet::new();
+        for (_, memory, score) in ranking {
+            if seen.insert(memory) {
+                result.ranked.push(RankedItem {
+                    id: RankedItemId::Memory(memory),
+                    rank: result.ranked.len() as u32 + 1,
+                    score,
+                    snippet: None,
+                });
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn trace_bucket(kind: StatementBucket) -> RecallTraceStatementBucket {
+    match kind {
+        StatementBucket::Facts => RecallTraceStatementBucket::Facts,
+        StatementBucket::OccurrencesAndRelationships => {
+            RecallTraceStatementBucket::OccurrenceAndRelationshipDocuments
+        }
+        StatementBucket::GeneratedQuestions => RecallTraceStatementBucket::GeneratedQuestions,
+    }
+}
+
+fn document_bucket(kind: DerivedDocumentKind) -> StatementBucket {
+    match kind {
+        DerivedDocumentKind::GeneratedQuestion => StatementBucket::GeneratedQuestions,
+        DerivedDocumentKind::Occurrence | DerivedDocumentKind::Relationship => {
+            StatementBucket::OccurrencesAndRelationships
+        }
+    }
+}
+
+type StatementRows = redb::ReadOnlyTable<[u8; 16], StatementMetadata>;
+
+fn resolve_candidate<K, F>(
+    view: &StatementMatchRead<'_, '_>,
+    rows: &StatementRows,
+    candidate: Candidate,
+    read: CandidateRead<'_>,
+    keys: &mut RecallKeys<'_, K, F>,
+    allowance: &mut EvidenceAllowance,
+    mut support: impl FnMut(MemoryId, StatementId),
+) -> RecallResult<Result<PassageVote, VoteRefusal>>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    view.read.context.check()?;
+    if !allowance.charge_lookup() {
+        return Ok(Err(VoteRefusal::WorkLimit));
+    }
+    let CandidateRead { at, admission } = read;
+    let Candidate::Document(hit) = candidate else {
+        let id = candidate.id();
+        let Some(row) = rows.get(id.to_bytes()).map_err(index_error)? else {
+            return Ok(Err(VoteRefusal::MissingEvidence));
+        };
+        let statement = row.value();
+        if statement.statement_id() != id {
+            return Ok(Err(VoteRefusal::MissingEvidence));
+        }
+        let fact = match view.evidence.fact(&statement, at, view.event_from()) {
+            Ok(fact) => fact,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut refusal = VoteRefusal::MissingEvidence;
+        let mut first = None;
+        let mut cited = HashSet::new();
+        for citation in fact.citations() {
+            if !allowance.charge_citation() {
+                refusal = VoteRefusal::WorkLimit;
+                break;
+            }
+            if cited.contains(&citation.memory_id()) {
+                continue;
+            }
+            let source = match view.evidence.source(citation.memory_id())? {
+                Ok(source) => source,
+                Err(reason) => {
+                    refusal = reason;
+                    continue;
+                }
+            };
+            let text = match view.evidence.text(&source, keys)? {
+                Ok(text) => text,
+                Err(reason) => {
+                    refusal = reason;
+                    continue;
+                }
+            };
+            match view
+                .evidence
+                .fact_path(&fact, citation, &source, &text, EvidenceRoute::Fact(id))?
+                .and_then(|path| {
+                    let span = path.witness();
+                    admission.admit(path, &text[span.start() as usize..span.end() as usize])
+                }) {
+                Ok(PassageVote::Structured(path)) => {
+                    let memory = path.witness().memory_id();
+                    cited.insert(memory);
+                    support(memory, id);
+                    first.get_or_insert(PassageVote::Structured(path));
+                }
+                Ok(vote @ PassageVote::RelevanceOnly(_)) => return Ok(Ok(vote)),
+                Err(reason) => refusal = reason,
+            }
+        }
+        return Ok(first.ok_or(refusal));
+    };
+    let source = match view.evidence.source(hit.source)? {
+        Ok(source) => source,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    if source.created_at_unix_nanos > at {
+        return Ok(Err(VoteRefusal::NotLive));
+    }
+    let source_keys = keys.for_subject(view.read.context, source.subject())?;
+    let txn = view.read.snapshot.txn;
+    let document = match read_derived_search_document(
+        txn,
+        view.space.identity(),
+        view.scope,
+        hit.source,
+        hit.id,
+        source.subject(),
+        source_keys,
+    ) {
+        Ok(Some(document)) if document.kind() == hit.kind => document,
+        Ok(_) => return Ok(Err(VoteRefusal::MissingEvidence)),
+        Err(SpaceDerivationError::Seal(
+            MentionKeyError::NoSubjectKey
+            | MentionKeyError::NoSpaceKey
+            | MentionKeyError::Unreadable
+            | MentionKeyError::VariantMismatch,
+        )) => {
+            return Ok(Err(VoteRefusal::NotVisible));
+        }
+        Err(error) => return Err(index_error(error).into()),
+    };
+    if !allowance.charge_citation() {
+        return Ok(Err(VoteRefusal::WorkLimit));
+    }
+    let text = match view.evidence.text(&source, keys)? {
+        Ok(text) => text,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let Some(witness) = document.span().in_memory(hit.source, &text) else {
+        return Ok(Err(VoteRefusal::MissingEvidence));
+    };
+    if let DerivedDocumentPath::Relationship { relation } = document.path() {
+        if !allowance.charge_lookup() {
+            return Ok(Err(VoteRefusal::WorkLimit));
+        }
+        return match admission {
+            CandidateAdmission::Structured(slots) => Ok(view
+                .evidence
+                .relationship_path(slots, &source, witness, relation, Some(hit.id), at)?
+                .and_then(|path| admission.admit(path, &text))),
+            CandidateAdmission::RelevanceOnly { .. } => Ok(check_relationship_source(
+                view, &source, witness, relation, at,
+            )?
+            .and_then(|()| admission.relevance(hit.source, document.text()))),
+        };
+    }
+    if let DerivedDocumentPath::Occurrence { event: Some(event) } = document.path() {
+        let mut resume = None;
+        let mut refusal = VoteRefusal::MissingEvidence;
+        loop {
+            if allowance.lookups < 2 {
+                allowance
+                    .first_stop
+                    .get_or_insert(StatementExhaustion::EvidenceLookups);
+                return Ok(Err(VoteRefusal::WorkLimit));
+            }
+            view.read.context.check()?;
+            let page = event_postings(
+                txn,
+                &EventLookup::Event(event),
+                EventProjection::Event,
+                None,
+                resume
+                    .as_ref()
+                    .map_or(EventPostingStart::First, EventPostingStart::Resume),
+                2,
+            )
+            .map_err(index_error)?;
+            allowance.lookups -= page.visited as u64;
+            for posting in page.postings {
+                let candidate = posting.witness();
+                if candidate.memory() != hit.source
+                    || candidate.start() >= witness.end()
+                    || witness.start() >= candidate.end()
+                    || (!document.facts().is_empty()
+                        && !document.facts().contains(&posting.fact_id()))
+                {
+                    continue;
+                }
+                if !allowance.charge_lookup() {
+                    return Ok(Err(VoteRefusal::WorkLimit));
+                }
+                let Some(row) = rows
+                    .get(posting.fact_id().to_bytes())
+                    .map_err(index_error)?
+                else {
+                    continue;
+                };
+                match view
+                    .evidence
+                    .event_path(
+                        &posting,
+                        &row.value(),
+                        &source,
+                        &text,
+                        Some(hit.id),
+                        at,
+                        view.event_from(),
+                        || allowance.charge_citation(),
+                    )?
+                    .and_then(|path| admission.admit(path, document.text()))
+                {
+                    Ok(vote) => return Ok(Ok(vote)),
+                    Err(reason) => refusal = reason,
+                }
+            }
+            if page.complete {
+                return Ok(Err(refusal));
+            }
+            let Some(next) = page.resume else {
+                return Ok(Err(VoteRefusal::MissingEvidence));
+            };
+            resume = Some(next);
+        }
+    }
+    if document.facts().is_empty() {
+        return Ok(admission.relevance(hit.source, document.text()));
+    }
+    let kind = match document.kind() {
+        DerivedDocumentKind::Occurrence => TraceDocumentKind::Occurrence,
+        DerivedDocumentKind::GeneratedQuestion => TraceDocumentKind::GeneratedQuestion,
+        DerivedDocumentKind::Relationship => unreachable!("relationship path handled above"),
+    };
+    let mut refusal = VoteRefusal::MissingEvidence;
+    for &id in document.facts() {
+        if !allowance.charge_lookup() {
+            return Ok(Err(VoteRefusal::WorkLimit));
+        }
+        let Some(row) = rows.get(id.to_bytes()).map_err(index_error)? else {
+            continue;
+        };
+        let statement = row.value();
+        if statement.statement_id() != id {
+            continue;
+        }
+        let fact = match view.evidence.fact(&statement, at, view.event_from()) {
+            Ok(fact) => fact,
+            Err(reason) => {
+                refusal = reason;
+                continue;
+            }
+        };
+        for citation in fact.citations() {
+            if !allowance.charge_citation() {
+                return Ok(Err(VoteRefusal::WorkLimit));
+            }
+            if citation.memory_id() != hit.source
+                || citation.start() >= witness.end()
+                || witness.start() >= citation.end()
+            {
+                continue;
+            }
+            let route = EvidenceRoute::Document {
+                id: hit.id,
+                kind,
+                fact: id,
+            };
+            match view
+                .evidence
+                .fact_path(&fact, citation, &source, &text, route)?
+                .and_then(|path| admission.admit(path, document.text()))
+            {
+                Ok(vote) => return Ok(Ok(vote)),
+                Err(reason) => refusal = reason,
+            }
+        }
+    }
+    Ok(Err(refusal))
+}
+
+fn check_relationship_source(
+    view: &StatementMatchRead<'_, '_>,
+    source: &MemoryMetadata,
+    witness: EvidenceSpan,
+    id: RelationId,
+    at: u64,
+) -> RecallResult<Result<(), VoteRefusal>> {
+    let rows = match view.read.snapshot.txn.open_table(RELATION_METADATA_TABLE) {
+        Ok(rows) => rows,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok(Err(VoteRefusal::MissingEvidence))
+        }
+        Err(error) => return Err(index_error(error).into()),
+    };
+    let Some(row) = rows.get(id.to_bytes()).map_err(index_error)? else {
+        return Ok(Err(VoteRefusal::MissingEvidence));
+    };
+    let row = row.value();
+    if row.namespace_id != view.scope.namespace_id
+        || row.space_id_bytes != view.scope.space_id_bytes
+        || row
+            .asserted_by()
+            .is_some_and(|subject| source.subject() != Some(subject))
+    {
+        return Ok(Err(VoteRefusal::NotVisible));
+    }
+    if row.is_tombstoned()
+        || row.flags & relation_flags::ARCHIVED != 0
+        || row.extracted_at_unix_nanos > at
+        || row.valid_from_unix_nanos.is_some_and(|from| from > at)
+        || row.valid_to_unix_nanos.is_some_and(|until| until <= at)
+        || (!row.is_current() && row.valid_to_unix_nanos.is_none())
+    {
+        return Ok(Err(VoteRefusal::NotLive));
+    }
+    if view
+        .event_from()
+        .is_some_and(|from| row.valid_from_unix_nanos.is_some_and(|start| start < from))
+    {
+        return Ok(Err(VoteRefusal::OutsideTime));
+    }
+    if witness.memory_id() != source.memory_id()
+        || !row.evidence_inline.contains(&source.memory_id_bytes)
+    {
+        return Ok(Err(VoteRefusal::MissingEvidence));
+    }
+    if row.entity_endpoints().is_none() {
+        return Ok(Err(VoteRefusal::DirectionMismatch));
+    }
+    Ok(Ok(()))
 }
 
 const MAX_MATCHED_STATEMENTS_PER_MEMORY: usize = 4;
@@ -782,6 +1655,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retrieval::{fusion::fuse_rrf, router::PerRetrieverWeights};
 
     #[test]
     fn three_claim_scorers_give_one_vote_and_preserve_claim_only_recall() {
@@ -826,151 +1700,24 @@ mod tests {
 
     #[test]
     fn statement_evidence_allowance_is_shared_and_bounded() {
-        use brain_core::{EvidenceEntry, ExtractorId, SourceGroup};
-        use brain_metadata::statement::evidence_overflow_put;
-        use redb::ReadableDatabase;
-
-        let mut lanes = StatementLanes::default();
-        for tag in ["first", "second", "third"] {
-            lanes
-                .add(StatementLane::new(&UnusedScorer, tag, None))
-                .unwrap();
+        let budgets = StatementKindBudgets::new(STATEMENT_CANDIDATES);
+        let mut runs =
+            BUCKETS.map(|bucket| EvidenceAllowance::from_work(budgets.allowance(bucket)));
+        let mut spare = EvidenceAllowance::default();
+        for run in &mut runs[1..] {
+            run.drain_to(&mut spare);
         }
-
-        let memory = MemoryId::pack(1, 1, 1);
-        let hidden = MemoryId::pack(1, 2, 1);
-        let entry = |id| {
-            EvidenceEntry::from_parts(
-                id,
-                SourceGroup::from_group_id(1),
-                1.0,
-                1,
-                ExtractorId::from(1),
-            )
-        };
-        let scope = RowScope::new(memory.namespace(), SpaceId::new());
-        let db = redb::Database::builder()
-            .create_with_backend(redb::backends::InMemoryBackend::new())
-            .unwrap();
-        let write = db.begin_write().unwrap();
-        let rows = [1, 4_095, 4_096, 4_097, 8_192].map(|size| {
-            let id = EvidenceOverflowId::new();
-            evidence_overflow_put(&write, scope, id, &vec![entry(memory); size], 1).unwrap();
-            (size, EvidenceRef::Overflow(id))
-        });
-        write.commit().unwrap();
-        let read = db.begin_read().unwrap();
-
-        for count in [65, 129] {
-            let admitted = lanes.admit(count).unwrap();
-            let mut lookups = 0;
-            let mut visited = 0;
-            let mut lane_offset = 0;
-            for lane in &admitted {
-                for position in 0..lane.budget().candidates() {
-                    let source = StatementEvidenceAllowance::first_source(
-                        &lane.evidence,
-                        &[],
-                        || {
-                            lookups += 1;
-                            Ok(read_evidence_ids(&read, scope, &rows[0].1).unwrap())
-                        },
-                        |id| {
-                            visited += 1;
-                            Ok(Some(id))
-                        },
-                    )
-                    .unwrap();
-                    assert_eq!(source, (lane_offset + position < 64).then_some(memory));
-                }
-                lane_offset += lane.budget().candidates();
-            }
-            assert_eq!((lookups, visited), (64, 64));
-            assert_eq!(
-                admitted[2].evidence.get().stopped,
-                Some(StatementExhaustion::EvidenceLookups)
-            );
-            println!("{count} candidates: {lookups} typed lookups, {visited} admitted entries");
+        let facts = &mut runs[0];
+        spare.drain_to(facts);
+        for _ in 0..budgets.total().evidence_lookups() {
+            assert!(facts.charge_lookup());
         }
-
-        for (size, oversized) in &rows[3..] {
-            let admitted = lanes.admit(3).unwrap();
-            let mut visited = 0;
-            for (lane, reference) in admitted.iter().zip([&rows[2].1, oversized]) {
-                StatementEvidenceAllowance::first_source(
-                    &lane.evidence,
-                    &[],
-                    || Ok(read_evidence_ids(&read, scope, reference).unwrap()),
-                    |_| {
-                        visited += 1;
-                        Ok(None::<MemoryId>)
-                    },
-                )
-                .unwrap();
-            }
-            assert_eq!(visited, 4_096);
-            assert_eq!(
-                admitted[2].evidence.get().stopped,
-                Some(StatementExhaustion::DecodedCitations)
-            );
-            println!("{size} additional entries available: {visited} admitted entries");
-
-            let admitted = lanes.admit(3).unwrap();
-            let mut decoded = 0;
-            let mut lookups = 0;
-            let mut visited = 0;
-            for (lane, reference) in admitted.iter().zip([&rows[1].1, oversized, &rows[0].1]) {
-                let source = StatementEvidenceAllowance::first_source(
-                    &lane.evidence,
-                    &[],
-                    || {
-                        lookups += 1;
-                        let ids = read_evidence_ids(&read, scope, reference).unwrap();
-                        decoded += ids.len();
-                        Ok(ids)
-                    },
-                    |_| {
-                        visited += 1;
-                        Ok(None::<MemoryId>)
-                    },
-                )
-                .unwrap();
-                assert_eq!(source, None);
-            }
-            assert_eq!((lookups, visited, decoded), (2, 4_095, 4_095 + size));
-            assert_eq!(admitted[2].evidence.get().citations, 1);
-            assert_eq!(
-                admitted[2].evidence.get().stopped,
-                Some(StatementExhaustion::DecodedCitations)
-            );
-            println!("oversized row: {size} entries decoded whole, zero visited");
+        assert!(!facts.charge_lookup());
+        for _ in 0..budgets.total().decoded_citations() {
+            assert!(facts.charge_citation());
         }
-
-        let admitted = lanes.admit(3).unwrap();
-        let inline = [EvidenceEntryRow::from_entry(&entry(hidden))];
-        let mut visited = Vec::new();
-        let selected = StatementEvidenceAllowance::first_source(
-            &admitted[0].evidence,
-            &inline,
-            || Ok(read_evidence_ids(&read, scope, &rows[1].1).unwrap()),
-            |id| {
-                visited.push(id);
-                Ok((id != hidden).then_some(id))
-            },
-        )
-        .unwrap();
-        assert_eq!(selected, Some(memory));
-        assert_eq!(visited.len(), 4_096);
-        assert_eq!(visited[0], hidden);
-        assert!(visited[1..].iter().all(|id| *id == memory));
-        assert_eq!(admitted[1].evidence.get().citations, 0);
-        assert!(admitted[1].evidence.get().stopped.is_none());
-        assert!(!StatementEvidenceAllowance::ready(&admitted[1].evidence));
-        assert_eq!(
-            admitted[2].evidence.get().stopped,
-            Some(StatementExhaustion::DecodedCitations)
-        );
-        println!("exact fit: 4096 admitted entries before the next lane stops");
+        assert!(!facts.charge_citation());
+        assert_eq!(facts.first_stop, Some(StatementExhaustion::EvidenceLookups));
     }
 
     #[test]
@@ -1012,7 +1759,7 @@ mod tests {
                 .unwrap();
             let count = index as u64 + 1;
             for total in [0, 1, 2, 7, STATEMENT_CANDIDATES] {
-                let admitted = lanes.admit(total).unwrap();
+                let admitted = lanes.admit(StatementKindBudgets::new(total)).unwrap();
                 assert_eq!(admitted.len() as u64, count.min(total));
                 assert_eq!(
                     admitted

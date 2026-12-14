@@ -11,35 +11,9 @@ use super::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
     RankedItemId, TantivyLexicalRetriever,
 };
-use crate::tantivy_shard::{LexicalDirs, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical};
-
-/// Resolves each space's index directories under one root.
-///
-/// The leaf names are this resolver's own choice: the engine's directory names
-/// belong to the storage layout, which sits below this crate, and no test here
-/// may spell them.
-#[derive(Debug)]
-struct TestDirs {
-    root: std::path::PathBuf,
-}
-
-impl LexicalDirs for TestDirs {
-    fn dir(
-        &self,
-        space: SpaceAddress,
-        scope: LexicalScope,
-    ) -> Result<std::path::PathBuf, crate::tantivy_shard::LexicalOpenError> {
-        let leaf = match scope {
-            LexicalScope::MemoryText => "memory-text",
-            LexicalScope::StatementText => "statement-text",
-        };
-        Ok(self
-            .root
-            .join(space.namespace().raw().to_string())
-            .join(space.space().0.to_string())
-            .join(leaf))
-    }
-}
+use crate::tantivy_shard::{
+    LexicalDirs, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical, TestDirs,
+};
 
 /// The namespace these tests read and write.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
@@ -55,9 +29,7 @@ fn home() -> SpaceId {
 
 fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
     Arc::new(LexicalIndexes::new(
-        Arc::new(TestDirs {
-            root: root.to_path_buf(),
-        }),
+        Arc::new(TestDirs::at(root)),
         crate::tantivy_shard::DEFAULT_RESIDENT_SPACES,
         crate::tantivy_shard::WriterPermits::new(crate::tantivy_shard::DEFAULT_WRITER_PERMITS),
     ))
@@ -215,6 +187,7 @@ fn write_statement_in_session(
     doc.add_bytes(id_field, &id.to_bytes());
     doc.add_text(subj_field, subject_name);
     doc.add_text(pred_name_field, predicate_name);
+    doc.add_u64(schema.get_field("document_kind").unwrap(), 0);
     doc.add_u64(pred_id_field, u64::from(predicate_id));
     doc.add_text(obj_field, object_text);
     doc.add_u64(kind_field, u64::from(kind.as_u8()));
@@ -472,7 +445,7 @@ fn a_read_across_several_spaces_merges_their_hits() {
             _ => panic!("expected Memory id"),
         })
         .collect();
-    assert_eq!(slots, [1, 2].into_iter().collect());
+    assert_eq!(slots, std::collections::HashSet::from([1, 2]));
     let ranks: Vec<u32> = result.iter().map(|item| item.rank).collect();
     assert_eq!(
         ranks,

@@ -144,6 +144,7 @@ impl Fixture {
             brain_metadata::StatementWriteTransaction::begin(&self.records, None).unwrap(),
             &claim,
             Lsn(u64::from(rid)),
+            self.published.read_keys(self.identity.space()).as_ref(),
         )
         .unwrap();
         id.to_bytes()

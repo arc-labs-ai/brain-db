@@ -337,6 +337,9 @@ fn cascade_affected_statements(
         } in affected
         {
             let scope = row.scope();
+            if undo.is_none() {
+                row.remove_canonical_citations(MemoryId::from_be_bytes(memory_bytes));
+            }
             // Snapshot the pre-mutation state for the undo record. These
             // fields describe the row as it was *before* this cascade
             // touched it, so the revert executor can restore them.

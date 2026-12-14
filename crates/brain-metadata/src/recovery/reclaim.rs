@@ -74,6 +74,21 @@ impl MetadataDb {
                 drop_session_memory(&wtxn, namespace_id, space_id_bytes, session_id, was_active)
                     .map_err(transient)?;
 
+                #[cfg(target_os = "linux")]
+                {
+                    let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
+                    crate::statement::evidence::SourceEvidence::withdraw(
+                        &wtxn,
+                        scope,
+                        p.memory_id,
+                        true,
+                        p.at_unix_nanos,
+                    )
+                    .map_err(transient)?;
+                    crate::space_occurrence::forget(&wtxn, p.memory_id, true).map_err(transient)?;
+                    super::memory::erase_source_derivation(&wtxn, scope, p.memory_id)?;
+                }
+
                 strip_evidence_rows(
                     &wtxn,
                     namespace_id,

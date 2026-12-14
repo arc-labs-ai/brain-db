@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{
-    CacheGrant, EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex,
-    SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
+    CacheGrant, EdgeKind, EdgeKindRef, EntityId, MemoryId, NamespaceId, NodeRef, RelationId,
+    RequestId, SessionId, SlotIndex, SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
 };
 use brain_metadata::space_edit::{
     check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCorruption,
@@ -47,6 +47,11 @@ use brain_metadata::{
     tables::edge::{
         list_memory_edges_from, list_memory_edges_to, visit_memory_incident_edges, EdgeKey,
         EdgeOpError, MemoryEdgePage, EDGES_TABLE,
+    },
+    tables::entity_mention::{
+        citation_key_of_by_memory, mention_key_of_by_memory, mentions_of_memory_bounds,
+        ScopedRecallInventory, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+        ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE,
     },
     tables::memory::{MemoryMetadata, MEMORIES_TABLE},
     tables::next_lsn::NEXT_LSN_TABLE,
@@ -75,10 +80,13 @@ use parking_lot::Mutex;
 use redb::{ReadableTable, ReadableTableMetadata};
 
 use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
+use crate::recall_limits::ReverseWorkBudget;
+
+use self::exact_recall::RecallTxnOverlay;
 
 use super::{
-    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessError, SpaceAccessGate, SpaceAccessState,
-    SpaceReadCapacity, SpaceReadPermit, SpaceWritePermit,
+    QueryDeadline, QueryInterrupted, SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessError,
+    SpaceAccessGate, SpaceAccessState, SpaceReadCapacity, SpaceReadPermit, SpaceWritePermit,
 };
 
 /// Owned metadata, optional text, and optional vector from one resident snapshot.
@@ -167,6 +175,12 @@ pub enum ResidentSpaceRecordsError {
     LexicalPostings(#[from] LexicalPostingsError),
     #[error("space statistics: {0}")]
     Stats(#[from] SpaceStatsError),
+    #[error("recall snapshot belongs to another generation")]
+    RecallSnapshotMismatch,
+    #[error(transparent)]
+    RecallPredicate(#[from] brain_metadata::schema::predicate::PredicateOpError),
+    #[error(transparent)]
+    RecallRelationType(#[from] brain_metadata::relation::types::RelationTypeOpError),
 }
 
 impl ResidentSpaceRecordsError {
@@ -552,6 +566,11 @@ impl RecordsFrontier {
     }
 
     #[must_use]
+    pub fn applied_lsn(&self) -> u64 {
+        self.next_lsn.saturating_sub(1)
+    }
+
+    #[must_use]
     pub fn memory_rows(&self) -> u64 {
         self.memory_rows
     }
@@ -560,6 +579,7 @@ impl RecordsFrontier {
 /// Records read view scoped to one synchronous phase.
 pub struct RecordsPhaseSnapshot<'a> {
     txn: &'a redb::ReadTransaction,
+    identity: SpaceIdentity,
 }
 
 /// One read transaction of an admitted generation, held for a whole query so
@@ -568,12 +588,16 @@ pub struct RecordsPhaseSnapshot<'a> {
 /// snapshot holds the store's read lease until the query ends.
 pub struct PinnedRecordsSnapshot {
     txn: brain_metadata::db::StoreRead,
+    identity: SpaceIdentity,
 }
 
 impl PinnedRecordsSnapshot {
     #[must_use]
     pub fn phase(&self) -> RecordsPhaseSnapshot<'_> {
-        RecordsPhaseSnapshot { txn: &self.txn }
+        RecordsPhaseSnapshot {
+            txn: &self.txn,
+            identity: self.identity,
+        }
     }
 }
 
@@ -623,7 +647,7 @@ impl RecordsPhaseSnapshot<'_> {
                 counts = counts.with_lexical_postings_estimate(postings);
             }
         }
-        let applied_lsn = Lsn(frontier.next_lsn().saturating_sub(1));
+        let applied_lsn = Lsn(frontier.applied_lsn());
         Ok(SpaceStats::observed(
             counts,
             lexical,
@@ -633,15 +657,354 @@ impl RecordsPhaseSnapshot<'_> {
         )?)
     }
 
-    fn read<T, E>(
+    #[cfg(test)]
+    fn read_fixture<T>(
         db: &MetadataDb,
+        identity: SpaceIdentity,
+        read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, ResidentSpaceRecordsError>,
+    ) -> Result<T, ResidentSpaceRecordsError> {
+        let txn = db.read_txn().map_err(MetadataDbError::from)?;
+        read(&RecordsPhaseSnapshot {
+            txn: &txn,
+            identity,
+        })
+    }
+
+    fn read<T, E>(
+        resident: &ResidentSpaceUse,
         map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
         read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        let txn = db
+        let txn = resident
+            .records
+            .db
             .read_txn()
             .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
-        read(&RecordsPhaseSnapshot { txn: &txn })
+        read(&RecordsPhaseSnapshot {
+            txn: &txn,
+            identity: resident.identity(),
+        })
+    }
+}
+
+/// Visibility and key access shared by slot resolution and reverse reads.
+pub struct RecallReadPolicy<'a> {
+    keys: &'a dyn EntityKeys,
+    admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
+    admits_source: &'a dyn Fn(&MemoryMetadata) -> bool,
+    overlay: Option<&'a RecallTxnOverlay>,
+    deadline: &'a QueryDeadline,
+    read_at: u64,
+    graph: bool,
+}
+
+impl<'a> RecallReadPolicy<'a> {
+    pub fn new(
+        keys: &'a dyn EntityKeys,
+        admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
+        admits_source: &'a dyn Fn(&MemoryMetadata) -> bool,
+        deadline: &'a QueryDeadline,
+        read_at: u64,
+    ) -> Self {
+        Self {
+            keys,
+            admits_mention,
+            admits_source,
+            deadline,
+            read_at,
+            overlay: None,
+            graph: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_overlay(mut self, overlay: Option<&'a RecallTxnOverlay>) -> Self {
+        self.overlay = overlay;
+        self
+    }
+
+    #[must_use]
+    pub fn with_graph(mut self, graph: bool) -> Self {
+        self.graph = graph;
+        self
+    }
+}
+
+pub struct ResidentRecallRead<'a> {
+    txn: &'a redb::ReadTransaction,
+    scope: RowScope,
+    policy: RecallReadPolicy<'a>,
+}
+
+impl<'a> ResidentRecallRead<'a> {
+    pub fn with_inventory<T>(&self, plan: impl FnOnce(&ScopedRecallInventory<'_>) -> T) -> T {
+        let admits_source = |row: &MemoryMetadata| self.admits_source(row);
+        let inventory = MetadataDb::generation_records(self.txn, self.scope).recall_inventory(
+            self.policy.keys,
+            self.policy.admits_mention,
+            &admits_source,
+        );
+        plan(&inventory)
+    }
+
+    pub fn admits_source(&self, row: &MemoryMetadata) -> bool {
+        row.memory_id().namespace() == self.scope.namespace()
+            && row.namespace() == self.scope.namespace()
+            && row.space_id() == self.scope.space()
+            && row.is_active()
+            && !row.is_tombstoned()
+            && !self
+                .policy
+                .overlay
+                .is_some_and(|overlay| overlay.is_tombstoned(row.memory_id()))
+            && (self.policy.admits_source)(row)
+            && self.admits_contributor(row.subject(), SessionId::from(row.session_id))
+    }
+
+    pub fn admits_contributor(&self, subject: Option<SubjectId>, session: SessionId) -> bool {
+        (self.policy.admits_mention)(subject, session)
+            && subject.is_none_or(|subject| self.policy.keys.holds_subject(subject))
+    }
+
+    pub fn scope(&self) -> RowScope {
+        self.scope
+    }
+
+    pub fn transaction(&self) -> &'a redb::ReadTransaction {
+        self.txn
+    }
+
+    pub fn read_at(&self) -> u64 {
+        self.policy.read_at
+    }
+
+    pub fn graph_enabled(&self) -> bool {
+        self.policy.graph
+    }
+
+    pub fn deadline(&self) -> &QueryDeadline {
+        self.policy.deadline
+    }
+
+    pub fn relation_attributed_to(
+        &self,
+        work: &mut ReverseReadWork<'_>,
+        relation: RelationId,
+        subject: SubjectId,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        let table = self.txn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
+        Ok(work.probe(ReverseReadStage::Relation)
+            && table
+                .get((
+                    self.scope.namespace_id,
+                    self.scope.space_id_bytes,
+                    subject.to_bytes(),
+                    relation.to_bytes(),
+                ))?
+                .is_some())
+    }
+
+    /// A folded relation can use another contributor's citation when that memory
+    /// also supplies an authenticated mention of the matched endpoint.
+    pub fn relation_mention(
+        &self,
+        work: &mut ReverseReadWork<'_>,
+        source: &MemoryMetadata,
+        entity: EntityId,
+        as_of: u64,
+    ) -> Result<
+        Option<brain_metadata::tables::entity_mention::MentionByMemoryKey>,
+        ResidentSpaceRecordsError,
+    > {
+        let postings = self.txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        let (lo, hi) = mentions_of_memory_bounds(self.scope, source.memory_id());
+        let scope_entity = (lo.0, lo.1, lo.2, entity.to_bytes());
+        let mut cursor = postings.range(
+            (
+                scope_entity.0,
+                scope_entity.1,
+                scope_entity.2,
+                scope_entity.3,
+                lo.4,
+                lo.5,
+            )
+                ..=(
+                    scope_entity.0,
+                    scope_entity.1,
+                    scope_entity.2,
+                    scope_entity.3,
+                    hi.4,
+                    hi.5,
+                ),
+        )?;
+        let spellings = self.txn.open_table(ENTITY_MENTIONS_TABLE)?;
+        let subject_postings = self.txn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+        let citations = self.txn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+        while let Some(entry) = work.next(ReverseReadStage::Mention, &mut cursor) {
+            let posting = entry?.0.value();
+            let spelling_key = mention_key_of_by_memory(posting);
+            if !work.probe(ReverseReadStage::Mention) {
+                break;
+            }
+            let Some(spelling) = spellings.get(spelling_key)?.map(|row| row.value()) else {
+                continue;
+            };
+            if spelling.key() != spelling_key
+                || spelling.subject() != source.subject()
+                || spelling.first_seen_at() > as_of
+            {
+                continue;
+            }
+            if !work.probe(ReverseReadStage::Mention) {
+                break;
+            }
+            if subject_postings.get(spelling.by_subject_key())?.is_none() {
+                continue;
+            }
+            let citation_key = citation_key_of_by_memory(posting);
+            if !work.probe(ReverseReadStage::Mention) {
+                break;
+            }
+            let Some(citation) = citations.get(citation_key)?.map(|row| row.value()) else {
+                continue;
+            };
+            if citation.key() != citation_key
+                || citation.is_archived()
+                || citation.recorded_at_unix_nanos() > as_of
+                || citation.session().raw() != source.session_id
+            {
+                continue;
+            }
+            let Ok(aad) = citation.aad(&spelling) else {
+                continue;
+            };
+            if !work.probe(ReverseReadStage::Mention) {
+                break;
+            }
+            if self
+                .policy
+                .keys
+                .open_mention(spelling.subject(), &spelling.aad(), spelling.sealed())
+                .is_err()
+            {
+                continue;
+            }
+            if !work.probe(ReverseReadStage::Mention) {
+                break;
+            }
+            if self
+                .policy
+                .keys
+                .open_mention(spelling.subject(), &aad, citation.sealed_attributes())
+                .is_ok()
+            {
+                return Ok(Some(posting));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn opens_relation(
+        &self,
+        id: RelationId,
+        row: &brain_metadata::tables::relation::RelationMetadata,
+    ) -> bool {
+        brain_metadata::tables::relation::relation_properties(self.policy.keys, self.scope, id, row)
+            .is_ok()
+    }
+
+    pub fn source_text_reader(&self) -> Result<TextReader<'a>, ResidentSpaceRecordsError> {
+        Ok(TextReader::open(
+            self.txn,
+            Some(self.policy.keys),
+            self.scope,
+        )?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReverseReadStage {
+    SelectPosting,
+    Fact,
+    Relation,
+    Mention,
+    Evidence,
+}
+
+pub struct ReverseReadWork<'a> {
+    deadline: &'a QueryDeadline,
+    remaining: ReverseWorkBudget,
+    stop: Option<(
+        ReverseReadStage,
+        brain_protocol::ops::memory::RecallTraceStop,
+    )>,
+}
+
+impl<'a> ReverseReadWork<'a> {
+    pub fn new(deadline: &'a QueryDeadline, remaining: ReverseWorkBudget) -> Self {
+        Self {
+            deadline,
+            remaining,
+            stop: None,
+        }
+    }
+
+    fn can_probe(&mut self, stage: ReverseReadStage) -> bool {
+        use brain_protocol::ops::memory::RecallTraceStop;
+        let reason = match self.deadline.check() {
+            Err(QueryInterrupted::Deadline) => Some(RecallTraceStop::Deadline),
+            Err(QueryInterrupted::Cancelled) => Some(RecallTraceStop::Cancelled),
+            Ok(()) if self.remaining.probes() == 0 => Some(RecallTraceStop::WorkLimit),
+            Ok(()) => None,
+        };
+        if let Some(reason) = reason {
+            self.stop.get_or_insert((stage, reason));
+        }
+        self.stop.is_none()
+    }
+
+    pub fn probe(&mut self, stage: ReverseReadStage) -> bool {
+        self.can_probe(stage) && self.remaining.charge_probe()
+    }
+
+    pub fn next<I: Iterator>(
+        &mut self,
+        stage: ReverseReadStage,
+        cursor: &mut I,
+    ) -> Option<I::Item> {
+        if !self.can_probe(stage) {
+            return None;
+        }
+        let entry = cursor.next()?;
+        let charged = self.remaining.charge_probe();
+        debug_assert!(charged);
+        Some(entry)
+    }
+
+    pub fn candidate(&mut self) -> bool {
+        use brain_protocol::ops::memory::RecallTraceStop;
+        if !self.can_probe(ReverseReadStage::Evidence) {
+            return false;
+        }
+        if !self.remaining.charge_candidate() {
+            self.stop
+                .get_or_insert((ReverseReadStage::Evidence, RecallTraceStop::CandidateLimit));
+            return false;
+        }
+        true
+    }
+
+    pub fn remaining(&self) -> ReverseWorkBudget {
+        self.remaining
+    }
+
+    pub fn first_stop(
+        &self,
+    ) -> Option<(
+        ReverseReadStage,
+        brain_protocol::ops::memory::RecallTraceStop,
+    )> {
+        self.stop
     }
 }
 
@@ -735,9 +1098,7 @@ impl ResidentSpaceUse {
 
     /// Statistics of the admitted generation, read in one snapshot.
     pub fn stats(&self) -> Result<SpaceStats, ResidentSpaceRecordsError> {
-        RecordsPhaseSnapshot::read(&self.records.db, std::convert::identity, |snapshot| {
-            snapshot.stats()
-        })
+        RecordsPhaseSnapshot::read(self, std::convert::identity, |snapshot| snapshot.stats())
     }
 
     /// Statistics of the admitted generation with the lexical estimate of `cue`:
@@ -751,7 +1112,7 @@ impl ResidentSpaceUse {
     ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         let namespace_id = self.records.namespace.raw();
         let space = self.identity().space();
-        RecordsPhaseSnapshot::read(&self.records.db, std::convert::identity, |snapshot| {
+        RecordsPhaseSnapshot::read(self, std::convert::identity, |snapshot| {
             snapshot.stats_with(|txn| {
                 postings::cue_document_frequency(txn, cue, keys, namespace_id, space)
             })
@@ -764,13 +1125,31 @@ impl ResidentSpaceUse {
         map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
         read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        RecordsPhaseSnapshot::read(&self.records.db, map_error, read)
+        RecordsPhaseSnapshot::read(self, map_error, read)
     }
 
     /// Open the read transaction a query holds across all of its phases.
     pub fn pin_snapshot(&self) -> Result<PinnedRecordsSnapshot, ResidentSpaceRecordsError> {
         let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
-        Ok(PinnedRecordsSnapshot { txn })
+        Ok(PinnedRecordsSnapshot {
+            txn,
+            identity: self.identity(),
+        })
+    }
+
+    pub fn recall_read<'a>(
+        &self,
+        snapshot: &RecordsPhaseSnapshot<'a>,
+        policy: RecallReadPolicy<'a>,
+    ) -> Result<ResidentRecallRead<'a>, ResidentSpaceRecordsError> {
+        if snapshot.identity != self.identity() {
+            return Err(ResidentSpaceRecordsError::RecallSnapshotMismatch);
+        }
+        Ok(ResidentRecallRead {
+            txn: snapshot.txn,
+            scope: RowScope::new(self.records.namespace, self.identity().space()),
+            policy,
+        })
     }
 
     /// Hold one read transaction of this generation's rows, scoped to the
@@ -895,13 +1274,14 @@ impl ResidentSpaceUse {
     pub fn check_claim(
         &self,
         claim: &SpaceClaim,
+        keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
         let txn = self
             .records
             .db
             .statement_write_txn()
             .map_err(MetadataDbError::from)?;
-        Ok(brain_metadata::apply_space_claim_in_txn(&txn, claim, Lsn(1))?.into_receipt())
+        Ok(brain_metadata::apply_space_claim_in_txn(&txn, claim, Lsn(1), keys)?.into_receipt())
     }
 
     /// Apply a synced standalone claim in one write transaction of the held generation.
@@ -911,6 +1291,7 @@ impl ResidentSpaceUse {
         active: SpacePlacement,
         lsn: Lsn,
         claim: &SpaceClaim,
+        keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
         let txn = self
             .records
@@ -923,7 +1304,7 @@ impl ResidentSpaceUse {
             self.records.namespace,
             active,
         )?;
-        let outcome = commit_space_claim(txn, claim, lsn)?;
+        let outcome = commit_space_claim(txn, claim, lsn, keys)?;
         Ok(outcome.into_receipt())
     }
 
@@ -1640,6 +2021,18 @@ impl ResidentSpaceRead {
     #[must_use]
     pub fn identity(&self) -> SpaceIdentity {
         self.resident.identity()
+    }
+
+    pub fn pin_snapshot(&self) -> Result<PinnedRecordsSnapshot, ResidentSpaceRecordsError> {
+        self.resident.pin_snapshot()
+    }
+
+    pub fn recall_read<'a>(
+        &self,
+        snapshot: &RecordsPhaseSnapshot<'a>,
+        policy: RecallReadPolicy<'a>,
+    ) -> Result<ResidentRecallRead<'a>, ResidentSpaceRecordsError> {
+        self.resident.recall_read(snapshot, policy)
     }
 
     /// Read the control row on a blocking worker under this generation's read permit.

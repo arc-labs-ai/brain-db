@@ -23,10 +23,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, SpaceId};
-use brain_index::{LexicalDirs, LexicalScope, SpaceAddress};
 use brain_metadata::{MetadataDb, PlacementError, SpacePlacements};
 use brain_storage::layout::SpacePaths;
-use brain_storage::{NamespacePaths, NamespaceUuid};
+use brain_storage::NamespacePaths;
 use thiserror::Error;
 
 /// The name an orphan's `derived/` directory takes while it is being deleted.
@@ -121,22 +120,27 @@ impl SweepSummary {
     /// cannot be read, or whose store is not in its namespace directory, refuses.
     pub fn sweep(
         &mut self,
-        dirs: &dyn LexicalDirs,
+        paths: &NamespacePaths,
         target: &SweepNamespace<'_>,
     ) -> Result<(), SweepError> {
         let started = Instant::now();
-        let result = sweep_namespace(dirs, target, self);
+        let result = sweep_namespace(paths, target, self);
         self.elapsed += started.elapsed();
         result
     }
 }
 
 fn sweep_namespace(
-    dirs: &dyn LexicalDirs,
+    paths: &NamespacePaths,
     target: &SweepNamespace<'_>,
     summary: &mut SweepSummary,
 ) -> Result<(), SweepError> {
-    let paths = locate(dirs, target)?;
+    if paths.metadata_db() != target.store.path() {
+        return Err(SweepError::Layout {
+            namespace: target.namespace.raw(),
+            store: target.store.path().to_owned(),
+        });
+    }
     let placements_failed = |source| SweepError::Placements {
         namespace: target.namespace.raw(),
         source,
@@ -195,41 +199,6 @@ fn sweep_namespace(
 
 /// The namespace directory `target`'s control store sits in, refused unless
 /// the lexical resolver places the namespace's indexes in that same directory.
-fn locate(
-    dirs: &dyn LexicalDirs,
-    target: &SweepNamespace<'_>,
-) -> Result<NamespacePaths, SweepError> {
-    let store = target.store.path();
-    let mislocated = || SweepError::Layout {
-        namespace: target.namespace.raw(),
-        store: store.to_path_buf(),
-    };
-    let root = store.parent().ok_or_else(mislocated)?;
-    let uuid = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(NamespaceUuid::parse_dir_name)
-        .ok_or_else(mislocated)?;
-    let shard_root = root
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(mislocated)?;
-    let paths = NamespacePaths::at(shard_root, uuid);
-    let knowledge = SpaceId::from(brain_metadata::knowledge_space(target.namespace.raw()));
-    let lexical = dirs
-        .dir(
-            SpaceAddress::new(target.namespace, knowledge),
-            LexicalScope::MemoryText,
-        )
-        .ok();
-    if paths.metadata_db() != store
-        || lexical.as_deref() != Some(paths.space(knowledge).memory_text_tantivy().as_path())
-    {
-        return Err(mislocated());
-    }
-    Ok(paths)
-}
-
 /// The space a directory entry names: a real directory (not a link) whose
 /// name is the canonical spelling of a non-nil space id.
 fn space_dir(entry: &std::fs::DirEntry) -> Option<SpaceId> {

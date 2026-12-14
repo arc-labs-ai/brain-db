@@ -285,6 +285,7 @@ async fn recall(client: &mut Client, cue: &str, subject_name: &str) -> RecallRes
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     let (_, body) = client.call(RequestBody::Recall(request)).await;
     let ResponseBody::Recall(frame) = body else {
@@ -728,9 +729,13 @@ async fn memory_anchored_lexical_recall_survives_tantivy_recovery() {
     drop(client);
     server.stop().await;
 
-    let index = namespace_paths(data.path(), SPACE.namespace, None)
-        .space(brain_core::SpaceId::from(SPACE.id()))
-        .statements_tantivy();
+    let (generation, _) = support_derived::active_records(data.path(), SPACE, None);
+    let namespace = namespace_paths(data.path(), SPACE.namespace, None);
+    let index =
+        brain_storage::SpaceGenerationPaths::new(&data.path().join("0"), &namespace, generation)
+            .unwrap()
+            .derived()
+            .join(brain_storage::layout::STATEMENTS_TANTIVY_DIR);
     std::fs::remove_dir_all(&index).expect("discard the derived statement index");
 
     let (server, mut client) = boot_lexical(data.path()).await;

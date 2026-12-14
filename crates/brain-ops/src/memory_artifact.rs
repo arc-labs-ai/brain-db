@@ -36,17 +36,880 @@
 //! writes the row outright, because it runs under a freshly reserved memory id
 //! where no bundle can exist yet (see [`put_sync_artifact`]).
 
+use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::MemoryId;
+use brain_metadata::tables::lexical_postings::{
+    lexical_key, LexicalPostingsError, PostingsReader, LEXICAL_FORWARD_TABLE,
+};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::memory_payload::{self, MemoryKeying};
-use brain_metadata::{MetadataDb, SubjectDataKeys};
+use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
+use brain_metadata::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
+use brain_metadata::tables::statement::{
+    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
+};
+use brain_metadata::EventTimeSource;
+use brain_metadata::{
+    DerivedDocumentPath, DerivedSearchDocument, EventLookup, EventPosting, EventPostingStart,
+    EventProjection, ExtractionReceipt, MetadataDb, RowScope, SubjectDataKeys, TextReader,
+};
+use brain_planner::executor::{TraceBudget, TraceLimits};
 use brain_protocol::envelope::response::{
     EncodeGraphEdge, EncodeGraphNode, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord,
 };
-use redb::ReadableTable;
-use redb::WriteTransaction;
+use brain_protocol::ops::memory::{
+    trace_encoded_len, ExtractionAttemptStatus, ExtractionReceiptView, InspectNeighbour,
+    InspectNeighbourDirection, InspectOccurrence, InspectOccurrenceKind, InspectPostingKey,
+    InspectPostingMembership, InspectProjection, InspectReaderIndex, InspectReaderParity,
+    InspectReaderState, InspectRelationshipDocument, InspectSieve, InspectSieveReason,
+    MemoryInspectDiagnostics, TraceCitation, TraceOccurrenceId, TracePostingField,
+    TraceReadBackend, TraceSection, TraceSpan, TraceTimeBounds, TRACE_MAX_LABEL_BYTES,
+    TRACE_MAX_ROW_WITNESSES, TRACE_MAX_SECTION_ROWS,
+};
+use brain_storage::SpaceIdentity;
+use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable, WriteTransaction};
 
 use crate::apply::{RedbFault, StorageFault};
+use crate::error::OpError;
+
+pub type ReceiptProjection = fn(Option<&ExtractionReceipt>) -> Option<ExtractionReceiptView>;
+
+pub fn inspect_live_row(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    id: MemoryId,
+) -> Result<Option<MemoryMetadata>, OpError> {
+    if id.namespace() != scope.namespace() {
+        return Ok(None);
+    }
+    let memories = txn.open_table(MEMORIES_TABLE).map_err(inspect_storage)?;
+    let row = memories.get(id.to_be_bytes()).map_err(inspect_storage)?;
+    Ok(row.map(|row| row.value()).filter(|row| {
+        row.memory_id() == id && scope.owns(row.namespace_id, row.space_id_bytes) && row.is_active()
+    }))
+}
+
+fn inspect_storage(error: impl std::fmt::Display) -> OpError {
+    OpError::NamespaceStorageUnavailable {
+        detail: error.to_string(),
+    }
+}
+
+fn citation(span: EvidenceSpan) -> TraceCitation {
+    TraceCitation {
+        memory_id: span.memory_id().raw(),
+        span: TraceSpan::new(span.start(), span.end()).expect("checked evidence span"),
+    }
+}
+
+fn whole_source(id: MemoryId, text: &str) -> Option<TraceCitation> {
+    let end = u32::try_from(text.len()).ok()?;
+    EvidenceSpan::new(id, text, 0, end).ok().map(citation)
+}
+
+pub struct InspectArtifactSource<'a> {
+    txn: &'a ReadTransaction,
+    scope: RowScope,
+    identity: SpaceIdentity,
+    keys: &'a dyn SubjectDataKeys,
+    row: &'a MemoryMetadata,
+    text: &'a str,
+}
+
+impl<'a> InspectArtifactSource<'a> {
+    pub fn new(
+        txn: &'a ReadTransaction,
+        scope: RowScope,
+        identity: SpaceIdentity,
+        keys: &'a dyn SubjectDataKeys,
+        row: &'a MemoryMetadata,
+        text: &'a str,
+    ) -> Self {
+        Self {
+            txn,
+            scope,
+            identity,
+            keys,
+            row,
+            text,
+        }
+    }
+
+    pub fn project(
+        &self,
+        artifact: &mut EncodeStageArtifact,
+        project_receipt: ReceiptProjection,
+        lexical: Option<&dyn brain_index::LexicalRetriever>,
+    ) -> Result<MemoryInspectDiagnostics, OpError> {
+        use InspectProjection::*;
+        use InspectSieveReason::*;
+
+        let id = self.row.memory_id();
+        let receipt = brain_metadata::read_source_extraction_receipt(
+            self.txn,
+            self.identity,
+            self.scope,
+            id,
+            self.row.subject(),
+            self.keys,
+        )
+        .map_err(inspect_storage)?;
+        artifact.receipt = project_receipt(receipt.as_ref());
+
+        let mut sample = InspectSample::new(artifact.receipt.as_ref());
+        match &artifact.receipt {
+            None => sample.omit(Receipt, Unavailable, 1),
+            Some(view) if view.status == ExtractionAttemptStatus::Pending => {
+                sample.omit(Receipt, Pending, 1);
+            }
+            Some(view) => {
+                if let Some(section) = view.candidates.as_ref().filter(|section| section.truncated)
+                {
+                    sample.omit(
+                        Receipt,
+                        RowLimit,
+                        section.observed - section.rows.len() as u64,
+                    );
+                }
+            }
+        }
+
+        let mut occurrences = TraceSection::default();
+        let mut relationships = TraceSection::default();
+        self.documents(&mut sample, &mut occurrences, &mut relationships)?;
+        let (mut posting_membership, indexed_terms, native_state) = self.postings(&mut sample)?;
+        self.fact_memberships(&mut sample, &mut posting_membership)?;
+        let neighbours = self.neighbours(&mut sample)?;
+        let reader_parity = self.reader_parity(native_state, lexical, &mut sample)?;
+        artifact.keyword_fields = if indexed_terms.is_empty() {
+            Vec::new()
+        } else {
+            vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: indexed_terms,
+            }]
+        };
+
+        Ok(MemoryInspectDiagnostics {
+            occurrences: (occurrences.observed != 0).then_some(occurrences),
+            relationships: (relationships.observed != 0).then_some(relationships),
+            posting_membership: Some(posting_membership),
+            reader_parity: Some(reader_parity),
+            neighbours: Some(neighbours),
+            sieve: Some(TraceSection {
+                observed: sample.omissions.len() as u64,
+                rows: sample.omissions,
+                truncated: false,
+            }),
+        })
+    }
+
+    fn documents(
+        &self,
+        sample: &mut InspectSample,
+        occurrences: &mut TraceSection<InspectOccurrence>,
+        relationships: &mut TraceSection<InspectRelationshipDocument>,
+    ) -> Result<(), OpError> {
+        use InspectProjection::*;
+        use InspectSieveReason::*;
+
+        let id = self.row.memory_id();
+        let (documents, truncated) = brain_metadata::bounded_source_documents(
+            self.txn,
+            self.scope,
+            id,
+            brain_metadata::MAX_OCCURRENCE_LOOKUP,
+        )
+        .map_err(inspect_storage)?;
+        if truncated {
+            sample.omit(InspectProjection::Relationships, WorkLimit, 1);
+            sample.omit(InspectProjection::Occurrences, WorkLimit, 1);
+        }
+        if documents.is_empty() {
+            return Ok(());
+        }
+        let events = brain_metadata::event_postings(
+            self.txn,
+            &EventLookup::Source(id),
+            EventProjection::Event,
+            None,
+            EventPostingStart::First,
+            brain_metadata::MAX_OCCURRENCE_LOOKUP,
+        )
+        .map_err(inspect_storage)?;
+        let seeds =
+            brain_metadata::occurrence_seeds(self.txn, id, brain_metadata::MAX_OCCURRENCE_RECORDS)
+                .map_err(inspect_storage)?;
+        for document_id in documents {
+            let Some(document) = brain_metadata::read_derived_search_document(
+                self.txn,
+                self.identity,
+                self.scope,
+                id,
+                document_id,
+                self.row.subject(),
+                self.keys,
+            )
+            .map_err(inspect_storage)?
+            else {
+                sample.omit(Receipt, NotLive, 1);
+                continue;
+            };
+            let span = document.span().in_memory(id, self.text).map(citation);
+            match document.path() {
+                DerivedDocumentPath::Relationship { relation } => {
+                    sample.record(
+                        Relationships,
+                        relationships,
+                        self.relationship(&document, relation, span)?,
+                    );
+                }
+                DerivedDocumentPath::Occurrence { event } => {
+                    let seed = seeds.iter().find(|seed| seed.evidence == document.span());
+                    let proof = event.zip(span).and_then(|(event, citation)| {
+                        events.postings.iter().find(|posting| {
+                            posting.event_id() == event
+                                && document.facts().contains(&posting.fact_id())
+                                && posting.witness().start() == citation.span.start()
+                                && posting.witness().end() == citation.span.end()
+                        })
+                    });
+                    let row = match (seed, proof, span) {
+                        (_, _, None) => Err(MissingCitation),
+                        (Some(seed), Some(proof), Some(span)) => {
+                            self.occurrence(seed, Some(proof), span, sample)?
+                        }
+                        (Some(seed), None, Some(span)) if event.is_none() => {
+                            self.occurrence(seed, None, span, sample)?
+                        }
+                        (_, None, _) if !events.complete => Err(WorkLimit),
+                        (_, None, _) if event.is_some() => Err(NotLive),
+                        _ => Err(Unresolved),
+                    };
+                    sample.record(Occurrences, occurrences, row);
+                }
+                DerivedDocumentPath::GeneratedQuestion => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn relationship(
+        &self,
+        document: &DerivedSearchDocument,
+        relation: brain_core::RelationId,
+        span: Option<TraceCitation>,
+    ) -> Result<Result<InspectRelationshipDocument, InspectSieveReason>, OpError> {
+        let Some(citation) = span else {
+            return Ok(Err(InspectSieveReason::MissingCitation));
+        };
+        let relations = self
+            .txn
+            .open_table(RELATION_METADATA_TABLE)
+            .map_err(inspect_storage)?;
+        let Some(row) = relations
+            .get(relation.to_bytes())
+            .map_err(inspect_storage)?
+        else {
+            return Ok(Err(InspectSieveReason::NotLive));
+        };
+        let row = row.value();
+        if row.scope() != self.scope {
+            return Ok(Err(InspectSieveReason::NotVisible));
+        }
+        if !row.is_current() || row.is_tombstoned() {
+            return Ok(Err(InspectSieveReason::NotLive));
+        }
+        let evidence = self
+            .txn
+            .open_table(RELATION_BY_EVIDENCE_TABLE)
+            .map_err(inspect_storage)?;
+        if evidence
+            .get((
+                self.scope.namespace_id,
+                self.scope.space_id_bytes,
+                self.row.memory_id_bytes,
+                relation.to_bytes(),
+            ))
+            .map_err(inspect_storage)?
+            .is_none()
+        {
+            return Ok(Err(InspectSieveReason::MissingCitation));
+        }
+        let Some((subject, object)) = row.entity_endpoints() else {
+            return Ok(Err(InspectSieveReason::Unresolved));
+        };
+        Ok(Ok(InspectRelationshipDocument {
+            document_id: document.id().to_bytes(),
+            citation,
+            subject_id: subject.to_bytes(),
+            predicate_id: row.relation_type_id,
+            object_id: object.to_bytes(),
+            event_time: (row.valid_from_unix_nanos.is_some() || row.valid_to_unix_nanos.is_some())
+                .then_some(TraceTimeBounds {
+                    from_unix_nanos: row.valid_from_unix_nanos,
+                    until_unix_nanos: row.valid_to_unix_nanos,
+                }),
+        }))
+    }
+
+    fn occurrence(
+        &self,
+        seed: &brain_metadata::OccurrenceSeed,
+        proof: Option<&EventPosting>,
+        citation: TraceCitation,
+        sample: &mut InspectSample,
+    ) -> Result<Result<InspectOccurrence, InspectSieveReason>, OpError> {
+        use brain_metadata::{OccurrenceKind, OccurrenceRole};
+        use brain_protocol::ops::memory::{InspectMention, InspectOccurrenceRole};
+        use InspectSieveReason::*;
+
+        let source = self.row.memory_id();
+        if seed.canonical.source != source {
+            let Some(canonical) = inspect_live_row(self.txn, self.scope, seed.canonical.source)?
+            else {
+                return Ok(Err(NotLive));
+            };
+            if canonical.subject() != self.row.subject() {
+                return Ok(Err(NotVisible));
+            }
+            let text = brain_metadata::TextReader::open(self.txn, Some(self.keys), self.scope)
+                .and_then(|reader| reader.get_string_of_row(&canonical))
+                .map_err(inspect_storage)?;
+            let seeds = brain_metadata::occurrence_seeds(
+                self.txn,
+                seed.canonical.source,
+                brain_metadata::MAX_OCCURRENCE_RECORDS,
+            )
+            .map_err(inspect_storage)?;
+            if !seeds.iter().any(|prior| {
+                prior.local_id == seed.canonical.local_id
+                    && text.as_deref().is_some_and(|text| {
+                        prior
+                            .evidence
+                            .in_memory(seed.canonical.source, text)
+                            .is_some()
+                    })
+            }) {
+                return Ok(Err(MissingCitation));
+            }
+        }
+        let mut mentions = TraceSection::default();
+        for cited in &seed.roles {
+            let Some(span) = cited.span.in_memory(source, self.text) else {
+                sample.omit(InspectProjection::Occurrences, MissingCitation, 1);
+                continue;
+            };
+            let role = match cited.role {
+                OccurrenceRole::Actor => InspectOccurrenceRole::Actor,
+                OccurrenceRole::Participant => InspectOccurrenceRole::Participant,
+                OccurrenceRole::Experiencer => InspectOccurrenceRole::Experiencer,
+                OccurrenceRole::Recipient => InspectOccurrenceRole::Recipient,
+                OccurrenceRole::Patient => InspectOccurrenceRole::Patient,
+                OccurrenceRole::Theme => InspectOccurrenceRole::Theme,
+                OccurrenceRole::Origin => InspectOccurrenceRole::Origin,
+                OccurrenceRole::Destination => InspectOccurrenceRole::Destination,
+                OccurrenceRole::Beneficiary => InspectOccurrenceRole::Beneficiary,
+                OccurrenceRole::Instrument => InspectOccurrenceRole::Instrument,
+                OccurrenceRole::Place => InspectOccurrenceRole::Place,
+                OccurrenceRole::Occasion => InspectOccurrenceRole::Occasion,
+            };
+            let mention = if mentions.rows.len() < TRACE_MAX_ROW_WITNESSES {
+                Ok(InspectMention {
+                    entity_id: cited.entity.to_bytes(),
+                    role,
+                    span: crate::memory_artifact::citation(span).span,
+                    extractor_id: None,
+                })
+            } else {
+                Err(RowLimit)
+            };
+            sample.record(InspectProjection::Occurrences, &mut mentions, mention);
+        }
+        let mut event_time = None;
+        let mut predicate_id = None;
+        let mut said_at_unix_nanos = self.row.created_at_unix_nanos;
+        if let Some(proof) = proof {
+            let facts = brain_metadata::space_stats::statement_snapshot(self.txn)
+                .map_err(inspect_storage)?;
+            let Some(fact) = facts
+                .get(proof.fact_id().to_bytes())
+                .map_err(inspect_storage)?
+            else {
+                return Ok(Err(NotLive));
+            };
+            let fact = fact.value();
+            if fact.scope() != self.scope || !fact.is_readable() {
+                return Ok(Err(NotLive));
+            }
+            if !fact.canonical_citations().any(|span| {
+                span.memory_id() == source
+                    && span.start() == citation.span.start()
+                    && span.end() == citation.span.end()
+            }) {
+                return Ok(Err(MissingCitation));
+            }
+            said_at_unix_nanos = proof.said_at_unix_nanos().unwrap_or(said_at_unix_nanos);
+            predicate_id = Some(proof.predicate().raw());
+            if let Some((interval, _, basis)) = proof.resolved_time().map_err(inspect_storage)? {
+                let supported = match basis {
+                    EventTimeSource::DeclaredTimestamp {
+                        source: basis_source,
+                    } => basis_source == source,
+                    EventTimeSource::SourceExpression {
+                        expression, anchor, ..
+                    } => {
+                        anchor == source
+                            && expression.memory() == source
+                            && expression.check(self.text).is_ok()
+                    }
+                };
+                if supported {
+                    event_time = Some(TraceTimeBounds {
+                        from_unix_nanos: Some(interval.start_unix_nanos()),
+                        until_unix_nanos: Some(interval.end_unix_nanos()),
+                    });
+                } else {
+                    sample.omit(InspectProjection::Occurrences, MissingCitation, 1);
+                }
+            }
+        }
+        Ok(Ok(InspectOccurrence {
+            citation,
+            local_id: seed.local_id,
+            canonical_id: TraceOccurrenceId {
+                memory_id: seed.canonical.source.raw(),
+                local_id: seed.canonical.local_id,
+            },
+            event_id: proof.map(|proof| proof.event_id().to_bytes()),
+            kind: match seed.kind {
+                OccurrenceKind::Occurrence => InspectOccurrenceKind::Occurrence,
+                OccurrenceKind::State => InspectOccurrenceKind::State,
+                OccurrenceKind::Preference => InspectOccurrenceKind::Preference,
+                OccurrenceKind::Plan => InspectOccurrenceKind::Plan,
+                OccurrenceKind::Attribute => InspectOccurrenceKind::Attribute,
+            },
+            predicate_id,
+            said_at_unix_nanos,
+            event_time,
+            mentions: (mentions.observed != 0).then_some(mentions),
+        }))
+    }
+
+    fn neighbours(
+        &self,
+        sample: &mut InspectSample,
+    ) -> Result<TraceSection<InspectNeighbour>, OpError> {
+        let mut neighbours = TraceSection::default();
+        let reader =
+            TextReader::open(self.txn, Some(self.keys), self.scope).map_err(inspect_storage)?;
+        for (id, direction) in self.row.exchange_neighbours().into_iter().zip([
+            InspectNeighbourDirection::Previous,
+            InspectNeighbourDirection::Next,
+        ]) {
+            let Some(id) = id else { continue };
+            let row = match inspect_live_row(self.txn, self.scope, id)? {
+                Some(row)
+                    if row.session() == self.row.session()
+                        && row.subject() == self.row.subject() =>
+                {
+                    let text = reader.get_string_of_row(&row).map_err(inspect_storage)?;
+                    text.as_deref()
+                        .and_then(|text| whole_source(id, text))
+                        .map(|citation| InspectNeighbour {
+                            direction,
+                            session_id: row.session_id,
+                            citation,
+                        })
+                        .ok_or(InspectSieveReason::MissingCitation)
+                }
+                Some(_) => Err(InspectSieveReason::NotVisible),
+                None => Err(InspectSieveReason::NotLive),
+            };
+            sample.record(InspectProjection::Neighbours, &mut neighbours, row);
+        }
+        Ok(neighbours)
+    }
+
+    fn fact_memberships(
+        &self,
+        sample: &mut InspectSample,
+        rows: &mut TraceSection<InspectPostingMembership>,
+    ) -> Result<(), OpError> {
+        const MAX_FACT_PROBES: usize = 2 * TRACE_MAX_SECTION_ROWS;
+        use InspectSieveReason::*;
+
+        let projection = InspectProjection::PostingMembership;
+        let index = match self.txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(error) => return Err(inspect_storage(error)),
+        };
+        let facts =
+            brain_metadata::space_stats::statement_snapshot(self.txn).map_err(inspect_storage)?;
+        let predicates = self
+            .txn
+            .open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)
+            .map_err(inspect_storage)?;
+        let ns = self.scope.namespace_id;
+        let space = self.scope.space_id_bytes;
+        let id = self.row.memory_id();
+        let key = |fact| (ns, space, id.to_be_bytes(), fact);
+        let entries = index
+            .range(key([0; 16])..=key([u8::MAX; 16]))
+            .map_err(inspect_storage)?;
+        for (probe, entry) in entries.enumerate() {
+            if probe == MAX_FACT_PROBES {
+                rows.truncated = true;
+                sample.omit(projection, WorkLimit, 1);
+                break;
+            }
+            let (key, _) = entry.map_err(inspect_storage)?;
+            let (_, _, _, fact_id) = key.value();
+            let Some(fact) = facts.get(fact_id).map_err(inspect_storage)? else {
+                sample.record(projection, rows, Err(NotLive));
+                continue;
+            };
+            let fact = fact.value();
+            let row = if !self.scope.owns(fact.namespace_id, fact.space_id_bytes) {
+                Err(NotVisible)
+            } else if !brain_metadata::statement::has_no_withdrawal(&fact) {
+                Err(NotLive)
+            } else if let Some(citation) = fact
+                .canonical_citations()
+                .filter(|span| span.memory_id() == id)
+                .find_map(|span| EvidenceSpan::new(id, self.text, span.start(), span.end()).ok())
+                .map(citation)
+            {
+                let present = predicates
+                    .get((ns, space, fact.predicate_id, fact_id))
+                    .map_err(inspect_storage)?
+                    .is_some();
+                Ok(InspectPostingMembership {
+                    backend: TraceReadBackend::Records,
+                    key: InspectPostingKey::Predicate {
+                        predicate_id: fact.predicate_id,
+                    },
+                    citation,
+                    present,
+                    term_frequency: None,
+                })
+            } else {
+                Err(MissingCitation)
+            };
+            sample.record(projection, rows, row);
+        }
+        Ok(())
+    }
+
+    fn postings(
+        &self,
+        sample: &mut InspectSample,
+    ) -> Result<
+        (
+            TraceSection<InspectPostingMembership>,
+            Vec<String>,
+            InspectReaderState,
+        ),
+        OpError,
+    > {
+        const MAX_POSTING_VISITS: usize = 512;
+        const MAX_ANALYZED_BYTES: usize = 16 * 1024;
+        let projection = InspectProjection::PostingMembership;
+        let mut rows = TraceSection::default();
+        let mut indexed_terms = Vec::new();
+        let id = self.row.memory_id();
+        let key = match lexical_key(
+            self.txn,
+            Some(self.keys),
+            self.scope.namespace_id,
+            self.scope.space(),
+        ) {
+            Ok(key) => key,
+            Err(LexicalPostingsError::KeyAbsent) => {
+                sample.omit(projection, InspectSieveReason::Unavailable, 1);
+                rows.truncated = true;
+                return Ok((rows, indexed_terms, InspectReaderState::Unavailable));
+            }
+            Err(error) => return Err(inspect_storage(error)),
+        };
+        let reader = PostingsReader::open(self.txn).map_err(inspect_storage)?;
+        let corpus = reader.corpus(self.txn).map_err(inspect_storage)?;
+        let state = if corpus
+            .indexed_length(id)
+            .map_err(inspect_storage)?
+            .is_some()
+        {
+            InspectReaderState::Visible
+        } else {
+            InspectReaderState::Missing
+        };
+        let Some(citation) = whole_source(id, self.text) else {
+            sample.omit(projection, InspectSieveReason::MissingCitation, 1);
+            rows.truncated = true;
+            return Ok((rows, indexed_terms, state));
+        };
+        let table = self
+            .txn
+            .open_multimap_table(LEXICAL_FORWARD_TABLE)
+            .map_err(inspect_storage)?;
+        let mut forward = table.get(id.to_be_bytes()).map_err(inspect_storage)?;
+        let mut memberships = std::collections::HashMap::new();
+        for entry in forward.by_ref().take(MAX_POSTING_VISITS) {
+            let (digest, frequency) = entry.map_err(inspect_storage)?.value();
+            memberships.insert(digest, frequency);
+        }
+        let complete = forward.is_empty();
+        if !complete {
+            rows.truncated = true;
+            sample.omit(projection, InspectSieveReason::WorkLimit, forward.len());
+        }
+
+        let frequency = |digest: &[u8; 32]| match memberships.get(digest).copied() {
+            Some(count) => Ok(Some(count)),
+            None if complete => Ok(None),
+            None => Err(InspectSieveReason::WorkLimit),
+        };
+        if let Some(speaker) = self
+            .row
+            .open_speaker(Some(self.keys))
+            .map_err(inspect_storage)?
+        {
+            let digest = key.speaker_digest(&speaker);
+            let row = frequency(digest.as_bytes()).map(|count| InspectPostingMembership {
+                backend: TraceReadBackend::NativePostings,
+                key: InspectPostingKey::Speaker,
+                citation,
+                present: count == Some(0),
+                term_frequency: None,
+            });
+            sample.record(projection, &mut rows, row);
+        }
+
+        let analyzed = if self.text.len() <= MAX_ANALYZED_BYTES {
+            self.text
+        } else {
+            rows.truncated = true;
+            sample.omit(projection, InspectSieveReason::WorkLimit, 1);
+            let prefix = &self.text[..self.text.floor_char_boundary(MAX_ANALYZED_BYTES)];
+            prefix
+                .rsplit_once(char::is_whitespace)
+                .map_or("", |(complete, _)| complete)
+        };
+        let mut terms = brain_index::lexical_terms(analyzed);
+        terms.sort_unstable();
+        terms.dedup();
+        for term in terms {
+            let count = frequency(key.digest(&term).as_bytes());
+            let row = if term.len() > TRACE_MAX_LABEL_BYTES {
+                Err(InspectSieveReason::ByteLimit)
+            } else {
+                count.map(|count| InspectPostingMembership {
+                    backend: TraceReadBackend::NativePostings,
+                    key: InspectPostingKey::Term {
+                        field: TracePostingField::Keyword,
+                        label: term,
+                    },
+                    citation,
+                    present: count.is_some(),
+                    term_frequency: count,
+                })
+            };
+            if let Some(InspectPostingMembership {
+                key: InspectPostingKey::Term { label, .. },
+                present: true,
+                ..
+            }) = sample.record(projection, &mut rows, row)
+            {
+                indexed_terms.push(label.clone());
+            }
+        }
+        Ok((rows, indexed_terms, state))
+    }
+
+    fn reader_parity(
+        &self,
+        native_state: InspectReaderState,
+        lexical: Option<&dyn brain_index::LexicalRetriever>,
+        sample: &mut InspectSample,
+    ) -> Result<TraceSection<InspectReaderParity>, OpError> {
+        let table = self
+            .txn
+            .open_table(NEXT_LSN_TABLE)
+            .map_err(inspect_storage)?;
+        let frontier = table
+            .get(())
+            .map_err(inspect_storage)?
+            .map_or(0, |lsn| lsn.value().saturating_sub(1));
+        let generation = *self.identity.generation().as_bytes();
+        let mut rows = TraceSection::default();
+        let projection = InspectProjection::ReaderParity;
+        use brain_index::{LexicalGenerationIdentity, LexicalScope, SpaceAddress};
+
+        let identity = LexicalGenerationIdentity::new(
+            *self.identity.namespace().as_bytes(),
+            *self.identity.space().0.as_bytes(),
+            generation,
+        )
+        .map_err(inspect_storage)?;
+        let address = SpaceAddress::new(self.scope.namespace(), self.identity.space());
+        for (backend, index, state) in [
+            (
+                TraceReadBackend::Records,
+                InspectReaderIndex::MemoryText,
+                InspectReaderState::Visible,
+            ),
+            (
+                TraceReadBackend::NativePostings,
+                InspectReaderIndex::MemoryText,
+                native_state,
+            ),
+        ] {
+            let pinned = state != InspectReaderState::Unavailable;
+            sample.record(
+                projection,
+                &mut rows,
+                Ok(InspectReaderParity {
+                    backend,
+                    index,
+                    state,
+                    generation_id: generation,
+                    records_frontier: frontier,
+                    reader_generation_id: pinned.then_some(generation),
+                    reader_frontier: pinned.then_some(frontier),
+                }),
+            );
+        }
+        for (scope, index) in [
+            (LexicalScope::MemoryText, InspectReaderIndex::MemoryText),
+            (
+                LexicalScope::StatementText,
+                InspectReaderIndex::StatementText,
+            ),
+        ] {
+            let observed = lexical.and_then(|reader| {
+                reader
+                    .inspect_source(address, identity, self.row.memory_id(), scope)
+                    .ok()
+                    .flatten()
+            });
+            let reader_frontier =
+                observed.and_then(|view| view.frontier.map(|stamp| stamp.through_lsn()));
+            let state = match (observed, reader_frontier) {
+                (None, _) => InspectReaderState::Unavailable,
+                (Some(_), Some(at)) if at > frontier => InspectReaderState::Stale,
+                (Some(_), Some(at))
+                    if at < self.row.encoded_at_lsn
+                        || (scope == LexicalScope::StatementText && at < frontier) =>
+                {
+                    InspectReaderState::Pending
+                }
+                (Some(view), _) if view.present => InspectReaderState::Visible,
+                (Some(_), Some(_)) => InspectReaderState::Missing,
+                (Some(_), None) => InspectReaderState::Unavailable,
+            };
+            sample.record(
+                projection,
+                &mut rows,
+                Ok(InspectReaderParity {
+                    backend: TraceReadBackend::Tantivy,
+                    index,
+                    state,
+                    generation_id: generation,
+                    records_frontier: frontier,
+                    reader_generation_id: observed.map(|_| generation),
+                    reader_frontier,
+                }),
+            );
+            if state == InspectReaderState::Unavailable {
+                sample.omit(projection, InspectSieveReason::Unavailable, 1);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+struct InspectSample {
+    budget: TraceBudget,
+    omissions: Vec<InspectSieve>,
+}
+
+impl InspectSample {
+    fn new(receipt: Option<&ExtractionReceiptView>) -> Self {
+        let envelope = MemoryInspectDiagnostics {
+            occurrences: Some(TraceBudget::section_envelope()),
+            relationships: Some(TraceBudget::section_envelope()),
+            sieve: Some(TraceBudget::section_envelope()),
+            posting_membership: Some(TraceBudget::section_envelope()),
+            reader_parity: Some(TraceBudget::section_envelope()),
+            neighbours: Some(TraceBudget::section_envelope()),
+        };
+        let max_sieve_row = InspectSieve {
+            projection: InspectProjection::PostingMembership,
+            reason: InspectSieveReason::MissingCitation,
+            count: u64::MAX,
+        };
+        // Each projection has one counter per omission reason.
+        let reserved = trace_encoded_len(&envelope)
+            + 6 * 10 * trace_encoded_len(&max_sieve_row)
+            + trace_encoded_len(&EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: Vec::new(),
+            })
+            + 1
+            + TRACE_MAX_SECTION_ROWS * (TRACE_MAX_LABEL_BYTES + 3)
+            + receipt.map_or(0, trace_encoded_len);
+        Self {
+            budget: TraceBudget::new(TraceLimits::default(), reserved, 6),
+            omissions: Vec::new(),
+        }
+    }
+
+    fn omit(&mut self, projection: InspectProjection, reason: InspectSieveReason, count: u64) {
+        if let Some(row) = self
+            .omissions
+            .iter_mut()
+            .find(|row| row.projection == projection && row.reason == reason)
+        {
+            row.count = row.count.saturating_add(count);
+        } else {
+            self.omissions.push(InspectSieve {
+                projection,
+                reason,
+                count,
+            });
+        }
+    }
+
+    fn record<'a, T: serde::Serialize>(
+        &mut self,
+        projection: InspectProjection,
+        section: &'a mut TraceSection<T>,
+        row: Result<T, InspectSieveReason>,
+    ) -> Option<&'a T> {
+        let reason = match row {
+            Ok(row) => {
+                let row_limit = section.rows.len() == TRACE_MAX_SECTION_ROWS;
+                if self.budget.record(section, 1, row, trace_encoded_len) {
+                    return section.rows.last();
+                }
+                if row_limit {
+                    InspectSieveReason::RowLimit
+                } else {
+                    InspectSieveReason::ByteLimit
+                }
+            }
+            Err(reason) => {
+                section.observed = section.observed.saturating_add(1);
+                section.truncated = true;
+                reason
+            }
+        };
+        self.omit(projection, reason, 1);
+        None
+    }
+}
 
 /// Failures while persisting or reading a memory's durable artifact bundle.
 ///

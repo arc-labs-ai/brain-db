@@ -11,10 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::{SpaceId, Statement, StatementObject, StatementValue, SubjectRef};
-use brain_core::{StatementId, StatementKind};
-use brain_index::{schema_payload_json, IndexHandle};
+use brain_core::{MemoryId, NamespaceId, SpaceId, Statement, StatementId, StatementKind};
+use brain_index::{schema_payload_json, IndexHandle, LexicalGenerationIdentity, SpaceAddress};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+use brain_metadata::tables::scope::RowScope;
+use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
+use brain_metadata::{
+    DerivedDocumentKind, DerivedSearchDocument, EntityKeys, SpaceStatementDocument,
+};
+use brain_storage::SpaceIdentity;
 use flume::{bounded, Receiver, Sender};
+use tantivy::indexer::UserOperation;
 use tantivy::schema::Field;
 use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
@@ -52,11 +59,20 @@ pub enum StatementTextOp {
         space: SpaceId,
         id: StatementId,
     },
+    UpsertFact(CanonicalFactDocument),
+    UpsertDerived(ScopedDerivedDocument),
+    DeleteDerived {
+        space: SpaceAddress,
+        key: DerivedDocumentKey,
+    },
+    DeleteDerivedSource {
+        space: SpaceAddress,
+        source: MemoryId,
+    },
     Tracked(TrackedStatementPublication),
-    /// Erase the space's statement-text index. Its writer is closed and its
-    /// directory removed before the ack, so the space's statements are no
-    /// longer searchable and their plaintext is off the disk.
-    PurgeSpace {
+    Scoped(ScopedStatementTextOp),
+    /// Release a space's writer and unpublished batch before records retirement.
+    CloseSpace {
         /// The namespace that owns the space, carried rather than derived
         /// because a `SpaceId` names no namespace.
         namespace: brain_core::NamespaceId,
@@ -65,10 +81,162 @@ pub enum StatementTextOp {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct ScopedStatementTextOp {
+    identity: LexicalGenerationIdentity,
+    op: Box<StatementTextOp>,
+}
+
+impl StatementTextOp {
+    pub fn for_generation(self, identity: LexicalGenerationIdentity) -> Self {
+        Self::Scoped(ScopedStatementTextOp {
+            identity,
+            op: Box::new(self),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalFactDocument {
+    scope: RowScope,
+    document: SpaceStatementDocument,
+    sources: Vec<MemoryId>,
+}
+
+impl CanonicalFactDocument {
+    pub fn address(&self) -> SpaceAddress {
+        SpaceAddress::new(self.scope.namespace(), self.scope.space())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedDocumentKey {
+    source: MemoryId,
+    kind: DerivedDocumentKind,
+    id: StatementId,
+}
+
+impl DerivedDocumentKey {
+    pub fn new(source: MemoryId, kind: DerivedDocumentKind, id: StatementId) -> Self {
+        Self { source, kind, id }
+    }
+
+    pub fn source(self) -> MemoryId {
+        self.source
+    }
+
+    pub fn id(self) -> StatementId {
+        self.id
+    }
+
+    pub fn kind_code(kind: DerivedDocumentKind) -> u64 {
+        match kind {
+            DerivedDocumentKind::Occurrence => 1,
+            DerivedDocumentKind::Relationship => 2,
+            DerivedDocumentKind::GeneratedQuestion => 3,
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; 33] {
+        let mut bytes = [0; 33];
+        bytes[0] = Self::kind_code(self.kind) as u8;
+        bytes[1..17].copy_from_slice(&self.source.to_be_bytes());
+        bytes[17..].copy_from_slice(&self.id.to_bytes());
+        bytes
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedDerivedDocument {
+    scope: RowScope,
+    identity: SpaceIdentity,
+    document: DerivedSearchDocument,
+    session: u64,
+    recorded_at_ms: u64,
+}
+
+impl ScopedDerivedDocument {
+    pub fn address(&self) -> SpaceAddress {
+        SpaceAddress::new(self.scope.namespace(), self.scope.space())
+    }
+
+    pub fn key(&self) -> DerivedDocumentKey {
+        DerivedDocumentKey::new(
+            self.document.source(),
+            self.document.kind(),
+            self.document.id(),
+        )
+    }
+}
+
+/// One committed publication's projections. Each kind has its own batch bound.
+#[derive(Default)]
+pub struct StatementTextBatch {
+    facts: Vec<CanonicalFactDocument>,
+    derived: Vec<ScopedDerivedDocument>,
+}
+
+impl StatementTextBatch {
+    pub fn new(facts: Vec<CanonicalFactDocument>, derived: Vec<ScopedDerivedDocument>) -> Self {
+        Self { facts, derived }
+    }
+
+    fn into_ops(
+        self,
+        space: SpaceAddress,
+    ) -> Result<Vec<StatementTextOp>, StatementPublicationError> {
+        let members = brain_metadata::MAX_DERIVATIONS_PER_RECORD;
+        let fact_limit = members * brain_metadata::MAX_DERIVED_STATEMENTS;
+        if self.facts.len() > fact_limit
+            || self
+                .facts
+                .iter()
+                .any(|document| document.address() != space)
+            || self
+                .derived
+                .iter()
+                .any(|document| document.address() != space)
+        {
+            return Err(StatementPublicationError::InvalidBatch);
+        }
+        for (kind, limit) in [
+            (
+                DerivedDocumentKind::Occurrence,
+                2 * brain_metadata::MAX_OCCURRENCE_RECORDS,
+            ),
+            (
+                DerivedDocumentKind::Relationship,
+                brain_metadata::MAX_DERIVED_RELATIONS,
+            ),
+            (
+                DerivedDocumentKind::GeneratedQuestion,
+                2 * brain_metadata::MAX_DERIVED_QUESTIONS,
+            ),
+        ] {
+            if self
+                .derived
+                .iter()
+                .filter(|document| document.key().kind == kind)
+                .count()
+                > members * limit
+            {
+                return Err(StatementPublicationError::InvalidBatch);
+            }
+        }
+        Ok(self
+            .facts
+            .into_iter()
+            .map(StatementTextOp::UpsertFact)
+            .chain(self.derived.into_iter().map(StatementTextOp::UpsertDerived))
+            .collect())
+    }
+}
+
 /// One exact-space statement publication with a single visibility result.
 #[derive(Debug, Clone)]
 pub struct TrackedStatementPublication {
     space: brain_index::SpaceAddress,
+    identity: LexicalGenerationIdentity,
     ops: Vec<StatementTextOp>,
     ack: Sender<Result<(), StatementPublicationError>>,
 }
@@ -81,12 +249,16 @@ pub enum StatementPublicationError {
     InvalidBatch,
     #[error("statement publication did not receive an acknowledgement")]
     Interrupted,
+    #[error("statement index writer could not be opened: {0}")]
+    Open(String),
     #[error("statement text write failed: {0}")]
     Write(#[source] TantivyError),
     #[error("statement text commit failed")]
     Commit,
     #[error("statement text reader could not see the commit: {0}")]
     Reader(String),
+    #[error(transparent)]
+    Projection(#[from] StatementProjectionError),
 }
 
 impl TrackedStatementPublication {
@@ -104,13 +276,18 @@ impl TrackedStatementPublication {
 fn op_space(op: &StatementTextOp) -> brain_index::SpaceAddress {
     match op {
         StatementTextOp::Tracked(batch) => batch.space,
+        StatementTextOp::Scoped(scoped) => op_space(&scoped.op),
+        StatementTextOp::UpsertFact(document) => document.address(),
+        StatementTextOp::UpsertDerived(document) => document.address(),
+        StatementTextOp::DeleteDerived { space, .. }
+        | StatementTextOp::DeleteDerivedSource { space, .. } => *space,
         StatementTextOp::Upsert {
             namespace, space, ..
         }
         | StatementTextOp::Delete {
             namespace, space, ..
         }
-        | StatementTextOp::PurgeSpace {
+        | StatementTextOp::CloseSpace {
             namespace, space, ..
         } => brain_index::SpaceAddress::new(*namespace, *space),
     }
@@ -148,25 +325,15 @@ impl StatementTextDispatcher {
 
     pub async fn publish_tracked_documents(
         &self,
-        space: brain_index::SpaceAddress,
-        documents: Vec<brain_metadata::SpaceStatementDocument>,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        documents: StatementTextBatch,
     ) -> Result<(), StatementPublicationError> {
-        let max_documents =
-            brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
-        if documents.len() > max_documents
-            || documents
-                .iter()
-                .any(|document| document.space != space.space())
-        {
-            return Err(StatementPublicationError::InvalidBatch);
-        }
-        let ops = documents
-            .into_iter()
-            .map(|document| super::updates::statement_upsert(space.namespace(), document))
-            .collect();
+        let ops = documents.into_ops(space)?;
         let (ack, result) = bounded(1);
         self.dispatch(StatementTextOp::Tracked(TrackedStatementPublication {
             space,
+            identity,
             ops,
             ack,
         }))
@@ -188,7 +355,8 @@ pub enum IndexerError {
 }
 
 #[derive(Clone, Copy)]
-struct StatementFields {
+pub struct StatementFields {
+    identity: LexicalGenerationIdentity,
     statement_id: Field,
     subject_name: Field,
     predicate_name: Field,
@@ -198,17 +366,37 @@ struct StatementFields {
     confidence_bucket: Field,
     extracted_at: Field,
     session: Field,
+    document_kind: Field,
+    fact_source: Field,
+    derived: DerivedFields,
+}
+
+#[derive(Clone, Copy)]
+struct DerivedFields {
+    id: Field,
+    source: Field,
+    text: Field,
+    session: Field,
+    recorded_at: Field,
 }
 
 impl StatementFields {
     fn resolve(handle: &IndexHandle) -> Result<Self, IndexerError> {
-        let schema = handle.index.schema();
+        Self::for_index(&handle.index, handle.identity())
+    }
+
+    pub fn for_index(
+        index: &tantivy::Index,
+        identity: LexicalGenerationIdentity,
+    ) -> Result<Self, IndexerError> {
+        let schema = index.schema();
         let get = |name: &'static str| -> Result<Field, IndexerError> {
             schema
                 .get_field(name)
                 .map_err(|_| IndexerError::MissingField(name))
         };
         Ok(Self {
+            identity,
             statement_id: get("statement_id")?,
             subject_name: get("subject_name")?,
             predicate_name: get("predicate_name")?,
@@ -218,6 +406,15 @@ impl StatementFields {
             confidence_bucket: get("confidence_bucket")?,
             extracted_at: get("extracted_at")?,
             session: get("session")?,
+            document_kind: get("document_kind")?,
+            fact_source: get("fact_source")?,
+            derived: DerivedFields {
+                id: get("derived_document_id")?,
+                source: get("derived_source")?,
+                text: get("derived_text")?,
+                session: get("derived_session")?,
+                recorded_at: get("derived_recorded_at")?,
+            },
         })
     }
 }
@@ -332,13 +529,13 @@ async fn run_loop(
         let remaining = deadline.saturating_duration_since(Instant::now());
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
-            NextOp::Op(StatementTextOp::PurgeSpace {
+            NextOp::Op(StatementTextOp::CloseSpace {
                 namespace,
                 space,
                 ack,
             }) => {
                 let space = brain_index::SpaceAddress::new(namespace, space);
-                erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                close_space(&mut writers, &mut pending, &mut pending_total, space);
                 let _ = ack.send(());
             }
             NextOp::Op(op) => {
@@ -356,14 +553,14 @@ async fn run_loop(
                 // Drain what is still queued before the final commit —
                 // see the matching arm in [`super::memory`].
                 while let Ok(op) = rx.try_recv() {
-                    if let StatementTextOp::PurgeSpace {
+                    if let StatementTextOp::CloseSpace {
                         namespace,
                         space,
                         ack,
                     } = op
                     {
                         let space = brain_index::SpaceAddress::new(namespace, space);
-                        erase_space(&mut writers, &mut pending, &mut pending_total, space).await;
+                        close_space(&mut writers, &mut pending, &mut pending_total, space);
                         let _ = ack.send(());
                         continue;
                     }
@@ -401,11 +598,9 @@ async fn run_loop(
     }
 }
 
-/// Erase a deleted space's statement-text index: its pending batch is dropped
-/// (the rows it would index are gone), its writer is closed and its directory
-/// removed.
+/// Drop the pending work and release the retiring space's index handles.
 #[cfg(target_os = "linux")]
-async fn erase_space(
+fn close_space(
     writers: &mut super::SpaceWriters<StatementFields>,
     pending: &mut HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>>,
     pending_total: &mut usize,
@@ -415,8 +610,7 @@ async fn erase_space(
         *pending_total = pending_total.saturating_sub(ops.len());
     }
     writers.close(space);
-    let indexes = Arc::clone(writers.indexes());
-    super::erase_space_index(&indexes, space, writers.scope()).await;
+    writers.indexes().release(space);
 }
 
 /// Flush one space's batch. Returns `false` only when its commit failed
@@ -469,6 +663,11 @@ async fn flush_space(
         super::Checkout::Failed(message) => {
             if let Some(ops) = pending.remove(&space) {
                 *pending_total = pending_total.saturating_sub(ops.len());
+                for op in ops {
+                    if let StatementTextOp::Tracked(batch) = op {
+                        batch.acknowledge(Err(StatementPublicationError::Open(message.clone())));
+                    }
+                }
             }
             error!(
                 target: "brain_ops::text_indexer",
@@ -511,22 +710,7 @@ async fn flush_all(
     true
 }
 
-/// Apply `ops` and group-commit, entirely off the shard's reactor thread.
-///
-/// Every `IndexWriter` call is blocking: `add_document` hands the document to
-/// tantivy's own indexing thread and `commit` waits on it, both parking on a
-/// futex. Running them from inside the glommio executor blocks the shard's
-/// single reactor thread, and the wait degrades catastrophically — a 256-doc
-/// batch plus commit measured ~27 ms on an ordinary thread but ~72 s on the
-/// reactor. While the shard was stuck the indexer stopped draining, its
-/// bounded op channel filled, and the foreground STATEMENT_CREATE blocked on
-/// the backpressure send until clients hit their request timeout.
-///
-/// So the loop buffers ops (cheap, async) and hands the whole batch to
-/// glommio's blocking pool once per commit cycle — at most one hop per
-/// `n_writes` ops or per commit interval, which the ~27 ms real cost makes
-/// negligible. Returns the writer so the caller keeps ownership across the
-/// hop, and `false` when the commit failed twice (shard-fatal).
+/// Apply a batch off the reactor and acknowledge tracked writes after reload.
 #[cfg(target_os = "linux")]
 async fn flush_off_reactor(
     open: super::OpenWriter<StatementFields>,
@@ -540,24 +724,48 @@ async fn flush_off_reactor(
             span.in_scope(|| {
                 let mut open = open;
                 let mut tracked = Vec::new();
+                let mut applied = false;
                 for op in ops {
-                    if let StatementTextOp::Tracked(batch) = op {
-                        let result = batch
-                            .ops
-                            .iter()
-                            .try_for_each(|op| apply_op(&mut open.writer, &open.fields, op));
-                        if let Err(error) = result {
-                            batch.acknowledge(Err(StatementPublicationError::Write(error)));
-                        } else {
-                            tracked.push(batch);
+                    let result = match op {
+                        StatementTextOp::Tracked(batch) if batch.identity != open.fields.identity => {
+                            batch.acknowledge(Err(StatementPublicationError::Interrupted));
+                            continue;
                         }
-                    } else if let Err(err) = apply_op(&mut open.writer, &open.fields, &op) {
-                        warn!(
-                            target: "brain_ops::text_indexer",
-                            error = %err,
-                            "statement text indexer write failed; skipping op",
-                        );
+                        StatementTextOp::Tracked(mut batch) => {
+                            let operations = std::mem::take(&mut batch.ops).iter()
+                                .map(|op| project_op(&open.fields, op))
+                                .collect::<Result<Vec<_>, _>>();
+                            match operations {
+                                Ok(operations) => {
+                                    tracked.push(batch);
+                                    operations.into_iter().flatten().try_for_each(|op| op.apply(&open.writer))
+                                }
+                                Err(error) => {
+                                    batch.acknowledge(Err(StatementPublicationError::Write(error)));
+                                    continue;
+                                }
+                            }
+                        }
+                        op => match project_op(&open.fields, &op) {
+                            Ok(Some(op)) => op.apply(&open.writer),
+                            Ok(None) => continue,
+                            Err(error) => {
+                                warn!(%error, "statement text projection refused");
+                                continue;
+                            }
+                        },
+                    };
+                    if let Err(error) = result {
+                        error!(%error, "statement text write failed; uncommitted changes discarded");
+                        for batch in tracked {
+                            batch.acknowledge(Err(StatementPublicationError::Write(error.clone())));
+                        }
+                        return (open, false);
                     }
+                    applied = true;
+                }
+                if !applied {
+                    return (open, true);
                 }
                 let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
                 if !tracked.is_empty() {
@@ -601,46 +809,189 @@ fn reload_statement_reader(
     reader.reload().map_err(|error| error.to_string())
 }
 
-fn apply_op(
-    writer: &mut IndexWriter,
+/// Write the same projection used by live publication to a replacement index.
+pub fn apply_op(
+    writer: &IndexWriter,
     fields: &StatementFields,
     op: &StatementTextOp,
 ) -> Result<(), TantivyError> {
-    let id = match op {
-        StatementTextOp::Upsert { id, .. } | StatementTextOp::Delete { id, .. } => *id,
-        // A space erase removes the space's whole index directory and never
-        // rides a batch.
-        StatementTextOp::PurgeSpace { .. } | StatementTextOp::Tracked(_) => return Ok(()),
-    };
-    let id_bytes = statement_id_bytes(id);
-    let term = Term::from_field_bytes(fields.statement_id, &id_bytes);
-    writer.delete_term(term);
-
-    if let StatementTextOp::Upsert {
-        subject_canonical_name,
-        predicate_id,
-        predicate_name,
-        object_text,
-        kind,
-        confidence,
-        extracted_at_unix_ms,
-        session_id,
-        ..
-    } = op
-    {
-        let mut doc = TantivyDocument::default();
-        doc.add_bytes(fields.statement_id, &id_bytes);
-        doc.add_text(fields.subject_name, subject_canonical_name);
-        doc.add_text(fields.predicate_name, predicate_name);
-        doc.add_u64(fields.predicate_id, *predicate_id);
-        doc.add_text(fields.object_text, object_text);
-        doc.add_u64(fields.kind, kind_to_u64(*kind));
-        doc.add_u64(fields.confidence_bucket, confidence_bucket(*confidence));
-        doc.add_u64(fields.extracted_at, *extracted_at_unix_ms);
-        doc.add_u64(fields.session, *session_id);
-        writer.add_document(doc)?;
+    if let Some(projected) = project_op(fields, op)? {
+        projected.apply(writer)?;
     }
     Ok(())
+}
+
+struct ProjectedOp {
+    term: Term,
+    document: Option<TantivyDocument>,
+}
+
+impl ProjectedOp {
+    fn delete(term: Term) -> Self {
+        Self {
+            term,
+            document: None,
+        }
+    }
+
+    fn upsert(term: Term, document: TantivyDocument) -> Self {
+        Self {
+            term,
+            document: Some(document),
+        }
+    }
+
+    fn apply(self, writer: &IndexWriter) -> Result<(), TantivyError> {
+        if let Some(document) = self.document {
+            writer.run([
+                UserOperation::Delete(self.term),
+                UserOperation::Add(document),
+            ])?;
+        } else {
+            writer.run([UserOperation::Delete(self.term)])?;
+        }
+        Ok(())
+    }
+}
+
+fn project_op(
+    fields: &StatementFields,
+    op: &StatementTextOp,
+) -> Result<Option<ProjectedOp>, TantivyError> {
+    let fact_term = |id: StatementId| Term::from_field_bytes(fields.statement_id, &id.to_bytes());
+    let scoped_source = |space: SpaceAddress, source: MemoryId| {
+        if source.namespace() == space.namespace()
+            && fields.identity.space() == space.space().0.as_bytes()
+        {
+            Ok(())
+        } else {
+            Err(TantivyError::InvalidArgument(
+                "derived document source is outside its scope".into(),
+            ))
+        }
+    };
+    let projected = match op {
+        StatementTextOp::Upsert {
+            id,
+            subject_canonical_name,
+            predicate_id,
+            predicate_name,
+            object_text,
+            kind,
+            confidence,
+            extracted_at_unix_ms,
+            session_id,
+            ..
+        } => ProjectedOp::upsert(
+            fact_term(*id),
+            fact_fields(
+                fields,
+                *id,
+                subject_canonical_name,
+                *predicate_id,
+                predicate_name,
+                object_text,
+                *kind,
+                *confidence,
+                *extracted_at_unix_ms,
+                *session_id,
+            ),
+        ),
+        StatementTextOp::UpsertFact(fact) => {
+            if fields.identity.space() != &fact.scope.space_id_bytes {
+                return Err(TantivyError::InvalidArgument(
+                    "canonical fact belongs to a different space".into(),
+                ));
+            }
+            let d = &fact.document;
+            let mut doc = fact_fields(
+                fields,
+                d.id,
+                &d.subject_name,
+                d.predicate_id,
+                &d.predicate_name,
+                &d.object_text,
+                d.kind,
+                d.confidence,
+                d.extracted_at_unix_ms,
+                d.session_id,
+            );
+            for source in &fact.sources {
+                doc.add_bytes(fields.fact_source, &source.to_be_bytes());
+            }
+            ProjectedOp::upsert(fact_term(d.id), doc)
+        }
+        StatementTextOp::Delete { id, .. } => ProjectedOp::delete(fact_term(*id)),
+        StatementTextOp::UpsertDerived(projection) => {
+            let id = projection.identity;
+            if fields.identity.namespace() != id.namespace().as_bytes()
+                || fields.identity.space() != id.space().0.as_bytes()
+                || fields.identity.generation() != id.generation().as_bytes()
+            {
+                return Err(TantivyError::InvalidArgument(
+                    "derived document belongs to a different generation".into(),
+                ));
+            }
+            let key = projection.key();
+            let bytes = key.to_bytes();
+            let mut doc = TantivyDocument::default();
+            doc.add_u64(
+                fields.document_kind,
+                DerivedDocumentKey::kind_code(key.kind),
+            );
+            doc.add_bytes(fields.derived.id, &bytes);
+            doc.add_bytes(fields.derived.source, &key.source().to_be_bytes());
+            doc.add_text(fields.derived.text, projection.document.text());
+            doc.add_u64(fields.derived.session, projection.session);
+            doc.add_u64(fields.derived.recorded_at, projection.recorded_at_ms);
+            ProjectedOp::upsert(Term::from_field_bytes(fields.derived.id, &bytes), doc)
+        }
+        StatementTextOp::DeleteDerived { space, key } => {
+            scoped_source(*space, key.source())?;
+            ProjectedOp::delete(Term::from_field_bytes(fields.derived.id, &key.to_bytes()))
+        }
+        StatementTextOp::DeleteDerivedSource { space, source } => {
+            scoped_source(*space, *source)?;
+            ProjectedOp::delete(Term::from_field_bytes(
+                fields.derived.source,
+                &source.to_be_bytes(),
+            ))
+        }
+        StatementTextOp::Scoped(scoped) if scoped.identity == fields.identity => {
+            return project_op(fields, &scoped.op);
+        }
+        StatementTextOp::Scoped(_)
+        | StatementTextOp::CloseSpace { .. }
+        | StatementTextOp::Tracked(_) => return Ok(None),
+    };
+    Ok(Some(projected))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fact_fields(
+    fields: &StatementFields,
+    id: StatementId,
+    subject_name: &str,
+    predicate_id: u64,
+    predicate_name: &str,
+    object_text: &str,
+    kind: StatementKind,
+    confidence: f32,
+    extracted_at_ms: u64,
+    session: u64,
+) -> TantivyDocument {
+    let mut doc = TantivyDocument::default();
+    doc.add_u64(fields.document_kind, 0);
+    doc.add_bytes(fields.statement_id, &statement_id_bytes(id));
+    doc.add_text(fields.subject_name, subject_name);
+    doc.add_text(fields.predicate_name, predicate_name);
+    doc.add_u64(fields.predicate_id, predicate_id);
+    doc.add_text(fields.object_text, object_text);
+    doc.add_u64(fields.kind, kind_to_u64(kind));
+    doc.add_u64(fields.confidence_bucket, confidence_bucket(confidence));
+    doc.add_u64(fields.extracted_at, extracted_at_ms);
+    doc.add_u64(fields.session, session);
+    doc
 }
 
 fn statement_id_bytes(id: StatementId) -> [u8; 16] {
@@ -708,191 +1059,338 @@ fn attempt_commit(writer: &mut IndexWriter) -> Result<(), TantivyError> {
 // High-level dispatch helpers used by the statement handlers.
 // ---------------------------------------------------------------------------
 
-/// Compose a `StatementTextOp::Upsert` from a fresh `Statement` value
-/// by joining against the metadata DB. Returns `None` when the
-/// metadata required for indexing is missing (corrupt entity row,
-/// pending subject, deleted predicate, etc.); the caller logs and
-/// skips the dispatch. The namespace comes from the authenticated caller, so
-/// a statement is only ever indexed into its own tenant's index.
+/// Resolve a committed fact under its stored scope.
 pub fn upsert_op_from_statement(
-    namespace: brain_core::NamespaceId,
+    namespace: NamespaceId,
     statement: &Statement,
     metadata: &brain_metadata::MetadataDb,
 ) -> Option<StatementTextOp> {
-    let rtxn = metadata.read_txn().ok()?;
-    // An entity row holds no name: the subject and object strings this
-    // index carries are what a mention under a subject's data key spells,
-    // so a space with no key source indexes nothing rather than indexing
-    // blanks.
-    let keys = metadata.entity_keys().ok()?;
-
-    // Subject must be a resolved entity (Pending subjects aren't
-    // indexable — they have no canonical name yet).
-    let subject_id = match statement.subject {
-        SubjectRef::Entity(id) => id,
-        // Memory + Pending subjects have no entity canonical name to
-        // index — skip text indexing for them.
-        SubjectRef::Memory(_) | SubjectRef::Pending(_) => return None,
-    };
-    let subject = brain_metadata::entity::ops::entity_get(&rtxn, keys, subject_id).ok()??;
-
-    let predicate =
-        brain_metadata::schema::predicate::predicate_get(&rtxn, statement.predicate).ok()??;
-
-    let object_text = object_text_for_index(&statement.object, &rtxn, keys);
-
-    // The core `Statement` carries no scope; its stored row does. A row that
-    // is not there yet is not indexable — never index into a guessed space.
-    let (space, session_id) = {
-        use brain_metadata::tables::statement::OpenStatementRows;
-        let table = match rtxn.open_statement_rows() {
-            Ok(table) => table,
-            Err(error) => {
-                tracing::warn!(%error, "statement text source table open failed");
-                return None;
-            }
-        };
-        let row = table.get(&statement.id.to_bytes()).ok()??.value();
-        (SpaceId::from(row.space_id_bytes), row.session_id)
-    };
-
-    // An unnamed subject has no string to index against, so the statement
-    // stays out of the lexical index — the rule the rebuild path applies too,
-    // so a live index and a rebuilt one hold the same documents.
-    let subject_canonical_name = subject.canonical_name?;
-
-    Some(StatementTextOp::Upsert {
-        namespace,
-        id: statement.id,
-        subject_canonical_name,
-        predicate_id: u64::from(predicate.id.raw()),
-        predicate_name: predicate.name,
-        object_text,
-        kind: statement.kind,
-        confidence: statement.confidence,
-        extracted_at_unix_ms: statement.extracted_at_unix_nanos / 1_000_000,
-        space,
-        session_id,
-    })
+    statement_document(namespace, metadata, statement.id)
+        .ok()
+        .flatten()
 }
 
-/// The statement's document as its namespace's records hold it now. `None`
-/// when the statement is absent, or its subject is pending or unnamed, so it
-/// has no document.
 pub fn statement_document(
-    namespace: brain_core::NamespaceId,
+    namespace: NamespaceId,
     metadata: &brain_metadata::MetadataDb,
     id: StatementId,
 ) -> Result<Option<StatementTextOp>, String> {
-    let statement = {
-        let rtxn = metadata.read_txn().map_err(|error| error.to_string())?;
-        brain_metadata::statement::statement_get(&rtxn, id).map_err(|error| error.to_string())?
-    };
-    Ok(statement.and_then(|statement| upsert_op_from_statement(namespace, &statement, metadata)))
-}
-
-/// Render the document from the generation that owns the committed statement.
-pub fn space_statement_document(
-    rtxn: &redb::ReadTransaction,
-    scope: brain_metadata::tables::scope::RowScope,
-    keys: &dyn brain_metadata::EntityKeys,
-    id: StatementId,
-) -> Result<Option<brain_metadata::SpaceStatementDocument>, String> {
-    use brain_metadata::tables::statement::{statement_from_metadata, OpenStatementRows};
-
+    let rtxn = metadata.read_txn().map_err(|error| error.to_string())?;
     let table = rtxn
         .open_statement_rows()
         .map_err(|error| error.to_string())?;
     let Some(row) = table
-        .get(&id.to_bytes())
+        .get(id.to_bytes())
         .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
     let row = row.value();
-    if !scope.owns(row.namespace_id, row.space_id_bytes) {
+    let scope = row.scope();
+    if scope.namespace() != namespace {
         return Ok(None);
     }
-    let statement = statement_from_metadata(&row).ok_or("statement row could not be decoded")?;
-    let Some((subject_name, object_text)) = brain_metadata::SpaceStatementDocument::project_text(
-        statement.subject,
-        Some(&statement.object),
-        |entity| {
-            brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, entity)
-                .map(|name| name.map(|name| name.canonical_name))
+    let keys = metadata.entity_keys().map_err(|error| error.to_string())?;
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|error| error.to_string())?;
+    let fact = project_fact_row(&rtxn, scope, keys, &memories, id, &row)
+        .map_err(|error| error.to_string())?;
+    Ok(Some(fact.map_or_else(
+        || StatementTextOp::Delete {
+            namespace,
+            space: scope.space(),
+            id,
         },
-        |entity| Ok(object_entity_name_for_index(rtxn, keys, entity)),
-    )
-    .map_err(|error| error.to_string())?
-    else {
+        StatementTextOp::UpsertFact,
+    )))
+}
+
+#[derive(Debug, Error)]
+pub enum StatementProjectionError {
+    #[error("statement projection table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("statement projection read: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("statement projection entity: {0}")]
+    Entity(#[from] brain_metadata::EntityOpError),
+    #[error("statement projection predicate: {0}")]
+    Predicate(#[from] brain_metadata::PredicateOpError),
+    #[error("derived document read: {0}")]
+    Derived(#[from] brain_metadata::SpaceDerivationError),
+    #[error("statement projection row identity or encoding is invalid")]
+    InvalidFact,
+    #[error("statement projection predicate is missing")]
+    MissingPredicate,
+    #[error("document projection scope does not own the supplied generation")]
+    InvalidScope,
+}
+
+/// Render a canonical fact from the records that own it.
+pub fn canonical_fact_document(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    id: StatementId,
+) -> Result<Option<CanonicalFactDocument>, StatementProjectionError> {
+    let table = rtxn.open_statement_rows()?;
+    let Some(row) = table.get(id.to_bytes())? else {
         return Ok(None);
     };
-    let predicate = brain_metadata::schema::predicate::predicate_get(rtxn, statement.predicate)
-        .map_err(|error| error.to_string())?
-        .ok_or("statement predicate is missing")?;
-    if matches!(statement.subject, SubjectRef::Memory(_))
-        && predicate.namespace == "brain"
-        && matches!(
-            predicate.name.as_str(),
-            brain_metadata::QUESTION_PREDICATE
-                | brain_metadata::RELATION_DOCUMENT_PREDICATE
-                | brain_metadata::OCCURRENCE_DOCUMENT_PREDICATE
-        )
-        && !brain_metadata::statement::has_no_withdrawal(&row)
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    project_fact_row(rtxn, scope, keys, &memories, id, &row.value())
+}
+
+fn project_fact_row(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    id: StatementId,
+    row: &StatementMetadata,
+) -> Result<Option<CanonicalFactDocument>, StatementProjectionError> {
+    if row.scope() != scope
+        || (row.is_tombstoned() && row.record_invalidated_at_unix_nanos.is_none())
     {
         return Ok(None);
     }
-    Ok(Some(brain_metadata::SpaceStatementDocument {
-        space: SpaceId::from(row.space_id_bytes),
-        id,
-        subject_name,
-        predicate_id: u64::from(predicate.id.raw()),
-        predicate_name: predicate.name,
-        object_text,
-        kind: statement.kind,
-        confidence: statement.confidence,
-        extracted_at_unix_ms: statement.extracted_at_unix_nanos / 1_000_000,
-        session_id: row.session_id,
+    if row.statement_id_bytes != id.to_bytes() {
+        return Err(StatementProjectionError::InvalidFact);
+    }
+
+    let mut sources = Vec::new();
+    for citation in row.canonical_citations() {
+        let id = citation.memory_id();
+        if scoped_live_memory(memories, scope, id)?
+            .is_some_and(|source| citation.end() <= source.text_size)
+        {
+            sources.push(id);
+        }
+    }
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    sources.sort_unstable();
+    sources.dedup();
+
+    let statement = brain_metadata::tables::statement::statement_from_metadata(row)
+        .ok_or(StatementProjectionError::InvalidFact)?;
+    let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
+        statement.subject,
+        Some(&statement.object),
+        |entity| scoped_entity_name(rtxn, scope, keys, entity),
+        |entity| scoped_entity_name(rtxn, scope, keys, entity),
+    )?
+    else {
+        return Ok(None);
+    };
+    let predicate = brain_metadata::schema::predicate::predicate_get(rtxn, statement.predicate)?
+        .ok_or(StatementProjectionError::MissingPredicate)?;
+    Ok(Some(CanonicalFactDocument {
+        scope,
+        sources,
+        document: SpaceStatementDocument {
+            space: scope.space(),
+            id,
+            subject_name,
+            predicate_id: u64::from(predicate.id.raw()),
+            predicate_name: predicate.name,
+            object_text,
+            kind: statement.kind,
+            confidence: statement.confidence,
+            extracted_at_unix_ms: statement.extracted_at_unix_nanos / 1_000_000,
+            session_id: row.session_id,
+        },
     }))
+}
+
+fn scoped_entity_name(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    id: brain_core::EntityId,
+) -> Result<Option<String>, brain_metadata::EntityOpError> {
+    let entity = brain_metadata::entity::ops::entity_identity_get(rtxn, id)?;
+    if !entity.is_some_and(|row| row.scope() == scope && !row.is_tombstoned()) {
+        return Ok(None);
+    }
+    brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
+        .map(|name| name.map(|name| name.canonical_name))
+}
+
+fn scoped_live_memory(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    scope: RowScope,
+    id: MemoryId,
+) -> Result<Option<MemoryMetadata>, redb::StorageError> {
+    let bytes = id.to_be_bytes();
+    Ok(memories.get(bytes)?.map(|row| row.value()).filter(|row| {
+        id.namespace() == scope.namespace()
+            && row.memory_id_bytes == bytes
+            && scope.owns(row.namespace_id, row.space_id_bytes)
+            && row.is_active()
+    }))
+}
+
+/// Load one typed document through its live source in the admitted generation.
+pub fn space_derived_document(
+    rtxn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    source: MemoryId,
+    id: StatementId,
+) -> Result<Option<ScopedDerivedDocument>, StatementProjectionError> {
+    if identity.space() != scope.space() {
+        return Err(StatementProjectionError::InvalidScope);
+    }
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    let Some(memory) = scoped_live_memory(&memories, scope, source)? else {
+        return Ok(None);
+    };
+    project_derived_row(rtxn, identity, scope, keys, source, &memory, id)
+}
+
+fn project_derived_row(
+    rtxn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    source: MemoryId,
+    memory: &MemoryMetadata,
+    id: StatementId,
+) -> Result<Option<ScopedDerivedDocument>, StatementProjectionError> {
+    let document = brain_metadata::read_derived_search_document(
+        rtxn,
+        identity,
+        scope,
+        source,
+        id,
+        memory.subject(),
+        keys,
+    )?;
+    Ok(document.map(|document| ScopedDerivedDocument {
+        identity,
+        scope,
+        document,
+        session: memory.session_id,
+        recorded_at_ms: memory.created_at_unix_nanos / 1_000_000,
+    }))
+}
+
+/// Visit the live typed documents of a source after restore or replay.
+pub fn visit_source_derived_documents(
+    rtxn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    source: MemoryId,
+    visit: impl FnMut(ScopedDerivedDocument) -> Result<(), StatementPublicationError>,
+) -> Result<(), StatementPublicationError> {
+    if identity.space() != scope.space() {
+        return Err(StatementProjectionError::InvalidScope.into());
+    }
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(StatementProjectionError::from)?;
+    let Some(memory) =
+        scoped_live_memory(&memories, scope, source).map_err(StatementProjectionError::from)?
+    else {
+        return Ok(());
+    };
+    visit_derived_rows(rtxn, identity, scope, keys, source, &memory, visit)
+}
+
+fn visit_derived_rows(
+    rtxn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    source: MemoryId,
+    memory: &MemoryMetadata,
+    mut visit: impl FnMut(ScopedDerivedDocument) -> Result<(), StatementPublicationError>,
+) -> Result<(), StatementPublicationError> {
+    for id in brain_metadata::read_space_search_documents(rtxn, scope, source)
+        .map_err(StatementProjectionError::from)?
+    {
+        if let Some(document) =
+            project_derived_row(rtxn, identity, scope, keys, source, memory, id)?
+        {
+            visit(document)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stream rebuild projections from one admitted generation in durable key order.
+pub fn visit_statement_documents(
+    rtxn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    mut visit: impl FnMut(StatementTextOp) -> Result<(), StatementPublicationError>,
+) -> Result<(), StatementPublicationError> {
+    if identity.space() != scope.space() {
+        return Err(StatementProjectionError::InvalidScope.into());
+    }
+    let table = rtxn
+        .open_statement_rows()
+        .map_err(StatementProjectionError::from)?;
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(StatementProjectionError::from)?;
+    for entry in table.iter().map_err(StatementProjectionError::from)? {
+        let (id, row) = entry.map_err(StatementProjectionError::from)?;
+        let id = StatementId::from_bytes(id.value());
+        if let Some(document) = project_fact_row(rtxn, scope, keys, &memories, id, &row.value())? {
+            visit(StatementTextOp::UpsertFact(document))?;
+        }
+    }
+
+    let members = rtxn
+        .open_table(MEMORIES_BY_SCOPE_TABLE)
+        .map_err(StatementProjectionError::from)?;
+    let first = (scope.namespace_id, scope.space_id_bytes, [0; 16]);
+    let last = (scope.namespace_id, scope.space_id_bytes, [u8::MAX; 16]);
+    for entry in members
+        .range(first..=last)
+        .map_err(StatementProjectionError::from)?
+    {
+        let (key, _) = entry.map_err(StatementProjectionError::from)?;
+        let source = MemoryId::from_be_bytes(key.value().2);
+        let Some(memory) =
+            scoped_live_memory(&memories, scope, source).map_err(StatementProjectionError::from)?
+        else {
+            continue;
+        };
+        visit_derived_rows(rtxn, identity, scope, keys, source, &memory, |document| {
+            visit(StatementTextOp::UpsertDerived(document))
+        })?;
+    }
+    Ok(())
+}
+
+/// Render the exact generation's fact fields for statement publication.
+pub fn space_statement_document(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    id: StatementId,
+) -> Result<Option<SpaceStatementDocument>, String> {
+    canonical_fact_document(rtxn, scope, keys, id)
+        .map(|fact| fact.map(|fact| fact.document))
+        .map_err(|error| error.to_string())
 }
 
 pub fn object_entity_name_for_index(
     rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::EntityKeys,
+    keys: &dyn EntityKeys,
     id: brain_core::EntityId,
 ) -> Option<String> {
     brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
         .ok()
         .flatten()
         .map(|name| name.canonical_name)
-}
-
-/// Project a `StatementObject` to the text representation indexed
-/// in a space's statement-text index:
-///
-/// - Entity → that entity's `canonical_name`; empty when it is unnamed
-///   (nothing to index, as for a blob).
-/// - Value(Text) → the literal string.
-/// - Value(Integer / Float / Bool / UnixNanos) → stringified value.
-/// - Value(Blob) → empty (not text-indexable).
-/// - Memory / Statement → empty.
-fn object_text_for_index(
-    object: &StatementObject,
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
-) -> String {
-    match object {
-        StatementObject::Entity(id) => {
-            object_entity_name_for_index(rtxn, keys, *id).unwrap_or_default()
-        }
-        StatementObject::Value(StatementValue::Text(s)) => s.clone(),
-        StatementObject::Value(StatementValue::Integer(n)) => n.to_string(),
-        StatementObject::Value(StatementValue::Float(f)) => f.to_string(),
-        StatementObject::Value(StatementValue::Bool(b)) => b.to_string(),
-        StatementObject::Value(StatementValue::UnixNanos(n)) => n.to_string(),
-        StatementObject::Value(StatementValue::Blob(_)) => String::new(),
-        StatementObject::Memory(_) | StatementObject::Statement(_) => String::new(),
-    }
 }
 
 /// Convenience bundle for the server-spawn site.

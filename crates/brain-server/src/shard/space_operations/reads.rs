@@ -14,18 +14,24 @@ use brain_metadata::{
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::capabilities::space_schema_namespaces;
+use brain_ops::handlers::cursor::event_cursor;
+use brain_ops::handlers::recall::{EventRecall, EventRecallOutcome};
 use brain_ops::{OpError, OpsContext, RequestCaller};
-use brain_planner::executor::StatementVectorAdmission;
-use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
+use brain_planner::executor::{
+    QueryDeadline, QueryInterrupted, RecallReadPolicy, StatementVectorAdmission,
+};
+use brain_protocol::ops::memory::{EventIncompleteReasonWire, RecallRequest, RecallResponseFrame};
 use brain_protocol::ops::space_state::{SpaceStatusFailure, SpaceStatusResponse};
 use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
 use brain_protocol::{
     MemoryInspectRequest, MemoryInspectResponse, QueryExplainRequest, QueryExplainResponse,
+    ServerRequestId,
 };
 use zeroize::Zeroizing;
 
 use super::errors::unavailable;
-use super::{require_scope, SpaceOperations};
+use super::registry::EventCursor;
+use super::{now_unix_nanos, require_scope, RecallCredential, SpaceOperations};
 
 pub struct RecallCancellation {
     token: Arc<AtomicBool>,
@@ -135,6 +141,11 @@ impl SpaceOperations {
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await?;
+        let lexical = if request.trace {
+            self.registry.lexical_reader().cloned()
+        } else {
+            None
+        };
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
@@ -142,7 +153,10 @@ impl SpaceOperations {
                     brain_ops::handlers::memory_inspect::inspect_resident(
                         MemoryId::from_raw(request.memory_id),
                         read.records(),
-                        |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
+                        read.keys(),
+                        request.trace,
+                        super::derivation::project_extraction_receipt,
+                        lexical.as_deref(),
                     )
                 })
             })
@@ -327,19 +341,86 @@ impl SpaceOperations {
     /// RECALL in the caller's exact generation. Inside a transaction it reads
     /// through the transaction's own reader, which must still be the space's
     /// published generation.
+    #[expect(clippy::too_many_arguments)]
     pub async fn recall(
         self: Arc<Self>,
         caller: RequestCaller,
         request: RecallRequest,
+        request_id: ServerRequestId,
         ctx: &OpsContext,
         deadline_at: std::time::Instant,
         clock: &brain_telemetry::StageClock,
+        credential: Option<RecallCredential>,
     ) -> Result<RecallResponseFrame, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
         require_scope(&caller)?;
         let cancellation = RecallCancellation::new();
-        let deadline =
-            brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
+        let deadline = QueryDeadline::new(deadline_at, cancellation.token());
+        if let Some((event, cursor)) = EventRecall::prepare(&request)? {
+            let cursor = event_cursor::<{ EventCursor::ENCODED_LEN }>(cursor)?;
+            let credential = credential.ok_or_else(|| {
+                OpError::Unauthorized("event recall requires a live credential".into())
+            })?;
+            deadline.check().map_err(OpError::RecallInterrupted)?;
+            let binding = self
+                .event_cursor_binding(
+                    caller,
+                    credential,
+                    event.digest(),
+                    request.txn_id,
+                    &ctx.txn_store,
+                )
+                .await?;
+            let lease = match cursor {
+                Some(cursor) => {
+                    self.registry
+                        .resume_event_page(cursor, binding, &deadline)
+                        .await?
+                }
+                None => {
+                    self.registry
+                        .begin_event_page(binding, self.wait_until(Some(deadline_at)), &deadline)
+                        .await?
+                }
+            };
+            let span = tracing::Span::current();
+            let worker_deadline = deadline.clone();
+            let (page, outcome) = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        lease.with_view(|view| {
+                            let policy = RecallReadPolicy::new(
+                                view.keys(),
+                                &|_, _| true,
+                                &|_| true,
+                                &worker_deadline,
+                                now_unix_nanos()?,
+                            );
+                            let pinned = view
+                                .records()
+                                .recall_read(&view.pinned().phase(), policy)
+                                .map_err(OpError::RecallRecords)?;
+                            event.execute(&pinned, view.after(), |posting, time_source| {
+                                view.posting_visible(posting, time_source)
+                            })
+                        })
+                    })
+                })
+                .await?;
+            clock.mark(brain_protocol::receipt::Stage::Execute);
+            let outcome = match deadline.check() {
+                Ok(()) => outcome,
+                Err(QueryInterrupted::Deadline) => {
+                    EventRecallOutcome::incomplete(EventIncompleteReasonWire::DeadlineExceeded)
+                }
+                Err(cancelled) => return Err(OpError::RecallInterrupted(cancelled)),
+            };
+            return outcome.respond(|next| {
+                self.registry
+                    .release_event_page(page, next)
+                    .map(|cursor| cursor.map(|cursor| cursor.into_bytes().to_vec()))
+            });
+        }
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let (pinned_reader, txn_context) = if let Some(txn_id) = request.txn_id {
             let authority = ctx
@@ -374,7 +455,8 @@ impl SpaceOperations {
             OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
         })?;
         clock.mark(brain_protocol::receipt::Stage::Embed);
-        let query = query?.with_statement_search(Arc::clone(&ctx.lexical_retriever));
+        let query = crate::request_traces::prepare_recall_trace(query?, request_id)
+            .with_statement_search(Arc::clone(&ctx.lexical_retriever));
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
         let (published, reader) = if let Some(pinned) = pinned_reader {
@@ -392,72 +474,39 @@ impl SpaceOperations {
             (published, read.records().clone())
         };
         let identity = published.identity();
-        let subject_limits = ctx.recall_subject_limits();
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        let query = if let Some(settings) = self.statement_vector_settings() {
+            let (query, admission) =
+                query.with_statement_vectors(published.vectors(), settings.width())?;
+            if matches!(
+                admission,
+                StatementVectorAdmission::NotWarm { warm_wanted: true }
+            ) {
+                self.request_statement_warm(key);
+            }
+            query
+        } else {
+            query
+        };
         let span = tracing::Span::current();
-        let register_subject =
-            move |query: brain_ops::handlers::recall::ResidentRecall,
-                  reader: &brain_planner::executor::ResidentSpaceRead,
-                  keys: Arc<dyn brain_metadata::EntityKeys + Send + Sync>,
-                  deadline: &brain_planner::executor::QueryDeadline| {
-                query.with_subject_recall(reader, keys, subject_limits, deadline)
-            };
-        let (query, reader, deadline, subject_registered) =
-            if let Some(settings) = self.statement_vector_settings() {
-                let keys = Arc::clone(published.keys())
-                    as Arc<dyn brain_metadata::EntityKeys + Send + Sync>;
-                let subject_span = span.clone();
-                let (query, reader, deadline) = glommio::executor()
-                    .spawn_blocking(move || {
-                        subject_span.in_scope(|| {
-                            let query = register_subject(query, &reader, keys, &deadline);
-                            (query, reader, deadline)
-                        })
-                    })
-                    .await;
-                let query = query?;
-                deadline.check().map_err(OpError::RecallInterrupted)?;
-                let (query, admission) =
-                    query.with_statement_vectors(published.vectors(), settings.width())?;
-                if matches!(
-                    admission,
-                    StatementVectorAdmission::NotWarm { warm_wanted: true }
-                ) {
-                    self.request_statement_warm(key);
-                }
-                (query, reader, deadline, true)
-            } else {
-                (query, reader, deadline, false)
-            };
         let (result, stages) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
-                    let query = if subject_registered {
-                        Ok(query)
-                    } else {
-                        register_subject(
-                            query,
+                    let result = query
+                        .with_occurrence_names(Arc::clone(keys))
+                        .execute_recorded(
                             &reader,
-                            Arc::clone(keys) as Arc<dyn brain_metadata::EntityKeys + Send + Sync>,
-                            &deadline,
-                        )
-                    };
-                    let result = query.and_then(|query| {
-                        query
-                            .with_occurrence_names(Arc::clone(keys))
-                            .execute_recorded(
-                                &reader,
-                                deadline,
-                                txn_context,
-                                |subject| {
-                                    #[cfg(feature = "wal-crash-test-hooks")]
-                                    tracing::debug!("recall worker key lookup");
-                                    keys.payload_key(subject).map(ReadPayloadKey)
-                                },
-                                &mut stages,
-                            )
-                    });
+                            deadline,
+                            txn_context,
+                            |subject| {
+                                #[cfg(feature = "wal-crash-test-hooks")]
+                                tracing::debug!("recall worker key lookup");
+                                keys.payload_key(subject).map(ReadPayloadKey)
+                            },
+                            &mut stages,
+                        );
                     #[cfg(feature = "wal-crash-test-hooks")]
                     tracing::debug!(
                         cancelled = matches!(

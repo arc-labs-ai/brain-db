@@ -5,8 +5,68 @@
 //! re-spelling the plan.
 
 use brain_core::MemoryId;
+use brain_metadata::tables::entity_mention::InventoryLookupError;
 
 use super::common::{FilterRule, FilterStage, ShardId, SortKey};
+use crate::query::ExactRecallLoweringError;
+
+mod slots;
+pub use slots::{
+    AnswerTypeCandidate, RecallShape, RecallSlotInput, RecallSlotStatus, RecallSlots,
+    RecallTimeConstraint, ScopedRecallInventory, SlotResolution, SubjectOperand,
+    TraversalDirection,
+};
+
+pub use crate::recall_limits::{
+    ReverseWorkBudget, StatementBucket, StatementKindBudgets, StatementWork,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScopedRecallLoweringError {
+    #[error(transparent)]
+    Plan(#[from] ExactRecallLoweringError),
+    #[error(transparent)]
+    Inventory(#[from] InventoryLookupError),
+}
+
+/// Scoped slots and independent lane reserves for a ranked exact recall.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RankedRecallWork {
+    slots: RecallSlots,
+    statements: StatementKindBudgets,
+    reverse: ReverseWorkBudget,
+}
+
+impl RankedRecallWork {
+    #[must_use]
+    pub fn new(slots: RecallSlots, statements: StatementKindBudgets) -> Self {
+        let reverse = if slots.has_structured_match() {
+            ReverseWorkBudget::reserve()
+        } else {
+            ReverseWorkBudget::default()
+        };
+        Self {
+            slots,
+            statements,
+            reverse,
+        }
+    }
+
+    #[must_use]
+    pub fn slots(&self) -> &RecallSlots {
+        &self.slots
+    }
+
+    #[must_use]
+    pub fn statements(&self) -> StatementKindBudgets {
+        self.statements
+    }
+
+    #[must_use]
+    pub fn reverse(&self) -> ReverseWorkBudget {
+        self.reverse
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RecallPlan {

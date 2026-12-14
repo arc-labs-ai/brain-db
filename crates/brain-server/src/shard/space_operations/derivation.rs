@@ -13,12 +13,15 @@ use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::{
     extraction_entity_verdicts, read_space_derivation_receipt, DerivationOrigin,
     DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
-    QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceWork, MAX_DERIVATIONS_PER_RECORD,
-    MAX_DERIVED_ENTITIES,
+    ExtractionAttempt, QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceWork,
+    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
-use brain_ops::index::text_indexer::{statement::space_statement_document, LexicalChange};
+use brain_ops::index::text_indexer::{
+    statement::{canonical_fact_document, space_derived_document},
+    LexicalChange,
+};
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
@@ -85,13 +88,22 @@ pub struct PendingGraph {
 /// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories of one
 /// generation, committed as one WAL record.
 pub enum DerivationBatch {
-    Extracted(Vec<(MemoryId, DerivationSettlement)>),
+    Extracted(Vec<(MemoryId, DerivationSettlement, ExtractionAttempt)>),
     Stale(Vec<MemoryId>),
 }
 
 /// A batch's answer: an outcome per member of the answered prefix, or the
 /// extractor's refusal of the whole batch.
 pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError>;
+
+use crate::request_traces;
+
+/// Project an authorized source's durable extraction outcome.
+pub fn project_extraction_receipt(
+    receipt: Option<&brain_metadata::ExtractionReceipt>,
+) -> Option<brain_protocol::ops::memory::ExtractionReceiptView> {
+    request_traces::extraction_receipt_view(true, receipt)
+}
 
 /// A batch's record waiting for its disposition, with an answer per member
 /// of the answered prefix.
@@ -480,7 +492,7 @@ impl SpaceOperations {
     pub async fn commit_derivations(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
-        settlements: Vec<(MemoryId, DerivationSettlement)>,
+        settlements: Vec<(MemoryId, DerivationSettlement, ExtractionAttempt)>,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
         self.commit_derivation_batch(target, DerivationBatch::Extracted(settlements))
             .await
@@ -563,7 +575,8 @@ impl SpaceOperations {
                 .with_speaker(
                     row.open_speaker(Some(read.keys()))
                         .map_err(port_unavailable)?,
-                ),
+                )
+                .with_extraction_scope(records.identity().generation(), row.encoded_at_lsn),
                 None => SpaceDerivationInput::stale(memory_id),
             };
             inputs.push(input);
@@ -629,7 +642,9 @@ impl ClaimWrite {
             now_unix_nanos()?,
             writer,
         )?;
-        let checked = records.check_claim(&claim).map_err(claim_error)?;
+        let checked = records
+            .check_claim(&claim, ctx.keys())
+            .map_err(claim_error)?;
         Ok(Stage::Append {
             record: payload.wal_record(),
             pending: PendingClaim {
@@ -658,7 +673,10 @@ impl PendingClaim {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space claim", request_id, error),
         };
-        match ctx.records().commit_claim(ctx.placement(), lsn, &claim) {
+        match ctx
+            .records()
+            .commit_claim(ctx.placement(), lsn, &claim, ctx.keys())
+        {
             Ok(receipt) => (
                 Effect::Applied {
                     lsn: receipt.lsn(),
@@ -678,13 +696,12 @@ impl PendingClaim {
 pub fn statement_lexical_effect(ctx: &LaneCtx<'_>, id: StatementId) -> Vec<LexicalChange> {
     let document = ctx.records().with_scoped_snapshot(
         |error| error.to_string(),
-        |txn, scope| space_statement_document(txn, scope, ctx.keys(), id),
+        |txn, scope| {
+            canonical_fact_document(txn, scope, ctx.keys(), id).map_err(|error| error.to_string())
+        },
     );
     match document {
-        Ok(Some(document)) => vec![LexicalChange::StatementIndexed {
-            namespace: ctx.namespace(),
-            document,
-        }],
+        Ok(Some(document)) => vec![LexicalChange::FactIndexed(document)],
         Ok(None) => Vec::new(),
         Err(error) => {
             tracing::warn!(statement_id = %uuid::Uuid::from_bytes(id.to_bytes()), %error, "committed statement document could not be rendered");
@@ -783,17 +800,48 @@ impl PendingGraph {
                 .ok_or_else(|| OpError::Internal("a graph write applied no member".into()))?;
             let response = self.answer.respond(&applied)?;
             if let Effect::Applied { lexical, .. } = &mut effect {
-                lexical.extend(applied.into_documents().into_iter().map(|document| {
-                    LexicalChange::StatementIndexed {
-                        namespace: ctx.namespace(),
-                        document,
+                match graph_document_changes(ctx, applied.search_documents()) {
+                    Ok(changes) => lexical.extend(changes),
+                    Err(_) => {
+                        tracing::warn!("committed graph search documents could not be projected")
                     }
-                }));
+                }
+                for document in applied.into_documents() {
+                    lexical.extend(statement_lexical_effect(ctx, document.id));
+                }
             }
             Ok(response)
         });
         (effect, answer)
     }
+}
+
+fn graph_document_changes(
+    ctx: &LaneCtx<'_>,
+    documents: &[brain_metadata::DerivedSearchDocument],
+) -> Result<Vec<LexicalChange>, OpError> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    ctx.records()
+        .with_scoped_snapshot(unavailable, |txn, scope| {
+            documents
+                .iter()
+                .filter_map(|document| {
+                    space_derived_document(
+                        txn,
+                        ctx.identity(),
+                        scope,
+                        ctx.keys(),
+                        document.source(),
+                        document.id(),
+                    )
+                    .map(|document| document.map(LexicalChange::DerivedDocumentIndexed))
+                    .map_err(unavailable)
+                    .transpose()
+                })
+                .collect()
+        })
 }
 
 impl DerivationBatch {
@@ -827,15 +875,28 @@ impl DerivationBatch {
         };
         let settlements = extracted
             .into_iter()
-            .map(|(id, settlement)| (id, Some(settlement)))
+            .map(|(id, settlement, attempt)| (id, Some((settlement, attempt))))
             .chain(stale.into_iter().map(|id| (id, None)));
         let mut admit_space_key = false;
         for (memory_id, settlement) in settlements {
             // A memory forgotten before its drain settles Stale under the
             // space payload key, which is admitted for it when absent.
             let active = records.memory_get(memory_id).map_err(unavailable)?;
-            let (subject, session, settlement) = match (active, settlement) {
-                (Some(row), Some(settlement)) => (row.subject(), row.session(), settlement),
+            let (subject, session, settlement, attempt) = match (active, settlement) {
+                (Some(row), Some((settlement, attempt))) => {
+                    if attempt.revision() != row.encoded_at_lsn
+                        || attempt.candidates().iter().any(|(key, _)| {
+                            key.generation() != identity.generation() || key.source() != memory_id
+                        })
+                    {
+                        answers.push(MemberAnswer::Refused(
+                            "extraction source does not match the active generation and revision"
+                                .into(),
+                        ));
+                        continue;
+                    }
+                    (row.subject(), row.session(), settlement, Some(attempt))
+                }
                 // A reactivated memory must be reloaded before extraction.
                 (Some(_), None) => break,
                 (None, _) => {
@@ -846,18 +907,36 @@ impl DerivationBatch {
                         DerivationSettlement::Abandoned {
                             reason: "memory is no longer active".into(),
                         },
+                        None,
                     )
                 }
             };
+            let origin = DerivationOrigin::Extraction { memory_id };
+            let prior = records.with_scoped_snapshot(unavailable, |txn, _| {
+                read_space_derivation_receipt(txn, identity, origin).map_err(unavailable)
+            })?;
+            if let Some(prior) = prior.filter(|receipt| {
+                attempt
+                    .as_ref()
+                    .is_none_or(|attempt| receipt.extraction_revision() == Some(attempt.revision()))
+            }) {
+                // The WAL publication owns only newly recorded members.
+                if !members.is_empty() {
+                    break;
+                }
+                let mut prefix = refused_only(answers);
+                prefix.push(DerivationMemberOutcome::Committed(
+                    SpaceDerivationCommitted::new(prior.counts(), Vec::new()),
+                ));
+                return Ok(Stage::Answer(Ok(Ok(prefix))));
+            }
             let derivation = SpaceDerivation::new(
-                identity,
-                namespace,
-                DerivationOrigin::Extraction { memory_id },
-                subject,
-                session,
-                derived_at,
-                settlement,
-            );
+                identity, namespace, origin, subject, session, derived_at, settlement,
+            )
+            .and_then(|derivation| match attempt {
+                Some(attempt) => derivation.with_extraction_attempt(attempt),
+                None => Ok(derivation),
+            });
             match derivation {
                 Ok(derivation) => {
                     answers.push(MemberAnswer::Recorded);
@@ -964,8 +1043,14 @@ impl PendingDerivations {
                             )
                         })?;
                         let counts = applied.outcome().receipt().counts();
+                        let search_documents: Vec<_> = applied
+                            .search_documents()
+                            .iter()
+                            .map(|document| (document.source(), document.id()))
+                            .collect();
                         Ok(DerivationMemberOutcome::Committed(
-                            SpaceDerivationCommitted::new(counts, applied.into_documents()),
+                            SpaceDerivationCommitted::new(counts, applied.into_documents())
+                                .with_search_documents(search_documents),
                         ))
                     }
                     MemberAnswer::Refused(reason) => Ok(DerivationMemberOutcome::Refused(reason)),

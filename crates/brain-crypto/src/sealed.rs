@@ -80,6 +80,8 @@ enum BindingKind {
     Row,
     /// A provider credential owned by an exact space generation.
     SpaceCredential,
+    /// A derived lexical file owned by an exact space generation.
+    DerivedLexical,
 }
 
 impl BindingKind {
@@ -90,8 +92,66 @@ impl BindingKind {
             Self::Credential => 1,
             Self::Row => 2,
             Self::SpaceCredential => 3,
+            Self::DerivedLexical => 4,
         }
     }
+}
+
+/// The lexical index that owns a file within its generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedLexicalScope {
+    MemoryText,
+    StatementText,
+}
+
+impl DerivedLexicalScope {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::MemoryText => 1,
+            Self::StatementText => 2,
+        }
+    }
+}
+
+/// The logical file name and one physical rewrite within a lexical index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedLexicalFile<'a> {
+    format_version: u16,
+    scope: DerivedLexicalScope,
+    filename: &'a [u8],
+    file_id: [u8; 16],
+}
+
+impl<'a> DerivedLexicalFile<'a> {
+    /// `filename` is the canonical name relative to the index directory.
+    #[must_use]
+    pub const fn new(
+        format_version: u16,
+        scope: DerivedLexicalScope,
+        filename: &'a [u8],
+        file_id: [u8; 16],
+    ) -> Self {
+        Self {
+            format_version,
+            scope,
+            filename,
+            file_id,
+        }
+    }
+}
+
+/// The authenticated position and extent of a lexical file record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivedLexicalRecord {
+    Header,
+    Chunk {
+        index: u64,
+        plaintext_len: u32,
+    },
+    Eof {
+        total_plaintext_len: u64,
+        chunk_count: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,16 +159,26 @@ enum BindingScope<'a> {
     NamespaceCredential {
         namespace: &'a str,
         provider: &'a str,
+        purpose: &'a str,
     },
     Row {
         namespace: &'a str,
         row_id: &'a str,
+        purpose: &'a str,
     },
     SpaceCredential {
         namespace: &'a [u8; 16],
         space: &'a [u8; 16],
         generation: &'a [u8; 16],
         provider_route: &'a [u8; 32],
+        purpose: &'a str,
+    },
+    DerivedLexical {
+        namespace: &'a [u8; 16],
+        space: &'a [u8; 16],
+        generation: &'a [u8; 16],
+        file: DerivedLexicalFile<'a>,
+        record: DerivedLexicalRecord,
     },
 }
 
@@ -118,6 +188,8 @@ enum BindingScope<'a> {
 ///   the namespace, the credential label and its purpose.
 /// - [`Binding::space_credential`] — a provider key bound to its physical
 ///   generation, provider route and purpose.
+/// - [`Binding::derived_lexical`] — a lexical record bound to its physical
+///   generation, logical file, rewrite and position.
 /// - [`Binding::row`] — a payload on a row, bound to the **scope-qualified
 ///   row id**, so a ciphertext cannot be relocated to another row, subject,
 ///   space or instant and still open. This is the associated data the key
@@ -125,7 +197,6 @@ enum BindingScope<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding<'a> {
     scope: BindingScope<'a>,
-    purpose: &'a str,
 }
 
 impl<'a> Binding<'a> {
@@ -137,8 +208,8 @@ impl<'a> Binding<'a> {
             scope: BindingScope::NamespaceCredential {
                 namespace,
                 provider,
+                purpose,
             },
-            purpose,
         }
     }
 
@@ -157,8 +228,28 @@ impl<'a> Binding<'a> {
                 space,
                 generation,
                 provider_route,
+                purpose,
             },
-            purpose,
+        }
+    }
+
+    /// A lexical file record bound to the physical generation that owns it.
+    #[must_use]
+    pub const fn derived_lexical(
+        namespace: &'a [u8; 16],
+        space: &'a [u8; 16],
+        generation: &'a [u8; 16],
+        file: DerivedLexicalFile<'a>,
+        record: DerivedLexicalRecord,
+    ) -> Self {
+        Self {
+            scope: BindingScope::DerivedLexical {
+                namespace,
+                space,
+                generation,
+                file,
+                record,
+            },
         }
     }
 
@@ -184,8 +275,8 @@ impl<'a> Binding<'a> {
             scope: BindingScope::Row {
                 namespace,
                 row_id: scope_qualified_row_id,
+                purpose,
             },
-            purpose,
         }
     }
 }
@@ -196,42 +287,88 @@ impl Binding<'_> {
             BindingScope::NamespaceCredential { .. } => BindingKind::Credential,
             BindingScope::Row { .. } => BindingKind::Row,
             BindingScope::SpaceCredential { .. } => BindingKind::SpaceCredential,
+            BindingScope::DerivedLexical { .. } => BindingKind::DerivedLexical,
         }
     }
 
     /// The leading domain tag selects the encoding. Space credentials
     /// authenticate fixed-width owner and provider-route bytes before purpose.
     fn as_bytes(&self) -> Vec<u8> {
-        let (namespace, target) = match self.scope {
+        let (namespace, target, purpose) = match self.scope {
             BindingScope::NamespaceCredential {
                 namespace,
                 provider,
-            } => (namespace, provider),
-            BindingScope::Row { namespace, row_id } => (namespace, row_id),
+                purpose,
+            } => (namespace, provider, purpose),
+            BindingScope::Row {
+                namespace,
+                row_id,
+                purpose,
+            } => (namespace, row_id, purpose),
             BindingScope::SpaceCredential {
                 namespace,
                 space,
                 generation,
                 provider_route,
+                purpose,
             } => {
-                let mut out = Vec::with_capacity(1 + 3 * 16 + 32 + self.purpose.len());
+                let mut out = Vec::with_capacity(1 + 3 * 16 + 32 + purpose.len());
                 out.push(self.kind().tag());
                 out.extend_from_slice(namespace);
                 out.extend_from_slice(space);
                 out.extend_from_slice(generation);
                 out.extend_from_slice(provider_route);
-                out.extend_from_slice(self.purpose.as_bytes());
+                out.extend_from_slice(purpose.as_bytes());
+                return out;
+            }
+            BindingScope::DerivedLexical {
+                namespace,
+                space,
+                generation,
+                file,
+                record,
+            } => {
+                let mut out =
+                    Vec::with_capacity(1 + 3 * 16 + 2 + 1 + 8 + file.filename.len() + 16 + 17);
+                out.push(self.kind().tag());
+                out.extend_from_slice(namespace);
+                out.extend_from_slice(space);
+                out.extend_from_slice(generation);
+                out.extend_from_slice(&file.format_version.to_be_bytes());
+                out.push(file.scope.tag());
+                out.extend_from_slice(&(file.filename.len() as u64).to_be_bytes());
+                out.extend_from_slice(file.filename);
+                out.extend_from_slice(&file.file_id);
+                match record {
+                    DerivedLexicalRecord::Header => out.push(1),
+                    DerivedLexicalRecord::Chunk {
+                        index,
+                        plaintext_len,
+                    } => {
+                        out.push(2);
+                        out.extend_from_slice(&index.to_be_bytes());
+                        out.extend_from_slice(&plaintext_len.to_be_bytes());
+                    }
+                    DerivedLexicalRecord::Eof {
+                        total_plaintext_len,
+                        chunk_count,
+                    } => {
+                        out.push(3);
+                        out.extend_from_slice(&total_plaintext_len.to_be_bytes());
+                        out.extend_from_slice(&chunk_count.to_be_bytes());
+                    }
+                }
                 return out;
             }
         };
-        let mut out = Vec::with_capacity(namespace.len() + target.len() + self.purpose.len() + 4);
+        let mut out = Vec::with_capacity(namespace.len() + target.len() + purpose.len() + 4);
         out.push(self.kind().tag());
         out.push(0);
         out.extend_from_slice(namespace.as_bytes());
         out.push(0);
         out.extend_from_slice(target.as_bytes());
         out.push(0);
-        out.extend_from_slice(self.purpose.as_bytes());
+        out.extend_from_slice(purpose.as_bytes());
         out
     }
 }
@@ -415,6 +552,16 @@ pub fn generate_kek() -> Result<Zeroizing<[u8; KEK_LEN]>, CryptoError> {
     let mut key = Zeroizing::new([0u8; KEK_LEN]);
     fill(key.as_mut()).map_err(|_| CryptoError::SealFailed)?;
     Ok(key)
+}
+
+/// Generate a fresh identifier for one lexical file rewrite.
+///
+/// # Errors
+/// [`CryptoError::SealFailed`] if the system random source fails.
+pub fn generate_lexical_file_id() -> Result<[u8; 16], CryptoError> {
+    let mut file_id = [0; 16];
+    fill(&mut file_id).map_err(|_| CryptoError::SealFailed)?;
+    Ok(file_id)
 }
 
 /// A display-safe tail of a provider key, so an operator can tell *which* key

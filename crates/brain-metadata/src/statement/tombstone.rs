@@ -1,14 +1,19 @@
-//! Soft delete (`statement_tombstone`) and v1 retract intent.
+//! Statement tombstone and retract intent.
 //!
 //! Physical reclamation lives in [`crate::extractor::sweep`].
 
 use crate::StatementWriteTransaction;
-use brain_core::Currency;
-use brain_core::StatementId;
-use brain_core::TombstoneReason;
+use brain_core::{
+    Currency, EvidenceOverflowId, EvidenceRef, StatementId, StatementKind, StatementObject,
+    TombstoneReason,
+};
 use redb::ReadableTable;
 
-use crate::tables::statement::{OpenStatementRows, StatementMetadata};
+use crate::evidence_reclaim::read_statement_evidence_entries_w;
+use crate::tables::statement::{
+    decode_object, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE,
+    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+};
 
 use super::StatementOpError;
 
@@ -47,8 +52,8 @@ pub const fn tombstone_currency(reason: TombstoneReason) -> Currency {
 /// Soft delete. Sets `tombstoned / tombstoned_at / tombstone_reason`, moves
 /// the claim's stored state to the one [`tombstone_currency`] names for the
 /// reason with the instant it entered it, and flips the by-subject
-/// `is_current` bit. Re-tombstoning an already-tombstoned row is a no-op
-/// (returns `Ok`).
+/// `is_current` bit. An explicit withdrawal of an unsupported claim ends
+/// its eligibility for a source restore.
 ///
 /// The state carries `state_since` so a read at an earlier record time still
 /// reports the state the claim was in then.
@@ -70,7 +75,11 @@ pub fn statement_tombstone(
         let r: Option<StatementMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
         r.ok_or(StatementOpError::NotFound(id))?
     };
-    if row.is_tombstoned() {
+    let state = tombstone_currency(reason);
+    let finalizes_withdrawal = row.tombstone_reason
+        == TombstoneReason::SourceMemoryForgotten.as_u8()
+        && !state.is_evidence_state();
+    if row.is_tombstoned() && !finalizes_withdrawal {
         return Ok(());
     }
     let was_current = row.is_current != 0;
@@ -81,20 +90,26 @@ pub fn statement_tombstone(
     let scope = row.scope();
 
     row.tombstoned = 1;
-    row.tombstoned_at_unix_nanos = Some(now_unix_nanos);
+    row.tombstoned_at_unix_nanos.get_or_insert(now_unix_nanos);
     row.tombstone_reason = reason.as_u8();
     // Record-time invalidation: tombstoning is the moment the substrate
     // stops recording the row as truth. Always stamp — callers that
     // pass `0` get a zero-stamped row (reads as epoch-time at as-of
     // queries, but a tombstoned row is still tombstoned at any later
     // as_of).
-    row.record_invalidated_at_unix_nanos = Some(now_unix_nanos);
-    let state = tombstone_currency(reason);
+    row.record_invalidated_at_unix_nanos
+        .get_or_insert(now_unix_nanos);
     if !state.is_evidence_state() || was_current {
         row.currency = super::resolve::currency_to_byte(state);
         row.state_since_unix_nanos = now_unix_nanos;
     }
     row.is_current = 0;
+
+    crate::space_occurrence::forget_event_fact(wtxn, id, None)
+        .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
+    if !state.is_evidence_state() && row.canonical_citations().next().is_some() {
+        withdraw_reverse_coverage(wtxn, &mut row)?;
+    }
 
     {
         let mut t = wtxn.open_statement_rows_mut()?;
@@ -133,6 +148,52 @@ pub fn statement_tombstone(
     // things make that a cache miss rather than a wrong answer: a bridge hit
     // is validated against the statement row before it reaches a reader, and
     // the boot rebuild drops a row whose statement is gone or retired.
+    Ok(())
+}
+
+pub fn withdraw_reverse_coverage(
+    txn: &StatementWriteTransaction,
+    row: &mut StatementMetadata,
+) -> Result<(), StatementOpError> {
+    let scope = row.scope();
+    let id = row.statement_id_bytes;
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let evidence = read_statement_evidence_entries_w(txn, row)?;
+    let mut by_evidence = txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+    for source in evidence.into_iter().map(|entry| entry.memory_id) {
+        by_evidence.remove((ns, space, source.to_be_bytes(), id))?;
+        row.remove_canonical_citations(source);
+    }
+    let prior = row
+        .evidence_overflow_id_bytes
+        .map(|bytes| EvidenceRef::Overflow(EvidenceOverflowId::from(bytes)))
+        .unwrap_or_default();
+    let extracted_at = row.extracted_at_unix_nanos;
+    super::cell::restore_evidence(txn, row, Vec::new(), &prior, extracted_at)?;
+    if let StatementObject::Entity(object) =
+        decode_object(&row.object_blob).ok_or(StatementOpError::DecodeFailed)?
+    {
+        txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?.remove((
+            ns,
+            space,
+            object.to_bytes(),
+            row.kind,
+            id,
+        ))?;
+    }
+    if let Some(time) = row
+        .event_at_unix_nanos
+        .filter(|_| row.kind == StatementKind::Event.as_u8())
+    {
+        txn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?.remove((
+            ns,
+            space,
+            time,
+            row.subject_entity_bytes,
+            id,
+        ))?;
+    }
     Ok(())
 }
 

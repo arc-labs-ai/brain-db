@@ -403,7 +403,12 @@ pub fn dispatch(
         Phase::UpsertEntity { .. } => {
             entity::apply_upsert_entity(wtxn, required(store, phase)?, phase, write)
         }
-        Phase::UpsertStatement { .. } => statement::apply_upsert_statement(wtxn, phase, write),
+        Phase::UpsertStatement { .. } => statement::apply_upsert_statement(
+            wtxn,
+            store.entity_keys().ok().map(|keys| keys as _),
+            phase,
+            write,
+        ),
         Phase::UpsertRelation { .. } => {
             // A relation's properties seal under the asserting subject's data
             // key. A space with no key source attributes nothing, which the
@@ -434,9 +439,12 @@ pub fn dispatch(
             }
         },
         Phase::Supersede { target, .. } => match target {
-            crate::write::SupersedeTarget::Statement(_) => {
-                statement::apply_supersede_statement(wtxn, phase, write)
-            }
+            crate::write::SupersedeTarget::Statement(_) => statement::apply_supersede_statement(
+                wtxn,
+                store.entity_keys().ok().map(|keys| keys as _),
+                phase,
+                write,
+            ),
             crate::write::SupersedeTarget::Relation(_) => relation::apply_supersede_relation(
                 wtxn,
                 store.entity_keys().ok().map(|k| k as _),

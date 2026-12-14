@@ -803,6 +803,7 @@ mod tests {
                 predicate: "acme:budget_owner".into(),
             }),
             claims_cursor: Vec::new(),
+            event_operator: None,
         }));
     }
 
@@ -1186,6 +1187,7 @@ mod tests {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            event_operator: None,
         });
         assert_eq!(act_as_of(&recall), Some(&selector));
 

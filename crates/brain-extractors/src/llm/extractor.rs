@@ -30,7 +30,10 @@ use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{JudgeError, JudgeVerdict};
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::{LlmCacheDb, LlmCacheRequest};
+use brain_metadata::{
+    CandidateRefusal, ExtractionDropReason, ExtractionOverflow, LlmCacheDb, LlmCacheRequest,
+    SourceSpan, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS, MAX_OCCURRENCE_RECORDS,
+};
 use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
 use parking_lot::Mutex;
@@ -41,7 +44,7 @@ use super::cache::{cache_get, cache_put};
 use super::validation::{parse_freeform, FreeformError, ResponseSchema};
 use crate::framework::extractor::{
     ExtractionContext, ExtractionFailureClass, ExtractionFuture, ExtractionResult,
-    ExtractionStatus, Extractor, ExtractorContext, NeighborMemory,
+    ExtractionStatus, Extractor, ExtractorContext, NeighborMemory, TrackedProviderResult,
 };
 use crate::framework::item::{EntityMention, ExtractedItem, RelationMention, StatementMention};
 use crate::framework::trigger::{evaluate_trigger_on_encode, TriggerDecision};
@@ -411,162 +414,85 @@ impl LlmExtractor {
         mem: &Memory,
         turn: &str,
         offset: usize,
-        id_base: u16,
-    ) -> Vec<ExtractedItem> {
-        use brain_metadata::{CandidateRefusal, SourceSpan, MAX_DERIVED_QUESTIONS};
-
-        let mut items = self.project_value(parsed);
-        project_occurrences(parsed, mem, turn, self.id.raw(), &mut items);
-        if parsed.get("questions").is_none() {
-            return items;
-        }
-        items.retain(|item| !matches!(item, ExtractedItem::StatementMention(_)));
-        let statements = parsed.get("statements").and_then(Value::as_array);
-        for candidate in statements.into_iter().flatten() {
-            match project_role_claim(candidate, turn, mem.speaker.as_deref(), self.id.raw()) {
-                Ok(claim) if claim.confidence() >= self.confidence_threshold => items.push(claim),
-                Ok(_) => {}
-                Err(reason) => tracing::debug!(%reason, "extracted claim refused"),
-            }
-        }
-        let questions = parsed.get("questions").and_then(Value::as_array);
-        let mut retained = std::collections::HashSet::new();
-        for candidate in questions.into_iter().flatten() {
-            if retained.len() >= MAX_DERIVED_QUESTIONS {
-                break;
-            }
-            let project = || -> Result<_, CandidateRefusal> {
-                let question = candidate
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| text.len() > 1 && text.len() <= 256 && text.ends_with('?'))
-                    .ok_or(CandidateRefusal::InvalidQuestion)?;
-                let quote = candidate
-                    .get("answer")
-                    .and_then(Value::as_str)
-                    .ok_or(CandidateRefusal::InvalidQuote)?;
-                Ok((question, SourceSpan::locate(turn, quote)?))
+        projection: &mut ProviderProjection,
+    ) {
+        let id = self.id.raw();
+        let mut admit =
+            |value: &Value, project: &dyn Fn(&Value) -> Result<ExtractedItem, CandidateRefusal>| {
+                projection.admit(|| {
+                    let mut item = project(value).map_err(drop_reason)?;
+                    if !(self.confidence_threshold..=1.0).contains(&item.confidence()) {
+                        return Err(ExtractionDropReason::Refused);
+                    }
+                    cite_item(&mut item, turn, offset).map_err(drop_reason)?;
+                    Ok(item)
+                });
             };
-            match project() {
-                Ok((question, answer)) if retained.insert(question) => {
-                    items.push(ExtractedItem::AnsweredQuestion {
-                        text: question.to_owned(),
-                        answer,
-                        extractor_id: self.id.raw(),
-                    });
+        if !has_sections(parsed) {
+            match parsed {
+                Value::Null => {}
+                Value::String(text) if text.trim().is_empty() => {}
+                Value::Array(values) => {
+                    for value in values {
+                        admit(value, &|value| {
+                            self.project_one(value)
+                                .ok_or(CandidateRefusal::InvalidShape)
+                        });
+                    }
                 }
-                Ok(_) => {}
-                Err(reason) => tracing::debug!(%reason, "extracted question refused"),
+                value => admit(value, &|value| {
+                    self.project_one(value)
+                        .ok_or(CandidateRefusal::InvalidShape)
+                }),
             }
+            return;
         }
-        if offset != 0 {
-            items.retain_mut(|item| {
-                let result = match item {
-                    ExtractedItem::RoleClaim(claim) => {
-                        claim.1.shift(offset).map(|span| claim.1 = span)
-                    }
-                    ExtractedItem::AnsweredQuestion { answer, .. } => {
-                        answer.shift(offset).map(|span| *answer = span)
-                    }
-                    ExtractedItem::Occurrence { assertion, .. } => assertion
-                        .as_ref()
-                        .clone()
-                        .in_batch(offset, id_base)
-                        .map(|record| **assertion = record),
-                    _ => Ok(()),
-                };
-                match result {
-                    Ok(()) => true,
-                    Err(reason) => {
-                        tracing::debug!(%reason, "extraction span refused");
-                        false
-                    }
-                }
-            });
-        }
-        items
-    }
 
-    fn project_value(&self, parsed: &Value) -> Vec<ExtractedItem> {
-        // Three response shapes are supported:
-        //   1. `[item, item, ...]` — flat array. Each item is projected
-        //      through the extractor's declared target.
-        //   2. `{ "statements": [...], "relations": [...] }` — the
-        //      schema prompt's structured shape. Each section is
-        //      projected through the matching projector regardless of
-        //      the extractor's declared target so a single LLM call can
-        //      cover both kinds.
-        //   3. A single item — wrapped in a one-element vec, same as
-        //      shape 1.
-        let mut out = Vec::new();
-        match parsed {
-            Value::Object(obj)
-                if obj.contains_key("entities")
-                    || obj.contains_key("statements")
-                    || obj.contains_key("relations") =>
-            {
-                // ENTITIES ARE EXTRACTED IN THEIR OWN RIGHT, not as a
-                // by-product of the triples.
-                //
-                // Deriving them from per-triple `subject_type` /
-                // `object_type` fields instead — so an entity exists only if
-                // some triple happens to mention it — costs three things. A
-                // thing the memory is plainly about but asserts nothing
-                // durable against is never stored at all. The same thing
-                // named in two statements can be given two different types,
-                // and whichever lands first wins permanently. And the typing
-                // decision sits inside a per-triple field, which is where a
-                // prompt matrix measured it being ignored — 0 of 20 novel
-                // kinds typed as anything but the generic fallback.
-                //
-                // As its own section it is one decision per thing, made once.
-                if let Some(Value::Array(arr)) = obj.get("entities") {
-                    for v in arr {
-                        if let Some(item) = project_named_entity(v, self.id.raw()) {
-                            if item.confidence() >= self.confidence_threshold {
-                                out.push(item);
+        for (name, limit) in [
+            ("entities", MAX_DERIVATION_CANDIDATES),
+            ("statements", MAX_DERIVATION_CANDIDATES),
+            ("relations", MAX_DERIVATION_CANDIDATES),
+            ("questions", MAX_DERIVED_QUESTIONS),
+            ("records", MAX_OCCURRENCE_RECORDS),
+        ] {
+            let Some(section) = parsed.get(name) else {
+                continue;
+            };
+            let Some(values) = section.as_array() else {
+                projection.admit(|| Err(ExtractionDropReason::InvalidShape));
+                continue;
+            };
+            for value in values.iter().take(limit) {
+                let position = projection.next;
+                projection.admit(|| {
+                    let mut item =
+                        match name {
+                            "entities" => project_named_entity(value, id)
+                                .ok_or(CandidateRefusal::InvalidShape),
+                            "statements"
+                                if value.get("roles").is_some()
+                                    || parsed.get("questions").is_some() =>
+                            {
+                                project_role_claim(value, turn, mem.speaker.as_deref(), id)
                             }
+                            "statements" => project_statement_open(value, id)
+                                .ok_or(CandidateRefusal::InvalidShape),
+                            "relations" => project_relation_open(value, id)
+                                .ok_or(CandidateRefusal::InvalidShape),
+                            "questions" => project_question(value, turn, id),
+                            "records" => project_occurrences(value, mem, turn, id, position),
+                            _ => unreachable!("extraction sections have one projector"),
                         }
+                        .map_err(drop_reason)?;
+                    if !(self.confidence_threshold..=1.0).contains(&item.confidence()) {
+                        return Err(ExtractionDropReason::Refused);
                     }
-                }
-                if let Some(Value::Array(arr)) = obj.get("statements") {
-                    for v in arr {
-                        if let Some(item) = project_statement_open(v, self.id.raw()) {
-                            if item.confidence() >= self.confidence_threshold {
-                                out.push(item);
-                            }
-                        }
-                    }
-                }
-                if let Some(Value::Array(arr)) = obj.get("relations") {
-                    for v in arr {
-                        if let Some(item) = project_relation_open(v, self.id.raw()) {
-                            if item.confidence() >= self.confidence_threshold {
-                                out.push(item);
-                            }
-                        }
-                    }
-                }
+                    cite_item(&mut item, turn, offset).map_err(drop_reason)?;
+                    Ok(item)
+                });
             }
-            Value::Array(arr) => {
-                for v in arr {
-                    if let Some(item) = self.project_one(v) {
-                        if item.confidence() >= self.confidence_threshold {
-                            out.push(item);
-                        }
-                    }
-                }
-            }
-            v => {
-                if let Some(item) = self.project_one(v) {
-                    if item.confidence() >= self.confidence_threshold {
-                        out.push(item);
-                    }
-                }
-            }
+            projection.skip(values.len().saturating_sub(limit));
         }
-        out
     }
 
     fn project_one(&self, v: &Value) -> Option<ExtractedItem> {
@@ -1301,6 +1227,14 @@ const DEFAULT_MISSING_CONFIDENCE: f32 = 0.5;
 /// The LLM-emitted confidence when the model explicitly stated one, or `None`
 /// when the (required) field is absent. Callers that must not act on an
 /// unstated confidence (e.g. a destructive retraction) branch on the `None`.
+fn read_object(value: &Value) -> Option<String> {
+    match value.get("object")? {
+        Value::String(text) => Some(text.clone()),
+        scalar @ (Value::Number(_) | Value::Bool(_)) => Some(scalar.to_string()),
+        _ => None,
+    }
+}
+
 fn read_conf_explicit(v: &Value) -> Option<f32> {
     v.get("confidence")
         .and_then(Value::as_f64)
@@ -1426,32 +1360,27 @@ fn project_entity(v: &Value, entity_type: &str, extractor_id: u32) -> Option<Ext
 }
 
 fn project_statement(v: &Value, kind: u8, extractor_id: u32) -> Option<ExtractedItem> {
-    let predicate = read_str(v, "predicate")?;
-    // LLM may emit `"is_stateful": true` to mark a per-extraction
-    // statefulness signal. Default false: most LLM-coined facts are
-    // cumulative observations, not stateful settings.
-    let is_stateful = v
-        .get("is_stateful")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let predicate = read_str(v, "predicate").filter(|text| !text.trim().is_empty())?;
+    let subject = read_str(v, "subject").filter(|text| !text.trim().is_empty());
+    let object = read_object(v).filter(|text| !text.trim().is_empty());
+    if v.get("roles").is_none() && (subject.is_none() || object.is_none()) {
+        return None;
+    }
     let retract = read_retract(v);
-    // A retraction is destructive: it tombstones a stored fact. Require the
-    // model to have EXPLICITLY stated a confidence before we let it retire
-    // anything — an omitted confidence must never drive a tombstone on a
-    // default value the model never asserted. Drop the item rather than fall
-    // back to a positive assertion, which would mint a fact from a "no longer
-    // true" statement.
     if retract && read_conf_explicit(v).is_none() {
         return None;
     }
     Some(ExtractedItem::StatementMention(StatementMention {
         kind,
-        subject_text: read_str(v, "subject"),
+        subject_text: subject,
         predicate_qname: predicate,
-        object_text: read_str(v, "object"),
+        object_text: object,
         confidence: read_conf(v),
         extractor_id,
-        is_stateful,
+        is_stateful: v
+            .get("is_stateful")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         subject_is_memory: false,
         object_is_entity: read_object_is_entity(v),
         event_at_unix_nanos: read_event_at(v),
@@ -1460,44 +1389,11 @@ fn project_statement(v: &Value, kind: u8, extractor_id: u32) -> Option<Extracted
     }))
 }
 
-/// Project a statement entry from the structured-output shape
-/// `{ "statements": [...] }`. Reads the predicate qname directly off
-/// the LLM's emission so a single call can produce statements across
-/// any declared predicate; the schema-gating in the worker takes care
-/// of routing unknown predicates to `brain:fact`.
 fn project_statement_open(v: &Value, extractor_id: u32) -> Option<ExtractedItem> {
-    let predicate = read_str(v, "predicate")?;
-    let is_stateful = v
-        .get("is_stateful")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    // The LLM may classify the statement via an optional `"kind"` name;
-    // absent or unknown falls back to Fact (the catch-all).
     let kind = read_str(v, "kind")
-        .map(|s| kind_from_name(&s))
+        .map(|kind| kind_from_name(&kind))
         .unwrap_or_else(|| brain_core::StatementKind::Fact.as_u8() + 1);
-    let retract = read_retract(v);
-    // A retraction is destructive: require an EXPLICIT confidence before we
-    // let it tombstone a stored fact (see `project_statement`). An omitted
-    // confidence drops the item rather than defaulting into a tombstone or a
-    // spurious positive assertion.
-    if retract && read_conf_explicit(v).is_none() {
-        return None;
-    }
-    Some(ExtractedItem::StatementMention(StatementMention {
-        kind,
-        subject_text: read_str(v, "subject"),
-        predicate_qname: predicate,
-        object_text: read_str(v, "object"),
-        confidence: read_conf(v),
-        extractor_id,
-        is_stateful,
-        subject_is_memory: false,
-        object_is_entity: read_object_is_entity(v),
-        event_at_unix_nanos: read_event_at(v),
-        subject_is_self: read_subject_is_self(v),
-        retract,
-    }))
+    project_statement(v, kind, extractor_id)
 }
 
 fn append_turn_speaker(body: &mut String, speaker: Option<&str>) {
@@ -1512,84 +1408,61 @@ fn append_turn_speaker(body: &mut String, speaker: Option<&str>) {
 }
 
 fn project_occurrences(
-    parsed: &Value,
+    record: &Value,
     mem: &Memory,
     turn: &str,
     extractor_id: u32,
-    items: &mut Vec<ExtractedItem>,
-) {
-    use brain_metadata::{CandidateRefusal, OccurrenceAssertion, OccurrenceRole, SourceSpan};
-    if parsed.get("version").and_then(Value::as_u64) != Some(1) {
-        return;
+    position: u32,
+) -> Result<ExtractedItem, CandidateRefusal> {
+    use brain_metadata::{OccurrenceAssertion, OccurrenceRole, MAX_OCCURRENCE_ROLES};
+
+    let mut fields = record
+        .as_object()
+        .cloned()
+        .ok_or(CandidateRefusal::InvalidShape)?;
+    if record.get("turn").and_then(Value::as_str) != Some("current") {
+        return Err(CandidateRefusal::InvalidShape);
     }
-    let Some(records) = parsed.get("records").and_then(Value::as_array) else {
-        return;
-    };
-    let mut ids = std::collections::HashSet::new();
-    for record in records.iter().take(brain_metadata::MAX_OCCURRENCE_RECORDS) {
-        let project = || {
-            if record.get("turn").and_then(Value::as_str) != Some("current") {
-                return Err(CandidateRefusal::InvalidShape);
+    fields.insert(
+        "local_id".into(),
+        Value::from(u16::try_from(position).map_err(|_| CandidateRefusal::InvalidShape)?),
+    );
+    fields.insert(
+        "time".into(),
+        match record.get("time").filter(|time| !time.is_null()) {
+            Some(time) => occurrence_time(time, mem, turn)?,
+            None => Value::Null,
+        },
+    );
+    let candidate = serde_json::from_value(Value::Object(fields))
+        .map_err(|_| CandidateRefusal::InvalidShape)?;
+    let roles = record["roles"]
+        .as_array()
+        .filter(|roles| roles.len() <= MAX_OCCURRENCE_ROLES)
+        .ok_or(CandidateRefusal::InvalidRole)?;
+    let roles = roles
+        .iter()
+        .map(|entry| {
+            if entry["turn"].as_str() != Some("current") {
+                return Err(CandidateRefusal::InvalidRole);
             }
-            let mut fields = record.clone();
-            fields["time"] = match record.get("time").filter(|time| !time.is_null()) {
-                Some(time) => occurrence_time(time, mem)?,
-                None => Value::Null,
-            };
-            let candidate: brain_metadata::OccurrenceCandidate =
-                serde_json::from_value(fields).map_err(|_| CandidateRefusal::InvalidShape)?;
-            let roles = record
-                .get("roles")
-                .and_then(Value::as_array)
-                .ok_or(CandidateRefusal::InvalidRole)?;
-            let roles = roles
-                .iter()
-                .take(brain_metadata::MAX_OCCURRENCE_ROLES)
-                .filter_map(|entry| {
-                    let cite = || {
-                        if entry.get("turn").and_then(Value::as_str) != Some("current") {
-                            return Err(CandidateRefusal::InvalidRole);
-                        }
-                        let role: OccurrenceRole = serde_json::from_value(entry["role"].clone())
-                            .map_err(|_| CandidateRefusal::InvalidRole)?;
-                        let quote = entry["quote"]
-                            .as_str()
-                            .ok_or(CandidateRefusal::InvalidQuote)?;
-                        Ok((role, SourceSpan::locate(turn, quote)?))
-                    };
-                    match cite() {
-                        Ok(role) => Some(role),
-                        Err(reason) => {
-                            tracing::debug!(%reason, "occurrence role refused");
-                            None
-                        }
-                    }
-                })
-                .collect();
-            if candidate.local_id >= 8 {
-                return Err(CandidateRefusal::InvalidShape);
-            }
-            let assertion = OccurrenceAssertion::cite(candidate, turn, roles)?
-                .with_speaker(mem.speaker.as_deref());
-            if let Some(link) = record.get("link").filter(|link| !link.is_null()) {
-                match occurrence_link(link) {
-                    Ok(citation) => return Ok(assertion.with_link(citation)),
-                    Err(reason) => tracing::debug!(%reason, "occurrence link refused"),
-                }
-            }
-            Ok(assertion)
-        };
-        match project() {
-            Ok(assertion) if ids.insert(assertion.local_id()) => {
-                items.push(ExtractedItem::Occurrence {
-                    assertion: Box::new(assertion),
-                    extractor_id,
-                })
-            }
-            Ok(_) => {}
-            Err(reason) => tracing::debug!(%reason, "occurrence assertion refused"),
-        }
+            let role: OccurrenceRole = serde_json::from_value(entry["role"].clone())
+                .map_err(|_| CandidateRefusal::InvalidRole)?;
+            let quote = entry["quote"]
+                .as_str()
+                .ok_or(CandidateRefusal::InvalidQuote)?;
+            Ok((role, SourceSpan::locate(turn, quote)?))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut assertion =
+        OccurrenceAssertion::cite(candidate, turn, roles)?.with_speaker(mem.speaker.as_deref());
+    if let Some(link) = record.get("link").filter(|link| !link.is_null()) {
+        assertion = assertion.with_link(occurrence_link(link)?);
     }
+    Ok(ExtractedItem::Occurrence {
+        assertion: Box::new(assertion),
+        extractor_id,
+    })
 }
 
 fn occurrence_link(
@@ -1615,43 +1488,49 @@ fn occurrence_link(
     })
 }
 
-fn occurrence_time(time: &Value, mem: &Memory) -> Result<Value, brain_metadata::CandidateRefusal> {
-    let reference = time["reference_turn"].as_str() == Some("current");
-    let anchor = reference
-        .then(|| {
-            mem.occurred_at_unix_nanos
-                .filter(|nanos| *nanos != 0)
-                .or_else(|| {
-                    mem.created_at_unix_ms
-                        .checked_mul(1_000_000)
-                        .filter(|nanos| *nanos != 0)
-                })
-        })
-        .flatten();
-    let resolve = |absolute: &Value, offset: &Value| {
-        if let Some(offset) = offset.as_i64() {
-            let nanos = offset.checked_mul(1_000_000_000)?;
-            return anchor?.checked_add_signed(nanos);
-        }
-        if reference
-            || time["precision"].as_str() == Some("relative")
-            || time["kind"].as_str() == Some("duration")
-        {
-            return None;
-        }
-        absolute.as_u64()
-    };
-    let start = resolve(&time["start_unix_nanos"], &time["start_offset_seconds"]);
-    let end = resolve(&time["end_unix_nanos"], &time["end_offset_seconds"]);
-    if matches!((start, end), (Some(start), Some(end)) if start > end) {
-        return Err(brain_metadata::CandidateRefusal::InvalidPrecision);
+fn occurrence_time(time: &Value, mem: &Memory, turn: &str) -> Result<Value, CandidateRefusal> {
+    if !time.is_object() {
+        return Err(CandidateRefusal::InvalidShape);
     }
+    let declared = mem.occurred_at_unix_nanos;
+    let reference = time["reference_turn"].as_str() == Some("current");
+    let raw = time["raw"].as_str().ok_or(CandidateRefusal::InvalidQuote)?;
+    SourceSpan::locate(turn, raw)?;
+    let anchor = reference
+        .then(|| LlmExtractor::unique_time_anchor(turn))
+        .flatten();
+    let relative = |name| {
+        let (anchor, _) = anchor?;
+        let seconds = time[name].as_i64()?;
+        anchor.checked_add_signed(seconds.checked_mul(1_000_000_000)?)
+    };
+    let (start, end) = if let Some(declared) = declared {
+        (Some(declared), None)
+    } else if time["kind"].as_str() == Some("duration") {
+        (None, None)
+    } else if reference
+        && time["precision"].as_str() == Some("instant")
+        && time["start_unix_nanos"].is_null()
+        && time["end_unix_nanos"].is_null()
+    {
+        (
+            relative("start_offset_seconds"),
+            relative("end_offset_seconds"),
+        )
+    } else if !reference && time["precision"].as_str() == Some("instant") {
+        (
+            LlmExtractor::cited_timestamp(raw).map(|(start, _)| start),
+            None,
+        )
+    } else {
+        (None, None)
+    };
     Ok(serde_json::json!({
         "kind": time["kind"],
         "precision": time["precision"],
-        "raw": time["raw"],
+        "raw": raw,
         "reference_turn": reference.then_some(mem.id.to_be_bytes()),
-        "reference_unix_nanos": anchor,
+        "reference_unix_nanos": anchor.map(|(nanos, _)| nanos),
         "start_unix_nanos": start,
         "end_unix_nanos": end,
     }))
@@ -1681,7 +1560,7 @@ fn project_role_claim(
         .get("roles")
         .ok_or(CandidateRefusal::InvalidRole)?;
     let optional = |key| match roles.get(key) {
-        Some(Value::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(quote)) => SourceSpan::locate(turn, quote).map(Some),
         _ => Err(CandidateRefusal::InvalidRole),
     };
@@ -1692,7 +1571,7 @@ fn project_role_claim(
     let place = optional("place")?;
     let reporter = optional("reporter")?;
     let time = match (optional("time")?, roles.get("time_precision")) {
-        (None, Some(Value::Null)) => None,
+        (None, None | Some(Value::Null)) => None,
         (Some(span), Some(Value::String(precision))) => {
             let precision = match precision.as_str() {
                 "year" => TimePrecision::Year,
@@ -1791,7 +1670,105 @@ impl Extractor for LlmExtractor {
         })
     }
 
+    fn run_tracked_batch<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mems: &'a [Memory],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<TrackedProviderResult>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            futures_util::future::join_all(mems.iter().map(|memory| self.run_tracked(ctx, memory)))
+                .await
+        })
+    }
+
     fn run<'a>(&'a self, ctx: &'a ExtractionContext<'a>, mem: &'a Memory) -> ExtractionFuture<'a> {
+        Box::pin(async move {
+            let (mut result, candidates, _) = self.run_tracked(ctx, mem).await;
+            if result.status == ExtractionStatus::Success {
+                result.items = candidates
+                    .into_iter()
+                    .filter_map(|(_, item)| item.ok())
+                    .collect();
+            }
+            result
+        })
+    }
+}
+
+impl LlmExtractor {
+    pub fn cited_timestamp(text: &str) -> Option<(u64, i32)> {
+        use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
+
+        let (date, clock) = text.split_once('T')?;
+        let mut date = date.split('-');
+        let year = date.next()?.parse().ok()?;
+        let month = Month::try_from(date.next()?.parse::<u8>().ok()?).ok()?;
+        let day = date.next()?.parse().ok()?;
+        if date.next().is_some() {
+            return None;
+        }
+        let (clock, offset) = if let Some(clock) = clock.strip_suffix('Z') {
+            (clock, 0)
+        } else {
+            let boundary = clock.find(['+', '-'])?;
+            let sign = if clock.as_bytes()[boundary] == b'-' {
+                -1
+            } else {
+                1
+            };
+            let (hours, minutes) = clock.get(boundary + 1..)?.split_once(':')?;
+            let hours = hours.parse::<i32>().ok()?;
+            let minutes = minutes.parse::<i32>().ok()?;
+            if !(0..24).contains(&hours)
+                || !(0..60).contains(&minutes)
+                || (sign < 0 && hours == 0 && minutes == 0)
+            {
+                return None;
+            }
+            (
+                clock.get(..boundary)?,
+                sign * (hours * 3_600 + minutes * 60),
+            )
+        };
+        let mut clock = clock.split(':');
+        let hour = clock.next()?.parse().ok()?;
+        let minute = clock.next()?.parse().ok()?;
+        let seconds = clock.next()?;
+        if clock.next().is_some() {
+            return None;
+        }
+        let (seconds, nanos) = match seconds.split_once('.') {
+            Some((seconds, fraction))
+                if (1..=9).contains(&fraction.len())
+                    && fraction.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                let nanos = fraction.parse::<u32>().ok()? * 10u32.pow(9 - fraction.len() as u32);
+                (seconds, nanos)
+            }
+            Some(_) => return None,
+            None => (seconds, 0),
+        };
+        let clock = Time::from_hms_nano(hour, minute, seconds.parse().ok()?, nanos).ok()?;
+        let date = Date::from_calendar_date(year, month, day).ok()?;
+        let instant = PrimitiveDateTime::new(date, clock)
+            .assume_offset(UtcOffset::from_whole_seconds(offset).ok()?);
+        Some((u64::try_from(instant.unix_timestamp_nanos()).ok()?, offset))
+    }
+
+    pub fn unique_time_anchor(text: &str) -> Option<(u64, i32)> {
+        let mut stamps = text.split_whitespace().filter_map(|word| {
+            Self::cited_timestamp(word.trim_matches(['(', ')', '[', ']', ',', '.', '"']))
+        });
+        let first = stamps.next()?;
+        stamps.next().is_none().then_some(first)
+    }
+
+    async fn run_tracked(
+        &self,
+        ctx: &ExtractionContext<'_>,
+        mem: &Memory,
+    ) -> TrackedProviderResult {
         const BATCH_BYTES: usize = 16 * 1024;
         let text = mem.text.as_deref().unwrap_or("");
         let occurrence_schema = self
@@ -1799,49 +1776,47 @@ impl Extractor for LlmExtractor {
             .as_ref()
             .and_then(|inner| inner.response_schema.as_ref())
             .is_some_and(|schema| schema.raw().pointer("/properties/records").is_some());
-        if !occurrence_schema || text.len() <= BATCH_BYTES {
-            return self.run_turn(ctx, mem, text, 0, 0);
-        }
-        Box::pin(async move {
-            let started = ctx.now_unix_nanos;
-            let mut merged = ExtractionResult::success(Vec::new(), started, started);
-            let mut offset = 0;
-            let mut id_base = 0u16;
-            while offset < text.len() {
-                let end = text.floor_char_boundary((offset + BATCH_BYTES).min(text.len()));
-                let mut batch = self
-                    .run_turn(ctx, mem, &text[offset..end], offset, id_base)
-                    .await;
-                merged.cost_micro_usd = merged.cost_micro_usd.saturating_add(batch.cost_micro_usd);
-                if batch.status != ExtractionStatus::Success {
-                    return batch.with_cost(merged.cost_micro_usd);
-                }
-                merged.items.append(&mut batch.items);
-                offset = end;
-                let Some(next) = id_base.checked_add(8) else {
-                    return ExtractionResult::failure(
-                        "extraction input exceeds batch limit",
-                        started,
-                        started,
+        let mut projection = ProviderProjection::default();
+        let mut cost = 0u64;
+        let mut offset = 0usize;
+        loop {
+            let end = if occurrence_schema {
+                text.floor_char_boundary(offset.saturating_add(BATCH_BYTES).min(text.len()))
+            } else {
+                text.len()
+            };
+            let result = self
+                .run_turn(ctx, mem, &text[offset..end], offset, &mut projection)
+                .await;
+            cost = cost.saturating_add(result.cost_micro_usd);
+            if result.status != ExtractionStatus::Success || end == text.len() {
+                let result = if offset > 0 && result.status == ExtractionStatus::SkippedDisabled {
+                    ExtractionResult::failure(
+                        result.status_reason,
+                        result.started_at_unix_nanos,
+                        result.completed_at_unix_nanos,
                     )
-                    .with_cost(merged.cost_micro_usd)
-                    .with_failure_class(ExtractionFailureClass::Permanent);
+                    .with_failure_class(ExtractionFailureClass::Transient)
+                } else {
+                    result
                 };
-                id_base = next;
+                return (
+                    result.with_cost(cost),
+                    projection.candidates,
+                    projection.overflow,
+                );
             }
-            merged
-        })
+            offset = end;
+        }
     }
-}
 
-impl LlmExtractor {
     fn run_turn<'a>(
         &'a self,
         ctx: &'a ExtractionContext<'a>,
         mem: &'a Memory,
         text: &'a str,
         offset: usize,
-        id_base: u16,
+        projection: &'a mut ProviderProjection,
     ) -> ExtractionFuture<'a> {
         Box::pin(async move {
             let started = ctx.now_unix_nanos;
@@ -1946,8 +1921,8 @@ impl LlmExtractor {
                 if let Some(response_blob) = read.into_hit() {
                     return match decode_cached(&response_blob) {
                         Ok(parsed) => {
-                            let items = self.project_turn(&parsed, mem, text, offset, id_base);
-                            ExtractionResult::success(items, started, started)
+                            self.project_turn(&parsed, mem, text, offset, projection);
+                            ExtractionResult::success(Vec::new(), started, started)
                         }
                         Err(e) => ExtractionResult::failure(
                             format!("cache decode failed: {e}"),
@@ -2044,6 +2019,20 @@ impl LlmExtractor {
                 .saturating_add(resp1.tokens_in)
                 .saturating_add(resp1.tokens_out);
 
+            if resp1.truncated {
+                projection.overflow = ExtractionOverflow::Uncounted;
+                return ExtractionResult::failure(
+                    "extraction response truncated",
+                    started,
+                    started,
+                )
+                .with_cost(cost_micro)
+                .with_failure_class(ExtractionFailureClass::Permanent);
+            }
+            if resp1.content.trim().is_empty() {
+                return ExtractionResult::success(Vec::new(), started, started)
+                    .with_cost(cost_micro);
+            }
             // ----- 4. Validate + retry-once ------------------------------------
             let parsed = match inner.response_schema.as_ref() {
                 None => match parse_freeform(&resp1.content) {
@@ -2075,34 +2064,20 @@ impl LlmExtractor {
                     // string projection.
                     Err(FreeformError::PlainText) => Value::String(resp1.content.clone()),
                 },
-                Some(schema) => match schema.validate(&resp1.content) {
-                    Ok(v) => v,
-                    // The output was cut off at `max_tokens`. Retrying is
-                    // pointless and not free: the prompt is unchanged, so
-                    // the model regenerates the same prefix and stops at
-                    // the same ceiling, and the operator pays twice to be
-                    // told "schema validation failed twice" about a
-                    // response that never had a schema problem. Fail once,
-                    // and name the budget.
-                    Err(_) if resp1.truncated => {
+                Some(schema) if tracks_members(schema) => match parse_freeform(&resp1.content) {
+                    Ok(value) if has_sections(&value) => value,
+                    _ => {
                         return ExtractionResult::failure(
-                            format!(
-                                "response truncated at max_tokens={} \
-                                 (raise [extractors.llm] max_tokens, or the memory is \
-                                 too dense to extract in one call)",
-                                inner.max_tokens
-                            ),
+                            "invalid extraction envelope",
                             started,
                             started,
                         )
                         .with_cost(cost_micro)
-                        .with_failure_class(ExtractionFailureClass::Permanent);
+                        .with_failure_class(ExtractionFailureClass::Permanent)
                     }
-                    Err(error) if schema.raw().pointer("/properties/records").is_some() => {
-                        return ExtractionResult::failure(error.to_string(), started, started)
-                            .with_cost(cost_micro)
-                            .with_failure_class(ExtractionFailureClass::Permanent);
-                    }
+                },
+                Some(schema) => match schema.validate(&resp1.content) {
+                    Ok(v) => v,
                     Err(err1) => {
                         tracing::debug!(
                             target: "brain_extractors::llm",
@@ -2163,23 +2138,22 @@ impl LlmExtractor {
                         total_tokens = total_tokens
                             .saturating_add(resp2.tokens_in)
                             .saturating_add(resp2.tokens_out);
+                        if resp2.truncated {
+                            projection.overflow = ExtractionOverflow::Uncounted;
+                            return ExtractionResult::failure(
+                                "extraction retry truncated",
+                                started,
+                                started,
+                            )
+                            .with_cost(cost_micro)
+                            .with_failure_class(ExtractionFailureClass::Permanent);
+                        }
+                        if resp2.content.trim().is_empty() {
+                            return ExtractionResult::success(Vec::new(), started, started)
+                                .with_cost(cost_micro);
+                        }
                         match schema.validate(&resp2.content) {
                             Ok(v) => v,
-                            // The retry ran long even though the first
-                            // attempt did not: same ceiling, same verdict.
-                            Err(_) if resp2.truncated => {
-                                return ExtractionResult::failure(
-                                    format!(
-                                        "retry truncated at max_tokens={} \
-                                         (first attempt failed validation: {err1})",
-                                        inner.max_tokens
-                                    ),
-                                    started,
-                                    started,
-                                )
-                                .with_cost(cost_micro)
-                                .with_failure_class(ExtractionFailureClass::Permanent);
-                            }
                             Err(err2) => {
                                 // Two valid round-trips that both failed schema
                                 // validation is a prompt/schema mismatch, not a
@@ -2250,10 +2224,128 @@ impl LlmExtractor {
             }
 
             // ----- 6. Project to ExtractedItem[] -------------------------------
-            let items = self.project_turn(&parsed, mem, text, offset, id_base);
-            ExtractionResult::success(items, started, started).with_cost(cost_micro)
+            self.project_turn(&parsed, mem, text, offset, projection);
+            ExtractionResult::success(Vec::new(), started, started).with_cost(cost_micro)
         })
     }
+}
+
+struct ProviderProjection {
+    next: u32,
+    candidates: Vec<(u32, Result<ExtractedItem, ExtractionDropReason>)>,
+    overflow: ExtractionOverflow,
+}
+
+impl Default for ProviderProjection {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            candidates: Vec::new(),
+            overflow: ExtractionOverflow::None,
+        }
+    }
+}
+
+impl ProviderProjection {
+    fn admit(&mut self, project: impl FnOnce() -> Result<ExtractedItem, ExtractionDropReason>) {
+        if self.candidates.len() == MAX_DERIVATION_CANDIDATES || self.next > u32::from(u16::MAX) {
+            self.skip(1);
+            return;
+        }
+        let position = self.next;
+        self.next += 1;
+        self.candidates.push((position, project()));
+    }
+
+    fn skip(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.next = self
+            .next
+            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+        self.overflow = match self.overflow {
+            ExtractionOverflow::None => ExtractionOverflow::Counted(count as u64),
+            ExtractionOverflow::Counted(prior) => {
+                ExtractionOverflow::Counted(prior.saturating_add(count as u64))
+            }
+            ExtractionOverflow::Uncounted => ExtractionOverflow::Uncounted,
+        };
+    }
+}
+
+fn tracks_members(schema: &ResponseSchema) -> bool {
+    schema.raw().pointer("/properties/records").is_some()
+        || (schema
+            .raw()
+            .pointer("/properties/statements/items/properties/roles")
+            .is_some()
+            && schema
+                .raw()
+                .pointer("/properties/questions/items")
+                .is_some())
+}
+
+fn has_sections(value: &Value) -> bool {
+    [
+        "entities",
+        "statements",
+        "relations",
+        "questions",
+        "records",
+    ]
+    .iter()
+    .any(|section| value.get(section).is_some())
+}
+
+fn drop_reason(error: CandidateRefusal) -> ExtractionDropReason {
+    match error {
+        CandidateRefusal::InvalidShape => ExtractionDropReason::InvalidShape,
+        CandidateRefusal::InvalidRole => ExtractionDropReason::InvalidRole,
+        CandidateRefusal::InvalidQuote => ExtractionDropReason::InvalidQuote,
+        CandidateRefusal::QuoteAbsent => ExtractionDropReason::QuoteAbsent,
+        CandidateRefusal::InvalidPrecision => ExtractionDropReason::InvalidPrecision,
+        CandidateRefusal::InvalidQuestion => ExtractionDropReason::InvalidQuestion,
+    }
+}
+
+fn cite_item(item: &mut ExtractedItem, turn: &str, offset: usize) -> Result<(), CandidateRefusal> {
+    match item {
+        ExtractedItem::EntityMention(mention) => {
+            let start = turn
+                .find(&mention.text)
+                .ok_or(CandidateRefusal::QuoteAbsent)?;
+            mention.end = offset + start + mention.text.len();
+            mention.start = offset + start;
+        }
+        ExtractedItem::RoleClaim(claim) => claim.1 = claim.1.shift(offset)?,
+        ExtractedItem::AnsweredQuestion { answer, .. } => *answer = answer.shift(offset)?,
+        ExtractedItem::Occurrence { assertion, .. } if offset != 0 => {
+            **assertion = assertion.as_ref().clone().in_batch(offset, 0)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn project_question(
+    value: &Value,
+    turn: &str,
+    extractor_id: u32,
+) -> Result<ExtractedItem, CandidateRefusal> {
+    let text = value["question"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| text.len() > 1 && text.len() <= 256 && text.ends_with('?'))
+        .ok_or(CandidateRefusal::InvalidQuestion)?;
+    let quote = value["answer"]
+        .as_str()
+        .ok_or(CandidateRefusal::InvalidQuote)?;
+    Ok(ExtractedItem::AnsweredQuestion {
+        text: text.to_owned(),
+        answer: SourceSpan::locate(turn, quote)?,
+        extractor_id,
+    })
 }
 
 fn decode_cached(blob: &[u8]) -> Result<Value, String> {

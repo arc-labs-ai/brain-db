@@ -486,11 +486,10 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             .is_empty());
 
         // A derivation that creates an entity marks the space.
-        let derive = glommio::spawn_local(
-            owner
-                .clone()
-                .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
-        );
+        let derive = glommio::spawn_local(owner.clone().commit_derivations(
+            first,
+            vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+        ));
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(2));
         derive.await.unwrap();
@@ -655,7 +654,10 @@ fn worker_reads_count_one_acquisition_each() {
         let derive = glommio::spawn_local(
             owner
                 .clone()
-                .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())])
+                .commit_derivations(
+                    first,
+                    vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+                )
                 .in_current_span(),
         );
         let message = receive_append(&drain).await;
@@ -768,7 +770,10 @@ fn entity_embed_load_settles_unnamed_batches() {
             let derive = glommio::spawn_local(
                 owner
                     .clone()
-                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())])
+                    .commit_derivations(
+                        first,
+                        vec![with_attempt(fixture.memory(1), extracted_graph(), 1)],
+                    )
                     .in_current_span(),
             );
             deliver(receive_append(&drain).await, &owner, Lsn(2));

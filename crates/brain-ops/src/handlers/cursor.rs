@@ -61,6 +61,14 @@ pub struct PageFill {
 }
 
 impl PageFill {
+    /// Admit a row only if the full encoded row fits, including on an empty page.
+    #[must_use]
+    pub fn admit_bounded(&mut self, row_bytes: usize) -> bool {
+        self.remaining_bytes
+            .is_some_and(|remaining| row_bytes <= remaining)
+            && self.admit(row_bytes)
+    }
+
     /// Admit a row if it fits. With a positive row limit, an oversized
     /// first row is admitted alone. Stop filling the page on refusal.
     #[must_use]
@@ -80,6 +88,17 @@ impl PageFill {
         self.remaining_bytes = remaining_bytes;
         true
     }
+}
+
+/// Check the opaque token's fixed shape before the owning registry verifies it.
+pub fn event_cursor<const LEN: usize>(bytes: Option<&[u8]>) -> Result<Option<&[u8; LEN]>, OpError> {
+    bytes
+        .map(|bytes| {
+            bytes
+                .try_into()
+                .map_err(|_| OpError::InvalidRequest("event cursor is invalid or stale".into()))
+        })
+        .transpose()
 }
 
 /// Encode an opaque continuation token: resume strictly after `last_id`

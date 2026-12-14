@@ -1,8 +1,7 @@
 //! Unit tests for the per-shard tantivy handle.
 
 use std::fs;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tantivy::schema::FieldType;
@@ -10,47 +9,11 @@ use tantivy::{Index, TantivyDocument};
 use tempfile::TempDir;
 
 use super::{
-    active_lexical_language, build_analyzer, memory_text_schema, schema_payload_json,
-    statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes,
-    LexicalScope, RebuildReason, SpaceAddress, SpaceLexical, WriterPermits, BACKUP_SUFFIX,
-    BRAIN_TOKENIZER_NAME, REBUILD_SUFFIX,
+    active_lexical_language, build_analyzer, lexical_test_admission, memory_text_schema,
+    schema_payload_json, statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus,
+    LexicalDirs, LexicalIndexes, LexicalScope, RebuildReason, SpaceAddress, SpaceLexical, TestDirs,
+    WriterPermits, BACKUP_SUFFIX, BRAIN_TOKENIZER_NAME, REBUILD_SUFFIX,
 };
-
-/// Resolves each space's index directories under one root.
-///
-/// The leaf names here are this resolver's own choice. The engine's directory
-/// names belong to the storage layout, which sits below this crate, and no
-/// test in this crate may spell them: `brain-storage`'s layout module owns
-/// that spelling and a test there fails if a second definition appears
-/// anywhere in the workspace.
-#[derive(Debug)]
-struct TestDirs {
-    root: PathBuf,
-}
-
-impl TestDirs {
-    fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-}
-
-impl LexicalDirs for TestDirs {
-    fn dir(
-        &self,
-        space: SpaceAddress,
-        scope: LexicalScope,
-    ) -> Result<PathBuf, crate::LexicalOpenError> {
-        let leaf = match scope {
-            LexicalScope::MemoryText => "memory-text",
-            LexicalScope::StatementText => "statement-text",
-        };
-        Ok(self
-            .root
-            .join(space.namespace().raw().to_string())
-            .join(space.space().0.to_string())
-            .join(leaf))
-    }
-}
 
 /// The space most tests open.
 fn home() -> SpaceAddress {
@@ -84,9 +47,13 @@ fn memory_text_schema_matches_spec() {
     let expected = &[
         ("memory_id", "bytes"),
         ("text", "text"),
+        ("speaker", "text"),
         ("kind", "u64"),
         ("created_at", "u64"),
         ("session", "u64"),
+        ("record_time_ns", "u64"),
+        ("event_time_ns", "u64"),
+        ("entity_id", "bytes"),
     ];
 
     let actual: Vec<(String, &'static str)> = schema
@@ -125,6 +92,13 @@ fn statements_schema_matches_spec() {
         ("confidence_bucket", "u64"),
         ("extracted_at", "u64"),
         ("session", "u64"),
+        ("document_kind", "u64"),
+        ("fact_source", "bytes"),
+        ("derived_document_id", "bytes"),
+        ("derived_source", "bytes"),
+        ("derived_text", "text"),
+        ("derived_session", "u64"),
+        ("derived_recorded_at", "u64"),
     ];
 
     let actual: Vec<(String, &'static str)> = schema
@@ -234,7 +208,8 @@ fn open_requires_rebuild_for_a_foreign_schema() {
         .dir(home(), LexicalScope::MemoryText)
         .expect("index directory");
     fs::create_dir_all(&memory_dir).expect("create directory");
-    let index = Index::create_in_dir(&memory_dir, statements_schema()).expect("create index");
+    let index = super::create_fresh(memory_admission(&memory_dir), statements_schema())
+        .expect("create index");
     let mut writer = index
         .writer_with_num_threads::<TantivyDocument>(
             1,
@@ -272,7 +247,12 @@ fn open_returns_needs_rebuild_on_corrupt_meta() {
         .dir(home(), LexicalScope::MemoryText)
         .expect("a lexical directory")
         .join("meta.json");
-    fs::write(&meta, b"not-json").expect("corrupt meta");
+    use tantivy::Directory;
+    let directory =
+        super::EncryptedDirectory::open(memory_admission(meta.parent().unwrap())).unwrap();
+    directory
+        .atomic_write(Path::new("meta.json"), b"not-json")
+        .expect("corrupt authenticated metadata");
 
     let again = SpaceLexical::open(&dirs, home()).expect("re-open");
     assert!(matches!(
@@ -327,18 +307,24 @@ fn lexical_language_mismatch_requires_rebuild() {
         .dir(home(), LexicalScope::MemoryText)
         .expect("a lexical directory")
         .join("meta.json");
-    let raw = fs::read_to_string(&meta_path).expect("read meta.json");
-    let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
+    use tantivy::Directory;
+    let directory =
+        super::EncryptedDirectory::open(memory_admission(meta_path.parent().unwrap())).unwrap();
+    let raw = directory
+        .atomic_read(Path::new("meta.json"))
+        .expect("read metadata");
+    let mut meta: serde_json::Value = serde_json::from_slice(&raw).expect("parse metadata");
     let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
         lexical_language: foreign_language.to_string(),
     })
     .expect("serialize payload");
     meta["payload"] = serde_json::Value::String(foreign_payload);
-    fs::write(
-        &meta_path,
-        serde_json::to_vec_pretty(&meta).expect("serialize meta"),
-    )
-    .expect("write meta.json");
+    directory
+        .atomic_write(
+            Path::new("meta.json"),
+            &serde_json::to_vec_pretty(&meta).expect("serialize metadata"),
+        )
+        .expect("seal metadata");
 
     let again = SpaceLexical::open(&dirs, home()).expect("re-open");
     match again.memory_status {
@@ -361,9 +347,23 @@ fn lexical_language_mismatch_requires_rebuild() {
 
 /// Build a fully-committed memory-text index at `dir` holding one doc whose
 /// `text` field contains `marker`. Records the stemming language in the commit payload.
+fn memory_admission(path: &Path) -> super::KeyedLexicalDirectory {
+    let dirs = TestDirs::at(path);
+    let owner = dirs.generation(home()).unwrap().unwrap();
+    lexical_test_admission(
+        path.to_owned(),
+        home(),
+        LexicalScope::MemoryText,
+        owner,
+        owner,
+    )
+    .unwrap()
+}
+
 fn build_completed_memory_index(dir: &Path, marker: &str) {
     fs::create_dir_all(dir).expect("mkdir index dir");
-    let index = Index::create_in_dir(dir, memory_text_schema()).expect("create index");
+    let index =
+        super::create_fresh(memory_admission(dir), memory_text_schema()).expect("create index");
     index
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
@@ -754,7 +754,7 @@ fn open_prefers_rebuild_over_backup_and_cleans_both() {
 }
 
 #[test]
-fn open_ignores_incomplete_rebuild_and_creates_fresh() {
+fn open_preserves_incomplete_rebuild_and_creates_fresh() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
     let live = dirs
@@ -766,13 +766,15 @@ fn open_ignores_incomplete_rebuild_and_creates_fresh() {
     // meta.json at creation but no brain payload. This is an in-progress
     // rebuild, not a completed one — it must NOT be promoted.
     fs::create_dir_all(&rebuild).expect("mkdir rebuild");
-    let index = Index::create_in_dir(&rebuild, memory_text_schema()).expect("create");
+    let index =
+        super::create_fresh(memory_admission(&rebuild), memory_text_schema()).expect("create");
     drop(index);
-    assert!(rebuild.join("meta.json").exists());
+    let rebuild_meta = rebuild.join("meta.json");
+    let staged_meta = fs::read(&rebuild_meta).expect("staged metadata");
     assert!(!live.exists());
 
     let startup = SpaceLexical::open(&dirs, home()).expect("open");
-    // The half-built rebuild was discarded and the space asks to be rebuilt from rows.
+    // The space asks to be rebuilt from rows and preserves the incomplete sibling.
     assert!(matches!(
         startup.memory_status,
         IndexStatus::NeedsRebuild {
@@ -781,7 +783,10 @@ fn open_ignores_incomplete_rebuild_and_creates_fresh() {
     ));
     assert_eq!(num_docs(&startup.lexical.memory_text.index), 0);
     assert!(live.exists());
-    assert!(!rebuild.exists());
+    assert_eq!(
+        fs::read(rebuild_meta).expect("staged metadata"),
+        staged_meta
+    );
 }
 
 // ---------------------------------------------------------------------------

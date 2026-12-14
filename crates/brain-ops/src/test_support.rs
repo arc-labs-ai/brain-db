@@ -10,17 +10,27 @@
 #[cfg(target_os = "linux")]
 pub use linux::run_in_glommio;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use brain_crypto::sealed::{DerivedLexicalFile, DerivedLexicalRecord, DerivedLexicalScope};
+use brain_crypto::SealedSecret;
 use brain_embed::Dispatcher;
 use brain_index::{
-    GraphRetriever, LexicalRetriever, SemanticRetriever, SharedHnsw, TantivyLexicalRetriever,
+    GraphRetriever, LexicalCipher, LexicalCipherError, LexicalFileRecord,
+    LexicalGenerationIdentity, LexicalOpenError, LexicalRecordKind, LexicalRetriever, LexicalScope,
+    SemanticRetriever, SharedHnsw, SpaceAddress, TantivyLexicalRetriever,
 };
-use brain_metadata::MetadataDb;
+use brain_metadata::{GenerationLexicalKey, GenerationReadKeys, MetadataDb};
+use brain_planner::executor::{context::NamespaceStores, ResidentSpaceRead};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::response::ResponseBody;
 
+use crate::index::text_indexer::{
+    lexical_indexes, rebuild_memory_text, RebuildSnapshot, ShardLexicalDirs, ShardLexicalKeys,
+    ShardLexicalLayout,
+};
 use crate::DispatchOutcome;
 
 /// Unwrap a non-streaming `dispatch` outcome. The vast majority of
@@ -36,61 +46,261 @@ pub fn single_body(outcome: DispatchOutcome) -> ResponseBody {
     }
 }
 
-/// Build a lexical retriever that opens each namespace's index on first use.
+/// Open a fixture's lexical indexes through its admitted generation keys.
 #[must_use]
-pub fn tantivy_for_tests(
-    dirs: crate::index::text_indexer::ShardLexicalDirs,
-) -> Arc<dyn LexicalRetriever> {
-    Arc::new(TantivyLexicalRetriever::new(
-        crate::index::text_indexer::lexical_indexes(dirs),
+pub fn tantivy_for_tests(dirs: Arc<ShardLexicalDirs>) -> Arc<dyn LexicalRetriever> {
+    Arc::new(TantivyLexicalRetriever::new(lexical_indexes(dirs)))
+}
+
+/// Build a keyed lexical factory for the generations published by a fixture.
+#[must_use]
+pub fn lexical_dirs_for_tests(
+    catalog: Arc<brain_storage::NamespaceCatalog>,
+    generations: impl IntoIterator<Item = (brain_core::NamespaceId, Arc<GenerationReadKeys>)>,
+) -> Arc<ShardLexicalDirs> {
+    let mut admitted = HashMap::new();
+    for (namespace, keys) in generations {
+        let identity = keys.identity();
+        let space = SpaceAddress::new(namespace, identity.space());
+        let physical = LexicalGenerationIdentity::new(
+            *identity.namespace().as_bytes(),
+            *identity.space().0.as_bytes(),
+            *identity.generation().as_bytes(),
+        )
+        .expect("published fixture lexical identity");
+        assert!(admitted.insert(space, (physical, keys)).is_none());
+    }
+    Arc::new(ShardLexicalDirs::new(
+        ShardLexicalLayout::new(catalog),
+        Arc::new(FixtureLexicalKeys(admitted)),
     ))
 }
 
-/// Rebuild the memory-text lexical index from redb and return a fresh
-/// retriever over it. Fixtures encode through the writer (redb + HNSW)
-/// but no background text-indexer runs in a unit test, so the lexical
-/// lane would otherwise stay empty. Production keeps it populated (the
-/// indexer worker, or `rebuild_memory_text` on cold start), so a fixture
-/// that skips this measures a shard with one retrieval lane dark. Call it
-/// after seeding and before recall so the fixture matches a fully-indexed
-/// shard.
+/// Rebuild a fixture's memory index from its admitted records and return a fresh reader.
 #[must_use]
-pub fn reindex_memory_lexical_for_tests(ctx: &crate::OpsContext) -> Arc<dyn LexicalRetriever> {
-    // One rebuild per space: an index belongs to one space and its swap
-    // touches that space's directory alone, so every space the fixture
-    // seeded memories into needs its own pass.
-    let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(
-        ctx.executor.stores.catalog().clone(),
-    );
-    for (namespace, store) in ctx.executor.stores.sweep_namespaces() {
-        for space in seeded_memory_spaces(store.as_ref(), namespace) {
-            crate::index::text_indexer::rebuild_memory_text(
-                &dirs,
-                brain_index::SpaceAddress::new(namespace, space),
-                store.as_ref(),
-            )
-            .expect("rebuild_memory_text on a tempdir must succeed");
-        }
-    }
+pub fn reindex_memory_lexical_for_tests(
+    dirs: Arc<ShardLexicalDirs>,
+    read: &ResidentSpaceRead,
+    keys: &GenerationReadKeys,
+) -> Arc<dyn LexicalRetriever> {
+    read.with_scoped_snapshot(
+        |error| panic!("fixture records snapshot: {error}"),
+        |txn, scope| {
+            let source = RebuildSnapshot::new(read.identity(), scope, txn, keys)?;
+            rebuild_memory_text(dirs.as_ref(), &source)
+        },
+    )
+    .expect("fixture memory lexical rebuild");
     tantivy_for_tests(dirs)
 }
 
-/// Every space of `namespace` that holds at least one memory row in `store`.
-fn seeded_memory_spaces(
-    store: &brain_metadata::MetadataDb,
-    namespace: brain_core::NamespaceId,
-) -> std::collections::BTreeSet<brain_core::SpaceId> {
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use redb::ReadableTable;
-    let rtxn = store.read_txn().expect("read txn");
-    let table = rtxn.open_table(MEMORIES_TABLE).expect("memories table");
-    table
-        .iter()
-        .expect("iterate memories")
-        .map(|row| row.expect("memory row").1.value())
-        .filter(|meta| meta.namespace_id == namespace.raw())
-        .map(|meta| brain_core::SpaceId::from(meta.space_id_bytes))
-        .collect()
+/// Create generation custody for a fixture that writes lexical records directly.
+pub fn lexical_generation_for_tests(
+    catalog: &brain_storage::NamespaceCatalog,
+    space: SpaceAddress,
+) -> Arc<GenerationReadKeys> {
+    use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+    use brain_metadata::GenerationRootKeys;
+    use std::num::NonZeroUsize;
+
+    let paths = catalog
+        .lookup(space.namespace())
+        .expect("fixture namespace");
+    let identity = brain_storage::SpaceIdentity::new(
+        paths.uuid(),
+        space.space(),
+        brain_core::SpaceId::new().0,
+    )
+    .expect("fixture generation");
+    let ring = Arc::new(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+    let signer = LogSigner::generate().unwrap();
+    let dir = catalog
+        .shard_root()
+        .join(format!("fixture-custody-{}", identity.generation()));
+    let mut custody =
+        GenerationKeystore::create(&dir, Arc::new(MemoryReplica::new()), signer.verifier())
+            .unwrap();
+    let mut roots = GenerationRootKeys::new(identity, &mut custody, &ring).unwrap();
+    let binding = roots.mint_root().unwrap().binding();
+    roots.admit_payload_key(binding, None).unwrap();
+    roots
+        .admit_payload_key(
+            binding,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        )
+        .unwrap();
+    Arc::new(
+        GenerationReadKeys::open(
+            identity,
+            binding,
+            ring,
+            Arc::new(custody),
+            NonZeroUsize::MIN,
+        )
+        .unwrap(),
+    )
+}
+
+/// Admit fixture lexical addresses with distinct generation keys.
+pub fn lexical_addresses_for_tests(
+    catalog: Arc<brain_storage::NamespaceCatalog>,
+    addresses: impl IntoIterator<Item = SpaceAddress>,
+) -> Arc<ShardLexicalDirs> {
+    let generations = addresses
+        .into_iter()
+        .map(|space| {
+            (
+                space.namespace(),
+                lexical_generation_for_tests(&catalog, space),
+            )
+        })
+        .collect::<Vec<_>>();
+    lexical_dirs_for_tests(catalog, generations)
+}
+
+#[derive(Debug)]
+struct FixtureLexicalKeys(
+    HashMap<SpaceAddress, (LexicalGenerationIdentity, Arc<GenerationReadKeys>)>,
+);
+
+impl ShardLexicalKeys for FixtureLexicalKeys {
+    fn generation(
+        &self,
+        space: SpaceAddress,
+    ) -> Result<Option<LexicalGenerationIdentity>, LexicalOpenError> {
+        Ok(self.0.get(&space).map(|(identity, _)| *identity))
+    }
+
+    fn cipher(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> Result<Arc<dyn LexicalCipher>, LexicalOpenError> {
+        let error = |source| LexicalOpenError::Key {
+            space,
+            scope,
+            source,
+        };
+        let (admitted, keys) = self
+            .0
+            .get(&space)
+            .ok_or_else(|| error(LexicalCipherError::Unavailable))?;
+        if *admitted != identity {
+            return Err(error(LexicalCipherError::ScopeMismatch));
+        }
+        let key = keys
+            .lexical_key()
+            .map_err(|_| error(LexicalCipherError::Unavailable))?;
+        Ok(Arc::new(FixtureLexicalCipher {
+            identity,
+            scope,
+            key,
+        }))
+    }
+}
+
+struct FixtureLexicalCipher {
+    identity: LexicalGenerationIdentity,
+    scope: LexicalScope,
+    key: GenerationLexicalKey,
+}
+
+impl FixtureLexicalCipher {
+    fn binding<'a>(
+        &self,
+        record: &'a LexicalFileRecord<'_>,
+    ) -> Result<(DerivedLexicalFile<'a>, DerivedLexicalRecord), LexicalCipherError> {
+        let binding = record.binding();
+        binding.check_scope(self.identity, self.scope)?;
+        let scope = match self.scope {
+            LexicalScope::MemoryText => DerivedLexicalScope::MemoryText,
+            LexicalScope::StatementText => DerivedLexicalScope::StatementText,
+        };
+        let file = DerivedLexicalFile::new(
+            binding.format_version(),
+            scope,
+            binding.filename_bytes(),
+            binding.file_id(),
+        );
+        let record = match record.kind() {
+            LexicalRecordKind::Header => DerivedLexicalRecord::Header,
+            LexicalRecordKind::Chunk {
+                index,
+                plaintext_len,
+            } => DerivedLexicalRecord::Chunk {
+                index,
+                plaintext_len,
+            },
+            LexicalRecordKind::Eof {
+                total_plaintext_len,
+                chunk_count,
+            } => DerivedLexicalRecord::Eof {
+                total_plaintext_len,
+                chunk_count,
+            },
+        };
+        Ok((file, record))
+    }
+}
+
+impl LexicalCipher for FixtureLexicalCipher {
+    fn identity(&self) -> LexicalGenerationIdentity {
+        self.identity
+    }
+
+    fn scope(&self) -> LexicalScope {
+        self.scope
+    }
+
+    fn new_file_id(&self) -> Result<[u8; 16], LexicalCipherError> {
+        self.key
+            .new_file_id()
+            .map_err(|_| LexicalCipherError::SealFailed)
+    }
+
+    fn seal(
+        &self,
+        record: &LexicalFileRecord<'_>,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, LexicalCipherError> {
+        let (file, record) = self.binding(record)?;
+        let sealed = self
+            .key
+            .seal_lexical(file, record, plaintext)
+            .map_err(|_| LexicalCipherError::SealFailed)?;
+        let mut bytes = Vec::with_capacity(16 + sealed.ciphertext.len());
+        bytes.extend_from_slice(&sealed.kek_id.to_be_bytes());
+        bytes.extend_from_slice(&sealed.nonce);
+        bytes.extend_from_slice(&sealed.ciphertext);
+        Ok(bytes)
+    }
+
+    fn open(
+        &self,
+        record: &LexicalFileRecord<'_>,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, LexicalCipherError> {
+        let (file, record) = self.binding(record)?;
+        if sealed.len() < self.sealed_overhead() {
+            return Err(LexicalCipherError::MalformedEnvelope);
+        }
+        let malformed = |_| LexicalCipherError::MalformedEnvelope;
+        let (kek_id, rest) = sealed.split_at(4);
+        let (nonce, ciphertext) = rest.split_at(12);
+        self.key
+            .open_lexical(
+                file,
+                record,
+                &SealedSecret {
+                    kek_id: u32::from_be_bytes(kek_id.try_into().map_err(malformed)?),
+                    nonce: nonce.try_into().map_err(malformed)?,
+                    ciphertext: ciphertext.to_vec(),
+                },
+            )
+            .map(|mut plaintext| std::mem::take(&mut *plaintext))
+            .map_err(|_| LexicalCipherError::AuthenticationFailed)
+    }
 }
 
 /// Build a real `SemanticRetriever` over the in-memory HNSW. The
@@ -138,16 +348,14 @@ pub fn graph_for_tests(
 pub fn retrievers_for_tests(
     embedder: Arc<dyn Dispatcher>,
     memory_index: SharedHnsw,
-    stores: brain_planner::executor::context::NamespaceStores,
+    stores: NamespaceStores,
 ) -> (
     Arc<dyn LexicalRetriever>,
     Arc<dyn SemanticRetriever>,
     Arc<dyn GraphRetriever>,
 ) {
     (
-        tantivy_for_tests(crate::index::text_indexer::ShardLexicalDirs::from_catalog(
-            stores.catalog().clone(),
-        )),
+        tantivy_for_tests(lexical_dirs_for_tests(stores.catalog().clone(), [])),
         semantic_for_tests(embedder, memory_index, stores.clone()),
         graph_for_tests(stores),
     )

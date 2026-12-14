@@ -1096,7 +1096,16 @@ impl ReplayGeneration {
         let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        commit_space_claim(txn, &claim, lsn).map_err(|error| self.claim_refusal(lsn, error))?;
+        let keys = match &self.entity_keys {
+            Some(keys) => keys,
+            None => self.entity_keys.insert(
+                self.custody
+                    .read_keys(self.pin.identity(), self.binding, self.read_keys)
+                    .map_err(unavailable)?,
+            ),
+        };
+        commit_space_claim(txn, &claim, lsn, keys)
+            .map_err(|error| self.claim_refusal(lsn, error))?;
         Ok(())
     }
 
@@ -2980,6 +2989,7 @@ mod tests {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            event_operator: None,
         }
     }
 
@@ -3010,6 +3020,7 @@ mod tests {
                 let inspect = handle
                     .dispatch_op(
                         RequestBody::MemoryInspect(MemoryInspectRequest {
+                            trace: false,
                             memory_id,
                             act_as: None,
                         }),
@@ -3290,6 +3301,7 @@ mod tests {
                 let inspect = handle
                     .dispatch_op(
                         RequestBody::MemoryInspect(MemoryInspectRequest {
+                            trace: false,
                             memory_id,
                             act_as: None,
                         }),
@@ -3738,6 +3750,7 @@ mod tests {
         let (handle, joiner) =
             spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
         let target = RequestBody::MemoryInspect(MemoryInspectRequest {
+            trace: false,
             memory_id: fixture.memory().raw(),
             act_as: None,
         });
@@ -3948,7 +3961,22 @@ mod tests {
 
     fn commit_claim(db: &MetadataDb, fixture: &Fixture, payload: &SpaceClaimPayload, lsn: Lsn) {
         let claim = SpaceClaim::from_wal(payload.identity(), fixture.namespace, payload).unwrap();
-        commit_space_claim(db.statement_write_txn().unwrap(), &claim, lsn).unwrap();
+        let cache = CustodyCache::new(Some(fixture.custody.clone()));
+        let custody = cache.existing(fixture.namespace, &fixture.paths).unwrap();
+        let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+        let placement = SpacePlacements::new(control.db(), fixture.paths.uuid(), LIMIT)
+            .unwrap()
+            .lookup(payload.identity().space())
+            .unwrap()
+            .unwrap();
+        let PlacementState::Active(evidence) = placement.state() else {
+            panic!("fixture claim needs an active generation");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let keys = custody
+            .read_keys(payload.identity(), binding, NonZeroUsize::MIN)
+            .unwrap();
+        commit_space_claim(db.statement_write_txn().unwrap(), &claim, lsn, &keys).unwrap();
     }
 
     fn committed_claim_state(

@@ -17,7 +17,7 @@ use brain_metadata::{
 };
 use brain_ops::index::text_indexer::{
     lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalUpdates,
-    ShardLexicalDirs, StatementTextDispatcher,
+    StatementTextDispatcher,
 };
 use brain_protocol::RetrieverNameWire;
 use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPortError};
@@ -55,7 +55,22 @@ async fn commit(
     member: (MemoryId, DerivationSettlement),
     lsn: u64,
 ) -> DerivationMemberOutcome {
-    let commit = glommio::spawn_local(owner.clone().commit_derivations(target, vec![member]));
+    let commit = glommio::spawn_local(owner.clone().commit_derivations(
+        target,
+        vec![with_attempt(member.0, member.1, {
+            let key = SlotKey::new(target.namespace(), target.space()).unwrap();
+            let (_, read) = owner
+                .registry
+                .acquire_read(key, owner.wait_until(None), None)
+                .await
+                .unwrap();
+            read.records()
+                .memory_get(member.0)
+                .unwrap()
+                .unwrap()
+                .encoded_at_lsn
+        })],
+    ));
     let message = drain.recv_async().await.unwrap();
     deliver(message, owner, Lsn(lsn));
     let mut outcomes = commit.await.unwrap();
@@ -126,9 +141,12 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let space = fixture.first.space();
-        let indexes = lexical_indexes(ShardLexicalDirs::from_catalog(
-            fixture.stores.catalog().clone(),
+        let generation_lexical = Arc::new(crate::shard::tantivy_recovery::GenerationLexical::new(
+            fixture.stores.clone(),
+            Arc::new(CustodyCache::new(Some(fixture.keys.clone()))),
+            brain_core::bounds::SlotStoreBounds::for_machine(brain_core::bounds::active()),
         ));
+        let indexes = lexical_indexes(generation_lexical.dirs());
         let (dispatcher, documents) = StatementTextDispatcher::channel(16);
         let (shutdown, stopping) = flume::bounded(1);
         let (_control, controls) = flume::bounded(1);
@@ -268,9 +286,11 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         let historical = Box::pin(owner.clone().recall(
             caller.clone(),
             request.clone(),
+            brain_protocol::envelope::ServerRequestId(1),
             &ctx,
             Instant::now() + Duration::from_secs(3),
             &brain_telemetry::StageClock::start(),
+            None,
         ))
         .await
         .unwrap();
@@ -289,9 +309,11 @@ fn a_retraction_preserves_the_statement_document_for_historical_recall() {
         let current = Box::pin(owner.clone().recall(
             caller,
             request,
+            brain_protocol::envelope::ServerRequestId(1),
             &ctx,
             Instant::now() + Duration::from_secs(3),
             &brain_telemetry::StageClock::start(),
+            None,
         ))
         .await
         .unwrap();

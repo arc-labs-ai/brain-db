@@ -261,6 +261,7 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     send_frame(
         client,

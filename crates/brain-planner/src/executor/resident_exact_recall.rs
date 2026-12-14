@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
-use brain_index::{LexicalRetriever, RankedItem, RankedItemId};
+use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
@@ -12,8 +12,8 @@ use brain_metadata::space_usage::{
 use brain_metadata::statement::resolve::currency_byte;
 use brain_metadata::statement::withdrawn_by_operation;
 use brain_metadata::tables::edge::{
-    derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin,
-    visit_memory_incident_edges_bounded, EdgeData, MemoryEdgePage,
+    derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin, EdgeData,
+    MemoryEdgePage,
 };
 use brain_metadata::tables::statement::{
     subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
@@ -26,41 +26,74 @@ use brain_protocol::envelope::response::{
     RecallTraceDiagnostics, RecallTraceScore, RecallTraceScorerPromotion,
     RecallTraceStatementSource,
 };
-use brain_protocol::{ExchangeMember, MatchedStatement, MAX_EXCHANGE_TEXT_BYTES};
+use brain_protocol::ops::memory::{
+    EdgeDirectionWire, RecallTraceLane, RecallTraceLaneBudget, RecallTraceOverlay,
+    RecallTraceRanks, RecallTraceSlot, RecallTraceSlotEntity, RecallTraceSlotResolution,
+    RecallTraceStop, RecallTraceWork, TraceReadBackend, TraceTimeBounds, WantWire,
+};
+use brain_protocol::{ExchangeMember, MatchedStatement, ServerRequestId, MAX_EXCHANGE_TEXT_BYTES};
 
 use crate::config::StatementCandidateLimit;
-use crate::executor::{ExecutionContext, QueryDeadline, QueryExecutionError};
+use crate::executor::{
+    ExecutionContext, QueryDeadline, QueryExecutionError, RecallTraceSink, RecallTraceStage,
+    TraceLimits, TraceRow,
+};
+use crate::plan::recall::{
+    AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
+    SlotResolution, StatementKindBudgets, TraversalDirection,
+};
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
-    PhysicalPlan, QueryBudget, QueryBudgetError, RowPredicateSummary, UnaryOperator,
+    PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope, RowPredicateSummary,
+    UnaryOperator,
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
-    RETURNED_EDGES, SCAN_ROWS, STALE_EVIDENCE_CLAIMS, STATEMENT_CANDIDATES, TEXT_BYTES,
-    TXN_OVERLAY_ENTRIES,
+    MAX_RECALL_RESULTS, RETURNED_EDGES, SCAN_ROWS, STALE_EVIDENCE_CLAIMS, STATEMENT_CANDIDATES,
+    TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
-use crate::retrieval::fusion::{fuse_rrf, sort_by_fused_score, FusedItem, RetrieverContribution};
-use crate::retrieval::router::{PerRetrieverWeights, Retriever};
+use crate::retrieval::fusion::{
+    fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
+};
+use crate::retrieval::router::Retriever;
 
-use super::postings::{Bm25Scorer, LexicalCounters, LexicalTraversal, PredicateWork};
+use super::postings::{
+    Bm25Scorer, LexicalCounters, LexicalCoverageRefusal, LexicalTraversal, PredicateWork,
+    LOOKUP_STEPS,
+};
 use super::*;
 
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
+#[path = "resident_exact_recall_coverage.rs"]
+mod coverage;
 #[path = "resident_exact_recall_diversity.rs"]
 mod diversity;
+#[path = "resident_exact_recall_gate.rs"]
+mod gate;
+#[path = "resident_exact_recall_lexical.rs"]
+mod lexical;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
+#[path = "resident_exact_recall_reverse.rs"]
+mod reverse;
 #[path = "resident_exact_recall_statements.rs"]
 pub mod statements;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
+use coverage::{CoveragePool, CoverageRead, CoverageSelection};
 use diversity::Diversity;
+use lexical::{
+    merge_memory_lexical, MemoryLexicalFallback, MemoryLexicalProvenance, MemoryLexicalSearch,
+    MemoryLexicalWork,
+};
+use occurrences::OccurrenceRead;
+use reverse::{reverse_candidates, ReverseSource};
 use statements::{
     statement_matches, AdmittedStatementLane, ClaimEvidenceRanking, StatementEvidencePair,
-    StatementExhaustion, StatementLane, StatementLanes, StatementProjection,
+    StatementExhaustion, StatementLane, StatementLanes, StatementMatchRead, StatementProjection,
 };
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
@@ -106,10 +139,17 @@ pub struct ExactRecallInputs<'a> {
     read_at_unix_nanos: u64,
     occurrence_as_of: Option<u64>,
     occurrence_names: Option<&'a dyn brain_metadata::NameTagKey>,
+    inventory_keys: Option<&'a dyn EntityKeys>,
+    admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
+    memory_retriever: Option<&'a dyn LexicalRetriever>,
+    memory_kind: Option<MemoryKind>,
+    sessions: &'a [u64],
+    graph_enabled: bool,
+    trace_identity: Option<(&'a str, ServerRequestId)>,
+    trace_overlay: Option<RecallTraceOverlay>,
     salience_floor: f32,
     retrieval_end: Option<&'a mut Option<Instant>>,
     include_text: bool,
-    diversity_threshold: f32,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -171,10 +211,17 @@ impl<'a> ExactRecallInputs<'a> {
             read_at_unix_nanos: 0,
             occurrence_as_of: None,
             occurrence_names: None,
+            inventory_keys: None,
+            admits_mention: &|_, _| true,
+            memory_retriever: None,
+            memory_kind: None,
+            sessions: &[],
+            graph_enabled: false,
+            trace_identity: None,
+            trace_overlay: None,
             salience_floor: 0.0,
             retrieval_end: None,
             include_text: true,
-            diversity_threshold: 0.0,
         }
     }
 
@@ -184,10 +231,31 @@ impl<'a> ExactRecallInputs<'a> {
         self
     }
 
-    /// Cosine threshold for near-duplicate detection. Zero disables diversity.
-    #[must_use]
-    pub fn with_diversity_threshold(mut self, threshold: f32) -> Self {
-        self.diversity_threshold = threshold;
+    pub fn with_passage_search(
+        mut self,
+        inventory_keys: Option<&'a dyn EntityKeys>,
+        admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
+        memory_retriever: Option<&'a dyn LexicalRetriever>,
+        sessions: &'a [u64],
+        kind: Option<MemoryKind>,
+        graph_enabled: bool,
+    ) -> Self {
+        self.inventory_keys = inventory_keys;
+        self.admits_mention = admits_mention;
+        self.memory_retriever = memory_retriever;
+        self.memory_kind = kind;
+        self.sessions = sessions;
+        self.graph_enabled = graph_enabled;
+        self
+    }
+
+    pub fn with_trace_identity(mut self, build: &'a str, request: ServerRequestId) -> Self {
+        self.trace_identity = Some((build, request));
+        self
+    }
+
+    pub fn with_trace_overlay(mut self, overlay: RecallTraceOverlay) -> Self {
+        self.trace_overlay = Some(overlay);
         self
     }
 
@@ -616,7 +684,6 @@ impl RecallTxnOverlay {
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         out: &mut Vec<RankedItem>,
         mut work: Option<&mut LaneWork>,
-        diversity: &mut Diversity,
     ) -> RecallResult<()> {
         let (model, query_vector) = lane.vector;
         let threshold = lane.threshold;
@@ -637,7 +704,6 @@ impl RecallTxnOverlay {
             if !accepted {
                 continue;
             }
-            diversity.note(row, vector)?;
             let score = crate::vsa::cosine(query_vector, vector);
             let retained = score.is_finite() && score > 0.0 && score >= threshold;
             if let Some(work) = work.as_deref_mut() {
@@ -695,26 +761,6 @@ pub struct ResidentMemoryHit {
 }
 
 impl ResidentMemoryHit {
-    fn new(
-        row: MemoryMetadata,
-        text: String,
-        ranking: FusedItem,
-        edges: Option<MemoryEdgePage>,
-        weight: RecallWeight,
-    ) -> Self {
-        Self {
-            speaker: None,
-            row,
-            text,
-            ranking,
-            matched_statements: Vec::new(),
-            exchange: Vec::new(),
-            statement_supported: false,
-            edges,
-            weight,
-        }
-    }
-
     /// What the recall read about this hit beyond its fused rank.
     pub fn weight(&self) -> RecallWeight {
         self.weight
@@ -793,14 +839,6 @@ impl RecallWeight {
         let stale = if self.stale { 0.5 } else { 1.0 };
         salience * f64::from(self.prior()) * stale
     }
-}
-
-/// The hits a recall hydrates, in order, with the weight each was ranked by.
-struct WeighedRanks {
-    statements: HashMap<MemoryId, Vec<StatementId>>,
-    statement_trace: StatementTracePairs,
-    items: Vec<FusedItem>,
-    weights: HashMap<MemoryId, RecallWeight>,
 }
 
 #[derive(Default)]
@@ -1186,6 +1224,7 @@ pub struct ExactRecallMetrics {
     elapsed: Duration,
     observations: [Option<(Estimate, Option<OperatorMetrics>)>; ObservedOperator::ALL.len()],
     lexical: Option<RecallLaneMetrics>,
+    lexical_source: Option<&'static str>,
     statements: Vec<(&'static str, RecallLaneMetrics)>,
     statement_sources: Vec<RecallTraceStatementSource>,
     semantic: Option<RecallLaneMetrics>,
@@ -1282,6 +1321,9 @@ impl ExactRecallMetrics {
 
     pub fn elapsed(&self) -> Duration {
         self.elapsed
+    }
+    pub fn lexical_source(&self) -> Option<&'static str> {
+        self.lexical_source
     }
     pub fn lexical(&self) -> Option<&RecallLaneMetrics> {
         self.lexical.as_ref()
@@ -1454,6 +1496,7 @@ struct SemanticLane<'a> {
 
 struct RecallPipeline<'a, 'inputs> {
     statements: Vec<AdmittedStatementLane<'a, 'inputs>>,
+    work: Option<&'a RankedRecallWork>,
     lexical: Option<OperatorBudget>,
     semantic: Option<SemanticLane<'inputs>>,
     fusion: OperatorBudget,
@@ -1518,6 +1561,7 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
         plan: &PhysicalPlan,
         inputs: &'a ExactRecallInputs<'inputs>,
         envelope: QueryBudget,
+        work: Option<&'a RankedRecallWork>,
     ) -> RecallResult<Self> {
         let invalid = QueryExecutionError::InvalidRecallPlan;
         let PhysicalPlan::Unary(hydrate) = plan else {
@@ -1614,16 +1658,15 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                 }
                 AccessStrategy::StatementPostings if statements.is_none() => {
                     envelope.admit(&[budget])?;
-                    enforce_ceiling(
-                        budget.candidates(),
-                        (limit.get() as u64).min(STATEMENT_CANDIDATES),
-                    )?;
+                    enforce_ceiling(budget.candidates(), STATEMENT_CANDIDATES)?;
                     enforce_ceiling(budget.candidates(), budget.rows())?;
-                    statements = Some(
-                        inputs
-                            .statements
-                            .admit(budget.candidates().min(inputs.statement_candidates.get()))?,
+                    let candidates = budget.candidates().min(inputs.statement_candidates.get());
+                    let kinds = work.map_or_else(
+                        || StatementKindBudgets::new(candidates),
+                        RankedRecallWork::statements,
                     );
+                    enforce_ceiling(kinds.total().candidates(), candidates)?;
+                    statements = Some(inputs.statements.admit(kinds)?);
                 }
                 AccessStrategy::Graph if graph_budget.is_none() => {
                     envelope.admit(&[budget])?;
@@ -1659,6 +1702,7 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
         Ok(Self {
             lexical,
             statements,
+            work,
             semantic,
             fusion,
             rrf_k,
@@ -1800,92 +1844,90 @@ fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
     Ok(())
 }
 
-#[derive(Default)]
-struct RecallGraphWalk {
-    peers: HashMap<MemoryId, f64>,
-    entries: usize,
-    truncated: u64,
+fn exact_recall_budget() -> QueryBudget {
+    QueryBudget::new(OperatorBudget::new(
+        CANDIDATES,
+        CANDIDATES,
+        TEXT_BYTES,
+        RETURNED_EDGES,
+    ))
+}
+
+impl ResidentSpaceRead {
+    /// Lower and execute on the same records snapshot and authorized overlay.
+    pub fn plan_and_execute_recall<K, E>(
+        &self,
+        deadline: QueryDeadline,
+        mut inputs: ExactRecallInputs<'_>,
+        accepts: impl Fn(&MemoryMetadata) -> bool,
+        mut keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        capture_trace: bool,
+        (plan, map_error): (
+            impl FnOnce(SpaceStats, Option<&ResidentRecallRead<'_>>) -> Result<PlannedRecall, E>,
+            impl Fn(QueryExecutionError) -> E,
+        ),
+    ) -> Result<ExactRecallOutput, E>
+    where
+        K: SubjectDataKeys,
+    {
+        let resident = &self.resident;
+        let scope = QueryScope::from_authorized(self.identity());
+        let context =
+            ExecutionContext::new(scope, resident, deadline.clone(), exact_recall_budget())
+                .map_err(&map_error)?;
+        let retrieval_end = inputs.retrieval_end.take();
+        context
+            .with_snapshot(|snapshot| {
+                let stats = snapshot.stats_with(|txn| {
+                    super::postings::cue_document_frequency(
+                        txn,
+                        inputs.cue,
+                        &mut keys,
+                        resident.records.namespace.raw(),
+                        self.identity().space(),
+                    )
+                })?;
+                let admitted =
+                    resident.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
+                let planned = match plan(stats, admitted.as_ref()) {
+                    Ok(planned) => planned,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let output = resident.execute_recall(
+                    (&context, &deadline),
+                    (planned.plan(), planned.ranked_work()),
+                    (&inputs, admitted.as_ref(), retrieval_end),
+                    &accepts,
+                    keys,
+                    capture_trace,
+                )?;
+                Ok(Ok(output))
+            })
+            .map_err(map_error)?
+    }
 }
 
 impl ResidentSpaceUse {
-    fn expand_graph(
+    fn admitted_recall_read<'a>(
         &self,
-        read: RecallRead<'_>,
-        seeds: &[FusedItem],
-        accepts: &impl Fn(&MemoryMetadata) -> bool,
-        limits: GraphWalkLimits,
-        overlay: Option<&RecallTxnOverlay>,
-    ) -> RecallResult<RecallGraphWalk> {
-        let RecallRead {
-            context,
-            snapshot,
-            table,
-        } = read;
-        let mut walk = RecallGraphWalk::default();
-        for item in seeds {
-            context.check()?;
-            let seed = memory_id_for_hydration(item.id)?;
-            let allowance = limits.fanout.min(limits.edge_entries - walk.entries);
-            let pending = overlay.map_or(&[][..], |overlay| overlay.edges_at(seed));
-            let mut committed_seen = HashSet::new();
-            let mut visit = |from, kind, to| -> RecallResult<()> {
-                if overlay.is_some_and(|overlay| overlay.unlink_matches(from, kind, to)) {
-                    return Ok(());
-                }
-                let peer = if from == seed { to } else { from };
-                if peer == seed || overlay.is_some_and(|overlay| overlay.is_tombstoned(peer)) {
-                    return Ok(());
-                }
-                let live =
-                    |row: &MemoryMetadata| row.is_active() && !row.is_tombstoned() && accepts(row);
-                let visible = match overlay.and_then(|overlay| overlay.pending(peer)) {
-                    Some((row, _)) => live(row),
-                    None => live(&self.read_edge_peer(table, peer)?),
-                };
-                if visible {
-                    // The strongest supporting seed contributes at most half its unweighted score.
-                    let contribution = item.fused_score * 0.5;
-                    walk.peers
-                        .entry(peer)
-                        .and_modify(|score| *score = score.max(contribution))
-                        .or_insert(contribution);
-                }
-                Ok(())
-            };
-            let (mut visited, mut truncated) = visit_memory_incident_edges_bounded(
-                snapshot.txn,
-                seed,
-                |error| QueryExecutionError::from(ResidentSpaceRecordsError::from(error)),
-                || context.check().map_err(QueryExecutionError::from),
-                allowance,
-                |incoming, kind, peer, _| {
-                    let (from, to) = if incoming { (peer, seed) } else { (seed, peer) };
-                    if !pending.is_empty() {
-                        committed_seen.insert((from, kind, to));
-                    }
-                    visit(from, kind, to)
-                },
-            )?;
-            if !truncated {
-                for edge in pending {
-                    if visited == allowance {
-                        truncated = true;
-                        break;
-                    }
-                    visited += 1;
-                    context.check()?;
-                    if !committed_seen.contains(&(edge.from, edge.kind, edge.to))
-                        && !(edge.kind.is_symmetric()
-                            && committed_seen.contains(&(edge.to, edge.kind, edge.from)))
-                    {
-                        visit(edge.from, edge.kind, edge.to)?;
-                    }
-                }
-            }
-            walk.entries += visited;
-            walk.truncated += u64::from(truncated);
-        }
-        Ok(walk)
+        snapshot: &'a RecordsPhaseSnapshot<'a>,
+        inputs: &'a ExactRecallInputs<'_>,
+        accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
+        deadline: &'a QueryDeadline,
+    ) -> RecallResult<Option<ResidentRecallRead<'a>>> {
+        let Some(keys) = inputs.inventory_keys else {
+            return Ok(None);
+        };
+        let policy = RecallReadPolicy::new(
+            keys,
+            inputs.admits_mention,
+            accepts,
+            deadline,
+            inputs.read_at_unix_nanos,
+        )
+        .with_overlay(inputs.overlay.as_ref())
+        .with_graph(inputs.graph_enabled);
+        Ok(Some(self.recall_read(snapshot, policy)?))
     }
 
     pub fn execute_exact_recall<K: SubjectDataKeys>(
@@ -1894,17 +1936,39 @@ impl ResidentSpaceUse {
         deadline: QueryDeadline,
         mut inputs: ExactRecallInputs<'_>,
         accepts: impl Fn(&MemoryMetadata) -> bool,
+        keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        capture_trace: bool,
+    ) -> RecallResult<ExactRecallOutput> {
+        let context =
+            ExecutionContext::new(plan.scope(), self, deadline.clone(), exact_recall_budget())?;
+        let retrieval_end = inputs.retrieval_end.take();
+        self.execute_recall(
+            (&context, &deadline),
+            (plan, None),
+            (&inputs, None, retrieval_end),
+            &accepts,
+            keys,
+            capture_trace,
+        )
+    }
+
+    fn execute_recall<K: SubjectDataKeys>(
+        &self,
+        (context, deadline): (&ExecutionContext<'_>, &QueryDeadline),
+        (plan, work): (&ExactRecallPlan, Option<&RankedRecallWork>),
+        (inputs, admitted, mut retrieval_end): (
+            &ExactRecallInputs<'_>,
+            Option<&ResidentRecallRead<'_>>,
+            Option<&mut Option<Instant>>,
+        ),
+        accepts: &impl Fn(&MemoryMetadata) -> bool,
         mut keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         capture_trace: bool,
-    ) -> Result<ExactRecallOutput, QueryExecutionError> {
-        let budget = QueryBudget::new(OperatorBudget::new(
-            CANDIDATES,
-            CANDIDATES,
-            TEXT_BYTES,
-            RETURNED_EDGES,
-        ));
+    ) -> RecallResult<ExactRecallOutput> {
+        if plan.scope() != context.scope() {
+            return Err(QueryExecutionError::ScopeMismatch);
+        }
         let occurrence_deadline = deadline.expires_at();
-        let context = ExecutionContext::new(plan.scope(), self, deadline, budget)?;
         context.check()?;
         if !(0.0..=1.0).contains(&inputs.threshold) || !(0.0..=1.0).contains(&inputs.salience_floor)
         {
@@ -1917,13 +1981,29 @@ impl ResidentSpaceUse {
             .transpose()?;
         let started = capture_trace.then(Instant::now);
         let mut metrics = capture_trace.then(ExactRecallMetrics::default);
+        let (build, request) = inputs.trace_identity.unwrap_or(("", ServerRequestId(0)));
+        let new_trace = || {
+            RecallTraceSink::for_execution(
+                capture_trace,
+                build,
+                request,
+                context,
+                inputs.trace_overlay,
+                TraceLimits::default(),
+            )
+        };
+        let mut trace = new_trace()?;
         let mut hits = Vec::new();
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
-        let mut retrieval_end = inputs.retrieval_end.take();
         if let Some(plan) = plan.pipeline() {
-            let pipeline = RecallPipeline::validate(plan, &inputs, context.budget())?;
+            let pipeline = RecallPipeline::validate(plan, inputs, context.budget(), work)?;
+            let unbound = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
+            let slots = pipeline.work.map_or(&unbound, RankedRecallWork::slots);
+            if let Some(trace) = trace.as_mut() {
+                record_slots(trace, slots);
+            }
             if let Some(metrics) = &mut metrics {
                 metrics.register(plan);
             }
@@ -1949,6 +2029,7 @@ impl ResidentSpaceUse {
                 || speakers.as_ref().is_some_and(|cue| !cue.is_empty())
                 || !pipeline.statements.is_empty()
                 || pipeline.graph_budget.is_some()
+                || slots.has_structured_match()
             {
                 hits = context.with_snapshot(|snapshot| {
                     let txn = snapshot.txn;
@@ -1956,40 +2037,129 @@ impl ResidentSpaceUse {
                         .open_table(MEMORIES_TABLE)
                         .map_err(ResidentSpaceRecordsError::from)?;
                     if let Some(overlay) = inputs.overlay.as_ref() {
-                        overlay.refuse_committed_ids(&context, self, &table)?;
+                        overlay.refuse_committed_ids(context, self, &table)?;
                     }
-                    if let Some(lane) = &pipeline.semantic {
-                        let rows = table.len().map_err(ResidentSpaceRecordsError::from)?;
-                        if rows > lane.row_cap {
-                            return Err(ResidentSpaceRecordsError::SearchBudget {
-                                resource: "row",
-                                limit: lane.row_cap,
-                            }
-                            .into());
-                        }
-                    }
-
+                    let read = RecallRead {
+                        context,
+                        snapshot,
+                        table: &table,
+                    };
+                    let visible = |row: &MemoryMetadata| {
+                        admitted.map_or_else(|| accepts(row), |read| read.admits_source(row))
+                    };
                     let mut lane_ordering = Duration::ZERO;
                     let mut overlay_elapsed = Duration::ZERO;
                     let mut lexical = Vec::new();
                     if let Some(budget) = pipeline.lexical {
                         let lexical_start = tokenize_elapsed.map(|_| Instant::now());
                         let mut counters = metrics.is_some().then(LexicalCounters::default);
-                        let traversal = LexicalTraversal::new(budget.candidates() as usize, || {
-                            Ok::<_, QueryExecutionError>(context.check()?)
-                        })
-                        .with_speakers(speakers.as_ref());
-                        let traversal = match counters.as_mut() {
-                            Some(counters) => traversal.with_counters(counters),
-                            None => traversal,
+                        let retriever = inputs.memory_retriever;
+                        let previous = retriever.and_then(|retriever| {
+                            let owner = read.context.scope().identity();
+                            let identity = LexicalGenerationIdentity::new(
+                                *owner.namespace().as_bytes(),
+                                *owner.space().0.as_bytes(),
+                                *owner.generation().as_bytes(),
+                            )
+                            .ok()?;
+                            retriever.previous_memory_frontier(identity)
+                        });
+                        let search = MemoryLexicalSearch::new(retriever, inputs.sessions)
+                            .with_kind(inputs.memory_kind);
+                        let search = match previous {
+                            Some(frontier) => search.with_previous(frontier),
+                            None => search,
                         };
-                        let traversal = match inputs.overlay.as_ref() {
-                            Some(overlay) => traversal.with_overlay(overlay),
-                            None => traversal,
+                        let mut merge =
+                            |search: MemoryLexicalSearch<'_>,
+                             counters: Option<&mut LexicalCounters>,
+                             trace: Option<&mut RecallTraceSink>| {
+                                let work = MemoryLexicalWork::new(
+                                    inputs.cue,
+                                    &terms,
+                                    budget.candidates() as usize,
+                                    &visible,
+                                    &mut keys,
+                                )
+                                .with_speakers(speakers.as_ref())
+                                .with_overlay(inputs.overlay.as_ref())
+                                .with_counters(counters);
+                                merge_memory_lexical((self, read), search, slots, work, trace)
+                            };
+                        let (ranking, provenance) =
+                            merge(search, counters.as_mut(), trace.as_mut())?.into_parts();
+                        context.check()?;
+                        let (ranking, provenance) = match (retriever, provenance) {
+                            (
+                                Some(retriever),
+                                MemoryLexicalProvenance::Partitioned { frontier, .. },
+                            ) if !retriever.admit_memory_frontier(
+                                brain_index::SpaceAddress::new(
+                                    self.records.namespace,
+                                    self.identity().space(),
+                                ),
+                                frontier,
+                            ) =>
+                            {
+                                drop(ranking);
+                                // Backend and clause rows describe the ranking admitted to fusion.
+                                trace = new_trace()?;
+                                if let Some(trace) = trace.as_mut() {
+                                    record_slots(trace, slots);
+                                }
+                                let native = MemoryLexicalSearch::new(None, inputs.sessions)
+                                    .with_kind(inputs.memory_kind);
+                                let (ranking, _) =
+                                    merge(native, counters.as_mut(), trace.as_mut())?.into_parts();
+                                if let (Some(trace), Some(counters)) =
+                                    (trace.as_mut(), counters.as_ref())
+                                {
+                                    trace.record(TraceRow::Lane(RecallTraceLaneBudget {
+                                        lexical_fallback: None,
+                                        lane: RecallTraceLane::MemoryLexical,
+                                        statement_bucket: None,
+                                        backend: Some(TraceReadBackend::NativePostings),
+                                        work: RecallTraceWork::PostingVisits,
+                                        ceiling: 2 * LOOKUP_STEPS,
+                                        consumed: counters.posting_entries(),
+                                        first_stop: None,
+                                    }));
+                                }
+                                (
+                                    ranking,
+                                    MemoryLexicalProvenance::Native(
+                                        MemoryLexicalFallback::Frontier(
+                                            LexicalCoverageRefusal::Regressed,
+                                        ),
+                                    ),
+                                )
+                            }
+                            (_, provenance) => (ranking, provenance),
                         };
-                        lexical = self.lexical_candidates_checked(
-                            txn, &table, &terms, &accepts, &mut keys, traversal,
-                        )?;
+                        if let Some(trace) = trace.as_mut() {
+                            if let MemoryLexicalProvenance::Native(reason) = &provenance {
+                                trace.record(TraceRow::Lane(RecallTraceLaneBudget {
+                                    lane: RecallTraceLane::MemoryLexical,
+                                    statement_bucket: None,
+                                    backend: Some(TraceReadBackend::NativePostings),
+                                    lexical_fallback: Some((*reason).into()),
+                                    work: RecallTraceWork::Candidates,
+                                    ceiling: budget.candidates(),
+                                    consumed: ranking.len() as u64,
+                                    first_stop: None,
+                                }));
+                            }
+                            record_raw_ranks(
+                                trace,
+                                RecallTraceLane::MemoryLexical,
+                                &ranking,
+                                Some(&provenance),
+                            );
+                        }
+                        lexical = ranking;
+                        if let Some(metrics) = &mut metrics {
+                            metrics.lexical_source = Some(memory_lexical_source(&provenance));
+                        }
                         let work = counters.map(|counters| {
                             overlay_elapsed = counters.overlay_elapsed();
                             LaneWork {
@@ -2002,62 +2172,26 @@ impl ResidentSpaceUse {
                             }
                         });
                         context.check()?;
-                        let ordering_start = lexical_start.map(|_| Instant::now());
-                        order_lane(&mut lexical);
-                        context.check()?;
-                        if let (
-                            Some(metrics),
-                            Some(work),
-                            Some(start),
-                            Some(tokenize),
-                            Some(ordering),
-                        ) = (
-                            &mut metrics,
-                            work,
-                            lexical_start,
-                            tokenize_elapsed,
-                            ordering_start,
-                        ) {
-                            lane_ordering = ordering.elapsed();
-                            let access_elapsed =
-                                tokenize.saturating_add(ordering.duration_since(start));
-                            if terms.is_empty() {
-                                metrics.record(
-                                    ObservedOperator::LexicalAccess,
-                                    observation(0, 0, 0, 0, access_elapsed),
-                                );
-                            } else {
-                                metrics.record_lane(
-                                    ObservedOperator::LexicalAccess,
-                                    ObservedOperator::LexicalFilter,
-                                    &work,
-                                    lexical.len() as u64,
-                                    access_elapsed,
-                                );
-                            }
-                            metrics.lexical = Some(work.finish(
-                                budget,
-                                &lexical,
-                                access_elapsed.saturating_add(lane_ordering),
-                            ));
+                        if let (Some(metrics), Some(work), Some(start), Some(tokenize)) =
+                            (&mut metrics, work, lexical_start, tokenize_elapsed)
+                        {
+                            let elapsed = tokenize.saturating_add(start.elapsed());
+                            metrics.record_lane(
+                                ObservedOperator::LexicalAccess,
+                                ObservedOperator::LexicalFilter,
+                                &work,
+                                lexical.len() as u64,
+                                elapsed,
+                            );
+                            metrics.lexical = Some(work.finish(budget, &lexical, elapsed));
                         }
                     }
 
-                    let read = RecallRead {
-                        context: &context,
-                        snapshot,
-                        table: &table,
-                    };
                     let scope = RowScope::new(self.records.namespace, self.identity().space());
-                    let weigher = RecallWeigher::open(txn, scope, &inputs)?;
+                    let weigher = RecallWeigher::open(txn, scope, inputs)?;
                     let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
                     let limit = pipeline.limit.get();
-                    let mut diversity = Diversity::new(if limit > 1 {
-                        inputs.diversity_threshold
-                    } else {
-                        0.0
-                    });
                     if let Some(lane) = &pipeline.semantic {
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
@@ -2076,20 +2210,18 @@ impl ResidentSpaceUse {
                         semantic = self.scan_recall_vectors(
                             read,
                             lane,
-                            &accepts,
+                            accepts,
                             &mut payload_keys,
                             work.as_mut(),
-                            &mut diversity,
                         )?;
                         if let Some(overlay) = inputs.overlay.as_ref() {
                             let overlay_start = metrics.is_some().then(Instant::now);
                             overlay.vector_candidates(
-                                &context,
+                                context,
                                 lane,
-                                &accepts,
+                                accepts,
                                 &mut semantic,
                                 work.as_mut(),
-                                &mut diversity,
                             )?;
                             overlay.drop_tombstoned(&mut semantic);
                             if let Some(start) = overlay_start {
@@ -2097,6 +2229,16 @@ impl ResidentSpaceUse {
                             }
                         }
                         context.check()?;
+                        if let Some(trace) = trace.as_mut() {
+                            record_work(
+                                trace,
+                                RecallTraceLane::Semantic,
+                                RecallTraceWork::Candidates,
+                                lane.budget.candidates(),
+                                semantic.len() as u64,
+                                None,
+                            );
+                        }
                         let ordering_start = start.map(|_| Instant::now());
                         order_lane(&mut semantic);
                         context.check()?;
@@ -2125,35 +2267,40 @@ impl ResidentSpaceUse {
                     let mut by_memory: HashMap<MemoryId, Vec<StatementId>> = HashMap::new();
                     let mut seen_support = HashSet::new();
                     let mut statement_trace = StatementTracePairs::default();
+                    let statement_start = metrics.is_some().then(Instant::now);
+                    let statement_view =
+                        StatementMatchRead::new(self, read, inputs, slots, &visible);
+                    let matches = statement_matches(
+                        &statement_view,
+                        &pipeline.statements,
+                        &mut payload_keys,
+                        capture_trace,
+                        trace.as_mut(),
+                    )?;
+                    let statement_elapsed =
+                        statement_start.map_or(Duration::ZERO, |start| start.elapsed());
                     let mut statement_rows = 0_u64;
                     let mut statement_candidates = 0_u64;
-                    let mut statement_elapsed = Duration::ZERO;
-                    for lane in &pipeline.statements {
+                    for (lane, mut matches) in pipeline.statements.iter().zip(matches) {
                         let budget = lane.budget();
-                        let start = metrics.is_some().then(Instant::now);
-                        let mut matches = tracing::trace_span!("statement_lane", lane = lane.tag())
-                            .in_scope(|| {
-                                statement_matches(
-                                    self,
-                                    read,
-                                    &inputs,
-                                    lane,
-                                    &accepts,
-                                    &mut payload_keys,
-                                    capture_trace,
-                                )
-                            })?;
-                        if let (Some(metrics), Some(start)) = (&mut metrics, start) {
-                            let elapsed = start.elapsed();
+                        if let Some(trace) = trace.as_mut() {
+                            let family = match lane.tag() {
+                                "statement_vector" => RecallTraceLane::StatementVector,
+                                "subject" => RecallTraceLane::StatementSubject,
+                                _ => RecallTraceLane::StatementLexical,
+                            };
+                            record_raw_ranks(trace, family, &matches.ranked, None);
+                        }
+                        if let Some(metrics) = &mut metrics {
                             let work = LaneWork {
                                 rows_visited: matches.candidates_read,
                                 ..LaneWork::default()
                             };
                             statement_rows += matches.candidates_read;
                             statement_candidates += matches.ranked.len() as u64;
-                            statement_elapsed += elapsed;
-                            let mut lane_metrics = work.finish(budget, &matches.ranked, elapsed);
-                            lane_metrics.statement_exhaustion = lane.exhaustion();
+                            let mut lane_metrics =
+                                work.finish(budget, &matches.ranked, Duration::ZERO);
+                            lane_metrics.statement_exhaustion = matches.exhaustion;
                             metrics.statements.push((lane.tag(), lane_metrics));
                             let (promotions, support) = matches.take_trace_pairs();
                             let available =
@@ -2169,8 +2316,14 @@ impl ResidentSpaceUse {
                                     .scorer_promotions
                                     .extend(groups.into_iter().take(available));
                             }
-                            statement_trace.promotions.extend(promotions);
-                            statement_trace.support.extend(support);
+                            let available = TRACE_SAMPLE - statement_trace.promotions.len();
+                            statement_trace
+                                .promotions
+                                .extend(promotions.into_iter().take(available));
+                            let available = TRACE_SAMPLE - statement_trace.support.len();
+                            statement_trace
+                                .support
+                                .extend(support.into_iter().take(available));
                         }
                         for (memory, statements) in matches.take_support() {
                             by_memory.entry(memory).or_default().extend(
@@ -2193,127 +2346,154 @@ impl ResidentSpaceUse {
                             ),
                         );
                     }
+                    let mut reverse_ranked = Vec::new();
+                    if let (Some(admitted), Some(work)) = (admitted, pipeline.work) {
+                        let reverse =
+                            reverse_candidates(admitted, slots, work.reverse(), trace.as_mut())?;
+                        if matches!(
+                            reverse.first_stop,
+                            Some((_, RecallTraceStop::Deadline | RecallTraceStop::Cancelled))
+                        ) {
+                            context.check()?;
+                        }
+                        reverse_ranked.reserve(reverse.paths.len());
+                        for (index, path) in reverse.paths.into_iter().enumerate() {
+                            let mut item = ranked(path.memory, 1.0);
+                            item.rank = (index + 1) as u32;
+                            reverse_ranked.push(item);
+                            if let ReverseSource::Fact { id, .. } = path.source {
+                                if seen_support.insert((id, path.memory)) {
+                                    by_memory.entry(path.memory).or_default().push(id);
+                                }
+                            }
+                        }
+                    }
                     if let Some(end) = retrieval_end.as_deref_mut() {
                         *end = Some(Instant::now());
                     }
                     let fusion_start = metrics.is_some().then(Instant::now);
                     context.check()?;
-                    let mut lanes = fusion_lanes(&pipeline, semantic, lexical);
-                    if !pipeline.statements.is_empty() {
-                        lanes.push((Retriever::Statement, claim_evidence.into_ranked()));
+                    let statements = claim_evidence.into_ranked();
+                    let lanes = [
+                        &semantic[..],
+                        &lexical[..],
+                        &statements[..],
+                        &reverse_ranked[..],
+                    ];
+                    admit_fusion(context, &lanes, pipeline.fusion.candidates())?;
+                    if let Some(trace) = trace.as_mut() {
+                        for (lane, items) in [
+                            (RecallTraceLane::Semantic, lanes[0]),
+                            (RecallTraceLane::ReverseIndex, lanes[3]),
+                        ] {
+                            record_raw_ranks(trace, lane, items, None);
+                        }
                     }
-                    admit_fusion(&context, &lanes, pipeline.fusion.candidates())?;
-                    let mut ranks =
-                        fuse_rrf(&lanes, pipeline.rrf_k, &PerRetrieverWeights::default());
+                    let mut ranks = fuse_recall_rrf(
+                        &semantic,
+                        &lexical,
+                        &statements,
+                        &reverse_ranked,
+                        pipeline.rrf_k,
+                    );
                     context.check()?;
+                    let graph_start = metrics.is_some().then(Instant::now);
                     let occurrences = occurrences::occurrence_walk(
-                        self,
-                        read,
-                        &inputs,
-                        &accepts,
-                        occurrence_deadline,
+                        OccurrenceRead::new(
+                            self,
+                            read,
+                            inputs,
+                            slots,
+                            &visible,
+                            occurrence_deadline,
+                            pipeline.graph_budget,
+                        ),
                         &ranks,
                         &weigher,
+                        &mut payload_keys,
+                        trace.as_mut(),
                     )?;
+                    let occurrence = occurrences.merge(
+                        &mut ranks,
+                        pipeline.fusion.candidates() as usize,
+                        trace.as_mut(),
+                    );
                     let mut graph_elapsed = Duration::ZERO;
-                    if let Some(graph_budget) = pipeline.graph_budget {
-                        let graph_start = metrics.is_some().then(Instant::now);
-                        let seeds = &ranks[..ranks.len().min(GRAPH_SEEDS)];
-                        let walk = self.expand_graph(
-                            read,
-                            seeds,
-                            &accepts,
-                            GraphWalkLimits::new(graph_budget, inputs.limits),
-                            inputs.overlay.as_ref(),
-                        )?;
-                        if let Some(metrics) = &mut metrics {
-                            metrics.diagnostics.graph_seed_ids = seeds
-                                .iter()
-                                .map(|item| memory_id_for_hydration(item.id).map(|id| id.raw()))
-                                .collect::<RecallResult<_>>()?;
-                            metrics.diagnostics.graph_truncations = walk.truncated;
-                        }
-                        let peers = walk.peers;
-                        let mut graph_ranked: Vec<_> = peers
-                            .iter()
-                            .map(|(&id, &score)| ranked(id, score as f32))
-                            .collect();
-                        order_lane(&mut graph_ranked);
-                        let mut direct = HashMap::new();
-                        if !peers.is_empty() {
-                            for (at, item) in ranks.iter().enumerate() {
-                                if at.is_multiple_of(CHECKPOINT_INTERVAL) {
-                                    context.check()?;
-                                }
-                                let id = memory_id_for_hydration(item.id)?;
-                                if peers.contains_key(&id) {
-                                    direct.insert(id, at);
-                                }
-                            }
-                        }
-                        for item in &graph_ranked {
-                            let id = memory_id_for_hydration(item.id)?;
-                            let score = peers[&id];
-                            let contribution = RetrieverContribution {
-                                retriever: Retriever::Graph,
-                                rank: item.rank,
-                                raw_score: item.score,
-                            };
-                            if let Some(&at) = direct.get(&id) {
-                                ranks[at].fused_score += score;
-                                ranks[at].contributing.push(contribution);
-                            } else if ranks.len() < pipeline.fusion.candidates() as usize {
-                                ranks.push(FusedItem {
-                                    id: item.id,
-                                    fused_score: score,
-                                    contributing: vec![contribution],
-                                    rerank_score: None,
-                                });
-                                if let Some(metrics) = &mut metrics {
-                                    metrics.graph_only.push(item.id);
-                                }
-                            } else {
-                                if let Some(metrics) = &mut metrics {
-                                    metrics.diagnostics.graph_truncations += 1;
-                                }
-                                continue;
-                            }
-                            if let Some(metrics) = &mut metrics {
-                                if metrics.diagnostics.graph_peer_ids.len() < TRACE_SAMPLE {
-                                    metrics.diagnostics.graph_peer_ids.push(id.raw());
-                                }
-                            }
-                        }
-                        if !graph_ranked.is_empty() {
-                            sort_by_fused_score(&mut ranks);
-                        }
-                        if let (Some(metrics), Some(start)) = (&mut metrics, graph_start) {
-                            graph_elapsed = start.elapsed();
-                            let work = LaneWork {
-                                rows_visited: walk.entries as u64,
-                                ..LaneWork::default()
-                            };
+                    if let (Some(metrics), Some(budget), Some(start)) =
+                        (&mut metrics, pipeline.graph_budget, graph_start)
+                    {
+                        graph_elapsed = start.elapsed();
+                        if slots.has_structured_match() {
                             metrics.record(
                                 ObservedOperator::GraphExpand,
                                 observation(
-                                    work.access_rows(),
-                                    graph_ranked.len() as u64,
+                                    occurrence.visited as u64,
+                                    occurrence.admissions as u64,
                                     0,
                                     0,
                                     graph_elapsed,
                                 ),
                             );
-                            metrics.graph =
-                                Some(work.finish(graph_budget, &graph_ranked, graph_elapsed));
+                            let mut graph = ranks
+                                .iter()
+                                .filter_map(|item| {
+                                    let [contribution] = item.contributing.as_slice() else {
+                                        return None;
+                                    };
+                                    (contribution.retriever == Retriever::Graph).then_some(
+                                        RankedItem {
+                                            id: item.id,
+                                            rank: contribution.rank,
+                                            score: contribution.raw_score,
+                                            snippet: None,
+                                        },
+                                    )
+                                })
+                                .take(TRACE_SAMPLE)
+                                .collect::<Vec<_>>();
+                            graph.sort_unstable_by_key(|item| item.rank);
+                            if let Some(trace) = trace.as_mut() {
+                                record_raw_ranks(
+                                    trace,
+                                    RecallTraceLane::OccurrenceWalk,
+                                    &graph,
+                                    None,
+                                );
+                            }
+                            metrics.graph_only.extend(graph.iter().map(|item| item.id));
+                            metrics.diagnostics.graph_peer_ids = graph
+                                .iter()
+                                .filter_map(|item| match item.id {
+                                    RankedItemId::Memory(id) => Some(id.raw()),
+                                    _ => None,
+                                })
+                                .collect();
+                            metrics.diagnostics.graph_truncations =
+                                u64::from(occurrence.cap.is_some());
+                            metrics.graph = Some(RecallLaneMetrics {
+                                operator: observation(
+                                    occurrence.visited as u64,
+                                    occurrence.admissions as u64,
+                                    0,
+                                    0,
+                                    graph_elapsed,
+                                ),
+                                limit: budget,
+                                candidates: graph,
+                                work: LaneWork {
+                                    rows_visited: occurrence.visited as u64,
+                                    ..LaneWork::default()
+                                },
+                                statement_exhaustion: None,
+                            });
                         }
-                    }
-                    let occurrence =
-                        occurrences.merge(&mut ranks, pipeline.fusion.candidates() as usize);
-                    if let Some(metrics) = &mut metrics {
                         metrics.occurrence = occurrence;
                     }
-                    let mut score_sample = HashMap::new();
-                    if let Some(metrics) = &mut metrics {
+                    let mut score_sample = metrics.as_ref().map(|_| HashMap::new());
+                    if let Some(trace) = trace.as_mut() {
+                        record_fused_ranks(trace, &ranks, RankStage::Fused);
+                    }
+                    if let (Some(metrics), Some(score_sample)) = (&mut metrics, &mut score_sample) {
                         for item in ranks.iter().take(TRACE_SAMPLE) {
                             let memory_id = memory_id_for_hydration(item.id)?.raw();
                             score_sample.insert(item.id, metrics.diagnostics.scores.len());
@@ -2331,26 +2511,21 @@ impl ResidentSpaceUse {
                         overlay: inputs.overlay.as_ref(),
                         edges: DerivedFromReads::new(txn, inputs.overlay.as_ref()),
                     };
-                    let mut weighing =
-                        BoundedWeighing::new(limit).require_complete(diversity.active(limit));
+                    let mut weighing = BoundedWeighing::new(limit).require_complete(true);
                     weighing.weigh_candidates(&mut reads, ranks)?;
                     let fused = weighing.len() as u64;
                     if let (Some(metrics), Some(start)) = (&mut metrics, fusion_start) {
-                        let ranked_lanes =
-                            lanes.len() + usize::from(pipeline.graph_budget.is_some());
-                        let slot = if ranked_lanes == 1 {
-                            ObservedOperator::SingleLaneRrf
-                        } else {
-                            ObservedOperator::Fuse
-                        };
+                        let slot =
+                            match metrics.observations[ObservedOperator::SingleLaneRrf as usize] {
+                                Some(_) => ObservedOperator::SingleLaneRrf,
+                                None => ObservedOperator::Fuse,
+                            };
                         let elapsed = lane_ordering
                             .saturating_add(start.elapsed())
                             .saturating_sub(graph_elapsed);
                         let rank_inputs = lanes
                             .iter()
-                            .fold(0_u64, |sum, (_, lane)| {
-                                sum.saturating_add(lane.len() as u64)
-                            })
+                            .fold(0_u64, |sum, lane| sum.saturating_add(lane.len() as u64))
                             .saturating_add(
                                 metrics
                                     .graph
@@ -2367,10 +2542,13 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let (mut ranks, weights) = weighing.finish(|| Ok(context.check()?))?;
+                    let (ranks, weights) = weighing.finish(|| Ok(context.check()?))?;
                     let limit_inputs = ranks.len() as u64;
                     let limit_start = metrics.is_some().then(Instant::now);
-                    if let Some(metrics) = &mut metrics {
+                    if let Some(trace) = trace.as_mut() {
+                        record_fused_ranks(trace, &ranks, RankStage::Weighted);
+                    }
+                    if let (Some(metrics), Some(score_sample)) = (&mut metrics, &score_sample) {
                         for (at, item) in ranks.iter().enumerate() {
                             if at.is_multiple_of(CHECKPOINT_INTERVAL) {
                                 context.check()?;
@@ -2378,48 +2556,70 @@ impl ResidentSpaceUse {
                             if let Some(&slot) = score_sample.get(&item.id) {
                                 let score = &mut metrics.diagnostics.scores[slot];
                                 score.rank_before_diversity = Some(at as u32);
-                                let id = memory_id_for_hydration(item.id)?;
-                                if weights.contains_key(&id) {
-                                    score.after_weight = Some(item.fused_score);
-                                }
+                                score.after_weight = Some(item.fused_score);
                             }
                         }
                     }
-                    diversity.promote(&mut ranks, limit, || Ok(context.check()?))?;
-                    if let Some(metrics) = &mut metrics {
-                        for (at, item) in ranks.iter().enumerate() {
-                            if at.is_multiple_of(CHECKPOINT_INTERVAL) {
-                                context.check()?;
-                            }
-                            if let Some(&slot) = score_sample.get(&item.id) {
+                    let ranked_ids = metrics.as_ref().map(|_| {
+                        ranks
+                            .iter()
+                            .take(TRACE_SAMPLE + limit)
+                            .map(|item| item.id)
+                            .collect::<Vec<_>>()
+                    });
+                    let coverage =
+                        CoverageRead::new(self, read, inputs, &visible, &weigher, &by_memory);
+                    let selection = Diversity::select(
+                        CoveragePool::new(ranks, coverage, &mut payload_keys),
+                        limit,
+                        pipeline.hydration,
+                        trace.as_mut(),
+                    )?;
+                    if let Some(trace) = trace.as_mut() {
+                        let ceiling = u64::from(MAX_RECALL_RESULTS);
+                        record_work(
+                            trace,
+                            RecallTraceLane::Coverage,
+                            RecallTraceWork::Windows,
+                            ceiling,
+                            limit_inputs.min(ceiling),
+                            (limit_inputs > ceiling).then_some(RecallTraceStop::WindowLimit),
+                        );
+                        record_work(
+                            trace,
+                            RecallTraceLane::Hydration,
+                            RecallTraceWork::Tokens,
+                            pipeline.hydration.bytes(),
+                            selection.bytes_used(),
+                            None,
+                        );
+                    }
+                    if let (Some(metrics), Some(start), Some(ranked_ids), Some(score_sample)) =
+                        (&mut metrics, limit_start, ranked_ids, &score_sample)
+                    {
+                        let selected: HashSet<_> = selection
+                            .hits()
+                            .iter()
+                            .map(|hit| RankedItemId::Memory(hit.id()))
+                            .collect();
+                        metrics.dropped_by_limit = ranked_ids
+                            .into_iter()
+                            .filter(|id| !selected.contains(id))
+                            .take(TRACE_SAMPLE)
+                            .collect();
+                        for (at, hit) in selection.hits().iter().enumerate() {
+                            if let Some(&slot) = score_sample.get(&hit.ranking().id) {
                                 metrics.diagnostics.scores[slot].rank_after_diversity =
                                     Some(at as u32);
                             }
                         }
-                    }
-                    drop(diversity);
-                    let survivors = ranks.len().min(limit);
-                    if let Some(metrics) = &mut metrics {
-                        let (kept, dropped) = ranks.split_at(survivors);
-                        let mut kept_ranks = Vec::with_capacity(kept.len());
-                        for batch in kept.chunks(CHECKPOINT_INTERVAL) {
-                            context.check()?;
-                            kept_ranks.extend_from_slice(batch);
-                        }
-                        metrics.dropped_by_limit = Vec::with_capacity(dropped.len());
-                        for batch in dropped.chunks(CHECKPOINT_INTERVAL) {
-                            context.check()?;
-                            metrics
-                                .dropped_by_limit
-                                .extend(batch.iter().map(|item| item.id));
-                        }
-                        context.check()?;
-                        metrics.fusion_details = std::mem::replace(&mut ranks, kept_ranks);
-                    } else {
-                        ranks.truncate(survivors);
-                    }
-                    if let (Some(metrics), Some(start)) = (&mut metrics, limit_start) {
-                        let rows = ranks.len() as u64;
+                        metrics.fusion_details = selection
+                            .hits()
+                            .iter()
+                            .take(TRACE_SAMPLE)
+                            .map(|hit| hit.ranking().clone())
+                            .collect();
+                        let rows = selection.hits().len() as u64;
                         let elapsed = start.elapsed();
                         metrics.record(
                             ObservedOperator::Limit,
@@ -2427,27 +2627,26 @@ impl ResidentSpaceUse {
                         );
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
-                    let mut hits = self.hydrate_recall(
+                    let hits = self.hydrate_recall(
                         read,
                         &pipeline,
                         inputs.overlay.as_ref(),
-                        WeighedRanks {
-                            statements: by_memory,
-                            statement_trace,
-                            items: ranks,
-                            weights,
-                        },
-                        &mut payload_keys,
+                        selection,
+                        &weights,
                         metrics.as_mut(),
                     )?;
-                    self.hydrate_exchanges(
-                        read,
-                        &mut hits,
-                        &accepts,
-                        &weigher,
-                        &mut payload_keys,
-                        &inputs,
-                    )?;
+                    if let Some(metrics) = &mut metrics {
+                        metrics.statement_sources = statement_trace.project(&hits);
+                        if inputs.include_text {
+                            self.label_trace_candidates(
+                                read,
+                                inputs.overlay.as_ref(),
+                                &mut payload_keys,
+                                &hits,
+                                metrics,
+                            )?;
+                        }
+                    }
                     Ok(hits)
                 })?;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
@@ -2460,7 +2659,7 @@ impl ResidentSpaceUse {
 
         let claim = match &claim_lane {
             Some(lane) => Some(self.read_claim_lane(
-                &context,
+                context,
                 lane,
                 inputs.overlay.as_ref(),
                 metrics.as_mut(),
@@ -2473,6 +2672,7 @@ impl ResidentSpaceUse {
         }
         if let (Some(metrics), Some(start)) = (&mut metrics, started) {
             metrics.elapsed = start.elapsed();
+            metrics.diagnostics.multihop = trace.map(RecallTraceSink::finish);
         }
         context.check()?;
         Ok(ExactRecallOutput {
@@ -2558,7 +2758,6 @@ impl ResidentSpaceUse {
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut RecallKeys<'_, K, F>,
         mut work: Option<&mut LaneWork>,
-        diversity: &mut Diversity,
     ) -> RecallResult<Vec<RankedItem>>
     where
         K: SubjectDataKeys,
@@ -2609,7 +2808,6 @@ impl ResidentSpaceUse {
                         .map_err(ResidentSpaceRecordsError::from)?;
                     context.check()?;
                     if let Some(candidate) = candidate {
-                        diversity.note(&row, &candidate)?;
                         let score = crate::vsa::cosine(vector, &candidate);
                         let retained = score.is_finite() && score > 0.0 && score >= threshold;
                         if let Some(work) = work.as_deref_mut() {
@@ -2630,95 +2828,15 @@ impl ResidentSpaceUse {
         scan
     }
 
-    fn hydrate_exchanges<K, F>(
-        &self,
-        read: RecallRead<'_>,
-        hits: &mut [ResidentMemoryHit],
-        accepts: &impl Fn(&MemoryMetadata) -> bool,
-        weigher: &RecallWeigher,
-        keys: &mut RecallKeys<'_, K, F>,
-        inputs: &ExactRecallInputs<'_>,
-    ) -> RecallResult<()>
-    where
-        K: SubjectDataKeys,
-        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    {
-        for hit in hits {
-            read.context.check()?;
-            let [before, after] = hit.row.exchange_neighbours();
-            let mut exchange = Vec::with_capacity(
-                1 + usize::from(before.is_some()) + usize::from(after.is_some()),
-            );
-            let mut remaining = MAX_EXCHANGE_TEXT_BYTES;
-            exchange.push(exchange_member(
-                &hit.row,
-                if inputs.include_text { &hit.text } else { "" },
-                hit.speaker.clone(),
-                true,
-                &mut remaining,
-            ));
-            for (position, neighbour) in [(0, before), (1, after)] {
-                let Some(id) = neighbour else { continue };
-                if inputs
-                    .overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.is_tombstoned(id))
-                {
-                    continue;
-                }
-                tracing::trace!(
-                    target: "brain_planner::exchange_lookup",
-                    anchor_slot = hit.row.slot_id,
-                    "read exchange neighbour"
-                );
-                let Some(row) = self.read_memory_from(read.table, id)? else {
-                    continue;
-                };
-                if row.subject() != hit.row.subject()
-                    || row.session_id != hit.row.session_id
-                    || !accepts(&row)
-                    || (inputs.salience_floor > 0.0 && weigher.weigh(&row, false)?.is_none())
-                {
-                    continue;
-                }
-                let row_keys = keys.for_subject(read.context, row.subject())?;
-                let speaker = row
-                    .open_speaker(Some(row_keys))
-                    .map_err(ResidentSpaceRecordsError::from)?;
-                let text = if inputs.include_text && remaining > 0 {
-                    self.read_text(read.snapshot.txn, &row, row_keys)?
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let member = exchange_member(&row, &text, speaker, false, &mut remaining);
-                if position == 0 {
-                    exchange.insert(0, member);
-                } else {
-                    exchange.push(member);
-                }
-            }
-            hit.exchange = exchange;
-            if !inputs.include_text {
-                hit.text.clear();
-            }
-        }
-        Ok(())
-    }
-
-    fn hydrate_recall<K, F>(
+    fn hydrate_recall(
         &self,
         read: RecallRead<'_>,
         pipeline: &RecallPipeline<'_, '_>,
         overlay: Option<&RecallTxnOverlay>,
-        ranks: WeighedRanks,
-        keys: &mut RecallKeys<'_, K, F>,
+        selection: CoverageSelection,
+        weights: &HashMap<MemoryId, RecallWeight>,
         metrics: Option<&mut ExactRecallMetrics>,
-    ) -> RecallResult<Vec<ResidentMemoryHit>>
-    where
-        K: SubjectDataKeys,
-        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    {
+    ) -> RecallResult<Vec<ResidentMemoryHit>> {
         let RecallRead {
             context,
             snapshot,
@@ -2726,61 +2844,16 @@ impl ResidentSpaceUse {
         } = read;
         let started = metrics.is_some().then(Instant::now);
         let budget = pipeline.hydration;
-        let WeighedRanks {
-            mut statements,
-            statement_trace,
-            items: ranks,
-            weights,
-        } = ranks;
-        let count = ranks.len() as u64;
-        enforce_ceiling(count, budget.rows().min(budget.candidates()))?;
-        let mut hits = Vec::with_capacity(ranks.len());
-        let mut text_allowance = budget.bytes();
+        let count = selection.hits().len() as u64;
+        let hydrated_bytes = selection.bytes_used();
+        let mut hits = Vec::with_capacity(count as usize);
         let edge_limit = budget.fanout().min(pipeline.returned_edges);
         let mut edge_allowance = edge_limit;
         const EDGE_ENTRY_LIMIT: u64 = 16_384;
         let mut edge_entries_left = EDGE_ENTRY_LIMIT;
-        let mut hydrated_bytes = 0_u64;
-        for ranking in ranks {
+        for hit in selection.into_hits() {
             context.check()?;
-            let id = memory_id_for_hydration(ranking.id)?;
-            let pending = overlay.and_then(|overlay| overlay.pending(id));
-            let row = if let Some((row, _)) = pending {
-                row.clone()
-            } else {
-                self.read_memory_from(table, id)?
-                    .ok_or(ResidentSpaceRecordsError::RankedMemoryMissing)?
-            };
-            if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
-                continue;
-            }
-            let text_refusal = || ResidentSpaceRecordsError::SearchBudget {
-                resource: "response text byte",
-                limit: budget.bytes(),
-            };
-            text_allowance = text_allowance
-                .checked_sub(u64::from(row.text_size))
-                .ok_or_else(text_refusal)?;
-            let (text, speaker) = if let Some((_, text)) = pending {
-                (
-                    text.to_owned(),
-                    overlay.and_then(|overlay| overlay.pending_speaker(id)),
-                )
-            } else {
-                let row_keys = keys.for_subject(context, row.subject())?;
-                let text = self
-                    .read_text(snapshot.txn, &row, row_keys)?
-                    .unwrap_or_default();
-                let speaker = row
-                    .open_speaker(Some(row_keys))
-                    .map_err(ResidentSpaceRecordsError::from)?;
-                (text, speaker)
-            };
-            context.check()?;
-            if metrics.is_some() {
-                hydrated_bytes = hydrated_bytes.saturating_add(text.len() as u64);
-            }
-
+            let id = hit.id();
             let edges = if pipeline.include_edges {
                 context.check()?;
                 let mut edges = list_memory_edges_from_checked(
@@ -2847,55 +2920,18 @@ impl ResidentSpaceUse {
             let weight = *weights
                 .get(&id)
                 .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-            let mut hit = ResidentMemoryHit::new(row, text, ranking, edges, weight);
-            hit.speaker = speaker;
-            hits.push(hit);
+            hits.push(hit.hydrate(edges, weight));
         }
-        let mut fact_text_exhausted = false;
-        if !statements.is_empty() {
-            let scope = RowScope::new(self.records.namespace, self.identity().space());
-            let mut projection = None;
-            let before = text_allowance;
-            for hit in &mut hits {
-                let id = hit.row.memory_id();
-                let Some(ids) = statements.remove(&id) else {
-                    continue;
-                };
-                hit.statement_supported = true;
-                if fact_text_exhausted || text_allowance == 0 {
-                    fact_text_exhausted = true;
-                    continue;
-                }
-                let projector = match &projection {
-                    Some(projector) => projector,
-                    None => projection.insert(StatementProjection::open(snapshot.txn)?),
-                };
-                let row_keys = keys.for_subject(context, hit.row.subject())?;
-                (hit.matched_statements, fact_text_exhausted) =
-                    projector.project(context, scope, id, row_keys, &ids, &mut text_allowance)?;
-            }
-            hydrated_bytes += before - text_allowance;
-        }
-        if let Some(metrics) = metrics {
-            metrics.statement_sources = statement_trace.project(&hits);
-            if fact_text_exhausted {
-                for (_, lane) in &mut metrics.statements {
-                    lane.statement_exhaustion
-                        .get_or_insert(StatementExhaustion::TextBytes);
-                }
-            }
-            if let Some(start) = started {
-                let measured = observation(
-                    hits.len() as u64,
-                    count,
-                    hydrated_bytes,
-                    edge_limit - edge_allowance,
-                    start.elapsed(),
-                );
-                metrics.record(ObservedOperator::Hydrate, measured);
-                metrics.hydration = Some(measured);
-            }
-            self.label_trace_candidates(read, overlay, keys, &hits, metrics)?;
+        if let (Some(metrics), Some(start)) = (metrics, started) {
+            let measured = observation(
+                hits.len() as u64,
+                count,
+                hydrated_bytes,
+                edge_limit - edge_allowance,
+                start.elapsed(),
+            );
+            metrics.record(ObservedOperator::Hydrate, measured);
+            metrics.hydration = Some(measured);
         }
         Ok(hits)
     }
@@ -2988,6 +3024,177 @@ fn trace_text(text: &str) -> String {
     text[..end].to_owned()
 }
 
+fn memory_lexical_source(provenance: &MemoryLexicalProvenance) -> &'static str {
+    use super::postings::LexicalCoverageRefusal as Frontier;
+    use MemoryLexicalFallback as Fallback;
+
+    match provenance {
+        MemoryLexicalProvenance::Partitioned { .. } => "partitioned",
+        MemoryLexicalProvenance::Native(reason) => match reason {
+            Fallback::NoReader => "no_reader",
+            Fallback::SearchFailed => "search_failed",
+            Fallback::QueryRejected => "query_rejected",
+            Fallback::SearchTimedOut => "search_timed_out",
+            Fallback::UnprovenFrontier => "unproven_frontier",
+            Fallback::RecordsFrontierUnavailable => "records_frontier_unavailable",
+            Fallback::Frontier(Frontier::WrongGeneration) => "wrong_generation",
+            Fallback::Frontier(Frontier::AheadOfRecords) => "ahead_of_records",
+            Fallback::Frontier(Frontier::Regressed) => "regressed_frontier",
+            Fallback::MalformedHits => "malformed_hits",
+            Fallback::InconsistentCoveredHit => "inconsistent_covered_hit",
+            Fallback::ShortlistLimit => "shortlist_limit",
+            Fallback::MissingCoveredMatch => "missing_covered_match",
+        },
+    }
+}
+
+fn slot_resolution<T, U>(
+    slot: &SlotResolution<T>,
+    project: impl FnOnce(&T) -> U,
+) -> RecallTraceSlotResolution<U> {
+    match slot {
+        SlotResolution::Unknown => RecallTraceSlotResolution::Unknown,
+        SlotResolution::Ambiguous(values) => RecallTraceSlotResolution::Ambiguous {
+            matches: values.len() as u64,
+        },
+        SlotResolution::Resolved(value) => RecallTraceSlotResolution::Resolved {
+            value: project(value),
+        },
+    }
+}
+
+fn record_slots(trace: &mut RecallTraceSink, slots: &RecallSlots) {
+    if slots.status() == RecallSlotStatus::Unbound {
+        return;
+    }
+    for (index, operand) in slots.subjects().iter().enumerate() {
+        let direction = match operand.direction() {
+            Some(TraversalDirection::Outgoing) => Some(EdgeDirectionWire::Outgoing),
+            Some(TraversalDirection::Incoming) => Some(EdgeDirectionWire::Incoming),
+            Some(TraversalDirection::Both) | None => None,
+        };
+        trace.record(TraceRow::Slot(RecallTraceSlot::Subject {
+            operand: index as u32,
+            direction,
+            resolution: slot_resolution(operand.entity(), |id| {
+                RecallTraceSlotEntity(id.to_bytes())
+            }),
+        }));
+    }
+    trace.record(TraceRow::Slot(RecallTraceSlot::Relation {
+        resolution: slot_resolution(slots.relation(), |id| id.raw()),
+    }));
+    trace.record(TraceRow::Slot(RecallTraceSlot::AnswerType {
+        resolution: slot_resolution(slots.answer_type(), |kind| match kind {
+            AnswerTypeCandidate::EntityType(id) => id.raw(),
+            AnswerTypeCandidate::Hierarchy(id) => id.raw(),
+        }),
+    }));
+    trace.record(TraceRow::Slot(RecallTraceSlot::Time {
+        resolution: slot_resolution(slots.time(), |time| TraceTimeBounds {
+            from_unix_nanos: time.event_from_unix_nanos,
+            until_unix_nanos: time.record_as_of_unix_nanos,
+        }),
+    }));
+    let shape = match slots.shape() {
+        RecallShape::List => Some(WantWire::Set),
+        RecallShape::Count => Some(WantWire::Scalar),
+        RecallShape::Unknown | RecallShape::Intersection | RecallShape::Temporal => None,
+    };
+    trace.record(TraceRow::Slot(RecallTraceSlot::Shape {
+        resolution: shape.map_or(RecallTraceSlotResolution::Unknown, |value| {
+            RecallTraceSlotResolution::Resolved { value }
+        }),
+    }));
+}
+
+fn record_work(
+    trace: &mut RecallTraceSink,
+    lane: RecallTraceLane,
+    work: RecallTraceWork,
+    ceiling: u64,
+    consumed: u64,
+    first_stop: Option<RecallTraceStop>,
+) {
+    trace.record(TraceRow::Lane(RecallTraceLaneBudget {
+        lexical_fallback: None,
+        lane,
+        statement_bucket: None,
+        backend: None,
+        work,
+        ceiling,
+        consumed,
+        first_stop,
+    }));
+}
+
+fn record_raw_ranks(
+    trace: &mut RecallTraceSink,
+    lane: RecallTraceLane,
+    items: &[RankedItem],
+    lexical: Option<&MemoryLexicalProvenance>,
+) {
+    const SAMPLE: usize = 6;
+    for item in items.iter().take(SAMPLE) {
+        if let RankedItemId::Memory(id) = item.id {
+            trace.record(TraceRow::Rank(RecallTraceRanks {
+                backend: lexical.map(|provenance| match provenance {
+                    MemoryLexicalProvenance::Partitioned { tantivy_ranks, .. }
+                        if tantivy_ranks.contains(&item.rank) =>
+                    {
+                        TraceReadBackend::Tantivy
+                    }
+                    _ => TraceReadBackend::NativePostings,
+                }),
+                memory_id: id.raw(),
+                lane: Some(lane),
+                raw_rank: Some(item.rank),
+                fused_rank: None,
+                weighted_rank: None,
+            }));
+        }
+    }
+    omit_ranks(trace, items.len(), SAMPLE);
+}
+
+#[derive(Clone, Copy)]
+enum RankStage {
+    Fused,
+    Weighted,
+}
+
+fn record_fused_ranks(trace: &mut RecallTraceSink, items: &[FusedItem], stage: RankStage) {
+    const SAMPLE: usize = 12;
+    trace.record(TraceRow::Executed(RecallTraceStage::Ranks));
+    for (at, item) in items.iter().take(SAMPLE).enumerate() {
+        if let RankedItemId::Memory(id) = item.id {
+            let rank = Some(at as u32 + 1);
+            let (fused_rank, weighted_rank) = match stage {
+                RankStage::Fused => (rank, None),
+                RankStage::Weighted => (None, rank),
+            };
+            trace.record(TraceRow::Rank(RecallTraceRanks {
+                backend: None,
+                memory_id: id.raw(),
+                lane: None,
+                raw_rank: None,
+                fused_rank,
+                weighted_rank,
+            }));
+        }
+    }
+    omit_ranks(trace, items.len(), SAMPLE);
+}
+
+fn omit_ranks(trace: &mut RecallTraceSink, observed: usize, sampled: usize) {
+    if observed > sampled {
+        trace.record(TraceRow::Omitted {
+            stage: RecallTraceStage::Ranks,
+            observed: (observed - sampled) as u64,
+        });
+    }
+}
+
 /// The candidate reads of one recall phase: rows from its memory table or
 /// the transaction's pending writes, weights from its weigher, and
 /// `DerivedFrom` edges from its snapshot.
@@ -3042,15 +3249,15 @@ impl CandidateReads for SnapshotReads<'_> {
 
 fn admit_fusion(
     context: &ExecutionContext<'_>,
-    lanes: &[(Retriever, Vec<RankedItem>)],
+    lanes: &[&[RankedItem]],
     ceiling: u64,
 ) -> RecallResult<()> {
-    if lanes.iter().map(|(_, lane)| lane.len()).sum::<usize>() as u64 <= ceiling {
+    if lanes.iter().map(|lane| lane.len()).sum::<usize>() as u64 <= ceiling {
         return Ok(());
     }
 
     let mut distinct = HashSet::new();
-    for (offset, item) in lanes.iter().flat_map(|(_, lane)| lane.iter()).enumerate() {
+    for (offset, item) in lanes.iter().flat_map(|lane| lane.iter()).enumerate() {
         if offset % CHECKPOINT_INTERVAL == 0 {
             context.check()?;
         }
@@ -3560,8 +3767,9 @@ mod tests {
         };
         let envelope = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
         let inputs = recall_inputs();
-        let accepted = RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &inputs, envelope())
-            .expect("fanout at the ceiling validates");
+        let accepted =
+            RecallPipeline::validate(&plan(GRAPH_FANOUT as u64), &inputs, envelope(), None)
+                .expect("fanout at the ceiling validates");
         assert_eq!(
             accepted.graph_budget.map(|budget| budget.fanout()),
             Some(GRAPH_FANOUT as u64)
@@ -3569,11 +3777,12 @@ mod tests {
         assert!(RecallPipeline::validate(
             &plan(GRAPH_FANOUT as u64 + 1),
             &recall_inputs(),
-            envelope()
+            envelope(),
+            None
         )
         .is_err());
         assert!(matches!(
-            RecallPipeline::validate(&plan(0), &recall_inputs(), envelope()),
+            RecallPipeline::validate(&plan(0), &recall_inputs(), envelope(), None),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
     }
@@ -3625,28 +3834,16 @@ mod tests {
 
         let committed_inputs = recall_inputs();
         let committed =
-            RecallPipeline::validate(&committed_plan, &committed_inputs, query_budget())
+            RecallPipeline::validate(&committed_plan, &committed_inputs, query_budget(), None)
                 .expect("committed plan validates");
         let mut inputs = recall_inputs();
         inputs.attach_txn_overlay();
         assert!(inputs.overlay.as_ref().is_some_and(|o| o.entries == 0));
-        let overlaid = RecallPipeline::validate(&overlaid_plan, &inputs, query_budget())
+        let overlaid = RecallPipeline::validate(&overlaid_plan, &inputs, query_budget(), None)
             .expect("empty overlay validates against the overlay plan");
 
         let lanes = |pipeline: &RecallPipeline<'_, '_>| {
-            fusion_lanes(
-                pipeline,
-                vec![super::ranked(MemoryId::from_raw(2), 0.8)],
-                vec![super::ranked(MemoryId::from_raw(1), 0.9)],
-            )
-            .into_iter()
-            .map(|(retriever, items)| {
-                (
-                    retriever,
-                    items.iter().map(|item| item.id).collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>()
+            (pipeline.semantic.is_some(), pipeline.lexical.is_some())
         };
         assert_eq!(lanes(&overlaid), lanes(&committed));
     }
@@ -3667,7 +3864,8 @@ mod tests {
             RecallPipeline::validate(
                 &production_shape(graph_only),
                 &recall_inputs(),
-                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
+                None
             ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
@@ -3685,7 +3883,8 @@ mod tests {
         assert!(RecallPipeline::validate(
             &production_shape(graph),
             &recall_inputs(),
-            QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+            QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
+            None
         )
         .is_ok());
 
@@ -3704,7 +3903,8 @@ mod tests {
             RecallPipeline::validate(
                 &plan,
                 &recall_inputs(),
-                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
+                None
             ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
@@ -3728,7 +3928,8 @@ mod tests {
             RecallPipeline::validate(
                 &plan,
                 &recall_inputs(),
-                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
+                None
             ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
@@ -3752,17 +3953,23 @@ mod tests {
             &plan,
             &inputs,
             QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000)),
+            None,
         )
         .expect("reversed lane plan validates");
+        let id = MemoryId::from_raw(1);
+        let fused = fuse_recall_rrf(
+            &[super::ranked(id, 0.8)],
+            &[super::ranked(id, 0.9)],
+            &[],
+            &[],
+            pipeline.rrf_k,
+        );
         assert_eq!(
-            fusion_lanes(
-                &pipeline,
-                vec![super::ranked(MemoryId::from_raw(2), 0.8)],
-                vec![super::ranked(MemoryId::from_raw(1), 0.9)],
-            )
-            .iter()
-            .map(|(retriever, _)| *retriever)
-            .collect::<Vec<_>>(),
+            fused[0]
+                .contributing
+                .iter()
+                .map(|entry| entry.retriever)
+                .collect::<Vec<_>>(),
             [Retriever::Semantic, Retriever::Lexical]
         );
     }
@@ -3777,35 +3984,13 @@ mod tests {
         let mut lexical = vec![super::ranked(near, 0.4), super::ranked(far, 0.6)];
         order_lane(&mut semantic);
         order_lane(&mut lexical);
-        let fused = fuse_rrf(
-            &[
-                (Retriever::Semantic, semantic),
-                (Retriever::Lexical, lexical),
-            ],
-            30,
-            &PerRetrieverWeights::default(),
-        );
+        let fused = fuse_recall_rrf(&semantic, &lexical, &[], &[], 30);
         assert_eq!(fused[0].fused_score, fused[1].fused_score);
         assert_eq!(
             fused.iter().map(|item| item.id).collect::<Vec<_>>(),
             [RankedItemId::Memory(near), RankedItemId::Memory(far)]
         );
     }
-}
-
-fn fusion_lanes(
-    pipeline: &RecallPipeline<'_, '_>,
-    semantic: Vec<RankedItem>,
-    lexical: Vec<RankedItem>,
-) -> Vec<(Retriever, Vec<RankedItem>)> {
-    let mut lanes = Vec::with_capacity(4);
-    if pipeline.semantic.is_some() {
-        lanes.push((Retriever::Semantic, semantic));
-    }
-    if pipeline.lexical.is_some() {
-        lanes.push((Retriever::Lexical, lexical));
-    }
-    lanes
 }
 
 #[cfg(test)]

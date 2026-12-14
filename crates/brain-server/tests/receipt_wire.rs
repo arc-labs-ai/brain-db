@@ -125,6 +125,7 @@ async fn receipt_counts_are_exact() {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            event_operator: None,
         }),
         RequestEnvelope::default(),
     )

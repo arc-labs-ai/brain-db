@@ -196,6 +196,7 @@ async fn recall(client: &mut Client, cue: &str) -> RecallResponseFrame {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            event_operator: None,
         }))
         .await;
     let ResponseBody::Recall(answer) = body else {

@@ -8,17 +8,27 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use brain_core::StatementKind;
 use brain_core::{EntityId, MemoryId, MemoryKind, RelationId, SpaceId, StatementId};
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
-use tantivy::schema::{IndexRecordOption, Value};
-use tantivy::{DocAddress, IndexReader, Searcher, TantivyDocument, Term};
+use tantivy::directory::{Directory, WatchCallback, WatchHandle};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, Occur, PhraseQuery, Query, QueryParser,
+    RangeQuery, TermQuery, TermSetQuery,
+};
+use tantivy::schema::document::CompactDocValue;
+use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
+use tantivy::tokenizer::{TokenStream, Tokenizer};
+use tantivy::{DocAddress, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
 use thiserror::Error;
 
-use super::{IndexHandle, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical};
+use super::{
+    BrainTokenizer, IndexHandle, LexicalFrontier, LexicalIndexes, LexicalScope, SpaceAddress,
+    SpaceLexical,
+};
+use crate::LexicalGenerationIdentity;
 
 // ---------------------------------------------------------------------------
 // Trait + value types.
@@ -43,6 +53,81 @@ pub trait LexicalRetriever: Send + Sync {
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError>;
+
+    /// Search an exact space and return any coverage authenticated by that searcher.
+    fn retrieve_memory(
+        &self,
+        space: SpaceAddress,
+        _identity: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<MemoryLexicalResult, LexicalError> {
+        let hits = self.retrieve(
+            space.namespace(),
+            &[space.space()],
+            query,
+            LexicalScope::MemoryText,
+            config,
+        )?;
+        Ok(MemoryLexicalResult {
+            hits,
+            frontier: None,
+        })
+    }
+
+    /// Highest admitted memory coverage still resident for this physical generation.
+    fn previous_memory_frontier(
+        &self,
+        _identity: LexicalGenerationIdentity,
+    ) -> Option<LexicalFrontier> {
+        None
+    }
+
+    /// Record coverage accepted by the pinned-record merge. A false result requires native fallback.
+    #[must_use]
+    fn admit_memory_frontier(&self, _space: SpaceAddress, _frontier: LexicalFrontier) -> bool {
+        true
+    }
+
+    fn retrieve_facts(
+        &self,
+        space: SpaceAddress,
+        _identity: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<RankedItem>, LexicalError> {
+        self.retrieve(
+            space.namespace(),
+            &[space.space()],
+            query,
+            LexicalScope::StatementText,
+            config,
+        )
+    }
+
+    fn withdraw_generation(&self, _space: SpaceAddress, _identity: LexicalGenerationIdentity) {}
+
+    fn inspect_source(
+        &self,
+        _space: SpaceAddress,
+        _identity: LexicalGenerationIdentity,
+        _id: MemoryId,
+        _scope: LexicalScope,
+    ) -> Result<Option<LexicalSourceView>, LexicalError> {
+        Ok(None)
+    }
+
+    /// Search one admitted statement generation with a kind filter and a bounded shortlist.
+    fn retrieve_derived_statements(
+        &self,
+        _space: SpaceAddress,
+        _identity: LexicalGenerationIdentity,
+        _query: &LexicalQuery,
+        _kinds: &[LexicalDocumentKind],
+        _config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +143,8 @@ pub struct LexicalQuery {
     /// Each clause is an exact-adjacency phrase; AND-ed against
     /// the `terms` set.
     pub phrase_clauses: Vec<Vec<String>>,
+    /// Inferred content in cue order. Matches and adjacent terms add graded evidence.
+    pub content_terms: Vec<String>,
     pub filters: LexicalFilters,
 }
 
@@ -69,6 +156,12 @@ pub struct LexicalFilters {
     pub confidence_bucket: Option<RangeInclusive<u8>>,
     pub created_at_ms: Option<RangeInclusive<u64>>,
     pub extracted_at_ms: Option<RangeInclusive<u64>>,
+    /// An explicit normalized speaker name in memory text.
+    pub speaker: Option<String>,
+    pub record_time_ns: Option<RangeInclusive<u64>>,
+    pub event_time_ns: Option<RangeInclusive<u64>>,
+    /// Every supplied canonical entity must occur in the memory's indexed bindings.
+    pub entity_ids: Vec<EntityId>,
     /// Front-gate scope tag for memory and statement text. When non-empty,
     /// the boolean query adds a MUST clause matching any session in the list
     /// — BM25 ranks within that universe only.
@@ -112,6 +205,52 @@ pub struct RankedItem {
     pub snippet: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LexicalSourceView {
+    pub present: bool,
+    pub frontier: Option<LexicalFrontier>,
+}
+
+/// One memory shortlist and the coverage of the searcher that produced it.
+#[derive(Debug)]
+pub struct MemoryLexicalResult {
+    hits: Vec<RankedItem>,
+    frontier: Option<LexicalFrontier>,
+}
+
+impl MemoryLexicalResult {
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<RankedItem>, Option<LexicalFrontier>) {
+        (self.hits, self.frontier)
+    }
+}
+
+const FACT_DOCUMENT_KIND: u64 = 0;
+
+/// The derived statement index's document kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LexicalDocumentKind {
+    Occurrence = 1,
+    Relationship = 2,
+    GeneratedQuestion = 3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DerivedLexicalHit {
+    source: MemoryId,
+    id: StatementId,
+    kind: LexicalDocumentKind,
+    rank: u32,
+    score: f32,
+}
+
+impl DerivedLexicalHit {
+    #[must_use]
+    pub fn into_parts(self) -> (MemoryId, StatementId, LexicalDocumentKind, u32, f32) {
+        (self.source, self.id, self.kind, self.rank, self.score)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RankedItemId {
     Memory(MemoryId),
@@ -149,24 +288,54 @@ pub enum LexicalError {
 /// One space's open indexes and the readers held over them.
 struct SpaceReaders {
     lexical: Arc<SpaceLexical>,
-    memory_reader: IndexReader,
+    memory_reader: Arc<MemoryReader>,
+    _memory_watch: WatchHandle,
     statements_reader: IndexReader,
     /// The `IndexHandle::commit_generation` each cached reader was last
     /// `reload()`ed at. `u64::MAX` is the "never reloaded" sentinel — no real
     /// generation reaches it, so the first query on this bundle always
     /// reloads. Bumped only forward, matching the writer's monotonic counter.
-    memory_reloaded_gen: AtomicU64,
     statements_reloaded_gen: AtomicU64,
     last_used: AtomicU64,
 }
 
+struct MemoryReader {
+    handle: IndexHandle,
+    reader: IndexReader,
+    view: Mutex<Option<MemorySearcher>>,
+}
+
+struct MemorySearcher {
+    reload_generation: u64,
+    searcher: Searcher,
+    frontier: Option<LexicalFrontier>,
+}
+
 impl SpaceReaders {
     fn build(lexical: Arc<SpaceLexical>, last_used: u64) -> Result<Self, LexicalError> {
-        let memory_reader = lexical
+        let reader = lexical
             .memory_text
             .index
-            .reader()
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
             .map_err(|e| LexicalError::Internal(format!("memory reader: {e}")))?;
+        let memory_reader = Arc::new(MemoryReader {
+            handle: lexical.memory_text.clone(),
+            reader,
+            view: Mutex::new(None),
+        });
+        let watched = Arc::downgrade(&memory_reader);
+        let memory_watch = lexical
+            .memory_text
+            .index
+            .directory()
+            .watch(WatchCallback::new(move || {
+                if let Some(reader) = watched.upgrade() {
+                    reader.release_old_segments();
+                }
+            }))
+            .map_err(|error| LexicalError::Internal(format!("memory reader watch: {error}")))?;
         let statements_reader = lexical
             .statements
             .index
@@ -175,11 +344,60 @@ impl SpaceReaders {
         Ok(Self {
             lexical,
             memory_reader,
+            _memory_watch: memory_watch,
             statements_reader,
-            memory_reloaded_gen: AtomicU64::new(u64::MAX),
             statements_reloaded_gen: AtomicU64::new(u64::MAX),
             last_used: AtomicU64::new(last_used),
         })
+    }
+
+    fn statements_searcher(&self) -> Result<Searcher, LexicalError> {
+        let current = self.lexical.statements.commit_generation();
+        if self.statements_reloaded_gen.load(Ordering::Acquire) != current {
+            self.statements_reader.reload().map_err(|error| {
+                LexicalError::Internal(format!("statement reader reload: {error}"))
+            })?;
+            self.statements_reloaded_gen
+                .store(current, Ordering::Release);
+        }
+        Ok(self.statements_reader.searcher())
+    }
+}
+
+impl MemoryReader {
+    fn searcher(&self) -> Result<(Searcher, Option<LexicalFrontier>), LexicalError> {
+        let mut view = self
+            .view
+            .lock()
+            .map_err(|_| LexicalError::Internal("memory reader state unavailable".into()))?;
+        let current = self.handle.commit_generation();
+        if let Some(view) = view
+            .as_ref()
+            .filter(|view| view.reload_generation == current)
+        {
+            return Ok((view.searcher.clone(), view.frontier));
+        }
+        let (searcher, frontier) = self
+            .handle
+            .reload_covered_searcher(&self.reader)
+            .map_err(|error| LexicalError::Internal(format!("memory reader reload: {error}")))?
+            .ok_or_else(|| LexicalError::Internal("memory commit changed during reload".into()))?;
+        *view = Some(MemorySearcher {
+            reload_generation: current,
+            searcher: searcher.clone(),
+            frontier,
+        });
+        Ok((searcher, frontier))
+    }
+
+    /// A commit or merge releases cached deleted segments even without a search request.
+    fn release_old_segments(&self) {
+        if let Ok(mut view) = self.view.lock() {
+            *view = None;
+            if let Err(error) = self.reader.reload() {
+                tracing::warn!(%error, "memory lexical reader reload failed");
+            }
+        }
     }
 }
 
@@ -191,7 +409,14 @@ impl SpaceReaders {
 pub struct TantivyLexicalRetriever {
     indexes: Arc<LexicalIndexes>,
     readers: RwLock<HashMap<SpaceAddress, Arc<SpaceReaders>>>,
+    /// Admitted coverage survives reader replacement within the resident frontier cap.
+    admitted_frontiers: RwLock<HashMap<LexicalGenerationIdentity, AdmittedFrontier>>,
     clock: AtomicU64,
+}
+
+struct AdmittedFrontier {
+    frontier: LexicalFrontier,
+    last_used: AtomicU64,
 }
 
 impl TantivyLexicalRetriever {
@@ -200,6 +425,7 @@ impl TantivyLexicalRetriever {
         Self {
             indexes,
             readers: RwLock::new(HashMap::new()),
+            admitted_frontiers: RwLock::new(HashMap::new()),
             clock: AtomicU64::new(0),
         }
     }
@@ -210,16 +436,17 @@ impl TantivyLexicalRetriever {
 
     /// The space's readers, or `None` when the space has no lexical index on
     /// disk. A read never creates a space's index directories.
-    fn readers_for(&self, space: SpaceAddress) -> Result<Option<Arc<SpaceReaders>>, LexicalError> {
-        let Some(lexical) = self
-            .indexes
-            .get_existing(space)
-            .map_err(|e| LexicalError::Internal(e.to_string()))?
+    fn readers_for(
+        &self,
+        space: SpaceAddress,
+        expected: Option<LexicalGenerationIdentity>,
+    ) -> Result<Option<Arc<SpaceReaders>>, LexicalError> {
+        let opened = match expected {
+            Some(identity) => self.indexes.get_existing_generation(space, identity),
+            None => self.indexes.get_existing(space),
+        };
+        let Some(lexical) = opened.map_err(|error| LexicalError::Internal(error.to_string()))?
         else {
-            self.readers
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&space);
             return Ok(None);
         };
         {
@@ -239,6 +466,9 @@ impl TantivyLexicalRetriever {
             .readers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.indexes.owns(&fresh.lexical) {
+            return Ok(None);
+        }
         readers.insert(space, Arc::clone(&fresh));
         while readers.len() > self.indexes.resident_cap() {
             let evict = readers
@@ -257,39 +487,25 @@ impl TantivyLexicalRetriever {
     fn search_space(
         &self,
         space: SpaceAddress,
+        expected: Option<LexicalGenerationIdentity>,
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
-    ) -> Result<Vec<(f32, RankedItemId)>, LexicalError> {
-        let Some(readers) = self.readers_for(space)? else {
-            return Ok(Vec::new());
+    ) -> Result<SpaceSearch, LexicalError> {
+        let Some(readers) = self.readers_for(space, expected)? else {
+            return Ok(SpaceSearch::default());
         };
-        let (handle, reader, reloaded_gen) = match scope {
-            LexicalScope::MemoryText => (
-                &readers.lexical.memory_text,
-                &readers.memory_reader,
-                &readers.memory_reloaded_gen,
-            ),
+        let (handle, searcher, frontier) = match scope {
+            LexicalScope::MemoryText => {
+                let (searcher, frontier) = readers.memory_reader.searcher()?;
+                (&readers.lexical.memory_text, searcher, frontier)
+            }
             LexicalScope::StatementText => (
                 &readers.lexical.statements,
-                &readers.statements_reader,
-                &readers.statements_reloaded_gen,
+                readers.statements_searcher()?,
+                None,
             ),
         };
-        // Tantivy's default `ReloadPolicy::OnCommitWithDelay` may lag behind
-        // the writer's commits by up to ~50 ms. The indexer bumps this
-        // space's `commit_generation` after each commit; reload only when the
-        // generation this reader watches has advanced, then record the new
-        // value. Only this space's writer can cause this reader to reload, and
-        // the cached searcher reflects every committed write (invariant #7).
-        let current_gen = handle.commit_generation();
-        if reloaded_gen.load(Ordering::Acquire) != current_gen {
-            reader
-                .reload()
-                .map_err(|e| LexicalError::Internal(format!("reader reload: {e}")))?;
-            reloaded_gen.store(current_gen, Ordering::Release);
-        }
-        let searcher = reader.searcher();
         let q = build_query(query, handle, &searcher, scope)?;
         let collector = TopDocs::with_limit(config.top_k.max(1)).order_by_score();
 
@@ -297,8 +513,17 @@ impl TantivyLexicalRetriever {
             .search(&q, &collector)
             .map_err(|e| LexicalError::Internal(format!("search: {e}")))?;
 
-        project(hits, &searcher, handle, scope, config)
+        Ok(SpaceSearch {
+            hits: project(hits, &searcher, handle, scope, config)?,
+            frontier,
+        })
     }
+}
+
+#[derive(Default)]
+struct SpaceSearch {
+    hits: Vec<(f32, RankedItemId)>,
+    frontier: Option<LexicalFrontier>,
 }
 
 impl LexicalRetriever for TantivyLexicalRetriever {
@@ -319,9 +544,14 @@ impl LexicalRetriever for TantivyLexicalRetriever {
             if !probed.insert(*space) {
                 continue;
             }
-            let hits =
-                self.search_space(SpaceAddress::new(namespace, *space), query, scope, config)?;
-            merged.extend(hits.into_iter().map(|(score, id)| (score, order, id)));
+            let hits = self.search_space(
+                SpaceAddress::new(namespace, *space),
+                None,
+                query,
+                scope,
+                config,
+            )?;
+            merged.extend(hits.hits.into_iter().map(|(score, id)| (score, order, id)));
         }
         merged.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         merged.truncate(top_k);
@@ -335,6 +565,242 @@ impl LexicalRetriever for TantivyLexicalRetriever {
                 snippet: None,
             })
             .collect())
+    }
+
+    fn retrieve_memory(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<MemoryLexicalResult, LexicalError> {
+        validate_filters_for_scope(&query.filters, LexicalScope::MemoryText)?;
+        let SpaceSearch { hits, frontier } = self.search_space(
+            space,
+            Some(identity),
+            query,
+            LexicalScope::MemoryText,
+            config,
+        )?;
+        let hits = hits
+            .into_iter()
+            .zip(1u32..)
+            .map(|((score, id), rank)| RankedItem {
+                id,
+                rank,
+                score,
+                snippet: None,
+            })
+            .collect();
+        Ok(MemoryLexicalResult { hits, frontier })
+    }
+
+    fn previous_memory_frontier(
+        &self,
+        identity: LexicalGenerationIdentity,
+    ) -> Option<LexicalFrontier> {
+        let admitted = self
+            .admitted_frontiers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = admitted.get(&identity)?;
+        entry.last_used.fetch_max(self.tick(), Ordering::Relaxed);
+        Some(entry.frontier)
+    }
+
+    fn admit_memory_frontier(&self, space: SpaceAddress, frontier: LexicalFrontier) -> bool {
+        let mut admitted = self
+            .admitted_frontiers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.indexes.contains_generation(space, frontier.identity()) {
+            return false;
+        }
+        let entry = admitted
+            .entry(frontier.identity())
+            .or_insert_with(|| AdmittedFrontier {
+                frontier,
+                last_used: AtomicU64::new(0),
+            });
+        entry.last_used.store(self.tick(), Ordering::Relaxed);
+        if frontier.through_lsn() < entry.frontier.through_lsn() {
+            return false;
+        }
+        entry.frontier = frontier;
+        if admitted.len() > self.indexes.resident_cap() {
+            let evict = admitted
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(identity, _)| *identity)
+                .expect("frontier cache is non-empty while over its cap");
+            admitted.remove(&evict);
+        }
+        true
+    }
+
+    fn retrieve_facts(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<RankedItem>, LexicalError> {
+        validate_filters_for_scope(&query.filters, LexicalScope::StatementText)?;
+        Ok(self
+            .search_space(
+                space,
+                Some(identity),
+                query,
+                LexicalScope::StatementText,
+                config,
+            )?
+            .hits
+            .into_iter()
+            .zip(1u32..)
+            .map(|((score, id), rank)| RankedItem {
+                score,
+                id,
+                rank,
+                snippet: None,
+            })
+            .collect())
+    }
+
+    fn withdraw_generation(&self, space: SpaceAddress, identity: LexicalGenerationIdentity) {
+        self.indexes.withdraw_generation(space, identity);
+        let mut readers = self
+            .readers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if readers
+            .get(&space)
+            .is_some_and(|entry| entry.lexical.identity() == identity)
+        {
+            readers.remove(&space);
+        }
+        self.admitted_frontiers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&identity);
+    }
+
+    fn inspect_source(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        id: MemoryId,
+        scope: LexicalScope,
+    ) -> Result<Option<LexicalSourceView>, LexicalError> {
+        if id.namespace() != space.namespace() {
+            return Ok(None);
+        }
+        let Some(readers) = self.readers_for(space, Some(identity))? else {
+            return Ok(None);
+        };
+        let raw = id.to_be_bytes();
+        let (searcher, query, frontier) = match scope {
+            LexicalScope::MemoryText => {
+                let (searcher, frontier) = readers.memory_reader.searcher()?;
+                let field = field(&readers.lexical.memory_text.index.schema(), "memory_id")?;
+                let query = TermQuery::new(
+                    Term::from_field_bytes(field, &raw),
+                    IndexRecordOption::Basic,
+                );
+                (searcher, Box::new(query) as Box<dyn Query>, frontier)
+            }
+            LexicalScope::StatementText => {
+                let schema = readers.lexical.statements.index.schema();
+                let fields = [
+                    field(&schema, "fact_source")?,
+                    field(&schema, "derived_source")?,
+                ];
+                let clauses = fields
+                    .into_iter()
+                    .map(|field| {
+                        let term = Term::from_field_bytes(field, &raw);
+                        (
+                            Occur::Should,
+                            Box::new(TermQuery::new(term, IndexRecordOption::Basic))
+                                as Box<dyn Query>,
+                        )
+                    })
+                    .collect();
+                let Some((searcher, frontier)) = readers
+                    .lexical
+                    .statements
+                    .reload_covered_searcher(&readers.statements_reader)
+                    .map_err(|error| {
+                        LexicalError::Internal(format!("statement reader reload: {error}"))
+                    })?
+                else {
+                    return Ok(None);
+                };
+                (
+                    searcher,
+                    Box::new(BooleanQuery::new(clauses)) as Box<dyn Query>,
+                    frontier,
+                )
+            }
+        };
+        let hits = searcher
+            .search(&query, &TopDocs::with_limit(1).order_by_score())
+            .map_err(|error| LexicalError::Internal(error.to_string()))?;
+        Ok(Some(LexicalSourceView {
+            present: !hits.is_empty(),
+            frontier,
+        }))
+    }
+
+    fn retrieve_derived_statements(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        kinds: &[LexicalDocumentKind],
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
+        if config.top_k == 0 || kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = compose_text_input(&query.terms, &query.phrase_clauses, true);
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(readers) = self.readers_for(space, Some(identity))? else {
+            return Ok(Vec::new());
+        };
+        let handle = &readers.lexical.statements;
+        if handle.identity() != identity {
+            return Ok(Vec::new());
+        }
+        let Some(fields) = DerivedSearchFields::resolve(&handle.index.schema()) else {
+            return Ok(Vec::new());
+        };
+        let searcher = readers.statements_searcher()?;
+        let query = fields.query(handle, &text, kinds, &query.filters.session_ids)?;
+        let collector = TopDocs::with_limit(config.top_k).order_by_score();
+        let hits = searcher.search(&query, &collector).map_err(|error| {
+            LexicalError::Internal(format!("derived statement search: {error}"))
+        })?;
+        let mut projected = Vec::with_capacity(hits.len());
+        for ((score, address), rank) in hits.into_iter().zip(1u32..) {
+            if !score.is_finite() || config.min_score.is_some_and(|min| score < min) {
+                continue;
+            }
+            let doc = searcher.doc(address).map_err(|error| {
+                LexicalError::Internal(format!("derived statement document: {error}"))
+            })?;
+            if let Some((source, id, kind)) = fields.project(&doc, space, kinds) {
+                projected.push(DerivedLexicalHit {
+                    source,
+                    id,
+                    kind,
+                    rank,
+                    score,
+                });
+            }
+        }
+        Ok(projected)
     }
 }
 
@@ -378,6 +844,16 @@ fn validate_filters_for_scope(
             if filters.created_at_ms.is_some() {
                 return Err(LexicalError::QueryParseFailed(
                     "created_at_ms filter applies only to MemoryText".into(),
+                ));
+            }
+            if filters.speaker.is_some()
+                || filters.event_time_ns.is_some()
+                || filters.record_time_ns.is_some()
+                || !filters.entity_ids.is_empty()
+            {
+                return Err(LexicalError::QueryParseFailed(
+                    "speaker, record time, event time and entity filters apply only to MemoryText"
+                        .into(),
                 ));
             }
         }
@@ -460,37 +936,28 @@ fn build_query(
                     .get_field("kind")
                     .map_err(|e| LexicalError::Internal(format!("kind field: {e}")))?;
                 let term = Term::from_field_u64(field, memory_kind_to_u64(kind));
-                clauses.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-                ));
+                clauses.push(filter_clause(Box::new(TermQuery::new(
+                    term,
+                    IndexRecordOption::Basic,
+                ))));
             }
             if let Some(range) = f.created_at_ms.as_ref() {
                 let field = schema
                     .get_field("created_at")
                     .map_err(|e| LexicalError::Internal(format!("created_at field: {e}")))?;
-                clauses.push((Occur::Must, range_query_u64(field, range)));
+                clauses.push(filter_clause(range_query_u64(field, range)));
             }
             if !f.session_ids.is_empty() {
                 let field = schema
                     .get_field("session")
                     .map_err(|e| LexicalError::Internal(format!("context field: {e}")))?;
-                // `context IN [..]` = OR-group of TermQuery, wrapped as
-                // a single MUST so the BM25 scoring stays inside the
-                // requested context universe.
-                let inner: Vec<(Occur, Box<dyn tantivy::query::Query>)> = f
-                    .session_ids
-                    .iter()
-                    .map(|cid| -> (Occur, Box<dyn tantivy::query::Query>) {
-                        let term = Term::from_field_u64(field, *cid);
-                        (
-                            Occur::Should,
-                            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-                        )
-                    })
-                    .collect();
-                clauses.push((Occur::Must, Box::new(BooleanQuery::new(inner))));
+                clauses.push(filter_clause(Box::new(TermSetQuery::new(
+                    f.session_ids
+                        .iter()
+                        .map(|session| Term::from_field_u64(field, *session)),
+                ))));
             }
+            memory_filters(f, &schema, &mut clauses)?;
         }
         LexicalScope::StatementText => {
             if !f.session_ids.is_empty() {
@@ -552,20 +1019,202 @@ fn build_query(
 
     // ----- Empty query handling --------------------------------------------
     if clauses.is_empty() {
-        // Neither text nor filters → return zero results; build a
-        // boolean query with `Occur::MustNot` over the all-docs
-        // query so the searcher cleanly returns nothing without
-        // erroring.
-        return Ok(Box::new(BooleanQuery::new(vec![(
-            Occur::MustNot,
-            Box::new(tantivy::query::AllQuery) as Box<dyn Query>,
-        )])));
+        return Ok(Box::new(EmptyQuery));
+    }
+    match scope {
+        LexicalScope::MemoryText if !query.content_terms.is_empty() => {
+            add_content_clauses(field(&schema, "text")?, &query.content_terms, &mut clauses);
+        }
+        LexicalScope::StatementText => {
+            let kind = field(&schema, "document_kind")?;
+            let term = Term::from_field_u64(kind, FACT_DOCUMENT_KIND);
+            clauses.push(filter_clause(Box::new(TermQuery::new(
+                term,
+                IndexRecordOption::Basic,
+            ))));
+        }
+        LexicalScope::MemoryText => {}
     }
 
     Ok(Box::new(BooleanQuery::new(clauses)))
 }
 
+fn field(schema: &Schema, name: &str) -> Result<Field, LexicalError> {
+    schema
+        .get_field(name)
+        .map_err(|error| LexicalError::Internal(format!("{name} field: {error}")))
+}
+
+fn filter_clause(query: Box<dyn Query>) -> (Occur, Box<dyn Query>) {
+    (Occur::Must, Box::new(ConstScoreQuery::new(query, 0.0)))
+}
+
+struct DerivedSearchFields {
+    kind: Field,
+    id: Field,
+    source: Field,
+    text: Field,
+    session: Field,
+}
+
+impl DerivedSearchFields {
+    fn resolve(schema: &Schema) -> Option<Self> {
+        Some(Self {
+            kind: schema.get_field("document_kind").ok()?,
+            id: schema.get_field("derived_document_id").ok()?,
+            source: schema.get_field("derived_source").ok()?,
+            text: schema.get_field("derived_text").ok()?,
+            session: schema.get_field("derived_session").ok()?,
+        })
+    }
+
+    fn query(
+        &self,
+        handle: &IndexHandle,
+        text: &str,
+        kinds: &[LexicalDocumentKind],
+        sessions: &[u64],
+    ) -> Result<BooleanQuery, LexicalError> {
+        let text = QueryParser::for_index(&handle.index, vec![self.text])
+            .parse_query(text)
+            .map_err(|error| LexicalError::QueryParseFailed(error.to_string()))?;
+        let kinds = TermSetQuery::new(
+            kinds
+                .iter()
+                .map(|&kind| Term::from_field_u64(self.kind, kind as u64)),
+        );
+        let mut clauses = vec![(Occur::Must, text), filter_clause(Box::new(kinds))];
+        if !sessions.is_empty() {
+            clauses.push(filter_clause(Box::new(TermSetQuery::new(
+                sessions
+                    .iter()
+                    .map(|&session| Term::from_field_u64(self.session, session)),
+            ))));
+        }
+        Ok(BooleanQuery::new(clauses))
+    }
+
+    fn project(
+        &self,
+        doc: &TantivyDocument,
+        space: SpaceAddress,
+        kinds: &[LexicalDocumentKind],
+    ) -> Option<(MemoryId, StatementId, LexicalDocumentKind)> {
+        let kind_code = single_stored_value(doc, self.kind)?.as_u64()?;
+        let kind = kinds
+            .iter()
+            .copied()
+            .find(|&kind| kind as u64 == kind_code)?;
+        let key: &[u8; 33] = single_stored_value(doc, self.id)?
+            .as_bytes()?
+            .try_into()
+            .ok()?;
+        let source_bytes: [u8; 16] = single_stored_value(doc, self.source)?
+            .as_bytes()?
+            .try_into()
+            .ok()?;
+        let source = MemoryId::from_be_bytes(source_bytes);
+        let id = StatementId::from_bytes(key[17..].try_into().ok()?);
+        if u64::from(key[0]) != kind_code
+            || key[1..17] != source_bytes
+            || source.namespace() != space.namespace()
+            || source.is_null()
+            || source.reserved() != 0
+            || id.0.is_nil()
+        {
+            return None;
+        }
+        Some((source, id, kind))
+    }
+}
+
+fn single_stored_value(doc: &TantivyDocument, field: Field) -> Option<CompactDocValue<'_>> {
+    let mut values = doc.get_all(field);
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn memory_filters(
+    filters: &LexicalFilters,
+    schema: &Schema,
+    clauses: &mut Vec<(Occur, Box<dyn Query>)>,
+) -> Result<(), LexicalError> {
+    if let Some(speaker) = &filters.speaker {
+        let name = super::normalize_speaker_name(speaker);
+        let term = Term::from_field_text(field(schema, "speaker")?, &name);
+        clauses.push(filter_clause(Box::new(TermQuery::new(
+            term,
+            IndexRecordOption::Basic,
+        ))));
+    }
+    for (name, range) in [
+        ("record_time_ns", &filters.record_time_ns),
+        ("event_time_ns", &filters.event_time_ns),
+    ] {
+        if let Some(range) = range {
+            clauses.push(filter_clause(range_query_u64(field(schema, name)?, range)));
+        }
+    }
+    if !filters.entity_ids.is_empty() {
+        let field = field(schema, "entity_id")?;
+        for entity in &filters.entity_ids {
+            let term = Term::from_field_bytes(field, &entity.to_bytes());
+            clauses.push(filter_clause(Box::new(TermQuery::new(
+                term,
+                IndexRecordOption::Basic,
+            ))));
+        }
+    }
+    Ok(())
+}
+
+fn add_content_clauses(
+    field: Field,
+    content: &[String],
+    clauses: &mut Vec<(Occur, Box<dyn Query>)>,
+) {
+    const MAX_CONTENT_TERMS: usize = 16;
+    const MAX_CONTENT_TERM_BYTES: usize = 256;
+    let mut analyzer = BrainTokenizer::new();
+    let mut seen_terms = HashSet::new();
+    let mut seen_pairs = HashSet::new();
+    let mut previous = None;
+    for surface in content.iter().take(MAX_CONTENT_TERMS) {
+        if surface.len() > MAX_CONTENT_TERM_BYTES {
+            previous = None;
+            continue;
+        }
+        let mut stream = analyzer.token_stream(surface);
+        while stream.advance() {
+            let term = Term::from_field_text(field, &stream.token().text);
+            if seen_terms.len() == MAX_CONTENT_TERMS {
+                return;
+            }
+            if seen_terms.insert(term.clone()) {
+                let query = TermQuery::new(term.clone(), IndexRecordOption::WithFreqs);
+                clauses.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(Box::new(query), 0.25)),
+                ));
+            }
+            if let Some(left) = previous.replace(term.clone()) {
+                if seen_pairs.insert((left.clone(), term.clone())) {
+                    let mut phrase = PhraseQuery::new(vec![left, term]);
+                    phrase.set_slop(2);
+                    clauses.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(Box::new(phrase), 0.5)),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn range_query_u64(field: tantivy::schema::Field, range: &RangeInclusive<u64>) -> Box<dyn Query> {
+    if range.is_empty() {
+        return Box::new(EmptyQuery);
+    }
     Box::new(RangeQuery::new(
         Bound::Included(Term::from_field_u64(field, *range.start())),
         Bound::Included(Term::from_field_u64(field, *range.end())),

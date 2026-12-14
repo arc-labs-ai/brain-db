@@ -82,7 +82,7 @@ pub enum ResponseBody {
     Unlink(UnlinkResponse),
     /// Single-frame enumeration page.
     MemoryList(MemoryListResponseFrame),
-    MemoryInspect(MemoryInspectResponse),
+    MemoryInspect(Box<MemoryInspectResponse>),
     MemoryFeedback(MemoryFeedbackResponse),
     /// Single-frame typed-graph export page. Nodes and edges may repeat across pages.
     GraphFetch(GraphFetchResponseFrame),
@@ -571,6 +571,7 @@ mod tests {
     #[test]
     fn recall_response_round_trips() {
         round_trip(ResponseBody::Recall(RecallResponseFrame {
+            event_result: None,
             trace: None,
             shape: AnswerShapeWire::Singular,
             shape_disposition: ShapeDispositionWire::Honoured,
@@ -649,6 +650,7 @@ mod tests {
             RecallTraceRetrieverStatus, RecallTraceStatementSource,
         };
         round_trip(ResponseBody::Recall(RecallResponseFrame {
+            event_result: None,
             shape: AnswerShapeWire::Empty,
             shape_disposition: ShapeDispositionWire::Honoured,
             empty_reason: Some(EmptyReasonWire::NoCell),
@@ -997,6 +999,7 @@ mod tests {
         // 3-frame sequence and verify ordering survives.
         let seq: Vec<ResponseBody> = vec![
             ResponseBody::Recall(RecallResponseFrame {
+                event_result: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1012,6 +1015,7 @@ mod tests {
                 estimated_remaining: Some(10),
             }),
             ResponseBody::Recall(RecallResponseFrame {
+                event_result: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1027,6 +1031,7 @@ mod tests {
                 estimated_remaining: Some(5),
             }),
             ResponseBody::Recall(RecallResponseFrame {
+                event_result: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1063,6 +1068,7 @@ mod tests {
         // Streaming variants report Some(...).
         assert_eq!(
             ResponseBody::Recall(RecallResponseFrame {
+                event_result: None,
                 trace: None,
                 shape: AnswerShapeWire::Passages,
                 shape_disposition: ShapeDispositionWire::NotDeclared,

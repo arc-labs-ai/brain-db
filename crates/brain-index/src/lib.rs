@@ -35,6 +35,7 @@ pub mod graph_retriever;
 pub mod hnsw;
 pub mod hype_hnsw;
 pub mod idmap;
+mod lexical_cipher;
 pub mod params;
 pub mod persistence;
 pub mod rebuild;
@@ -66,6 +67,10 @@ pub use hype_hnsw::{
     hype_default_params, HypeHnswError, HypeHnswIndex, RebuildReport as HypeRebuildReport,
 };
 pub use idmap::{IdMap, IdMapError};
+pub use lexical_cipher::{
+    LexicalCipher, LexicalCipherError, LexicalFileBinding, LexicalFileRecord,
+    LexicalGenerationIdentity, LexicalRecordKind,
+};
 pub use params::{IndexParams, IndexParamsError, MAX_LAYER, VECTOR_DIM};
 pub use persistence::{
     load_derived_snapshot, save_derived_snapshot, DerivedBody, LoadedDerived, ParamsFingerprint,

@@ -12,20 +12,83 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use brain_index::{IndexHandle, LexicalIndexes, LexicalScope, SpaceAddress, WriterPermit};
+use brain_index::{
+    IndexHandle, LexicalCipherError, LexicalIndexes, LexicalOpenError, LexicalScope, SpaceAddress,
+    SpaceLexical, WriterPermit,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum CheckoutError {
+    #[error(transparent)]
+    CustodyUnavailable(LexicalOpenError),
+    #[error(transparent)]
+    Open(LexicalOpenError),
+    #[error("lexical writer admission has a different owner or scope")]
+    OwnerMismatch,
+    #[error("could not resolve the lexical schema: {0}")]
+    Schema(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("could not open the lexical writer: {0}")]
+    Writer(#[source] tantivy::TantivyError),
+}
+
+impl From<LexicalOpenError> for CheckoutError {
+    fn from(error: LexicalOpenError) -> Self {
+        match error {
+            LexicalOpenError::Key {
+                source: LexicalCipherError::Unavailable,
+                ..
+            } => Self::CustodyUnavailable(error),
+            _ => Self::Open(error),
+        }
+    }
+}
+
+impl From<CheckoutError> for String {
+    fn from(error: CheckoutError) -> Self {
+        error.to_string()
+    }
+}
 
 /// Build the group-commit `IndexWriter` shared by both indexers: one writer
 /// thread, on the heap [`super::writer_heap::bytes`] holds for every lexical
-/// writer in this process. A caller must hold a [`WriterPermit`] before calling
-/// it; the permit, not this function, bounds how many writer heaps exist.
-pub fn build_indexer_writer(
-    handle: &IndexHandle,
-) -> Result<tantivy::IndexWriter, tantivy::TantivyError> {
+/// writer in this process. The caller holds a writer permit.
+fn build_indexer_writer(
+    indexes: &LexicalIndexes,
+    space: SpaceAddress,
+    scope: LexicalScope,
+    lexical: &SpaceLexical,
+) -> Result<tantivy::IndexWriter, CheckoutError> {
+    let handle = admit_handle(indexes, space, scope, lexical)?;
     handle
         .index
         .writer_with_num_threads(1, super::writer_heap::bytes())
+        .map_err(CheckoutError::Writer)
+}
+
+fn scope_handle(lexical: &SpaceLexical, scope: LexicalScope) -> &IndexHandle {
+    match scope {
+        LexicalScope::MemoryText => &lexical.memory_text,
+        LexicalScope::StatementText => &lexical.statements,
+    }
+}
+
+fn admit_handle<'a>(
+    indexes: &LexicalIndexes,
+    space: SpaceAddress,
+    scope: LexicalScope,
+    lexical: &'a SpaceLexical,
+) -> Result<&'a IndexHandle, CheckoutError> {
+    let handle = scope_handle(lexical, scope);
+    if handle.space != space || handle.scope != scope || handle.identity() != lexical.identity() {
+        return Err(CheckoutError::OwnerMismatch);
+    }
+    let admission = indexes.dirs().admit(space, handle.identity(), scope)?;
+    if admission.identity() != handle.identity() || admission.scope() != scope {
+        return Err(CheckoutError::OwnerMismatch);
+    }
+    Ok(handle)
 }
 
 pub struct SpaceWriters<F> {
@@ -40,25 +103,25 @@ pub struct OpenWriter<F> {
     pub writer: tantivy::IndexWriter,
     pub fields: F,
     pub commit_gen: Arc<AtomicU64>,
+    /// The admitting bundle identifies the directory and its reload counter.
+    lexical: Weak<SpaceLexical>,
     last_used: u64,
     /// Held for as long as the writer exists; dropping it returns the slot to
     /// the pool, so a writer can never outlive its permit.
     _permit: WriterPermit,
 }
 
-pub enum Checkout<F> {
+pub enum Checkout<F, E> {
     /// The space's writer, removed from the pool. The caller must return it
-    /// with `give_back` or drop it with `discard`. Boxed so the three
-    /// payload-free variants don't each carry the writer's footprint.
+    /// with `give_back` or drop it with `discard`.
     Ready(Box<OpenWriter<F>>),
     /// This space is quiesced for a rebuild. Its ops stay batched.
     Quiesced,
     /// Every writer permit is held and no open writer could be closed to free
     /// one. The caller leaves the batch pending and retries on its next pass.
     NoPermit,
-    /// The space's index, writer, or schema fields could not be opened or
-    /// resolved. The caller logs and drops this space's batch only.
-    Failed(String),
+    /// The space's index, writer, or schema fields were refused.
+    Failed(E),
 }
 
 impl<F> SpaceWriters<F> {
@@ -70,10 +133,6 @@ impl<F> SpaceWriters<F> {
             quiesced: HashSet::new(),
             clock: 0,
         }
-    }
-
-    pub fn scope(&self) -> LexicalScope {
-        self.scope
     }
 
     pub fn indexes(&self) -> &Arc<LexicalIndexes> {
@@ -100,40 +159,63 @@ impl<F> SpaceWriters<F> {
     /// Check out the space's writer. Opening or creating the space's index
     /// and building its writer touch the disk, so they run on the blocking
     /// pool, never on the shard's executor.
-    pub async fn checkout<R>(&mut self, space: SpaceAddress, resolve: R) -> Checkout<F>
+    pub async fn checkout<R, E>(&mut self, space: SpaceAddress, resolve: R) -> Checkout<F, E>
     where
-        R: FnOnce(&IndexHandle) -> Result<F, String> + Send + 'static,
+        R: FnOnce(&IndexHandle) -> Result<F, E> + Send + 'static,
         F: Send + 'static,
+        E: From<CheckoutError> + Send + 'static,
     {
         if self.quiesced.contains(&space) {
             return Checkout::Quiesced;
         }
+        let scope = self.scope;
         if let Some(open) = self.open.remove(&space) {
-            return Checkout::Ready(Box::new(open));
+            let indexes = Arc::clone(&self.indexes);
+            let retained = glommio::executor()
+                .spawn_blocking(move || -> Result<_, CheckoutError> {
+                    let Some(previous) = open.lexical.upgrade() else {
+                        return Ok(None);
+                    };
+                    let current = indexes.get_existing(space)?;
+                    let Some(current) = current.filter(|current| Arc::ptr_eq(current, &previous))
+                    else {
+                        return Ok(None);
+                    };
+                    admit_handle(&indexes, space, scope, &current)?;
+                    Ok(Some(open))
+                })
+                .await;
+            match retained {
+                Ok(Some(open)) => return Checkout::Ready(Box::new(open)),
+                Ok(None) => {}
+                Err(error) => return Checkout::Failed(error.into()),
+            }
         }
         let Some(permit) = self.acquire_permit() else {
             self.indexes.writers().request_release();
             return Checkout::NoPermit;
         };
         let indexes = Arc::clone(&self.indexes);
-        let scope = self.scope;
         let built = glommio::executor()
-            .spawn_blocking(move || -> Result<_, String> {
-                let lexical = indexes.get(space).map_err(|error| error.to_string())?;
-                let handle = match scope {
-                    LexicalScope::MemoryText => &lexical.memory_text,
-                    LexicalScope::StatementText => &lexical.statements,
-                };
+            .spawn_blocking(move || -> Result<_, E> {
+                let lexical = indexes.get(space).map_err(CheckoutError::from)?;
+                let handle = scope_handle(&lexical, scope);
                 let fields = resolve(handle)?;
-                let writer = build_indexer_writer(handle).map_err(|error| error.to_string())?;
-                Ok((writer, fields, handle.commit_generation_counter()))
+                let writer = build_indexer_writer(&indexes, space, scope, &lexical)?;
+                Ok((
+                    writer,
+                    fields,
+                    handle.commit_generation_counter(),
+                    Arc::downgrade(&lexical),
+                ))
             })
             .await;
         match built {
-            Ok((writer, fields, commit_gen)) => Checkout::Ready(Box::new(OpenWriter {
+            Ok((writer, fields, commit_gen, lexical)) => Checkout::Ready(Box::new(OpenWriter {
                 writer,
                 fields,
                 commit_gen,
+                lexical,
                 last_used: self.tick(),
                 _permit: permit,
             })),
@@ -150,14 +232,7 @@ impl<F> SpaceWriters<F> {
         }
         // Closing an idle writer frees its permit. A writer in the pool holds
         // no uncommitted work, so this loses nothing.
-        let least_recent = self
-            .open
-            .iter()
-            .min_by_key(|(_, open)| open.last_used)
-            .map(|(space, _)| *space);
-        if let Some(space) = least_recent {
-            drop(self.open.remove(&space));
-        }
+        self.evict_idle();
         writers.try_acquire()
     }
 
@@ -166,22 +241,37 @@ impl<F> SpaceWriters<F> {
     /// no uncommitted work, so nothing is lost. An indexer with nothing pooled
     /// leaves the request for the one that holds the permits.
     pub fn release_idle(&mut self) {
-        let writers = self.indexes.writers();
-        if !writers.release_requested() {
-            return;
-        }
-        let least_recent = self
-            .open
-            .iter()
-            .min_by_key(|(_, open)| open.last_used)
-            .map(|(space, _)| *space);
-        if let Some(space) = least_recent {
-            drop(self.open.remove(&space));
-            writers.clear_release_request();
+        if self.indexes.writers().release_requested() && self.evict_idle() {
+            self.indexes.writers().clear_release_request();
         }
     }
 
+    fn evict_idle(&mut self) -> bool {
+        let least_recent = self
+            .open
+            .iter()
+            .min_by_key(|(_, open)| (open.lexical.strong_count() != 0, open.last_used))
+            .map(|(space, _)| *space);
+        least_recent
+            .and_then(|space| self.open.remove(&space))
+            .is_some()
+    }
+
+    /// Park a committed writer for revalidation on its next checkout.
     pub fn give_back(&mut self, space: SpaceAddress, mut open: OpenWriter<F>) {
+        let Some(lexical) = open.lexical.upgrade() else {
+            return;
+        };
+        if self.quiesced.contains(&space)
+            || lexical.space != space
+            || !self.indexes.owns(&lexical)
+            || !Arc::ptr_eq(
+                &open.commit_gen,
+                &scope_handle(&lexical, self.scope).commit_generation_counter(),
+            )
+        {
+            return;
+        }
         open.last_used = self.tick();
         self.open.insert(space, open);
     }

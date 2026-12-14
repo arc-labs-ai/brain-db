@@ -18,19 +18,30 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use brain_core::nodes::{
+    statement::{EvidenceSpan, FactObjectKey},
+    EventId, EventIdentity, EventInterval, EventRole, EventSourceKey, EventTime, EventTimeBasis,
+    EventTimePrecision, UnresolvedEventTimeReason,
+};
 use brain_core::{
     EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, SessionId, SpaceId,
-    StatementId, StatementKind, SubjectId,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectId,
 };
 use brain_extractors::{ExtractedItem, RelationMention, StatementMention};
 use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::space_schema::{PredicateDecl, SpaceSchemaDecls};
 use brain_metadata::{
-    normalize_name, ClaimRoles, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
-    DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
-    QualifiedName, SpaceStatementDocument, MAX_DERIVED_ENTITIES, MAX_DERIVED_QUESTIONS,
-    MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    normalize_name, ClaimRoles, DerivationCandidateKey, DerivationSettlement, DerivedCounts,
+    DerivedDocumentPath, DerivedEntity, DerivedEvent, DerivedGraph, DerivedNode, DerivedObject,
+    DerivedRelation, DerivedRetraction, DerivedSearchDocument, DerivedStatement, ExtractionAttempt,
+    ExtractionAttemptStatus, ExtractionCandidateProposal, ExtractionDropReason,
+    ExtractionDropStage, ExtractionOverflow, ExtractionTarget, OccurrenceAssertion,
+    OccurrenceProjection, OccurrenceRole, QualifiedName, SourceSpan, SpaceStatementDocument,
+    MAX_DERIVATION_CANDIDATES, MAX_DERIVED_ENTITIES, MAX_DERIVED_QUESTIONS, MAX_DERIVED_RELATIONS,
+    MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    MAX_OCCURRENCE_RECORDS,
 };
+use uuid::Uuid;
 
 use super::extractor::{statement_subject_mintable, RETRACT_MIN_CONFIDENCE};
 
@@ -42,7 +53,6 @@ pub const SPACE_TARGETS_PER_CYCLE: usize = 2;
 
 /// The entity type a statement or relation endpoint takes when no extracted
 /// entity mention names it.
-const CONCEPT_TYPE: &str = "brain:Concept";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceDerivationTarget {
@@ -69,6 +79,7 @@ impl SpaceDerivationTarget {
 #[derive(Clone, Debug)]
 pub struct SpaceDerivationInput {
     memory_id: MemoryId,
+    extraction_scope: Option<(Uuid, u64)>,
     active: Option<ActiveDerivationInput>,
 }
 
@@ -101,6 +112,7 @@ impl SpaceDerivationInput {
     ) -> Self {
         Self {
             memory_id,
+            extraction_scope: None,
             active: Some(ActiveDerivationInput {
                 speaker: None,
                 text,
@@ -117,6 +129,7 @@ impl SpaceDerivationInput {
     pub fn stale(memory_id: MemoryId) -> Self {
         Self {
             memory_id,
+            extraction_scope: None,
             active: None,
         }
     }
@@ -139,6 +152,26 @@ impl SpaceDerivationInput {
             .expect("pipeline input is active")
             .speaker = speaker;
         self
+    }
+
+    pub fn with_extraction_scope(mut self, generation: Uuid, revision: u64) -> Self {
+        self.extraction_scope = Some((generation, revision));
+        self
+    }
+
+    pub fn source_revision(&self) -> Option<u64> {
+        self.extraction_scope.map(|(_, revision)| revision)
+    }
+
+    fn candidate_key(&self, position: u32) -> DerivationCandidateKey {
+        let (generation, revision) = self.extraction_scope.unwrap_or((Uuid::nil(), 0));
+        DerivationCandidateKey::new(generation, self.memory_id, revision, position)
+    }
+
+    pub const MAX_PROVIDER_POSITION: u32 = u32::MAX / EFFECTS_PER_CANDIDATE;
+
+    pub fn provider_candidate_key(&self, position: u32) -> DerivationCandidateKey {
+        self.candidate_key(position * EFFECTS_PER_CANDIDATE)
     }
 
     pub fn speaker(&self) -> Option<&str> {
@@ -192,15 +225,36 @@ impl SpaceDerivationInput {
 pub struct SpaceDerivationCommitted {
     counts: DerivedCounts,
     documents: Vec<SpaceStatementDocument>,
+    search_documents: Vec<(MemoryId, StatementId)>,
 }
 
 impl SpaceDerivationCommitted {
     pub fn new(counts: DerivedCounts, documents: Vec<SpaceStatementDocument>) -> Self {
-        Self { counts, documents }
+        Self {
+            counts,
+            documents,
+            search_documents: Vec::new(),
+        }
+    }
+
+    pub fn with_search_documents(
+        mut self,
+        documents: impl IntoIterator<Item = (MemoryId, StatementId)>,
+    ) -> Self {
+        self.search_documents.extend(documents);
+        self
     }
 
     pub fn counts(&self) -> DerivedCounts {
         self.counts
+    }
+
+    pub fn fact_documents(&self) -> &[SpaceStatementDocument] {
+        &self.documents
+    }
+
+    pub fn search_documents(&self) -> &[(MemoryId, StatementId)] {
+        &self.search_documents
     }
 
     pub fn into_documents(self) -> Vec<SpaceStatementDocument> {
@@ -324,18 +378,49 @@ impl SpaceVocabulary {
         out
     }
 
-    /// The declared predicate whose local name `emitted` carries, if any.
-    fn predicate(&self, emitted: &QualifiedName) -> Option<&PredicateDecl> {
-        self.schema
-            .as_ref()?
-            .predicates()
-            .find(|decl| decl.name().local_name() == emitted.name())
+    fn resolve_entity_type(&self, emitted: &str) -> CandidateResult<QualifiedName> {
+        let name = QualifiedName::parse(emitted.trim())
+            .map_err(|_| normalize(ExtractionDropReason::InvalidShape))?;
+        if let Some(declared) = self
+            .entity_labels
+            .iter()
+            .find(|label| label.as_str() == name.as_str())
+        {
+            return QualifiedName::parse(declared)
+                .map_err(|_| normalize(ExtractionDropReason::InvalidShape));
+        }
+        let mut labels = self.entity_labels.iter().filter(|label| {
+            label
+                .rsplit_once(':')
+                .is_some_and(|(_, local)| local == name.name())
+        });
+        if let Some(declared) = labels.next() {
+            if labels.next().is_some() {
+                return Err(resolve(ExtractionDropReason::AmbiguousEntity));
+            }
+            return QualifiedName::parse(declared)
+                .map_err(|_| normalize(ExtractionDropReason::InvalidShape));
+        }
+        brain_core::validate_namespace_name(name.namespace())
+            .map_err(|_| normalize(ExtractionDropReason::InvalidShape))?;
+        brain_protocol::schema::validator::validate_schema_name(name.name())
+            .map_err(|_| normalize(ExtractionDropReason::InvalidShape))?;
+        Ok(name)
     }
 
-    /// `emitted`, or the declared predicate its local name names.
+    /// The declared predicate whose local name `emitted` carries, if any.
+    fn predicate(&self, emitted: &QualifiedName) -> Option<&PredicateDecl> {
+        self.schema.as_ref()?.predicates().find(|decl| {
+            decl.name()
+                .local_name()
+                .eq_ignore_ascii_case(emitted.name())
+        })
+    }
+
     fn resolve_predicate(&self, emitted: QualifiedName) -> QualifiedName {
         self.predicate(&emitted)
             .and_then(|decl| QualifiedName::parse(decl.name().as_str()).ok())
+            .or_else(|| QualifiedName::parse(&emitted.as_str().to_ascii_lowercase()).ok())
             .unwrap_or(emitted)
     }
 
@@ -355,6 +440,8 @@ impl SpaceVocabulary {
 
 /// The prefix of a system entity-type label.
 const SYSTEM_PREFIX: &str = "brain:";
+const EFFECTS_PER_CANDIDATE: u32 = 8;
+const CONCEPT_TYPE: &str = "brain:Concept";
 
 fn kind_label(kind: Option<StatementKind>) -> &'static str {
     match kind {
@@ -402,6 +489,53 @@ pub enum DerivationMemberOutcome {
     /// The member's derivation was refused and nothing of it was written;
     /// the other members are unaffected.
     Refused(String),
+}
+
+/// One source settlement and the dispositions committed with it.
+pub struct SpaceDerivationMember {
+    memory_id: MemoryId,
+    settlement: DerivationSettlement,
+    attempt: ExtractionAttempt,
+    overflow: ExtractionOverflow,
+}
+
+impl SpaceDerivationMember {
+    pub fn new(
+        memory_id: MemoryId,
+        settlement: DerivationSettlement,
+        attempt: ExtractionAttempt,
+        overflow: ExtractionOverflow,
+    ) -> Self {
+        Self {
+            memory_id,
+            settlement,
+            attempt,
+            overflow,
+        }
+    }
+
+    pub fn settlement(&self) -> &DerivationSettlement {
+        &self.settlement
+    }
+
+    pub fn attempt(&self) -> &ExtractionAttempt {
+        &self.attempt
+    }
+
+    pub fn overflow(&self) -> ExtractionOverflow {
+        self.overflow
+    }
+
+    pub fn into_parts(self) -> (MemoryId, DerivationSettlement, ExtractionAttempt) {
+        (self.memory_id, self.settlement, self.attempt)
+    }
+
+    pub fn graph_mut(&mut self) -> Option<&mut DerivedGraph> {
+        match &mut self.settlement {
+            DerivationSettlement::Graph(graph) => Some(graph),
+            DerivationSettlement::Abandoned { .. } => None,
+        }
+    }
 }
 
 /// The exact-space owner as the extractor sees it.
@@ -457,7 +591,7 @@ pub trait SpaceDerivationPort {
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
-        settlements: Vec<(MemoryId, DerivationSettlement)>,
+        settlements: Vec<(MemoryId, DerivationSettlement, ExtractionAttempt)>,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
     /// Settle the still-inactive prefix of a stale batch, subject to the same
     /// bounds as a derivation batch. The first reactivated memory and the
@@ -469,10 +603,11 @@ pub trait SpaceDerivationPort {
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
 }
 
-/// A derivation graph planned from extracted items, and how many items it left out.
+/// A source's generation graph and every admitted candidate disposition.
 pub struct PlannedSpaceGraph {
     graph: DerivedGraph,
-    dropped: u32,
+    attempt: ExtractionAttempt,
+    overflow: ExtractionOverflow,
 }
 
 impl PlannedSpaceGraph {
@@ -480,687 +615,946 @@ impl PlannedSpaceGraph {
         self.graph
     }
 
-    /// Items left out: first-person statements and retractions, retractions
-    /// below [`RETRACT_MIN_CONFIDENCE`] or of a memory-anchored subject,
-    /// statements, retractions and relations with an invalid name, items with
-    /// an invalid text or confidence, endpoints that name no mintable
-    /// referent, entity items when the memory has no subject, and items
-    /// beyond the per-record caps.
+    pub fn into_parts(self) -> (DerivedGraph, ExtractionAttempt, ExtractionOverflow) {
+        (self.graph, self.attempt, self.overflow)
+    }
+
     pub fn dropped(&self) -> u32 {
-        self.dropped
+        self.attempt
+            .candidates()
+            .iter()
+            .filter(|(_, proposal)| matches!(proposal, ExtractionCandidateProposal::Dropped { .. }))
+            .count() as u32
     }
 }
 
-/// Maps one memory's extracted items to its derivation graph; its entities
-/// carry no duplicate-search verdict until [`resolve_planned_entities`].
-///
-/// - Entity mentions dedupe on (type, normalised surface), keeping the most
-///   confident spelling. A mention with no parsable type is a
-///   `brain:Concept`, unless a typed mention names the same surface.
-/// - A statement or relation endpoint resolves by normalised surface to the
-///   most confident mention of that surface. An unmatched endpoint becomes a
-///   `brain:Concept` entity when its surface names a mintable referent, and
-///   its item is dropped otherwise (a pronoun, a date, a quantity).
-/// - A memory-anchored statement takes the memory as its subject.
-/// - A retraction at or above [`RETRACT_MIN_CONFIDENCE`] whose subject is an
-///   entity surface withdraws that cell's matching claims; its endpoints
-///   resolve like a statement's. Retractions take entity slots before
-///   statements and relations, at most [`MAX_DERIVED_RETRACTIONS`] by
-///   descending confidence, and a repeated retraction is kept once.
-/// - An Event without a time is a Fact; a time on a non-Event is ignored.
-/// - Statements and relations are kept by descending confidence up to their
-///   caps; their endpoints take entity slots first, and the remaining slots
-///   go to the most confident unreferenced mentions.
-/// - A memory requires a contributor subject.
-/// - A predicate or relation type resolves through `vocabulary` to the
-///   space's declaration of its local name; a declared predicate's
-///   statements are single-valued exactly when the declaration is.
+type CandidateDrop = (ExtractionDropStage, ExtractionDropReason);
+type CandidateResult<T> = Result<T, CandidateDrop>;
+pub type CandidateProjection<'a> =
+    Result<&'a ExtractedItem, (ExtractionDropStage, ExtractionDropReason)>;
+type CandidateInput<'a> = (u32, CandidateProjection<'a>);
+
+fn resolve(reason: ExtractionDropReason) -> CandidateDrop {
+    (ExtractionDropStage::Resolve, reason)
+}
+
+fn normalize(reason: ExtractionDropReason) -> CandidateDrop {
+    (ExtractionDropStage::Normalize, reason)
+}
+
+fn duplicate() -> CandidateDrop {
+    (ExtractionDropStage::Dedup, ExtractionDropReason::Duplicate)
+}
+
+fn limit() -> CandidateDrop {
+    normalize(ExtractionDropReason::Refused)
+}
+
+fn proposal(result: CandidateResult<ExtractionTarget>) -> ExtractionCandidateProposal {
+    match result {
+        Ok(target) => ExtractionCandidateProposal::Apply(target),
+        Err((stage, reason)) => ExtractionCandidateProposal::Dropped { stage, reason },
+    }
+}
+
+/// Plans source-bound proposals in candidate order within each confidence tier.
 pub fn plan_space_graph(
     input: &SpaceDerivationInput,
     items: &[ExtractedItem],
     vocabulary: &SpaceVocabulary,
 ) -> Result<PlannedSpaceGraph, SpaceDerivationPortError> {
+    let overflow = match items.len().saturating_sub(MAX_DERIVATION_CANDIDATES) {
+        0 => ExtractionOverflow::None,
+        count => ExtractionOverflow::Counted(count as u64),
+    };
+    plan_tracked_space_graph(
+        input,
+        items
+            .iter()
+            .take(MAX_DERIVATION_CANDIDATES)
+            .enumerate()
+            .map(|(index, item)| (index as u32, Ok(item))),
+        vocabulary,
+        ExtractionAttemptStatus::Complete,
+        overflow,
+    )
+}
+
+pub fn plan_tracked_space_graph<'a>(
+    input: &'a SpaceDerivationInput,
+    items: impl ExactSizeIterator<Item = CandidateInput<'a>>,
+    vocabulary: &'a SpaceVocabulary,
+    status: ExtractionAttemptStatus,
+    overflow: ExtractionOverflow,
+) -> Result<PlannedSpaceGraph, SpaceDerivationPortError> {
     input.require_contributor()?;
-    let mut planner = Planner::new(vocabulary);
-    for item in items {
-        planner.offer(input.text(), input.speaker(), item);
+    let mut planner = Planner::new(input, vocabulary, items.len());
+    for (position, item) in items {
+        planner.offer(position, item);
     }
-    Ok(planner.finish(input.text()))
+    planner.finish(status, overflow)
 }
 
-struct MentionCandidate {
-    entity_type: QualifiedName,
-    spelling: String,
-    surface: String,
-    confidence: f32,
-    /// False when the extractor named no parsable type and the mention took
-    /// `brain:Concept`.
-    typed: bool,
-    order: usize,
+type OccurrenceIdentity = (EvidenceSpan, String, Vec<(u8, EvidenceSpan)>);
+
+struct Planner<'a> {
+    input: &'a SpaceDerivationInput,
+    vocabulary: &'a SpaceVocabulary,
+    remaining: usize,
+    candidates: Vec<(DerivationCandidateKey, ExtractionCandidateProposal)>,
+    items: Vec<(DerivationCandidateKey, &'a ExtractedItem)>,
+    entities: Vec<DerivedEntity>,
+    entity_slots: HashMap<(String, String), u16>,
+    surfaces: HashMap<String, Option<u16>>,
+    statements: Vec<DerivedStatement>,
+    fact_keys:
+        std::collections::HashSet<(EntityId, String, FactObjectKey, EvidenceSpan, StatementKind)>,
+    relations: Vec<DerivedRelation>,
+    retractions: Vec<DerivedRetraction>,
+    occurrences: Vec<OccurrenceProjection>,
+    occurrence_spans: Vec<OccurrenceIdentity>,
+    documents: Vec<DerivedSearchDocument>,
+    events: Vec<DerivedEvent>,
+    questions: usize,
+    overflow: u64,
 }
 
-enum Endpoint {
-    Memory,
-    Surface { spelling: String, surface: String },
-}
-
-enum ObjectCandidate {
-    Text(String),
-    Surface { spelling: String, surface: String },
-}
-
-struct StatementCandidate {
-    kind: StatementKind,
-    subject: Endpoint,
-    predicate: QualifiedName,
-    object: ObjectCandidate,
-    confidence: f32,
-    extractor_id: ExtractorId,
-    is_stateful: bool,
-    event_at_unix_nanos: Option<u64>,
-    roles: Option<ClaimRoles>,
-    order: usize,
-}
-
-struct RetractionCandidate {
-    spelling: String,
-    surface: String,
-    predicate: QualifiedName,
-    object: ObjectCandidate,
-    confidence: f32,
-    order: usize,
-}
-
-struct RelationCandidate {
-    relation_type: QualifiedName,
-    from_spelling: String,
-    from_surface: String,
-    to_spelling: String,
-    to_surface: String,
-    confidence: f32,
-    extractor_id: ExtractorId,
-    order: usize,
-}
-
-struct Planner<'v> {
-    vocabulary: &'v SpaceVocabulary,
-    mentions: Vec<MentionCandidate>,
-    mention_index: HashMap<(String, String), usize>,
-    statements: Vec<StatementCandidate>,
-    questions: Vec<DerivedStatement>,
-    occurrences: Vec<(brain_metadata::OccurrenceAssertion, ExtractorId)>,
-    retractions: Vec<RetractionCandidate>,
-    relations: Vec<RelationCandidate>,
-    dropped: u32,
-    order: usize,
-}
-
-impl<'v> Planner<'v> {
-    fn new(vocabulary: &'v SpaceVocabulary) -> Self {
+impl<'a> Planner<'a> {
+    fn new(
+        input: &'a SpaceDerivationInput,
+        vocabulary: &'a SpaceVocabulary,
+        admitted: usize,
+    ) -> Self {
         Self {
+            input,
             vocabulary,
-            mentions: Vec::new(),
-            mention_index: HashMap::new(),
+            remaining: MAX_DERIVATION_CANDIDATES.saturating_sub(admitted),
+            candidates: Vec::with_capacity(admitted.min(MAX_DERIVATION_CANDIDATES)),
+            items: Vec::with_capacity(admitted.min(MAX_DERIVATION_CANDIDATES)),
+            entities: Vec::new(),
+            entity_slots: HashMap::new(),
+            surfaces: HashMap::new(),
             statements: Vec::new(),
-            questions: Vec::new(),
-            occurrences: Vec::new(),
-            retractions: Vec::new(),
+            fact_keys: std::collections::HashSet::new(),
             relations: Vec::new(),
-            dropped: 0,
-            order: 0,
+            retractions: Vec::new(),
+            occurrences: Vec::new(),
+            occurrence_spans: Vec::new(),
+            documents: Vec::new(),
+            events: Vec::new(),
+            questions: 0,
+            overflow: 0,
         }
     }
 
-    fn offer(&mut self, turn: &str, speaker: Option<&str>, item: &ExtractedItem) {
-        self.order += 1;
-        let kept = match item {
-            ExtractedItem::EntityMention(m) => {
-                self.offer_entity(&m.entity_type_qname, &m.text, m.confidence)
-            }
-            ExtractedItem::StatementMention(m) => self.offer_statement(m, None),
-            ExtractedItem::RoleClaim(claim) => match claim.1.validate(turn).and_then(|()| {
-                if claim.1.actor_name(turn, speaker) == claim.0.subject_text.as_deref()
-                    && claim.1.object().text(turn) == claim.0.object_text.as_deref()
-                {
-                    Ok(())
-                } else {
-                    Err(brain_metadata::CandidateRefusal::InvalidRole)
-                }
-            }) {
-                Ok(()) => self.offer_statement(&claim.0, Some(claim.1)),
-                Err(reason) => {
-                    tracing::debug!(%reason, "extracted claim refused");
-                    false
-                }
-            },
-            ExtractedItem::Occurrence {
-                assertion,
-                extractor_id,
-            } => {
-                if self.occurrences.len() == brain_metadata::MAX_OCCURRENCE_RECORDS
-                    || self
-                        .occurrences
-                        .iter()
-                        .any(|(prior, _)| prior.local_id() == assertion.local_id())
-                {
-                    false
-                } else {
-                    self.occurrences
-                        .push(((**assertion).clone(), ExtractorId::from(*extractor_id)));
-                    true
-                }
-            }
-            ExtractedItem::AnsweredQuestion {
-                text,
-                answer,
-                extractor_id,
-            } => self.offer_question(turn, text, *answer, *extractor_id),
-
-            ExtractedItem::RelationMention(m) => self.offer_relation(m),
-        };
-        if !kept {
-            self.dropped += 1;
+    fn offer(&mut self, position: u32, item: CandidateProjection<'a>) {
+        if position > SpaceDerivationInput::MAX_PROVIDER_POSITION {
+            self.overflow += 1;
+            return;
+        }
+        if self.items.len() + self.candidates.len() >= MAX_DERIVATION_CANDIDATES {
+            self.overflow += 1;
+            return;
+        }
+        let key = self.input.provider_candidate_key(position);
+        match item {
+            Ok(item) => self.items.push((key, item)),
+            Err(drop) => self.record(key, Err(drop)),
         }
     }
 
-    fn offer_question(
+    fn record(&mut self, key: DerivationCandidateKey, result: CandidateResult<ExtractionTarget>) {
+        self.candidates.push((key, proposal(result)));
+    }
+
+    fn child(
         &mut self,
-        turn: &str,
-        text: &str,
-        answer: brain_metadata::SourceSpan,
-        extractor: u32,
-    ) -> bool {
-        if self.questions.len() >= MAX_DERIVED_QUESTIONS || answer.text(turn).is_none() {
-            return false;
+        parent: DerivationCandidateKey,
+        position: u32,
+    ) -> Option<DerivationCandidateKey> {
+        if self.remaining == 0 {
+            self.overflow += 1;
+            return None;
         }
-        match DerivedStatement::question(
-            StatementId::new(),
-            text.to_owned(),
-            answer,
-            ExtractorId::from(extractor),
-        ) {
-            Ok(question) => {
-                self.questions.push(question);
-                true
-            }
-            Err(reason) => {
-                tracing::debug!(%reason, "extracted question refused");
-                false
-            }
-        }
+        self.remaining -= 1;
+        Some(self.input.candidate_key(parent.candidate() + position))
     }
 
-    fn offer_entity(&mut self, qname: &str, text: &str, confidence: f32) -> bool {
-        if !valid_confidence(confidence) {
-            return false;
-        }
-        let Some((spelling, surface)) = surface_of(text) else {
-            return false;
-        };
-        let (entity_type, typed) = match QualifiedName::parse(qname) {
-            Ok(entity_type) => (entity_type, true),
-            Err(_) => match QualifiedName::parse(CONCEPT_TYPE) {
-                Ok(concept) => (concept, false),
-                Err(_) => return false,
-            },
-        };
-        let key = (entity_type.as_str().to_owned(), surface.clone());
-        match self.mention_index.get(&key) {
-            Some(&at) => {
-                let existing = &mut self.mentions[at];
-                if confidence > existing.confidence {
-                    existing.spelling = spelling;
-                    existing.confidence = confidence;
+    fn finish(
+        mut self,
+        status: ExtractionAttemptStatus,
+        overflow: ExtractionOverflow,
+    ) -> Result<PlannedSpaceGraph, SpaceDerivationPortError> {
+        let mut items = std::mem::take(&mut self.items);
+        items.sort_by(|(a_key, a), (b_key, b)| {
+            planning_order(a)
+                .cmp(&planning_order(b))
+                .then_with(|| b.confidence().total_cmp(&a.confidence()))
+                .then_with(|| a_key.cmp(b_key))
+        });
+        for (key, item) in items {
+            let result = if !valid_confidence(item.confidence()) {
+                Err(normalize(ExtractionDropReason::InvalidValue))
+            } else {
+                match item {
+                    ExtractedItem::EntityMention(mention) => self.offer_entity(key, mention),
+                    ExtractedItem::StatementMention(mention) => {
+                        self.offer_statement(key, mention, None)
+                    }
+                    ExtractedItem::RoleClaim(claim) => {
+                        self.offer_statement(key, &claim.0, Some(claim.1))
+                    }
+                    ExtractedItem::RelationMention(mention) => self.offer_relation(key, mention),
+                    ExtractedItem::Occurrence {
+                        assertion,
+                        extractor_id,
+                    } => self.offer_occurrence(key, assertion, ExtractorId::from(*extractor_id)),
+                    ExtractedItem::AnsweredQuestion { text, answer, .. } => {
+                        self.offer_question(key, text, *answer)
+                    }
                 }
-            }
-            None => {
-                self.mention_index.insert(key, self.mentions.len());
-                self.mentions.push(MentionCandidate {
-                    entity_type,
-                    spelling,
-                    surface,
-                    confidence,
-                    typed,
-                    order: self.order,
-                });
-            }
+            };
+            self.record(key, result);
         }
-        true
+        let graph = DerivedGraph::new(self.entities, self.statements, self.relations)
+            .and_then(|graph| graph.with_retractions(self.retractions))
+            .and_then(|graph| graph.with_occurrences(self.occurrences))
+            .and_then(|graph| graph.with_documents(self.documents))
+            .and_then(|graph| graph.with_events(self.events))
+            .map_err(invalid_graph)?;
+        let overflow = match (overflow, self.overflow) {
+            (prior, 0) => prior,
+            (ExtractionOverflow::None, count) => ExtractionOverflow::Counted(count),
+            (ExtractionOverflow::Counted(prior), count) => {
+                ExtractionOverflow::Counted(prior.saturating_add(count))
+            }
+            (ExtractionOverflow::Uncounted, _) => ExtractionOverflow::Uncounted,
+        };
+        let attempt = ExtractionAttempt::new(
+            self.input.candidate_key(0).revision(),
+            status,
+            overflow,
+            self.candidates,
+        )
+        .map_err(invalid_graph)?;
+        Ok(PlannedSpaceGraph {
+            graph,
+            attempt,
+            overflow,
+        })
     }
 
-    fn offer_statement(&mut self, m: &StatementMention, roles: Option<ClaimRoles>) -> bool {
-        if m.retract {
-            return self.offer_retraction(m);
+    fn offer_entity(
+        &mut self,
+        key: DerivationCandidateKey,
+        mention: &brain_extractors::EntityMention,
+    ) -> CandidateResult<ExtractionTarget> {
+        let turn = self.input.text();
+        if mention.start != mention.end
+            && turn.get(mention.start..mention.end) != Some(mention.text.as_str())
+        {
+            return Err(normalize(ExtractionDropReason::InvalidQuote));
         }
-        if m.subject_is_self || !valid_confidence(m.confidence) {
-            return false;
+        if mention.start == mention.end {
+            self.quote(&mention.text)?;
         }
-        let Ok(emitted) = QualifiedName::parse(&m.predicate_qname) else {
-            return false;
-        };
-        let is_stateful = self
+        let (spelling, surface) = surface_of(&mention.text)
+            .ok_or_else(|| normalize(ExtractionDropReason::InvalidValue))?;
+        let entity_type = self
             .vocabulary
-            .predicate(&emitted)
-            .map_or(m.is_stateful, PredicateDecl::is_stateful);
-        let predicate = self.vocabulary.resolve_predicate(emitted);
-        let subject = if m.subject_is_memory {
-            Endpoint::Memory
-        } else {
-            match m.subject_text.as_deref().and_then(surface_of) {
-                Some((spelling, surface)) => Endpoint::Surface { spelling, surface },
-                _ => return false,
+            .resolve_entity_type(&mention.entity_type_qname)?;
+        if self
+            .entity_slots
+            .contains_key(&(entity_type.as_str().to_owned(), surface.clone()))
+        {
+            return Err(duplicate());
+        }
+        let slot = self.add_entity(key, entity_type, spelling, surface, mention.confidence)?;
+        Ok(ExtractionTarget::Entity(
+            self.entities[usize::from(slot)].id(),
+        ))
+    }
+
+    fn add_entity(
+        &mut self,
+        key: DerivationCandidateKey,
+        entity_type: QualifiedName,
+        spelling: String,
+        surface: String,
+        confidence: f32,
+    ) -> CandidateResult<u16> {
+        if self.entities.len() == MAX_DERIVED_ENTITIES {
+            return Err(limit());
+        }
+        let identity = (entity_type.as_str().to_owned(), surface.clone());
+        let entity = DerivedEntity::new(
+            EntityId::from_bytes(key.stable_id()),
+            entity_type,
+            spelling,
+            Vec::new(),
+            confidence,
+        )
+        .map_err(|_| normalize(ExtractionDropReason::InvalidValue))?;
+        let slot = self.entities.len() as u16;
+        self.entities.push(entity);
+        self.entity_slots.insert(identity, slot);
+        self.surfaces
+            .entry(surface)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(slot));
+        Ok(slot)
+    }
+
+    fn entity(&self, spelling: &str) -> CandidateResult<u16> {
+        let (_, surface) =
+            surface_of(spelling).ok_or_else(|| resolve(ExtractionDropReason::UnknownEntity))?;
+        match self.surfaces.get(&surface) {
+            Some(Some(slot)) => Ok(*slot),
+            Some(None) => Err(resolve(ExtractionDropReason::AmbiguousEntity)),
+            None => Err(resolve(ExtractionDropReason::UnknownEntity)),
+        }
+    }
+
+    fn resolve_entity_slot(
+        &mut self,
+        parent: DerivationCandidateKey,
+        position: u32,
+        spelling: &str,
+        confidence: f32,
+    ) -> CandidateResult<u16> {
+        match self.entity(spelling) {
+            Ok(slot) => return Ok(slot),
+            Err((_, ExtractionDropReason::UnknownEntity)) => {}
+            Err(drop) => return Err(drop),
+        }
+        let (spelling, surface) =
+            surface_of(spelling).ok_or_else(|| resolve(ExtractionDropReason::UnknownEntity))?;
+        let key = self.child(parent, position).ok_or_else(limit)?;
+        let entity_type = QualifiedName::parse(CONCEPT_TYPE)
+            .map_err(|_| normalize(ExtractionDropReason::InvalidShape))?;
+        let result = self.add_entity(key, entity_type, spelling, surface, confidence);
+        self.record(
+            key,
+            result.map(|slot| ExtractionTarget::Entity(self.entities[usize::from(slot)].id())),
+        );
+        result
+    }
+
+    fn evidence(&self, span: SourceSpan) -> CandidateResult<EvidenceSpan> {
+        span.in_memory(self.input.memory_id(), self.input.text())
+            .ok_or_else(|| normalize(ExtractionDropReason::InvalidQuote))
+    }
+
+    fn quote(&self, quote: &str) -> CandidateResult<EvidenceSpan> {
+        let turn = self.input.text();
+        let span = SourceSpan::locate(turn, quote)
+            .map_err(|_| normalize(ExtractionDropReason::QuoteAbsent))?;
+        self.evidence(span)
+    }
+
+    fn covering(&self, spans: &[EvidenceSpan]) -> CandidateResult<EvidenceSpan> {
+        let start = spans
+            .iter()
+            .map(EvidenceSpan::start)
+            .min()
+            .ok_or_else(|| normalize(ExtractionDropReason::InvalidQuote))?;
+        let end = spans.iter().map(EvidenceSpan::end).max().unwrap_or(start);
+        EvidenceSpan::new(self.input.memory_id(), self.input.text(), start, end)
+            .map_err(|_| normalize(ExtractionDropReason::InvalidQuote))
+    }
+
+    fn offer_statement(
+        &mut self,
+        key: DerivationCandidateKey,
+        mention: &StatementMention,
+        roles: Option<ClaimRoles>,
+    ) -> CandidateResult<ExtractionTarget> {
+        if mention.subject_is_memory || mention.subject_is_self {
+            return Err(resolve(ExtractionDropReason::UnknownEntity));
+        }
+        let subject = mention
+            .subject_text
+            .as_deref()
+            .ok_or_else(|| resolve(ExtractionDropReason::UnknownEntity))?;
+        let value = mention
+            .object_text
+            .as_deref()
+            .ok_or_else(|| normalize(ExtractionDropReason::InvalidValue))?;
+        let evidence = if let Some(roles) = roles {
+            let text = self.input.text();
+            roles
+                .validate(text)
+                .map_err(|_| normalize(ExtractionDropReason::InvalidRole))?;
+            if roles.actor_name(text, self.input.speaker()) != Some(subject)
+                || roles.object().text(text) != Some(value)
+            {
+                return Err(normalize(ExtractionDropReason::InvalidRole));
             }
+            self.covering(&[
+                self.evidence(roles.actor())?,
+                self.evidence(roles.predicate())?,
+                self.evidence(roles.object())?,
+            ])?
+        } else {
+            self.covering(&[self.quote(subject)?, self.quote(value)?])?
         };
-        let Some(object_text) = m.object_text.as_deref() else {
-            return false;
+        let subject = self.resolve_entity_slot(key, 4, subject, mention.confidence)?;
+        let object = if mention.object_is_entity {
+            let object = self.resolve_entity_slot(key, 5, value, mention.confidence)?;
+            DerivedObject::Node(DerivedNode::Derived(object))
+        } else {
+            self.object(value)?
         };
-        let Some(object) = self.object_of(m, object_text) else {
-            return false;
+        let emitted = predicate_name(&mention.predicate_qname)?;
+        let declared = self.vocabulary.predicate(&emitted);
+        let kind = declared
+            .and_then(PredicateDecl::kind)
+            .unwrap_or_else(|| StatementKind::from_u8(mention.kind.saturating_sub(1)));
+        let stateful = declared.map_or(mention.is_stateful, PredicateDecl::is_stateful);
+        let predicate = self.vocabulary.resolve_predicate(emitted);
+        if mention.retract {
+            return self.retract(mention.confidence, subject, predicate, object);
+        }
+        let time = if kind == StatementKind::Event {
+            Some(self.event_time(roles.and_then(ClaimRoles::time), None))
+        } else {
+            None
         };
-        let declared = StatementKind::from_u8(m.kind.saturating_sub(1));
-        let (kind, event_at_unix_nanos) = match (declared, m.event_at_unix_nanos) {
-            (StatementKind::Event, Some(at)) if at > 0 => (StatementKind::Event, Some(at)),
-            (StatementKind::Event, _) => (StatementKind::Fact, None),
-            (kind, _) => (kind, None),
-        };
-        self.statements.push(StatementCandidate {
+        self.build_statement(
+            key,
             kind,
             subject,
             predicate,
             object,
-            confidence: m.confidence,
-            extractor_id: ExtractorId::from(m.extractor_id),
-            is_stateful,
-            event_at_unix_nanos,
+            evidence,
+            (
+                ExtractorId::from(mention.extractor_id),
+                mention.confidence,
+                stateful,
+            ),
             roles,
-            order: self.order,
-        });
-        true
+            time,
+        )
     }
 
-    fn offer_retraction(&mut self, m: &StatementMention) -> bool {
-        if m.subject_is_self
-            || m.subject_is_memory
-            || !valid_confidence(m.confidence)
-            || m.confidence < RETRACT_MIN_CONFIDENCE
-        {
-            return false;
+    fn object(&self, text: &str) -> CandidateResult<DerivedObject> {
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_DERIVED_TEXT_BYTES {
+            return Err(normalize(ExtractionDropReason::InvalidValue));
         }
-        let (Ok(emitted), Some((spelling, surface)), Some(object_text)) = (
-            QualifiedName::parse(&m.predicate_qname),
-            m.subject_text.as_deref().and_then(surface_of),
-            m.object_text.as_deref(),
-        ) else {
-            return false;
+        let scalar = match text {
+            "true" => StatementValue::Bool(true),
+            "false" => StatementValue::Bool(false),
+            _ => match text.parse::<i64>() {
+                Ok(integer) => StatementValue::Integer(integer),
+                Err(_) => match text.parse::<f64>() {
+                    Ok(float) if float.is_finite() => StatementValue::Float(float),
+                    Ok(_) => return Err(normalize(ExtractionDropReason::InvalidValue)),
+                    Err(_) => StatementValue::Text(text.to_owned()),
+                },
+            },
         };
-        let predicate = self.vocabulary.resolve_predicate(emitted);
-        let Some(object) = self.object_of(m, object_text) else {
-            return false;
+        Ok(DerivedObject::Value(scalar))
+    }
+
+    fn retract(
+        &mut self,
+        confidence: f32,
+        subject: u16,
+        predicate: QualifiedName,
+        object: DerivedObject,
+    ) -> CandidateResult<ExtractionTarget> {
+        if confidence < RETRACT_MIN_CONFIDENCE || self.retractions.len() >= MAX_DERIVED_RETRACTIONS
+        {
+            return Err(limit());
+        }
+        let retraction = DerivedRetraction::new(DerivedNode::Derived(subject), predicate, object)
+            .map_err(|_| normalize(ExtractionDropReason::InvalidShape))?;
+        if self.retractions.contains(&retraction) {
+            return Err(duplicate());
+        }
+        let ordinal = self.retractions.len() as u16;
+        self.retractions.push(retraction);
+        Ok(ExtractionTarget::Retraction(ordinal))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_statement(
+        &mut self,
+        key: DerivationCandidateKey,
+        kind: StatementKind,
+        subject: u16,
+        predicate: QualifiedName,
+        object: DerivedObject,
+        evidence: EvidenceSpan,
+        (extractor, confidence, stateful): (ExtractorId, f32, bool),
+        roles: Option<ClaimRoles>,
+        time: Option<EventTime>,
+    ) -> CandidateResult<ExtractionTarget> {
+        if self.statements.len() == MAX_DERIVED_STATEMENTS {
+            return Err(limit());
+        }
+        let statement_object = match &object {
+            DerivedObject::Node(DerivedNode::Derived(slot)) => {
+                StatementObject::Entity(self.entities[usize::from(*slot)].id())
+            }
+            DerivedObject::Value(value) => StatementObject::Value(value.clone()),
+            _ => return Err(normalize(ExtractionDropReason::InvalidValue)),
         };
-        self.retractions.push(RetractionCandidate {
-            spelling,
-            surface,
+        let object_key = FactObjectKey::try_from(&statement_object)
+            .map_err(|_| normalize(ExtractionDropReason::InvalidValue))?;
+        let identity = (
+            self.entities[usize::from(subject)].id(),
+            predicate.as_str().to_owned(),
+            object_key,
+            evidence,
+            kind,
+        );
+        if self.fact_keys.contains(&identity) {
+            return Err(duplicate());
+        }
+        let id = StatementId::from_bytes(key.stable_id());
+        let node = DerivedNode::Derived(subject);
+        let mut participants = vec![(node, EventRole::Actor)];
+        if let DerivedObject::Node(object) = &object {
+            participants.push((*object, EventRole::Theme));
+        }
+        let event_at = time.and_then(|time| {
+            time.resolved_interval()
+                .map(|interval| interval.start_unix_nanos())
+        });
+        let mut statement = DerivedStatement::new(
+            id, kind, node, predicate, object, confidence, extractor, stateful, event_at,
+        )
+        .map_err(|_| normalize(ExtractionDropReason::InvalidValue))?
+        .with_evidence_span(evidence);
+        if let Some(roles) = roles {
+            statement = statement.with_roles(roles);
+        }
+        self.fact_keys.insert(identity);
+        self.statements.push(statement);
+        if let Some(time) = time {
+            if let Some(event_key) = self.child(key, 1) {
+                let event = self.offer_event(event_key, id, evidence, participants, time);
+                self.record(event_key, event);
+            }
+        }
+        Ok(ExtractionTarget::Fact(id))
+    }
+
+    fn offer_event(
+        &mut self,
+        key: DerivationCandidateKey,
+        fact: StatementId,
+        span: EvidenceSpan,
+        participants: Vec<(DerivedNode, EventRole)>,
+        time: EventTime,
+    ) -> CandidateResult<ExtractionTarget> {
+        if self.events.len() == MAX_OCCURRENCE_RECORDS {
+            return Err(limit());
+        }
+        let source = EventSourceKey::new(span, key.revision(), key.candidate());
+        let id = EventId::from_source(key.generation(), source);
+        let event = DerivedEvent::new(
+            key,
+            EventIdentity::Canonical(id),
+            None,
+            fact,
+            participants,
+            time,
+            Some(self.input.created_at_unix_nanos()).filter(|at| *at > 0),
+        )
+        .map_err(|_| normalize(ExtractionDropReason::InvalidPrecision))?;
+        self.events.push(event);
+        Ok(ExtractionTarget::Event(id))
+    }
+
+    fn event_time(
+        &self,
+        role: Option<(SourceSpan, brain_metadata::TimePrecision)>,
+        occurrence: Option<&brain_metadata::OccurrenceTime>,
+    ) -> EventTime {
+        use brain_core::nodes::EventTimeAnchor;
+        use brain_metadata::TimePrecision;
+        let unresolved = |reason| EventTime::Unresolved { reason };
+        if let Some(start) = self.input.occurred_at_unix_nanos() {
+            return start
+                .checked_add(1)
+                .and_then(|end| EventInterval::new(start, end).ok())
+                .map_or_else(
+                    || unresolved(UnresolvedEventTimeReason::Contradictory),
+                    |interval| EventTime::Resolved {
+                        interval,
+                        precision: EventTimePrecision::Instant,
+                        basis: EventTimeBasis::DeclaredTimestamp {
+                            source: self.input.memory_id(),
+                        },
+                    },
+                );
+        }
+        let (span, precision) = match (role, occurrence) {
+            (Some((span, precision)), _) => (span, precision),
+            (None, Some(time)) => {
+                if matches!((time.start_unix_nanos, time.end_unix_nanos), (Some(start), Some(end)) if end < start)
+                {
+                    return unresolved(UnresolvedEventTimeReason::Contradictory);
+                }
+                let Ok(span) = SourceSpan::locate(self.input.text(), &time.raw) else {
+                    return unresolved(UnresolvedEventTimeReason::MissingAnchor);
+                };
+                (span, time.precision)
+            }
+            (None, None) => return unresolved(UnresolvedEventTimeReason::Absent),
+        };
+        let Some(expression) = span.text(self.input.text()) else {
+            return unresolved(UnresolvedEventTimeReason::MissingAnchor);
+        };
+        if self.input.text().match_indices(expression).count() != 1 {
+            return unresolved(UnresolvedEventTimeReason::Ambiguous);
+        }
+        if precision != TimePrecision::Instant {
+            return unresolved(UnresolvedEventTimeReason::MissingTimezone);
+        }
+        let timestamp = brain_extractors::llm::LlmExtractor::cited_timestamp(expression);
+        let relative = occurrence
+            .filter(|time| time.reference_turn == Some(self.input.memory_id().to_be_bytes()));
+        let (start, end, anchor, offset) = if let Some((start, offset)) = timestamp {
+            (start, start.checked_add(1), start, offset)
+        } else if let Some(relative) = relative {
+            let Some((anchor, offset)) =
+                brain_extractors::llm::LlmExtractor::unique_time_anchor(self.input.text())
+            else {
+                return unresolved(UnresolvedEventTimeReason::MissingTimezone);
+            };
+            if relative.reference_unix_nanos != Some(anchor) {
+                return unresolved(UnresolvedEventTimeReason::MissingAnchor);
+            }
+            let Some(start) = relative.start_unix_nanos else {
+                return unresolved(UnresolvedEventTimeReason::Ambiguous);
+            };
+            let end = match relative.kind {
+                brain_metadata::TemporalKind::Point if relative.end_unix_nanos.is_none() => {
+                    start.checked_add(1)
+                }
+                brain_metadata::TemporalKind::Interval => relative.end_unix_nanos,
+                _ => None,
+            };
+            if end.is_none() {
+                return unresolved(UnresolvedEventTimeReason::Ambiguous);
+            }
+            (start, end, anchor, offset)
+        } else {
+            return unresolved(UnresolvedEventTimeReason::MissingTimezone);
+        };
+        let (Ok(expression), Some(end)) = (self.evidence(span), end) else {
+            return unresolved(UnresolvedEventTimeReason::Contradictory);
+        };
+        let Ok(interval) = EventInterval::new(start, end) else {
+            return unresolved(UnresolvedEventTimeReason::Contradictory);
+        };
+        EventTime::Resolved {
+            interval,
+            precision: EventTimePrecision::Instant,
+            basis: EventTimeBasis::SourceExpression {
+                expression,
+                anchor: EventTimeAnchor::new(self.input.memory_id(), anchor, offset),
+            },
+        }
+    }
+
+    fn offer_relation(
+        &mut self,
+        key: DerivationCandidateKey,
+        mention: &RelationMention,
+    ) -> CandidateResult<ExtractionTarget> {
+        if self.relations.len() == MAX_DERIVED_RELATIONS {
+            return Err(limit());
+        }
+        let evidence = self.covering(&[
+            self.quote(&mention.subject_text)?,
+            self.quote(&mention.object_text)?,
+        ])?;
+        let from = DerivedNode::Derived(self.resolve_entity_slot(
+            key,
+            4,
+            &mention.subject_text,
+            mention.confidence,
+        )?);
+        let to = DerivedNode::Derived(self.resolve_entity_slot(
+            key,
+            5,
+            &mention.object_text,
+            mention.confidence,
+        )?);
+        let relation_type = self
+            .vocabulary
+            .resolve_relation_type(predicate_name(&mention.relation_type_qname)?);
+        brain_protocol::schema::validator::validate_relation_type_name(relation_type.name())
+            .map_err(|_| normalize(ExtractionDropReason::UnknownPredicate))?;
+        if from == to {
+            return Err(resolve(ExtractionDropReason::InvalidRole));
+        }
+        if self
+            .relations
+            .iter()
+            .any(|r| r.from() == from && r.to() == to && r.relation_type() == &relation_type)
+        {
+            return Err(duplicate());
+        }
+        let id = RelationId::from_bytes(key.stable_id());
+        let text = format!(
+            "{} {} {}",
+            mention.subject_text,
+            relation_type.name(),
+            mention.object_text
+        );
+        let relation = DerivedRelation::new(
+            id,
+            relation_type,
+            from,
+            to,
+            mention.confidence,
+            ExtractorId::from(mention.extractor_id),
+            Vec::new(),
+            None,
+            None,
+        )
+        .map_err(|_| normalize(ExtractionDropReason::InvalidShape))?;
+        self.relations.push(relation);
+        if let Some(document_key) = self.child(key, 1) {
+            let document = self.add_document(
+                document_key,
+                evidence,
+                DerivedDocumentPath::Relationship { relation: id },
+                Vec::new(),
+                text,
+            );
+            self.record(document_key, document);
+        }
+        Ok(ExtractionTarget::Relation(id))
+    }
+
+    fn offer_occurrence(
+        &mut self,
+        key: DerivationCandidateKey,
+        assertion: &OccurrenceAssertion,
+        extractor: ExtractorId,
+    ) -> CandidateResult<ExtractionTarget> {
+        if self.occurrences.len() == MAX_OCCURRENCE_RECORDS {
+            return Err(limit());
+        }
+        let evidence = self.evidence(assertion.evidence())?;
+        let predicate = self
+            .vocabulary
+            .resolve_predicate(predicate_name(assertion.predicate())?);
+        let mut roles = assertion
+            .roles()
+            .iter()
+            .map(|(role, span)| self.evidence(*span).map(|span| (*role as u8, span)))
+            .collect::<CandidateResult<Vec<_>>>()?;
+        roles.sort_unstable();
+        roles.dedup();
+        let identity = (evidence, predicate.as_str().to_owned(), roles);
+        if self.occurrence_spans.contains(&identity) {
+            return Err(duplicate());
+        }
+        let turn = self.input.text();
+        let text = assertion
+            .evidence()
+            .text(turn)
+            .ok_or_else(|| normalize(ExtractionDropReason::InvalidQuote))?;
+        let mut projection = assertion.clone();
+        if self
+            .occurrences
+            .iter()
+            .any(|prior| prior.assertion().local_id() == assertion.local_id())
+        {
+            let delta =
+                u16::try_from(key.candidate() / EFFECTS_PER_CANDIDATE + 1).map_err(|_| limit())?;
+            projection = projection.in_batch(0, delta).map_err(|_| limit())?;
+            if self
+                .occurrences
+                .iter()
+                .any(|prior| prior.assertion().local_id() == projection.local_id())
+            {
+                return Err(duplicate());
+            }
+        }
+        let local_id = projection.local_id();
+        let projection =
+            OccurrenceProjection::new(projection, turn, |quote| self.entity(quote).ok());
+        self.occurrences.push(projection);
+        self.occurrence_spans.push(identity);
+        let document_key = self.child(key, 1);
+        let mut facts = Vec::new();
+        let mut event = None;
+        if assertion.is_asserted_occurrence() {
+            if let Some(fact_key) = self.child(key, 2) {
+                let event_count = self.events.len();
+                let result =
+                    self.occurrence_fact(fact_key, assertion, predicate, evidence, extractor);
+                if let Ok(ExtractionTarget::Fact(id)) = result {
+                    facts.push(id);
+                    event = self.events.get(event_count).map(DerivedEvent::id);
+                }
+                self.record(fact_key, result);
+            }
+        }
+        if let Some(document_key) = document_key {
+            let text = format!("{} {}", assertion.questions().join(" "), text)
+                .trim()
+                .to_owned();
+            let result = self.add_document(
+                document_key,
+                evidence,
+                DerivedDocumentPath::Occurrence { event },
+                facts,
+                text,
+            );
+            self.record(document_key, result);
+        }
+        Ok(ExtractionTarget::Occurrence(u32::from(local_id)))
+    }
+
+    fn occurrence_fact(
+        &mut self,
+        key: DerivationCandidateKey,
+        assertion: &OccurrenceAssertion,
+        predicate: QualifiedName,
+        evidence: EvidenceSpan,
+        extractor: ExtractorId,
+    ) -> CandidateResult<ExtractionTarget> {
+        let turn = self.input.text();
+        let mut actors = assertion
+            .roles()
+            .iter()
+            .filter(|(role, _)| *role == OccurrenceRole::Actor);
+        let actor = actors
+            .next()
+            .and_then(|(_, span)| assertion.role_name(turn, *span))
+            .ok_or_else(|| resolve(ExtractionDropReason::UnknownEntity))?;
+        if actors.next().is_some() {
+            return Err(resolve(ExtractionDropReason::AmbiguousEntity));
+        }
+        let subject = self.resolve_entity_slot(key, 4, actor, 1.0)?;
+        let mut objects = assertion.roles().iter().filter(|(role, _)| {
+            matches!(
+                role,
+                OccurrenceRole::Theme | OccurrenceRole::Patient | OccurrenceRole::Destination
+            )
+        });
+        let Some((_, object)) = objects.next() else {
+            return Err(normalize(ExtractionDropReason::InvalidValue));
+        };
+        if objects.next().is_some() {
+            return Err(resolve(ExtractionDropReason::InvalidRole));
+        }
+        let object = assertion
+            .role_name(turn, *object)
+            .ok_or_else(|| normalize(ExtractionDropReason::InvalidQuote))?;
+        let object = match self.entity(object) {
+            Ok(slot) => DerivedObject::Node(DerivedNode::Derived(slot)),
+            Err((_, ExtractionDropReason::UnknownEntity)) => self.object(object)?,
+            Err(error) => return Err(error),
+        };
+        let time = self.event_time(None, assertion.time());
+        self.build_statement(
+            key,
+            StatementKind::Event,
+            subject,
             predicate,
             object,
-            confidence: m.confidence,
-            order: self.order,
-        });
-        true
-    }
-
-    /// An entity surface when the mention names an entity object, else its trimmed text.
-    fn object_of(&self, m: &StatementMention, object_text: &str) -> Option<ObjectCandidate> {
-        if m.object_is_entity {
-            let (spelling, surface) = surface_of(object_text)?;
-            return Some(ObjectCandidate::Surface { spelling, surface });
-        }
-        let text = object_text.trim();
-        if text.is_empty() || text.len() > MAX_DERIVED_TEXT_BYTES {
-            return None;
-        }
-        Some(ObjectCandidate::Text(text.to_owned()))
-    }
-
-    fn offer_relation(&mut self, m: &RelationMention) -> bool {
-        if !valid_confidence(m.confidence) {
-            return false;
-        }
-        let (Ok(emitted), Some((from_spelling, from_surface)), Some((to_spelling, to_surface))) = (
-            QualifiedName::parse(&m.relation_type_qname),
-            surface_of(&m.subject_text),
-            surface_of(&m.object_text),
-        ) else {
-            return false;
-        };
-        if from_surface == to_surface {
-            return false;
-        }
-        let relation_type = self.vocabulary.resolve_relation_type(emitted);
-        self.relations.push(RelationCandidate {
-            relation_type,
-            from_spelling,
-            from_surface,
-            to_spelling,
-            to_surface,
-            confidence: m.confidence,
-            extractor_id: ExtractorId::from(m.extractor_id),
-            order: self.order,
-        });
-        true
-    }
-
-    fn finish(mut self, turn: &str) -> PlannedSpaceGraph {
-        // An untyped mention of a surface some typed mention names is that
-        // typed entity, not a second Concept.
-        let typed_surfaces: std::collections::HashSet<String> = self
-            .mentions
-            .iter()
-            .filter(|m| m.typed)
-            .map(|m| m.surface.clone())
-            .collect();
-        self.mentions
-            .retain(|m| m.typed || !typed_surfaces.contains(&m.surface));
-        let mut statements = std::mem::take(&mut self.statements);
-        let mut retractions = std::mem::take(&mut self.retractions);
-        let mut relations = std::mem::take(&mut self.relations);
-        statements.sort_by(|a, b| by_confidence(a.confidence, a.order, b.confidence, b.order));
-        retractions.sort_by(|a, b| by_confidence(a.confidence, a.order, b.confidence, b.order));
-        relations.sort_by(|a, b| by_confidence(a.confidence, a.order, b.confidence, b.order));
-
-        let mut slots = EntitySlots::new(&self.mentions);
-        let mut derived_retractions: Vec<DerivedRetraction> = Vec::new();
-        for candidate in retractions {
-            if derived_retractions.len() == MAX_DERIVED_RETRACTIONS {
-                self.dropped += 1;
-                continue;
-            }
-            match build_retraction(&mut slots, candidate) {
-                Some(retraction) if derived_retractions.contains(&retraction) => {}
-                Some(retraction) => derived_retractions.push(retraction),
-                None => self.dropped += 1,
-            }
-        }
-        let mut derived_statements = Vec::new();
-        for candidate in statements {
-            if derived_statements.len() == MAX_DERIVED_STATEMENTS {
-                self.dropped += 1;
-                continue;
-            }
-            match build_statement(&mut slots, candidate) {
-                Some(statement) => derived_statements.push(statement),
-                None => self.dropped += 1,
-            }
-        }
-        let mut derived_relations = Vec::new();
-        for candidate in relations {
-            if derived_relations.len() == MAX_DERIVED_RELATIONS {
-                self.dropped += 1;
-                continue;
-            }
-            match build_relation(&mut slots, candidate) {
-                Some(relation) => derived_relations.push(relation),
-                None => self.dropped += 1,
-            }
-        }
-        self.dropped += slots.fill_with_unreferenced();
-        let entities = slots.into_entities();
-
-        let mut occurrences = Vec::with_capacity(self.occurrences.len());
-        for (assertion, extractor) in self.occurrences {
-            match DerivedStatement::occurrence_document(
-                StatementId::new(),
-                &assertion,
-                turn,
-                extractor,
-            ) {
-                Ok(document) => derived_statements.push(document),
-                Err(reason) => {
-                    tracing::debug!(%reason, "occurrence search record refused");
-                    self.dropped += 1;
-                    continue;
-                }
-            }
-            occurrences.push(brain_metadata::OccurrenceProjection::new(
-                assertion,
-                turn,
-                |quote| {
-                    let normalized = normalize_name(quote);
-                    let mut matches = entities.iter().enumerate().filter(|(_, entity)| {
-                        normalize_name(entity.spelling()) == normalized
-                            || entity
-                                .aliases()
-                                .iter()
-                                .any(|alias| normalize_name(alias) == normalized)
-                    });
-                    let (index, first) = matches.next()?;
-                    let spelling = normalize_name(first.spelling());
-                    if matches
-                        .any(|(_, candidate)| normalize_name(candidate.spelling()) != spelling)
-                    {
-                        return None;
-                    }
-                    u16::try_from(index).ok()
-                },
-            ));
-        }
-        derived_statements.append(&mut self.questions);
-        let graph = DerivedGraph::new(entities, derived_statements, derived_relations)
-            .and_then(|graph| graph.with_retractions(derived_retractions))
-            .and_then(|graph| graph.with_occurrences(occurrences));
-        match graph {
-            Ok(graph) => PlannedSpaceGraph {
-                graph,
-                dropped: self.dropped,
-            },
-            Err(_) => PlannedSpaceGraph {
-                graph: empty_graph(),
-                dropped: u32::try_from(self.order).unwrap_or(u32::MAX),
-            },
-        }
-    }
-}
-
-/// Entity ordinals of one record. A surface takes the slot of its most
-/// confident mention, or a `brain:Concept` slot when no mention names it.
-struct EntitySlots<'m> {
-    mentions: &'m [MentionCandidate],
-    by_surface: HashMap<&'m str, usize>,
-    mention_slot: HashMap<usize, u16>,
-    concept_slot: HashMap<String, u16>,
-    entities: Vec<DerivedEntity>,
-}
-
-impl<'m> EntitySlots<'m> {
-    fn new(mentions: &'m [MentionCandidate]) -> Self {
-        let mut by_surface: HashMap<&str, usize> = HashMap::new();
-        for (at, mention) in mentions.iter().enumerate() {
-            by_surface
-                .entry(mention.surface.as_str())
-                .and_modify(|best| {
-                    let current = &mentions[*best];
-                    if by_confidence(
-                        mention.confidence,
-                        mention.order,
-                        current.confidence,
-                        current.order,
-                    )
-                    .is_lt()
-                    {
-                        *best = at;
-                    }
-                })
-                .or_insert(at);
-        }
-        Self {
-            mentions,
-            by_surface,
-            mention_slot: HashMap::new(),
-            concept_slot: HashMap::new(),
-            entities: Vec::new(),
-        }
-    }
-
-    fn resolve(&mut self, spelling: &str, surface: &str, confidence: f32) -> Option<u16> {
-        if let Some(&at) = self.by_surface.get(surface) {
-            return self.mention(at);
-        }
-        if let Some(&slot) = self.concept_slot.get(surface) {
-            return Some(slot);
-        }
-        if !statement_subject_mintable(spelling) {
-            return None;
-        }
-        let entity = DerivedEntity::new(
-            EntityId::new(),
-            QualifiedName::parse(CONCEPT_TYPE).ok()?,
-            spelling.to_owned(),
-            Vec::new(),
-            confidence,
+            evidence,
+            (extractor, 1.0, false),
+            None,
+            Some(time),
         )
-        .ok()?;
-        let slot = self.push(entity)?;
-        self.concept_slot.insert(surface.to_owned(), slot);
-        Some(slot)
     }
 
-    fn mention(&mut self, at: usize) -> Option<u16> {
-        if let Some(&slot) = self.mention_slot.get(&at) {
-            return Some(slot);
+    fn offer_question(
+        &mut self,
+        key: DerivationCandidateKey,
+        text: &str,
+        answer: SourceSpan,
+    ) -> CandidateResult<ExtractionTarget> {
+        if self.questions == MAX_DERIVED_QUESTIONS {
+            return Err(limit());
         }
-        let mention = &self.mentions[at];
-        let entity = DerivedEntity::new(
-            EntityId::new(),
-            mention.entity_type.clone(),
-            mention.spelling.clone(),
+        let evidence = self.evidence(answer)?;
+        if self.documents.iter().any(|doc| {
+            doc.path() == DerivedDocumentPath::GeneratedQuestion
+                && doc.text() == text
+                && doc.span() == answer
+        }) {
+            return Err(duplicate());
+        }
+        let result = self.add_document(
+            key,
+            evidence,
+            DerivedDocumentPath::GeneratedQuestion,
             Vec::new(),
-            mention.confidence,
-        )
-        .ok()?;
-        let slot = self.push(entity)?;
-        self.mention_slot.insert(at, slot);
-        Some(slot)
+            text.to_owned(),
+        )?;
+        self.questions += 1;
+        Ok(result)
     }
 
-    fn push(&mut self, entity: DerivedEntity) -> Option<u16> {
-        if self.entities.len() >= MAX_DERIVED_ENTITIES {
-            return None;
-        }
-        let slot = u16::try_from(self.entities.len()).ok()?;
-        self.entities.push(entity);
-        Some(slot)
-    }
-
-    /// Gives the remaining slots to unreferenced mentions by confidence and
-    /// returns how many mentions found no slot.
-    fn fill_with_unreferenced(&mut self) -> u32 {
-        let mut rest: Vec<usize> = (0..self.mentions.len())
-            .filter(|at| !self.mention_slot.contains_key(at))
-            .collect();
-        rest.sort_by(|&a, &b| {
-            let (a, b) = (&self.mentions[a], &self.mentions[b]);
-            by_confidence(a.confidence, a.order, b.confidence, b.order)
-        });
-        let mut dropped = 0;
-        for at in rest {
-            if self.mention(at).is_none() {
-                dropped += 1;
-            }
-        }
-        dropped
-    }
-
-    fn into_entities(self) -> Vec<DerivedEntity> {
-        self.entities
+    fn add_document(
+        &mut self,
+        key: DerivationCandidateKey,
+        evidence: EvidenceSpan,
+        path: DerivedDocumentPath,
+        facts: Vec<StatementId>,
+        mut text: String,
+    ) -> CandidateResult<ExtractionTarget> {
+        text.truncate(text.floor_char_boundary(text.len().min(MAX_DERIVED_TEXT_BYTES)));
+        let document = DerivedSearchDocument::from_candidate(key, evidence, path, facts, text)
+            .map_err(|_| normalize(ExtractionDropReason::InvalidValue))?;
+        let id = document.id();
+        self.documents.push(document);
+        Ok(ExtractionTarget::Document(id))
     }
 }
 
-fn build_statement(slots: &mut EntitySlots<'_>, c: StatementCandidate) -> Option<DerivedStatement> {
-    let subject = match &c.subject {
-        Endpoint::Memory => DerivedNode::Memory,
-        Endpoint::Surface { spelling, surface } => {
-            DerivedNode::Derived(slots.resolve(spelling, surface, c.confidence)?)
-        }
-    };
-    let object = match c.object {
-        ObjectCandidate::Text(text) => DerivedObject::Text(text),
-        ObjectCandidate::Surface { spelling, surface } => DerivedObject::Node(
-            DerivedNode::Derived(slots.resolve(&spelling, &surface, c.confidence)?),
-        ),
-    };
-    let statement = DerivedStatement::new(
-        StatementId::new(),
-        c.kind,
-        subject,
-        c.predicate,
-        object,
-        c.confidence,
-        c.extractor_id,
-        c.is_stateful,
-        c.event_at_unix_nanos,
-    )
-    .ok()?;
-    Some(match c.roles {
-        Some(roles) => statement.with_roles(roles),
-        None => statement,
-    })
+fn invalid_graph(error: brain_metadata::SpaceDerivationInvalid) -> SpaceDerivationPortError {
+    SpaceDerivationPortError::Refused(error.to_string())
 }
 
-fn build_retraction(
-    slots: &mut EntitySlots<'_>,
-    c: RetractionCandidate,
-) -> Option<DerivedRetraction> {
-    let subject = DerivedNode::Derived(slots.resolve(&c.spelling, &c.surface, c.confidence)?);
-    let object = match c.object {
-        ObjectCandidate::Text(text) => DerivedObject::Text(text),
-        ObjectCandidate::Surface { spelling, surface } => DerivedObject::Node(
-            DerivedNode::Derived(slots.resolve(&spelling, &surface, c.confidence)?),
-        ),
-    };
-    DerivedRetraction::new(subject, c.predicate, object).ok()
+fn predicate_name(text: &str) -> CandidateResult<QualifiedName> {
+    let name = QualifiedName::parse(text.trim())
+        .map_err(|_| normalize(ExtractionDropReason::UnknownPredicate))?;
+    brain_core::validate_namespace_name(name.namespace())
+        .map_err(|_| normalize(ExtractionDropReason::UnknownPredicate))?;
+    brain_protocol::schema::validator::validate_predicate_name(name.name())
+        .map_err(|_| normalize(ExtractionDropReason::UnknownPredicate))?;
+    Ok(name)
 }
 
-fn build_relation(slots: &mut EntitySlots<'_>, c: RelationCandidate) -> Option<DerivedRelation> {
-    let from = slots.resolve(&c.from_spelling, &c.from_surface, c.confidence)?;
-    let to = slots.resolve(&c.to_spelling, &c.to_surface, c.confidence)?;
-    if from == to {
-        return None;
+fn planning_order(item: &ExtractedItem) -> u8 {
+    match item {
+        ExtractedItem::EntityMention(_) => 0,
+        ExtractedItem::StatementMention(mention) if mention.retract => 1,
+        ExtractedItem::RoleClaim(claim) if claim.0.retract => 1,
+        ExtractedItem::StatementMention(_) | ExtractedItem::RoleClaim(_) => 2,
+        ExtractedItem::RelationMention(_) => 3,
+        ExtractedItem::Occurrence { .. } => 4,
+        ExtractedItem::AnsweredQuestion { .. } => 5,
     }
-    DerivedRelation::new(
-        RelationId::new(),
-        c.relation_type,
-        DerivedNode::Derived(from),
-        DerivedNode::Derived(to),
-        c.confidence,
-        c.extractor_id,
-        Vec::new(),
-        None,
-        None,
-    )
-    .ok()
 }
 
-/// The trimmed spelling and its normalised surface, or `None` when the text
-/// is empty or longer than a derived text may be.
 fn surface_of(text: &str) -> Option<(String, String)> {
     let spelling = text.trim();
-    if spelling.is_empty() || spelling.len() > MAX_DERIVED_TEXT_BYTES {
+    if spelling.is_empty()
+        || spelling.len() > MAX_DERIVED_TEXT_BYTES
+        || !statement_subject_mintable(spelling)
+    {
         return None;
     }
     let surface = normalize_name(spelling);
-    if surface.is_empty() {
-        return None;
-    }
-    Some((spelling.to_owned(), surface))
+    (!surface.is_empty()).then(|| (spelling.to_owned(), surface))
 }
 
-/// Gives the planned entities of one memory by `subject` the verdicts of the
-/// space's duplicate search, read through `port`. Near matches can propose
-/// a merge. Surface identity is resolved by the generation writer.
-///
-/// A graph without entities is not searched.
-/// When the search fails or answers other than one valid verdict per entity,
-/// the entities stay unresolved and resolve by name tag; the error is
-/// returned for the caller to report.
+/// Carries merge proposals for exact typed name slots.
 pub async fn resolve_planned_entities(
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
@@ -1176,6 +1570,13 @@ pub async fn resolve_planned_entities(
         .map(|entity| (entity.entity_type().clone(), entity.spelling().to_owned()))
         .collect();
     let verdicts = port.candidates(target, subject, lookups).await?;
+    let verdicts = verdicts
+        .into_iter()
+        .map(|verdict| match verdict {
+            FuzzyVerdict::Attach(_) => FuzzyVerdict::None,
+            verdict => verdict,
+        })
+        .collect();
     graph.resolve_entities(verdicts).map_err(|error| {
         SpaceDerivationPortError::Unavailable(format!("duplicate search answer refused: {error}"))
     })
@@ -1183,18 +1584,6 @@ pub async fn resolve_planned_entities(
 
 fn valid_confidence(confidence: f32) -> bool {
     confidence.is_finite() && (0.0..=1.0).contains(&confidence)
-}
-
-/// Higher confidence first; equal confidence keeps extraction order.
-fn by_confidence(a: f32, a_order: usize, b: f32, b_order: usize) -> std::cmp::Ordering {
-    b.total_cmp(&a).then(a_order.cmp(&b_order))
-}
-
-fn empty_graph() -> DerivedGraph {
-    match DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()) {
-        Ok(graph) => graph,
-        Err(_) => unreachable!("an empty graph satisfies every invariant"),
-    }
 }
 
 #[cfg(test)]
@@ -1528,7 +1917,11 @@ mod tests {
         fn commit_batch(
             &self,
             _: SpaceDerivationTarget,
-            _: Vec<(MemoryId, DerivationSettlement)>,
+            _: Vec<(
+                MemoryId,
+                DerivationSettlement,
+                brain_metadata::ExtractionAttempt,
+            )>,
         ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
             unreachable!("resolution only searches")
         }

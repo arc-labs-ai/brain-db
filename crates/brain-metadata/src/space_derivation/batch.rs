@@ -21,13 +21,14 @@ use crate::relation::types::RelationTypeOpError;
 use crate::schema::predicate::PredicateOpError;
 use crate::statement::StatementOpError;
 use crate::tables::edge::EdgeOpError;
-use crate::tables::entity_mention::EntityKeys;
+use crate::tables::entity_mention::{EntityKeys, MentionStorageError};
+use crate::tables::next_lsn::NEXT_LSN_TABLE;
+use redb::ReadableTable;
 
 /// The most derivations one record carries.
 pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
 
-/// The LSN a check applies under. A check is rolled back, so its receipts
-/// never persist; the committed LSN is known only once the record is logged.
+/// The placeholder LSN for a standalone graph check.
 pub const CHECK_LSN: Lsn = Lsn(1);
 
 /// Checks every member in order inside `db_txn`, each against the rows the
@@ -160,15 +161,27 @@ fn check_members(
         return Vec::new();
     };
     let batch = owner(first);
+    let mut check_lsn = None;
     members
         .iter()
         .enumerate()
         .map(|(index, derivation)| {
             let earlier = members[..index].iter().copied();
             require_batch_member(earlier, batch, derivation)?;
-            apply_space_derivation_member(db_txn, derivation, keys, CHECK_LSN, None)
+            let lsn = match check_lsn {
+                Some(lsn) => lsn,
+                None => *check_lsn.insert(next_check_lsn(db_txn)?),
+            };
+            apply_space_derivation_member(db_txn, derivation, keys, lsn, Some(index as u32))
         })
         .collect()
+}
+
+/// Speculative settlement transitions use the generation's next operation LSN.
+fn next_check_lsn(txn: &StatementWriteTransaction) -> Result<Lsn, SpaceDerivationError> {
+    let table = txn.open_table(NEXT_LSN_TABLE)?;
+    let next = table.get(())?.map_or(1, |row| row.value().max(1));
+    Ok(Lsn(next))
 }
 
 /// The space identity and namespace every member of a batch shares.
@@ -211,6 +224,9 @@ fn is_store_fault(error: &SpaceDerivationError) -> bool {
                 ExtractionQueueError::Storage(_) | ExtractionQueueError::Table(_)
             )
             | SpaceDerivationError::Entity(EntityOpError::Storage(_) | EntityOpError::Table(_))
+            | SpaceDerivationError::Entity(EntityOpError::MentionStorage(
+                MentionStorageError::Storage(_) | MentionStorageError::Table(_)
+            ))
             | SpaceDerivationError::Statement(
                 StatementOpError::Storage(_) | StatementOpError::Table(_)
             )

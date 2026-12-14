@@ -81,7 +81,11 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
-        settlements: Vec<(MemoryId, DerivationSettlement)>,
+        settlements: Vec<(
+            MemoryId,
+            DerivationSettlement,
+            brain_metadata::ExtractionAttempt,
+        )>,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
         Box::pin(Arc::clone(&self.owner).commit_derivations(target, settlements))
     }

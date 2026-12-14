@@ -1,16 +1,21 @@
 //! Exact-space claim reads and statement-create request validation.
 
+use std::cell::Cell;
+
 use crate::error::OpError;
 use crate::handlers::limits::{check_byte_len, QNAME_MAX_BYTES, STATEMENT_VALUE_MAX_BYTES};
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
-use brain_core::{EntityId, Statement, StatementId, StatementKind};
+use brain_core::{EntityId, Statement, StatementId, StatementKind, SubjectRef};
 use brain_metadata::schema::predicate::predicate_lookup_by_qname;
 use brain_metadata::schema::qnames::PredicateQnames;
 use brain_metadata::schema::store::schema_active;
+use brain_metadata::statement::list::statement_has_live_citation;
 use brain_metadata::statement::{
     evidence_overflow_load, statement_get, statement_history_page, statement_list_page,
-    StatementListCursor, StatementListFilter, StatementPageExtra,
+    StatementListCursor, StatementListFilter, StatementOpError, StatementPageExtra,
 };
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::statement::OpenStatementRows;
 use brain_metadata::DeclScope;
 use brain_protocol::{
     StatementCreateRequest, StatementGetRequest, StatementGetResponse, StatementHistoryRequest,
@@ -30,7 +35,7 @@ fn statement_row_in_scope(
     scope: brain_metadata::RowScope,
     id: StatementId,
 ) -> bool {
-    use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
+    use brain_metadata::tables::statement::StatementMetadata;
     let Ok(t) = rtxn.open_statement_rows() else {
         return false;
     };
@@ -246,7 +251,7 @@ pub fn statement_list_in(
         Some(EntityId::from(req.subject))
     };
 
-    let (items_storage, count, next_cursor) = {
+    let (items_storage, next_cursor) = {
         // Resolve optional predicate qname → PredicateId.
         //
         // Schemaless mode: an unknown qname must not be an error —
@@ -273,12 +278,10 @@ pub fn statement_list_in(
                         });
                     }
                     // Schemaless: no rows could match, so short-circuit.
-                    return Ok(StatementListResponseFrame {
-                        items: Vec::new(),
-                        next_cursor: Vec::new(),
-                        cumulative_count: 0,
-                        is_final: true,
-                    });
+                    return Ok(StatementListResponseFrame::from_page(
+                        Vec::new(),
+                        Vec::new(),
+                    ));
                 }
             }
         };
@@ -332,7 +335,17 @@ pub fn statement_list_in(
         let (page_rows, has_more, last) = match crate::resolution::declared_cell(subject, predicate)
         {
             Some(cell) => {
-                let admits = |st: &brain_core::Statement| -> bool {
+                let statements = rtxn.open_statement_rows().map_err(StatementOpError::from)?;
+                let memories = rtxn
+                    .open_table(MEMORIES_TABLE)
+                    .map_err(StatementOpError::from)?;
+                let citation_error = Cell::new(None);
+                let admits = |st: &Statement| -> bool {
+                    if st.subject != SubjectRef::Entity(cell.subject)
+                        || st.predicate != cell.predicate
+                    {
+                        return false;
+                    }
                     if st.tombstoned && (!req.include_tombstoned || req.only_current) {
                         return false;
                     }
@@ -344,9 +357,23 @@ pub fn statement_list_in(
                             return false;
                         }
                     }
-                    match time_range {
-                        None => true,
-                        Some((lo, hi)) => crate::resolution::time_admits(st, lo, hi),
+                    if time_range
+                        .is_some_and(|(lo, hi)| !crate::resolution::time_admits(st, lo, hi))
+                    {
+                        return false;
+                    }
+                    let canonical = || -> Result<bool, StatementOpError> {
+                        let Some(row) = statements.get(&st.id.to_bytes())? else {
+                            return Ok(false);
+                        };
+                        statement_has_live_citation(&row.value(), scope, &memories)
+                    };
+                    match canonical() {
+                        Ok(admitted) => admitted,
+                        Err(error) => {
+                            citation_error.set(Some(error));
+                            false
+                        }
                     }
                 };
                 let cell_page = crate::resolution::cell_page(
@@ -361,6 +388,9 @@ pub fn statement_list_in(
                     },
                     &admits,
                 )?;
+                if let Some(error) = citation_error.into_inner() {
+                    return Err(error.into());
+                }
                 // A cell holding more claims than one read returns is
                 // pathological (77.7% of cells hold exactly one), and the
                 // rows past the cap are not reachable by paging: every page
@@ -402,20 +432,17 @@ pub fn statement_list_in(
         for s in &page_rows {
             out.push(project_view(rtxn, scope, &mut qnames, s)?);
         }
-        let count = out.len() as u32;
         let next_cursor = match (has_more, last) {
             (true, Some(c)) => encode_statement_cursor(scope, &filter_sig, &c),
             _ => Vec::new(),
         };
-        (out, count, next_cursor)
+        (out, next_cursor)
     };
 
-    Ok(StatementListResponseFrame {
-        items: items_storage,
+    Ok(StatementListResponseFrame::from_page(
+        items_storage,
         next_cursor,
-        cumulative_count: count,
-        is_final: true,
-    })
+    ))
 }
 
 // ---------------------------------------------------------------------------

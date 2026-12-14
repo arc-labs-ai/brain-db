@@ -48,6 +48,11 @@ pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], Forw
 const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
 const TOKEN_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_token_total");
 const SPEAKER_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_speaker_total");
+const SOFT_FORGOTTEN_FORWARD: MultimapTableDefinition<[u8; 16], ForwardValue> =
+    MultimapTableDefinition::new("lexical_soft_forgotten_forward");
+type SoftForgottenPosting = (u64, [u8; LEXICAL_KEY_ID_LEN], Option<u32>);
+const SOFT_FORGOTTEN_LENGTHS: TableDefinition<[u8; 16], SoftForgottenPosting> =
+    TableDefinition::new("lexical_soft_forgotten_lengths");
 
 /// The sealed term key. One row, [`SINGLETON_ROW`].
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
@@ -431,11 +436,28 @@ pub fn remove_memory(
     wtxn: &redb::WriteTransaction,
     id: MemoryId,
 ) -> Result<usize, LexicalPostingsError> {
+    erase_soft_forgotten(wtxn, id)?;
+    remove_postings(wtxn, id, None)
+}
+
+/// Move a source's exact postings out of the searchable corpus until restore.
+pub fn soft_forget_memory(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+    encoded_at_lsn: u64,
+) -> Result<(), LexicalPostingsError> {
+    remove_postings(wtxn, id, Some(encoded_at_lsn))?;
+    Ok(())
+}
+
+fn remove_postings(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+    archive_at: Option<u64>,
+) -> Result<usize, LexicalPostingsError> {
     let id = id.to_be_bytes();
     let mut lengths = wtxn.open_table(LENGTHS).map_err(storage)?;
-    let Some(length) = lengths.remove(id).map_err(storage)?.map(|row| row.value()) else {
-        return Ok(0);
-    };
+    let length = lengths.remove(id).map_err(storage)?.map(|row| row.value());
     let mut forward = wtxn
         .open_multimap_table(LEXICAL_FORWARD_TABLE)
         .map_err(storage)?;
@@ -444,18 +466,136 @@ pub fn remove_memory(
         .map_err(storage)?;
     let mut removed = 0;
     let mut speakers_removed = 0;
+    let mut archived = archive_at
+        .map(|_| wtxn.open_multimap_table(SOFT_FORGOTTEN_FORWARD))
+        .transpose()
+        .map_err(storage)?;
     for entry in forward.remove_all(id).map_err(storage)? {
         let (digest, count) = entry.map_err(storage)?.value();
-        if postings.remove(digest, (id, count)).map_err(storage)? {
-            removed += 1;
-            speakers_removed += u64::from(count == SPEAKER_MEMBERSHIP);
+        if !postings.remove(digest, (id, count)).map_err(storage)? {
+            return Err(LexicalPostingsError::CorpusStats);
+        }
+        removed += 1;
+        speakers_removed += u64::from(count == SPEAKER_MEMBERSHIP);
+        if let Some(archived) = archived.as_mut() {
+            archived.insert(id, (digest, count)).map_err(storage)?;
         }
     }
     if speakers_removed != 0 {
         update_speaker_total(wtxn, speakers_removed, 0)?;
     }
-    update_token_total(wtxn, length, 0)?;
+    if let Some(length) = length {
+        update_token_total(wtxn, length, 0)?;
+    }
+    if let Some(lsn) = archive_at.filter(|_| length.is_some() || removed != 0) {
+        let key_id = posting_key_id(wtxn)?;
+        wtxn.open_table(SOFT_FORGOTTEN_LENGTHS)
+            .map_err(storage)?
+            .insert(id, (lsn, key_id, length))
+            .map_err(storage)?;
+    }
     Ok(removed)
+}
+
+fn erase_soft_forgotten(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+) -> Result<(), LexicalPostingsError> {
+    let id = id.to_be_bytes();
+    let mut archived = wtxn.open_table(SOFT_FORGOTTEN_LENGTHS).map_err(storage)?;
+    if archived.remove(id).map_err(storage)?.is_some() {
+        wtxn.open_multimap_table(SOFT_FORGOTTEN_FORWARD)
+            .map_err(storage)?
+            .remove_all(id)
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn posting_key_id(
+    wtxn: &redb::WriteTransaction,
+) -> Result<[u8; LEXICAL_KEY_ID_LEN], LexicalPostingsError> {
+    wtxn.open_table(LEXICAL_KEY_ID_TABLE)
+        .map_err(storage)?
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map(|key| key.value())
+        .ok_or(LexicalPostingsError::IncompleteKey)
+}
+
+/// Restore the checked source revision's original body and speaker memberships.
+pub fn restore_memory(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+    encoded_at_lsn: u64,
+) -> Result<(), LexicalPostingsError> {
+    let id = id.to_be_bytes();
+    let mut lengths = wtxn.open_table(SOFT_FORGOTTEN_LENGTHS).map_err(storage)?;
+    let Some((lsn, key, length)) = lengths.remove(id).map_err(storage)?.map(|row| row.value())
+    else {
+        return Ok(());
+    };
+    if lsn != encoded_at_lsn || key != posting_key_id(wtxn)? {
+        return Err(LexicalPostingsError::KeyIdentityMismatch);
+    }
+    let mut archived = wtxn
+        .open_multimap_table(SOFT_FORGOTTEN_FORWARD)
+        .map_err(storage)?;
+    let mut postings = wtxn
+        .open_multimap_table(LEXICAL_POSTINGS_TABLE)
+        .map_err(storage)?;
+    let mut forward = wtxn
+        .open_multimap_table(LEXICAL_FORWARD_TABLE)
+        .map_err(storage)?;
+    let mut speakers = 0;
+    let mut tokens = 0;
+    for entry in archived.remove_all(id).map_err(storage)? {
+        let (digest, count) = entry.map_err(storage)?.value();
+        if postings.insert(digest, (id, count)).map_err(storage)?
+            || forward.insert(id, (digest, count)).map_err(storage)?
+        {
+            return Err(LexicalPostingsError::CorpusStats);
+        }
+        speakers += u64::from(count == SPEAKER_MEMBERSHIP);
+        tokens += u64::from(count);
+    }
+    if tokens != u64::from(length.unwrap_or(0)) {
+        return Err(LexicalPostingsError::CorpusStats);
+    }
+    if speakers != 0 {
+        update_speaker_total(wtxn, 0, speakers)?;
+    }
+    if let Some(length) = length {
+        if wtxn
+            .open_table(LENGTHS)
+            .map_err(storage)?
+            .insert(id, length)
+            .map_err(storage)?
+            .is_some()
+        {
+            return Err(LexicalPostingsError::CorpusStats);
+        }
+        update_token_total(wtxn, 0, length)?;
+    }
+    Ok(())
+}
+
+/// Whether this row version still owns physical lexical membership.
+pub fn has_memory_postings(
+    txn: &redb::ReadTransaction,
+    id: MemoryId,
+) -> Result<bool, LexicalPostingsError> {
+    let id = id.to_be_bytes();
+    match txn.open_table(LENGTHS) {
+        Ok(table) if table.get(id).map_err(storage)?.is_some() => return Ok(true),
+        Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(error) => return Err(storage(error)),
+    }
+    match txn.open_multimap_table(LEXICAL_FORWARD_TABLE) {
+        Ok(table) => Ok(!table.get(id).map_err(storage)?.is_empty()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(storage(error)),
+    }
 }
 
 fn update_speaker_total(

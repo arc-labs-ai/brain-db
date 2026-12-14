@@ -405,6 +405,7 @@ pub enum Action {
 }
 
 pub struct OpDispatch {
+    auth_store: Arc<AuthStore>,
     metadata: RequestEnvelope,
     clock: StageClock,
     refusal_id: ServerRequestId,
@@ -798,6 +799,7 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
     let act_as = brain_protocol::act_as_of(&req).cloned();
 
     Action::OpDispatch(OpDispatch {
+        auth_store: topology.auth_store.clone(),
         metadata,
         clock,
         refusal_id: state.next_refusal_id(topology),
@@ -1053,6 +1055,9 @@ pub async fn run_op_dispatch(
     };
     let refusal_id = op.refusal_id;
     let counts = op.counts;
+    let credential =
+        matches!(&op.req, RequestBody::Recall(request) if request.event_operator.is_some())
+            .then(|| crate::shard::RecallCredential::new(op.auth_store, op.scope.key_hash));
     let completed = shard
         .dispatch_operation(
             op.req,
@@ -1060,6 +1065,7 @@ pub async fn run_op_dispatch(
             tracing::Span::current(),
             op.metadata,
             op.clock,
+            credential,
         )
         .await;
     let (result, envelope) = match completed {
@@ -3142,7 +3148,9 @@ mod tests {
         let mut router = TxnShardRouter::new();
         let txn_id = [0x33; 16];
         assert!(router.begin(txn_id, 4));
+        let topology = test_topology();
         let op = OpDispatch {
+            auth_store: topology.auth_store.clone(),
             refusal_id: ServerRequestId(1),
             metadata: RequestEnvelope::default(),
             clock: StageClock::start(),
@@ -3529,7 +3537,9 @@ mod tests {
     #[tokio::test]
     async fn commit_that_never_reaches_shard_reports_no_terminal() {
         let (tx, rx) = flume::unbounded::<TxnRouteOutcome>();
+        let topology = test_topology();
         let op = OpDispatch {
+            auth_store: topology.auth_store.clone(),
             refusal_id: ServerRequestId(1),
             metadata: RequestEnvelope::default(),
             clock: StageClock::start(),

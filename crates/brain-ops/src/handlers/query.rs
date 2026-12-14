@@ -71,6 +71,7 @@ pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     let stats = crate::handlers::recall::resident_recall_stats(resident, &recall.cue_text, keys)?;
     crate::handlers::recall::explain_resident_recall(recall, resident.identity(), stats, deadline)

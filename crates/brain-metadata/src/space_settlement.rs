@@ -404,6 +404,30 @@ fn read_summary(txn: &ReadTransaction) -> Result<Option<Summary>, SettlementErro
     }
 }
 
+/// Outstanding work and terminal failure for one accepted write.
+pub enum WriteSettlement {
+    Pending,
+    Complete,
+    Failed(Failure),
+}
+
+pub fn read_write_settlement(
+    txn: &ReadTransaction,
+    write: WriteKey,
+) -> Result<WriteSettlement, SettlementError> {
+    let failed = txn.open_table(FAILED)?;
+    if let Some(row) = failed.get(write.key())? {
+        return Ok(WriteSettlement::Failed(
+            decode_failure(row.value())?.failure,
+        ));
+    }
+    let pending = txn.open_table(PENDING)?;
+    if pending.get(write.key())?.is_some() {
+        return Ok(WriteSettlement::Pending);
+    }
+    Ok(WriteSettlement::Complete)
+}
+
 pub fn read_status(txn: &ReadTransaction) -> Result<SpaceSettlement, SettlementError> {
     let Some(summary) = read_summary(txn)? else {
         return Ok(SpaceSettlement {

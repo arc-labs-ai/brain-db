@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use brain_core::EntityTypeId;
+use brain_crypto::sealed::{generate_lexical_file_id, DerivedLexicalFile, DerivedLexicalRecord};
 use brain_crypto::{
     Binding, CryptoError, Destroyed, GenerationBindingId, GenerationInputError, GenerationKeyNames,
     GenerationKeyReader, GenerationKeystore, GenerationProbe, GenerationRootProof, KeyId, KeyRing,
@@ -456,6 +457,64 @@ impl GenerationCredentialKey {
     }
 }
 
+/// The existing space payload key scoped to this generation's lexical files.
+pub struct GenerationLexicalKey {
+    identity: SpaceIdentity,
+    payload: Arc<GenerationPayloadKey>,
+}
+
+impl GenerationLexicalKey {
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    pub fn seal_lexical(
+        &self,
+        file: DerivedLexicalFile<'_>,
+        record: DerivedLexicalRecord,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, CryptoError> {
+        self.with_binding(file, record, |binding| {
+            self.payload.ring.seal(plaintext, binding)
+        })
+    }
+
+    pub fn open_lexical(
+        &self,
+        file: DerivedLexicalFile<'_>,
+        record: DerivedLexicalRecord,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        self.with_binding(file, record, |binding| {
+            self.payload.ring.open(sealed, binding)
+        })
+        .map_err(|_| CryptoError::OpenFailed)
+    }
+
+    pub fn new_file_id(&self) -> Result<[u8; 16], CryptoError> {
+        generate_lexical_file_id()
+    }
+
+    fn with_binding<T>(
+        &self,
+        file: DerivedLexicalFile<'_>,
+        record: DerivedLexicalRecord,
+        apply: impl FnOnce(Binding<'_>) -> T,
+    ) -> T {
+        let namespace = self.identity.namespace();
+        let space = self.identity.space();
+        let generation = self.identity.generation();
+        apply(Binding::derived_lexical(
+            namespace.as_bytes(),
+            space.0.as_bytes(),
+            generation.as_bytes(),
+            file,
+            record,
+        ))
+    }
+}
+
 fn payload_subject_name(subject: Option<SubjectId>) -> Option<String> {
     subject.map(subject_key_name)
 }
@@ -733,6 +792,14 @@ impl GenerationReadKeys {
     #[must_use]
     pub fn cache_capacity(&self) -> NonZeroUsize {
         self.payloads.lock().capacity
+    }
+
+    /// Admit lexical access using only existing space payload custody.
+    pub fn lexical_key(&self) -> Result<GenerationLexicalKey, GenerationKeyError> {
+        Ok(GenerationLexicalKey {
+            identity: self.identity(),
+            payload: self.payload_key(None)?,
+        })
     }
 
     /// The existing payload key of `subject`, or the space payload key for

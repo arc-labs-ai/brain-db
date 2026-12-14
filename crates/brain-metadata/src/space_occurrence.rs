@@ -1,5 +1,14 @@
 //! Source-local occurrence assertions and generation-local role postings.
 
+mod events;
+
+pub use events::{
+    corroborated_event, event_postings, event_time_postings, forget_event_fact,
+    forget_event_source, publish_event, restore_event_source, withdraw_event_source, EventLookup,
+    EventPosting, EventPostingCursor, EventPostingPage, EventPostingStart, EventProjection,
+    EventTimeSource, EventWitness,
+};
+
 use brain_core::{EntityId, MemoryId};
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -316,7 +325,7 @@ pub struct ResolvedOccurrenceCitation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OccurrenceProjection {
     assertion: OccurrenceAssertion,
-    bindings: Vec<(OccurrenceRole, u16)>,
+    bindings: Vec<(OccurrenceRole, u16, SourceSpan)>,
 }
 
 impl OccurrenceProjection {
@@ -332,7 +341,7 @@ impl OccurrenceProjection {
                 assertion
                     .role_name(turn, *span)
                     .and_then(&mut resolve)
-                    .map(|ordinal| (*role, ordinal))
+                    .map(|ordinal| (*role, ordinal, *span))
             })
             .collect();
         Self {
@@ -345,13 +354,14 @@ impl OccurrenceProjection {
         &self.assertion
     }
 
-    pub fn bindings(&self) -> &[(OccurrenceRole, u16)] {
+    pub fn bindings(&self) -> &[(OccurrenceRole, u16, SourceSpan)] {
         &self.bindings
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResolvedOccurrenceRole {
+    pub span: SourceSpan,
     pub role: OccurrenceRole,
     pub entity: EntityId,
     pub entity_types: Vec<String>,
@@ -724,7 +734,47 @@ fn detach(
     Ok(())
 }
 
-pub fn forget(txn: &StatementWriteTransaction, source: MemoryId) -> StorageResult<()> {
+/// Return the prior source span of a uniquely linked occurrence.
+pub fn linked_occurrence_citation(
+    txn: &redb::WriteTransaction,
+    source: MemoryId,
+    span: SourceSpan,
+) -> StorageResult<Option<(MemoryId, SourceSpan)>> {
+    let headers = txn.open_table(HEADERS)?;
+    let links = txn.open_table(LINKS)?;
+    let mut found = None;
+    for entry in headers
+        .range(key_range(source.to_be_bytes()))?
+        .take(MAX_OCCURRENCE_RECORDS + 1)
+    {
+        let (key, raw) = entry?;
+        if header(raw.value())?.evidence != span {
+            continue;
+        }
+        let Some(link) = links.get(key.value())? else {
+            continue;
+        };
+        let (target, kind) = link.value();
+        if kind != OccurrenceLinkKind::SameOccurrence as u8 {
+            continue;
+        }
+        let Some(prior) = headers.get(target)? else {
+            continue;
+        };
+        let candidate = (
+            MemoryId::from_be_bytes(target.0),
+            header(prior.value())?.evidence,
+        );
+        if found.is_some_and(|prior| prior != candidate) {
+            return Ok(None);
+        }
+        found = Some(candidate);
+    }
+    Ok(found)
+}
+
+pub fn forget(txn: &StatementWriteTransaction, source: MemoryId, hard: bool) -> StorageResult<()> {
+    withdraw_event_source(txn, source, hard)?;
     let source = source.to_be_bytes();
     let mut assertions = txn.open_table(ASSERTIONS)?;
     let mut links = txn.open_table(LINKS)?;
@@ -1013,10 +1063,12 @@ pub fn occurrence_distinct(
 
 /// One source record and its role-qualified index dimensions.
 pub struct OccurrenceSeed {
+    pub kind: OccurrenceKind,
+    pub evidence: SourceSpan,
+    pub roles: Vec<ResolvedOccurrenceRole>,
     pub local_id: u16,
     pub canonical: OccurrencePeer,
     pub predicate: String,
-    pub roles: Vec<(EntityId, OccurrenceRole)>,
 }
 
 pub fn occurrence_seeds(
@@ -1055,11 +1107,9 @@ pub fn occurrence_seeds(
                     local_id: canonical_local_id,
                 },
                 predicate: record.predicate,
-                roles: record
-                    .roles
-                    .into_iter()
-                    .map(|role| (role.entity, role.role))
-                    .collect(),
+                kind: record.kind,
+                evidence: record.evidence,
+                roles: record.roles,
             })
         })
         .collect()

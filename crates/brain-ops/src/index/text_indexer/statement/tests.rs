@@ -47,7 +47,7 @@ fn fresh_shard() -> (
 
 fn fresh_shard_with_dirs() -> (
     TempDir,
-    crate::index::text_indexer::ShardLexicalDirs,
+    std::sync::Arc<crate::index::text_indexer::ShardLexicalDirs>,
     std::sync::Arc<brain_index::LexicalIndexes>,
     brain_index::IndexHandle,
 ) {
@@ -55,8 +55,8 @@ fn fresh_shard_with_dirs() -> (
     let catalog =
         brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(NS.raw(), "brain".into())])
             .expect("reconcile fresh shard catalog");
-    let dirs = crate::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
-    let startup = SpaceLexical::open(&dirs, home()).expect("open");
+    let dirs = crate::test_support::lexical_addresses_for_tests(catalog, [home()]);
+    let startup = SpaceLexical::open(dirs.as_ref(), home()).expect("open");
     assert!(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
@@ -467,7 +467,7 @@ fn a_statement_stays_in_its_space_and_leaves_with_it() {
         assert!(dir_a.is_dir());
         let (ack_tx, ack_rx) = flume::bounded(1);
         dispatcher
-            .dispatch(StatementTextOp::PurgeSpace {
+            .dispatch(StatementTextOp::CloseSpace {
                 namespace: NS,
                 space: home_space(),
                 ack: ack_tx,
@@ -479,10 +479,11 @@ fn a_statement_stays_in_its_space_and_leaves_with_it() {
             .await
             .expect("the indexer acknowledges the space erase");
         assert!(
-            !dir_a.exists(),
-            "an erased space's statement index directory is removed before the ack",
+            dir_a.exists(),
+            "a close acknowledgment leaves file disposal to retirement",
         );
 
+        assert!(!indexes.is_resident(home()));
         drop(dispatcher);
         task.await;
     })

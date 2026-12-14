@@ -1,6 +1,5 @@
 #![cfg(target_os = "linux")]
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_protocol::envelope::request::{TxnBeginRequest, TxnCommitRequest};
@@ -90,9 +89,7 @@ async fn measure(graph_and_documents: bool) -> (Duration, usize) {
             .max_resident();
             spawn.with_statement_vector_deployment(
                 &deployment,
-                vec![Arc::new(
-                    brain_metadata::statement::SubjectPostingsMaintainer,
-                )],
+                Vec::new(),
                 Vec::new(),
                 defaults.hnsw.pending_capacity.get(),
                 max_resident,

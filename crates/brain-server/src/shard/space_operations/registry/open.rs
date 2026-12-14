@@ -30,8 +30,9 @@ use brain_storage::SpaceIdentity;
 
 use super::super::custody::{CustodyCache, NamespaceCustody};
 use super::super::errors::{custody_refusal, selection_failure, unavailable};
+use super::super::SpaceOperations;
 use super::residency::RegistryBounds;
-use super::slot::{PublishedRead, ReadySlot};
+use super::slot::{PublishedRead, ReadySlot, SlotRead};
 use super::SlotKey;
 #[cfg(feature = "wal-crash-test-hooks")]
 use crate::erasure_access::DestructionSigner as _;
@@ -59,7 +60,6 @@ impl SlotSource {
         }
     }
 
-    #[cfg(feature = "wal-crash-test-hooks")]
     pub fn stores(&self) -> &NamespaceStores {
         &self.stores
     }
@@ -127,6 +127,41 @@ impl OpenedSlot {
     }
 }
 
+impl SpaceOperations {
+    /// Pin the enumerated active placement and its custody for a lexical rebuild.
+    pub async fn lexical_rebuild_read(
+        self: &Arc<Self>,
+        key: SlotKey,
+        placement: SpacePlacement,
+    ) -> Result<SlotRead, OpError> {
+        let expected = placement.intent().identity();
+        if !matches!(placement.state(), PlacementState::Active(_))
+            || expected.space() != key.space()
+        {
+            return Err(unavailable(
+                "lexical rebuild requires an active space placement",
+            ));
+        }
+        let (_, published, acquisition) = self
+            .registry
+            .resolve(key, self.wait_until(None), Some(expected))
+            .await?;
+        if published.placement() != placement {
+            return Err(unavailable(
+                "space placement changed before lexical rebuild",
+            ));
+        }
+        let read = self.registry.admit_read(&published, Some(acquisition))?;
+        if read.records().identity() != expected
+            || read.keys().identity() != expected
+            || read.keys().binding() != published.binding()
+        {
+            return Err(unavailable("lexical rebuild records and custody disagree"));
+        }
+        Ok(read)
+    }
+}
+
 /// Open the active generation of `key`. `admit` charges the selected
 /// generation before its records open; its refusal ends the open with
 /// nothing opened. Blocking pool only.
@@ -177,17 +212,21 @@ pub fn open_slot(
     admit(identity)?;
     let store = bounds.slot_store();
     let records = open_records(source, &custody, key, selected, read_capacity, store)?;
+    let opened_identity = records.identity();
+    if opened_identity != identity {
+        return Err(unavailable("opened records have a different generation").into());
+    }
     recover_settlement_claims(&records, placement)?;
     drop(control);
     let keys = custody
-        .read_keys(identity, binding, store.read_keys())
+        .read_keys(opened_identity, binding, store.read_keys())
         .map_err(unavailable)?;
-    let applied_lsn = applied_lsn(&records, identity)?;
+    let applied_lsn = applied_lsn(&records, opened_identity)?;
     let records = Arc::new(records);
     Ok(OpenedSlot {
         ready: ReadySlot::new(Arc::clone(&records), custody),
         published: PublishedRead::new(
-            identity,
+            opened_identity,
             namespace,
             placement,
             binding,

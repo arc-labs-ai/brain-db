@@ -18,10 +18,18 @@
 use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId};
+use brain_index::{LexicalGenerationIdentity, SpaceAddress};
+use brain_metadata::tables::scope::RowScope;
 use brain_metadata::{MetadataDb, SpaceStatementDocument};
+use brain_storage::SpaceIdentity;
+use redb::ReadableTable;
 
 use super::memory::{MemoryTextDispatcher, MemoryTextOp};
-use super::statement::{StatementTextDispatcher, StatementTextOp};
+use super::statement::{
+    space_derived_document, CanonicalFactDocument, DerivedDocumentKey, ScopedDerivedDocument,
+    StatementProjectionError, StatementPublicationError, StatementTextBatch,
+    StatementTextDispatcher, StatementTextOp,
+};
 use crate::write::phase::TombstoneMode;
 use crate::write::{Phase, TombstoneTarget, Write};
 
@@ -50,7 +58,10 @@ pub enum LexicalChange {
     /// A memory's indexed fields changed without a new text: it was restored,
     /// or its kind or session changed. Its document is rebuilt from the
     /// namespace's records; a memory that is no longer active has none.
-    MemoryRefreshed { id: MemoryId, space: SpaceId },
+    MemoryRefreshed {
+        id: MemoryId,
+        space: SpaceId,
+    },
     /// A statement was written. Its document is built from the namespace's
     /// records, which name its space, subject and predicate. A statement with
     /// no resolved, named subject has no document.
@@ -65,21 +76,40 @@ pub enum LexicalChange {
         namespace: NamespaceId,
         document: SpaceStatementDocument,
     },
+    FactIndexed(CanonicalFactDocument),
+    DerivedDocumentIndexed(ScopedDerivedDocument),
+    DerivedDocumentRemoved {
+        space: SpaceAddress,
+        key: DerivedDocumentKey,
+    },
+    DerivedSourceInvalidated {
+        space: SpaceAddress,
+        source: MemoryId,
+    },
     /// A statement stopped being live. Its document is removed.
     StatementRemoved {
         namespace: NamespaceId,
         space: SpaceId,
         id: StatementId,
     },
-    /// A space was deleted. Both of its indexes are closed and their
-    /// directories removed before the update returns.
-    SpaceErased {
-        namespace: NamespaceId,
-        space: SpaceId,
-    },
 }
 
 impl LexicalChange {
+    /// Replay a typed projection from the same exact records that own it.
+    pub fn derived_document_from_records(
+        txn: &redb::ReadTransaction,
+        identity: SpaceIdentity,
+        scope: RowScope,
+        keys: &dyn brain_metadata::EntityKeys,
+        key: DerivedDocumentKey,
+    ) -> Result<Self, StatementProjectionError> {
+        let space = SpaceAddress::new(scope.namespace(), scope.space());
+        match space_derived_document(txn, identity, scope, keys, key.source(), key.id())? {
+            Some(document) if document.key() == key => Ok(Self::DerivedDocumentIndexed(document)),
+            _ => Ok(Self::DerivedDocumentRemoved { space, key }),
+        }
+    }
+
     /// The change a committed writer phase makes to `space`'s lexical
     /// documents, or `None` when the phase changes none.
     ///
@@ -98,7 +128,7 @@ impl LexicalChange {
                 session_id,
                 created_at_unix_nanos,
                 ..
-            } => Some(Self::memory_written(
+            } if id.namespace() == namespace => Some(Self::memory_written(
                 *id,
                 space,
                 text.clone(),
@@ -110,15 +140,16 @@ impl LexicalChange {
             Phase::Tombstone {
                 target: TombstoneTarget::Memory { id, mode },
                 ..
-            } => Some(Self::MemoryForgotten {
+            } if id.namespace() == namespace => Some(Self::MemoryForgotten {
                 id: *id,
                 space,
                 hard: matches!(mode, TombstoneMode::Hard),
             }),
-            Phase::UpdateKind { id, .. } | Phase::UpdateSession { id, .. } => {
+            Phase::UpdateKind { id, .. } | Phase::UpdateSession { id, .. }
+                if id.namespace() == namespace =>
+            {
                 Some(Self::MemoryRefreshed { id: *id, space })
             }
-            Phase::SpaceDelete { .. } => Some(Self::SpaceErased { namespace, space }),
             _ => None,
         }
     }
@@ -164,9 +195,12 @@ impl LexicalChange {
             Self::MemoryWritten { space, .. }
             | Self::MemoryForgotten { space, .. }
             | Self::MemoryRefreshed { space, .. }
-            | Self::StatementRemoved { space, .. }
-            | Self::SpaceErased { space, .. } => Some(*space),
+            | Self::StatementRemoved { space, .. } => Some(*space),
             Self::StatementIndexed { document, .. } => Some(document.space),
+            Self::FactIndexed(document) => Some(document.address().space()),
+            Self::DerivedDocumentIndexed(document) => Some(document.address().space()),
+            Self::DerivedDocumentRemoved { space, .. }
+            | Self::DerivedSourceInvalidated { space, .. } => Some(space.space()),
             Self::StatementWritten { .. } => None,
         }
     }
@@ -178,8 +212,11 @@ impl LexicalChange {
             Self::MemoryRefreshed { .. } => "memory_refreshed",
             Self::StatementWritten { .. } => "statement_written",
             Self::StatementIndexed { .. } => "statement_indexed",
+            Self::FactIndexed(_) => "fact_indexed",
+            Self::DerivedDocumentIndexed(_) => "derived_document_indexed",
+            Self::DerivedDocumentRemoved { .. } => "derived_document_removed",
+            Self::DerivedSourceInvalidated { .. } => "derived_source_invalidated",
             Self::StatementRemoved { .. } => "statement_removed",
-            Self::SpaceErased { .. } => "space_erased",
         }
     }
 }
@@ -227,7 +264,17 @@ impl LexicalUpdates {
     /// Hand one committed change to its scope's indexer. Awaits while the
     /// indexer's queue is full. `records` is the store of the change's
     /// namespace; changes whose document is read from the records need it.
+    #[cfg(test)]
     pub async fn publish(&self, change: LexicalChange, records: Option<&MetadataDb>) {
+        self.publish_change(change, records, None).await;
+    }
+
+    async fn publish_change(
+        &self,
+        change: LexicalChange,
+        records: Option<&MetadataDb>,
+        identity: Option<LexicalGenerationIdentity>,
+    ) {
         let space = change.space();
         let kind = change.kind();
         let namespace = match &change {
@@ -236,10 +283,13 @@ impl LexicalUpdates {
             | LexicalChange::MemoryRefreshed { id, .. } => id.namespace(),
             LexicalChange::StatementWritten { namespace, .. }
             | LexicalChange::StatementIndexed { namespace, .. }
-            | LexicalChange::StatementRemoved { namespace, .. }
-            | LexicalChange::SpaceErased { namespace, .. } => *namespace,
+            | LexicalChange::StatementRemoved { namespace, .. } => *namespace,
+            LexicalChange::FactIndexed(document) => document.address().namespace(),
+            LexicalChange::DerivedDocumentIndexed(document) => document.address().namespace(),
+            LexicalChange::DerivedDocumentRemoved { space, .. }
+            | LexicalChange::DerivedSourceInvalidated { space, .. } => space.namespace(),
         };
-        if let Err(error) = self.apply(change, records).await {
+        if let Err(error) = self.apply(change, records, identity).await {
             tracing::warn!(
                 target: "brain_ops::text_indexer",
                 namespace = namespace.raw(),
@@ -251,30 +301,63 @@ impl LexicalUpdates {
         }
     }
 
+    pub fn memory_enabled(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    pub async fn publish_memory_batch(
+        &self,
+        batch: super::memory::MemoryLexicalBatch,
+    ) -> Result<(), super::IndexerClosed> {
+        self.memory_op(MemoryTextOp::ApplyBatch(batch))
+            .await
+            .map_err(|_| super::IndexerClosed)
+    }
+
     /// Publish the applied statement documents and wait until a reader can reload them.
     pub async fn publish_tracked_statements(
         &self,
         namespace: NamespaceId,
         space: SpaceId,
-        documents: Vec<SpaceStatementDocument>,
-    ) -> Result<(), super::statement::StatementPublicationError> {
+        identity: LexicalGenerationIdentity,
+        documents: StatementTextBatch,
+    ) -> Result<(), StatementPublicationError> {
         let dispatcher = self
             .statements
             .as_ref()
-            .ok_or(super::statement::StatementPublicationError::Unavailable)?;
+            .ok_or(StatementPublicationError::Unavailable)?;
         dispatcher
-            .publish_tracked_documents(brain_index::SpaceAddress::new(namespace, space), documents)
+            .publish_tracked_documents(SpaceAddress::new(namespace, space), identity, documents)
             .await
     }
 
-    /// Hand every change to its indexer, in order.
-    pub async fn publish_all(
+    /// Read the physical owner alongside the write whose projections will be queued.
+    pub fn generation_owner(
+        txn: &brain_metadata::StatementWriteTransaction,
+        space: SpaceId,
+    ) -> Option<LexicalGenerationIdentity> {
+        let owners = txn
+            .open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+            .ok()?;
+        let owner = owners.get("generation").ok()??;
+        let ([namespace, stored_space, generation, _binding], []) = owner.value().as_chunks::<16>()
+        else {
+            return None;
+        };
+        if stored_space != space.0.as_bytes() {
+            return None;
+        }
+        LexicalGenerationIdentity::new(*namespace, *stored_space, *generation).ok()
+    }
+
+    pub async fn publish_generation(
         &self,
+        identity: LexicalGenerationIdentity,
         changes: impl IntoIterator<Item = LexicalChange>,
         records: Option<&MetadataDb>,
     ) {
         for change in changes {
-            self.publish(change, records).await;
+            self.publish_change(change, records, Some(identity)).await;
         }
     }
 
@@ -282,7 +365,20 @@ impl LexicalUpdates {
         &self,
         change: LexicalChange,
         records: Option<&MetadataDb>,
+        identity: Option<LexicalGenerationIdentity>,
     ) -> Result<(), Unapplied> {
+        let memory_op = |op: MemoryTextOp| {
+            self.memory_op(match identity {
+                Some(identity) => op.for_generation(identity),
+                None => op,
+            })
+        };
+        let statement_op = |op: StatementTextOp| {
+            self.statement_op(match identity {
+                Some(identity) => op.for_generation(identity),
+                None => op,
+            })
+        };
         match change {
             LexicalChange::MemoryWritten {
                 id,
@@ -294,7 +390,7 @@ impl LexicalUpdates {
                 created_at_unix_ms,
                 session,
             } => {
-                self.memory_op(MemoryTextOp::Upsert {
+                memory_op(MemoryTextOp::Upsert {
                     id,
                     text,
                     speaker,
@@ -307,8 +403,13 @@ impl LexicalUpdates {
                 .await
             }
             LexicalChange::MemoryForgotten { id, space, hard } => {
-                self.memory_op(MemoryTextOp::Forget { id, space, hard })
-                    .await
+                let memory = memory_op(MemoryTextOp::Forget { id, space, hard }).await;
+                let derived = statement_op(StatementTextOp::DeleteDerivedSource {
+                    space: SpaceAddress::new(id.namespace(), space),
+                    source: id,
+                })
+                .await;
+                memory.and(derived)
             }
             LexicalChange::MemoryRefreshed { id, space } => {
                 if self.memory.is_none() {
@@ -322,7 +423,7 @@ impl LexicalUpdates {
                         space,
                         hard: false,
                     });
-                self.memory_op(op).await
+                memory_op(op).await
             }
             LexicalChange::StatementWritten { namespace, id } => {
                 if self.statements.is_none() {
@@ -332,61 +433,76 @@ impl LexicalUpdates {
                 match super::statement::statement_document(namespace, records, id)
                     .map_err(Unapplied::Records)?
                 {
-                    Some(op) => self.statement_op(op).await,
+                    Some(op) => statement_op(op).await,
                     None => Ok(()),
                 }
             }
             LexicalChange::StatementIndexed {
                 namespace,
                 document,
-            } => {
-                self.statement_op(statement_upsert(namespace, document))
-                    .await
+            } => statement_op(statement_upsert(namespace, document)).await,
+            LexicalChange::FactIndexed(document) => {
+                statement_op(StatementTextOp::UpsertFact(document)).await
+            }
+            LexicalChange::DerivedDocumentIndexed(document) => {
+                statement_op(StatementTextOp::UpsertDerived(document)).await
+            }
+            LexicalChange::DerivedDocumentRemoved { space, key } => {
+                statement_op(StatementTextOp::DeleteDerived { space, key }).await
+            }
+            LexicalChange::DerivedSourceInvalidated { space, source } => {
+                statement_op(StatementTextOp::DeleteDerivedSource { space, source }).await
             }
             LexicalChange::StatementRemoved {
                 namespace,
                 space,
                 id,
             } => {
-                self.statement_op(StatementTextOp::Delete {
+                statement_op(StatementTextOp::Delete {
                     namespace,
                     space,
                     id,
                 })
                 .await
             }
-            LexicalChange::SpaceErased { namespace, space } => {
-                let (memory_ack, memory_done) = flume::bounded(1);
-                let (statement_ack, statement_done) = flume::bounded(1);
-                let memory = self
-                    .memory_op(MemoryTextOp::PurgeSpace {
-                        namespace,
-                        space,
-                        ack: memory_ack,
-                    })
-                    .await;
-                let statements = self
-                    .statement_op(StatementTextOp::PurgeSpace {
-                        namespace,
-                        space,
-                        ack: statement_ack,
-                    })
-                    .await;
-                if memory.is_ok() && self.memory.is_some() {
-                    memory_done
-                        .recv_async()
-                        .await
-                        .map_err(|_| Unapplied::IndexerClosed("memory text"))?;
-                }
-                if statements.is_ok() && self.statements.is_some() {
-                    statement_done
-                        .recv_async()
-                        .await
-                        .map_err(|_| Unapplied::IndexerClosed("statement text"))?;
-                }
-                memory.and(statements)
-            }
         }
+    }
+
+    /// Drain both indexer queues through the close barrier for a retiring placement.
+    pub async fn close_space(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+    ) -> Result<(), super::IndexerClosed> {
+        let (memory_ack, memory_done) = flume::bounded(1);
+        let (statement_ack, statement_done) = flume::bounded(1);
+        let memory = self
+            .memory_op(MemoryTextOp::CloseSpace {
+                namespace,
+                space,
+                ack: memory_ack,
+            })
+            .await;
+        let statements = self
+            .statement_op(StatementTextOp::CloseSpace {
+                namespace,
+                space,
+                ack: statement_ack,
+            })
+            .await;
+        if memory.is_ok() && self.memory.is_some() {
+            memory_done
+                .recv_async()
+                .await
+                .map_err(|_| super::IndexerClosed)?;
+        }
+        if statements.is_ok() && self.statements.is_some() {
+            statement_done
+                .recv_async()
+                .await
+                .map_err(|_| super::IndexerClosed)?;
+        }
+        memory.and(statements).map_err(|_| super::IndexerClosed)
     }
 
     async fn memory_op(&self, op: MemoryTextOp) -> Result<(), Unapplied> {

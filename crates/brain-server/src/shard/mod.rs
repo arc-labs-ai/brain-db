@@ -98,7 +98,7 @@ pub use space_operations::{
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -106,13 +106,15 @@ use std::sync::Arc;
 use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId, SlotVersion};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
+use brain_index::tantivy_shard::LexicalCoverage;
+use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw, SpaceAddress};
 use brain_metadata::tables::shard_model::{
     decide_bind, persist_binding, read_binding, BoundModel, NO_MODEL, SHARD_MODEL_TABLE,
 };
-use brain_metadata::MetadataDb;
+use brain_metadata::{MetadataDb, PlacementState, SpacePlacement, SpacePlacements};
 use brain_ops::error::OpError;
-use brain_ops::subject_recall::SubjectRecallLimits;
+use brain_ops::index::text_indexer::rebuild::{MemoryRepairAck, MemoryRepairRequest};
+use brain_ops::index::text_indexer::IndexerControl;
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
@@ -348,7 +350,10 @@ enum ShardRequest {
     },
 }
 
+pub use space_operations::RecallCredential;
+
 struct DispatchWork {
+    credential: Option<RecallCredential>,
     req: RequestBody,
     caller: brain_ops::RequestCaller,
     query_deadline_at: Option<std::time::Instant>,
@@ -760,8 +765,6 @@ impl PublicationCache {
 /// Validated settings and shared dependencies for shard startup.
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
-    recall_diversity_threshold: f32,
-    recall_subject_limits: SubjectRecallLimits,
     runtime_memory: Option<ShardRuntimeMemory>,
     boot_nonce: BootNonce,
     receipt_config: crate::config::ReceiptConfig,
@@ -1260,9 +1263,6 @@ pub enum ShardSpawnConfigError {
     /// The query-embed hedge delay is out of range.
     #[error("retrieval.query_embed_hedge_ms: {0}")]
     QueryEmbedHedge(#[from] brain_ops::HedgeDelayTooLong),
-    /// A `[retrieval.subject_recall]` setting is out of range or inconsistent.
-    #[error("retrieval.subject_recall.{0}")]
-    SubjectRecall(brain_ops::subject_recall::SubjectRecallLimitError),
 }
 
 /// Bounds the number of queued requests in a shard's request channel.
@@ -1340,9 +1340,6 @@ impl ShardSpawnConfig {
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: crate::config::ReceiptConfig::default(),
-            recall_diversity_threshold: crate::config::RetrievalConfig::default()
-                .diversity_threshold,
-            recall_subject_limits: SubjectRecallLimits::default(),
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1402,7 +1399,6 @@ impl ShardSpawnConfig {
         deps: ShardDeps,
     ) -> Result<Self, ShardSpawnConfigError> {
         let pending_capacity = Self::validate_pending_capacity(cfg.hnsw.pending_capacity)?;
-        let recall_subject_limits = Self::subject_recall_limits(&cfg.retrieval.subject_recall)?;
         let bounds = brain_core::bounds::active();
         let causal_whitelist: Vec<(String, String)> = cfg
             .workers
@@ -1426,8 +1422,6 @@ impl ShardSpawnConfig {
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: cfg.monitoring.receipts.clone(),
-            recall_diversity_threshold: cfg.retrieval.diversity_threshold,
-            recall_subject_limits,
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1577,19 +1571,6 @@ impl ShardSpawnConfig {
     pub fn with_live_worker_intervals(mut self, publisher: LiveWorkerIntervalPublisher) -> Self {
         self.live_worker_intervals = Some(publisher);
         self
-    }
-
-    fn subject_recall_limits(
-        settings: &crate::config::SubjectRecallSettings,
-    ) -> Result<SubjectRecallLimits, ShardSpawnConfigError> {
-        SubjectRecallLimits::new(
-            settings.max_subjects,
-            settings.max_cue_tokens,
-            settings.max_name_probes,
-            settings.per_subject_window,
-            settings.request_window,
-        )
-        .map_err(ShardSpawnConfigError::SubjectRecall)
     }
 
     fn validate_pending_capacity(
@@ -2650,6 +2631,7 @@ impl ShardHandle {
             parent_span,
             brain_protocol::envelope::RequestEnvelope::default(),
             brain_telemetry::StageClock::start(),
+            None,
         )
         .await?
         .result
@@ -2662,6 +2644,7 @@ impl ShardHandle {
         parent_span: tracing::Span,
         metadata: brain_protocol::envelope::RequestEnvelope,
         clock: brain_telemetry::StageClock,
+        credential: Option<RecallCredential>,
     ) -> Result<ShardReply, DispatchError> {
         let query_deadline_at =
             matches!(&req, RequestBody::Recall(_) | RequestBody::QueryExplain(_))
@@ -2669,6 +2652,7 @@ impl ShardHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::DispatchOp(Box::new(DispatchWork {
+                credential,
                 req,
                 caller,
                 query_deadline_at,
@@ -3000,6 +2984,7 @@ struct QuarantineLiftJob {
     shard_root: PathBuf,
     entity_hnsw: Arc<parking_lot::RwLock<EntityHnswIndex>>,
     lexical_indexes: Arc<brain_index::LexicalIndexes>,
+    lexical_keys: Arc<tantivy_recovery::GenerationLexical>,
     embedder: Arc<dyn Dispatcher>,
     hnsw_shared: SharedHnsw,
 }
@@ -3041,6 +3026,7 @@ impl QuarantineLiftJob {
                 return Ok(LiftOutcome::Held);
             }
         };
+        self.space_operations.forget_custody(address);
         let namespace = brain_storage::NamespacePaths::at(catalog.shard_root(), address);
         #[cfg(feature = "wal-crash-test-hooks")]
         let pause_root = namespace.root().to_path_buf();
@@ -3054,6 +3040,7 @@ impl QuarantineLiftJob {
             let restore_root = self.shard_root.clone();
             let restore_stores = stores.clone();
             let lexical_indexes = self.lexical_indexes;
+            let lexical_keys = Arc::new(self.lexical_keys.admitting(id));
             let span = tracing::Span::current();
             let replayed = glommio::executor()
                 .spawn_blocking(move || {
@@ -3077,17 +3064,11 @@ impl QuarantineLiftJob {
                             )
                             .map_err(|error| error.to_string())?;
                         let store = restore_stores.get(id).map_err(|error| error.to_string())?;
-                        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(
-                            restore_stores.catalog().clone(),
-                        );
-                        let source = tantivy_recovery::RecoveryStatements::new(
-                            restore_stores.catalog(),
-                            Some(custody),
-                        );
+                        let dirs = lexical_keys.dirs();
                         let mut recovery =
-                            tantivy_recovery::LexicalRecovery::new(&lexical_indexes, &dirs)
+                            tantivy_recovery::LexicalRecovery::new(&lexical_indexes, dirs.as_ref())
                                 .with_records_repairs(records_repairs);
-                        source
+                        lexical_keys
                             .recover(&mut recovery, id, store.as_ref())
                             .map_err(|error| error.to_string())?;
                         recovery.finish().log();
@@ -3174,7 +3155,6 @@ impl QuarantineLiftJob {
             Ok(Some((count, published_epoch))) => {
                 #[cfg(feature = "wal-crash-test-hooks")]
                 lift_pause::pause_if_requested(&pause_root).await;
-                self.space_operations.forget_custody(address);
                 let outcome = quarantine.finish_lift(ticket, count);
                 // Rebuilds that scan during a lift may omit the namespace. Re-seed
                 // unless the lift's publication still covers it.
@@ -3301,17 +3281,12 @@ struct Shard {
     /// rebuilt indexes on that space's next query, so one space's rebuild
     /// never disturbs another's readers.
     lexical_indexes: Arc<brain_index::LexicalIndexes>,
+    lexical_keys: Arc<tantivy_recovery::GenerationLexical>,
+    lexical_readiness: tantivy_recovery::LexicalReadiness,
     /// Shard directory — root of `ns/<id>/`, the per-namespace stores every
     /// derived-index rebuild reads its rows from.
     shard_root: std::path::PathBuf,
-    /// Control-plane senders to the two text indexers, used by the hot
-    /// rebuild to `Quiesce` one namespace (drop that namespace's writer,
-    /// releasing its per-directory lock) and `Resume` it (re-ask the registry
-    /// for its reopened handle). Every other namespace keeps draining
-    /// throughout.
-    /// `None` when the corresponding indexer failed to spawn.
-    memory_text_control: Option<flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
-    statement_text_control: Option<flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
+    lexical_rebuild: Rc<LexicalRebuildCoordinator>,
 }
 
 /// Load a page of `ExtractionAudit` rows from the primary audit table
@@ -3462,6 +3437,7 @@ impl Shard {
             shard_root: self.shard_root.clone(),
             entity_hnsw: self.entity_hnsw.clone(),
             lexical_indexes: self.lexical_indexes.clone(),
+            lexical_keys: self.lexical_keys.clone(),
             embedder: self.ops.executor.embedder.clone(),
             hnsw_shared: self.hnsw_shared.clone(),
         }
@@ -3775,106 +3751,60 @@ impl Shard {
         }
     }
 
-    /// Hot-rebuild the two tantivy (lexical) indexes of every space from
-    /// authoritative redb while the shard keeps serving, then release the
-    /// rebuilt space from the registry and resume its indexer writers.
-    ///
-    /// A tantivy index cannot be rebuilt in place: the running indexer
-    /// holds tantivy's exclusive per-directory writer lock, and readers hold
-    /// the `Index` they opened. The per-space dance resolves both:
-    ///
-    /// 1. **Quiesce** both indexers for one space — each drops that space's
-    ///    writer, releasing its directory lock; other spaces keep draining.
-    /// 2. **Rebuild** both of that space's on-disk indexes from its rows into
-    ///    their rebuild directories and atomically rename them over the live
-    ///    directories.
-    /// 3. **Release** that space from the registry, so the next reader or
-    ///    indexer opens the rebuilt indexes.
-    /// 4. **Resume** both indexers for that space.
-    ///
-    /// Both indexes are rebuilt for every space regardless of the requested
-    /// `target`: a quiesced indexer discards its uncommitted batch, which is
-    /// safe because that space's index is reconstructed from its
-    /// authoritative rows. The whole method runs on the single-threaded shard
-    /// main loop, so no read is dispatched between a space's quiesce and its
-    /// resume. A space whose dance fails is recorded and the loop continues,
-    /// because leaving a later space quiesced would wedge its writes forever;
-    /// the first failure is returned once every space has been resumed.
+    /// Rebuild both lexical scopes of each active generation. Both writers park
+    /// before the snapshot is read, and the reopened pair is published before
+    /// either resumes. A quiesced batch is reconstructed from committed rows.
+    /// Each parked indexer is resumed before returning the first failure.
     async fn do_rebuild_tantivy(
         &self,
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
         let start = std::time::Instant::now();
-        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(
-            self.ops.executor.stores.catalog().clone(),
-        );
-        let sweep = self.tenant_stores()?;
+        let stores = self.ops.executor.stores.clone();
+        let root = self.shard_root.clone();
+        let span = tracing::Span::current();
+        let sweep = glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| rebuild::NamespaceSweep::complete(&stores, &root))
+            })
+            .await?;
+        let sweep = Arc::new(sweep);
+        let catalog = self.ops.executor.stores.catalog().clone();
 
         let mut entries: u64 = 0;
         let mut first_error: Option<String> = None;
         for &namespace in sweep.namespaces() {
-            let store = match sweep.open(namespace) {
-                Ok(Some(store)) => store,
-                // quarantined: it refuses every read, and its lift rebuilds its lexical indexes
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::error!(namespace = namespace.raw(), %error, "namespace lexical rebuild failed; remaining namespaces still run");
-                    first_error.get_or_insert(error);
-                    continue;
-                }
+            let Some(paths) = catalog.lookup(namespace) else {
+                first_error.get_or_insert_with(|| {
+                    format!("namespace {} has no placement address", namespace.raw())
+                });
+                continue;
             };
-            let spaces = match tantivy_recovery::namespace_spaces(namespace, store.as_ref()) {
-                Ok(spaces) => spaces,
-                Err(error) => {
-                    let error = error.to_string();
-                    tracing::error!(
-                        namespace = namespace.raw(),
-                        %error,
-                        "namespace lexical rebuild failed; remaining namespaces still run",
-                    );
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            for space in spaces {
-                let space = brain_index::SpaceAddress::new(namespace, space);
-                let outcome = drive_tantivy_rebuild(
-                    space,
-                    self.memory_text_control.as_ref(),
-                    self.statement_text_control.as_ref(),
-                    |mem_quiesced, stmt_quiesced| {
-                        let rebuild_result: Result<u64, String> = (|| {
-                            let mem = if mem_quiesced {
-                                brain_ops::index::text_indexer::rebuild_memory_text(
-                                    &dirs,
-                                    space,
-                                    store.as_ref(),
-                                )
-                                .map_err(|e| format!("memory text rebuild: {e}"))?
-                                .rows_processed
-                            } else {
-                                0
-                            };
-                            let stmt = if stmt_quiesced {
-                                brain_ops::index::text_indexer::rebuild_statements(
-                                    &dirs,
-                                    space,
-                                    store.as_ref(),
-                                )
-                                .map_err(|e| format!("statement text rebuild: {e}"))?
-                                .rows_processed
-                            } else {
-                                0
-                            };
-                            Ok(mem + stmt)
-                        })();
-                        self.lexical_indexes.release(space);
-                        RebuildMiddle { rebuild_result }
-                    },
-                )
+            let span = tracing::Span::current();
+            let sweep = Arc::clone(&sweep);
+            let placements = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| -> Result<_, String> {
+                        let Some(control) = sweep.open(namespace)? else {
+                            return Ok(Vec::new());
+                        };
+                        tantivy_recovery::namespace_placements(namespace, &control, &paths)
+                            .map_err(|error| error.to_string())
+                    })
+                })
                 .await;
-                match outcome {
-                    Ok(rows) => entries += rows,
+            let placements = match placements {
+                Ok(placements) => placements,
+                Err(error) => {
+                    tracing::error!(namespace = namespace.raw(), %error, "namespace lexical rebuild failed");
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            for placement in placements {
+                let space = SpaceAddress::new(namespace, placement.intent().identity().space());
+                match self.lexical_rebuild.rebuild_space(space, placement).await {
+                    Ok(rebuilt) => entries += rebuilt.rows,
                     Err(error) => {
                         tracing::error!(
                             namespace = namespace.raw(),
@@ -3892,7 +3822,11 @@ impl Shard {
             return Err(error);
         }
         tracing::info!(
-            ?target,
+            target = match target {
+                rebuild::RebuildTarget::TantivyMemory => "tantivy_memory",
+                rebuild::RebuildTarget::TantivyStatement => "tantivy_statement",
+                _ => unreachable!("only lexical targets use the lexical rebuild"),
+            },
             entries,
             elapsed_ms = start.elapsed().as_millis() as u64,
             "tantivy indexes rebuilt live per space",
@@ -3904,6 +3838,191 @@ impl Shard {
     }
 }
 
+struct LexicalRebuildCoordinator {
+    spaces: Arc<space_operations::SpaceOperations>,
+    indexes: Arc<brain_index::LexicalIndexes>,
+    memory_control: Option<Sender<IndexerControl>>,
+    statement_control: Option<Sender<IndexerControl>>,
+    swap_permit: Rc<glommio::sync::Semaphore>,
+}
+
+impl LexicalRebuildCoordinator {
+    async fn rebuild_space(
+        &self,
+        space: SpaceAddress,
+        placement: SpacePlacement,
+    ) -> Result<LexicalRebuilt, String> {
+        let _permit = self
+            .swap_permit
+            .acquire_static_permit(1)
+            .await
+            .map_err(|error| error.to_string())?;
+        let key = space_operations::SlotKey::new(space.namespace(), space.space())
+            .map_err(|error| error.to_string())?;
+        drive_tantivy_rebuild(
+            space,
+            self.memory_control.as_ref(),
+            self.statement_control.as_ref(),
+            |memory_quiesced, statements_quiesced| async move {
+                let rebuild_result = if memory_quiesced && statements_quiesced {
+                    self.rebuild_pinned(space, key, placement).await
+                } else {
+                    Err("lexical writers have not quiesced".to_owned())
+                };
+                RebuildMiddle { rebuild_result }
+            },
+        )
+        .await
+    }
+
+    async fn rebuild_pinned(
+        &self,
+        space: SpaceAddress,
+        key: space_operations::SlotKey,
+        placement: SpacePlacement,
+    ) -> Result<LexicalRebuilt, String> {
+        let read = self
+            .spaces
+            .lexical_rebuild_read(key, placement)
+            .await
+            .map_err(|error| error.to_string())?;
+        let indexes = Arc::clone(&self.indexes);
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| rebuild_lexical_snapshot(&indexes, space, &read))
+            })
+            .await
+    }
+
+    async fn run_repairs(
+        &self,
+        stores: NamespaceStores,
+        requests: Receiver<MemoryRepairRequest>,
+        stop: Receiver<()>,
+    ) {
+        loop {
+            let request = tokio::select! {
+                biased;
+                _ = stop.recv_async() => return,
+                request = requests.recv_async() => match request {
+                    Ok(request) => request,
+                    Err(_) => return,
+                },
+            };
+            let ack = match self.repair_memory(&stores, &request).await {
+                Ok(ack) => ack,
+                Err(error) => {
+                    let space = request.space();
+                    warn!(
+                        namespace = space.namespace().raw(),
+                        space = %space.space().0,
+                        generation = %uuid::Uuid::from_bytes(*request.identity().generation()),
+                        %error,
+                        "memory text generation rebuild failed; retry scheduled",
+                    );
+                    MemoryRepairAck::Retry
+                }
+            };
+            request.acknowledge(ack);
+        }
+    }
+
+    async fn repair_memory(
+        &self,
+        stores: &NamespaceStores,
+        request: &MemoryRepairRequest,
+    ) -> Result<MemoryRepairAck, String> {
+        let space = request.space();
+        let expected = request.identity();
+        let stores = stores.clone();
+        let placement = glommio::executor()
+            .spawn_blocking(move || {
+                let Some(paths) = stores.catalog().lookup(space.namespace()) else {
+                    return Ok(None);
+                };
+                let control = stores
+                    .get(space.namespace())
+                    .map_err(|error| error.to_string())?;
+                if paths.metadata_db() != control.path() {
+                    return Err("lexical repair control store has a different owner".to_owned());
+                }
+                SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                    .and_then(|placements| placements.lookup(space.space()))
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
+        let Some(placement) = placement else {
+            return Ok(MemoryRepairAck::Obsolete);
+        };
+        let current = tantivy_recovery::lexical_identity(placement.intent().identity())
+            .map_err(|error| error.to_string())?;
+        if current != expected || !matches!(placement.state(), PlacementState::Active(_)) {
+            return Ok(MemoryRepairAck::Obsolete);
+        }
+        let rebuilt = self.rebuild_space(space, placement).await?;
+        match rebuilt.memory_coverage {
+            LexicalCoverage::Complete(through) => Ok(MemoryRepairAck::Committed(through)),
+            LexicalCoverage::Unavailable => {
+                Err("rebuilt memory frontier is unavailable".to_owned())
+            }
+        }
+    }
+}
+
+struct LexicalRebuilt {
+    rows: u64,
+    memory_coverage: LexicalCoverage,
+}
+
+fn rebuild_lexical_snapshot(
+    indexes: &brain_index::LexicalIndexes,
+    space: brain_index::SpaceAddress,
+    read: &space_operations::SlotRead,
+) -> Result<LexicalRebuilt, String> {
+    use brain_ops::index::text_indexer::{
+        rebuild_memory_text, rebuild_statements, RebuildSnapshot,
+    };
+
+    let dirs = indexes.dirs().as_ref();
+    let identity = read.records().identity();
+    let physical =
+        tantivy_recovery::lexical_identity(identity).map_err(|error| error.to_string())?;
+    let result = read.records().with_scoped_snapshot(
+        |error| error.to_string(),
+        |txn, scope| {
+            let snapshot = RebuildSnapshot::new(identity, scope, txn, read.keys())
+                .map_err(|error| error.to_string())?;
+            let memory = rebuild_memory_text(dirs, &snapshot).map_err(|error| error.to_string())?;
+            let statements =
+                rebuild_statements(dirs, &snapshot).map_err(|error| error.to_string())?;
+            Ok::<_, String>(memory.rows_processed + statements.rows_processed)
+        },
+    );
+    indexes.release(space);
+    let rows = result?;
+    let reopened = brain_index::SpaceLexical::open_generation(dirs, space, physical)
+        .map_err(|error| error.to_string())?;
+    if !matches!(reopened.memory_status, brain_index::IndexStatus::Ready)
+        || !matches!(reopened.statements_status, brain_index::IndexStatus::Ready)
+    {
+        return Err("rebuilt lexical scopes are incomplete".to_owned());
+    }
+    let memory_coverage = LexicalCoverage::load(
+        &reopened.lexical.memory_text.index,
+        physical,
+        brain_index::LexicalScope::MemoryText,
+    )
+    .map_err(|error| error.to_string())?;
+    indexes
+        .replace(reopened.lexical)
+        .map_err(|error| error.to_string())?;
+    Ok(LexicalRebuilt {
+        rows,
+        memory_coverage,
+    })
+}
+
 /// How long the hot rebuild waits for an indexer to acknowledge a control
 /// message before giving up. Generous: the ack rides the same
 /// single-threaded executor and is normally near-instant; the bound only
@@ -3911,40 +4030,26 @@ impl Shard {
 const INDEXER_CONTROL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Middle phase of the hot tantivy rebuild, produced between a space's
-/// quiesce and its resume: that space's rebuild outcome.
+/// quiesce and its resume.
 #[cfg(target_os = "linux")]
-struct RebuildMiddle {
-    /// Rows reindexed across this space's (possibly-skipped) memory +
-    /// statement rebuilds, or the first rebuild error.
-    rebuild_result: Result<u64, String>,
+struct RebuildMiddle<T> {
+    rebuild_result: Result<T, String>,
 }
 
-/// Drive the quiesce → rebuild → release → resume dance for one space's two
-/// lexical indexers, returning the rows reindexed or the first fail-stop.
-///
-/// The ordering is invariant #7's load-bearing part: once an indexer receives
-/// `Quiesce` it drops its writer and parks, so a quiesced-but-never-resumed
-/// indexer is wedged forever and every later ENCODE/FORGET silently loses its
-/// lexical op. Therefore NOTHING between the first quiesce and the resume
-/// region may short-circuit — a quiesced-but-never-resumed space loses
-/// every later lexical op for that space. Instead BOTH quiesce results are
-/// recorded (never `?`), `middle` runs synchronously to rebuild/release, and
-/// BOTH indexers are resumed independently for this space — even the one
-/// whose own quiesce ack failed. Only after both are resumed are the recorded
-/// failures surfaced, in dependency order, as fail-stop.
+/// Run the replacement between the quiesce and resume acknowledgements.
+/// A failed acknowledgement can still leave an indexer parked. Resume both
+/// indexers before returning any failure.
 #[cfg(target_os = "linux")]
-async fn drive_tantivy_rebuild<M>(
+async fn drive_tantivy_rebuild<M, F, T>(
     space: brain_index::SpaceAddress,
     memory_control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     statement_control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     middle: M,
-) -> Result<u64, String>
+) -> Result<T, String>
 where
-    M: FnOnce(bool, bool) -> RebuildMiddle,
+    M: FnOnce(bool, bool) -> F,
+    F: std::future::Future<Output = RebuildMiddle<T>>,
 {
-    // 1. Quiesce both indexers (release the per-directory writer locks).
-    //    Record — never `?` — BOTH quiesce results. An early return here would
-    //    strand an already-parked indexer with its writer dropped.
     let mem_quiesce_err = quiesce_indexer(memory_control, space, "memory_text")
         .await
         .err();
@@ -3952,14 +4057,9 @@ where
         .await
         .err();
 
-    // 2-3. Rebuild each on-disk index (gated on its own quiesce) and release
-    //       the space from the registry — all synchronous, no `?`.
     let RebuildMiddle { rebuild_result } =
-        middle(mem_quiesce_err.is_none(), stmt_quiesce_err.is_none());
+        middle(mem_quiesce_err.is_none(), stmt_quiesce_err.is_none()).await;
 
-    // 4. Resume BOTH indexers independently: a failed first resume must never
-    //    skip the second. This region runs on every path above so no quiesced
-    //    space is left parked.
     let mut resume_err: Option<String> = None;
     if let Err(e) = resume_indexer(memory_control, space, "memory_text").await {
         resume_err.get_or_insert(e);
@@ -3968,8 +4068,6 @@ where
         resume_err.get_or_insert(e);
     }
 
-    // Both indexers are resumed (or their revival failure recorded). Only now
-    // surface the first failure, in dependency order, as fail-stop.
     if let Some(e) = mem_quiesce_err {
         return Err(e);
     }
@@ -4815,6 +4913,7 @@ struct ShardBootSummary {
     lexical_indexes: usize,
     lexical_initialised: usize,
     lexical_rebuilt: usize,
+    lexical_readiness: tantivy_recovery::LexicalReadiness,
     space_records_repaired: usize,
     wal_replayed: u64,
     wal_skipped: u64,
@@ -4851,6 +4950,7 @@ impl ShardBootSummary {
         self.lexical_indexes = recovery.index_count();
         self.lexical_initialised = recovery.initialised_count();
         self.lexical_rebuilt = recovery.rebuilt_count();
+        self.lexical_readiness = recovery.readiness();
         self.space_records_repaired = recovery.records_repaired_count();
     }
 
@@ -4892,6 +4992,12 @@ impl ShardBootSummary {
             lexical_indexes = self.lexical_indexes,
             lexical_initialised = self.lexical_initialised,
             lexical_rebuilt = self.lexical_rebuilt,
+            lexical_memory_ready = self.lexical_readiness.memory_ready(),
+            lexical_statements_ready = self.lexical_readiness.statements_ready(),
+            lexical_empty_generations = self.lexical_readiness.deferred_empty(),
+            lexical_custody_faults = self.lexical_readiness.custody_faults(),
+            lexical_authentication_faults = self.lexical_readiness.authentication_faults(),
+            lexical_records_faults = self.lexical_readiness.records_faults(),
             space_records_repaired = self.space_records_repaired,
             wal_replayed = self.wal_replayed,
             wal_skipped = self.wal_skipped,
@@ -4900,6 +5006,28 @@ impl ShardBootSummary {
             workers = self.workers,
             init_ms = self.init_ms,
             "shard ready"
+        );
+    }
+}
+
+struct ShardShutdownSummary {
+    lexical: tantivy_recovery::LexicalReadiness,
+    scheduler_drained: bool,
+    duration_ms: u64,
+}
+
+impl ShardShutdownSummary {
+    fn log(&self) {
+        info!(
+            duration_ms = self.duration_ms,
+            scheduler_drained = self.scheduler_drained,
+            boot_lexical_memory_ready = self.lexical.memory_ready(),
+            boot_lexical_statements_ready = self.lexical.statements_ready(),
+            boot_lexical_empty_generations = self.lexical.deferred_empty(),
+            boot_lexical_custody_faults = self.lexical.custody_faults(),
+            boot_lexical_authentication_faults = self.lexical.authentication_faults(),
+            boot_lexical_records_faults = self.lexical.records_faults(),
+            "shard stopped"
         );
     }
 }
@@ -4928,7 +5056,9 @@ fn native_transaction_reader(
             RequestBody::Unlink(request) => request.txn_id.map(|id| (id, Authority)),
             _ => unreachable!("only exact transaction members route here"),
         },
-        NativeRoute::Owner(OwnerRequest::Recall(request)) => request.txn_id.map(|id| (id, Query)),
+        NativeRoute::Owner(OwnerRequest::Recall(request)) if request.event_operator.is_none() => {
+            request.txn_id.map(|id| (id, Query))
+        }
         NativeRoute::Owner(OwnerRequest::Plan(request)) => request.txn_id.map(|id| (id, Query)),
         NativeRoute::Owner(OwnerRequest::Reason(request)) => request.txn_id.map(|id| (id, Query)),
         NativeRoute::Owner(_)
@@ -5275,8 +5405,18 @@ fn spawn_shard_with_bounds(
     //
     // Reconcile active records before recovering their lexical indexes.
     // Generations whose records cannot open stay unavailable.
-    let lexical_dirs =
-        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let generation_custody = Arc::new(
+        space_operations::CustodyCache::new(cfg.generation_custody.clone())
+            .with_gate(
+                Arc::clone(&quarantine) as Arc<dyn brain_planner::executor::context::StoreGate>
+            ),
+    );
+    let lexical_keys = Arc::new(tantivy_recovery::GenerationLexical::new(
+        stores.clone(),
+        generation_custody.clone(),
+        brain_core::bounds::SlotStoreBounds::for_machine(bounds),
+    ));
+    let lexical_dirs = lexical_keys.dirs();
     let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes(lexical_dirs.clone());
     // Every on-disk namespace must finish recovery before it can serve.
     // Catalog entries without directories have no rows to recover.
@@ -5288,17 +5428,13 @@ fn spawn_shard_with_bounds(
     let startup_records = reconciled_wal.startup_records(&stores)?;
     let mut recovery = tantivy_recovery::LexicalRecovery::for_startup(
         &lexical_indexes,
-        &lexical_dirs,
+        lexical_dirs.as_ref(),
         &startup_records,
     )
     .with_records_repairs(records_repairs);
     let mut failed: Option<tantivy_recovery::RecoveryError> = None;
     let visited = rebuild::TenantStores::visit(&tenant_stores, &mut |namespace, store| {
-        let source = tantivy_recovery::RecoveryStatements::new(
-            stores.catalog(),
-            cfg.generation_custody.clone(),
-        );
-        source
+        lexical_keys
             .recover(&mut recovery, namespace, store.as_ref())
             .map_err(|error| {
                 let text = error.to_string();
@@ -5484,8 +5620,6 @@ fn spawn_shard_with_bounds(
     let retriever_metrics_for_closure = retriever_metrics_for_handle.clone();
     let query_metrics_for_handle: Arc<brain_ops::QueryMetrics> =
         Arc::new(brain_ops::QueryMetrics::new());
-    let recall_diversity_threshold = cfg.recall_diversity_threshold;
-    let recall_subject_limits = cfg.recall_subject_limits;
     let query_metrics_for_closure = query_metrics_for_handle.clone();
     // The write path's family is built out here for the same reason:
     // the writer itself lives inside the executor closure, so the
@@ -5527,7 +5661,6 @@ fn spawn_shard_with_bounds(
     };
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
-    let generation_custody = cfg.generation_custody.clone();
     let space_link_policy = cfg.space_link_policy;
     let derivation_backlog = space_operations::SpaceDerivationBacklog::default();
     let derivation_backlog_for_closure = derivation_backlog.clone();
@@ -5811,6 +5944,7 @@ fn spawn_shard_with_bounds(
             let mut __statement_text_control: Option<
                 flume::Sender<brain_ops::index::text_indexer::IndexerControl>,
             > = None;
+            let (memory_repair_tx, memory_repair_rx) = flume::bounded(1);
             let lexical_updates = {
                 let policy = brain_ops::index::text_indexer::CommitPolicy::new(
                     index_spawn_cfg.tantivy_commit_n.max(1),
@@ -5832,6 +5966,7 @@ fn spawn_shard_with_bounds(
                             policy,
                             stop_rx,
                             control_rx,
+                            memory_repair_tx,
                         );
                     __memory_text_task = Some((stop_tx, task));
                     __memory_text_control = Some(control_tx);
@@ -5877,7 +6012,7 @@ fn spawn_shard_with_bounds(
             // here. Not rebuilt: a second resolver over the same shard root
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
-            let holds_generation_custody = generation_custody.is_some();
+            let holds_generation_custody = generation_custody.sources().is_some();
             let stats_consumer = brain_core::CacheConsumer::StatsRebuildScans;
             let Some(stats_envelope) = runtime_memory.runtime_envelope(stats_consumer).cloned()
             else {
@@ -5914,7 +6049,7 @@ fn spawn_shard_with_bounds(
                     return;
                 }
             };
-            let space_operations = space_operations::SpaceOperations::with_bounds(
+            let space_operations = space_operations::SpaceOperations::with_shared_custody(
                 stores.clone(),
                 generation_custody,
                 wal_sink.clone(),
@@ -5923,9 +6058,6 @@ fn spawn_shard_with_bounds(
                 Some(reconciled_wal),
                 lexical_repair_faults,
                 stats_scans.clone(),
-                Some(
-                    Arc::clone(&quarantine) as Arc<dyn brain_planner::executor::context::StoreGate>
-                ),
             )
             .map(|operations| operations.with_statement_vectors(cfg.statement_vectors.clone()));
             let space_operations = match space_operations {
@@ -5951,6 +6083,7 @@ fn spawn_shard_with_bounds(
             let space_operations = Arc::new(
                 space_operations
                     .with_lexical_updates(lexical_updates.clone())
+                    .with_lexical_reader(lexical_retriever_for_closure.clone())
                     .with_events(event_bus.clone())
                     .with_derivation_backlog(derivation_backlog_for_closure),
             );
@@ -6071,8 +6204,6 @@ fn spawn_shard_with_bounds(
                     graph_retriever_for_ops,
                     Arc::clone(&hype_cleanup_for_shard),
                 )
-                .with_recall_diversity_threshold(recall_diversity_threshold)
-                .with_recall_subject_limits(recall_subject_limits)
                 .with_event_bus(event_bus.clone())
                 .with_extractor_registry(extractor_registry)
                 .with_classifier_config(classifier_config)
@@ -6740,6 +6871,13 @@ fn spawn_shard_with_bounds(
 
             debug!(worker_names = %scheduler.roster().join(","), "per-shard scheduler online");
             summary.record_runtime(hnsw_shared.len(), scheduler.len());
+            let lexical_rebuild = Rc::new(LexicalRebuildCoordinator {
+                spaces: Arc::clone(&space_operations),
+                indexes: Arc::clone(&lexical_indexes_for_shard),
+                memory_control: __memory_text_control,
+                statement_control: __statement_text_control,
+                swap_permit: Rc::new(glommio::sync::Semaphore::new(1)),
+            });
             let shard = Shard {
                 quarantine_lift,
                 #[cfg(feature = "telemetry")]
@@ -6771,9 +6909,10 @@ fn spawn_shard_with_bounds(
                 statement_text_task: __statement_text_task,
                 statement_vector_task: __statement_vector_task,
                 lexical_indexes: lexical_indexes_for_shard,
+                lexical_keys,
+                lexical_readiness: summary.lexical_readiness,
                 shard_root: shard_root_for_closure.clone(),
-                memory_text_control: __memory_text_control,
-                statement_text_control: __statement_text_control,
+                lexical_rebuild,
             };
             summary.finish(init_started);
             summary.log();
@@ -6782,7 +6921,14 @@ fn spawn_shard_with_bounds(
             let opener = glommio::spawn_local(
                 open_namespace_backlog(stores, Rc::clone(&opener_stop)).in_current_span(),
             );
-            shard_main_loop(shard, rx, (permit_tx, permit_rx), (opener_stop, opener)).await;
+            shard_main_loop(
+                shard,
+                rx,
+                (permit_tx, permit_rx),
+                (opener_stop, opener),
+                memory_repair_rx,
+            )
+            .await;
         };
         run.instrument(executor_span)
     };
@@ -6959,12 +7105,26 @@ async fn shard_main_loop(
     rx: Receiver<ShardRequest>,
     (permit_tx, permit_rx): (Sender<()>, Receiver<()>),
     namespace_opener: (Rc<Cell<bool>>, glommio::Task<()>),
+    memory_repair_rx: Receiver<MemoryRepairRequest>,
 ) {
     let max_in_flight = permit_rx
         .capacity()
         .expect("dispatch permit channel is bounded");
     let worker_status = worker_status::WorkerStatus::new();
     let receipt_flush = shard.receipts.start_flush();
+    let (repair_stop, repair_shutdown) = flume::bounded(1);
+    let repair_task = {
+        let coordinator = Rc::clone(&shard.lexical_rebuild);
+        let stores = shard.ops.executor.stores.clone();
+        glommio::spawn_local(
+            async move {
+                coordinator
+                    .run_repairs(stores, memory_repair_rx, repair_shutdown)
+                    .await;
+            }
+            .in_current_span(),
+        )
+    };
     #[cfg(feature = "telemetry")]
     let mut busy_time = BusyTime::default();
     debug!(max_in_flight, "shard executor entering main loop");
@@ -7350,6 +7510,7 @@ async fn shard_main_loop(
             }
             ShardRequest::DispatchOp(work) => {
                 let DispatchWork {
+                    credential,
                     req,
                     caller,
                     query_deadline_at,
@@ -7656,7 +7817,7 @@ async fn shard_main_loop(
                                     .inspect(caller, request)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
-                                        brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
+                                        brain_protocol::envelope::response::ResponseBody::MemoryInspect(Box::new(response)),
                                     )),
                                 brain_ops::OwnerRequest::QueryExplain(request) => space_operations
                                     .explain(
@@ -7676,9 +7837,11 @@ async fn shard_main_loop(
                                     .recall(
                                         caller,
                                         request,
+                                        id,
                                         &authorized_ops,
                                         query_deadline_at.expect("RECALL has a dispatch deadline"),
                                         &clock,
+                                        credential,
                                     )
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
@@ -7881,6 +8044,9 @@ async fn shard_main_loop(
         }
     }
 
+    let _ = repair_stop.try_send(());
+    repair_task.await;
+
     // Flush the lexical indexes and stop statement embedding before tearing down the WAL.
     //
     // These are JOINED, not cancelled: their final `commit()` is durable
@@ -7966,10 +8132,12 @@ async fn shard_main_loop(
     if let Err(e) = shard.arena.borrow().msync_all() {
         warn!(error = %e, "msync_all at shutdown failed");
     }
-    info!(
-        duration_ms = shutdown_started.elapsed().as_millis() as u64,
-        scheduler_drained, "shard stopped"
-    );
+    ShardShutdownSummary {
+        lexical: shard.lexical_readiness,
+        scheduler_drained,
+        duration_ms: shutdown_started.elapsed().as_millis() as u64,
+    }
+    .log();
 }
 
 // ---------------------------------------------------------------------------
@@ -9090,113 +9258,12 @@ mod tests {
     }
 
     #[test]
-    fn subject_recall_config_rejects_invalid_limits() {
-        use crate::config::{Config, RetrievalConfig, SubjectRecallSettings};
-
-        let defaults = SubjectRecallSettings::default();
-        let required_probes =
-            SubjectRecallLimits::windows(defaults.max_cue_tokens) + 4 * defaults.max_subjects;
-        let invalid = [
-            (
-                "max_subjects",
-                SubjectRecallSettings {
-                    max_subjects: 9,
-                    ..defaults
-                },
-            ),
-            (
-                "max_cue_tokens",
-                SubjectRecallSettings {
-                    max_cue_tokens: 65,
-                    ..defaults
-                },
-            ),
-            (
-                "max_name_probes",
-                SubjectRecallSettings {
-                    max_name_probes: 2049,
-                    ..defaults
-                },
-            ),
-            (
-                "per_subject_window",
-                SubjectRecallSettings {
-                    per_subject_window: 257,
-                    request_window: 512,
-                    ..defaults
-                },
-            ),
-            (
-                "request_window",
-                SubjectRecallSettings {
-                    request_window: 513,
-                    ..defaults
-                },
-            ),
-            (
-                "per_subject_window",
-                SubjectRecallSettings {
-                    per_subject_window: 0,
-                    ..defaults
-                },
-            ),
-            (
-                "request_window",
-                SubjectRecallSettings {
-                    request_window: 0,
-                    ..defaults
-                },
-            ),
-            (
-                "per_subject_window",
-                SubjectRecallSettings {
-                    per_subject_window: 2,
-                    request_window: 1,
-                    ..defaults
-                },
-            ),
-            (
-                "max_name_probes",
-                SubjectRecallSettings {
-                    max_name_probes: required_probes - 1,
-                    ..defaults
-                },
-            ),
-        ];
-        let mut cfg = Config::for_tests();
-        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
-        assert_eq!(spawn.recall_subject_limits, SubjectRecallLimits::default());
-        for (setting, limits) in invalid {
-            cfg.retrieval.subject_recall = limits;
-            let Err(error @ ShardSpawnConfigError::SubjectRecall(_)) =
-                ShardSpawnConfig::from_config(&cfg, stub_shard_deps())
-            else {
-                panic!("expected subject recall config refusal for {setting}: {limits:?}");
-            };
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("retrieval.subject_recall.{setting}")),
-                "{error}"
-            );
-        }
-
-        #[derive(serde::Deserialize)]
-        struct RetrievalSection {
-            retrieval: RetrievalConfig,
-        }
-        let section: RetrievalSection =
-            toml::from_str("[retrieval.subject_recall]\nmax_subjects = 0\n").unwrap();
-        assert_eq!(
-            section.retrieval.subject_recall,
-            SubjectRecallSettings {
-                max_subjects: 0,
-                ..defaults
-            }
-        );
-        cfg.retrieval = section.retrieval;
-        let spawn = ShardSpawnConfig::from_config(&cfg, stub_shard_deps()).unwrap();
-        assert!(!spawn.recall_subject_limits.enabled());
+    fn retrieval_config_rejects_retired_subject_limits() {
+        let error = toml::from_str::<crate::config::RetrievalConfig>(
+            "[subject_recall]\nmax_subjects = 0\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field `subject_recall`"));
     }
 
     #[test]
@@ -10237,7 +10304,7 @@ mod tests {
                         ),
                         Some(&mem_tx),
                         Some(&stmt_tx),
-                        move |mem_ok, stmt_ok| {
+                        move |mem_ok, stmt_ok| async move {
                             mem_rebuild_run.set(mem_ok);
                             stmt_rebuild_run.set(stmt_ok);
                             RebuildMiddle {
@@ -10553,10 +10620,7 @@ mod tests {
             "llm_cache.redb should be created by spawn (sub-task 15.4)"
         );
 
-        // A lexical index belongs to a space, so the namespace directory
-        // holds none of its own. Spawn recovered both indexes of the
-        // namespace's knowledge space: the `meta.json` is the observable
-        // proof, because a bare mkdir leaves the directory empty.
+        // A lexical index belongs to an active generation of its space.
         let namespace_root = catalog
             .resolve(system)
             .expect("system address")
@@ -10573,26 +10637,18 @@ mod tests {
                 "no lexical index directory belongs at the namespace root; found {name}"
             );
         }
-        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(catalog);
-        let knowledge = brain_index::SpaceAddress::new(
-            system,
-            brain_core::SpaceId::from(brain_metadata::knowledge_space(system.raw())),
+        let knowledge =
+            catalog
+                .resolve(system)
+                .expect("system address")
+                .space(brain_core::SpaceId::from(brain_metadata::knowledge_space(
+                    system.raw(),
+                )));
+        assert!(knowledge.root().starts_with(&namespace_root));
+        assert!(
+            !knowledge.memory_text_tantivy().exists() && !knowledge.statements_tantivy().exists(),
+            "a control-only space has no lexical index or generation key",
         );
-        for scope in [
-            brain_index::LexicalScope::MemoryText,
-            brain_index::LexicalScope::StatementText,
-        ] {
-            let index_dir = brain_index::LexicalDirs::dir(&dirs, knowledge, scope)
-                .expect("a lexical directory");
-            assert!(
-                index_dir.starts_with(&namespace_root),
-                "{scope:?} lives under its namespace"
-            );
-            assert!(
-                index_dir.join("meta.json").exists(),
-                "{scope:?} must be ready"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

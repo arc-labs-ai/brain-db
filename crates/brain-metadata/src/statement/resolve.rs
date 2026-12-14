@@ -527,7 +527,19 @@ fn unfold_evidence(
             a.memory_id.to_be_bytes(),
             m.statement_id_bytes,
         ))?;
+        m.remove_canonical_citations(a.memory_id);
+        crate::space_occurrence::forget_event_fact(
+            wtxn,
+            StatementId::from_bytes(m.statement_id_bytes),
+            Some(a.memory_id),
+        )
+        .map_err(|error| {
+            StatementOpError::Storage(redb::StorageError::Io(std::io::Error::other(error)))
+        })?;
     }
+    drop(t);
+    wtxn.open_statement_rows_mut()?
+        .put_graph_row(&m.statement_id_bytes, &m)?;
     Ok(())
 }
 

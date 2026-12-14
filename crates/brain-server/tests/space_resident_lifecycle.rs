@@ -1231,6 +1231,18 @@ fn seed_claims(
 
     let (namespace, name) = predicate.split_once(':').unwrap();
     let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let mut custody = fixture.custody();
+    let roots = brain_metadata::GenerationRootKeys::new(
+        published.paths.identity(),
+        &mut custody,
+        &fixture.ring,
+    )
+    .unwrap();
+    let brain_metadata::GenerationKeyState::Live(snapshot) = roots.lookup_existing().unwrap()
+    else {
+        panic!("the seeded generation owns its keys");
+    };
+    let keys = roots.entity_keys(snapshot.binding()).unwrap();
     let txn = db.statement_write_txn().unwrap();
     let scope = brain_metadata::RowScope::new(
         NamespaceId::from(LOCAL_NAMESPACE),
@@ -1277,7 +1289,7 @@ fn seed_claims(
             brain_storage::wal::payload::ClaimWriter::new(1, 0, 0, None, None).unwrap(),
         )
         .unwrap();
-        apply_space_claim_in_txn(&txn, &claim, Lsn(offset as u64 + 2)).unwrap();
+        apply_space_claim_in_txn(&txn, &claim, Lsn(offset as u64 + 2), &keys).unwrap();
     }
     txn.commit().unwrap();
     drop(db);
@@ -1871,6 +1883,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     want: None,
                     resolved_cell: None,
                     claims_cursor: Vec::new(),
+                    event_operator: None,
                 };
                 let explain = brain_ops::handlers::recall::explain_resident_recall(
                     request,
@@ -2456,6 +2469,7 @@ mod byo_recall {
                 want: None,
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
+                event_operator: None,
             };
             let prepared = ResidentRecall::prepare(request, &self.caller, &self.ctx)
                 .await
@@ -2611,6 +2625,7 @@ fn exact_recall_analysis_preserves_results() {
                 want: None,
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
+                event_operator: None,
             };
             let prepared =
                 futures_lite::future::block_on(ResidentRecall::prepare(request, &caller, &ctx))
@@ -8035,6 +8050,7 @@ mod native_encode_owner {
             .unwrap();
         let inspect = || {
             RequestBody::MemoryInspect(MemoryInspectRequest {
+                trace: false,
                 memory_id: memory.memory_id,
                 act_as: None,
             })

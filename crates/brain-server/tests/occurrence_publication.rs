@@ -33,9 +33,11 @@ fn snapshot(
     assert_eq!(page.count, Some(page.postings.len() as u64));
     for member in &page.postings {
         let seeds = occurrence_seeds(&txn, member.source, 8).expect("member evidence");
-        assert!(seeds
-            .iter()
-            .any(|seed| seed.local_id == member.local_id && seed.roles.contains(&(holder, ACTOR))));
+        assert!(seeds.iter().any(|seed| seed.local_id == member.local_id
+            && seed
+                .roles
+                .iter()
+                .any(|role| role.entity == holder && role.role == ACTOR)));
     }
     let peers = occurrence_peers(&txn, source, 0, 64).expect("cited peers");
     assert!(peers.complete);

@@ -44,9 +44,9 @@ use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, SpaceId};
 use brain_index::{
-    LexicalDirs, LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
-    LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever, WriterPermits,
-    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
+    LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
+    SpaceAddress, SpaceLexical, TantivyLexicalRetriever, WriterPermits, DEFAULT_RESIDENT_SPACES,
+    DEFAULT_WRITER_PERMITS,
 };
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
@@ -71,28 +71,10 @@ const NEIGHBOUR_NS: u32 = 2;
 /// The leaf names are this resolver's own choice. The engine's directory names
 /// belong to the storage layout, which sits below this crate, and nothing here
 /// may spell them.
-#[derive(Debug)]
-struct BenchDirs {
-    root: std::path::PathBuf,
-}
-
-impl LexicalDirs for BenchDirs {
-    fn dir(
-        &self,
-        space: SpaceAddress,
-        scope: LexicalScope,
-    ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
-        let leaf = match scope {
-            LexicalScope::MemoryText => "memory-text",
-            LexicalScope::StatementText => "statement-text",
-        };
-        Ok(self
-            .root
-            .join(space.namespace().raw().to_string())
-            .join(space.space().0.to_string())
-            .join(leaf))
-    }
-}
+use ::brain_index;
+#[path = "../tests/support/lexical.rs"]
+mod fixture;
+use fixture::TestDirs;
 
 fn victim_ns() -> brain_core::NamespaceId {
     brain_core::NamespaceId::from(VICTIM_NS)
@@ -128,9 +110,7 @@ fn neighbour() -> SpaceAddress {
 /// read path and not the pool.
 fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
     Arc::new(LexicalIndexes::new(
-        Arc::new(BenchDirs {
-            root: root.to_path_buf(),
-        }),
+        Arc::new(TestDirs::at(root)),
         DEFAULT_RESIDENT_SPACES,
         WriterPermits::new(DEFAULT_WRITER_PERMITS),
     ))

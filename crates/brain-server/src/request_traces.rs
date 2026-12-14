@@ -1,19 +1,179 @@
-//! Drain shard-owned span rings and export OTLP from the server runtime.
+//! Project native request diagnostics and export shard-owned spans.
 
+#[cfg(feature = "telemetry")]
 use std::{sync::Arc, time::Duration};
 
+use brain_metadata::{
+    ExtractionAttemptStatus as StoredAttempt, ExtractionCandidateDisposition as StoredDisposition,
+    ExtractionDropReason as StoredDropReason, ExtractionDropStage, ExtractionOverflow,
+    ExtractionReceipt,
+};
+use brain_planner::executor::{TraceBudget, TraceLimits};
+use brain_protocol::ops::memory::{
+    trace_encoded_len, ExtractionAttemptStatus, ExtractionCandidateDisposition,
+    ExtractionCandidateView, ExtractionDropReason, ExtractionReceiptView, ExtractionStage,
+    ExtractionStageTotal, TraceSection,
+};
+#[cfg(feature = "telemetry")]
 use brain_protocol::receipt::Stage;
+use brain_protocol::ServerRequestId;
+#[cfg(feature = "telemetry")]
 use brain_telemetry::SpanRecord;
+#[cfg(feature = "telemetry")]
 use serde_json::{json, Value};
 
+#[cfg(feature = "telemetry")]
 use crate::{config::TracingConfig, connection::ShutdownSignal, shard::ShardHandle};
+#[cfg(feature = "telemetry")]
 use brain_server::bootstrap::tracing::{
     request_span_id, BRAIN_SERVICE_NAME, BRAIN_SERVICE_REVISION, BRAIN_SERVICE_VERSION,
 };
 
+/// Attributes opted-in recall diagnostics to the request admitted by dispatch.
+pub fn prepare_recall_trace(
+    recall: brain_ops::handlers::recall::ResidentRecall,
+    request: ServerRequestId,
+) -> brain_ops::handlers::recall::ResidentRecall {
+    recall.with_trace_identity(env!("BRAIN_BUILD_COMMIT"), request)
+}
+
+/// `None` is the pending state of an authorized source whose receipt is unsettled.
+pub fn extraction_receipt_view(
+    opted_in: bool,
+    receipt: Option<&ExtractionReceipt>,
+) -> Option<ExtractionReceiptView> {
+    if !opted_in {
+        return None;
+    }
+    let Some(receipt) = receipt else {
+        return Some(ExtractionReceiptView {
+            status: ExtractionAttemptStatus::Pending,
+            overflow_count: None,
+            stage_totals: None,
+            candidates: None,
+        });
+    };
+    let overflow = receipt.overflow();
+    let status = match receipt.status() {
+        StoredAttempt::Complete if overflow == ExtractionOverflow::None => {
+            ExtractionAttemptStatus::Complete
+        }
+        StoredAttempt::Complete => ExtractionAttemptStatus::Incomplete,
+        StoredAttempt::NoModelOutput | StoredAttempt::ProviderAbsent => {
+            ExtractionAttemptStatus::NoModelOutput
+        }
+        StoredAttempt::Failed => ExtractionAttemptStatus::Failed,
+    };
+    let overflow_count = match overflow {
+        ExtractionOverflow::Counted(count) => Some(count),
+        ExtractionOverflow::None | ExtractionOverflow::Uncounted => None,
+    };
+    let mut view = ExtractionReceiptView {
+        status,
+        overflow_count,
+        stage_totals: Some(TraceBudget::section_envelope()),
+        candidates: Some(TraceBudget::section_envelope()),
+    };
+    let mut budget = TraceBudget::new(TraceLimits::default(), trace_encoded_len(&view), 2);
+    view.stage_totals = None;
+    view.candidates = None;
+
+    let candidates = receipt.candidates();
+    let mut drops = [0; 5];
+    for (_, disposition) in candidates {
+        if let StoredDisposition::Dropped { stage, .. } = disposition {
+            drops[stage_index(*stage)] += 1;
+        }
+    }
+    let mut examined = candidates.len() as u64;
+    // A terminal drop ends a candidate's progress through the ordered stages.
+    for (stage, dropped) in EXTRACTION_STAGES.into_iter().zip(drops) {
+        if examined == 0 {
+            break;
+        }
+        budget.record(
+            view.stage_totals.get_or_insert_default(),
+            1,
+            ExtractionStageTotal {
+                stage,
+                examined,
+                dropped,
+            },
+            trace_encoded_len,
+        );
+        examined -= dropped;
+    }
+
+    if !candidates.is_empty()
+        || matches!(
+            status,
+            ExtractionAttemptStatus::Complete | ExtractionAttemptStatus::Incomplete
+        )
+    {
+        let mut sample = TraceSection::default();
+        for &(key, disposition) in candidates {
+            let row = ExtractionCandidateView {
+                candidate_id: key.stable_id(),
+                disposition: candidate_disposition(disposition),
+            };
+            if !budget.record(&mut sample, 1, row, trace_encoded_len) {
+                break;
+            }
+        }
+        sample.observed = candidates.len() as u64;
+        view.candidates = Some(sample);
+    }
+    Some(view)
+}
+
+const EXTRACTION_STAGES: [ExtractionStage; 5] = [
+    ExtractionStage::Parse,
+    ExtractionStage::Resolve,
+    ExtractionStage::Normalize,
+    ExtractionStage::Dedup,
+    ExtractionStage::Apply,
+];
+
+fn stage_index(stage: ExtractionDropStage) -> usize {
+    match stage {
+        ExtractionDropStage::Parse => 0,
+        ExtractionDropStage::Resolve => 1,
+        ExtractionDropStage::Normalize => 2,
+        ExtractionDropStage::Dedup => 3,
+        ExtractionDropStage::Apply => 4,
+    }
+}
+
+fn candidate_disposition(disposition: StoredDisposition) -> ExtractionCandidateDisposition {
+    match disposition {
+        StoredDisposition::Applied(_) => ExtractionCandidateDisposition::Applied,
+        StoredDisposition::Dropped { stage, reason } => ExtractionCandidateDisposition::Dropped {
+            stage: EXTRACTION_STAGES[stage_index(stage)],
+            reason: match reason {
+                StoredDropReason::InvalidShape => ExtractionDropReason::InvalidShape,
+                StoredDropReason::InvalidRole => ExtractionDropReason::InvalidRole,
+                StoredDropReason::InvalidQuote => ExtractionDropReason::InvalidQuote,
+                StoredDropReason::QuoteAbsent => ExtractionDropReason::QuoteAbsent,
+                StoredDropReason::InvalidPrecision => ExtractionDropReason::InvalidPrecision,
+                StoredDropReason::InvalidQuestion => ExtractionDropReason::InvalidQuestion,
+                StoredDropReason::UnknownEntity => ExtractionDropReason::UnknownEntity,
+                StoredDropReason::AmbiguousEntity => ExtractionDropReason::AmbiguousEntity,
+                StoredDropReason::UnknownPredicate => ExtractionDropReason::UnknownPredicate,
+                StoredDropReason::InvalidValue => ExtractionDropReason::InvalidValue,
+                StoredDropReason::Duplicate => ExtractionDropReason::Duplicate,
+                StoredDropReason::NotLive => ExtractionDropReason::NotLive,
+                StoredDropReason::Refused => ExtractionDropReason::Refused,
+            },
+        },
+    }
+}
+
+#[cfg(feature = "telemetry")]
 const DRAIN_CAPACITY: usize = 256;
+#[cfg(feature = "telemetry")]
 const BATCH_WINDOW: Duration = Duration::from_millis(100);
 
+#[cfg(feature = "telemetry")]
 pub async fn export(
     shards: Arc<Vec<ShardHandle>>,
     config: TracingConfig,
@@ -50,6 +210,7 @@ pub async fn export(
     }
 }
 
+#[cfg(feature = "telemetry")]
 async fn export_shard(
     shard: ShardHandle,
     client: reqwest::Client,
@@ -113,6 +274,7 @@ async fn export_shard(
     }
 }
 
+#[cfg(feature = "telemetry")]
 fn wire_batch(spans: &[Value]) -> Value {
     json!({
         "resourceSpans": [{
@@ -126,6 +288,7 @@ fn wire_batch(spans: &[Value]) -> Value {
     })
 }
 
+#[cfg(feature = "telemetry")]
 fn wire_spans(record: SpanRecord) -> Vec<Value> {
     let trace_id = hex(&record.trace_id());
     let root_span_id = request_span_id(record.server_request_id()).to_string();
@@ -173,6 +336,7 @@ fn wire_spans(record: SpanRecord) -> Vec<Value> {
     spans
 }
 
+#[cfg(feature = "telemetry")]
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -182,7 +346,7 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "telemetry"))]
 mod tests {
     use super::*;
 

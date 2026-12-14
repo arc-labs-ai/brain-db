@@ -81,6 +81,13 @@ use crate::impl_redb_rkyv_value;
 use crate::row_aad::{push_hex, RowBinding, SPACE_KEYED};
 use crate::tables::scope::RowScope;
 
+#[path = "../space_derivation/inventory.rs"]
+mod inventory;
+pub use inventory::{
+    AnswerTypeCandidate, InventoryBudget, InventoryLookupError, InventoryMatch,
+    ScopedRecallInventory,
+};
+
 // ---------------------------------------------------------------------------
 // Subject identity.
 // ---------------------------------------------------------------------------
@@ -1225,13 +1232,8 @@ pub fn put_mention_and_citation(
     spelling: &EntityMentionRow,
     citation: &MentionCitationRow,
 ) -> Result<(), MentionStorageError> {
-    if spelling.scope() != scope || citation.scope() != scope {
-        return Err(MentionStorageError::ScopeMismatch);
-    }
-    let stable_key = spelling.key();
-    if citation.stable_key() != stable_key {
-        return Err(MentionStorageError::CitationIdentityMismatch);
-    }
+    let postings = MentionPostings::new(scope, spelling, citation)?;
+    let stable_key = citation.stable_key();
 
     let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
     let existing = mentions.get(&stable_key)?.map(|guard| guard.value());
@@ -1240,19 +1242,11 @@ pub fn put_mention_and_citation(
         if !existing.same_identity(spelling) {
             return Err(MentionStorageError::StableIdentityMismatch);
         }
-        if wtxn
-            .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
-            .get(&existing.by_subject_key())?
-            .is_none()
-        {
-            return Err(MentionStorageError::MissingIndex(
-                "entity_mentions_by_subject",
-            ));
-        }
+        postings.require_subject(wtxn)?;
     } else {
         mentions.insert(&stable_key, spelling)?;
         wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
-            .insert(&spelling.by_subject_key(), &())?;
+            .insert(&postings.subject, &())?;
     }
     drop(mentions);
 
@@ -1262,38 +1256,22 @@ pub fn put_mention_and_citation(
         if stable_was_new {
             return Err(MentionStorageError::OrphanCitation);
         }
-        if previous.key() != citation_key || previous.scope() != scope {
+        if previous.key() != citation_key {
             return Err(MentionStorageError::RowKeyMismatch);
         }
-        if wtxn
-            .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-            .get(&previous.by_memory_key())?
-            .is_none()
-        {
-            return Err(MentionStorageError::MissingIndex(
-                "entity_mentions_by_memory",
-            ));
-        }
-        if wtxn
-            .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
-            .get(&previous.by_session_key())?
-            .is_none()
-        {
-            return Err(MentionStorageError::MissingIndex(
-                "entity_mention_citations_by_session",
-            ));
-        }
-        if previous.by_session_key() != citation.by_session_key() {
+        let previous = MentionPostings::new(scope, spelling, &previous)?;
+        previous.require_citation(wtxn)?;
+        if previous.session != postings.session {
             wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
-                .remove(&previous.by_session_key())?;
+                .remove(&previous.session)?;
         }
     }
     citations.insert(&citation_key, citation)?;
     drop(citations);
     wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-        .insert(&citation.by_memory_key(), &())?;
+        .insert(&postings.memory, &())?;
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
-        .insert(&citation.by_session_key(), &())?;
+        .insert(&postings.session, &())?;
     Ok(())
 }
 
@@ -1352,34 +1330,15 @@ pub fn remove_citation(
         .get(&citation.stable_key())?
         .map(|guard| guard.value())
         .ok_or(MentionStorageError::MissingStableSpelling)?;
-    if citation.scope() != scope || spelling.scope() != scope {
-        return Err(MentionStorageError::ScopeMismatch);
-    }
-    validate_stable_subject_index(wtxn, scope, &spelling)?;
-    if wtxn
-        .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-        .get(&citation.by_memory_key())?
-        .is_none()
-    {
-        return Err(MentionStorageError::MissingIndex(
-            "entity_mentions_by_memory",
-        ));
-    }
-    if wtxn
-        .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
-        .get(&citation.by_session_key())?
-        .is_none()
-    {
-        return Err(MentionStorageError::MissingIndex(
-            "entity_mention_citations_by_session",
-        ));
-    }
+    let postings = MentionPostings::new(scope, &spelling, &citation)?;
+    postings.require_subject(wtxn)?;
+    postings.require_citation(wtxn)?;
     citations.remove(&key)?;
     drop(citations);
     wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-        .remove(&citation.by_memory_key())?;
+        .remove(&postings.memory)?;
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
-        .remove(&citation.by_session_key())?;
+        .remove(&postings.session)?;
 
     let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
     let (lo, hi) = citations_for_mention_bounds(citation.stable_key());
@@ -1393,18 +1352,9 @@ pub fn remove_citation(
         false
     } else {
         let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
-        if wtxn
-            .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
-            .get(&spelling.by_subject_key())?
-            .is_none()
-        {
-            return Err(MentionStorageError::MissingIndex(
-                "entity_mentions_by_subject",
-            ));
-        }
         mentions.remove(&citation.stable_key())?;
         wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
-            .remove(&spelling.by_subject_key())?;
+            .remove(&postings.subject)?;
         true
     };
     Ok(MentionRemoval {
@@ -1427,51 +1377,74 @@ fn validate_citation_indexes(
     scope: RowScope,
     citation: &MentionCitationRow,
 ) -> Result<(), MentionStorageError> {
-    if citation.scope() != scope {
-        return Err(MentionStorageError::ScopeMismatch);
-    }
-    if wtxn
-        .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-        .get(&citation.by_memory_key())?
-        .is_none()
-    {
-        return Err(MentionStorageError::MissingIndex(
-            "entity_mentions_by_memory",
-        ));
-    }
-    if wtxn
-        .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
-        .get(&citation.by_session_key())?
-        .is_none()
-    {
-        return Err(MentionStorageError::MissingIndex(
-            "entity_mention_citations_by_session",
-        ));
-    }
     let stable = wtxn
         .open_table(ENTITY_MENTIONS_TABLE)?
         .get(&citation.stable_key())?
         .map(|guard| guard.value())
         .ok_or(MentionStorageError::MissingStableSpelling)?;
-    validate_stable_subject_index(wtxn, scope, &stable)
+    let postings = MentionPostings::new(scope, &stable, citation)?;
+    postings.require_subject(wtxn)?;
+    postings.require_citation(wtxn)
 }
 
-fn validate_stable_subject_index(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    spelling: &EntityMentionRow,
-) -> Result<(), MentionStorageError> {
-    if spelling.scope() != scope {
-        return Err(MentionStorageError::ScopeMismatch);
+struct MentionPostings {
+    subject: MentionBySubjectKey,
+    memory: MentionByMemoryKey,
+    session: MentionBySessionKey,
+}
+
+impl MentionPostings {
+    fn new(
+        scope: RowScope,
+        spelling: &EntityMentionRow,
+        citation: &MentionCitationRow,
+    ) -> Result<Self, MentionStorageError> {
+        if spelling.scope() != scope || citation.scope() != scope {
+            return Err(MentionStorageError::ScopeMismatch);
+        }
+        if citation.stable_key() != spelling.key() {
+            return Err(MentionStorageError::CitationIdentityMismatch);
+        }
+        Ok(Self {
+            subject: spelling.by_subject_key(),
+            memory: citation.by_memory_key(),
+            session: citation.by_session_key(),
+        })
     }
-    if wtxn
-        .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
-        .get(&spelling.by_subject_key())?
-        .is_none()
-    {
-        return Err(MentionStorageError::MissingIndex(
+
+    fn require_subject(&self, txn: &WriteTransaction) -> Result<(), MentionStorageError> {
+        require_posting(
+            txn,
+            ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+            &self.subject,
             "entity_mentions_by_subject",
-        ));
+        )
+    }
+
+    fn require_citation(&self, txn: &WriteTransaction) -> Result<(), MentionStorageError> {
+        require_posting(
+            txn,
+            ENTITY_MENTIONS_BY_MEMORY_TABLE,
+            &self.memory,
+            "entity_mentions_by_memory",
+        )?;
+        require_posting(
+            txn,
+            ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
+            &self.session,
+            "entity_mention_citations_by_session",
+        )
+    }
+}
+
+fn require_posting<K: redb::Key + 'static>(
+    txn: &WriteTransaction,
+    table: TableDefinition<'static, K, ()>,
+    key: &K::SelfType<'_>,
+    name: &'static str,
+) -> Result<(), MentionStorageError> {
+    if txn.open_table(table)?.get(key)?.is_none() {
+        return Err(MentionStorageError::MissingIndex(name));
     }
     Ok(())
 }

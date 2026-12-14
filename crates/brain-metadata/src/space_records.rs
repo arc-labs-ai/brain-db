@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use brain_core::{MemoryId, NamespaceId, SpaceId};
+use brain_core::{MemoryId, NamespaceId, SessionId, SpaceId, SubjectId};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::{
     GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
@@ -16,11 +16,12 @@ use redb::{
 };
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
-use crate::tables::entity_mention::SubjectDataKeys;
+use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
 use crate::tables::lexical_postings::{
     ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
+use crate::tables::{memory::MemoryMetadata, scope::RowScope};
 use crate::{
     GenerationKeySnapshot, PlacementState, SpaceCreateReceipt, SpacePlacement,
     SpaceRegistrationError,
@@ -164,6 +165,12 @@ impl<'a> LexicalIndexing<'a> {
 }
 
 impl MetadataDb {
+    /// Borrow the already admitted recall snapshot and its exact row scope.
+    #[must_use]
+    pub fn generation_records(txn: &ReadTransaction, scope: RowScope) -> GenerationRecords<'_> {
+        GenerationRecords { txn, scope }
+    }
+
     /// Initialize the single new descriptor supplied by the exclusive stage.
     /// Close the returned database on its blocking owner before syncing the stage.
     pub fn create_staged_space_records(
@@ -194,6 +201,25 @@ impl MetadataDb {
             .map_err(engine_error)?;
         initialize_space_schema(&db, &owner)?;
         Ok(Self::from_opened(db, paths.staged_records(), 0))
+    }
+}
+
+/// The records of one admitted generation during a pinned read.
+pub struct GenerationRecords<'a> {
+    txn: &'a ReadTransaction,
+    scope: RowScope,
+}
+
+impl<'a> GenerationRecords<'a> {
+    /// The mention and source gates use the caller's authorization and overlay.
+    #[must_use]
+    pub fn recall_inventory(
+        &self,
+        keys: &'a dyn EntityKeys,
+        admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
+        admits_source: &'a dyn Fn(&MemoryMetadata) -> bool,
+    ) -> ScopedRecallInventory<'a> {
+        ScopedRecallInventory::new(self.txn, self.scope, keys, admits_mention, admits_source)
     }
 }
 

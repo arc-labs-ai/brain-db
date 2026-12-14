@@ -659,18 +659,23 @@ impl MetadataDb {
                 // path believes; refusing to boot does not. The guard above
                 // means a statement that DID materialise is skipped before we
                 // get here, so nothing already durable is dropped.
-                match statement_create(
-                    &wtxn,
-                    scope,
-                    b.meta.session(),
-                    &s,
-                    s.extracted_at_unix_nanos,
-                ) {
-                    // `statement_create` yields the new StatementId; the
-                    // caller already holds it as `s.id`.
-                    Ok(_) => {
+                let created = wtxn
+                    .authored_citations(scope, &s, self.entity_keys().ok().map(|keys| keys as _))
+                    .and_then(|citations| {
+                        let id = statement_create(
+                            &wtxn,
+                            scope,
+                            b.meta.session(),
+                            &s,
+                            s.extracted_at_unix_nanos,
+                        )?;
+                        wtxn.attach_authored_citations(scope, id, &citations)?;
+                        Ok(id)
+                    });
+                match created {
+                    Ok(id) => {
                         if b.predicate_intern_hint.is_some() {
-                            stamp_implicit_predicate(&wtxn, s.id)?;
+                            stamp_implicit_predicate(&wtxn, id)?;
                         }
                     }
                     Err(e) if statement_rejection_is_replayable(&e) => {
@@ -743,14 +748,25 @@ impl MetadataDb {
                 g.is_some()
             };
             if !already {
-                match statement_supersede(
-                    &wtxn,
-                    b.new.scope(),
-                    b.new.session(),
-                    old_id,
-                    &new_s,
-                    b.at_unix_nanos,
-                ) {
+                let scope = b.new.scope();
+                let updated = wtxn
+                    .authored_citations(
+                        scope,
+                        &new_s,
+                        self.entity_keys().ok().map(|keys| keys as _),
+                    )
+                    .and_then(|citations| {
+                        let id = statement_supersede(
+                            &wtxn,
+                            scope,
+                            b.new.session(),
+                            old_id,
+                            &new_s,
+                            b.at_unix_nanos,
+                        )?;
+                        wtxn.attach_authored_citations(scope, id, &citations)
+                    });
+                match updated {
                     Ok(_) => {}
                     Err(e) if statement_rejection_is_replayable(&e) => {
                         tracing::warn!(
@@ -4445,19 +4461,17 @@ define predicate admires {
         };
         use crate::recovery::memory::cascade_space_forget;
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
-        use crate::statement::{
-            statement_create, SubjectPostingsMaintainer, SUBJECT_POSTINGS_TABLE,
-        };
+        use crate::statement::statement_create;
         use crate::tables::entity::ENTITIES_TABLE;
         use crate::tables::entity_mention::AttributeIntent;
         use crate::tables::memory::MEMORIES_TABLE;
+        use crate::tables::statement::STATEMENTS_BY_SUBJECT_ID_TABLE;
         use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
         use brain_core::{
             EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, RequestId, SessionId, SourceGroup,
         };
         use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
         use std::collections::BTreeSet;
-        use std::sync::Arc;
 
         let scope = test_scope();
         let keys = keys();
@@ -4480,13 +4494,7 @@ define predicate admires {
         };
         let kept = statement(kept_memory);
         let forgotten = statement(forgotten_memory);
-        let registered = |dir| {
-            fresh_db(dir).with_statement_maintainers(Arc::new(crate::StatementMaintainers::new(
-                vec![Arc::new(SubjectPostingsMaintainer)],
-                vec![],
-                0,
-            )))
-        };
+        let registered = fresh_db;
         let seed_sources = |db: &MetadataDb| {
             let txn = db.write_txn().unwrap();
             for id in [kept_memory, forgotten_memory] {
@@ -4538,19 +4546,26 @@ define predicate admires {
                     scope.namespace_id,
                     scope.space_id_bytes,
                     survivor.id.to_bytes(),
-                    kept.extracted_at_unix_nanos,
                     kept.id.to_bytes(),
                 ),
                 kept_memory.to_be_bytes(),
             )]);
+            let rows = read.open_statement_rows().unwrap();
             let actual_postings = read
-                .open_table(SUBJECT_POSTINGS_TABLE)
+                .open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)
                 .unwrap()
                 .iter()
                 .unwrap()
-                .map(|entry| {
-                    let (key, source) = entry.unwrap();
-                    (key.value(), source.value())
+                .filter_map(|entry| {
+                    let (key, _) = entry.unwrap();
+                    let key = key.value();
+                    let row = rows.get(key.3).unwrap().unwrap().value();
+                    let source = row.evidence_inline.first()?.memory_id_bytes;
+                    memories
+                        .get(source)
+                        .unwrap()
+                        .filter(|memory| memory.value().is_active())
+                        .map(|_| (key, source))
                 })
                 .collect::<BTreeSet<_>>();
             assert_eq!(

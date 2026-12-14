@@ -1,12 +1,13 @@
 //! Lexical candidates read from the RECALL's own snapshot of the generation's
 //! postings tables.
 
+use std::cell::Cell;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_index::{
-    tantivy_shard::{tokenizer::lexical_terms, SpeakerCue},
-    RankedItem,
+    tantivy_shard::{tokenizer::lexical_terms, LexicalFrontier, SpeakerCue},
+    LexicalGenerationIdentity, RankedItem,
 };
 use brain_metadata::tables::lexical_postings::{
     has_speaker_postings, require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
@@ -16,7 +17,7 @@ use brain_metadata::{
 };
 
 use super::exact_recall::{ranked, RecallTxnOverlay};
-use brain_core::{Bm25Config, RetrievalTuning, SpaceId};
+use brain_core::{Bm25Config, MemoryId, RetrievalTuning, SpaceId};
 use redb::{ReadableMultimapTable, ReadableTableMetadata};
 
 use super::{
@@ -24,7 +25,7 @@ use super::{
     SubjectDataKeys, SubjectId,
 };
 
-const LOOKUP_STEPS: u64 = 262_144;
+pub const LOOKUP_STEPS: u64 = 262_144;
 
 /// The term analyzer for indexing and recall.
 #[derive(Clone, Copy, Default)]
@@ -121,12 +122,114 @@ impl PredicateWork {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LexicalCoverageRefusal {
+    WrongGeneration,
+    AheadOfRecords,
+    Regressed,
+}
+
+#[derive(Clone, Copy)]
+pub struct CheckedLexicalFrontier(LexicalFrontier);
+
+impl CheckedLexicalFrontier {
+    pub fn check(
+        frontier: LexicalFrontier,
+        identity: LexicalGenerationIdentity,
+        pinned_lsn: u64,
+        previous: Option<LexicalFrontier>,
+    ) -> Result<Self, LexicalCoverageRefusal> {
+        if frontier.identity() != identity {
+            return Err(LexicalCoverageRefusal::WrongGeneration);
+        }
+        let through = frontier
+            .through_for(identity, pinned_lsn)
+            .ok_or(LexicalCoverageRefusal::AheadOfRecords)?;
+        if previous
+            .filter(|previous| previous.identity() == identity)
+            .is_some_and(|previous| through < previous.through_lsn())
+        {
+            return Err(LexicalCoverageRefusal::Regressed);
+        }
+        Ok(Self(frontier))
+    }
+
+    pub const fn frontier(self) -> LexicalFrontier {
+        self.0
+    }
+
+    pub fn covers(self, row: &MemoryMetadata) -> bool {
+        (1..=self.0.through_lsn()).contains(&row.encoded_at_lsn)
+    }
+}
+
+pub struct LexicalCoverage<'a> {
+    frontier: CheckedLexicalFrontier,
+    search_hits: &'a HashSet<MemoryId>,
+    missing_match: Cell<bool>,
+}
+
+impl<'a> LexicalCoverage<'a> {
+    pub fn new(frontier: CheckedLexicalFrontier, search_hits: &'a HashSet<MemoryId>) -> Self {
+        Self {
+            frontier,
+            search_hits,
+            missing_match: Cell::new(false),
+        }
+    }
+
+    pub fn missed_match(&self) -> bool {
+        self.missing_match.get()
+    }
+
+    fn excludes(&self, row: &MemoryMetadata) -> bool {
+        if self.frontier.covers(row) {
+            // A covered current match must be present in the complete shortlist.
+            if !self.search_hits.contains(&row.memory_id()) {
+                self.missing_match.set(true);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LexicalOverlay<'a> {
+    pending: &'a RecallTxnOverlay,
+    replacements: Option<&'a HashSet<MemoryId>>,
+}
+
+impl<'a> LexicalOverlay<'a> {
+    pub fn new(pending: &'a RecallTxnOverlay, replacements: &'a HashSet<MemoryId>) -> Self {
+        Self {
+            pending,
+            replacements: Some(replacements),
+        }
+    }
+
+    pub fn shadows(self, id: MemoryId) -> bool {
+        self.pending.is_tombstoned(id) || self.replacements.is_some_and(|ids| ids.contains(&id))
+    }
+
+    fn shadowed(self) -> impl Iterator<Item = MemoryId> + 'a {
+        self.pending.forgotten_memories().iter().copied().chain(
+            self.replacements
+                .into_iter()
+                .flat_map(HashSet::iter)
+                .copied()
+                .filter(move |&id| !self.pending.is_tombstoned(id)),
+        )
+    }
+}
+
 pub struct LexicalTraversal<'a, C> {
     candidate_ceiling: usize,
     checkpoint: C,
     counters: Option<&'a mut LexicalCounters>,
-    overlay: Option<&'a RecallTxnOverlay>,
+    overlay: Option<LexicalOverlay<'a>>,
     speakers: Option<&'a SpeakerCue>,
+    coverage: Option<&'a LexicalCoverage<'a>>,
 }
 
 impl<'a, C> LexicalTraversal<'a, C> {
@@ -137,6 +240,7 @@ impl<'a, C> LexicalTraversal<'a, C> {
             counters: None,
             overlay: None,
             speakers: None,
+            coverage: None,
         }
     }
 
@@ -145,10 +249,18 @@ impl<'a, C> LexicalTraversal<'a, C> {
     }
 
     pub fn with_overlay(self, overlay: &'a RecallTxnOverlay) -> Self {
-        Self {
-            overlay: Some(overlay),
-            ..self
-        }
+        self.with_lexical_overlay(Some(LexicalOverlay {
+            pending: overlay,
+            replacements: None,
+        }))
+    }
+
+    pub fn with_lexical_overlay(self, overlay: Option<LexicalOverlay<'a>>) -> Self {
+        Self { overlay, ..self }
+    }
+
+    pub fn with_coverage(self, coverage: Option<&'a LexicalCoverage<'a>>) -> Self {
+        Self { coverage, ..self }
     }
 
     pub fn with_counters(self, counters: &'a mut LexicalCounters) -> Self {
@@ -175,6 +287,7 @@ impl ResidentSpaceUse {
             mut counters,
             overlay,
             speakers,
+            coverage,
         } = traversal;
         checkpoint()?;
         if terms.is_empty() {
@@ -189,7 +302,7 @@ impl ResidentSpaceUse {
                 let scorer = Bm25Scorer::new(RetrievalTuning::active().bm25, 1.0);
                 let started = counters.as_ref().map(|_| Instant::now());
                 let mut matches = Vec::new();
-                overlay.lexical_candidates(
+                overlay.pending.lexical_candidates(
                     &mut checkpoint,
                     (&scorer, &HashMap::new(), Some(speaker_cue)),
                     accepts,
@@ -198,7 +311,7 @@ impl ResidentSpaceUse {
                     counters.as_deref_mut(),
                 )?;
                 if let (Some(started), Some(work)) = (started, counters) {
-                    work.overlay_elapsed = started.elapsed();
+                    work.overlay_elapsed = work.overlay_elapsed.saturating_add(started.elapsed());
                 }
                 checkpoint()?;
                 return Ok(matches);
@@ -236,7 +349,7 @@ impl ResidentSpaceUse {
             })
             .transpose()?;
         if let (Some(start), Some(work)) = (overlay_start, counters.as_deref_mut()) {
-            work.overlay_elapsed = start.elapsed();
+            work.overlay_elapsed = work.overlay_elapsed.saturating_add(start.elapsed());
         }
         let mut matches = HashMap::new();
         let mut terms: Vec<_> = terms.iter().map(String::as_str).collect();
@@ -306,7 +419,7 @@ impl ResidentSpaceUse {
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
                 }
-                if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
+                if overlay.is_some_and(|overlay| overlay.shadows(id)) {
                     continue;
                 }
                 let Some(row) = self.read_memory_from(memories, id)? else {
@@ -316,7 +429,7 @@ impl ResidentSpaceUse {
                     Some(work) => work.predicate.evaluate(|| accepts(&row)),
                     None => accepts(&row),
                 };
-                if accepted {
+                if accepted && !coverage.is_some_and(|coverage| coverage.excludes(&row)) {
                     let at_capacity = matches.len() >= candidate_ceiling;
                     let candidate = matches.entry(id);
                     let (length_norm, score) = match candidate {
@@ -350,7 +463,7 @@ impl ResidentSpaceUse {
             .collect();
         if let Some(overlay) = overlay {
             let started = counters.as_ref().map(|_| Instant::now());
-            overlay.lexical_candidates(
+            overlay.pending.lexical_candidates(
                 &mut checkpoint,
                 (&scorer, &overlay_terms, speakers),
                 accepts,
@@ -377,19 +490,20 @@ impl<'a> OverlayCorpus<'a> {
     fn read<E: From<ResidentSpaceRecordsError>>(
         source: &redb::ReadTransaction,
         corpus: &CorpusReader,
-        overlay: &RecallTxnOverlay,
+        overlay: LexicalOverlay<'_>,
         key: Option<&LexicalTermKey>,
         terms: &'a HashSet<String>,
         mut checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut stats = corpus.stats();
+        let mut shadowed = overlay.shadowed().peekable();
         let mut removed: HashMap<_, u64> = key
-            .filter(|_| !overlay.forgotten_memories().is_empty())
+            .filter(|_| shadowed.peek().is_some())
             .into_iter()
             .flat_map(|key| terms.iter().map(|term| (*key.digest(term).as_bytes(), 0)))
             .collect();
         let mut forward = None;
-        for &id in overlay.forgotten_memories() {
+        for id in shadowed {
             checkpoint()?;
             let old = corpus
                 .indexed_length(id)
@@ -421,7 +535,7 @@ impl<'a> OverlayCorpus<'a> {
             }
         }
         let mut added = HashMap::new();
-        for pending in overlay.indexed_encodes() {
+        for pending in overlay.pending.indexed_encodes() {
             checkpoint()?;
             stats = stats
                 .replace_document(None, Some(pending.lexical_length()))
@@ -664,7 +778,6 @@ mod lexical_lane_tests {
 
 #[cfg(test)]
 mod document_frequency_tests {
-    use std::convert::identity;
 
     use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, TrustTier};
     use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -681,6 +794,15 @@ mod document_frequency_tests {
 
     fn space() -> SpaceId {
         SpaceId::from([8; 16])
+    }
+
+    fn fixture_identity() -> brain_storage::SpaceIdentity {
+        brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::from_bytes([7; 16]),
+            space(),
+            uuid::Uuid::from_bytes([9; 16]),
+        )
+        .unwrap()
     }
 
     fn memory(slot: u64) -> MemoryId {
@@ -737,7 +859,7 @@ mod document_frequency_tests {
     }
 
     fn estimate(db: &MetadataDb, cue: &str, seed: u8) -> Option<u64> {
-        RecordsPhaseSnapshot::read(db, identity, |snapshot| {
+        RecordsPhaseSnapshot::read_fixture(db, fixture_identity(), |snapshot| {
             snapshot.stats_with(|txn| {
                 cue_document_frequency(
                     txn,
@@ -753,7 +875,7 @@ mod document_frequency_tests {
     }
 
     fn without_cue(db: &MetadataDb) -> Option<u64> {
-        RecordsPhaseSnapshot::read(db, identity, |snapshot| snapshot.stats())
+        RecordsPhaseSnapshot::read_fixture(db, fixture_identity(), |snapshot| snapshot.stats())
             .unwrap()
             .lexical_postings()
     }
@@ -829,9 +951,11 @@ mod document_frequency_tests {
     fn lexical_estimate_drops_after_forget() {
         let (_dir, db) = generation(3);
         assert_eq!(estimate(&db, "alpha", SEED), Some(1));
-        let lsn = RecordsPhaseSnapshot::read(&db, identity, |snapshot| snapshot.frontier())
-            .unwrap()
-            .next_lsn();
+        let lsn = RecordsPhaseSnapshot::read_fixture(&db, fixture_identity(), |snapshot| {
+            snapshot.frontier()
+        })
+        .unwrap()
+        .next_lsn();
         let forget = WalPayload::Forget(ForgetPayload {
             memory_id: memory(1),
             request_id: RequestId::from([3; 16]),

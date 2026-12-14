@@ -241,12 +241,14 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 want: None,
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
+                event_operator: None,
             }),
         ),
         ("MEMORY_LIST", memory_list_request(space)),
         (
             "MEMORY_INSPECT",
             RequestBody::MemoryInspect(MemoryInspectRequest {
+                trace: false,
                 memory_id: seeded.memories[0],
                 act_as: reader(),
             }),
@@ -718,6 +720,7 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
     let deleted_memory = refusal(
         client
             .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+                trace: false,
                 memory_id: target.memories[0],
                 act_as: TARGET.act_as("reader"),
             }))

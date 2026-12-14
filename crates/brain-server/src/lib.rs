@@ -31,8 +31,10 @@ pub mod machine;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod network;
-#[cfg(all(target_os = "linux", feature = "telemetry"))]
+#[cfg(target_os = "linux")]
 mod request_traces;
+#[cfg(all(target_os = "linux", feature = "telemetry"))]
+pub use request_traces::export as export_request_traces;
 #[cfg(target_os = "linux")]
 pub mod residency;
 #[cfg(target_os = "linux")]
@@ -1034,7 +1036,7 @@ mod linux_main {
 
             #[cfg(feature = "telemetry")]
             let _trace_export = tokio::spawn(tracing::Instrument::in_current_span(
-                crate::request_traces::export(
+                crate::export_request_traces(
                     topology.shards.clone(),
                     cfg.monitoring.tracing.clone(),
                     signal.clone(),
@@ -1335,10 +1337,6 @@ mod linux_main {
         let statement_vectors =
             crate::config::StatementVectorDeployment::resolve(&cfg.statement_vectors, machine);
         statement_vectors.log_boot();
-        let base_transactional = vec![
-            Arc::new(brain_metadata::statement::SubjectPostingsMaintainer)
-                as Arc<dyn brain_metadata::StatementIndexMaintainer>,
-        ];
         let base_resident: Vec<Arc<dyn brain_metadata::ResidentStatementIndexMaintainer>> =
             Vec::new();
         let max_resident = brain_core::bounds::space_registry_bounds(
@@ -1350,7 +1348,7 @@ mod linux_main {
             .map(|_| {
                 spawn_cfg.clone().with_statement_vector_deployment(
                     &statement_vectors,
-                    base_transactional.clone(),
+                    Vec::new(),
                     base_resident.clone(),
                     cfg.hnsw.pending_capacity.get(),
                     max_resident,

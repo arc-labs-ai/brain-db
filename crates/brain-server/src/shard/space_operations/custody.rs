@@ -160,7 +160,6 @@ fn enter_lost(
 /// A shared handle onto one namespace's keystore and deployment ring.
 #[derive(Clone)]
 pub struct NamespaceCustody {
-    #[cfg_attr(not(test), expect(dead_code))]
     namespace: NamespaceUuid,
     shared: Arc<SharedKeystore>,
     ring: Arc<KeyRing>,
@@ -181,7 +180,6 @@ impl NamespaceCustody {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     #[must_use]
     pub fn namespace(&self) -> NamespaceUuid {
         self.namespace
@@ -387,7 +385,6 @@ impl CustodyCache {
     }
 
     /// Keystore opens this cache has performed.
-    #[cfg_attr(not(test), expect(dead_code))]
     #[must_use]
     pub fn opens(&self) -> u64 {
         self.opens.load(Ordering::Relaxed)

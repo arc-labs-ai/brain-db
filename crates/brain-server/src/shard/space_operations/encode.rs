@@ -4,9 +4,9 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use brain_core::{NamespaceId, RequestId, SubjectId, TrustTier, VECTOR_DIM};
+use brain_core::{MemoryId, NamespaceId, RequestId, SubjectId, TrustTier, VECTOR_DIM};
 use brain_metadata::{tables::memory::MemorySubject, GenerationRootKeys, SpaceEncodeReceipt};
 use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
 use brain_ops::index::text_indexer::LexicalChange;
@@ -17,14 +17,19 @@ use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
+use brain_protocol::ops::memory::{
+    EncodeStageArtifact, EncodeTrace, EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceStage,
+    EncodeTraceStageStatus,
+};
 use brain_protocol::receipt::Stage as ReceiptStage;
-use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
+use brain_protocol::{EncodeRequest, EncodeResponse, StageKind, WaitMode};
 use brain_storage::wal::{
     payload::{SpaceEncodeEffects, SpaceEncodePayload},
     Lsn,
 };
 use brain_storage::SpaceIdentity;
 use brain_telemetry::StageClock;
+use redb::ReadableTable;
 
 use super::custody::CustodyError;
 use super::errors::{custody_refusal, unavailable};
@@ -287,11 +292,12 @@ impl SpaceOperations {
     ) -> Result<(EncodeResponse, Option<u64>, Option<u64>), OpError> {
         let (txn_id, wait) = (request.txn_id, request.wait);
         let validated = ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?;
-        if wait != WaitMode::Ack {
+        if wait == WaitMode::Derived && txn_id.is_some() {
             return Err(OpError::InvalidRequest(
-                "Derived ENCODE is unavailable on exact space storage".into(),
+                "Derived ENCODE requires a standalone write".into(),
             ));
         }
+        let started = Instant::now();
         let key = self.slot_key(&caller).await?;
         let identity = self.published(key, None).await?.identity();
         let prepared = validated.select(ctx, key.namespace(), identity).await?;
@@ -306,7 +312,18 @@ impl SpaceOperations {
             facts: Box::new(EncodeFacts::of(&prepared)),
         };
         if let Some(receipt) = self.submit(key, probe, JobClass::Foreground, None).await? {
-            return Ok(AppliedEncode::Existing(receipt).response());
+            let mut response = AppliedEncode::Existing(receipt).response();
+            if wait == WaitMode::Derived {
+                self.finish_encode_derivation(
+                    key,
+                    identity,
+                    ctx.encode_trace_drain_window,
+                    started,
+                    &mut response.0,
+                )
+                .await?;
+            }
+            return Ok(response);
         }
         if writer
             .embedding_model_fp_active()
@@ -325,7 +342,141 @@ impl SpaceOperations {
             writer,
         };
         let answer = self.submit(key, write, JobClass::Foreground, None).await?;
-        Ok(answer.timed(clock)?.response())
+        let mut response = answer.timed(clock)?.response();
+        if wait == WaitMode::Derived {
+            self.finish_encode_derivation(
+                key,
+                identity,
+                ctx.encode_trace_drain_window,
+                started,
+                &mut response.0,
+            )
+            .await?;
+        }
+        Ok(response)
+    }
+
+    async fn finish_encode_derivation(
+        self: &Arc<Self>,
+        key: super::registry::SlotKey,
+        identity: SpaceIdentity,
+        window: Duration,
+        started: Instant,
+        response: &mut EncodeResponse,
+    ) -> Result<(), OpError> {
+        use brain_metadata::{read_write_settlement, WriteKey, WriteSettlement};
+
+        let began = Instant::now();
+        let deadline = began + window;
+        let source = MemoryId::from_raw(response.memory_id);
+        let write = WriteKey::new(response.lsn, 0);
+        let wait_for_write = !response.pending_stages.is_empty();
+        let mut delay = Duration::from_millis(20);
+        let (receipt, settlement) = loop {
+            let published = self.published(key, Some(deadline)).await?;
+            if published.identity() != identity {
+                return Err(OpError::Unauthorized(
+                    "ENCODE generation changed during derivation".into(),
+                ));
+            }
+            let read = published.read()?;
+            let span = tracing::Span::current();
+            let (receipt, settlement) = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        read.records()
+                            .with_scoped_snapshot(unavailable, |txn, scope| {
+                                let memories = txn
+                                    .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                                    .map_err(unavailable)?;
+                                let memory = memories
+                                    .get(source.to_be_bytes())
+                                    .map_err(unavailable)?
+                                    .map(|row| row.value());
+                                let receipt = match memory {
+                                    Some(row) if row.is_active() => {
+                                        brain_metadata::read_source_extraction_receipt(
+                                            txn,
+                                            identity,
+                                            scope,
+                                            source,
+                                            row.subject(),
+                                            read.keys(),
+                                        )
+                                        .map_err(unavailable)?
+                                    }
+                                    _ => None,
+                                };
+                                let settlement = if wait_for_write {
+                                    read_write_settlement(txn, write).map_err(unavailable)?
+                                } else {
+                                    WriteSettlement::Complete
+                                };
+                                Ok::<_, OpError>((receipt, settlement))
+                            })
+                    })
+                })
+                .await?;
+            let now = Instant::now();
+            if !matches!(settlement, WriteSettlement::Pending) || now >= deadline {
+                break (receipt, settlement);
+            }
+            glommio::timer::sleep(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(Duration::from_millis(250));
+        };
+
+        let elapsed = |from: Instant| u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let extraction = super::derivation::project_extraction_receipt(receipt.as_ref());
+        let mut stages = Vec::with_capacity(response.pending_stages.len().max(1));
+        for kind in response.pending_stages.iter().copied().chain(
+            (response.pending_stages.is_empty() && receipt.is_some())
+                .then_some(StageKind::Extractor),
+        ) {
+            let (name, stage) = match kind {
+                StageKind::Extractor => ("extractor", super::Stage::Extraction),
+                StageKind::AutoEdge => ("auto_edge", super::Stage::AutoEdges),
+                StageKind::TemporalEdge => ("temporal_edge", super::Stage::TemporalEdges),
+            };
+            let status = match &settlement {
+                WriteSettlement::Complete => EncodeTraceStageStatus::Ok,
+                WriteSettlement::Failed(failure) if failure.stage() == stage => {
+                    EncodeTraceStageStatus::Failed
+                }
+                WriteSettlement::Failed(_) => EncodeTraceStageStatus::Skipped,
+                WriteSettlement::Pending if kind != StageKind::Extractor || receipt.is_none() => {
+                    EncodeTraceStageStatus::Timeout
+                }
+                WriteSettlement::Pending => EncodeTraceStageStatus::Ok,
+            };
+            stages.push(EncodeTraceStage {
+                name: name.into(),
+                status,
+                latency_us: elapsed(began),
+                detail: String::new(),
+                artifact: extraction
+                    .as_ref()
+                    .filter(|_| kind == StageKind::Extractor)
+                    .map(|receipt| EncodeStageArtifact {
+                        receipt: Some(receipt.clone()),
+                        ..Default::default()
+                    }),
+            });
+        }
+        response.trace = Some(EncodeTrace {
+            stages,
+            artifacts: EncodeTraceArtifacts {
+                entities: Vec::new(),
+                statements: Vec::new(),
+                relations: Vec::new(),
+                indexes: Vec::new(),
+                dedup: EncodeTraceDedup {
+                    was_deduplicated: response.was_deduplicated,
+                    matched_memory_id: response.was_deduplicated.then_some(response.memory_id),
+                },
+            },
+            total_latency_us: elapsed(started),
+        });
+        Ok(())
     }
 
     async fn encode_in_transaction(

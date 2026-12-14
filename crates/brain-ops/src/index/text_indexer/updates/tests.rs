@@ -97,10 +97,7 @@ fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
             space(),
             &Phase::SpaceDelete { at_unix_nanos: 1 }
         ),
-        Some(LexicalChange::SpaceErased {
-            namespace: namespace(),
-            space: space(),
-        }),
+        None,
     );
 }
 
@@ -169,15 +166,7 @@ fn a_stopped_indexer_does_not_fail_the_publisher() {
                 None,
             )
             .await;
-        updates
-            .publish(
-                LexicalChange::SpaceErased {
-                    namespace: namespace(),
-                    space: space(),
-                },
-                None,
-            )
-            .await;
+        assert!(updates.close_space(namespace(), space()).await.is_err());
     });
 }
 
@@ -187,23 +176,17 @@ fn a_space_erase_waits_for_both_indexers() {
     let (updates, memory_rx, statement_rx) = updates_with_queues();
     let indexers = std::thread::spawn(move || {
         let memory = memory_rx.recv().expect("memory erase");
-        let MemoryTextOp::PurgeSpace { ack, .. } = memory else {
+        let MemoryTextOp::CloseSpace { ack, .. } = memory else {
             panic!("expected a memory space purge, got {memory:?}");
         };
         ack.send(()).unwrap();
         let statements = statement_rx.recv().expect("statement erase");
-        let StatementTextOp::PurgeSpace { ack, .. } = statements else {
+        let StatementTextOp::CloseSpace { ack, .. } = statements else {
             panic!("expected a statement space purge, got {statements:?}");
         };
         ack.send(()).unwrap();
     });
-    futures_lite::future::block_on(updates.publish(
-        LexicalChange::SpaceErased {
-            namespace: namespace(),
-            space: space(),
-        },
-        None,
-    ));
+    futures_lite::future::block_on(updates.close_space(namespace(), space())).unwrap();
     indexers.join().expect("both indexers acknowledged");
 }
 

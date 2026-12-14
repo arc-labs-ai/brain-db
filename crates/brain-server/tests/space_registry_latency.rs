@@ -202,6 +202,7 @@ fn recall_request(space: &str, cue: &str) -> RequestBody {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     })
 }
 

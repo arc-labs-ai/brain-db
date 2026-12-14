@@ -198,6 +198,7 @@ pub fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     }
 }
 
@@ -210,9 +211,11 @@ async fn recall(
     Box::pin(owner.clone().recall(
         caller,
         request,
+        brain_protocol::envelope::ServerRequestId(1),
         ctx,
         Instant::now() + ANSWER_WITHIN,
         &brain_telemetry::StageClock::start(),
+        None,
     ))
     .await
 }
@@ -651,6 +654,7 @@ fn plain_reads_count_one_acquisition_each_inspect() {
             .inspect(
                 full_caller(fixture.first),
                 MemoryInspectRequest {
+                    trace: false,
                     memory_id: fixture.memory(1).raw(),
                     act_as: None,
                 },

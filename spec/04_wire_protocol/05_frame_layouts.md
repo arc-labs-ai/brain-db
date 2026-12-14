@@ -135,14 +135,18 @@ struct RecallRequest {
     trace: bool,                             // opt-in structured RecallTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
     scope: RecallScope,                      // Space (default); Namespace is refused
+    want: Option<WantWire>,                  // requested claim shape
+    resolved_cell: Option<ResolvedCell>,    // exact subject and predicate for claim lookup
+    claims_cursor: Vec<u8>,                 // continuation for a paged cell answer
+    event_operator: Option<EventOperatorWire>, // explicit event mode; omitted by default
 }
 
 enum RecallScope { Space, Namespace }
 ```
 
-RECALL uses one path: lexical and semantic (ANN) lanes run by default, graph expansion runs when `include_graph` is set, and claim lookup uses the declared `resolved_cell`. A `txn_id` overlays that transaction's buffered writes on all lanes.
+Omitting `event_operator` selects passage recall or the declared cell path. Passage recall uses lexical and semantic (ANN) lanes by default and applies graph expansion when `include_graph` is set. A `txn_id` overlays that transaction's buffered writes on the pinned generation snapshot.
 
-There is likewise **no read "mode"**. A nonblank `subject_name` seeds subject statement ranking. With a blank hint, the server may detect known subject names in the cue. Subject ranking needs a cue. A hint without a cue is accepted and does not change the answer. Claim lookup uses only caller-declared `resolved_cell`.
+A nonblank `subject_name` seeds subject statement ranking. With a blank hint, the server may detect known subject names in the cue. Subject ranking needs a cue. A hint without a cue is accepted and does not change the answer. Inferred slots guide evidence ranking. Cell lookup and event execution require their respective explicit request fields.
 
 Fields:
 
@@ -158,11 +162,62 @@ Fields:
 - `include_graph` defaults to true. It enables bounded one-hop graph scoring from the top fused candidates.
 - `resolved_cell` — optional caller-declared `(subject, predicate)` address for claim lookup. The server does not infer the cell from `cue_text` or `subject_name`.
 - `want` and `claims_cursor` — select and page the declared cell's claim answer; claim rows are returned in the response's `claims`, with `cell` and shape fields describing the addressed answer.
+- `event_operator` — selects the explicit exact-space [event query](#31-explicit-event-operators). Its operands, projection and page size govern that query independently of passage ranking and `max_results`.
 - `txn_id` — when set, lane reads include that transaction's buffered writes over the pinned generation snapshot.
 - `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, hit and exchange-member text are empty strings.
 - `trace` — opt-in structured observability. When true the **final** response frame carries a populated `trace: RecallTrace` (retriever lanes, filter-chain survivor counts, fusion scores, rerank outcome, total wall-time). Zero-cost when false. Distinct from the debug-only `QUERY_TRACE` op, which returns rendered text.
 
 RECALL does **not** accept a pre-computed cue vector, and has no `include_vectors`: the server embeds `cue_text` itself, and results never carry raw vectors. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` (§2).
+
+#### 3.1 Explicit event operators
+
+`event_operator` is a CBOR map with a snake_case `op` tag.
+
+| `op` | Required fields | Optional fields |
+|---|---|---|
+| `list` | `operand`, `projection` | `cursor`, `page_size` |
+| `count_distinct` | `operand`, `projection` | |
+| `intersect` | `operands` (2–8), `projection` | `cursor`, `page_size` |
+| `time_window` | `operand`, `projection`, `interval` | `cursor`, `page_size` |
+
+Each operand has `entity_ids` and `predicate_ids` arrays with at most 32
+distinct IDs apiece. Entity IDs are 16-byte CBOR byte strings and predicate
+IDs are `u32` registry IDs. Duplicate IDs collapse in first-occurrence order.
+An omitted or empty array leaves that filter unrestricted. A populated entity
+array matches any listed participant, and a populated predicate array matches
+any listed predicate. A row must satisfy both filters.
+
+`projection` is a map tagged by `kind`. `event_id` projects event identities.
+`value` projects canonical entity or typed scalar objects and accepts an
+optional `schema_type` (`u32` schema entity-type ID). With `schema_type`, only
+entity objects of that exact type match. Every intersection operand uses the
+one shared projection.
+`interval` carries `start_unix_nanos` and `end_unix_nanos` as `u64` values,
+with `start_unix_nanos < end_unix_nanos`. The window includes resolved event
+intervals that overlap it using half-open bounds. Adjacent intervals and
+unresolved event times do not match. See the [event time model](../02_data_model/07_statement.md#event-identity-time-and-distinct-values).
+
+The first page omits `cursor`. An explicit `page_size` is in `1..=1000`.
+Omission selects the RECALL default of 50. The server also applies its admitted
+page byte and work budgets. A continuation is the opaque CBOR byte string
+from `next_cursor` (57 bytes). It binds the original operation and normalized
+operands, effective principal and scope, authorization generation, pinned
+generation and snapshot/overlay, and last distinct key. Each resume rechecks
+current authorization, visibility and key custody. The owning shard retains
+up to 32 leases, further limited by read-admission capacity, with a 60-second
+idle expiry. The lease ends at the terminal page, expiry, generation close or
+invalidation.
+
+Unknown tags or fields, invalid ID encodings, excess distinct filters, and
+invalid intervals fail typed payload decoding with `MalformedPayload`.
+This includes supplying paging fields to `count_distinct`. Combining an
+event operator with `want`, `resolved_cell` or a nonempty `claims_cursor`, or
+supplying an out-of-range operand count or page size, yields
+`InvalidArgument`. Invalid, stale or
+request-mismatched cursors also yield `InvalidArgument`. Revoked authorization
+or destroyed key custody yields `PermissionDenied`. Errors use the native
+terminal `ERROR` frame, with no passage fallback. See
+[native error handling](07_error_handling.md).
 
 ### 4. PLAN_REQ (0x22)
 
@@ -442,6 +497,7 @@ Start at the first page after a coordinated reset.
 struct MemoryInspectRequest {
     memory_id: MemoryId,
     act_as: Option<ActAs>,
+    trace: bool,                             // defaults to false; omitted when false
 }
 ```
 
@@ -454,6 +510,10 @@ Three outcomes, deliberately kept apart:
 - **The memory does not exist, belongs to another `(namespace, space)`, or has been forgotten** — `MemoryNotFound`. A tombstoned memory is gone for this verb exactly as it is for `RECALL` and for `MEMORY_LIST`; answering a forgotten memory with an empty-artifact success would collide with the second case above, which is the one condition this response shape exists to express.
 
 A foreign-tenant id is deliberately indistinguishable from a missing one.
+
+`trace = true` requests [scoped inspection diagnostics](#63-memory_inspect_resp-0xa8)
+and an extraction receipt view when available. The same memory authorization
+and liveness checks apply before exposing either projection.
 
 ### 28a. MEMORY_FEEDBACK_REQ (0x29)
 
@@ -793,6 +853,7 @@ struct EncodeStageArtifact {
     record: Option<EncodeStageRecord>,
     keyword_fields: Vec<EncodeStageKeywordField>,
     graph: Option<EncodeStageGraph>,
+    receipt: Option<ExtractionReceiptView>,
 }
 
 struct EncodeStageRecord {
@@ -824,6 +885,24 @@ struct EncodeTraceArtifacts {
 
 `Timeout` is not a failure: it means the stage had not reported by the time the shard's trace drain window closed. The stage keeps running, and its result is visible later through `MEMORY_INSPECT` (§63) or the corresponding completion in the lifecycle journal.
 
+#### 37.2 Extraction receipt view
+
+`ENCODE(wait: Derived)` can include `receipt` on the extraction stage's
+artifact. `MEMORY_INSPECT(trace: true)` can include it on `artifact` for the
+same authorized source. The key is omitted when the projection is absent.
+`ENCODE(wait: Ack)`, the default, omits `trace` and its stage artifacts.
+
+`ExtractionReceiptView` carries a snake_case `status` of `pending`,
+`no_model_output`, `failed`, `incomplete` or `complete`. Optional
+`overflow_count` counts candidates outside admission when they can be counted.
+Optional `stage_totals` and `candidates` use the [diagnostic section](#392-bounded-diagnostic-sections)
+shape. Stage totals give `examined` and `dropped` counters by `stage` (`parse`,
+`resolve`, `normalize`, `dedup`, `apply`). Each sample row carries a stable
+16-byte `candidate_id` and a `disposition` tagged by `status`. `applied`
+marks a published candidate. `dropped` carries the terminal `stage` and a
+typed `reason`. The projection samples recorded outcomes. Attempt status,
+admission overflow and response truncation are independent.
+
 ### 38. ENCODE_VECTOR_DIRECT_RESP (0xAA)
 
 Same structure as `ENCODE_RESP`. The server doesn't distinguish: a successful direct-vector encode returns the same response shape as a text-only encode. `trace` is always `None` — `ENCODE_VECTOR_DIRECT` has no `wait` field.
@@ -847,6 +926,7 @@ struct RecallResponseFrame {
     cumulative_count: u32,
     estimated_remaining: Option<u32>,
     trace: Option<RecallTrace>,
+    event_result: Option<EventResultWire>,
 }
 
 struct ResolvedCell { subject: [u8; 16], predicate: String } // subject is a CBOR byte string
@@ -949,6 +1029,31 @@ per hit.
 
 Results never carry raw vectors: there is no `include_vectors` flag, no `vector_offset` / `vector_dim`, and no raw section on a `RECALL_RESP` frame.
 
+For an explicit event query, `event_result` carries the answer on the sole
+`RECALL_RESP` frame with EOS and `is_final = true`. `memories`, `claims` and
+`claims_next_cursor` are empty, `cell` is absent, and `cumulative_count` is
+zero. `shape` and `shape_disposition` carry their default metadata values.
+The event result supplies its own shape, count and continuation.
+Passage and declared-cell responses omit `event_result`.
+
+`event_result` is a CBOR map tagged by snake_case `status`.
+
+| `status` | Fields and meaning |
+|---|---|
+| `complete_page` | `values` contains an ordered page of distinct values. Optional `next_cursor` appears only after the server establishes another distinct value in the pinned view. An empty complete page has `values: []` and omits the cursor. |
+| `complete_count` | `total` is the exact `u64` distinct count after the scan completes. `witnesses` contains up to eight deterministic source citations sampled from the first eight witnessed distinct keys, with duplicate citations collapsed. `more_witnesses` is true when additional distinct values have witnesses. A complete zero has `total: 0`, `witnesses: []` and `more_witnesses: false`. Use `list` to enumerate the values with evidence. |
+| `incomplete` | `reason` is `work_budget_exhausted`, `deadline_exceeded` or `page_budget_exhausted`. The result carries only the tag and reason. This outcome applies when admitted execution cannot establish the complete count or a coherent page. |
+
+Each `values` entry contains `value` and one to eight `witnesses`. The
+`value` map has a `kind` tag of `event_id` (`event_id`), `entity` (`entity_id`)
+or `scalar` (`value`, a typed `StatementValueWire`). Event and entity IDs are
+16-byte CBOR byte strings. A witness contains `memory_id` as a 16-byte CBOR
+byte string and `span: {start, end}` as checked `u32` UTF-8 byte offsets.
+Intersection reserves a witness for each operand before filling the sample,
+with shared citations represented once. Counts have no continuation for any
+outcome. `evidence_complete` is true on a complete page, follows the inverse
+of `more_witnesses` on a complete count, and is false on `incomplete`.
+
 #### 39.1 `RecallTrace`
 
 Diagnostics sample up to 64 analyzed terms (256 UTF-8 bytes each), scorers,
@@ -994,6 +1099,7 @@ struct RecallTraceDiagnostics {
     graph_seed_ids: Vec<MemoryId>,
     graph_peer_ids: Vec<MemoryId>,
     graph_truncations: u64,
+    multihop: Option<MultihopRecallTrace>,
 }
 struct RecallTraceScorerPromotion {
     scorer: String,
@@ -1091,6 +1197,44 @@ hedge flag is omitted when false and defaults to false on decode.
 | Evidence gap reason | Filter=0, Exclude=1, Budget=2, Diversity=3, LaneDeclined=4. |
 
 The filter chain reports both survivor counts **and** the ids dropped at each stage, so "why is this memory not in my results?" is answerable from one response instead of a bisect.
+
+#### 39.2 Bounded diagnostic sections
+
+When traced RECALL produces multihop diagnostics, they appear at
+`trace.diagnostics.multihop` on its final frame. The key is omitted when the
+projection is absent. `identity` identifies the build, query, effective
+namespace and space, generation, records frontier and optional transaction
+overlay and frontier of the admitted view. Optional sections are:
+
+| Section | Sampled rows |
+|---|---|
+| `slots` | Typed subject, relation, answer-type, time and shape resolutions with `unknown`, `ambiguous` or `resolved` status. |
+| `clauses` | Typed lane, field, occurrence and query clause kind, with optional normalized labels of at most 256 UTF-8 bytes. An admitted memory-kind filter is reported as `memory_kind`. |
+| `lanes` | Admitted work unit, ceiling, consumption and first stop, with statement bucket and read backend when applicable. The optional `lexical_fallback` field gives the typed reason the memory lexical lane used native postings for its full scan. |
+| `dispositions` | Typed admission or refusal, outcome count and authorized evidence IDs. Scope refusals expose counts only. |
+| `ranks` | Available raw, fused and weighted ranks by memory ID. A sampled raw memory lexical rank can identify its scoring backend. |
+| `coverage` | The selected window anchor, coverage decision and sampled new evidence IDs. |
+| `hydration` | Window outcome, tokens used and sampled citation witnesses. |
+
+The multihop, inspection and extraction receipt projections use named
+sections with the following CBOR map shape.
+
+```rust
+struct TraceSection<T> {
+    observed: u64,
+    rows: Vec<T>,
+    truncated: bool,
+}
+```
+
+An omitted section did not run or was unavailable. An executed empty section
+has `observed: 0`, `rows: []` and `truncated: false`. The observed counter
+includes outcomes beyond the deterministic sample, and `truncated` marks
+omitted detail. Each projection has a 64 KiB encoded CBOR allowance across
+its sections, up to 64 rows per section and up to eight witnesses per row.
+Inspection charges its receipt against the inspection allowance. Counters and
+flags use CBOR integers and booleans. Samples contain authorized evidence and
+bounded clause labels. Raw prompts and key material are excluded.
 
 ### 40. PLAN_RESP (0xA2)
 
@@ -1520,6 +1664,7 @@ struct MemoryInspectResponse {
     edges: Vec<MemoryEdgeWire>,
     edge_total_count: Option<u32>,           // edges anchored at this memory, both directions, counted before the cap; absent when the server does not report a total
     edges_truncated: bool,                   // set when `edges` carries only part of that set
+    diagnostics: Option<MemoryInspectDiagnostics>,
 }
 
 struct MemoryEdgeWire {
@@ -1541,6 +1686,26 @@ The budget is spent per direction rather than across the pair. A single combined
 `annotation` is a per-edge label the wire type permits and no write path sets on a memory↔memory edge. The annotated edges the extractor writes are `Mentions` edges anchored on entities, which this view does not carry. The field is present because the edge record carries it, not because this verb populates it.
 
 There is no `found: bool` on this response. An absent, foreign or forgotten memory is `MemoryNotFound`; an empty `artifact` means the bundle has not been written yet.
+
+`diagnostics` is omitted by default. With `trace = true`, the optional
+[bounded sections](#392-bounded-diagnostic-sections) cover:
+
+| Section | Sampled rows |
+|---|---|
+| `occurrences` | Source citation, source-local and canonical occurrence IDs, optional canonical event UUID in `event_id`, kind, optional predicate and event-time bounds, said time, and cited mentions with entity IDs, roles and optional extractor provenance. |
+| `relationships` | Search-document ID, source citation, subject, predicate, object and optional event-time bounds. |
+| `sieve` | Typed omission counts by projection and reason, such as pending data, missing live citations or an exhausted sample budget. |
+| `posting_membership` | Physical membership by backend and key, including speaker, term and typed path postings, with a source citation and term frequency when available. |
+| `reader_parity` | Reported backend/index state and records and reader generation/frontier where available. |
+| `neighbours` | Authorized previous or next members in stored exchange order, with session and source citation. |
+
+Source citations identify a memory and a nonempty half-open UTF-8 byte
+range. Cited rows require a live, authorized source in the admitted view.
+The optional [receipt](#372-extraction-receipt-view) is at
+`artifact.receipt`. A live source with pending derivation can return an empty
+base artifact alongside the available diagnostics and pending receipt status.
+Missing, foreign and forgotten sources return `MemoryNotFound` without these
+projections.
 
 ### 63a. MEMORY_FEEDBACK_RESP (0xA9)
 

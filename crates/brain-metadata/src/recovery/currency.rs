@@ -143,6 +143,9 @@ pub fn void_statement(
     let (kind_byte, predicate_id, confidence) =
         (target.kind, target.predicate_id, target.confidence);
     put_row(wtxn, &target)?;
+    crate::space_occurrence::forget_event_fact(wtxn, id, None).map_err(|error| {
+        StatementOpError::Storage(redb::StorageError::Io(std::io::Error::other(error)))
+    })?;
     if was_current {
         flip_by_subject(wtxn, scope, &target, 1, 0)?;
         remove_from_predicate_index(

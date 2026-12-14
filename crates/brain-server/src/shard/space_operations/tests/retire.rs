@@ -75,6 +75,7 @@ async fn inspect(
         .inspect(
             fixture.caller(identity, None),
             MemoryInspectRequest {
+                trace: false,
                 memory_id: fixture.memory(slot).raw(),
                 act_as: None,
             },

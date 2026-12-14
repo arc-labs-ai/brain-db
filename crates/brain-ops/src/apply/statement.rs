@@ -29,6 +29,7 @@ use crate::write::{
 
 pub fn apply_upsert_statement(
     wtxn: &StatementWriteTransaction,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::SubjectDataKeys>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -66,8 +67,13 @@ pub fn apply_upsert_statement(
 
     let s = statement_from_upsert_phase(phase, resolved_predicate)
         .ok_or(ApplyError::PhaseMisShape("expected UpsertStatement"))?;
+    let citations = wtxn
+        .authored_citations(scope, &s, keys)
+        .map_err(|error| statement_op_err("statement_create", error))?;
     let stored_id = statement_create(wtxn, scope, *session, &s, *extracted_at_unix_nanos)
         .map_err(|e| statement_op_err("statement_create", e))?;
+    wtxn.attach_authored_citations(scope, stored_id, &citations)
+        .map_err(|error| statement_op_err("statement_create", error))?;
 
     // Write-path trace: the structured fact this ENCODE produced. The
     // predicate name comes from the intern hint (schemaless path) so the
@@ -170,6 +176,7 @@ fn statement_scope_guard(
 
 pub fn apply_supersede_statement(
     wtxn: &StatementWriteTransaction,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::SubjectDataKeys>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -198,7 +205,10 @@ pub fn apply_supersede_statement(
     // Explicit STATEMENT_SUPERSEDE carries no session on the phase; the
     // replacement row lands in the default session (session grouping is
     // driven by the write-path UpsertStatement, not the supersede verb).
-    statement_supersede(
+    let citations = wtxn
+        .authored_citations(scope, new_statement, keys)
+        .map_err(|error| statement_op_err("statement_supersede", error))?;
+    let id = statement_supersede(
         wtxn,
         scope,
         brain_core::SessionId::DEFAULT,
@@ -207,6 +217,8 @@ pub fn apply_supersede_statement(
         *at_unix_nanos,
     )
     .map_err(|e| statement_op_err("statement_supersede", e))?;
+    wtxn.attach_authored_citations(scope, id, &citations)
+        .map_err(|error| statement_op_err("statement_supersede", error))?;
     Ok(PhaseAck::Superseded(*target, replacement.id()))
 }
 
@@ -674,8 +686,9 @@ mod tenant_wall_tests {
         };
 
         let wtxn = db.statement_write_txn().unwrap();
-        let err = apply_supersede_statement(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
-            .expect_err("tenant B must not supersede tenant A's statement");
+        let err =
+            apply_supersede_statement(&wtxn, None, &phase, &write_for(scope_b(), phase.clone()))
+                .expect_err("tenant B must not supersede tenant A's statement");
         assert!(matches!(
             err,
             ApplyError::NotFound {
@@ -895,7 +908,8 @@ mod content_dedup_tests {
             let write = Write::single(WriteId::new(), scope.space(), phase.clone())
                 .with_namespace(scope.namespace());
             let wtxn = db.statement_write_txn().unwrap();
-            let ack = apply_upsert_statement(&wtxn, phase, &write).expect("apply must succeed");
+            let ack =
+                apply_upsert_statement(&wtxn, None, phase, &write).expect("apply must succeed");
             wtxn.commit().unwrap();
             match ack {
                 PhaseAck::UpsertedStatement(id, _) => id,
@@ -1241,7 +1255,7 @@ mod asserted_by_tests {
 
     fn apply_create(db: &MetadataDb, phase: &Phase) -> StatementId {
         let wtxn = db.statement_write_txn().unwrap();
-        let ack = apply_upsert_statement(&wtxn, phase, &write_for(phase)).unwrap();
+        let ack = apply_upsert_statement(&wtxn, None, phase, &write_for(phase)).unwrap();
         wtxn.commit().unwrap();
         let PhaseAck::UpsertedStatement(id, _) = ack else {
             panic!("expected UpsertedStatement")
@@ -1297,7 +1311,7 @@ mod asserted_by_tests {
             at_unix_nanos: NOW + 2,
         };
         let wtxn = db.statement_write_txn().unwrap();
-        apply_supersede_statement(&wtxn, &phase, &write_for(&phase)).unwrap();
+        apply_supersede_statement(&wtxn, None, &phase, &write_for(&phase)).unwrap();
         wtxn.commit().unwrap();
 
         assert_eq!(stored(&db, new_id).asserted_by, Some(FIXTURE_SUBJECT));

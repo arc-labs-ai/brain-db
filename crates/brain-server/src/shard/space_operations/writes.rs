@@ -1162,10 +1162,9 @@ fn derived_source_lexical_changes(
     let mut sources = changes
         .iter()
         .filter_map(|change| match change {
-            LexicalChange::MemoryForgotten { id, space, .. } => Some((*id, *space, false)),
-            LexicalChange::MemoryRefreshed { id, space } => Some((*id, *space, true)),
+            LexicalChange::MemoryRefreshed { id, space } => Some((*id, *space)),
             LexicalChange::MemoryWritten { id, space, .. } if restores_source => {
-                Some((*id, *space, true))
+                Some((*id, *space))
             }
             _ => None,
         })
@@ -1173,37 +1172,27 @@ fn derived_source_lexical_changes(
     if sources.peek().is_none() {
         return Ok(Vec::new());
     }
-    let namespace = ctx.namespace();
     ctx.records().with_scoped_snapshot(
         |error| error.to_string(),
         |txn, scope| {
             let mut documents = Vec::new();
-            for (memory, space, refresh) in sources {
-                let ids = brain_metadata::read_space_search_documents(txn, scope, memory)
-                    .map_err(|error| error.to_string())?;
-                for id in ids {
-                    if refresh {
-                        if let Some(document) =
-                            brain_ops::index::text_indexer::statement::space_statement_document(
-                                txn,
-                                scope,
-                                ctx.keys(),
-                                id,
-                            )?
-                        {
-                            documents.push(LexicalChange::StatementIndexed {
-                                namespace,
-                                document,
-                            });
-                        }
-                    } else {
-                        documents.push(LexicalChange::StatementRemoved {
-                            namespace,
-                            space,
-                            id,
-                        });
-                    }
-                }
+            for (source, space) in sources {
+                documents.push(LexicalChange::DerivedSourceInvalidated {
+                    space: brain_index::SpaceAddress::new(ctx.namespace(), space),
+                    source,
+                });
+                brain_ops::index::text_indexer::statement::visit_source_derived_documents(
+                    txn,
+                    ctx.identity(),
+                    scope,
+                    ctx.keys(),
+                    source,
+                    |document| {
+                        documents.push(LexicalChange::DerivedDocumentIndexed(document));
+                        Ok(())
+                    },
+                )
+                .map_err(|error| error.to_string())?;
             }
             Ok(documents)
         },

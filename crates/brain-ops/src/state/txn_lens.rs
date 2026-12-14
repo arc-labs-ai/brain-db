@@ -10,21 +10,29 @@ use std::sync::Arc;
 
 use brain_planner::executor::{ExactRecallInputs, QueryExecutionError};
 use brain_planner::{ExecutorContext, PendingMemorySnapshot, TxnSnapshot};
+use brain_protocol::ops::memory::RecallTraceOverlay;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::txn::{PendingEdgeState, TxnAuthority, TxnBuffer, TxnStore};
 
 /// Copies the authorized transaction's buffered writes into a bounded RECALL input.
-/// Refuses with the transaction error when the txn is not active for this authority.
-/// On any refusal `inputs` may hold a partial overlay, and the caller discards it.
-pub fn attach_recall_overlay(
+/// Records the frontier of that buffer read and discards partial overlays on refusal.
+pub fn attach_recall_overlay<'a>(
     store: &TxnStore,
     authority: &TxnAuthority,
     txn_id: [u8; 16],
-    inputs: &mut ExactRecallInputs<'_>,
-) -> Result<(), OpError> {
-    store.with_scoped_buffer(txn_id, authority, |buf| overlay_buffer(buf, inputs))
+    mut inputs: ExactRecallInputs<'a>,
+) -> Result<ExactRecallInputs<'a>, OpError> {
+    let trace = store.with_scoped_buffer(txn_id, authority, |buf| {
+        let trace = RecallTraceOverlay {
+            transaction_id: txn_id,
+            frontier: u64::from(buf.ops_count()),
+        };
+        overlay_buffer(buf, &mut inputs)?;
+        Ok(trace)
+    })?;
+    Ok(inputs.with_trace_overlay(trace))
 }
 
 /// Feeds the buffer's ENCODEs, then each edge the transaction touched with its last state, then

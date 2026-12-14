@@ -771,52 +771,25 @@ mod tests {
     fn is_eligible_filters_match_post_filter_chain() {
         let now = ctx_now();
         let cutoff = now - NS_PER_DAY;
-        let mut meta = StatementMetadata {
-            statement_id_bytes: [0u8; 16],
-            namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
-            space_id_bytes: [0xA1; 16],
-            session_id: 0,
-            chain_root_bytes: [0u8; 16],
-            version: 1,
-            kind: StatementKind::Fact.as_u8(),
-            subject_entity_bytes: [0u8; 16],
-            subject_kind: 0,
-            predicate_id: 1,
-            object_blob: Vec::new(),
-            object_discriminant: 1,
-            confidence: 0.9,
-            extractor_id: 0,
-            schema_version: 0,
-            extracted_at_unix_nanos: cutoff - 1,
-            valid_from_unix_nanos: None,
-            valid_to_unix_nanos: None,
-            event_at_unix_nanos: None,
-            superseded_by_bytes: None,
-            supersedes_bytes: None,
-            evidence_inline: Vec::new(),
-            evidence_overflow_id_bytes: None,
-            tombstoned: 0,
-            tombstoned_at_unix_nanos: None,
-            tombstone_reason: 0,
-            record_invalidated_at_unix_nanos: None,
-            is_current: 1,
-            // A claim this fixture writes is believed, affirmed, and recorded
-            // by a first-party channel at the instant it was extracted.
-            currency: brain_metadata::statement::resolve::currency_to_byte(
-                brain_core::Currency::Current,
-            ),
-            state_since_unix_nanos: cutoff - 1,
-            polarity: brain_metadata::statement::resolve::polarity_to_byte(
-                brain_core::Polarity::Affirmed,
-            ),
-            tier: brain_metadata::statement::resolve::tier_to_byte(brain_core::TrustTier::Observed),
-            writer_key_id: 0,
-            writer_acts_as: None,
-            writer_acts_as_kind: 0,
-            asserted_by_bytes: None,
-            flags: 0,
-            is_stateful: 0,
-        };
+        let statement = brain_core::Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Fact,
+            brain_core::SubjectRef::Entity(brain_core::EntityId::new()),
+            brain_core::PredicateId::from(1u32),
+            brain_core::StatementObject::Value(brain_core::StatementValue::Text("fixture".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(0),
+            0.9,
+            brain_core::EvidenceRef::default(),
+            brain_core::ExtractorId::default(),
+            cutoff - 1,
+            0,
+        );
+        let mut meta = brain_metadata::tables::statement::metadata_from_statement(
+            &statement,
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16]),
+        );
         assert!(is_eligible(&meta, cutoff));
         meta.tombstoned = 1;
         assert!(!is_eligible(&meta, cutoff));

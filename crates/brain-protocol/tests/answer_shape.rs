@@ -62,6 +62,7 @@ fn claim(id: u8, label: &str, state: ClaimStateWire, tier: u8) -> ClaimView {
 
 fn base_frame() -> RecallResponseFrame {
     RecallResponseFrame {
+        event_result: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
         empty_reason: None,
@@ -130,6 +131,7 @@ fn base_request() -> RecallRequest {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     }
 }
 

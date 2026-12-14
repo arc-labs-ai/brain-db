@@ -107,6 +107,7 @@ fn main() {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     send(&mut stream, 3, RequestBody::Recall(recall));
     let recall_resp = read_response(&mut stream, &mut buf, Opcode::RecallResp);

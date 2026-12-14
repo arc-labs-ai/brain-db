@@ -1,5 +1,3 @@
-use std::convert::identity;
-
 use brain_core::{EdgeOrigin, MemoryKind, SessionId, SpaceId, TrustTier};
 use brain_storage::recovery::MetadataSink;
 use brain_storage::wal::payload::{
@@ -12,6 +10,15 @@ const NAMESPACE: NamespaceId = NamespaceId(7);
 
 fn space() -> SpaceId {
     SpaceId::from([8; 16])
+}
+
+fn fixture_identity() -> brain_storage::SpaceIdentity {
+    brain_storage::SpaceIdentity::new(
+        brain_storage::NamespaceUuid::from_bytes([7; 16]),
+        space(),
+        uuid::Uuid::from_bytes([9; 16]),
+    )
+    .unwrap()
 }
 
 fn add_memories(db: &MetadataDb, slots: &[SlotIndex]) {
@@ -46,7 +53,8 @@ fn add_memories(db: &MetadataDb, slots: &[SlotIndex]) {
 }
 
 fn frontier(db: &MetadataDb) -> RecordsFrontier {
-    RecordsPhaseSnapshot::read(db, identity, |snapshot| snapshot.frontier()).unwrap()
+    RecordsPhaseSnapshot::read_fixture(db, fixture_identity(), |snapshot| snapshot.frontier())
+        .unwrap()
 }
 
 #[test]
@@ -54,7 +62,7 @@ fn phase_snapshot_frontier_is_stable_within_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
 
-    let before = RecordsPhaseSnapshot::read(&db, identity, |snapshot| {
+    let before = RecordsPhaseSnapshot::read_fixture(&db, fixture_identity(), |snapshot| {
         let before = snapshot.frontier()?;
         assert_eq!(before.next_lsn(), 0);
         assert_eq!(before.memory_rows(), 0);
@@ -145,7 +153,8 @@ fn phase_snapshot_stats_count_the_generation() {
     db.apply(lsn, lsn, &link).unwrap();
 
     let stats_of = |db: &MetadataDb| {
-        RecordsPhaseSnapshot::read(db, identity, |snapshot| snapshot.stats()).unwrap()
+        RecordsPhaseSnapshot::read_fixture(db, fixture_identity(), |snapshot| snapshot.stats())
+            .unwrap()
     };
     let stats = stats_of(&db);
     assert!(stats.is_known());

@@ -58,17 +58,189 @@
 //!   statement row, which is what the WAL record carries. Replay must write
 //!   the row under that same id or the statement comes back citing nothing.
 
+use std::collections::HashSet;
+
 use brain_core::{
     EvidenceEntry, EvidenceOverflowId, EvidenceRef, ExtractorId, MemoryId, SourceGroup,
-    INLINE_EVIDENCE_CAP,
+    StatementId, INLINE_EVIDENCE_CAP,
 };
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use smallvec::SmallVec;
 
+use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{evidence_overflow_key, EvidenceOverflow, EVIDENCE_OVERFLOW_TABLE};
+use crate::tables::statement::{
+    evidence_overflow_key, EvidenceOverflow, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+};
+use crate::StatementWriteTransaction;
 
 use super::StatementOpError;
+
+type SourceEvidenceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+const SOFT_FORGOTTEN_EVIDENCE: TableDefinition<SourceEvidenceKey, EvidenceOverflow> =
+    TableDefinition::new("soft_forgotten_fact_evidence");
+
+pub struct SourceEvidence;
+
+impl SourceEvidence {
+    /// Keep checked coordinates for a soft restore and erase them on hard FORGET.
+    pub fn withdraw(
+        txn: &StatementWriteTransaction,
+        scope: RowScope,
+        source: MemoryId,
+        hard: bool,
+        at: u64,
+    ) -> Result<(), StatementOpError> {
+        let prefix = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            source.to_be_bytes(),
+        );
+        let first = (prefix.0, prefix.1, prefix.2, [0; 16]);
+        let last = (prefix.0, prefix.1, prefix.2, [u8::MAX; 16]);
+        let mut facts = {
+            let index = txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+            let postings = index.range(first..=last)?;
+            postings
+                .map(|item| item.map(|(key, _)| StatementId::from_bytes(key.value().3)))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut undo = txn.open_table(SOFT_FORGOTTEN_EVIDENCE)?;
+        let mut previously_soft = HashSet::new();
+        if hard {
+            for item in undo.extract_if(first..=last, |_, _| true)? {
+                let id = item?.0.value().3;
+                previously_soft.insert(id);
+                facts.push(StatementId::from_bytes(id));
+            }
+            facts.sort_unstable_by_key(|id| id.to_bytes());
+            facts.dedup();
+        }
+
+        let mut rows = txn.open_statement_rows_mut()?;
+        for id in facts {
+            let id_bytes = id.to_bytes();
+            let Some(mut row) = rows.get(id_bytes)?.map(|row| row.value()) else {
+                continue;
+            };
+            if row.scope() != scope {
+                continue;
+            }
+            let cites_source = row
+                .canonical_citations()
+                .any(|citation| citation.memory_id() == source);
+            if !cites_source && !previously_soft.contains(&id_bytes) {
+                continue;
+            }
+            if hard {
+                row.remove_canonical_citations(source);
+                rows.put_graph_row(&id_bytes, &row)?;
+            } else if row.is_readable() {
+                let mut entries = read_statement_evidence_entries_w(txn, &row)?;
+                entries.retain(|entry| entry.memory_id == source);
+                if !entries.is_empty() {
+                    let archived = EvidenceOverflow::from_entries(
+                        EvidenceOverflowId::from(id_bytes),
+                        &entries,
+                        at,
+                    );
+                    undo.insert((prefix.0, prefix.1, prefix.2, id_bytes), &archived)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore the source's independent contributors after the statement undo is applied.
+    pub fn restore(
+        txn: &StatementWriteTransaction,
+        scope: RowScope,
+        source: MemoryId,
+        at: u64,
+    ) -> Result<(), StatementOpError> {
+        let memory = txn
+            .open_table(MEMORIES_TABLE)?
+            .get(source.to_be_bytes())?
+            .map(|row| row.value());
+        if !memory.is_some_and(|row| {
+            row.memory_id_bytes == source.to_be_bytes()
+                && row.is_active()
+                && super::row_write::memory_in_scope(&row, scope)
+        }) {
+            return Ok(());
+        }
+        let prefix = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            source.to_be_bytes(),
+        );
+        let first = (prefix.0, prefix.1, prefix.2, [0; 16]);
+        let last = (prefix.0, prefix.1, prefix.2, [u8::MAX; 16]);
+        let mut undo = txn.open_table(SOFT_FORGOTTEN_EVIDENCE)?;
+        for item in undo.extract_if(first..=last, |_, _| true)? {
+            let (key, evidence) = item?;
+            let id = StatementId::from_bytes(key.value().3);
+            restore_contributors(txn, scope, id, source, evidence.value(), at)?;
+        }
+        Ok(())
+    }
+}
+
+fn restore_contributors(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    id: StatementId,
+    source: MemoryId,
+    archived: EvidenceOverflow,
+    at: u64,
+) -> Result<(), StatementOpError> {
+    let id_bytes = id.to_bytes();
+    let mut rows = txn.open_statement_rows_mut()?;
+    let Some(mut row) = rows.get(id_bytes)?.map(|row| row.value()) else {
+        return Ok(());
+    };
+    if row.scope() != scope {
+        return Ok(());
+    }
+    if super::withdrawn_by_operation(row.currency) && row.is_tombstoned() {
+        super::tombstone::withdraw_reverse_coverage(txn, &mut row)?;
+        row.remove_canonical_citations(source);
+        rows.put_graph_row(&id_bytes, &row)?;
+        return Ok(());
+    }
+    if !row.is_readable()
+        || !row
+            .canonical_citations()
+            .any(|citation| citation.memory_id() == source)
+    {
+        return Ok(());
+    }
+    let prior = match row.evidence_overflow_id_bytes {
+        Some(bytes) => EvidenceRef::Overflow(EvidenceOverflowId::from(bytes)),
+        None => EvidenceRef::default(),
+    };
+    let mut entries = read_statement_evidence_entries_w(txn, &row)?;
+    if !entries.iter().any(|entry| entry.memory_id == source) {
+        return Ok(());
+    }
+    let before = entries.len();
+    let mut seen: HashSet<_> = entries.iter().map(EvidenceEntry::key).collect();
+    for entry in archived.to_entries() {
+        if seen.insert(entry.key()) {
+            entries.push(entry);
+        }
+    }
+    if entries.len() == before {
+        return Ok(());
+    }
+    let effects = rescore_after_evidence_removal(&mut row, &entries, at, 0.0);
+    super::cell::restore_evidence(txn, &mut row, entries, &prior, at)?;
+    rows.put_graph_row(&id_bytes, &row)?;
+    drop(rows);
+    effects.finish(txn)?;
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Write helpers.
@@ -122,9 +294,13 @@ pub fn pack_evidence_ids(
 pub fn pack_evidence_entries(
     wtxn: &WriteTransaction,
     scope: RowScope,
-    entries: Vec<EvidenceEntry>,
+    mut entries: Vec<EvidenceEntry>,
     now_unix_nanos: u64,
 ) -> Result<EvidenceRef, StatementOpError> {
+    if entries.len() > 1 {
+        let mut seen = HashSet::with_capacity(entries.len());
+        entries.retain(|entry| seen.insert(entry.key()));
+    }
     if entries.len() <= INLINE_EVIDENCE_CAP {
         let mut sv: SmallVec<[EvidenceEntry; INLINE_EVIDENCE_CAP]> = SmallVec::new();
         for e in entries {

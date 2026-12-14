@@ -506,9 +506,7 @@ pub async fn start_with_statement_vectors(
         .max_resident();
         spawn.with_statement_vector_deployment(
             &deployment,
-            vec![Arc::new(
-                brain_metadata::statement::SubjectPostingsMaintainer,
-            )],
+            Vec::new(),
             Vec::new(),
             cfg.hnsw.pending_capacity.get(),
             max_resident,
@@ -527,6 +525,20 @@ fn real_key_sources(data_dir: &Path) -> Arc<brain_server::shard::keys::KeystoreK
         brain_server::shard::keys::open(&keystore_cfg, data_dir, None)
             .expect("the deployment's key material opens"),
     )
+}
+
+pub fn offline_lexical_dirs(
+    stores: brain_planner::executor::context::NamespaceStores,
+    data_dir: &Path,
+) -> Arc<brain_ops::index::text_indexer::ShardLexicalDirs> {
+    Arc::new(
+        brain_server::shard::tantivy_recovery::GenerationLexical::with_key_sources(
+            stores,
+            real_key_sources(data_dir),
+            brain_core::bounds::SlotStoreBounds::for_machine(brain_core::bounds::active()),
+        ),
+    )
+    .dirs()
 }
 
 async fn start_with_real_keystore_and(

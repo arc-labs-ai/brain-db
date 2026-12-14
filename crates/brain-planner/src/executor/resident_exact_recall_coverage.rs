@@ -1,0 +1,866 @@
+use std::collections::{HashMap, HashSet};
+
+use brain_core::nodes::{EpisodeId, EventId};
+use brain_core::SessionId;
+use brain_metadata::{event_postings, EventLookup, EventPostingStart, EventProjection};
+use brain_protocol::ops::memory::{
+    RecallTraceCoverageDecision, RecallTraceCoverageRow, RecallTraceHydration,
+    RecallTraceHydrationOutcome, TraceEvidenceId, TraceSection, TRACE_MAX_ROW_WITNESSES,
+};
+
+use crate::executor::{RecallTraceSink, RecallTraceStage, TraceRow};
+use crate::recall_limits::{MAX_RECALL_RESULTS, STATEMENT_EVIDENCE_LOOKUPS};
+
+use super::gate::{EvidenceView, VoteRefusal};
+use super::*;
+
+const FACTS_PER_HIT: usize = 4;
+const EVENT_VISITS_PER_FACT: usize = 8;
+
+type WindowKey = (
+    RowScope,
+    SessionId,
+    Option<SubjectId>,
+    [Option<MemoryId>; 3],
+);
+type HydrationOutcome = RecallTraceHydrationOutcome;
+type CoverageDecision = RecallTraceCoverageDecision;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum EvidenceKey {
+    Memory(MemoryId),
+    Fact(StatementId),
+    Event(EventId),
+    Episode(EpisodeId),
+}
+
+impl From<EvidenceKey> for TraceEvidenceId {
+    fn from(key: EvidenceKey) -> Self {
+        match key {
+            EvidenceKey::Memory(id) => Self::Memory(id.raw()),
+            EvidenceKey::Fact(id) => Self::Fact(id.to_bytes()),
+            EvidenceKey::Event(id) => Self::Event(id.to_bytes()),
+            EvidenceKey::Episode(id) => Self::Episode(id.to_bytes()),
+        }
+    }
+}
+
+struct ProjectedFact {
+    id: StatementId,
+    rendered: MatchedStatement,
+    events: Vec<(EventId, Option<EpisodeId>)>,
+}
+
+impl ProjectedFact {
+    fn bytes(&self) -> u64 {
+        (self.rendered.text.len() + self.rendered.subject.len()) as u64
+    }
+
+    fn keys(&self) -> impl Iterator<Item = EvidenceKey> + '_ {
+        std::iter::once(EvidenceKey::Fact(self.id)).chain(self.events.iter().flat_map(
+            |&(event, episode)| {
+                std::iter::once(EvidenceKey::Event(event)).chain(episode.map(EvidenceKey::Episode))
+            },
+        ))
+    }
+}
+
+/// The resolver reads the same pinned view as ranking. It retains the response
+/// payloads and their eligible evidence through the final hit cut.
+pub struct CoverageRead<'a, 'snapshot> {
+    space: &'a ResidentSpaceUse,
+    read: RecallRead<'snapshot>,
+    inputs: &'a ExactRecallInputs<'a>,
+    evidence: EvidenceView<'a, 'snapshot>,
+    accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
+    weigher: &'a RecallWeigher,
+    statements: &'a HashMap<MemoryId, Vec<StatementId>>,
+    projector: Option<StatementProjection<'snapshot>>,
+    statement_rows: Option<redb::ReadOnlyTable<[u8; 16], StatementMetadata>>,
+    expansion_bytes: u64,
+    fact_probes: usize,
+    event_probes: usize,
+}
+
+impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
+    pub fn new(
+        space: &'a ResidentSpaceUse,
+        read: RecallRead<'snapshot>,
+        inputs: &'a ExactRecallInputs<'a>,
+        accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
+        weigher: &'a RecallWeigher,
+        statements: &'a HashMap<MemoryId, Vec<StatementId>>,
+    ) -> Self {
+        Self {
+            space,
+            read,
+            inputs,
+            evidence: EvidenceView::new(space, read, inputs, accepts),
+            accepts,
+            weigher,
+            statements,
+            projector: None,
+            statement_rows: None,
+            expansion_bytes: TEXT_BYTES,
+            fact_probes: STATEMENT_EVIDENCE_LOOKUPS,
+            event_probes: STATEMENT_EVIDENCE_LOOKUPS,
+        }
+    }
+
+    fn payload<K, F>(
+        &mut self,
+        row: &MemoryMetadata,
+        keys: &mut RecallKeys<'_, K, F>,
+    ) -> RecallResult<Option<(String, Option<String>)>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let pending = self
+            .inputs
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.pending(row.memory_id()));
+        if self.inputs.include_text {
+            let Some(left) = self.expansion_bytes.checked_sub(u64::from(row.text_size)) else {
+                return Ok(None);
+            };
+            self.expansion_bytes = left;
+        }
+        if let Some((_, text)) = pending {
+            let speaker = self
+                .inputs
+                .overlay
+                .as_ref()
+                .and_then(|overlay| overlay.pending_speaker(row.memory_id()));
+            return Ok(Some((
+                if self.inputs.include_text {
+                    text.to_owned()
+                } else {
+                    String::new()
+                },
+                speaker,
+            )));
+        }
+        let keys = keys.for_subject(self.read.context, row.subject())?;
+        let text = if self.inputs.include_text {
+            self.space
+                .read_text(self.read.snapshot.txn, row, keys)?
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let speaker = row
+            .open_speaker(Some(keys))
+            .map_err(ResidentSpaceRecordsError::from)?;
+        Ok(Some((text, speaker)))
+    }
+
+    fn resolve<K, F>(
+        &mut self,
+        ranking: FusedItem,
+        byte_ceiling: u64,
+        keys: &mut RecallKeys<'_, K, F>,
+        mut trace: Option<&mut RecallTraceSink>,
+    ) -> RecallResult<Option<Candidate>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        self.read.context.check()?;
+        let id = memory_id_for_hydration(ranking.id)?;
+        let row = self
+            .inputs
+            .overlay
+            .as_ref()
+            .filter(|overlay| !overlay.is_tombstoned(id))
+            .and_then(|overlay| overlay.pending(id))
+            .map(|(row, _)| row.clone());
+        let row = match row {
+            Some(row) if row.is_active() && (self.accepts)(&row) => row,
+            Some(_) => {
+                note_hidden_anchor(trace);
+                return Ok(None);
+            }
+            None => match self.evidence.source(id)? {
+                Ok(row) => row,
+                Err(_) => {
+                    note_hidden_anchor(trace);
+                    return Ok(None);
+                }
+            },
+        };
+
+        let anchor_bytes = if self.inputs.include_text {
+            u64::from(row.text_size)
+        } else {
+            0
+        };
+        if anchor_bytes > byte_ceiling {
+            trimmed_anchor(trace, id);
+            return Ok(None);
+        }
+        let Some((text, speaker)) = self.payload(&row, keys)? else {
+            trimmed_anchor(trace, id);
+            return Ok(None);
+        };
+        let anchor_len = text.floor_char_boundary(text.len().min(MAX_EXCHANGE_TEXT_BYTES));
+        let mut exchange_bytes = MAX_EXCHANGE_TEXT_BYTES - anchor_len;
+        let mut neighbours = [None, None];
+        if let Some(exchange) = row.exchange() {
+            let linked = exchange.neighbours();
+            let mut outcomes = [None, None];
+            let window = exchange.resolve_window(&row, |memory| -> RecallResult<_> {
+                let index = usize::from(linked[0] != Some(memory));
+                match self.evidence.source(memory)? {
+                    Ok(neighbour) => Ok(Some(neighbour)),
+                    Err(refusal) => {
+                        outcomes[index] = Some(hydration_refusal(refusal));
+                        Ok(None)
+                    }
+                }
+            })?;
+            let resolved = window.map_or([None, None], |window| {
+                let (before, _, after) = window.into_ordered();
+                [before, after]
+            });
+            for (index, neighbour) in resolved.into_iter().enumerate() {
+                let Some(neighbour) = neighbour else {
+                    if linked[index].is_some() {
+                        note_hydration(
+                            trace.as_deref_mut(),
+                            id,
+                            outcomes[index].unwrap_or(HydrationOutcome::NotVisible),
+                            0,
+                        );
+                    }
+                    continue;
+                };
+                if self.inputs.salience_floor > 0.0
+                    && self.weigher.weigh(&neighbour, false)?.is_none()
+                {
+                    note_hydration(trace.as_deref_mut(), id, HydrationOutcome::NotVisible, 0);
+                    continue;
+                }
+                if self.inputs.include_text && exchange_bytes == 0 && neighbour.text_size != 0 {
+                    note_hydration(
+                        trace.as_deref_mut(),
+                        id,
+                        HydrationOutcome::TrimmedForBudget,
+                        0,
+                    );
+                    continue;
+                }
+                let Some((body, name)) = self.payload(&neighbour, keys)? else {
+                    note_hydration(
+                        trace.as_deref_mut(),
+                        id,
+                        HydrationOutcome::TrimmedForBudget,
+                        0,
+                    );
+                    continue;
+                };
+                let member = exchange_member(&neighbour, &body, name, false, &mut exchange_bytes);
+                if member.text.len() < body.len() {
+                    note_hydration(
+                        trace.as_deref_mut(),
+                        id,
+                        HydrationOutcome::TrimmedForBudget,
+                        0,
+                    );
+                }
+                if body.is_empty() || !member.text.is_empty() {
+                    neighbours[index] = Some(member);
+                }
+            }
+        }
+        let (facts, statement_supported) = self.project_facts(&row, &text, keys, trace)?;
+        Ok(Some(Candidate {
+            ranking,
+            row,
+            text,
+            speaker,
+            anchor_len,
+            neighbours,
+            facts,
+            statement_supported,
+        }))
+    }
+
+    fn project_facts<K, F>(
+        &mut self,
+        row: &MemoryMetadata,
+        text: &str,
+        keys: &mut RecallKeys<'_, K, F>,
+        mut trace: Option<&mut RecallTraceSink>,
+    ) -> RecallResult<(Vec<ProjectedFact>, bool)>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let id = row.memory_id();
+        let statements = self.statements;
+        let Some(ids) = statements.get(&id) else {
+            return Ok((Vec::new(), false));
+        };
+        let txn = self.read.snapshot.txn;
+        let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+        let mut projected = Vec::new();
+        let mut seen = HashSet::new();
+        for &fact in ids {
+            if projected.len() == FACTS_PER_HIT {
+                break;
+            }
+            if self.fact_probes == 0 || self.expansion_bytes == 0 {
+                note_hydration(
+                    trace.as_deref_mut(),
+                    id,
+                    HydrationOutcome::TrimmedForBudget,
+                    0,
+                );
+                break;
+            }
+            self.fact_probes -= 1;
+            if !seen.insert(fact) {
+                continue;
+            }
+            if self.projector.is_none() {
+                self.projector = Some(StatementProjection::open(txn)?);
+            }
+            let projector = self
+                .projector
+                .as_ref()
+                .expect("statement projection is open");
+            let keys = keys.for_subject(self.read.context, row.subject())?;
+            let (mut rendered, trimmed) = projector.project(
+                self.read.context,
+                scope,
+                id,
+                keys,
+                &[fact],
+                &mut self.expansion_bytes,
+            )?;
+            if trimmed {
+                note_hydration(
+                    trace.as_deref_mut(),
+                    id,
+                    HydrationOutcome::TrimmedForBudget,
+                    0,
+                );
+                break;
+            }
+            if let Some(rendered) = rendered.pop() {
+                let events = self.fact_events(row, text, fact)?;
+                projected.push(ProjectedFact {
+                    id: fact,
+                    rendered,
+                    events,
+                });
+            } else {
+                note_hydration(trace.as_deref_mut(), id, HydrationOutcome::NotVisible, 0);
+            }
+        }
+        Ok((projected, true))
+    }
+
+    fn fact_events(
+        &mut self,
+        row: &MemoryMetadata,
+        text: &str,
+        fact: StatementId,
+    ) -> RecallResult<Vec<(EventId, Option<EpisodeId>)>> {
+        if text.is_empty() || self.event_probes < 2 {
+            return Ok(Vec::new());
+        }
+        self.read.context.check()?;
+        let txn = self.read.snapshot.txn;
+        let page = event_postings(
+            txn,
+            &EventLookup::Fact(fact),
+            EventProjection::Event,
+            None,
+            EventPostingStart::First,
+            self.event_probes.min(EVENT_VISITS_PER_FACT),
+        )
+        .map_err(records_error)?;
+        self.event_probes -= page.visited;
+        let mut events = Vec::new();
+        let mut matching = page
+            .postings
+            .into_iter()
+            .filter(|posting| posting.witness().memory() == row.memory_id())
+            .peekable();
+        if matching.peek().is_none() {
+            return Ok(events);
+        }
+        if self.statement_rows.is_none() {
+            self.statement_rows =
+                Some(brain_metadata::space_stats::statement_snapshot(txn).map_err(records_error)?);
+        }
+        let rows = self
+            .statement_rows
+            .as_ref()
+            .expect("statement rows are open");
+        let Some(statement) = rows
+            .get(fact.to_bytes())
+            .map_err(ResidentSpaceRecordsError::from)?
+        else {
+            return Ok(events);
+        };
+        let statement = statement.value();
+        let at = self
+            .inputs
+            .occurrence_as_of
+            .unwrap_or(match self.inputs.read_at_unix_nanos {
+                0 => u64::MAX,
+                at => at,
+            });
+        for posting in matching {
+            self.read.context.check()?;
+            if self
+                .evidence
+                .event_path(&posting, &statement, row, text, None, at, None, || {
+                    let Some(left) = self.event_probes.checked_sub(1) else {
+                        return false;
+                    };
+                    self.event_probes = left;
+                    true
+                })?
+                .is_ok()
+            {
+                events.push((posting.event_id(), posting.episode()));
+            }
+        }
+        Ok(events)
+    }
+}
+
+fn records_error(error: impl std::fmt::Display) -> QueryExecutionError {
+    ResidentSpaceRecordsError::SearchIndex(error.to_string()).into()
+}
+
+/// Candidates arrive in weighted order from the admitted fusion pool.
+pub struct CoveragePool<'a, 'snapshot, 'fetch, K, F> {
+    ranks: Vec<FusedItem>,
+    reader: CoverageRead<'a, 'snapshot>,
+    keys: &'a mut RecallKeys<'fetch, K, F>,
+}
+
+impl<'a, 'snapshot, 'fetch, K, F> CoveragePool<'a, 'snapshot, 'fetch, K, F> {
+    pub fn new(
+        ranks: Vec<FusedItem>,
+        reader: CoverageRead<'a, 'snapshot>,
+        keys: &'a mut RecallKeys<'fetch, K, F>,
+    ) -> Self {
+        Self {
+            ranks,
+            reader,
+            keys,
+        }
+    }
+}
+
+struct Candidate {
+    ranking: FusedItem,
+    row: MemoryMetadata,
+    text: String,
+    speaker: Option<String>,
+    anchor_len: usize,
+    neighbours: [Option<ExchangeMember>; 2],
+    facts: Vec<ProjectedFact>,
+    statement_supported: bool,
+}
+
+struct Fit {
+    anchor_bytes: usize,
+    neighbours: [bool; 2],
+    facts: usize,
+    bytes: u64,
+}
+
+impl Candidate {
+    fn id(&self) -> MemoryId {
+        self.row.memory_id()
+    }
+
+    fn fit(&self, available: u64) -> Option<Fit> {
+        let mut remaining = available.checked_sub(self.text.len() as u64)?;
+        let anchor_bytes = self
+            .text
+            .floor_char_boundary(self.anchor_len.min(remaining as usize));
+        remaining -= anchor_bytes as u64;
+        let neighbours = self.neighbours.each_ref().map(|member| {
+            let Some(member) = member else { return false };
+            let Some(left) = remaining.checked_sub(member.text.len() as u64) else {
+                return false;
+            };
+            remaining = left;
+            true
+        });
+        let mut facts = 0;
+        for fact in &self.facts {
+            let Some(left) = remaining.checked_sub(fact.bytes()) else {
+                break;
+            };
+            remaining = left;
+            facts += 1;
+        }
+        Some(Fit {
+            anchor_bytes,
+            neighbours,
+            facts,
+            bytes: available - remaining,
+        })
+    }
+
+    fn window(&self, fit: &Fit) -> WindowKey {
+        self.row.exchange_coverage_key(std::array::from_fn(|index| {
+            self.neighbours[index]
+                .as_ref()
+                .filter(|_| fit.neighbours[index])
+                .map(|m| MemoryId::from_raw(m.memory_id))
+        }))
+    }
+
+    fn keys(&self, window: WindowKey, facts: usize) -> impl Iterator<Item = EvidenceKey> + '_ {
+        window
+            .3
+            .into_iter()
+            .flatten()
+            .map(EvidenceKey::Memory)
+            .chain(self.facts[..facts].iter().flat_map(ProjectedFact::keys))
+    }
+
+    fn into_hit(self, fit: Fit) -> CoverageHit {
+        let [before, after] = self.neighbours;
+        let [keep_before, keep_after] = fit.neighbours;
+        let mut anchor_bytes = fit.anchor_bytes;
+        let anchor = exchange_member(
+            &self.row,
+            &self.text,
+            self.speaker.clone(),
+            true,
+            &mut anchor_bytes,
+        );
+        let exchange = [
+            before.filter(|_| keep_before),
+            Some(anchor),
+            after.filter(|_| keep_after),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        CoverageHit {
+            ranking: self.ranking,
+            row: self.row,
+            text: self.text,
+            speaker: self.speaker,
+            exchange,
+            facts: self
+                .facts
+                .into_iter()
+                .take(fit.facts)
+                .map(|fact| fact.rendered)
+                .collect(),
+            statement_supported: self.statement_supported,
+        }
+    }
+}
+
+pub struct CoverageHit {
+    ranking: FusedItem,
+    row: MemoryMetadata,
+    text: String,
+    speaker: Option<String>,
+    exchange: Vec<ExchangeMember>,
+    facts: Vec<MatchedStatement>,
+    statement_supported: bool,
+}
+
+impl CoverageHit {
+    pub fn id(&self) -> MemoryId {
+        self.row.memory_id()
+    }
+
+    pub fn ranking(&self) -> &FusedItem {
+        &self.ranking
+    }
+
+    pub fn hydrate(self, edges: Option<MemoryEdgePage>, weight: RecallWeight) -> ResidentMemoryHit {
+        ResidentMemoryHit {
+            row: self.row,
+            text: self.text,
+            ranking: self.ranking,
+            edges,
+            weight,
+            exchange: self.exchange,
+            speaker: self.speaker,
+            matched_statements: self.facts,
+            statement_supported: self.statement_supported,
+        }
+    }
+}
+
+pub struct CoverageSelection {
+    hits: Vec<CoverageHit>,
+    bytes_used: u64,
+}
+
+impl CoverageSelection {
+    pub fn hits(&self) -> &[CoverageHit] {
+        &self.hits
+    }
+
+    pub fn bytes_used(&self) -> u64 {
+        self.bytes_used
+    }
+
+    pub fn into_hits(self) -> Vec<CoverageHit> {
+        self.hits
+    }
+}
+
+pub fn select_coverage<K, F>(
+    pool: CoveragePool<'_, '_, '_, K, F>,
+    response_limit: usize,
+    hydration_budget: OperatorBudget,
+    mut trace: Option<&mut RecallTraceSink>,
+) -> RecallResult<CoverageSelection>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    let CoveragePool {
+        mut ranks,
+        mut reader,
+        keys,
+    } = pool;
+    let limit = (response_limit as u64)
+        .min(hydration_budget.rows())
+        .min(hydration_budget.candidates())
+        .min(u64::from(MAX_RECALL_RESULTS)) as usize;
+    let pool_limit = ranks.len().min(MAX_RECALL_RESULTS as usize);
+    let mut candidates = Vec::with_capacity(pool_limit);
+    let mut state = SelectionState::new(limit, hydration_budget.bytes());
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.record(TraceRow::Executed(RecallTraceStage::Coverage));
+        trace.record(TraceRow::Executed(RecallTraceStage::Hydration));
+        let omitted = if limit == 0 {
+            ranks.len()
+        } else {
+            ranks.len() - pool_limit
+        };
+        if omitted > 0 {
+            trace.record(TraceRow::Omitted {
+                stage: RecallTraceStage::Coverage,
+                observed: omitted as u64,
+            });
+        }
+    }
+    if limit != 0 {
+        for tied in ranks[..pool_limit]
+            .chunk_by_mut(|left, right| left.fused_score.total_cmp(&right.fused_score).is_eq())
+        {
+            tied.sort_unstable_by(|left, right| ranked_id_order(left.id, right.id));
+        }
+        for ranking in ranks.into_iter().take(pool_limit) {
+            if let Some(candidate) = reader.resolve(
+                ranking,
+                hydration_budget.bytes(),
+                keys,
+                trace.as_deref_mut(),
+            )? {
+                candidates.push(Some(candidate));
+            }
+        }
+    }
+    let context = reader.read.context;
+    for (index, slot) in candidates.iter_mut().enumerate() {
+        if state.hits.len() == limit {
+            break;
+        }
+        if index.is_multiple_of(CHECKPOINT_INTERVAL) {
+            context.check()?;
+        }
+        let Some(candidate) = slot.as_ref() else {
+            continue;
+        };
+        let Some(fit) = candidate.fit(state.remaining) else {
+            continue;
+        };
+        if !state.adds_evidence(candidate, candidate.window(&fit), fit.facts) {
+            continue;
+        }
+        let candidate = slot.take().expect("selected candidate remains in the pool");
+        state.select(
+            candidate,
+            fit,
+            CoverageDecision::AddsEvidence,
+            trace.as_deref_mut(),
+        );
+    }
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if index.is_multiple_of(CHECKPOINT_INTERVAL) {
+            context.check()?;
+        }
+        let Some(candidate) = candidate else { continue };
+        match candidate.fit(state.remaining) {
+            Some(fit) if state.hits.len() < limit => {
+                state.select(
+                    candidate,
+                    fit,
+                    CoverageDecision::FillsRemainingSlot,
+                    trace.as_deref_mut(),
+                );
+            }
+            _ => state.omit(&candidate, trace.as_deref_mut()),
+        }
+    }
+    Ok(CoverageSelection {
+        hits: state.hits,
+        bytes_used: hydration_budget.bytes() - state.remaining,
+    })
+}
+
+struct SelectionState {
+    hits: Vec<CoverageHit>,
+    remaining: u64,
+    windows: HashSet<WindowKey>,
+    evidence: HashSet<EvidenceKey>,
+}
+
+impl SelectionState {
+    fn new(limit: usize, bytes: u64) -> Self {
+        Self {
+            hits: Vec::with_capacity(limit),
+            remaining: bytes,
+            windows: HashSet::new(),
+            evidence: HashSet::new(),
+        }
+    }
+
+    fn adds_evidence(&self, candidate: &Candidate, window: WindowKey, facts: usize) -> bool {
+        candidate
+            .keys(window, facts)
+            .any(|key| !self.evidence.contains(&key))
+    }
+
+    fn select(
+        &mut self,
+        candidate: Candidate,
+        fit: Fit,
+        decision: CoverageDecision,
+        trace: Option<&mut RecallTraceSink>,
+    ) {
+        let id = candidate.id();
+        let window = candidate.window(&fit);
+        self.windows.insert(window);
+        let mut witnessed = trace.as_ref().map(|_| TraceSection::default());
+        for key in candidate.keys(window, fit.facts) {
+            if self.evidence.insert(key) {
+                if let Some(section) = &mut witnessed {
+                    section.observed += 1;
+                    if section.rows.len() < TRACE_MAX_ROW_WITNESSES {
+                        section.rows.push(key.into());
+                    } else {
+                        section.truncated = true;
+                    }
+                }
+            }
+        }
+        if let Some(trace) = trace {
+            note_coverage(
+                trace,
+                id,
+                decision,
+                witnessed.filter(|section| section.observed > 0),
+            );
+            note_hydration(Some(trace), id, HydrationOutcome::Returned, fit.bytes);
+            if fit.anchor_bytes < candidate.text.len() {
+                note_hydration(Some(trace), id, HydrationOutcome::TrimmedForBudget, 0);
+            }
+            for (kept, member) in fit.neighbours.into_iter().zip(&candidate.neighbours) {
+                if !kept && member.is_some() {
+                    note_hydration(Some(trace), id, HydrationOutcome::TrimmedForBudget, 0);
+                }
+            }
+            for _ in fit.facts..candidate.facts.len() {
+                note_hydration(Some(trace), id, HydrationOutcome::TrimmedForBudget, 0);
+            }
+        }
+        self.remaining -= fit.bytes;
+        self.hits.push(candidate.into_hit(fit));
+    }
+
+    fn omit(&self, candidate: &Candidate, trace: Option<&mut RecallTraceSink>) {
+        let Some(trace) = trace else { return };
+        let id = candidate.id();
+        if let Some(fit) = candidate.fit(self.remaining) {
+            let window = candidate.window(&fit);
+            let decision = if self.adds_evidence(candidate, window, fit.facts) {
+                CoverageDecision::OutsideLimit
+            } else if self.windows.contains(&window) {
+                note_hydration(Some(trace), id, HydrationOutcome::Duplicate, 0);
+                CoverageDecision::RepeatedWindow
+            } else {
+                CoverageDecision::NoNewEvidence
+            };
+            note_coverage(trace, id, decision, None);
+        } else {
+            trimmed_anchor(Some(trace), id);
+        }
+    }
+}
+
+fn hydration_refusal(reason: VoteRefusal) -> HydrationOutcome {
+    match reason {
+        VoteRefusal::NotLive => HydrationOutcome::NotLive,
+        VoteRefusal::MissingEvidence => HydrationOutcome::Missing,
+        _ => HydrationOutcome::NotVisible,
+    }
+}
+
+fn note_hidden_anchor(trace: Option<&mut RecallTraceSink>) {
+    if let Some(trace) = trace {
+        for stage in [RecallTraceStage::Coverage, RecallTraceStage::Hydration] {
+            trace.record(TraceRow::Omitted { stage, observed: 1 });
+        }
+    }
+}
+
+fn trimmed_anchor(trace: Option<&mut RecallTraceSink>, id: MemoryId) {
+    if let Some(trace) = trace {
+        note_coverage(trace, id, CoverageDecision::Unrenderable, None);
+        note_hydration(Some(trace), id, HydrationOutcome::TrimmedForBudget, 0);
+    }
+}
+
+fn note_coverage(
+    trace: &mut RecallTraceSink,
+    id: MemoryId,
+    decision: CoverageDecision,
+    new_evidence: Option<TraceSection<TraceEvidenceId>>,
+) {
+    trace.record(TraceRow::Coverage(RecallTraceCoverageRow {
+        memory_id: id.raw(),
+        window_anchor_id: id.raw(),
+        decision,
+        new_evidence,
+    }));
+}
+
+fn note_hydration(
+    trace: Option<&mut RecallTraceSink>,
+    id: MemoryId,
+    outcome: HydrationOutcome,
+    bytes: u64,
+) {
+    if let Some(trace) = trace {
+        trace.record(TraceRow::Hydration(RecallTraceHydration {
+            window_anchor_id: id.raw(),
+            outcome,
+            tokens_used: bytes,
+            witnesses: None,
+        }));
+    }
+}

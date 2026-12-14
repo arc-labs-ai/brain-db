@@ -631,7 +631,7 @@ fn apply_op(
         at_unix_nanos: at,
     };
     match &edit.op {
-        SpaceEditOp::Supersede { old, new } => supersede(txn, edit, scope, *old, new),
+        SpaceEditOp::Supersede { old, new } => supersede(txn, edit, scope, *old, new, keys),
         SpaceEditOp::Tombstone { id, reason } => {
             let row = row_in_scope(txn, scope, *id)?;
             if let Some(answer) = already_withdrawn(&row, *id)? {
@@ -729,6 +729,7 @@ fn supersede(
     scope: RowScope,
     old_id: StatementId,
     new: &Replacement,
+    keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
     let old = row_in_scope(txn, scope, old_id)?;
     if currency_from_byte(old.currency) == Some(Currency::Contested) {
@@ -776,7 +777,9 @@ fn supersede(
     statement.asserted_by = claim_writer.asserted_by().map(SubjectId::from_bytes);
     statement.valid_from_unix_nanos = fields.valid_from_unix_nanos;
     statement.valid_to_unix_nanos = fields.valid_to_unix_nanos;
+    let citations = txn.authored_citations(scope, &statement, Some(keys))?;
     let new_id = statement_supersede(txn, scope, fields.session_id, old_id, &statement, at)?;
+    txn.attach_authored_citations(scope, new_id, &citations)?;
     let stored = row_in_scope(txn, scope, new_id)?;
     Ok(SpaceEditAnswer::Superseded {
         old: old_id,

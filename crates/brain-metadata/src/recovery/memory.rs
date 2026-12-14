@@ -70,12 +70,15 @@ use {
 use crate::db::MetadataDb;
 use crate::memory_kind_byte::memory_kind_to_u8;
 use crate::space_stats::{record_transition, StatsBudget, StatsImage};
+#[cfg(target_os = "linux")]
+use crate::statement::evidence::SourceEvidence;
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId};
 use crate::tables::fingerprint::{
     dedup_mac, ensure_dedup_mac, fingerprint_key, DedupMac, FingerprintEntry, FINGERPRINTS_TABLE,
 };
 use crate::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
+use crate::tables::lexical_postings;
 use crate::tables::memory::{
     flags, memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
     MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
@@ -1289,6 +1292,11 @@ fn verify_transaction_forgets(
                 "pending repair requires the forgotten memory to leave its timeline".into(),
             ));
         }
+        if lexical_postings::has_memory_postings(read, *memory_id).map_err(lexical_replay_error)? {
+            return Err(MetadataSinkError::Corruption(
+                "pending repair requires the forgotten memory to leave its lexical postings".into(),
+            ));
+        }
         if hard.is_some() {
             let key = memory_id.to_be_bytes();
             if crate::tables::vector_pointer::memory_vector_pointer_get(read, *memory_id)
@@ -1344,9 +1352,13 @@ fn verify_session_listed_forgets(
                 && row.space_id_bytes == <[u8; 16]>::from(identity.space())
                 && row.session_id == session_id.raw()
         });
-        if selected && row.is_some_and(|row| row.is_active()) {
+        if selected
+            && (row.is_some_and(|row| row.is_active())
+                || lexical_postings::has_memory_postings(read, *memory_id)
+                    .map_err(lexical_replay_error)?)
+        {
             return Err(MetadataSinkError::Corruption(
-                "pending repair requires every listed session FORGET memory to be inactive".into(),
+                "pending repair requires every listed session FORGET memory to be inactive and unindexed".into(),
             ));
         }
     }
@@ -2092,13 +2104,27 @@ impl PublishedSpaceRecords {
                         )?;
                         refile_session_memory(&txn, payload.memory_id).map_err(transient)?;
                         if restored {
+                            let scope = restore_scope(payload);
                             revert_space_forget(
                                 &txn,
-                                restore_scope(payload),
+                                scope,
                                 payload.memory_id,
                                 member.created_at_unix_nanos(),
                             )
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                            SourceEvidence::restore(
+                                &txn,
+                                scope,
+                                payload.memory_id,
+                                member.created_at_unix_nanos(),
+                            )
+                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                            crate::space_occurrence::restore_event_source(
+                                &txn,
+                                scope,
+                                payload.memory_id,
+                            )
+                            .map_err(source_cleanup_error)?;
                         }
                     }
                     SpaceTransactionOperationPayload::Requeue(payload) => {
@@ -2216,28 +2242,110 @@ pub fn cascade_space_forget(
     prior: SpaceMemoryState,
     timestamp_ns: u64,
 ) -> Result<(), MetadataSinkError> {
+    if prior == SpaceMemoryState::Absent {
+        return Ok(());
+    }
+    let scope = forget_scope(payload);
+    let hard = payload.mode == ForgetMode::Hard;
+    let source = txn
+        .open_table(MEMORIES_TABLE)
+        .map_err(transient)?
+        .get(payload.memory_id.to_be_bytes())
+        .map_err(transient)?
+        .map(|row| row.value());
+    if !source.is_some_and(|row| {
+        row.memory_id_bytes == payload.memory_id.to_be_bytes()
+            && row.namespace_id == scope.namespace_id
+            && row.space_id_bytes == scope.space_id_bytes
+            && !row.is_active()
+            && (!hard || row.is_hard_forgotten())
+    }) {
+        return Err(MetadataSinkError::Corruption(
+            "FORGET cascade requires its withdrawn source revision".into(),
+        ));
+    }
+    if prior == SpaceMemoryState::Active || hard {
+        SourceEvidence::withdraw(txn, scope, payload.memory_id, hard, timestamp_ns)
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    }
     refile_session_memory(txn, payload.memory_id).map_err(transient)?;
     if prior == SpaceMemoryState::Active {
         crate::space_exchange::forget(txn, payload.memory_id)?;
-        crate::space_occurrence::forget(txn, payload.memory_id).map_err(|error| match error {
-            crate::SpaceDerivationError::Corruption(_) => {
-                MetadataSinkError::Corruption(error.to_string())
-            }
-            other => transient(other),
-        })?;
     }
-    let hard = payload.mode == ForgetMode::Hard;
+    if prior == SpaceMemoryState::Active || hard {
+        crate::space_occurrence::forget(txn, payload.memory_id, hard)
+            .map_err(source_cleanup_error)?;
+    }
+    if hard {
+        erase_source_derivation(txn, scope, payload.memory_id)?;
+    }
     if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
-        apply_space_forget_cascade(
-            txn,
-            forget_scope(payload),
-            payload.memory_id,
-            transition,
-            timestamp_ns,
-        )
-        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        apply_space_forget_cascade(txn, scope, payload.memory_id, transition, timestamp_ns)
+            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn erase_source_derivation(
+    txn: &redb::WriteTransaction,
+    scope: RowScope,
+    source: MemoryId,
+) -> Result<(), MetadataSinkError> {
+    crate::erase_derived_search_documents(txn, scope, source).map_err(source_cleanup_error)?;
+    if let Some(identity) = forget_generation(txn, scope)? {
+        crate::erase_extraction_receipts(txn, identity, scope, source)
+            .map_err(source_cleanup_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn source_cleanup_error(error: crate::SpaceDerivationError) -> MetadataSinkError {
+    match error {
+        crate::SpaceDerivationError::Corruption(_) => {
+            MetadataSinkError::Corruption(error.to_string())
+        }
+        other => transient(other),
+    }
+}
+
+fn lexical_replay_error(error: lexical_postings::LexicalPostingsError) -> MetadataSinkError {
+    match error {
+        lexical_postings::LexicalPostingsError::Storage(_) => transient(error),
+        other => MetadataSinkError::Corruption(other.to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn forget_generation(
+    txn: &redb::WriteTransaction,
+    scope: RowScope,
+) -> Result<Option<brain_storage::SpaceIdentity>, MetadataSinkError> {
+    let owners = txn
+        .open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+        .map_err(transient)?;
+    let Some(owner) = owners.get("generation").map_err(transient)? else {
+        return Ok(None);
+    };
+    let (fields, tail) = owner.value().as_chunks::<16>();
+    let ([namespace, space, generation, _binding], []) = (fields, tail) else {
+        return Err(MetadataSinkError::Corruption(
+            "invalid records owner".into(),
+        ));
+    };
+    if *space != scope.space_id_bytes {
+        return Err(MetadataSinkError::Corruption(
+            "FORGET scope disagrees with records owner".into(),
+        ));
+    }
+    brain_storage::SpaceIdentity::new(
+        brain_storage::NamespaceUuid::from_bytes(*namespace),
+        scope.space(),
+        uuid::Uuid::from_bytes(*generation),
+    )
+    .map(Some)
+    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))
 }
 
 #[cfg(target_os = "linux")]
@@ -2475,6 +2583,18 @@ impl MetadataDb {
         let memory_id = p.memory_id;
         let slot_id = memory_id.slot();
         let slot_version = memory_id.version();
+        {
+            let versions = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
+            if versions
+                .get(slot_id)
+                .map_err(transient)?
+                .is_some_and(|version| version.value() > slot_version)
+            {
+                return Err(MetadataSinkError::Corruption(
+                    "ENCODE source revision predates the recorded slot version".into(),
+                ));
+            }
+        }
 
         // Stamp the dedup back-reference on the memory row when the
         // originating ENCODE opted in. Forget reads it to evict the
@@ -2547,54 +2667,63 @@ impl MetadataDb {
         let payload_keying = MemoryKeying::of_row(scope, &mem)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let sealed_text = decode_payload_in_scope(&p.sealed_text, scope)?;
-        if target.requires_live_keys() {
-            let text = crate::tables::memory_payload::open(
-                payload_keys,
-                &payload_keying,
-                MemoryPayloadClass::Text,
-                &sealed_text,
+        let opened_text = if target.requires_live_keys() {
+            Some(
+                crate::tables::memory_payload::open(
+                    payload_keys,
+                    &payload_keying,
+                    MemoryPayloadClass::Text,
+                    &sealed_text,
+                )
+                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?,
             )
-            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-            let text = match std::str::from_utf8(&text) {
-                Ok(text) if text.len() == p.text_len as usize => text,
-                _ => {
-                    return Err(MetadataSinkError::Corruption(
-                        "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
-                    ));
-                }
-            };
-            if let Some(lexical) = target.lexical() {
-                let speaker = mem
-                    .open_speaker(payload_keys)
-                    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-                lexical
-                    .file(
-                        wtxn,
-                        p.namespace_id.raw(),
-                        p.space_id,
-                        memory_id,
-                        text,
-                        speaker.as_deref(),
-                    )
-                    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-            }
-        }
-        let displaced = {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-            let displaced = t
-                .insert(&memory_id.to_be_bytes(), &mem)
-                .map_err(transient)?;
-            displaced.map(|row| StatsImage::of(&row.value()))
+        } else {
+            None
         };
-        let memory_is_new = displaced.is_none();
+        let text = opened_text
+            .as_ref()
+            .map(|bytes| match std::str::from_utf8(bytes) {
+                Ok(text) if text.len() == p.text_len as usize => Ok(text),
+                _ => Err(MetadataSinkError::Corruption(
+                    "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
+                )),
+            })
+            .transpose()?;
+        if wtxn
+            .open_table(MEMORIES_TABLE)
+            .map_err(transient)?
+            .insert(&memory_id.to_be_bytes(), &mem)
+            .map_err(transient)?
+            .is_some()
+        {
+            return Err(MetadataSinkError::Corruption(
+                "new ENCODE found an existing source revision".into(),
+            ));
+        }
         let _work = record_transition(
             wtxn,
             &StatsBudget::PER_SPACE,
-            displaced,
+            None,
             Some(StatsImage::of(&mem)),
         )?;
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
+        if let (Some(lexical), Some(text)) = (target.lexical(), text) {
+            let speaker = mem
+                .open_speaker(payload_keys)
+                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+            lexical_postings::remove_memory(wtxn, memory_id).map_err(lexical_replay_error)?;
+            lexical
+                .file(
+                    wtxn,
+                    scope.namespace_id,
+                    scope.space(),
+                    memory_id,
+                    text,
+                    speaker.as_deref(),
+                )
+                .map_err(lexical_replay_error)?;
+        }
         // idempotency — populated from the WAL payload so a retry
         // after restart with the same request_id returns the original
         // response bytes; mismatching params surface as Conflict.
@@ -2681,11 +2810,7 @@ impl MetadataDb {
             self.append_encode_frame(wtxn, lsn, p, &payload_keying, target)?;
         }
 
-        // Recovery cannot run the tantivy analyzer owned by brain-index, so
-        // keyword_fields intentionally remains empty; inspect still exposes
-        // the recovered record and the text remains available in TEXTS_TABLE.
-        // Recovery knows the WAL position, unlike the live apply path, so the
-        // artifact records the real LSN for the same provenance as the row.
+        // The recovered artifact records the same write position as the source row.
         {
             let artifact = EncodeStageArtifact {
                 record: Some(encode_stage_record(p, lsn)),
@@ -2773,7 +2898,7 @@ impl MetadataDb {
             "",
             p.session_id.raw(),
             p.created_at_unix_nanos,
-            memory_is_new,
+            true,
         ) {
             Ok(()) => {}
             Err(e)
@@ -2795,7 +2920,7 @@ impl MetadataDb {
             }
         }
         #[cfg(target_os = "linux")]
-        if memory_is_new && matches!(target, EncodeTarget::Published(..)) {
+        if matches!(target, EncodeTarget::Published(..)) {
             crate::space_exchange::append(wtxn, memory_id)?;
         }
         // Publish the frame only after all row and registry changes can stage.
@@ -2962,6 +3087,7 @@ impl MetadataDb {
             session_id: u64,
             memory_id_bytes: [u8; 16],
             fingerprint: Option<FingerprintChange>,
+            encoded_at_lsn: u64,
         }
         let coords: Option<RowCoords> = {
             let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -2985,6 +3111,11 @@ impl MetadataDb {
                 );
                 None
             } else if let Some(mut mem) = existing {
+                if mem.memory_id_bytes != key {
+                    return Err(MetadataSinkError::Corruption(
+                        "FORGET source does not match its stored row version".into(),
+                    ));
+                }
                 let captured = RowCoords {
                     namespace_id: mem.namespace_id,
                     space_id_bytes: mem.space_id_bytes,
@@ -2992,6 +3123,7 @@ impl MetadataDb {
                     session_id: mem.session_id,
                     memory_id_bytes: mem.memory_id_bytes,
                     fingerprint: FingerprintChange::forget(&mem),
+                    encoded_at_lsn: mem.encoded_at_lsn,
                 };
                 let was_active = mem.flags & flags::ACTIVE != 0;
                 prior = if was_active {
@@ -3069,11 +3201,17 @@ impl MetadataDb {
                 change.apply(wtxn)?;
             }
 
-            // A forgotten memory leaves the lexical postings in both modes;
-            // the forward table names its entries, so no key or tokenizer
-            // is needed and a keyless transaction removes them too.
-            crate::tables::lexical_postings::remove_memory(wtxn, p.memory_id)
-                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+            match (p.mode, prior) {
+                (ForgetMode::Hard, _) => {
+                    lexical_postings::remove_memory(wtxn, p.memory_id)
+                        .map_err(lexical_replay_error)?;
+                }
+                (ForgetMode::Soft, SpaceMemoryState::Active) => {
+                    lexical_postings::soft_forget_memory(wtxn, p.memory_id, c.encoded_at_lsn)
+                        .map_err(lexical_replay_error)?;
+                }
+                (ForgetMode::Soft, _) => {}
+            }
 
             // Hard FORGET removes text, artifacts, and the vector pointer.
             // Sealed frame bytes remain until compaction. Soft FORGET retains
@@ -3220,6 +3358,7 @@ impl MetadataDb {
                 memory_id_bytes: [u8; 16],
                 subject: Option<crate::tables::entity_mention::SubjectId>,
                 content_hash: Option<[u8; 32]>,
+                encoded_at_lsn: u64,
             }
             let coords: Option<RowCoords> = {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -3245,6 +3384,11 @@ impl MetadataDb {
                         None
                     }
                     Some(mut mem) if mem.flags & flags::HARD_FORGOTTEN == 0 => {
+                        if mem.memory_id_bytes != key {
+                            return Err(MetadataSinkError::Corruption(
+                                "RESTORE source does not match its stored row version".into(),
+                            ));
+                        }
                         let captured = RowCoords {
                             namespace_id: mem.namespace_id,
                             space_id_bytes: mem.space_id_bytes,
@@ -3253,6 +3397,7 @@ impl MetadataDb {
                             memory_id_bytes: mem.memory_id_bytes,
                             subject: mem.subject(),
                             content_hash: mem.content_hash,
+                            encoded_at_lsn: mem.encoded_at_lsn,
                         };
                         let was_active = mem.flags & flags::ACTIVE != 0;
                         restored = !was_active;
@@ -3304,6 +3449,10 @@ impl MetadataDb {
             };
 
             if let Some(c) = coords {
+                if restored {
+                    lexical_postings::restore_memory(wtxn, p.memory_id, c.encoded_at_lsn)
+                        .map_err(lexical_replay_error)?;
+                }
                 // Re-insert the timeline-index entry so the restored memory
                 // is once again a temporal predecessor for future encodes.
                 {

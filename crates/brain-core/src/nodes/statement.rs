@@ -37,6 +37,10 @@ use crate::ids::{EntityId, EvidenceOverflowId, ExtractorId, PredicateId, Stateme
 use crate::nodes::kinds::StatementKind;
 use crate::MemoryId;
 
+mod derived_fact;
+
+pub use derived_fact::{CanonicalFact, EvidenceSpan, FactObjectKey, FactValidationError};
+
 // ---------------------------------------------------------------------------
 // Constants.
 // ---------------------------------------------------------------------------

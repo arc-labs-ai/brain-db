@@ -275,6 +275,7 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u128> 
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(request)).await;
     assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{body:?}");
@@ -289,6 +290,7 @@ async fn inspect_found(client: &mut TcpStream, stream_id: u32, memory_id: u128) 
         client,
         stream_id,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            trace: false,
             memory_id,
             act_as: None,
         }),
@@ -310,8 +312,7 @@ fn keyword_hits(
     );
     let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
         .expect("reconcile shard catalog post-stop");
-    let dirs =
-        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let dirs = support_harness::offline_lexical_dirs(stores, shard_dir.parent().unwrap());
     TantivyLexicalRetriever::new(brain_ops::index::text_indexer::lexical_indexes(dirs))
         .retrieve(
             namespace,

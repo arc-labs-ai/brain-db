@@ -42,6 +42,7 @@ pub enum RetireStep {
     Resolve,
     /// D: record the destruction of the generation's root key.
     DestroyRoot,
+    LexicalClose,
     /// A: remove the generation's pending repair intent.
     RepairIntent,
     /// B: remove the generation's placement row and its space's work hints.
@@ -66,6 +67,7 @@ impl RetireStep {
         match self {
             RetireStep::Resolve => "resolve",
             RetireStep::DestroyRoot => "destroy_root",
+            RetireStep::LexicalClose => "lexical_close",
             RetireStep::RepairIntent => "repair_intent",
             RetireStep::Placement => "placement",
             RetireStep::Files => "files",
@@ -104,6 +106,8 @@ pub enum RetireCause {
     Repair(#[from] SpaceRepairJournalError),
     #[error(transparent)]
     Placement(#[from] SpaceRetirementError),
+    #[error("lexical close: {0}")]
+    LexicalClose(brain_ops::index::text_indexer::IndexerClosed),
     #[error("generation files: {0}")]
     Files(#[from] std::io::Error),
 }
@@ -129,6 +133,10 @@ impl RetireError {
     #[must_use]
     pub fn journal(error: SpaceRepairJournalError) -> Self {
         Self::at(RetireStep::Resolve)(RetireCause::Repair(error))
+    }
+
+    pub fn lexical_close(error: brain_ops::index::text_indexer::IndexerClosed) -> Self {
+        Self::at(RetireStep::LexicalClose)(RetireCause::LexicalClose(error))
     }
 
     #[cfg(test)]
@@ -368,7 +376,7 @@ impl<'a> GenerationRetirement<'a> {
         report: &mut RetireReport,
     ) -> Result<(), RetireCause> {
         match step {
-            RetireStep::Resolve => {}
+            RetireStep::Resolve | RetireStep::LexicalClose => {}
             RetireStep::DestroyRoot => {
                 let signer = self
                     .custody

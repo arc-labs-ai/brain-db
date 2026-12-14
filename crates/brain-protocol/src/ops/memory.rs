@@ -7,6 +7,12 @@ use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
 };
 
+mod event_operator;
+mod multihop_trace;
+
+pub use event_operator::*;
+pub use multihop_trace::*;
+
 /// Per-request effective-identity selector carried on data-plane op
 /// requests. When present, the op runs as this `(namespace, space)` on
 /// behalf of the authenticated connection principal, for the end user named
@@ -133,8 +139,7 @@ pub struct EncodeRequest {
     pub allow_duplicates: bool,
 }
 
-/// `skip_serializing_if` predicate — omit `false` from the CBOR map so the
-/// default (dedup-on) encode stays byte-minimal.
+/// False opt-in flags are absent from the CBOR map.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(b: &bool) -> bool {
     !*b
@@ -340,6 +345,10 @@ pub struct RecallRequest {
     /// is complete and paged, never cut by a candidate bound, and
     /// [`Self::max_results`] bounds the page.
     pub claims_cursor: Vec<u8>,
+    /// Explicit event query over the exact space. Cannot be combined with
+    /// `want` or `resolved_cell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_operator: Option<EventOperatorWire>,
 }
 
 /// RECALL scope selector. Exact-space resident RECALL accepts `Space` and
@@ -660,6 +669,9 @@ pub struct MemoryInspectRequest {
     /// Effective identity for the read, on behalf of the connection principal.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
+    /// Include scoped diagnostic projections for this memory.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trace: bool,
 }
 
 /// `MEMORY_INSPECT_RESP` — the durable per-memory artifact bundle: what each
@@ -705,6 +717,9 @@ pub struct MemoryInspectResponse {
     /// this verb is a single-shot diagnostic and answers with a bounded view
     /// plus the count it did not show.
     pub edges_truncated: bool,
+    /// Diagnostic sections requested by `MemoryInspectRequest::trace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<MemoryInspectDiagnostics>,
 }
 
 /// One memory↔memory edge as returned by `MEMORY_INSPECT`.
@@ -1169,6 +1184,9 @@ pub struct EncodeStageArtifact {
     /// `merge_graph_from_committed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<EncodeStageGraph>,
+    /// Extraction attempt and candidate outcomes for an opted-in projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ExtractionReceiptView>,
 }
 
 /// The redb metadata row a `persist` stage wrote — the durable record fields.
@@ -1566,7 +1584,8 @@ pub struct ClaimView {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecallResponseFrame {
-    /// The shape of this answer.
+    /// Passage or cell answer shape. An explicit event answer uses
+    /// `event_result` as its shape.
     pub shape: AnswerShapeWire,
     /// Whether the shape was asked for, and whether the truth state
     /// displaced what was asked for.
@@ -1630,9 +1649,39 @@ pub struct RecallResponseFrame {
     /// wire — the encoding is the trace's own.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub trace: Option<Box<RecallTrace>>,
+    /// The answer to an explicit event query. Present only on its sole final
+    /// frame, with no passage memories, resolved cell or claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_result: Option<EventResultWire>,
 }
 
 impl RecallResponseFrame {
+    /// Construct the sole final frame for an explicit event query.
+    #[must_use]
+    pub fn for_event(event_result: EventResultWire, trace: Option<Box<RecallTrace>>) -> Self {
+        let evidence_complete = match &event_result {
+            EventResultWire::CompletePage { .. } => true,
+            EventResultWire::CompleteCount { more_witnesses, .. } => !*more_witnesses,
+            EventResultWire::Incomplete { .. } => false,
+        };
+        Self {
+            shape: AnswerShapeWire::default(),
+            shape_disposition: ShapeDispositionWire::default(),
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            evidence_complete,
+            memories: Vec::new(),
+            is_final: true,
+            cumulative_count: 0,
+            estimated_remaining: None,
+            trace,
+            event_result: Some(event_result),
+        }
+    }
+
     /// Whether this answer is the explicit "nothing" a cell-index read
     /// produces, as opposed to a `PASSAGES` answer that happens to carry no
     /// memories. The two are different answers: only the first says the
@@ -1743,6 +1792,8 @@ pub struct RecallTraceDiagnostics {
     pub graph_peer_ids: Vec<WireMemoryId>,
     /// Seed walks with unread entries plus peers excluded by the fusion ceiling.
     pub graph_truncations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multihop: Option<MultihopRecallTrace>,
 }
 
 /// Memory candidates emitted by one scorer before fusion.

@@ -1,14 +1,25 @@
+use brain_core::nodes::EventId;
 use brain_metadata::{
-    has_occurrence_index, occurrence_distinct, occurrence_holder_dimensions,
-    occurrence_named_entity, occurrence_peers, occurrence_postings, occurrence_seeds,
-    occurrence_validity, OccurrencePeer, OccurrenceRole, SpaceDerivationError,
+    event_postings, EventLookup, EventPosting, EventPostingStart, EventProjection,
+};
+use brain_protocol::ops::memory::{
+    RecallTraceLane, RecallTraceLaneBudget, RecallTraceOccurrence as OccurrenceRecallTrace,
+    RecallTraceOccurrenceCap as OccurrenceRecallCap, RecallTraceStop, RecallTraceWork,
 };
 
+use crate::executor::{RecallTraceSink, TraceRow};
+use crate::plan::recall::RecallSlots;
+use crate::recall_limits::GRAPH_DEPTH;
+
+use super::gate::{
+    match_evidence_path, record_vote, EvidenceView, LiveEvidencePath, MatchedOperands,
+    VoteAdmission, VoteRefusal,
+};
+use super::statements::{record_relevance_mode, CueTerms, PassageVote};
 use super::*;
 
 const RECORD_SEEDS: usize = 4;
 const JOIN_SEEDS: usize = 4;
-const ANCHORS: usize = 2;
 const PEERS: usize = 8;
 const VISITS: usize = 64;
 const OCCURRENCE_CANDIDATES: usize = 256;
@@ -16,159 +27,338 @@ const HYDRATION_BYTES: usize = 16 * 1024;
 const DEADLINE_RESERVE: Duration = Duration::from_millis(1);
 const EXCHANGE_MEMBER_BYTES: usize = 96;
 
-use brain_protocol::ops::memory::{
-    RecallTraceOccurrence as OccurrenceRecallTrace, RecallTraceOccurrenceCap as OccurrenceRecallCap,
-};
+const LANE: RecallTraceLane = RecallTraceLane::OccurrenceWalk;
 
-type Dimension = (EntityId, OccurrenceRole, String);
-
-fn storage<T>(result: Result<T, SpaceDerivationError>) -> RecallResult<T> {
-    result.map_err(|error| ResidentSpaceRecordsError::from(error).into())
+fn storage(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
+    ResidentSpaceRecordsError::SearchIndex(error.to_string())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OccurrenceStop {
+    GraphDisabled,
+    FilteredOut,
+    Limit(OccurrenceRecallCap),
+}
+
+struct OccurrenceVote {
+    passage: PassageVote,
+    score: f64,
+}
+
+#[derive(Default)]
 pub struct OccurrenceWalk {
-    scores: HashMap<MemoryId, f64>,
+    votes: HashMap<MemoryId, OccurrenceVote>,
     trace: OccurrenceRecallTrace,
-    bytes: usize,
+    first_stop: Option<OccurrenceStop>,
+    entry_limit: usize,
 }
 
 impl OccurrenceWalk {
+    pub fn visited(&self) -> usize {
+        self.trace.visited
+    }
+
+    pub fn first_stop(&self) -> Option<OccurrenceStop> {
+        self.first_stop
+    }
+
+    fn stop(&mut self, cap: OccurrenceRecallCap) {
+        self.trace.cap.get_or_insert(cap);
+        self.first_stop.get_or_insert(OccurrenceStop::Limit(cap));
+    }
+
     pub fn merge(
         mut self,
         ranks: &mut Vec<FusedItem>,
         candidate_limit: usize,
+        mut trace: Option<&mut RecallTraceSink>,
     ) -> OccurrenceRecallTrace {
-        if self.trace.cap.is_none() && !self.scores.is_empty() {
-            let overlap = ranks
-                .iter()
-                .filter(|item| {
-                    matches!(item.id, RankedItemId::Memory(id) if self.scores.contains_key(&id))
-                })
-                .count();
-            let new_candidates = self.scores.len() - overlap;
-            let capacity = candidate_limit
-                .saturating_sub(ranks.len())
-                .min(OCCURRENCE_CANDIDATES);
-            if new_candidates > capacity {
-                self.trace.cap = Some(OccurrenceRecallCap::Candidates);
-                return self.trace;
-            }
-            self.trace.admissions = new_candidates;
+        if !self.votes.is_empty() {
             for item in ranks.iter_mut() {
                 if let RankedItemId::Memory(id) = item.id {
-                    if let Some(score) = self.scores.remove(&id) {
-                        item.fused_score += score;
+                    if let Some(vote) = self.votes.remove(&id) {
+                        item.fused_score += vote.score;
+                        vote.passage.record(trace.as_deref_mut(), LANE);
                     }
                 }
             }
-            for (id, score) in self.scores {
+            let capacity = candidate_limit
+                .saturating_sub(ranks.len())
+                .min(OCCURRENCE_CANDIDATES);
+            let mut new: Vec<_> = std::mem::take(&mut self.votes).into_iter().collect();
+            new.sort_unstable_by(|(left_id, left), (right_id, right)| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| left_id.cmp(right_id))
+            });
+            if new.len() > capacity {
+                self.stop(OccurrenceRecallCap::Candidates);
+            }
+            for (index, (id, vote)) in new.into_iter().enumerate() {
+                if index >= capacity {
+                    record_vote(trace.as_deref_mut(), LANE, Err(VoteRefusal::WorkLimit));
+                    continue;
+                }
+                self.trace.admissions += 1;
                 ranks.push(FusedItem {
-                    id: ranked(id, score as f32).id,
-                    fused_score: score,
-                    contributing: Vec::new(),
+                    id: RankedItemId::Memory(id),
+                    fused_score: vote.score,
+                    contributing: vec![RetrieverContribution {
+                        retriever: Retriever::Graph,
+                        rank: index as u32 + 1,
+                        raw_score: vote.score as f32,
+                    }],
                     rerank_score: None,
                 });
+                vote.passage.record(trace.as_deref_mut(), LANE);
             }
             sort_by_fused_score(ranks);
+        }
+        if let Some(trace) = trace.filter(|_| {
+            !matches!(
+                self.first_stop(),
+                Some(OccurrenceStop::GraphDisabled | OccurrenceStop::FilteredOut)
+            )
+        }) {
+            let first_stop = match self.first_stop() {
+                Some(OccurrenceStop::Limit(OccurrenceRecallCap::Deadline)) => {
+                    Some(RecallTraceStop::Deadline)
+                }
+                Some(OccurrenceStop::Limit(OccurrenceRecallCap::Candidates)) => {
+                    Some(RecallTraceStop::CandidateLimit)
+                }
+                Some(OccurrenceStop::Limit(_)) => Some(RecallTraceStop::WorkLimit),
+                _ => None,
+            };
+            trace.record(TraceRow::Lane(RecallTraceLaneBudget {
+                lexical_fallback: None,
+                lane: LANE,
+                statement_bucket: None,
+                backend: None,
+                work: RecallTraceWork::EdgeVisits,
+                ceiling: self.entry_limit as u64,
+                consumed: self.visited() as u64,
+                first_stop,
+            }));
         }
         self.trace
     }
 }
 
-struct Walker<'a, F> {
-    resident: &'a ResidentSpaceUse,
-    read: RecallRead<'a>,
-    inputs: &'a ExactRecallInputs<'a>,
-    accepts: &'a F,
-    deadline: Instant,
-    through: u64,
-    walk: OccurrenceWalk,
+#[derive(Clone, Copy)]
+enum WalkSeed {
+    Entity { operand: usize, entity: EntityId },
+    Memory { source: MemoryId, event: EventId },
 }
 
-impl<F: Fn(&MemoryMetadata) -> bool> Walker<'_, F> {
-    fn stop(&mut self, cap: OccurrenceRecallCap) {
-        if self.walk.trace.cap.is_none() {
-            self.walk.trace.cap = Some(cap);
+impl WalkSeed {
+    fn lookup(self) -> EventLookup {
+        match self {
+            Self::Entity { entity, .. } => EventLookup::Participant(entity, None),
+            Self::Memory { event, .. } => EventLookup::Event(event),
         }
     }
 
+    fn check(self, posting: &EventPosting) -> Result<(), VoteRefusal> {
+        match self {
+            Self::Entity { entity, .. }
+                if !posting.participants().iter().any(|&(id, _)| id == entity) =>
+            {
+                Err(VoteRefusal::SubjectMismatch)
+            }
+            Self::Memory { event, .. } if event != posting.event_id() => {
+                Err(VoteRefusal::MissingEvidence)
+            }
+            Self::Memory { source, .. } if source == posting.witness().memory() => {
+                Err(VoteRefusal::Duplicate)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn admits(self, operands: MatchedOperands) -> bool {
+        match self {
+            Self::Entity { operand, .. } => operands.contains(operand),
+            Self::Memory { .. } => true,
+        }
+    }
+}
+
+enum WalkMode {
+    Structured,
+    RelevanceOnly(CueTerms),
+}
+
+enum PostingAdmission {
+    Structured {
+        path: LiveEvidencePath,
+        operands: MatchedOperands,
+    },
+    RelevanceOnly(MemoryId),
+}
+
+impl PostingAdmission {
+    fn into_vote(self, seed: WalkSeed) -> Result<PassageVote, VoteRefusal> {
+        match self {
+            Self::Structured { path, operands } if seed.admits(operands) => {
+                Ok(PassageVote::Structured(path))
+            }
+            Self::Structured { .. } => Err(VoteRefusal::SubjectMismatch),
+            Self::RelevanceOnly(source) => Ok(PassageVote::RelevanceOnly(source)),
+        }
+    }
+}
+
+struct Walker<'a, 'snapshot, 'trace> {
+    view: EvidenceView<'a, 'snapshot>,
+    read: RecallRead<'snapshot>,
+    rows: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
+    inputs: &'a ExactRecallInputs<'a>,
+    slots: &'a RecallSlots,
+    mode: WalkMode,
+    deadline: Instant,
+    at: u64,
+    fanout: usize,
+    candidate_limit: usize,
+    walk: OccurrenceWalk,
+    bytes: usize,
+    diagnostics: Option<&'trace mut RecallTraceSink>,
+}
+
+impl Walker<'_, '_, '_> {
     fn ready(&mut self) -> RecallResult<bool> {
         self.read.context.check()?;
-        if self.deadline.saturating_duration_since(Instant::now()) <= DEADLINE_RESERVE {
-            self.stop(OccurrenceRecallCap::Deadline);
-        }
-        Ok(self.walk.trace.cap.is_none())
-    }
-
-    fn remaining(&self) -> usize {
-        VISITS - self.walk.trace.visited
-    }
-
-    fn page(&mut self, visited: usize, complete: bool) -> bool {
-        self.walk.trace.visited += visited;
-        if !complete {
-            self.stop(if self.remaining() == 0 {
-                OccurrenceRecallCap::Visited
-            } else {
-                OccurrenceRecallCap::Peers
-            });
-        }
-        complete
-    }
-
-    fn visible(&self, id: MemoryId) -> RecallResult<Option<MemoryMetadata>> {
-        if self
-            .inputs
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.is_tombstoned(id))
+        if self.walk.first_stop.is_none()
+            && self.deadline.saturating_duration_since(Instant::now()) <= DEADLINE_RESERVE
         {
-            return Ok(None);
+            self.walk.stop(OccurrenceRecallCap::Deadline);
+            record_vote(
+                self.diagnostics.as_deref_mut(),
+                LANE,
+                Err(VoteRefusal::Deadline),
+            );
         }
-        Ok(self
-            .resident
-            .read_memory_from(self.read.table, id)?
-            .filter(|row| !row.is_tombstoned() && (self.accepts)(row)))
+        Ok(self.walk.first_stop.is_none())
     }
 
-    fn admit(
+    fn charge(&mut self, amount: usize) -> bool {
+        if amount > self.walk.entry_limit - self.walk.trace.visited {
+            self.walk.stop(OccurrenceRecallCap::Visited);
+            return false;
+        }
+        self.walk.trace.visited += amount;
+        true
+    }
+
+    fn check_posting<K, F>(
         &mut self,
-        peer: OccurrencePeer,
-        seed: Option<MemoryId>,
-        score: f64,
-        state: bool,
+        posting: &EventPosting,
+        keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
-        admitted: &mut HashSet<MemoryId>,
-    ) -> RecallResult<()> {
-        if !self.ready()? || seed == Some(peer.source) {
-            return Ok(());
+    ) -> RecallResult<Result<(PostingAdmission, MemoryMetadata), VoteRefusal>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        if !self.charge(1) {
+            return Ok(Err(VoteRefusal::WorkLimit));
         }
-        let Some(row) = self.visible(peer.source)? else {
-            return Ok(());
+        let source = match self.view.source(posting.witness().memory())? {
+            Ok(source) => source,
+            Err(reason) => return Ok(Err(reason)),
         };
-        if weigher.weigh(&row, false)?.is_none() {
-            return Ok(());
+        if source.created_at_unix_nanos > self.at || weigher.weigh(&source, false)?.is_none() {
+            return Ok(Err(VoteRefusal::OutsideTime));
         }
-        let txn = self.read.snapshot.txn;
-        let Some(validity) = storage(occurrence_validity(txn, peer.source, peer.local_id))? else {
-            return Ok(());
+        if !self.charge(1) {
+            return Ok(Err(VoteRefusal::WorkLimit));
+        }
+        let Some(statement) = self
+            .rows
+            .get(posting.fact_id().to_bytes())
+            .map_err(storage)?
+            .map(|row| row.value())
+        else {
+            return Ok(Err(VoteRefusal::MissingEvidence));
         };
-        if validity.from_unix_nanos > self.through
-            || (state
-                && validity
-                    .until_unix_nanos
-                    .is_some_and(|until| until <= self.through))
-        {
-            return Ok(());
+        if !self.charge(1) {
+            return Ok(Err(VoteRefusal::WorkLimit));
         }
-        if !admitted.contains(&peer.source) && admitted.len() == PEERS {
-            self.stop(OccurrenceRecallCap::Peers);
-            return Ok(());
+        let text = match self.view.text(&source, keys)? {
+            Ok(text) => text,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let event_from = self
+            .slots
+            .time()
+            .resolved()
+            .and_then(|time| time.event_from_unix_nanos);
+        let mut citation_visits = 0;
+        let remaining = self.walk.entry_limit - self.walk.trace.visited;
+        let path = self.view.event_path(
+            posting,
+            &statement,
+            &source,
+            &text,
+            None,
+            self.at,
+            event_from,
+            || {
+                if citation_visits == remaining {
+                    return false;
+                }
+                citation_visits += 1;
+                true
+            },
+        )?;
+        self.charge(citation_visits);
+        match path {
+            Ok(path) => match &self.mode {
+                WalkMode::Structured => match match_evidence_path(self.slots, &path) {
+                    VoteAdmission::Admitted(operands) => Ok(Ok((
+                        PostingAdmission::Structured { path, operands },
+                        source,
+                    ))),
+                    VoteAdmission::Refused(reason) => Ok(Err(reason)),
+                },
+                WalkMode::RelevanceOnly(terms) => {
+                    let witness = path.witness();
+                    if terms.matches(&text[witness.start() as usize..witness.end() as usize]) {
+                        Ok(Ok((
+                            PostingAdmission::RelevanceOnly(witness.memory_id()),
+                            source,
+                        )))
+                    } else {
+                        Ok(Err(VoteRefusal::MissingEvidence))
+                    }
+                }
+            },
+            Err(reason) => {
+                if reason == VoteRefusal::WorkLimit {
+                    self.walk.stop(OccurrenceRecallCap::Visited);
+                }
+                Ok(Err(reason))
+            }
         }
-        admitted.insert(peer.source);
-        if let Some(prior) = self.walk.scores.get_mut(&peer.source) {
-            *prior = prior.max(score);
-            return Ok(());
+    }
+
+    fn stage(
+        &mut self,
+        passage: PassageVote,
+        row: &MemoryMetadata,
+        score: f64,
+    ) -> RecallResult<bool> {
+        let id = row.memory_id();
+        if let Some(prior) = self.walk.votes.get_mut(&id) {
+            if score > prior.score {
+                *prior = OccurrenceVote { passage, score };
+            }
+            return Ok(true);
+        }
+        if self.walk.votes.len() == self.candidate_limit {
+            self.walk.stop(OccurrenceRecallCap::Candidates);
+            return Ok(false);
         }
         let mut bytes = row.text_size as usize + EXCHANGE_MEMBER_BYTES;
         let mut exchange_text = if self.inputs.include_text {
@@ -177,7 +367,10 @@ impl<F: Fn(&MemoryMetadata) -> bool> Walker<'_, F> {
             0
         };
         for id in row.exchange_neighbours().into_iter().flatten() {
-            if let Some(neighbour) = self.visible(id)? {
+            if !self.charge(1) {
+                return Ok(false);
+            }
+            if let Ok(neighbour) = self.view.source(id)? {
                 if neighbour.subject() == row.subject() && neighbour.session_id == row.session_id {
                     bytes += EXCHANGE_MEMBER_BYTES;
                     if self.inputs.include_text {
@@ -188,298 +381,278 @@ impl<F: Fn(&MemoryMetadata) -> bool> Walker<'_, F> {
             }
         }
         bytes += exchange_text.min(MAX_EXCHANGE_TEXT_BYTES);
-        if self.walk.bytes + bytes > HYDRATION_BYTES {
-            self.stop(OccurrenceRecallCap::Hydration);
-            return Ok(());
+        if self.bytes + bytes > HYDRATION_BYTES {
+            self.walk.stop(OccurrenceRecallCap::Hydration);
+            return Ok(false);
         }
-        self.walk.bytes += bytes;
-        self.walk.scores.insert(peer.source, score);
-        Ok(())
+        self.bytes += bytes;
+        self.walk
+            .votes
+            .insert(id, OccurrenceVote { passage, score });
+        Ok(true)
     }
 
-    fn follow_dimension(
+    fn scan(
         &mut self,
-        dimension: &Dimension,
-        seed: Option<MemoryId>,
-        score: f64,
-        weigher: &RecallWeigher,
+        lookup: EventLookup,
+        mut visit: impl FnMut(&mut Self, EventPosting) -> RecallResult<bool>,
     ) -> RecallResult<()> {
-        if !self.ready()? {
-            return Ok(());
-        }
-        let txn = self.read.snapshot.txn;
-        let (entity, role, predicate) = dimension;
-        let mut admitted = HashSet::new();
-        // Membership and historical postings can cite the same source.
-        let mut inspected = HashSet::new();
-        for distinct in [true, false] {
-            let budget = self.remaining();
-            if budget == 0 {
-                self.stop(OccurrenceRecallCap::Visited);
+        let mut resume = None;
+        while self.ready()? {
+            if self.walk.entry_limit - self.walk.trace.visited < 2 {
+                self.walk.stop(OccurrenceRecallCap::Visited);
                 break;
             }
-            let page = if distinct {
-                storage(occurrence_distinct(
-                    txn, *entity, *role, predicate, None, budget,
-                ))?
-            } else {
-                storage(occurrence_postings(
-                    txn,
-                    *entity,
-                    *role,
-                    predicate,
-                    self.through,
-                    budget,
-                ))?
+            let page = event_postings(
+                self.read.snapshot.txn,
+                &lookup,
+                EventProjection::Event,
+                None,
+                resume
+                    .as_ref()
+                    .map_or(EventPostingStart::First, EventPostingStart::Resume),
+                2,
+            )
+            .map_err(storage)?;
+            self.charge(page.visited);
+            for posting in page.postings {
+                if !visit(self, posting)? {
+                    return Ok(());
+                }
+            }
+            if page.complete {
+                break;
+            }
+            let Some(next) = page.resume else {
+                self.walk.stop(OccurrenceRecallCap::Visited);
+                break;
             };
-            if !self.page(page.visited, page.complete) {
-                break;
-            }
-            for entry in page.postings {
-                if !self.ready()? {
-                    break;
-                }
-                if entry.valid_from_unix_nanos <= self.through
-                    && inspected.insert((entry.source, entry.local_id))
-                {
-                    self.admit(
-                        OccurrencePeer {
-                            source: entry.source,
-                            local_id: entry.local_id,
-                        },
-                        seed,
-                        score,
-                        entry.object.is_some(),
-                        weigher,
-                        &mut admitted,
-                    )?;
-                }
-            }
-            if self.walk.trace.cap.is_some() {
-                break;
-            }
+            resume = Some(next);
         }
         Ok(())
     }
 
-    fn follow_mentions(
+    fn follow<K, F>(
         &mut self,
-        canonical: OccurrencePeer,
-        seed: MemoryId,
+        seed: WalkSeed,
         score: f64,
+        keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
-    ) -> RecallResult<()> {
-        if !self.ready()? {
-            return Ok(());
-        }
-        let mut admitted = HashSet::new();
-        if canonical.source != seed {
-            if self.remaining() == 0 {
-                self.stop(OccurrenceRecallCap::Visited);
-                return Ok(());
+    ) -> RecallResult<()>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let mut entries = 0;
+        let mut seen = HashSet::new();
+        self.scan(seed.lookup(), |walk, posting| {
+            if entries == walk.fanout {
+                walk.walk.stop(OccurrenceRecallCap::Peers);
+                return Ok(false);
             }
-            self.walk.trace.visited += 1;
-            self.admit(canonical, Some(seed), score, false, weigher, &mut admitted)?;
-            if !self.ready()? {
-                return Ok(());
+            entries += 1;
+            let key = (posting.event_id(), posting.fact_id(), posting.witness());
+            let outcome = match seed.check(&posting) {
+                Err(reason) => Err(reason),
+                Ok(()) if !seen.insert(key) => Err(VoteRefusal::Duplicate),
+                Ok(()) => walk.check_posting(&posting, keys, weigher)?,
+            };
+            match outcome
+                .and_then(|(admission, row)| admission.into_vote(seed).map(|vote| (vote, row)))
+            {
+                Ok((passage, row)) => {
+                    if !walk.stage(passage, &row, score)? {
+                        record_vote(
+                            walk.diagnostics.as_deref_mut(),
+                            LANE,
+                            Err(VoteRefusal::WorkLimit),
+                        );
+                    }
+                }
+                Err(reason) => record_vote(walk.diagnostics.as_deref_mut(), LANE, Err(reason)),
             }
-        }
-        let page = storage(occurrence_peers(
-            self.read.snapshot.txn,
-            canonical.source,
-            canonical.local_id,
-            self.remaining(),
-        ))?;
-        if !self.page(page.visited, page.complete) {
-            return Ok(());
-        }
-        for peer in page.peers {
-            if !self.ready()? {
-                break;
-            }
-            self.admit(peer, Some(seed), score, false, weigher, &mut admitted)?;
-        }
-        Ok(())
+            Ok(walk.walk.first_stop.is_none())
+        })
     }
 
-    fn run(
+    fn seed_events<K, F>(
         &mut self,
-        seeds: &[FusedItem],
-        scope: RowScope,
+        memory: MemoryId,
+        keys: &mut RecallKeys<'_, K, F>,
         weigher: &RecallWeigher,
-    ) -> RecallResult<()> {
-        let txn = self.read.snapshot.txn;
-        if !storage(has_occurrence_index(txn))? {
-            return Ok(());
-        }
-        let mut sources = Vec::new();
-        let mut records_read = 0;
-        for item in seeds.iter().take(JOIN_SEEDS) {
-            if !self.ready()? {
-                return Ok(());
+    ) -> RecallResult<Vec<EventId>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let mut events = Vec::new();
+        self.scan(EventLookup::Source(memory), |walk, posting| {
+            if walk.walk.trace.seeds == RECORD_SEEDS {
+                walk.walk.stop(OccurrenceRecallCap::RecordSeeds);
+                return Ok(false);
             }
-            let id = memory_id_for_hydration(item.id)?;
-            if self.visible(id)?.is_none() {
-                continue;
+            walk.walk.trace.seeds += 1;
+            match walk.check_posting(&posting, keys, weigher)? {
+                Ok(_) if !events.contains(&posting.event_id()) => events.push(posting.event_id()),
+                Ok(_) => record_vote(
+                    walk.diagnostics.as_deref_mut(),
+                    LANE,
+                    Err(VoteRefusal::Duplicate),
+                ),
+                Err(reason) => record_vote(walk.diagnostics.as_deref_mut(), LANE, Err(reason)),
             }
-            let records = storage(occurrence_seeds(txn, id, RECORD_SEEDS - records_read))?;
-            records_read += records.len();
-            self.walk.trace.seeds = records_read;
-            self.walk.trace.visited += records.len();
-            if !records.is_empty() {
-                sources.push((id, item.fused_score, records));
-            }
-            if records_read == RECORD_SEEDS {
-                break;
-            }
-        }
-
-        let mut names = HashSet::new();
-        let mut aliases = Vec::new();
-        if let Some(keys) = self.inputs.occurrence_names {
-            let cue = self.inputs.cue;
-            let mut words = Vec::new();
-            let mut start = None;
-            for (at, ch) in cue.char_indices() {
-                if ch.is_alphanumeric() {
-                    start.get_or_insert(at);
-                } else if let Some(from) = start.take() {
-                    words.push((from, &cue[from..at]));
-                    if words.len() == 16 {
-                        break;
-                    }
-                }
-            }
-            if let Some(from) = start {
-                words.push((from, &cue[from..]));
-            }
-            for width in (1..=3).rev() {
-                for span in words.windows(width) {
-                    if !self.ready()? {
-                        return Ok(());
-                    }
-                    let (end, word) = span[width - 1];
-                    let name = &cue[span[0].0..end + word.len()];
-                    if !names.insert(name) {
-                        continue;
-                    }
-                    let (entity, visited, complete) = storage(occurrence_named_entity(
-                        txn,
-                        keys,
-                        scope,
-                        name,
-                        self.remaining(),
-                    ))?;
-                    if !self.page(visited, complete) {
-                        return Ok(());
-                    }
-                    if let Some(entity) = entity.filter(|id| !aliases.contains(id)) {
-                        aliases.push(entity);
-                    }
-                }
-            }
-        }
-
-        let has_independent_alias = aliases.iter().any(|alias| {
-            !sources.iter().any(|(_, _, records)| {
-                records
-                    .iter()
-                    .any(|record| record.roles.iter().any(|(entity, _)| entity == alias))
-            })
-        });
-        let source_joins = sources
-            .len()
-            .min(JOIN_SEEDS - usize::from(has_independent_alias));
-        let mut holders = HashSet::new();
-        let mut joins = source_joins;
-        for (id, score, records) in sources.into_iter().take(source_joins) {
-            let mut dimensions = Vec::new();
-            let mut mentions = Vec::new();
-            for record in records {
-                let Some(validity) = storage(occurrence_validity(txn, id, record.local_id))? else {
-                    continue;
-                };
-                if validity.from_unix_nanos > self.through {
-                    continue;
-                }
-                if !mentions.contains(&record.canonical) {
-                    mentions.push(record.canonical);
-                }
-                for (entity, role) in record.roles {
-                    let dimension = (entity, role, record.predicate.clone());
-                    if !dimensions.contains(&dimension) {
-                        dimensions.push(dimension);
-                    }
-                }
-            }
-            // Prefer dimensions explicitly grounded in the cue.
-            dimensions.sort_by_key(|(entity, _, _)| !aliases.contains(entity));
-            for dimension in dimensions.iter().take(1) {
-                holders.insert(dimension.0);
-                self.follow_dimension(dimension, Some(id), score * 0.5, weigher)?;
-            }
-            for canonical in mentions.into_iter().take(ANCHORS - 1) {
-                self.follow_mentions(canonical, id, score * 0.5, weigher)?;
-            }
-        }
-        let score = seeds.first().map_or_else(
-            || 1.0 / (f64::from(crate::retrieval::fusion::DEFAULT_K) + 1.0),
-            |item| item.fused_score,
-        ) * 0.5;
-        for entity in aliases
-            .into_iter()
-            .filter(|entity| !holders.contains(entity))
-        {
-            if !self.ready()? {
-                return Ok(());
-            }
-            if joins == JOIN_SEEDS {
-                break;
-            }
-            let page = storage(occurrence_holder_dimensions(txn, entity, self.remaining()))?;
-            let visited = page.len();
-            if !self.page(visited, visited < self.remaining()) {
-                break;
-            }
-            joins += 1;
-            for (role, predicate) in page.into_iter().flatten().take(ANCHORS) {
-                self.follow_dimension(&(entity, role, predicate), None, score, weigher)?;
-            }
-        }
-        self.ready()?;
-        Ok(())
+            Ok(walk.walk.first_stop.is_none())
+        })?;
+        Ok(events)
     }
 }
 
-pub fn occurrence_walk(
-    resident: &ResidentSpaceUse,
-    read: RecallRead<'_>,
-    inputs: &ExactRecallInputs<'_>,
-    accepts: &impl Fn(&MemoryMetadata) -> bool,
+pub struct OccurrenceRead<'a, 'snapshot> {
+    view: EvidenceView<'a, 'snapshot>,
+    read: RecallRead<'snapshot>,
+    inputs: &'a ExactRecallInputs<'a>,
+    slots: &'a RecallSlots,
     deadline: Instant,
+    graph_budget: Option<OperatorBudget>,
+}
+
+impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
+    pub fn new(
+        resident: &'a ResidentSpaceUse,
+        read: RecallRead<'snapshot>,
+        inputs: &'a ExactRecallInputs<'a>,
+        slots: &'a RecallSlots,
+        accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
+        deadline: Instant,
+        graph_budget: Option<OperatorBudget>,
+    ) -> Self {
+        Self {
+            view: EvidenceView::new(resident, read, inputs, accepts),
+            read,
+            inputs,
+            slots,
+            deadline,
+            graph_budget,
+        }
+    }
+}
+
+pub fn occurrence_walk<K, F>(
+    input: OccurrenceRead<'_, '_>,
     seeds: &[FusedItem],
     weigher: &RecallWeigher,
-) -> RecallResult<OccurrenceWalk> {
-    let scope = RowScope::new(resident.records.namespace, resident.identity().space());
-    let mut walker = Walker {
-        resident,
-        read,
-        inputs,
-        accepts,
-        deadline,
-        through: inputs
-            .occurrence_as_of
-            .unwrap_or(if inputs.read_at_unix_nanos == 0 {
-                u64::MAX
-            } else {
-                inputs.read_at_unix_nanos
-            }),
-        walk: OccurrenceWalk {
-            scores: HashMap::new(),
-            trace: OccurrenceRecallTrace::default(),
-            bytes: 0,
-        },
+    keys: &mut RecallKeys<'_, K, F>,
+    mut trace: Option<&mut RecallTraceSink>,
+) -> RecallResult<OccurrenceWalk>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    let mut walk = OccurrenceWalk::default();
+    let Some(graph_budget) = input.graph_budget.filter(|_| GRAPH_DEPTH != 0) else {
+        walk.first_stop = Some(OccurrenceStop::GraphDisabled);
+        return Ok(walk);
     };
-    walker.run(seeds, scope, weigher)?;
+    if input.slots.filter() == RowPredicateSummary::Contradictory {
+        walk.first_stop = Some(OccurrenceStop::FilteredOut);
+        return Ok(walk);
+    }
+    let limits = GraphWalkLimits::new(graph_budget, input.inputs.limits);
+    walk.entry_limit = limits.edge_entries.min(VISITS);
+    let mode = if input.slots.has_structured_match() {
+        WalkMode::Structured
+    } else {
+        record_relevance_mode(trace.as_deref_mut(), LANE, input.slots);
+        let terms = CueTerms::new(input.inputs.cue);
+        if terms.is_empty() {
+            return Ok(walk);
+        }
+        WalkMode::RelevanceOnly(terms)
+    };
+    let fanout = limits.fanout.min(PEERS);
+    if fanout == 0 || walk.entry_limit < 2 {
+        walk.stop(if fanout == 0 {
+            OccurrenceRecallCap::Peers
+        } else {
+            OccurrenceRecallCap::Visited
+        });
+        return Ok(walk);
+    }
+    let at = input
+        .slots
+        .time()
+        .resolved()
+        .and_then(|time| time.record_as_of_unix_nanos)
+        .or(input.inputs.occurrence_as_of)
+        .unwrap_or(if input.inputs.read_at_unix_nanos == 0 {
+            u64::MAX
+        } else {
+            input.inputs.read_at_unix_nanos
+        });
+    let rows = brain_metadata::space_stats::statement_snapshot(input.read.snapshot.txn)
+        .map_err(storage)?;
+    let mut walker = Walker {
+        view: input.view,
+        read: input.read,
+        rows,
+        inputs: input.inputs,
+        slots: input.slots,
+        mode,
+        deadline: input.deadline,
+        at,
+        fanout,
+        candidate_limit: (graph_budget.candidates() as usize).min(OCCURRENCE_CANDIDATES),
+        walk,
+        bytes: 0,
+        diagnostics: trace,
+    };
+    let max_seeds = GRAPH_SEEDS.min(JOIN_SEEDS);
+    let memory_seeds = seeds.len().min(max_seeds.saturating_sub(1));
+    let score = seeds.first().map_or_else(
+        || 1.0 / (f64::from(crate::retrieval::fusion::DEFAULT_K) + 1.0),
+        |item| item.fused_score,
+    ) * 0.5;
+    let mut entities = Vec::new();
+    for (position, operand) in input.slots.subjects().iter().enumerate() {
+        if !walker.ready()? || entities.len() == max_seeds - memory_seeds {
+            break;
+        }
+        let entity = match &walker.mode {
+            WalkMode::Structured => input
+                .slots
+                .resolved_operand(position)
+                .map(|(entity, _, direction)| (entity, Some(direction))),
+            WalkMode::RelevanceOnly(_) => operand.entity().resolved().map(|&entity| (entity, None)),
+        };
+        if let Some(key @ (entity, _)) = entity.filter(|key| !entities.contains(key)) {
+            entities.push(key);
+            walker.follow(
+                WalkSeed::Entity {
+                    operand: position,
+                    entity,
+                },
+                score,
+                keys,
+                weigher,
+            )?;
+        }
+    }
+    for item in seeds.iter().take(memory_seeds) {
+        if !walker.ready()? {
+            break;
+        }
+        let memory = memory_id_for_hydration(item.id)?;
+        for event in walker.seed_events(memory, keys, weigher)? {
+            walker.follow(
+                WalkSeed::Memory {
+                    source: memory,
+                    event,
+                },
+                item.fused_score * 0.5,
+                keys,
+                weigher,
+            )?;
+        }
+    }
     Ok(walker.walk)
 }

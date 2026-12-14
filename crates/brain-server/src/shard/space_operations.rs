@@ -4,7 +4,7 @@
 
 #![deny(clippy::await_holding_lock)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
@@ -12,19 +12,28 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::machine::StatsScanExecutor;
+use crate::network::auth::AuthStore;
 use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
     apply_transition, Obligation, PlacementState, ProgressChange, SpacePlacement, SpacePlacements,
-    SpaceStatementDocument, Stage, Transition, WriteKey,
+    Stage, Transition, WriteKey,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
 use brain_ops::handlers::txn::TxnAuthority;
-use brain_ops::index::text_indexer::LexicalUpdates;
+use brain_ops::index::text_indexer::memory::{
+    MemoryDocument, MemoryLexicalBatch, MemoryLexicalDelta,
+};
+use brain_ops::index::text_indexer::statement::{
+    canonical_fact_document, space_derived_document, StatementTextBatch,
+};
+use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
 use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
 use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
-use brain_planner::executor::context::{NamespaceStores, StoreGate};
+use brain_planner::executor::context::NamespaceStores;
+#[cfg(test)]
+use brain_planner::executor::context::StoreGate;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
@@ -103,8 +112,8 @@ pub use registry::RegistryBounds;
 pub use registry::RegistrySample;
 pub use registry::SlotKey;
 use registry::{
-    JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotSource, SpaceRegistry,
-    SpaceWorkHints,
+    EventCursorBinding, JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotSource,
+    SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
 pub use statement_vectors::{
@@ -121,6 +130,18 @@ use writes::{Effect, LaneCtx, LaneReply, PendingWrite, SlotJob, SlotWrite, Stage
 pub enum TransactionReaderPurpose {
     Query,
     Authority,
+}
+
+/// The original AUTH credential used to check revocation of an event view.
+pub struct RecallCredential {
+    store: Arc<AuthStore>,
+    key_hash: [u8; 32],
+}
+
+impl RecallCredential {
+    pub fn new(store: Arc<AuthStore>, key_hash: [u8; 32]) -> Self {
+        Self { store, key_hash }
+    }
 }
 
 /// The shard's space registry and the services its lanes write through.
@@ -231,6 +252,7 @@ impl SpaceOperations {
     /// The shard's space operations, its registry sized by `bounds`. With a
     /// reconciliation proof, every generation is checked against, and
     /// repaired up to, the WAL prefix it reconciled before it serves.
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     pub fn with_bounds(
         stores: NamespaceStores,
@@ -256,6 +278,7 @@ impl SpaceOperations {
         )
     }
 
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     fn build(
         stores: NamespaceStores,
@@ -268,6 +291,34 @@ impl SpaceOperations {
         stats_scans: Option<Arc<StatsScanExecutor>>,
         gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
+        let cache = CustodyCache::new(custody);
+        let cache = match gate {
+            Some(gate) => cache.with_gate(gate),
+            None => cache,
+        };
+        Self::with_shared_custody(
+            stores,
+            Arc::new(cache),
+            wal,
+            watermark,
+            bounds,
+            reconciled,
+            lexical_repair_faults,
+            stats_scans,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn with_shared_custody(
+        stores: NamespaceStores,
+        cache: Arc<CustodyCache>,
+        wal: Arc<ChannelWalSink>,
+        watermark: RedbCommittedWatermark,
+        bounds: RegistryBounds,
+        reconciled: Option<ReconciledSpaceWal>,
+        lexical_repair_faults: HashSet<SpaceIdentity>,
+        stats_scans: impl Into<Option<Arc<StatsScanExecutor>>>,
+    ) -> Result<Self, OpError> {
         let source = SlotSource::new(stores.clone(), watermark.clone())
             .with_lexical_repair_faults(lexical_repair_faults);
         let source = match reconciled {
@@ -275,12 +326,7 @@ impl SpaceOperations {
             None => source,
         };
         let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
-        hooks.set_executor(stats_scans);
-        let cache = CustodyCache::new(custody);
-        let cache = match gate {
-            Some(gate) => cache.with_gate(gate),
-            None => cache,
-        };
+        hooks.set_executor(stats_scans.into());
         let registry = SpaceRegistry::new(
             source,
             cache,
@@ -310,8 +356,13 @@ impl SpaceOperations {
         self
     }
 
-    /// The shard's lexical indexers. Every write a lane applies is published
-    /// to them after its records commit and before it is answered.
+    /// Share the pinned reader cache with inspection and generation withdrawal.
+    pub fn with_lexical_reader(self, reader: Arc<dyn brain_index::LexicalRetriever>) -> Self {
+        self.registry.install_lexical_reader(reader);
+        self
+    }
+
+    /// Publish a lane's lexical changes after its records commit.
     pub fn with_lexical_updates(mut self, lexical: LexicalUpdates) -> Self {
         self.lexical = lexical;
         self
@@ -475,6 +526,35 @@ impl SpaceOperations {
             })
             .await?;
         Ok((key, authority))
+    }
+
+    async fn event_cursor_binding(
+        self: &Arc<Self>,
+        caller: RequestCaller,
+        credential: RecallCredential,
+        operation: [u8; 32],
+        txn_id: Option<[u8; 16]>,
+        store: &Arc<brain_ops::TxnStore>,
+    ) -> Result<EventCursorBinding, OpError> {
+        let (key, transaction) = if let Some(id) = txn_id {
+            let (key, authority) = self
+                .transaction_request_scope(caller.clone(), id, Arc::clone(store))
+                .await?;
+            (key, Some((id, authority)))
+        } else {
+            (self.slot_key(&caller).await?, None)
+        };
+        let binding = EventCursorBinding::new(
+            key,
+            &caller,
+            credential.store,
+            credential.key_hash,
+            operation,
+        )?;
+        Ok(match transaction {
+            Some((id, authority)) => binding.with_transaction(id, authority, Arc::clone(store)),
+            None => binding,
+        })
     }
 
     pub async fn abort_transaction(
@@ -840,6 +920,8 @@ impl SpaceOperations {
             return;
         };
         let is_encode = matches!(&pending, PendingWrite::Encode(..));
+        let can_project_memory =
+            !matches!(&pending, PendingWrite::Graph(..) | PendingWrite::Edit(..));
         let derivation_record = matches!(&pending, PendingWrite::Derivations(..))
             .then(|| SpaceDerivationPayload::decode(&record.payload));
         let started = Instant::now();
@@ -878,7 +960,51 @@ impl SpaceOperations {
                 slot.advance(|current| current.advanced(lsn));
                 self.stats.changed(identity);
                 notifications.publish(&self.hints);
-                self.lexical.publish_all(lexical, None).await;
+                let derived_sources = match &derivation_record {
+                    Some(Ok(record)) => record
+                        .entries()
+                        .iter()
+                        .filter_map(|entry| match entry.origin() {
+                            SpaceDerivationOrigin::Extraction { memory_id } => Some(memory_id),
+                            SpaceDerivationOrigin::Request { .. } => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let lexically_filed = if can_project_memory && self.lexical.memory_enabled() {
+                    self.publish_memory_lexical(&published, lsn, &lexical, derived_sources).await
+                        .inspect_err(|error| tracing::warn!(%error, wal_lsn = lsn.raw(), "memory lexical prefix could not be published"))
+                        .is_ok()
+                } else {
+                    false
+                };
+                if let Ok(physical) = super::tantivy_recovery::lexical_identity(identity) {
+                    self.lexical
+                        .publish_generation(
+                            physical,
+                            lexical.into_iter().filter_map(|change| {
+                                if !lexically_filed {
+                                    return Some(change);
+                                }
+                                match change {
+                                    LexicalChange::MemoryWritten { .. }
+                                    | LexicalChange::MemoryRefreshed { .. } => None,
+                                    LexicalChange::MemoryForgotten {
+                                        id: source, space, ..
+                                    } => Some(LexicalChange::DerivedSourceInvalidated {
+                                        space: brain_index::SpaceAddress::new(
+                                            key.namespace(),
+                                            space,
+                                        ),
+                                        source,
+                                    }),
+                                    _ => Some(change),
+                                }
+                            }),
+                            None,
+                        )
+                        .await;
+                }
                 if let AppliedReply::Derivations(_, Ok(Ok(outcomes))) = &answer {
                     let publication = derivation_record
                         .ok_or_else(|| "applied derivation has no WAL payload".to_owned())
@@ -932,6 +1058,108 @@ impl SpaceOperations {
         }
     }
 
+    async fn publish_memory_lexical(
+        &self,
+        published: &PublishedRead,
+        lsn: Lsn,
+        lexical: &[LexicalChange],
+        derived_sources: Vec<MemoryId>,
+    ) -> Result<(), String> {
+        let previous = published.applied_lsn().raw();
+        if lsn.raw() <= previous {
+            return Err("memory lexical sequence did not advance".into());
+        }
+        let identity = published.identity();
+        let space = brain_index::SpaceAddress::new(published.namespace(), identity.space());
+        let physical = super::tantivy_recovery::lexical_identity(identity)
+            .map_err(|error| error.to_string())?;
+        let mut changes: BTreeMap<_, _> =
+            derived_sources.into_iter().map(|id| (id, None)).collect();
+        for change in lexical {
+            match *change {
+                LexicalChange::MemoryWritten { id, .. }
+                | LexicalChange::MemoryRefreshed { id, .. } => {
+                    changes.entry(id).or_insert(None);
+                }
+                LexicalChange::MemoryForgotten { id, hard, .. } => {
+                    changes.insert(id, Some(hard));
+                }
+                _ => {}
+            }
+        }
+        let deltas = if changes.is_empty() {
+            Vec::new()
+        } else {
+            Self::project_memory_lexical(published, lsn, changes).await?
+        };
+        let batch = MemoryLexicalBatch::new(space, physical, previous, lsn.raw(), deltas)
+            .map_err(|error| error.to_string())?;
+        self.lexical
+            .publish_memory_batch(batch)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn project_memory_lexical(
+        published: &PublishedRead,
+        lsn: Lsn,
+        changes: BTreeMap<MemoryId, Option<bool>>,
+    ) -> Result<Vec<MemoryLexicalDelta>, String> {
+        let read = published.read().map_err(|error| error.to_string())?;
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    read.records().with_scoped_snapshot(
+                        |error| error.to_string(),
+                        |txn, scope| {
+                            let keys = read.keys();
+                            let texts = brain_metadata::TextReader::open(txn, Some(keys), scope)
+                                .map_err(|error| error.to_string())?;
+                            let memories = txn
+                                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                                .map_err(|error| error.to_string())?;
+                            changes
+                                .into_iter()
+                                .map(|(id, hard)| {
+                                    if let Some(hard) = hard {
+                                        return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, hard));
+                                    }
+                                    let row = memories
+                                        .get(id.to_be_bytes())
+                                        .map_err(|error| error.to_string())?
+                                        .map(|row| row.value());
+                                    let Some(row) = row.filter(|row| {
+                                        row.is_active()
+                                            && scope.owns(row.namespace_id, row.space_id_bytes)
+                                    }) else {
+                                        return Ok(MemoryLexicalDelta::delete(
+                                            lsn.raw(),
+                                            id,
+                                            false,
+                                        ));
+                                    };
+                                    let document = MemoryDocument::from_records(
+                                        txn,
+                                        &texts,
+                                        Some(keys),
+                                        Some(keys),
+                                        &row,
+                                    )
+                                    .map_err(|error| error.to_string())?
+                                    .ok_or_else(|| {
+                                        "active lexical source has no text".to_owned()
+                                    })?;
+                                    Ok(MemoryLexicalDelta::upsert(lsn.raw(), document))
+                                })
+                                .collect::<Result<Vec<_>, String>>()
+                        },
+                    )
+                })
+            })
+            .await
+    }
+
     async fn publish_derivation_lexical(
         &self,
         published: Arc<PublishedRead>,
@@ -939,11 +1167,61 @@ impl SpaceOperations {
         publication: LexicalPublication,
     ) -> Result<(), String> {
         let identity = published.identity();
+        let LexicalPublication {
+            facts,
+            derived,
+            members,
+        } = publication;
+        let read = published.read().map_err(|error| error.to_string())?;
+        let span = tracing::Span::current();
+        let documents = glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    read.records().with_scoped_snapshot(
+                        |error| error.to_string(),
+                        |txn, scope| {
+                            let mut fact_documents = Vec::with_capacity(facts.len());
+                            for id in facts {
+                                if let Some(document) =
+                                    canonical_fact_document(txn, scope, read.keys(), id)
+                                        .map_err(|error| error.to_string())?
+                                {
+                                    fact_documents.push(document);
+                                }
+                            }
+                            let mut search_documents = Vec::with_capacity(derived.len());
+                            for (source, id) in derived {
+                                let document = space_derived_document(
+                                    txn,
+                                    identity,
+                                    scope,
+                                    read.keys(),
+                                    source,
+                                    id,
+                                )
+                                .map_err(|error| error.to_string())?
+                                .ok_or_else(|| {
+                                    "committed derived document could not be projected".to_owned()
+                                })?;
+                                search_documents.push(document);
+                            }
+                            Ok::<_, String>(StatementTextBatch::new(
+                                fact_documents,
+                                search_documents,
+                            ))
+                        },
+                    )
+                })
+            })
+            .await?;
+        let physical = super::tantivy_recovery::lexical_identity(identity)
+            .map_err(|error| error.to_string())?;
         self.lexical
             .publish_tracked_statements(
                 published.namespace(),
                 identity.space(),
-                publication.documents,
+                physical,
+                documents,
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -960,7 +1238,7 @@ impl SpaceOperations {
                         published.placement(),
                         |error| error.to_string(),
                         |_, txn| {
-                            for member in publication.members {
+                            for member in members {
                                 member.complete(&txn, lsn)?;
                             }
                             txn.commit().map_err(|error| error.to_string())
@@ -1097,7 +1375,8 @@ enum AppliedReply {
 }
 
 struct LexicalPublication {
-    documents: Vec<SpaceStatementDocument>,
+    facts: Vec<brain_core::StatementId>,
+    derived: Vec<(MemoryId, brain_core::StatementId)>,
     members: Vec<LexicalMember>,
 }
 
@@ -1111,7 +1390,8 @@ impl LexicalPublication {
             DerivationMemberOutcome::Refused(_) => None,
         });
         let mut publication = Self {
-            documents: Vec::new(),
+            facts: Vec::new(),
+            derived: Vec::new(),
             members: Vec::new(),
         };
         let mut committed = committed;
@@ -1122,14 +1402,19 @@ impl LexicalPublication {
             let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() else {
                 return Err("extraction batch has a request origin".into());
             };
-            let documents = outcome.clone().into_documents();
-            if !documents.is_empty() || outcome.counts().retracted > 0 {
+            let fact_documents = outcome.fact_documents();
+            let derived_documents = outcome.search_documents();
+            let count = fact_documents.len() + derived_documents.len();
+            if count != 0 || outcome.counts().retracted > 0 {
                 publication.members.push(LexicalMember {
                     memory_id,
                     member: member as u32,
-                    count: documents.len() as u64,
+                    count: count as u64,
                 });
-                publication.documents.extend(documents);
+                publication
+                    .facts
+                    .extend(fact_documents.iter().map(|document| document.id));
+                publication.derived.extend_from_slice(derived_documents);
             }
         }
         if committed.next().is_some() {

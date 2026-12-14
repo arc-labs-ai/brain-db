@@ -560,7 +560,7 @@ pub fn only_event(
 
 /// Opens a store file in place, or, when `live` names a scratch directory
 /// because a server holds the file, a byte copy of it there.
-fn open_store(path: &Path, live: Option<&Path>) -> brain_metadata::MetadataDb {
+pub fn open_store(path: &Path, live: Option<&Path>) -> brain_metadata::MetadataDb {
     match live {
         None => brain_metadata::MetadataDb::open(path).expect("open store file"),
         Some(scratch) => open_copy(path, scratch).expect("a copy of an idle store opens"),

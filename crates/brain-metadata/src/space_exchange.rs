@@ -1,14 +1,15 @@
 //! Source-linked exchanges in a single generation's records.
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, SessionId, SubjectId};
 #[cfg(target_os = "linux")]
 use redb::ReadableTable;
 use redb::{TableDefinition, WriteTransaction};
 
 #[cfg(target_os = "linux")]
-use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory::MEMORIES_TABLE;
 #[cfg(target_os = "linux")]
 use crate::tables::session::append_session_turn;
+use crate::tables::{memory::MemoryMetadata, scope::RowScope};
 
 type Id = [u8; 16];
 type Posting = (Id, Id);
@@ -30,20 +31,11 @@ impl Exchange {
         before: Option<&MemoryMetadata>,
         after: Option<&MemoryMetadata>,
     ) -> Option<Self> {
-        let ordinal = anchor.session_ordinal()?;
-        let accepts = |row: &&MemoryMetadata, expected| {
-            row.is_active()
-                && row.namespace_id == anchor.namespace_id
-                && row.space_id_bytes == anchor.space_id_bytes
-                && row.session_id == anchor.session_id
-                && row.subject() == anchor.subject()
-                && row.session_ordinal() == expected
-        };
         let before = before
-            .filter(|row| accepts(row, ordinal.checked_sub(1)))
+            .filter(|row| adjacent(anchor, row, Position::Before))
             .map(|row| row.memory_id_bytes);
         let after = after
-            .filter(|row| accepts(row, ordinal.checked_add(1)))
+            .filter(|row| adjacent(anchor, row, Position::After))
             .map(|row| row.memory_id_bytes);
         Self::with_neighbours(anchor.memory_id_bytes, before, after)
     }
@@ -79,6 +71,98 @@ impl Exchange {
     pub fn neighbours(self) -> [Option<MemoryId>; 2] {
         [self.before, self.after].map(|id| id.map(MemoryId::from_be_bytes))
     }
+
+    /// Resolve before and after in session order through the admitted reader.
+    pub fn resolve_window<'a, E>(
+        self,
+        anchor: &'a MemoryMetadata,
+        mut read: impl FnMut(MemoryId) -> Result<Option<MemoryMetadata>, E>,
+    ) -> Result<Option<ExchangeWindow<'a>>, E> {
+        if self.anchor != anchor.memory_id_bytes || !anchor.is_active() {
+            return Ok(None);
+        }
+        let mut neighbours = [None, None];
+        for (slot, (id, position)) in neighbours.iter_mut().zip(
+            self.neighbours()
+                .into_iter()
+                .zip([Position::Before, Position::After]),
+        ) {
+            if let Some(id) = id {
+                *slot = read(id)?
+                    .filter(|row| row.memory_id() == id && adjacent(anchor, row, position));
+            }
+        }
+        Ok(Some(ExchangeWindow { anchor, neighbours }))
+    }
+}
+
+pub struct ExchangeWindow<'a> {
+    anchor: &'a MemoryMetadata,
+    neighbours: [Option<MemoryMetadata>; 2],
+}
+
+impl<'a> ExchangeWindow<'a> {
+    pub fn into_ordered(
+        self,
+    ) -> (
+        Option<MemoryMetadata>,
+        &'a MemoryMetadata,
+        Option<MemoryMetadata>,
+    ) {
+        let [before, after] = self.neighbours;
+        (before, self.anchor, after)
+    }
+}
+
+type ExchangeCoverageKey = (
+    RowScope,
+    SessionId,
+    Option<SubjectId>,
+    [Option<MemoryId>; 3],
+);
+
+impl MemoryMetadata {
+    /// The renderable members in session order, scoped to their shared owner.
+    pub fn exchange_coverage_key(
+        &self,
+        [before, after]: [Option<MemoryId>; 2],
+    ) -> ExchangeCoverageKey {
+        let mut ordered = [None; 3];
+        for (slot, id) in ordered.iter_mut().zip(
+            [before, Some(self.memory_id()), after]
+                .into_iter()
+                .flatten(),
+        ) {
+            *slot = Some(id);
+        }
+        (
+            RowScope::from_bytes(self.namespace_id, self.space_id_bytes),
+            self.session(),
+            self.subject(),
+            ordered,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Position {
+    Before,
+    After,
+}
+
+fn adjacent(anchor: &MemoryMetadata, row: &MemoryMetadata, position: Position) -> bool {
+    let Some(expected) = anchor.session_ordinal().and_then(|ordinal| match position {
+        Position::Before => ordinal.checked_sub(1),
+        Position::After => ordinal.checked_add(1),
+    }) else {
+        return false;
+    };
+    row.is_active()
+        && row.namespace_id == anchor.namespace_id
+        && row.space_id_bytes == anchor.space_id_bytes
+        && row.session_id == anchor.session_id
+        && row.subject() == anchor.subject()
+        && row.session_ordinal() == Some(expected)
 }
 
 pub fn materialize_tables(txn: &WriteTransaction) -> Result<(), redb::TableError> {

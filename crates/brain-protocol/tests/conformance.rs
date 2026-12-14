@@ -32,6 +32,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use brain_core::{nodes::EventInterval, EntityId, EntityTypeId, PredicateId};
+use ciborium::Value as Cbor;
 use serde::Serialize;
 
 use brain_protocol::connection::handshake::{
@@ -59,8 +61,15 @@ use brain_protocol::ops::embed_credential::{
     EmbedCredentialView,
 };
 use brain_protocol::ops::memory::{
-    MatchedStatement, MemoryResult, RecallTraceDiagnostics, RecallTraceScore,
-    RecallTraceScorerPromotion,
+    validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
+    EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
+    EventWitnessesWire, ExtractionAttemptStatus, ExtractionCandidateDisposition,
+    ExtractionCandidateView, ExtractionDropReason, ExtractionReceiptView, ExtractionStage,
+    ExtractionStageTotal, InspectOccurrence, InspectOccurrenceKind, InspectProjection,
+    InspectSieve, InspectSieveReason, MatchedStatement, MemoryInspectDiagnostics, MemoryResult,
+    MultihopRecallTrace, RecallTraceDiagnostics, RecallTraceHydration, RecallTraceHydrationOutcome,
+    RecallTraceIdentity, RecallTraceOverlay, RecallTraceScore, RecallTraceScorerPromotion,
+    TraceCitation, TraceOccurrenceId, TraceSection, TraceSpan,
 };
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
@@ -979,6 +988,7 @@ fn sample_extractor_list() -> ExtractorListResponseFrame {
 
 fn sample_memory_inspect_request() -> MemoryInspectRequest {
     MemoryInspectRequest {
+        trace: false,
         memory_id: mid(),
         act_as: None,
     }
@@ -986,9 +996,11 @@ fn sample_memory_inspect_request() -> MemoryInspectRequest {
 
 fn sample_memory_inspect_response() -> MemoryInspectResponse {
     MemoryInspectResponse {
+        diagnostics: None,
         memory_id: mid(),
         text: "niraj works on brain".into(),
         artifact: EncodeStageArtifact {
+            receipt: None,
             vector: vec![0.1, -0.2, 0.3, 0.4],
             record: Some(EncodeStageRecord {
                 memory_id: mid(),
@@ -1328,6 +1340,7 @@ fn corpus() -> Vec<Case> {
             predicate: "acme:sky_color".into(),
         }),
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     cases.push(req_case(
         "req_recall",
@@ -1359,6 +1372,7 @@ fn corpus() -> Vec<Case> {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     cases.push(req_case(
         "req_recall_act_as",
@@ -1665,6 +1679,7 @@ fn corpus() -> Vec<Case> {
     ));
     // Ordinary PASSAGES recall with one statement-sourced memory.
     let recall_resp = RecallResponseFrame {
+        event_result: None,
         trace: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -1736,6 +1751,7 @@ fn corpus() -> Vec<Case> {
     // superseded. Read from the cell index, so it is never a retrieval
     // shortfall and is reported as an EMPTY response.
     let recall_empty = RecallResponseFrame {
+        event_result: None,
         trace: None,
         shape: AnswerShapeWire::Empty,
         shape_disposition: ShapeDispositionWire::Honoured,
@@ -1762,6 +1778,7 @@ fn corpus() -> Vec<Case> {
     // every contesting claim is returned marked contested, and each carries
     // the statement id STATEMENT_RESOLVE_CONFLICT names.
     let recall_contested = RecallResponseFrame {
+        event_result: None,
         trace: None,
         shape: AnswerShapeWire::Contested,
         shape_disposition: ShapeDispositionWire::Displaced,
@@ -1810,6 +1827,7 @@ fn corpus() -> Vec<Case> {
     // Final frame of a `trace = true` recall: carries a populated
     // `RecallTrace` mirroring the read pipeline's per-stage observability.
     let recall_trace_resp = RecallResponseFrame {
+        event_result: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
         empty_reason: None,
@@ -1830,6 +1848,7 @@ fn corpus() -> Vec<Case> {
                 cap: Some(brain_protocol::ops::memory::RecallTraceOccurrenceCap::Peers),
             },
             diagnostics: RecallTraceDiagnostics {
+                multihop: None,
                 lexical_terms: vec!["kettl".to_owned()],
                 scorer_promotions: vec![RecallTraceScorerPromotion {
                     scorer: "claim:lexical".to_owned(),
@@ -2068,7 +2087,7 @@ fn corpus() -> Vec<Case> {
     ));
     cases.push(resp_case(
         "resp_memory_inspect",
-        ResponseBody::MemoryInspect(sample_memory_inspect_response()),
+        ResponseBody::MemoryInspect(Box::new(sample_memory_inspect_response())),
         &sample_memory_inspect_response(),
     ));
     // The partial view. `edges` carries the same two edges while
@@ -2086,7 +2105,7 @@ fn corpus() -> Vec<Case> {
     };
     cases.push(resp_case(
         "resp_memory_inspect_truncated",
-        ResponseBody::MemoryInspect(memory_inspect_truncated.clone()),
+        ResponseBody::MemoryInspect(Box::new(memory_inspect_truncated.clone())),
         &memory_inspect_truncated,
     ));
 
@@ -2946,6 +2965,7 @@ fn corpus() -> Vec<Case> {
     ));
     // Final streaming RECALL_RESP frame (EOS flag set in the header).
     let recall_eos = ResponseBody::Recall(RecallResponseFrame {
+        event_result: None,
         trace: None,
         shape: AnswerShapeWire::Passages,
         shape_disposition: ShapeDispositionWire::NotDeclared,
@@ -4722,6 +4742,751 @@ fn envelope_roundtrip() {
         assert!(RequestEnvelope::decode_prefix(malformed).is_err());
         assert!(ResponseEnvelope::decode_prefix(malformed).is_err());
     }
+}
+
+fn wire_map(bytes: &[u8]) -> Cbor {
+    ciborium::from_reader(bytes).expect("native CBOR payload")
+}
+
+fn wire_bytes(value: &Cbor) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).expect("encode CBOR test payload");
+    bytes
+}
+
+fn wire_field<'a>(value: &'a Cbor, key: &str) -> Option<&'a Cbor> {
+    value
+        .as_map()
+        .expect("CBOR map")
+        .iter()
+        .find(|(field, _)| field.as_text() == Some(key))
+        .map(|(_, value)| value)
+}
+
+fn wire_at<'a>(mut value: &'a Cbor, path: &[&str]) -> &'a Cbor {
+    for key in path {
+        value = wire_field(value, key).unwrap_or_else(|| panic!("missing CBOR key {key}"));
+    }
+    value
+}
+
+fn wire_rows<'a>(value: &'a Cbor, path: &[&str]) -> &'a [Cbor] {
+    wire_at(value, path).as_array().expect("CBOR array")
+}
+
+fn set_wire_field(map: &mut Cbor, path: &[&str], value: Cbor) {
+    let (key, rest) = path.split_first().expect("CBOR field path");
+    let fields = map.as_map_mut().expect("CBOR map");
+    if let Some((_, old)) = fields
+        .iter_mut()
+        .find(|(field, _)| field.as_text() == Some(*key))
+    {
+        if rest.is_empty() {
+            *old = value;
+        } else {
+            set_wire_field(old, rest, value);
+        }
+    } else {
+        assert!(rest.is_empty(), "missing CBOR parent {key}");
+        fields.push((Cbor::Text((*key).into()), value));
+    }
+}
+
+fn with_wire_field(mut map: Cbor, key: &str, value: Cbor) -> Cbor {
+    set_wire_field(&mut map, &[key], value);
+    map
+}
+
+fn assert_wire_text(map: &Cbor, path: &[&str], text: &str) {
+    assert_eq!(wire_at(map, path).as_text(), Some(text), "{path:?}");
+}
+
+fn assert_wire_bytes(map: &Cbor, path: &[&str], bytes: &[u8]) {
+    assert_eq!(wire_at(map, path), &Cbor::Bytes(bytes.to_vec()), "{path:?}");
+}
+
+fn assert_malformed<T: std::fmt::Debug>(
+    case: &str,
+    decoded: Result<T, brain_protocol::ProtocolError>,
+) {
+    let err = decoded.expect_err(case);
+    assert_eq!(err.code(), ErrorCode::MalformedPayload, "{case}: {err}");
+}
+
+fn request_wire(request: RequestBody) -> Cbor {
+    let bytes = request.encode();
+    assert_eq!(
+        RequestBody::decode(request.opcode(), &bytes).unwrap(),
+        request
+    );
+    wire_map(&bytes)
+}
+
+fn response_wire(response: ResponseBody) -> Cbor {
+    let bytes = response.encode();
+    assert_eq!(
+        ResponseBody::decode(response.opcode(), &bytes).unwrap(),
+        response
+    );
+    wire_map(&bytes)
+}
+
+fn golden_request(opcode: Opcode, golden: &[u8]) -> RequestBody {
+    let (_, body) = RequestEnvelope::decode_prefix(golden).expect("golden request envelope");
+    RequestBody::decode(opcode, body).expect("golden request body")
+}
+
+fn golden_response(opcode: Opcode, golden: &[u8]) -> ResponseBody {
+    let (_, body) = ResponseEnvelope::decode_prefix(golden).expect("golden response envelope");
+    ResponseBody::decode(opcode, body).expect("golden response body")
+}
+
+#[test]
+fn multihop_native_contract_roundtrip() {
+    for golden in [
+        include_bytes!("conformance/corpus/req_recall.bin").as_slice(),
+        include_bytes!("conformance/corpus/req_recall_act_as.bin").as_slice(),
+    ] {
+        let request = golden_request(Opcode::RecallReq, golden);
+        let RequestBody::Recall(recall) = &request else {
+            panic!("expected RECALL request");
+        };
+        assert_eq!(recall.event_operator, None);
+        assert!(wire_field(&request_wire(request), "event_operator").is_none());
+    }
+
+    let RequestBody::Recall(mut request) = golden_request(
+        Opcode::RecallReq,
+        include_bytes!("conformance/corpus/req_recall_act_as.bin"),
+    ) else {
+        panic!("expected RECALL request");
+    };
+    request.act_as = None;
+    request.cue_text.clear();
+    request.subject_name.clear();
+    multihop_diagnostic_matrix();
+    let mut request = multihop_event_request_matrix(request);
+    let mut response = multihop_event_result_matrix();
+
+    let cursor_array = Cbor::Array(vec![Cbor::Integer(0xa5u8.into()); EVENT_CURSOR_BYTES.len()]);
+    set_wire_field(
+        &mut request,
+        &["event_operator", "cursor"],
+        cursor_array.clone(),
+    );
+    set_wire_field(
+        &mut response,
+        &["event_result", "next_cursor"],
+        cursor_array,
+    );
+    let request_error = RequestBody::decode(Opcode::RecallReq, &wire_bytes(&request)).err();
+    let response_error = ResponseBody::decode(Opcode::RecallResp, &wire_bytes(&response)).err();
+    assert_eq!(
+        [
+            request_error.map(|err| err.code()),
+            response_error.map(|err| err.code())
+        ],
+        [Some(ErrorCode::MalformedPayload); 2],
+        "the request cursor and response cursor require CBOR byte strings"
+    );
+}
+
+fn trace_sample<T>(observed: u64, rows: Vec<T>) -> TraceSection<T> {
+    TraceSection {
+        observed,
+        truncated: observed > rows.len() as u64,
+        rows,
+    }
+}
+
+fn multihop_diagnostic_matrix() {
+    let mut inspect = golden_request(
+        Opcode::MemoryInspectReq,
+        include_bytes!("conformance/corpus/req_memory_inspect.bin"),
+    );
+    assert!(wire_field(&request_wire(inspect.clone()), "trace").is_none());
+    let RequestBody::MemoryInspect(inspect_request) = &mut inspect else {
+        panic!("expected MEMORY_INSPECT request");
+    };
+    assert!(!inspect_request.trace);
+    inspect_request.trace = true;
+    assert_eq!(
+        wire_field(&request_wire(inspect), "trace"),
+        Some(&Cbor::Bool(true))
+    );
+
+    let untraced = golden_response(
+        Opcode::RecallResp,
+        include_bytes!("conformance/corpus/resp_recall.bin"),
+    );
+    let untraced = response_wire(untraced);
+    for key in ["trace", "event_result"] {
+        assert!(wire_field(&untraced, key).is_none(), "{key}");
+    }
+
+    let ResponseBody::Recall(mut recall) = golden_response(
+        Opcode::RecallResp,
+        include_bytes!("conformance/corpus/resp_recall_trace.bin"),
+    ) else {
+        panic!("expected traced RECALL response");
+    };
+    let baseline = response_wire(ResponseBody::Recall(recall.clone()));
+    assert!(wire_field(wire_at(&baseline, &["trace", "diagnostics"]), "multihop").is_none());
+
+    let span = TraceSpan::new(2, 9).unwrap();
+    let citation = TraceCitation {
+        memory_id: mid(),
+        span,
+    };
+    recall.trace.as_mut().unwrap().diagnostics.multihop = Some(MultihopRecallTrace {
+        identity: RecallTraceIdentity {
+            build_id: "build".into(),
+            query_id: ServerRequestId(u128::from_be_bytes(RID)),
+            namespace_id: RID,
+            space_id: SPACE,
+            generation_id: FP,
+            records_frontier: 73,
+            overlay: Some(RecallTraceOverlay {
+                transaction_id: SID,
+                frontier: 79,
+            }),
+        },
+        slots: None,
+        clauses: None,
+        lanes: None,
+        dispositions: None,
+        ranks: None,
+        coverage: None,
+        hydration: Some(trace_sample(
+            2,
+            vec![RecallTraceHydration {
+                window_anchor_id: mid(),
+                outcome: RecallTraceHydrationOutcome::Returned,
+                tokens_used: 13,
+                witnesses: Some(trace_sample(1, vec![citation])),
+            }],
+        )),
+    });
+    let traced = response_wire(ResponseBody::Recall(recall));
+    let multihop = wire_at(&traced, &["trace", "diagnostics", "multihop"]);
+    assert_wire_bytes(multihop, &["identity", "generation_id"], &FP);
+    assert_eq!(
+        wire_at(multihop, &["hydration", "truncated"]),
+        &Cbor::Bool(true)
+    );
+    assert!(wire_field(multihop, "slots").is_none());
+
+    let receipt = ExtractionReceiptView {
+        status: ExtractionAttemptStatus::Incomplete,
+        overflow_count: Some(1),
+        stage_totals: Some(trace_sample(
+            1,
+            vec![ExtractionStageTotal {
+                stage: ExtractionStage::Resolve,
+                examined: 2,
+                dropped: 1,
+            }],
+        )),
+        candidates: Some(trace_sample(
+            2,
+            vec![ExtractionCandidateView {
+                candidate_id: SID,
+                disposition: ExtractionCandidateDisposition::Dropped {
+                    stage: ExtractionStage::Resolve,
+                    reason: ExtractionDropReason::AmbiguousEntity,
+                },
+            }],
+        )),
+    };
+    let mut inspect = sample_memory_inspect_response();
+    let baseline = response_wire(ResponseBody::MemoryInspect(Box::new(inspect.clone())));
+    assert!(wire_field(&baseline, "diagnostics").is_none());
+    assert!(wire_field(wire_at(&baseline, &["artifact"]), "receipt").is_none());
+    inspect.diagnostics = Some(MemoryInspectDiagnostics {
+        occurrences: Some(trace_sample(
+            1,
+            vec![InspectOccurrence {
+                citation,
+                local_id: 3,
+                canonical_id: TraceOccurrenceId {
+                    memory_id: mid(),
+                    local_id: 1,
+                },
+                event_id: Some(FP),
+                kind: InspectOccurrenceKind::Occurrence,
+                predicate_id: Some(17),
+                said_at_unix_nanos: EVENT_AT,
+                event_time: None,
+                mentions: None,
+            }],
+        )),
+        sieve: Some(trace_sample(
+            1,
+            vec![InspectSieve {
+                projection: InspectProjection::Relationships,
+                reason: InspectSieveReason::Pending,
+                count: 1,
+            }],
+        )),
+        ..Default::default()
+    });
+    inspect.artifact.receipt = Some(receipt.clone());
+    let inspected = response_wire(ResponseBody::MemoryInspect(Box::new(inspect)));
+    let occurrence = &wire_rows(&inspected, &["diagnostics", "occurrences", "rows"])[0];
+    assert_wire_bytes(occurrence, &["event_id"], &FP);
+
+    let mut encode = sample_encode_response_trace();
+    let encode_map = response_wire(ResponseBody::Encode(encode.clone()));
+    let stages = wire_rows(&encode_map, &["trace", "stages"]);
+    let extractor = stages
+        .iter()
+        .position(|stage| wire_field(stage, "name").and_then(Cbor::as_text) == Some("extractor"))
+        .unwrap();
+    assert!(wire_field(wire_at(&stages[extractor], &["artifact"]), "receipt").is_none());
+    encode.trace.as_mut().unwrap().stages[extractor]
+        .artifact
+        .as_mut()
+        .unwrap()
+        .receipt = Some(receipt);
+    let encode_map = response_wire(ResponseBody::Encode(encode));
+    let stages = wire_rows(&encode_map, &["trace", "stages"]);
+    let receipt = wire_at(&stages[extractor], &["artifact", "receipt"]);
+    assert_eq!(receipt, wire_at(&inspected, &["artifact", "receipt"]));
+    let candidate = &wire_rows(receipt, &["candidates", "rows"])[0];
+    assert_wire_bytes(candidate, &["candidate_id"], &SID);
+    assert_wire_text(candidate, &["disposition", "status"], "dropped");
+}
+
+const EVENT_PAGE_CEILING: u32 = 1_000;
+const EVENT_CURSOR_BYTES: [u8; 57] = [0xa5; 57];
+
+fn multihop_event_request_matrix(request: RecallRequest) -> Cbor {
+    let entity = EntityId::from_bytes(EID);
+    let other = EntityId::from_bytes(SID);
+    let predicate = PredicateId::from(0x1234_5678);
+    let operand = EventOperandWire::new([entity, other, entity], [predicate, predicate]).unwrap();
+    let projection = EventProjectionWire::Value {
+        schema_type: Some(EntityTypeId::from(0x8765_4321)),
+    };
+    let encode_operator = |operator| {
+        let request = RecallRequest {
+            event_operator: Some(operator),
+            ..request.clone()
+        };
+        validate_event_operator(&request, EVENT_PAGE_CEILING).unwrap();
+        request_wire(RequestBody::Recall(request))
+    };
+
+    let list = encode_operator(EventOperatorWire::List {
+        operand: operand.clone(),
+        projection: EventProjectionWire::EventId {},
+        cursor: None,
+        page_size: None,
+    });
+    let event = wire_at(&list, &["event_operator"]);
+    assert_wire_text(event, &["op"], "list");
+    assert_wire_text(event, &["projection", "kind"], "event_id");
+    assert!(wire_field(event, "cursor").is_none());
+    assert!(wire_field(event, "page_size").is_none());
+    let entity_ids = wire_at(event, &["operand", "entity_ids"]);
+    assert_eq!(
+        entity_ids,
+        &Cbor::Array(vec![Cbor::Bytes(EID.to_vec()), Cbor::Bytes(SID.to_vec())])
+    );
+    assert_eq!(
+        wire_at(event, &["operand", "predicate_ids"]),
+        &Cbor::Array(vec![Cbor::Integer(0x1234_5678u32.into())])
+    );
+    let mut repeated = list.clone();
+    set_wire_field(
+        &mut repeated,
+        &["event_operator", "operand", "entity_ids"],
+        Cbor::Array(
+            [
+                vec![Cbor::Bytes(EID.to_vec()); 32],
+                vec![Cbor::Bytes(SID.to_vec())],
+            ]
+            .concat(),
+        ),
+    );
+    assert_eq!(
+        decode_event_request(&wire_bytes(&repeated)),
+        decode_event_request(&wire_bytes(&list))
+    );
+
+    let count = encode_operator(EventOperatorWire::CountDistinct {
+        operand: operand.clone(),
+        projection,
+    });
+    let event = wire_at(&count, &["event_operator"]);
+    assert_wire_text(event, &["op"], "count_distinct");
+    assert_wire_text(event, &["projection", "kind"], "value");
+    assert_eq!(
+        wire_at(event, &["projection", "schema_type"]),
+        &Cbor::Integer(0x8765_4321u32.into())
+    );
+    for (key, value) in [
+        ("cursor", Cbor::Bytes(EVENT_CURSOR_BYTES.to_vec())),
+        ("page_size", Cbor::Integer(1u32.into())),
+    ] {
+        assert_bad_event_request(&count, &[key], value);
+    }
+
+    let intersect = encode_operator(EventOperatorWire::Intersect {
+        operands: vec![operand.clone(), EventOperandWire::new([other], []).unwrap()],
+        projection,
+        cursor: Some(EVENT_CURSOR_BYTES.to_vec().into()),
+        page_size: Some(EVENT_PAGE_CEILING),
+    });
+    let event = wire_at(&intersect, &["event_operator"]);
+    assert_wire_text(event, &["op"], "intersect");
+    assert_wire_bytes(event, &["cursor"], &EVENT_CURSOR_BYTES);
+    let operands = wire_at(event, &["operands"]).as_array().unwrap();
+    for (length, valid) in [(0, false), (1, false), (8, true), (9, false)] {
+        let mut map = intersect.clone();
+        set_wire_field(
+            &mut map,
+            &["event_operator", "operands"],
+            Cbor::Array(vec![operands[0].clone(); length]),
+        );
+        let result =
+            validate_event_operator(&decode_event_request(&wire_bytes(&map)), EVENT_PAGE_CEILING);
+        if valid {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(brain_core::Error::InvalidArgument(_))),
+                "{length} operands"
+            );
+        }
+    }
+    let mut mixed_operands = operands.clone();
+    set_wire_field(
+        &mut mixed_operands[1],
+        &["projection"],
+        wire_at(&list, &["event_operator", "projection"]).clone(),
+    );
+    assert_bad_event_request(&intersect, &["operands"], Cbor::Array(mixed_operands));
+
+    let mut truncated = wire_bytes(&intersect);
+    let cursor_offset = truncated
+        .windows(EVENT_CURSOR_BYTES.len())
+        .position(|bytes| bytes == EVENT_CURSOR_BYTES)
+        .unwrap();
+    truncated.truncate(cursor_offset + EVENT_CURSOR_BYTES.len() - 1);
+    assert_malformed(
+        "truncated cursor byte string",
+        RequestBody::decode(Opcode::RecallReq, &truncated),
+    );
+
+    let window = encode_operator(EventOperatorWire::TimeWindow {
+        operand,
+        projection: EventProjectionWire::Value { schema_type: None },
+        interval: EventInterval::new(EVENT_AT, EVENT_AT + 1).unwrap(),
+        cursor: None,
+        page_size: Some(1),
+    });
+    let event = wire_at(&window, &["event_operator"]);
+    assert_wire_text(event, &["op"], "time_window");
+    assert!(wire_field(wire_at(event, &["projection"]), "schema_type").is_none());
+    for end in [EVENT_AT, EVENT_AT - 1] {
+        assert_bad_event_request(
+            &window,
+            &["interval", "end_unix_nanos"],
+            Cbor::Integer(end.into()),
+        );
+    }
+    for (path, value) in [
+        (&["op"][..], Cbor::Text("unknown".into())),
+        (&["op"][..], Cbor::Integer(0u32.into())),
+        (&["cursor"][..], Cbor::Bool(true)),
+        (&["projection", "kind"][..], Cbor::Text("unknown".into())),
+        (
+            &["operand", "entity_ids"][..],
+            Cbor::Array(vec![Cbor::Bytes(vec![0; 15])]),
+        ),
+        (
+            &["operand", "entity_ids"][..],
+            Cbor::Array(vec![Cbor::Array(vec![Cbor::Integer(0u32.into()); 16])]),
+        ),
+    ] {
+        assert_bad_event_request(&window, path, value);
+    }
+    assert_bad_event_request(
+        &list,
+        &["projection", "schema_type"],
+        Cbor::Integer(1u32.into()),
+    );
+    for (key, mut filters) in [
+        (
+            "entity_ids",
+            (0u128..33)
+                .map(|id| Cbor::Bytes(id.to_be_bytes().to_vec()))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "predicate_ids",
+            (0u32..33).map(|id| Cbor::Integer(id.into())).collect(),
+        ),
+    ] {
+        assert_bad_event_request(&list, &["operand", key], Cbor::Array(filters.clone()));
+        filters.pop();
+        let mut map = list.clone();
+        set_wire_field(
+            &mut map,
+            &["event_operator", "operand", key],
+            Cbor::Array(filters),
+        );
+        validate_event_operator(&decode_event_request(&wire_bytes(&map)), EVENT_PAGE_CEILING)
+            .unwrap();
+    }
+
+    for (case, key, value) in [
+        ("zero page size", "page_size", Cbor::Integer(0u32.into())),
+        (
+            "over-limit page size",
+            "page_size",
+            Cbor::Integer((EVENT_PAGE_CEILING + 1).into()),
+        ),
+    ] {
+        let mut map = window.clone();
+        set_wire_field(&mut map, &["event_operator", key], value);
+        assert_invalid_event_request(case, decode_event_request(&wire_bytes(&map)));
+    }
+    let request = decode_event_request(&wire_bytes(&window));
+    for (case, want, resolved_cell) in [
+        ("want with event mode", Some(WantWire::Singular), None),
+        (
+            "cell with event mode",
+            None,
+            Some(ResolvedCell {
+                subject: EID,
+                predicate: "workspace:relates_to".into(),
+            }),
+        ),
+    ] {
+        let mixed = RecallRequest {
+            want,
+            resolved_cell,
+            ..request.clone()
+        };
+        assert_invalid_event_request(
+            case,
+            decode_event_request(&RequestBody::Recall(mixed).encode()),
+        );
+    }
+    intersect
+}
+
+fn decode_event_request(bytes: &[u8]) -> RecallRequest {
+    let RequestBody::Recall(request) = RequestBody::decode(Opcode::RecallReq, bytes).unwrap()
+    else {
+        panic!("expected explicit event request");
+    };
+    request
+}
+
+fn assert_invalid_event_request(case: &str, request: RecallRequest) {
+    let result = validate_event_operator(&request, EVENT_PAGE_CEILING);
+    assert!(
+        matches!(result, Err(brain_core::Error::InvalidArgument(_))),
+        "{case}: {result:?}"
+    );
+}
+
+fn assert_bad_event_request(request: &Cbor, path: &[&str], value: Cbor) {
+    let mut request = request.clone();
+    let path = [&["event_operator"][..], path].concat();
+    set_wire_field(&mut request, &path, value);
+    assert_malformed(
+        &path.join("."),
+        RequestBody::decode(Opcode::RecallReq, &wire_bytes(&request)),
+    );
+}
+
+fn multihop_event_result_matrix() -> Cbor {
+    let witness = EventWitnessWire {
+        memory_id: mid().to_be_bytes(),
+        span: TraceSpan::new(2, 9).unwrap(),
+    };
+    let witnesses = EventWitnessesWire::try_from(vec![witness]).unwrap();
+    let page_value = |value| EventPageValueWire::new(value, witnesses.clone()).unwrap();
+    let page = EventResultWire::CompletePage {
+        values: vec![page_value(EventValueWire::EventId { event_id: FP })],
+        next_cursor: Some(EVENT_CURSOR_BYTES.to_vec().into()),
+    };
+    let paged = event_response_wire(page, true);
+    let result = wire_at(&paged, &["event_result"]);
+    assert_wire_text(result, &["status"], "complete_page");
+    assert_wire_bytes(result, &["next_cursor"], &EVENT_CURSOR_BYTES);
+    let row = &wire_rows(result, &["values"])[0];
+    assert_wire_text(row, &["value", "kind"], "event_id");
+    assert_wire_bytes(row, &["value", "event_id"], &FP);
+    let wire_witness = &wire_rows(row, &["witnesses"])[0];
+    assert_wire_bytes(wire_witness, &["memory_id"], &witness.memory_id);
+    let mut bad_span = wire_witness.clone();
+    set_wire_field(&mut bad_span, &["span", "end"], Cbor::Integer(2u32.into()));
+    for (case, bad_witnesses) in [
+        ("missing page evidence", vec![]),
+        ("too many page witnesses", vec![wire_witness.clone(); 9]),
+        (
+            "wrong witness ID width",
+            vec![with_wire_field(
+                wire_witness.clone(),
+                "memory_id",
+                Cbor::Bytes(vec![0; 17]),
+            )],
+        ),
+        ("empty citation", vec![bad_span]),
+    ] {
+        let row = with_wire_field(row.clone(), "witnesses", Cbor::Array(bad_witnesses));
+        assert_bad_event_result(
+            &paged,
+            case,
+            with_wire_field(result.clone(), "values", Cbor::Array(vec![row])),
+        );
+    }
+    let mut bad_value = row.clone();
+    set_wire_field(
+        &mut bad_value,
+        &["value", "kind"],
+        Cbor::Text("unknown".into()),
+    );
+    assert_bad_event_result(
+        &paged,
+        "unknown projected value",
+        with_wire_field(result.clone(), "values", Cbor::Array(vec![bad_value])),
+    );
+
+    let map = event_response_wire(
+        EventResultWire::CompletePage {
+            values: vec![
+                page_value(EventValueWire::Entity {
+                    entity_id: EntityId::from_bytes(SID).into(),
+                }),
+                page_value(EventValueWire::Scalar {
+                    value: StatementValueWire::UnixNanos(EVENT_AT),
+                }),
+                page_value(EventValueWire::Scalar {
+                    value: StatementValueWire::Integer(-9),
+                }),
+            ],
+            next_cursor: None,
+        },
+        true,
+    );
+    let result = wire_at(&map, &["event_result"]);
+    let rows = wire_rows(result, &["values"]);
+    assert_wire_text(&rows[0], &["value", "kind"], "entity");
+    assert_wire_bytes(&rows[0], &["value", "entity_id"], &SID);
+    for row in &rows[1..] {
+        assert_wire_text(row, &["value", "kind"], "scalar");
+    }
+    assert!(wire_field(result, "next_cursor").is_none());
+    let empty = event_response_wire(
+        EventResultWire::CompletePage {
+            values: vec![],
+            next_cursor: None,
+        },
+        true,
+    );
+    assert!(wire_rows(&empty, &["event_result", "values"]).is_empty());
+
+    for (total, witnesses, more_witnesses) in [
+        (0, EventWitnessesWire::default(), false),
+        (
+            u64::MAX,
+            EventWitnessesWire::try_from(
+                (0..8u8)
+                    .map(|index| EventWitnessWire {
+                        memory_id: [index; 16],
+                        span: witness.span,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            true,
+        ),
+    ] {
+        let map = event_response_wire(
+            EventResultWire::CompleteCount {
+                total,
+                witnesses,
+                more_witnesses,
+            },
+            !more_witnesses,
+        );
+        let result = wire_at(&map, &["event_result"]);
+        assert_wire_text(result, &["status"], "complete_count");
+        assert_eq!(wire_at(result, &["total"]), &Cbor::Integer(total.into()));
+        assert_eq!(
+            wire_rows(result, &["witnesses"]).len(),
+            if total == 0 { 0 } else { 8 }
+        );
+        assert_eq!(
+            wire_at(result, &["more_witnesses"]),
+            &Cbor::Bool(more_witnesses)
+        );
+        assert!(wire_field(result, "next_cursor").is_none());
+        assert_bad_event_result(
+            &map,
+            "count with next cursor",
+            with_wire_field(
+                result.clone(),
+                "next_cursor",
+                Cbor::Bytes(EVENT_CURSOR_BYTES.to_vec()),
+            ),
+        );
+    }
+    for (reason, tag) in [
+        (
+            EventIncompleteReasonWire::WorkBudgetExhausted,
+            "work_budget_exhausted",
+        ),
+        (
+            EventIncompleteReasonWire::DeadlineExceeded,
+            "deadline_exceeded",
+        ),
+        (
+            EventIncompleteReasonWire::PageBudgetExhausted,
+            "page_budget_exhausted",
+        ),
+    ] {
+        let map = event_response_wire(EventResultWire::Incomplete { reason }, false);
+        let result = wire_at(&map, &["event_result"]);
+        assert_wire_text(result, &["status"], "incomplete");
+        assert_wire_text(result, &["reason"], tag);
+        assert_eq!(result.as_map().unwrap().len(), 2);
+        for (key, value) in [
+            ("total", Cbor::Integer(0u32.into())),
+            ("next_cursor", Cbor::Bytes(EVENT_CURSOR_BYTES.to_vec())),
+            ("status", Cbor::Text("unknown".into())),
+            ("reason", Cbor::Text("unknown".into())),
+        ] {
+            assert_bad_event_result(&map, key, with_wire_field(result.clone(), key, value));
+        }
+    }
+    paged
+}
+
+fn event_response_wire(result: EventResultWire, evidence_complete: bool) -> Cbor {
+    let frame = RecallResponseFrame::for_event(result.clone(), None);
+    assert_eq!(frame.event_result, Some(result));
+    assert!(frame.is_final);
+    assert_eq!(frame.shape, AnswerShapeWire::Passages);
+    assert_eq!(frame.shape_disposition, ShapeDispositionWire::NotDeclared);
+    assert_eq!(frame.evidence_complete, evidence_complete);
+    assert_eq!(frame.cumulative_count, 0);
+    assert!(frame.memories.is_empty());
+    assert!(frame.claims.is_empty());
+    assert!(frame.claims_next_cursor.is_empty());
+    assert!(frame.cell.is_none());
+    response_wire(ResponseBody::Recall(frame))
+}
+
+fn assert_bad_event_result(response: &Cbor, case: &str, result: Cbor) {
+    let bytes = wire_bytes(&with_wire_field(response.clone(), "event_result", result));
+    assert_malformed(case, ResponseBody::decode(Opcode::RecallResp, &bytes));
 }
 
 #[test]

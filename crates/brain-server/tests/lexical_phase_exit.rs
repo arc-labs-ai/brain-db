@@ -217,8 +217,7 @@ fn read_only_hits(
         .space(space)
         .root()
         .to_path_buf();
-    let dirs =
-        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let dirs = support_harness::offline_lexical_dirs(stores, shard_dir.parent().unwrap());
     let retriever =
         TantivyLexicalRetriever::new(brain_ops::index::text_indexer::lexical_indexes(dirs));
     let hits = retriever
@@ -293,10 +292,10 @@ fn retrieve_memory_hits(
     );
     let stores = brain_planner::executor::context::NamespaceStores::try_new(shard, shard_dir)
         .expect("reconcile shard catalog post-stop");
-    let dirs =
-        brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(stores.catalog().clone());
+    let dirs = support_harness::offline_lexical_dirs(stores, shard_dir.parent().unwrap());
     let address = SpaceAddress::new(namespace, space);
-    let startup = SpaceLexical::open(&dirs, address).expect("open space lexical index post-stop");
+    let startup =
+        SpaceLexical::open(dirs.as_ref(), address).expect("open space lexical index post-stop");
     {
         assert!(
             matches!(startup.memory_status, IndexStatus::Ready),

@@ -2,7 +2,7 @@ pub const SCAN_ROWS: u64 = 4096;
 pub const LEXICAL_CANDIDATES: u64 = 65_536;
 /// Maximum number of memories requested by one recall.
 pub const MAX_RECALL_RESULTS: u32 = 1000;
-pub const STATEMENT_CANDIDATES: u64 = MAX_RECALL_RESULTS as u64;
+pub const STATEMENT_CANDIDATES: u64 = 1000;
 /// Maximum statement evidence lookups per recall. Exhaustion stops only the statement lane.
 pub const STATEMENT_EVIDENCE_LOOKUPS: usize = 64;
 /// Maximum decoded statement citations per recall. Exhaustion stops only the statement lane.
@@ -23,3 +23,187 @@ pub const TXN_OVERLAY_ENTRIES: usize = 4096;
 pub const STALE_EVIDENCE_CLAIMS: usize = 32;
 /// Maximum number of `DerivedFrom` edges used to assess one summary's coverage.
 pub const CONSOLIDATED_SOURCES: usize = 32;
+
+/// Statement retrieval shares its lane across these evidence and document kinds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatementBucket {
+    Facts,
+    OccurrencesAndRelationships,
+    GeneratedQuestions,
+}
+
+impl StatementBucket {
+    const fn index(self) -> usize {
+        match self {
+            Self::Facts => 0,
+            Self::OccurrencesAndRelationships => 1,
+            Self::GeneratedQuestions => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatementWork {
+    candidates: u64,
+    evidence_lookups: u64,
+    decoded_citations: u64,
+}
+
+impl StatementWork {
+    #[must_use]
+    pub const fn new(candidates: u64, evidence_lookups: u64, decoded_citations: u64) -> Self {
+        Self {
+            candidates,
+            evidence_lookups,
+            decoded_citations,
+        }
+    }
+
+    #[must_use]
+    pub const fn candidates(self) -> u64 {
+        self.candidates
+    }
+
+    #[must_use]
+    pub const fn evidence_lookups(self) -> u64 {
+        self.evidence_lookups
+    }
+
+    #[must_use]
+    pub const fn decoded_citations(self) -> u64 {
+        self.decoded_citations
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatementKindBudgets {
+    total: StatementWork,
+    buckets: [StatementWork; 3],
+}
+
+impl StatementKindBudgets {
+    #[must_use]
+    pub fn new(admitted_candidates: u64) -> Self {
+        let candidates = admitted_candidates.min(STATEMENT_CANDIDATES);
+        let (lookups, citations) = if candidates == 0 {
+            (0, 0)
+        } else {
+            (
+                STATEMENT_EVIDENCE_LOOKUPS as u64,
+                STATEMENT_DECODED_CITATIONS as u64,
+            )
+        };
+        let facts = StatementWork::new(candidates / 2, lookups / 2, citations / 2);
+        let documents = StatementWork::new(candidates / 4, lookups / 4, citations / 4);
+        let questions = StatementWork::new(
+            candidates - facts.candidates - documents.candidates,
+            lookups - facts.evidence_lookups - documents.evidence_lookups,
+            citations - facts.decoded_citations - documents.decoded_citations,
+        );
+        Self {
+            total: StatementWork::new(candidates, lookups, citations),
+            buckets: [facts, documents, questions],
+        }
+    }
+
+    #[must_use]
+    pub const fn total(self) -> StatementWork {
+        self.total
+    }
+
+    #[must_use]
+    pub const fn allowance(self, kind: StatementBucket) -> StatementWork {
+        self.buckets[kind.index()]
+    }
+
+    /// Each demand includes work already spent by that bucket. Only allowance
+    /// beyond a bucket's demand can move, in facts, documents, questions order.
+    #[must_use]
+    pub fn redistribute(
+        self,
+        facts: StatementWork,
+        documents: StatementWork,
+        questions: StatementWork,
+    ) -> Self {
+        let demand = [facts, documents, questions];
+        let candidates = redistribute(
+            self.buckets.map(StatementWork::candidates),
+            demand.map(StatementWork::candidates),
+            self.total.candidates,
+        );
+        let lookups = redistribute(
+            self.buckets.map(StatementWork::evidence_lookups),
+            demand.map(StatementWork::evidence_lookups),
+            self.total.evidence_lookups,
+        );
+        let citations = redistribute(
+            self.buckets.map(StatementWork::decoded_citations),
+            demand.map(StatementWork::decoded_citations),
+            self.total.decoded_citations,
+        );
+        Self {
+            total: self.total,
+            buckets: std::array::from_fn(|i| {
+                StatementWork::new(candidates[i], lookups[i], citations[i])
+            }),
+        }
+    }
+}
+
+fn redistribute(initial: [u64; 3], demand: [u64; 3], total: u64) -> [u64; 3] {
+    let mut allowed = std::array::from_fn(|i| initial[i].min(demand[i]));
+    let mut spare = total - allowed.iter().sum::<u64>();
+    for (allowed, demand) in allowed.iter_mut().zip(demand) {
+        let grant = (demand - *allowed).min(spare);
+        *allowed += grant;
+        spare -= grant;
+    }
+    allowed
+}
+
+/// Independent reserve for posting probes and candidate materialization.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReverseWorkBudget {
+    probes: u64,
+    candidates: u64,
+}
+
+impl ReverseWorkBudget {
+    #[must_use]
+    pub const fn reserve() -> Self {
+        Self {
+            probes: SCAN_ROWS,
+            candidates: SCAN_ROWS / 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn probes(self) -> u64 {
+        self.probes
+    }
+
+    #[must_use]
+    pub const fn candidates(self) -> u64 {
+        self.candidates
+    }
+
+    /// Charge before a probe, including probes that return denied or duplicate rows.
+    #[must_use]
+    pub fn charge_probe(&mut self) -> bool {
+        charge(&mut self.probes)
+    }
+
+    /// Charge before materializing a candidate from the postings.
+    #[must_use]
+    pub fn charge_candidate(&mut self) -> bool {
+        charge(&mut self.candidates)
+    }
+}
+
+fn charge(remaining: &mut u64) -> bool {
+    let Some(next) = remaining.checked_sub(1) else {
+        return false;
+    };
+    *remaining = next;
+    true
+}

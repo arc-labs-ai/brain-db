@@ -22,6 +22,7 @@
 //! Lock order: the slot map, then the residency ledger, then a slot's state.
 //! None of them is held across I/O on an executor thread or an `.await`.
 
+mod event_pages;
 mod hints;
 mod metrics;
 mod open;
@@ -42,8 +43,9 @@ use std::time::{Duration, Instant};
 use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
-    ResidentSpaceRead, ResidentSpaceRecords, SpaceReadCapacity, SpaceStoreAdmission,
-    SpaceStoreBudgetError, SpaceStoreOpenAttempt, SpaceStoreResource,
+    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, SpaceAccessError,
+    SpaceReadCapacity, SpaceStoreAdmission, SpaceStoreBudgetError, SpaceStoreOpenAttempt,
+    SpaceStoreResource,
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
@@ -53,6 +55,7 @@ use super::custody::{CustodyCache, NamespaceCustody};
 use super::errors::{owner_faulted, space_retiring, unavailable};
 use super::TransactionReaderPurpose;
 
+pub use event_pages::{EventCursor, EventCursorBinding};
 pub use hints::{HintObservation, SpaceWorkHints};
 use metrics::ReadAcquisition;
 pub use metrics::{
@@ -309,10 +312,12 @@ pub struct SpaceRegistry<J: LaneWork> {
     /// Serializes admission with withdrawal and shutdown's slot extraction.
     publication: Mutex<()>,
     generation_hooks: Arc<dyn GenerationHooks<J>>,
-    custody: CustodyCache,
+    custody: Arc<CustodyCache>,
     source: SlotSource,
     bounds: RegistryBounds,
     read_capacity: SpaceReadCapacity,
+    event_pages: Arc<event_pages::EventPages>,
+    lexical_reader: std::sync::OnceLock<Arc<dyn brain_index::LexicalRetriever>>,
     metrics: Arc<RegistryMetrics>,
     /// Callers waiting for another caller's cold open, across every slot.
     open_waiters: AtomicUsize,
@@ -331,7 +336,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// usable budget or read lane.
     pub fn new(
         source: SlotSource,
-        custody: CustodyCache,
+        custody: Arc<CustodyCache>,
         bounds: RegistryBounds,
         generation_hooks: Arc<dyn GenerationHooks<J>>,
     ) -> Result<Self, OpError> {
@@ -340,6 +345,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             .map_err(|error| OpError::Internal(format!("space read capacity: {error}")))?;
         let residency = Residency::new(&bounds)
             .map_err(|error| OpError::Internal(format!("space store budget: {error}")))?;
+        let event_pages = Arc::new(event_pages::EventPages::new(read_capacity)?);
         let metrics = Arc::new(RegistryMetrics::default());
         metrics.record_replay_retired_skipped(source.replay_retired_skipped());
         Ok(Self {
@@ -351,6 +357,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
             source,
             bounds,
             read_capacity,
+            event_pages,
+            lexical_reader: std::sync::OnceLock::new(),
             metrics,
             open_waiters: AtomicUsize::new(0),
             open_ewma_us: AtomicU64::new(0),
@@ -359,6 +367,17 @@ impl<J: LaneWork> SpaceRegistry<J> {
             #[cfg(test)]
             next_read_refusal: Mutex::default(),
         })
+    }
+
+    pub fn install_lexical_reader(&self, reader: Arc<dyn brain_index::LexicalRetriever>) {
+        assert!(
+            self.lexical_reader.set(reader).is_ok(),
+            "the shard installs one lexical reader"
+        );
+    }
+
+    pub fn lexical_reader(&self) -> Option<&Arc<dyn brain_index::LexicalRetriever>> {
+        self.lexical_reader.get()
     }
 
     pub fn bounds(&self) -> &RegistryBounds {
@@ -400,7 +419,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
         if let Some(deadline) = query_deadline {
             deadline.check().map_err(OpError::RecallInterrupted)?;
         }
-        let read = self.admit_read(&published, Some(acquisition))?;
+        let read = self
+            .admit_read(&published, Some(acquisition))
+            .map_err(|error| match error {
+                slot::SlotReadError::Refused(
+                    cause @ ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
+                ) => OpError::space_records(cause, OpError::RecallRecords),
+                other => other.into(),
+            })?;
         Ok((published, read))
     }
 
@@ -408,7 +434,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         &self,
         published: &PublishedRead,
         counted: Option<ReadAcquisition>,
-    ) -> Result<SlotRead, OpError> {
+    ) -> Result<SlotRead, slot::SlotReadError> {
         #[cfg(test)]
         let permit = self
             .next_read_refusal
@@ -579,6 +605,15 @@ impl<J: LaneWork> SpaceRegistry<J> {
     fn withdraw(&self, published: Arc<PublishedRead>) {
         let _publication = self.publication.lock();
         published.withdraw();
+        if let (Some(lexical), Ok(identity)) = (
+            self.lexical_reader(),
+            crate::shard::tantivy_recovery::lexical_identity(published.identity()),
+        ) {
+            let space =
+                brain_index::SpaceAddress::new(published.namespace(), published.identity().space());
+            lexical.withdraw_generation(space, identity);
+        }
+        self.event_pages.withdraw(&published);
         self.generation_hooks.withdrawn(published.identity());
     }
 
@@ -786,6 +821,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self.report().log(ReportPhase::Shutdown);
         let slots: Vec<(SlotKey, Arc<Slot<J>>)> = {
             let _publication = self.publication.lock();
+            self.event_pages.close();
             self.slots.lock().drain().collect()
         };
         for (key, slot) in slots {

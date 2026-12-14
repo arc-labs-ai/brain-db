@@ -1152,6 +1152,7 @@ fn recall_body(cue: &str) -> brain_protocol::RecallRequest {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     }
 }
 

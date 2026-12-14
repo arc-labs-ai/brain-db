@@ -367,7 +367,8 @@ pub struct StatementHistoryRequest {
     pub act_as: Option<ActAs>,
 }
 
-/// `STATEMENT_LIST` (`0x0146`).
+/// `STATEMENT_LIST` (`0x0146`). Lists canonical entity-subject facts with a
+/// live cited source in the effective namespace and space.
 ///
 /// Empty fields:
 /// - `subject == [0;16]` → no subject filter.
@@ -375,8 +376,8 @@ pub struct StatementHistoryRequest {
 /// - `kind == 0` → no kind filter; otherwise matches `StatementKindWire`.
 /// - `time_range_*_unix_nanos == 0` → no time bound.
 ///
-/// `limit` must be in `1..=1000`. `cursor` is opaque (reserved for a
-/// later streaming cut).
+/// `limit` must be in `1..=1000`. Use an empty `cursor` for the first page
+/// and echo `next_cursor` with the same filters to continue.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementListRequest {
     #[serde(with = "serde_bytes")]
@@ -393,8 +394,7 @@ pub struct StatementListRequest {
     /// Effective identity this list runs as, on behalf of the authenticated
     /// connection principal. `None` (the common case, and omitted on the wire)
     /// means the op runs as the connection's own key-bound identity. The list
-    /// is scoped to the effective `(namespace, space)`, so it enumerates only
-    /// that tenant's statements.
+    /// is scoped to the effective `(namespace, space)`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -1015,18 +1015,28 @@ impl StatementHistoryResponseFrame {
     }
 }
 
-/// Single-frame snapshot reply for `STATEMENT_LIST` (`0x01C6`).
-/// Mirrors `EntityListResponseFrame`. A later cut splits into
-/// per-batch streaming + cursor pagination.
+/// Single-frame page of canonical facts for `STATEMENT_LIST` (`0x01C6`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementListResponseFrame {
     pub items: Vec<StatementView>,
+    /// Opaque continuation. Empty when no further fact matches the filters.
     pub next_cursor: Vec<u8>,
+    /// Number of facts carried in this frame.
     pub cumulative_count: u32,
     pub is_final: bool,
 }
 
 impl StatementListResponseFrame {
+    #[must_use]
+    pub fn from_page(items: Vec<StatementView>, next_cursor: Vec<u8>) -> Self {
+        Self {
+            cumulative_count: items.len() as u32,
+            items,
+            next_cursor,
+            is_final: true,
+        }
+    }
+
     #[must_use]
     pub fn is_final(&self) -> bool {
         self.is_final

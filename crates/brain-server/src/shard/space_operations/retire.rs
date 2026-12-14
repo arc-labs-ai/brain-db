@@ -304,6 +304,11 @@ impl SpaceOperations {
         let draining = Instant::now();
         let retired = close_drained(generation).await;
         let drain = draining.elapsed();
+        let lexical_closed = self
+            .lexical
+            .close_space(key.namespace(), key.space())
+            .await
+            .map_err(RetireError::lexical_close);
         let operations = Arc::clone(&self);
         let erased = glommio::executor()
             .spawn_blocking(move || {
@@ -313,7 +318,8 @@ impl SpaceOperations {
                     space_id = %key.space().0,
                 )
                 .entered();
-                let outcome = operations.erase(&order, lsn, keys, memories, drain);
+                let outcome = lexical_closed
+                    .and_then(|()| operations.erase(&order, lsn, keys, memories, drain));
                 operations.settle(key, &slot, retired, &order, lsn, outcome)
             })
             .await;

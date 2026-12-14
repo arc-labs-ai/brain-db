@@ -11,12 +11,18 @@
 //!   withdraws, tombstoned as [`TombstoneReason::ExtractorRetraction`].
 
 use crate::StatementWriteTransaction;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use brain_core::nodes::{
+    statement::{CanonicalFact, EvidenceSpan},
+    EpisodeId, EventContribution, EventId, EventIdentity, EventInterval, EventParticipant,
+    EventRecord, EventRole, EventSourceKey, EventTime, EventTimeAnchor, EventTimeBasis,
+    EventTimePrecision, EventTimes, UnresolvedEventTimeReason,
+};
 use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
 use brain_core::{
-    EdgeKindRef, EntityId, EntityTypeId, ExtractorId, MemoryId, NamespaceId, NodeRef, Relation,
-    RelationId, RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId,
+    EdgeKindRef, EntityId, EntityTypeId, ExtractorId, MemoryId, NamespaceId, NodeRef, PredicateId,
+    Relation, RelationId, RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId,
     StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
 };
 use brain_storage::{wal::Lsn, SpaceIdentity};
@@ -46,10 +52,7 @@ use crate::space_settlement::{
     apply_transition, FailureCause, Obligation, ProgressChange, SettlementError, Stage, Transition,
     WriteKey,
 };
-use crate::statement::{
-    pack_evidence_ids, statement_create, statement_tombstone, write_statement_rows,
-    StatementOpError,
-};
+use crate::statement::{pack_evidence_ids, statement_tombstone, StatementOpError};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::edge::{
     derived_by, link, origin as edge_origin, zero_disambiguator, EdgeData, EdgeOpError,
@@ -70,10 +73,23 @@ use crate::tables::statement::{
 };
 
 mod batch;
+mod documents;
+mod receipts;
 mod requeue;
 pub use batch::{
     check_space_derivations, check_space_derivations_restarting, commit_space_derivations,
     SpaceDerivationBatchCheck, MAX_DERIVATIONS_PER_RECORD,
+};
+pub use documents::{
+    bounded_source_documents, erase_derived_search_documents, read_derived_search_document,
+    read_space_search_documents, DerivedDocumentKind, DerivedDocumentPath, DerivedSearchDocument,
+};
+pub use receipts::{
+    erase_extraction_receipts, read_extraction_receipt, read_source_extraction_receipt,
+    DerivationCandidateKey, ExtractionAttempt, ExtractionAttemptStatus,
+    ExtractionCandidateDisposition, ExtractionCandidateProposal, ExtractionDropReason,
+    ExtractionDropStage, ExtractionOverflow, ExtractionReceipt, ExtractionTarget,
+    MAX_DERIVATION_CANDIDATES,
 };
 pub use requeue::{
     apply_space_derivation_requeue, preview_space_derivation_requeue, DerivationRequeue,
@@ -92,14 +108,8 @@ const RETRACTION_CELL_ROWS: usize = 512;
 const MAX_REQUEST_EVIDENCE: usize = 8;
 const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
-type DerivationSourceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
-const DERIVED_SOURCES: TableDefinition<DerivationSourceKey, &[u8]> =
-    TableDefinition::new("__space_derivation_sources");
-const RELATION_SOURCE: u8 = 0;
-const QUESTION_SOURCE: u8 = 1;
-const CLAIM_SOURCE: u8 = 2;
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
-const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 1;
+const RECEIPT_BASE_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 2;
 const BODY_PURPOSE: &str = "brain:space-derivation";
 const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest";
 /// The entity type no declared type uses; it separates receipt digests from
@@ -113,6 +123,16 @@ const ORIGIN_REQUEST: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceDerivationInvalid {
+    #[error("invalid source span")]
+    SourceSpan,
+    #[error("a derived float must be finite")]
+    NonFiniteValue,
+    #[error("invalid extraction attempt or candidate set")]
+    CandidateSet,
+    #[error("invalid typed event proposal")]
+    Event,
+    #[error("invalid normalized lexical terms")]
+    LexicalTerms,
     #[error("invalid occurrence projection")]
     Occurrence,
     #[error("invalid derived question")]
@@ -141,8 +161,6 @@ pub enum SpaceDerivationInvalid {
     Confidence,
     #[error("statement kind Custom({byte}) aliases a built-in kind byte")]
     NonCanonicalKind { byte: u8 },
-    #[error("an Event statement requires an event time")]
-    EventWithoutTime,
     #[error("only an Event statement carries an event time")]
     TimeOnNonEvent,
     #[error("more than {limit} derived {what}")]
@@ -256,6 +274,17 @@ pub struct SourceSpan {
 }
 
 impl SourceSpan {
+    pub fn from_evidence(evidence: EvidenceSpan) -> Self {
+        Self {
+            start: evidence.start(),
+            end: evidence.end(),
+        }
+    }
+
+    pub fn in_memory(self, memory: MemoryId, text: &str) -> Option<EvidenceSpan> {
+        EvidenceSpan::new(memory, text, self.start, self.end).ok()
+    }
+
     pub fn locate(turn: &str, quote: &str) -> Result<Self, CandidateRefusal> {
         if quote.trim().is_empty() || quote.len() > MAX_DERIVED_TEXT_BYTES {
             return Err(CandidateRefusal::InvalidQuote);
@@ -398,6 +427,17 @@ impl ClaimRoles {
         ))
     }
 
+    fn evidence_span(self) -> SourceSpan {
+        SourceSpan {
+            start: self
+                .actor
+                .start
+                .min(self.predicate.start)
+                .min(self.object.start),
+            end: self.actor.end.max(self.predicate.end).max(self.object.end),
+        }
+    }
+
     pub fn validate(self, turn: &str) -> Result<(), CandidateRefusal> {
         [
             Some(self.actor),
@@ -461,7 +501,7 @@ impl QualifiedName {
 
 /// A graph node: an entity of this record by ordinal, an entity already in the
 /// generation, or the record's extraction memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DerivedNode {
     Derived(u16),
     Existing(EntityId),
@@ -471,6 +511,7 @@ pub enum DerivedNode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DerivedObject {
     Text(String),
+    Value(StatementValue),
     Node(DerivedNode),
 }
 
@@ -582,6 +623,8 @@ pub struct DerivedStatement {
     is_stateful: bool,
     event_at_unix_nanos: Option<u64>,
     roles: Option<ClaimRoles>,
+    citation: Option<DerivedCitation>,
+    occurrence_span: Option<SourceSpan>,
     answer: Option<SourceSpan>,
 }
 
@@ -603,14 +646,13 @@ impl DerivedStatement {
         if !kind.is_canonical() {
             return Err(SpaceDerivationInvalid::NonCanonicalKind { byte: kind.as_u8() });
         }
-        match (kind == StatementKind::Event, event_at_unix_nanos.is_some()) {
-            (true, false) => return Err(SpaceDerivationInvalid::EventWithoutTime),
-            (false, true) => return Err(SpaceDerivationInvalid::TimeOnNonEvent),
-            _ => {}
+        if kind != StatementKind::Event && event_at_unix_nanos.is_some() {
+            return Err(SpaceDerivationInvalid::TimeOnNonEvent);
         }
         require_node(subject)?;
         match &object {
             DerivedObject::Text(text) => require_text(text)?,
+            DerivedObject::Value(value) => validate_value(value)?,
             DerivedObject::Node(DerivedNode::Memory) => {
                 return Err(SpaceDerivationInvalid::MemoryObject);
             }
@@ -627,12 +669,19 @@ impl DerivedStatement {
             is_stateful,
             event_at_unix_nanos,
             roles: None,
+            citation: None,
+            occurrence_span: None,
             answer: None,
         })
     }
 
     pub fn with_roles(mut self, roles: ClaimRoles) -> Self {
         self.roles = Some(roles);
+        self
+    }
+
+    pub fn with_evidence_span(mut self, evidence: EvidenceSpan) -> Self {
+        self.citation = Some(evidence.into());
         self
     }
 
@@ -662,7 +711,7 @@ impl DerivedStatement {
         let summary = format!("{}: {evidence}", assertion.predicate());
         let carry = MAX_DERIVED_TEXT_BYTES.saturating_sub(text.len());
         text.push_str(&summary[..summary.floor_char_boundary(summary.len().min(carry))]);
-        Self::new(
+        let mut document = Self::new(
             id,
             StatementKind::Fact,
             DerivedNode::Memory,
@@ -672,7 +721,9 @@ impl DerivedStatement {
             extractor,
             false,
             None,
-        )
+        )?;
+        document.occurrence_span = Some(assertion.evidence());
+        Ok(document)
     }
 
     fn is_occurrence_document(&self) -> bool {
@@ -724,7 +775,7 @@ impl DerivedStatement {
     fn nodes(&self) -> impl Iterator<Item = DerivedNode> + '_ {
         let object = match &self.object {
             DerivedObject::Node(node) => Some(*node),
-            DerivedObject::Text(_) => None,
+            DerivedObject::Text(_) | DerivedObject::Value(_) => None,
         };
         std::iter::once(self.subject).chain(object)
     }
@@ -808,6 +859,261 @@ impl DerivedRelation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DerivedCitation {
+    source: MemoryId,
+    span: SourceSpan,
+}
+
+impl From<EvidenceSpan> for DerivedCitation {
+    fn from(span: EvidenceSpan) -> Self {
+        Self {
+            source: span.memory_id(),
+            span: SourceSpan::from_evidence(span),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DerivedEventIdentity<Id> {
+    id: Id,
+    citation: Option<DerivedCitation>,
+}
+
+impl<Id: Copy> From<EventIdentity<Id>> for DerivedEventIdentity<Id> {
+    fn from(identity: EventIdentity<Id>) -> Self {
+        Self {
+            id: identity.id(),
+            citation: match identity {
+                EventIdentity::Canonical(_) => None,
+                EventIdentity::Corroborated { citation, .. } => Some(citation.into()),
+            },
+        }
+    }
+}
+
+impl<Id: Copy> DerivedEventIdentity<Id> {
+    fn resolve(
+        self,
+        check: &impl Fn(DerivedCitation) -> Result<Option<EvidenceSpan>, SpaceDerivationError>,
+    ) -> Result<Option<EventIdentity<Id>>, SpaceDerivationError> {
+        match self.citation {
+            Some(citation) => Ok(
+                check(citation)?.map(|citation| EventIdentity::Corroborated {
+                    id: self.id,
+                    citation,
+                }),
+            ),
+            None => Ok(Some(EventIdentity::Canonical(self.id))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+enum DerivedEventTime {
+    Resolved {
+        start: u64,
+        end: u64,
+        precision: EventTimePrecision,
+        source: crate::space_occurrence::EventTimeSource,
+    },
+    Unresolved(UnresolvedEventTimeReason),
+}
+
+impl From<EventTime> for DerivedEventTime {
+    fn from(time: EventTime) -> Self {
+        match time {
+            EventTime::Resolved {
+                interval,
+                precision,
+                basis,
+            } => Self::Resolved {
+                start: interval.start_unix_nanos(),
+                end: interval.end_unix_nanos(),
+                precision,
+                source: match basis {
+                    EventTimeBasis::DeclaredTimestamp { source } => {
+                        crate::space_occurrence::EventTimeSource::DeclaredTimestamp { source }
+                    }
+                    EventTimeBasis::SourceExpression { expression, anchor } => {
+                        crate::space_occurrence::EventTimeSource::SourceExpression {
+                            expression: expression.into(),
+                            anchor: anchor.memory(),
+                            anchor_unix_nanos: anchor.unix_nanos(),
+                            utc_offset_seconds: anchor.utc_offset_seconds(),
+                        }
+                    }
+                },
+            },
+            EventTime::Unresolved { reason } => Self::Unresolved(reason),
+        }
+    }
+}
+
+impl DerivedEventTime {
+    fn resolve(
+        self,
+        live: impl Fn(MemoryId) -> Result<bool, SpaceDerivationError>,
+        check: &impl Fn(DerivedCitation) -> Result<Option<EvidenceSpan>, SpaceDerivationError>,
+    ) -> Result<EventTime, SpaceDerivationError> {
+        use crate::space_occurrence::EventTimeSource;
+        let (start, end, precision, source) = match self {
+            Self::Resolved {
+                start,
+                end,
+                precision,
+                source,
+            } => (start, end, precision, source),
+            Self::Unresolved(reason) => return Ok(EventTime::Unresolved { reason }),
+        };
+        let basis = match source {
+            EventTimeSource::DeclaredTimestamp { source } if live(source)? => {
+                EventTimeBasis::DeclaredTimestamp { source }
+            }
+            EventTimeSource::SourceExpression {
+                expression,
+                anchor,
+                anchor_unix_nanos,
+                utc_offset_seconds,
+            } if live(anchor)? => {
+                let Some(expression) = check(DerivedCitation {
+                    source: expression.memory(),
+                    span: SourceSpan {
+                        start: expression.start(),
+                        end: expression.end(),
+                    },
+                })?
+                else {
+                    return Ok(EventTime::Unresolved {
+                        reason: UnresolvedEventTimeReason::MissingAnchor,
+                    });
+                };
+                EventTimeBasis::SourceExpression {
+                    expression,
+                    anchor: EventTimeAnchor::new(anchor, anchor_unix_nanos, utc_offset_seconds),
+                }
+            }
+            _ => {
+                return Ok(EventTime::Unresolved {
+                    reason: UnresolvedEventTimeReason::MissingAnchor,
+                })
+            }
+        };
+        Ok(EventTime::Resolved {
+            interval: EventInterval::new(start, end).map_err(|_| SpaceDerivationInvalid::Event)?,
+            precision,
+            basis,
+        })
+    }
+}
+
+/// An occurrence proposed against an extracted fact and its source citation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DerivedEvent {
+    key: DerivationCandidateKey,
+    identity: DerivedEventIdentity<EventId>,
+    episode: Option<DerivedEventIdentity<EpisodeId>>,
+    fact: StatementId,
+    participants: Vec<(DerivedNode, EventRole)>,
+    time: DerivedEventTime,
+    said_at_unix_nanos: Option<u64>,
+}
+
+impl DerivedEvent {
+    pub fn new(
+        key: DerivationCandidateKey,
+        identity: EventIdentity<EventId>,
+        episode: Option<EventIdentity<EpisodeId>>,
+        fact: StatementId,
+        participants: Vec<(DerivedNode, EventRole)>,
+        time: EventTime,
+        said_at_unix_nanos: Option<u64>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        let event = Self {
+            key,
+            identity: identity.into(),
+            episode: episode.map(Into::into),
+            fact,
+            participants,
+            time: time.into(),
+            said_at_unix_nanos,
+        };
+        event.validate()?;
+        Ok(event)
+    }
+
+    pub fn id(&self) -> EventId {
+        self.identity.id
+    }
+
+    fn validate(&self) -> Result<(), SpaceDerivationInvalid> {
+        require_id(self.id().to_bytes())?;
+        require_id(self.fact.to_bytes())?;
+        if let Some(episode) = self.episode {
+            require_id(episode.id.to_bytes())?;
+        }
+        if self.participants.len() > crate::MAX_OCCURRENCE_ROLES {
+            return Err(SpaceDerivationInvalid::TooMany {
+                what: "event participants",
+                limit: crate::MAX_OCCURRENCE_ROLES,
+            });
+        }
+        for &(node, _) in &self.participants {
+            if node == DerivedNode::Memory {
+                return Err(SpaceDerivationInvalid::Event);
+            }
+            require_node(node)?;
+        }
+        if let DerivedEventTime::Resolved { start, end, .. } = self.time {
+            EventInterval::new(start, end).map_err(|_| SpaceDerivationInvalid::Event)?;
+        }
+        Ok(())
+    }
+}
+
+const MAX_DERIVED_LEXICAL_TERMS: usize = 16_384;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DerivedLexicalTerms {
+    terms: Vec<String>,
+    speaker: Option<String>,
+}
+
+impl DerivedLexicalTerms {
+    fn validate(&self) -> Result<(), SpaceDerivationInvalid> {
+        let bytes = self.terms.iter().map(String::len).sum::<usize>();
+        if self.terms.len() > MAX_DERIVED_LEXICAL_TERMS
+            || bytes > 256 * 1024
+            || self.terms.iter().any(String::is_empty)
+        {
+            return Err(SpaceDerivationInvalid::LexicalTerms);
+        }
+        if let Some(speaker) = &self.speaker {
+            require_text(speaker)?;
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        txn: &WriteTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<(), SpaceDerivationError> {
+        use crate::tables::lexical_postings::{ensure_lexical_key, insert_speaker, insert_terms};
+        let lexical_error = |error| redb::StorageError::Io(std::io::Error::other(error));
+        let key = ensure_lexical_key(txn, Some(keys), scope.namespace_id, scope.space())
+            .map_err(lexical_error)?;
+        let terms: Vec<_> = self.terms.iter().map(|term| key.digest(term)).collect();
+        insert_terms(txn, memory, &terms).map_err(lexical_error)?;
+        if let Some(speaker) = &self.speaker {
+            insert_speaker(txn, memory, key.speaker_digest(speaker)).map_err(lexical_error)?;
+        }
+        Ok(())
+    }
+}
+
 /// A claim the extraction memory withdraws: every current claim of the cell
 /// `(subject, predicate)` whose object matches `object` and whose tier is not
 /// above the memory's is tombstoned.
@@ -833,6 +1139,7 @@ impl DerivedRetraction {
         require_node(subject)?;
         match &object {
             DerivedObject::Text(text) => require_text(text)?,
+            DerivedObject::Value(value) => validate_value(value)?,
             DerivedObject::Node(DerivedNode::Memory) => {
                 return Err(SpaceDerivationInvalid::MemoryObject);
             }
@@ -858,7 +1165,7 @@ impl DerivedRetraction {
     fn nodes(&self) -> impl Iterator<Item = DerivedNode> + '_ {
         let object = match &self.object {
             DerivedObject::Node(node) => Some(*node),
-            DerivedObject::Text(_) => None,
+            DerivedObject::Text(_) | DerivedObject::Value(_) => None,
         };
         std::iter::once(self.subject).chain(object)
     }
@@ -873,6 +1180,14 @@ pub struct DerivedGraph {
     relations: Vec<DerivedRelation>,
     retractions: Vec<DerivedRetraction>,
     occurrences: Vec<Vec<u8>>,
+    additions: DerivationAdditions,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DerivationAdditions {
+    documents: Vec<DerivedSearchDocument>,
+    events: Vec<DerivedEvent>,
+    tokens: Option<DerivedLexicalTerms>,
 }
 
 impl DerivedGraph {
@@ -934,6 +1249,7 @@ impl DerivedGraph {
             relations,
             retractions: Vec::new(),
             occurrences: Vec::new(),
+            additions: DerivationAdditions::default(),
         })
     }
 
@@ -992,7 +1308,7 @@ impl DerivedGraph {
             if !ids.insert(projection.assertion().local_id()) {
                 return Err(SpaceDerivationInvalid::DuplicateId);
             }
-            for &(_, ordinal) in projection.bindings() {
+            for &(_, ordinal, _) in projection.bindings() {
                 if usize::from(ordinal) >= self.entities.len() {
                     return Err(SpaceDerivationInvalid::NodeOutOfRange { ordinal });
                 }
@@ -1004,12 +1320,96 @@ impl DerivedGraph {
         Ok(self)
     }
 
+    pub fn with_documents(
+        mut self,
+        documents: Vec<DerivedSearchDocument>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        let mut ids = HashSet::with_capacity(documents.len());
+        let limits = [
+            (
+                DerivedDocumentKind::Occurrence,
+                crate::MAX_OCCURRENCE_RECORDS,
+            ),
+            (DerivedDocumentKind::Relationship, MAX_DERIVED_RELATIONS),
+            (
+                DerivedDocumentKind::GeneratedQuestion,
+                MAX_DERIVED_QUESTIONS,
+            ),
+        ];
+        for (kind, limit) in limits {
+            if documents.iter().filter(|doc| doc.kind() == kind).count() > limit {
+                return Err(SpaceDerivationInvalid::TooMany {
+                    what: "search documents of one kind",
+                    limit,
+                });
+            }
+        }
+        for document in &documents {
+            document.validate()?;
+            if !ids.insert(document.id()) {
+                return Err(SpaceDerivationInvalid::DuplicateId);
+            }
+        }
+        self.additions.documents = documents;
+        Ok(self)
+    }
+
+    pub fn with_events(
+        mut self,
+        events: Vec<DerivedEvent>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if events.len() > crate::MAX_OCCURRENCE_RECORDS {
+            return Err(SpaceDerivationInvalid::TooMany {
+                what: "events",
+                limit: crate::MAX_OCCURRENCE_RECORDS,
+            });
+        }
+        let mut ids = HashSet::with_capacity(events.len());
+        for event in &events {
+            event.validate()?;
+            if !ids.insert(event.id()) {
+                return Err(SpaceDerivationInvalid::DuplicateId);
+            }
+            if !self.statements.iter().any(|statement| {
+                statement.id == event.fact && statement.kind == StatementKind::Event
+            }) {
+                return Err(SpaceDerivationInvalid::Event);
+            }
+            for &(node, _) in &event.participants {
+                if let DerivedNode::Derived(ordinal) = node {
+                    if usize::from(ordinal) >= self.entities.len() {
+                        return Err(SpaceDerivationInvalid::NodeOutOfRange { ordinal });
+                    }
+                }
+            }
+        }
+        self.additions.events = events;
+        Ok(self)
+    }
+
+    pub fn with_lexical_terms(
+        mut self,
+        terms: Vec<String>,
+        speaker: Option<String>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        let terms = DerivedLexicalTerms { terms, speaker };
+        terms.validate()?;
+        self.additions.tokens = Some(terms);
+        Ok(self)
+    }
+
     pub fn is_empty(&self) -> bool {
+        self.candidate_records_empty() && self.additions.tokens.is_none()
+    }
+
+    fn candidate_records_empty(&self) -> bool {
         self.entities.is_empty()
             && self.statements.is_empty()
             && self.relations.is_empty()
             && self.retractions.is_empty()
             && self.occurrences.is_empty()
+            && self.additions.documents.is_empty()
+            && self.additions.events.is_empty()
     }
     pub fn entities(&self) -> &[DerivedEntity] {
         &self.entities
@@ -1022,6 +1422,37 @@ impl DerivedGraph {
     }
     pub fn retractions(&self) -> &[DerivedRetraction] {
         &self.retractions
+    }
+
+    fn admits_candidate(&self, key: DerivationCandidateKey, target: ExtractionTarget) -> bool {
+        match target {
+            ExtractionTarget::Entity(id) => self.entities.iter().any(|entity| entity.id == id),
+            ExtractionTarget::Fact(id) => self.statements.iter().any(|statement| {
+                statement.id == id
+                    && statement.answer.is_none()
+                    && !statement.is_occurrence_document()
+            }),
+            ExtractionTarget::Relation(id) => {
+                self.relations.iter().any(|relation| relation.id == id)
+            }
+            ExtractionTarget::Event(id) => self
+                .additions
+                .events
+                .iter()
+                .any(|event| event.id() == id && event.key == key),
+            ExtractionTarget::Document(id) => {
+                self.additions.documents.iter().any(|doc| doc.id() == id)
+                    || self.statements.iter().any(|statement| {
+                        statement.id == id
+                            && (statement.answer.is_some() || statement.is_occurrence_document())
+                    })
+            }
+            ExtractionTarget::Occurrence(id) => self.occurrences.iter().any(|encoded| {
+                serde_json::from_slice::<crate::OccurrenceProjection>(encoded)
+                    .is_ok_and(|projection| u32::from(projection.assertion().local_id()) == id)
+            }),
+            ExtractionTarget::Retraction(ordinal) => usize::from(ordinal) < self.retractions.len(),
+        }
     }
 
     fn has_entity_nodes(&self) -> bool {
@@ -1098,6 +1529,7 @@ pub struct SpaceDerivation {
     session: SessionId,
     derived_at_unix_nanos: u64,
     settlement: DerivationSettlement,
+    extraction_attempt: Option<ExtractionAttempt>,
 }
 
 impl SpaceDerivation {
@@ -1170,6 +1602,30 @@ impl SpaceDerivation {
                 if !extraction && !graph.statements.is_empty() {
                     return Err(SpaceDerivationInvalid::EvidenceCount);
                 }
+                if let DerivationOrigin::Extraction { memory_id } = origin {
+                    if let Some(foreign) = graph
+                        .additions
+                        .documents
+                        .iter()
+                        .map(DerivedSearchDocument::source)
+                        .chain(graph.statements.iter().filter_map(|statement| {
+                            statement.citation.map(|citation| citation.source)
+                        }))
+                        .find(|&source| source != memory_id)
+                    {
+                        return Err(SpaceDerivationInvalid::ForeignEvidence(foreign));
+                    }
+                    if graph.additions.events.iter().any(|event| {
+                        event.key.source() != memory_id
+                            || event.key.generation() != identity.generation()
+                    }) {
+                        return Err(SpaceDerivationInvalid::Event);
+                    }
+                } else if graph.additions != DerivationAdditions::default() {
+                    return Err(SpaceDerivationInvalid::ExtractionOnly {
+                        what: "source derivation records",
+                    });
+                }
                 if !extraction && !graph.occurrences.is_empty() {
                     return Err(SpaceDerivationInvalid::ExtractionOnly {
                         what: "occurrences",
@@ -1212,14 +1668,72 @@ impl SpaceDerivation {
             session,
             derived_at_unix_nanos,
             settlement,
+            extraction_attempt: None,
         })
+    }
+
+    pub fn with_extraction_attempt(
+        mut self,
+        attempt: ExtractionAttempt,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        let DerivationOrigin::Extraction { memory_id } = self.origin else {
+            return Err(SpaceDerivationInvalid::ExtractionOnly {
+                what: "extraction receipts",
+            });
+        };
+        attempt.validate()?;
+        let matching_status = if let DerivationSettlement::Graph(graph) = &self.settlement {
+            if graph
+                .additions
+                .events
+                .iter()
+                .any(|event| event.key.revision() != attempt.revision())
+            {
+                return Err(SpaceDerivationInvalid::CandidateSet);
+            }
+            match attempt.status() {
+                ExtractionAttemptStatus::Complete => {
+                    attempt
+                        .candidates()
+                        .iter()
+                        .all(|&(key, candidate)| match candidate {
+                            ExtractionCandidateProposal::Apply(target) => {
+                                graph.admits_candidate(key, target)
+                            }
+                            ExtractionCandidateProposal::Dropped { .. } => true,
+                        })
+                }
+                ExtractionAttemptStatus::NoModelOutput
+                | ExtractionAttemptStatus::ProviderAbsent => graph.candidate_records_empty(),
+                ExtractionAttemptStatus::Failed => false,
+            }
+        } else {
+            attempt.status() == ExtractionAttemptStatus::Failed
+        };
+        if !matching_status
+            || attempt.candidates().iter().any(|(key, _)| {
+                key.generation() != self.identity.generation() || key.source() != memory_id
+            })
+        {
+            return Err(SpaceDerivationInvalid::CandidateSet);
+        }
+        self.extraction_attempt = Some(attempt);
+        Ok(self)
+    }
+
+    pub fn extraction_attempt(&self) -> Option<&ExtractionAttempt> {
+        self.extraction_attempt.as_ref()
     }
 
     /// Seals the body under the record subject's data key, or under the space
     /// payload key when the record names no subject.
     pub fn seal_body(&self, keys: &dyn SubjectDataKeys) -> Result<Vec<u8>, SpaceDerivationError> {
         let aad = body_aad(self.identity, self.origin);
-        let plain = encode_body(self.session, &self.settlement);
+        let plain = encode_body(
+            self.session,
+            &self.settlement,
+            self.extraction_attempt.as_ref(),
+        )?;
         let seal = match self.subject {
             Some(subject) => MentionSeal::Subject(
                 keys.seal_subject_payload(subject, &aad, &plain)
@@ -1259,8 +1773,8 @@ impl SpaceDerivation {
             _ => Err(MentionKeyError::VariantMismatch),
         }
         .map_err(SpaceDerivationError::Seal)?;
-        let (session, settlement) = decode_body(&plain)?;
-        Ok(Self::new(
+        let (session, settlement, attempt) = decode_body(&plain)?;
+        let derivation = Self::new(
             identity,
             namespace,
             origin,
@@ -1268,7 +1782,11 @@ impl SpaceDerivation {
             session,
             derived_at_unix_nanos,
             settlement,
-        )?)
+        )?;
+        match attempt {
+            Some(attempt) => Ok(derivation.with_extraction_attempt(attempt)?),
+            None => Ok(derivation),
+        }
     }
 
     pub fn identity(&self) -> SpaceIdentity {
@@ -1371,6 +1889,7 @@ pub struct SpaceDerivationReceipt {
     lsn: Lsn,
     counts: DerivedCounts,
     stale: bool,
+    extraction_revision: Option<u64>,
 }
 
 impl SpaceDerivationReceipt {
@@ -1386,6 +1905,10 @@ impl SpaceDerivationReceipt {
     pub fn origin(&self) -> DerivationOrigin {
         self.origin
     }
+    pub fn extraction_revision(&self) -> Option<u64> {
+        self.extraction_revision
+    }
+
     /// True when the extraction memory was gone and only the queue row was settled.
     pub fn is_stale(&self) -> bool {
         self.stale
@@ -1416,6 +1939,8 @@ pub struct SpaceDerivationApplied {
     relations: Vec<RelationId>,
     retracted: Vec<StatementId>,
     documents: Vec<SpaceStatementDocument>,
+    search_documents: Vec<DerivedSearchDocument>,
+    extraction_receipt: Option<ExtractionReceipt>,
 }
 
 impl SpaceDerivationApplied {
@@ -1440,6 +1965,14 @@ impl SpaceDerivationApplied {
         self.documents
     }
 
+    pub fn search_documents(&self) -> &[DerivedSearchDocument] {
+        &self.search_documents
+    }
+
+    pub fn extraction_receipt(&self) -> Option<&ExtractionReceipt> {
+        self.extraction_receipt.as_ref()
+    }
+
     fn settled(outcome: SpaceDerivationOutcome) -> Self {
         Self {
             outcome,
@@ -1447,6 +1980,8 @@ impl SpaceDerivationApplied {
             relations: Vec::new(),
             retracted: Vec::new(),
             documents: Vec::new(),
+            search_documents: Vec::new(),
+            extraction_receipt: None,
         }
     }
 }
@@ -1581,9 +2116,23 @@ fn apply_space_derivation_member(
             return Err(SpaceDerivationCorruption::WrongOwner.into());
         }
         if receipt.body_digest == digest && receipt.origin == derivation.origin {
-            return Ok(SpaceDerivationApplied::settled(
-                SpaceDerivationOutcome::ExactRepeat(receipt),
-            ));
+            let mut applied =
+                SpaceDerivationApplied::settled(SpaceDerivationOutcome::ExactRepeat(receipt));
+            if let DerivationOrigin::Extraction { memory_id } = receipt.origin {
+                if receipt.extraction_revision().is_some()
+                    && active_memory(txn, derivation.scope(), memory_id)?
+                        .is_some_and(|row| row.subject() == derivation.subject)
+                {
+                    applied.extraction_receipt = receipts::read_repeat_receipt(
+                        txn,
+                        receipt,
+                        memory_id,
+                        derivation.subject,
+                        keys,
+                    )?;
+                }
+            }
+            return Ok(applied);
         }
         return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
     }
@@ -1597,6 +2146,7 @@ fn apply_space_derivation_member(
         lsn,
         counts: DerivedCounts::default(),
         stale: false,
+        extraction_revision: None,
     };
     let progress = match (member, derivation.origin) {
         (Some(member), DerivationOrigin::Extraction { memory_id }) => {
@@ -1651,6 +2201,22 @@ fn apply_space_derivation_member(
         progress.apply(txn, &derivation.settlement, &rows)?;
     }
     receipt.counts = rows.counts;
+    receipt.extraction_revision = derivation
+        .extraction_attempt()
+        .map(ExtractionAttempt::revision);
+    let extraction_receipt = derivation
+        .extraction_attempt()
+        .map(|attempt| {
+            receipts::publish_receipt(
+                txn,
+                receipt,
+                attempt,
+                &rows.dispositions,
+                derivation.subject,
+                keys,
+            )
+        })
+        .transpose()?;
     write_receipt(txn, key, receipt)?;
     Ok(SpaceDerivationApplied {
         outcome: SpaceDerivationOutcome::Applied(receipt),
@@ -1658,6 +2224,8 @@ fn apply_space_derivation_member(
         relations: rows.relations,
         retracted: rows.retracted,
         documents: rows.documents,
+        search_documents: rows.search_documents,
+        extraction_receipt: member.and(extraction_receipt),
     })
 }
 
@@ -1725,7 +2293,10 @@ impl DerivationProgress {
         }
 
         let mut publications = Vec::new();
-        if !rows.documents.is_empty() || !rows.retracted.is_empty() {
+        if !rows.documents.is_empty()
+            || !rows.search_documents.is_empty()
+            || !rows.retracted.is_empty()
+        {
             publications.push(Obligation::new(
                 Stage::LexicalPublication,
                 self.memory_id.to_be_bytes(),
@@ -1819,61 +2390,8 @@ struct GraphRows {
     retracted: Vec<StatementId>,
     documents: Vec<SpaceStatementDocument>,
     counts: DerivedCounts,
-}
-
-/// Search record IDs derived from this source, including withdrawn records.
-pub fn read_space_search_documents(
-    txn: &ReadTransaction,
-    scope: RowScope,
-    memory: MemoryId,
-) -> Result<Vec<StatementId>, SpaceDerivationError> {
-    if memory.namespace().raw() != scope.namespace_id {
-        return Ok(Vec::new());
-    }
-    let table = match txn.open_table(DERIVED_SOURCES) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let memory = memory.to_be_bytes();
-    let start = (scope.namespace_id, scope.space_id_bytes, memory, [0; 16]);
-    let end = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        memory,
-        [u8::MAX; 16],
-    );
-    let mut ids = Vec::new();
-    for entry in table.range(start..=end)? {
-        let (key, value) = entry?;
-        match value.value().first().copied() {
-            Some(RELATION_SOURCE | QUESTION_SOURCE) => {
-                ids.push(StatementId::from_bytes(key.value().3));
-            }
-            Some(CLAIM_SOURCE) => {}
-            _ => return Err(SpaceDerivationCorruption::BodyEncoding.into()),
-        }
-    }
-    Ok(ids)
-}
-
-fn write_derivation_source(
-    txn: &WriteTransaction,
-    scope: RowScope,
-    memory: MemoryId,
-    statement: StatementId,
-    record: &[u8],
-) -> Result<(), SpaceDerivationError> {
-    txn.open_table(DERIVED_SOURCES)?.insert(
-        (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            memory.to_be_bytes(),
-            statement.to_bytes(),
-        ),
-        record,
-    )?;
-    Ok(())
+    search_documents: Vec<DerivedSearchDocument>,
+    dispositions: HashMap<ExtractionTarget, ExtractionCandidateDisposition>,
 }
 
 fn apply_graph(
@@ -1886,7 +2404,30 @@ fn apply_graph(
     source: Option<(MemoryId, &MemoryMetadata)>,
 ) -> Result<GraphRows, SpaceDerivationError> {
     require_unused_ids(txn, graph)?;
-    require_existing_entities(txn, scope, graph)?;
+    let existing_nodes = graph
+        .statements
+        .iter()
+        .flat_map(DerivedStatement::nodes)
+        .chain(graph.relations.iter().flat_map(|r| [r.from, r.to]))
+        .chain(
+            graph
+                .additions
+                .events
+                .iter()
+                .flat_map(|e| e.participants.iter().map(|&(node, _)| node)),
+        );
+    let mut existing = HashMap::new();
+    for node in existing_nodes {
+        if let DerivedNode::Existing(id) = node {
+            if let std::collections::hash_map::Entry::Vacant(entry) = existing.entry(id) {
+                let live = live_entity_in(txn, scope, id)?;
+                if !live && source.is_none() {
+                    return Err(SpaceDerivationError::EntityNotFound(id));
+                }
+                entry.insert(live);
+            }
+        }
+    }
     for relation in &graph.relations {
         for id in &relation.evidence {
             if active_memory(txn, scope, *id)?.is_none() {
@@ -1897,6 +2438,22 @@ fn apply_graph(
     let at = derivation.derived_at_unix_nanos;
     let space_bytes: [u8; 16] = derivation.identity.space().into();
     let mut counts = DerivedCounts::default();
+    let mut dispositions = HashMap::new();
+    let mut search_documents = Vec::new();
+    let source_bytes = source
+        .filter(|_| {
+            !graph.statements.is_empty()
+                || !graph.occurrences.is_empty()
+                || !graph.additions.documents.is_empty()
+        })
+        .map(|(memory, _)| open_source_text(txn, keys, memory))
+        .transpose()?
+        .flatten();
+    let source_text = source_bytes
+        .as_ref()
+        .map(|bytes| source_str(bytes))
+        .transpose()?;
+    let source_text = source.map(|_| source_text.unwrap_or(""));
     let source_tier = source
         .map(|(_, row)| row.tier())
         .transpose()
@@ -1957,6 +2514,10 @@ fn apply_graph(
             deleted = true;
         }
         if held.is_none() && (deleted || retraction_only) {
+            dispositions.insert(
+                ExtractionTarget::Entity(entity.id),
+                apply_drop(ExtractionDropReason::NotLive),
+            );
             entities.push(None);
             continue;
         }
@@ -2004,13 +2565,17 @@ fn apply_graph(
         if let FuzzyVerdict::Propose(candidates) = &entity.resolution {
             counts.proposals += record_proposals(txn, scope, entity_type, id, candidates, at)?;
         }
+        dispositions.insert(
+            ExtractionTarget::Entity(entity.id),
+            ExtractionCandidateDisposition::Applied(ExtractionTarget::Entity(id)),
+        );
         entities.push(Some(id));
         counts.entities += 1;
         counts.mentions += 1 + u32::try_from(entity.aliases.len()).unwrap_or(u32::MAX);
     }
     let held = |node: DerivedNode| match node {
         DerivedNode::Derived(ordinal) => entities[usize::from(ordinal)],
-        DerivedNode::Existing(id) => Some(id),
+        DerivedNode::Existing(id) => existing.get(&id).copied().unwrap_or(true).then_some(id),
         DerivedNode::Memory => unreachable!("a memory node is not an entity"),
     };
 
@@ -2019,6 +2584,14 @@ fn apply_graph(
             let projection: crate::OccurrenceProjection = serde_json::from_slice(encoded)
                 .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
             let assertion = projection.assertion();
+            let target = ExtractionTarget::Occurrence(u32::from(assertion.local_id()));
+            if source_text
+                .and_then(|text| assertion.evidence().in_memory(memory, text))
+                .is_none()
+            {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::InvalidQuote));
+                continue;
+            }
             let aad = RowAad::new(
                 derivation.identity.namespace().to_string(),
                 format!(
@@ -2042,23 +2615,27 @@ fn apply_graph(
             };
             let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&seal)
                 .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
-            let roles = projection.bindings().iter().filter_map(|&(role, ordinal)| {
-                let entity = held(DerivedNode::Derived(ordinal))?;
-                let mut entity_types: Vec<_> = graph
-                    .entities
-                    .iter()
-                    .zip(&entities)
-                    .filter(|(_, resolved)| **resolved == Some(entity))
-                    .map(|(extracted, _)| extracted.entity_type().name().to_owned())
-                    .collect();
-                entity_types.sort_unstable();
-                entity_types.dedup();
-                Some(crate::space_occurrence::ResolvedOccurrenceRole {
-                    role,
-                    entity,
-                    entity_types,
-                })
-            });
+            let roles = projection
+                .bindings()
+                .iter()
+                .filter_map(|&(role, ordinal, span)| {
+                    let entity = held(DerivedNode::Derived(ordinal))?;
+                    let mut entity_types: Vec<_> = graph
+                        .entities
+                        .iter()
+                        .zip(&entities)
+                        .filter(|(_, resolved)| **resolved == Some(entity))
+                        .map(|(extracted, _)| extracted.entity_type().name().to_owned())
+                        .collect();
+                    entity_types.sort_unstable();
+                    entity_types.dedup();
+                    Some(crate::space_occurrence::ResolvedOccurrenceRole {
+                        role,
+                        span,
+                        entity,
+                        entity_types,
+                    })
+                });
             let mut resolved = None;
             if let Some(citation) = assertion.link() {
                 let target = MemoryId::from_be_bytes(citation.source);
@@ -2092,6 +2669,7 @@ fn apply_graph(
                 roles,
                 resolved,
             )?;
+            dispositions.insert(target, ExtractionCandidateDisposition::Applied(target));
         }
     }
 
@@ -2099,12 +2677,19 @@ fn apply_graph(
     // memory states is never withdrawn by the same memory.
     let mut retracted = Vec::new();
     if let Some(tier) = source_tier {
-        for retraction in &graph.retractions {
+        for (ordinal, retraction) in graph.retractions.iter().enumerate() {
+            let target = ExtractionTarget::Retraction(ordinal as u16);
             let subject = match retraction.subject {
-                DerivedNode::Existing(id) if !live_entity_in(txn, scope, id)? => continue,
+                DerivedNode::Existing(id) if !live_entity_in(txn, scope, id)? => {
+                    dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
+                    continue;
+                }
                 other => match held(other) {
                     Some(id) => id,
-                    None => continue,
+                    None => {
+                        dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
+                        continue;
+                    }
                 },
             };
             let Some(predicate) = predicate_id_by_qname(
@@ -2113,51 +2698,100 @@ fn apply_graph(
                 retraction.predicate.name(),
             )?
             else {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::UnknownPredicate));
                 continue;
             };
             let object = match &retraction.object {
                 DerivedObject::Text(text) => {
                     StatementObject::Value(StatementValue::Text(text.clone()))
                 }
+                DerivedObject::Value(value) => StatementObject::Value(value.clone()),
                 DerivedObject::Node(other) => match held(*other) {
                     Some(id) => StatementObject::Entity(id),
-                    None => continue,
+                    None => {
+                        dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
+                        continue;
+                    }
                 },
             };
-            for id in matching_current_claims(txn, scope, subject, predicate, &object, tier)? {
+            let matched = matching_current_claims(txn, scope, subject, predicate, &object, tier)?;
+            if matched.is_empty() {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
+                continue;
+            }
+            for id in matched {
                 statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
                 retracted.push(id);
                 counts.retracted += 1;
             }
+            dispositions.insert(target, ExtractionCandidateDisposition::Applied(target));
         }
     }
 
     let mut statements = Vec::new();
     let mut documents = Vec::new();
-    if let (Some((memory_id, _)), Some(tier)) = (source, source_tier) {
+    let mut facts = HashMap::new();
+    if let (Some((memory_id, _)), Some(tier), Some(text)) = (source, source_tier, source_text) {
         let writer = WriterChannel::first_party(0);
         for derived in &graph.statements {
+            let target = ExtractionTarget::Fact(derived.id);
+            let span = derived.citation.map(|citation| citation.span).or_else(|| {
+                derived
+                    .roles
+                    .filter(|roles| roles.validate(text).is_ok())
+                    .map(ClaimRoles::evidence_span)
+            });
+            if derived.subject == DerivedNode::Memory {
+                let document_target = ExtractionTarget::Document(derived.id);
+                if let Some(document) = project_source_document(derived, memory_id, text)? {
+                    documents::publish_document(
+                        txn,
+                        derivation.identity,
+                        scope,
+                        &document,
+                        derivation.subject,
+                        keys,
+                    )?;
+                    dispositions.insert(
+                        document_target,
+                        ExtractionCandidateDisposition::Applied(document_target),
+                    );
+                    search_documents.push(document);
+                } else {
+                    let target = if derived.answer.is_some() || derived.is_occurrence_document() {
+                        document_target
+                    } else {
+                        target
+                    };
+                    dispositions.insert(target, apply_drop(ExtractionDropReason::InvalidShape));
+                    counts.dropped += 1;
+                }
+                continue;
+            }
+            let Some(evidence_span) = span.and_then(|span| span.in_memory(memory_id, text)) else {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::InvalidQuote));
+                counts.dropped += 1;
+                continue;
+            };
             if !kind_admitted(txn, scope, &derived.predicate, derived.kind)? {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::Refused));
                 counts.dropped += 1;
                 continue;
             }
-            let subject = match derived.subject {
-                DerivedNode::Memory => SubjectRef::Memory(memory_id),
-                other => match held(other) {
-                    Some(id) => SubjectRef::Entity(id),
-                    None => {
-                        counts.dropped += 1;
-                        continue;
-                    }
-                },
+            let Some(subject) = held(derived.subject) else {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
+                counts.dropped += 1;
+                continue;
             };
             let object = match &derived.object {
                 DerivedObject::Text(text) => {
                     StatementObject::Value(StatementValue::Text(text.clone()))
                 }
+                DerivedObject::Value(value) => StatementObject::Value(value.clone()),
                 DerivedObject::Node(other) => match held(*other) {
                     Some(id) => StatementObject::Entity(id),
                     None => {
+                        dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
                         counts.dropped += 1;
                         continue;
                     }
@@ -2179,10 +2813,12 @@ fn apply_graph(
                 at,
                 derived.extractor_id,
             )?;
+            let fact = CanonicalFact::new(subject, predicate, object.clone(), vec![evidence_span])
+                .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
             let mut statement = Statement::new_root(
                 derived.id,
                 derived.kind,
-                subject,
+                SubjectRef::Entity(subject),
                 predicate,
                 object,
                 Polarity::Affirmed,
@@ -2202,23 +2838,19 @@ fn apply_graph(
             } else {
                 statement.valid_from_unix_nanos = Some(at);
             }
-            let occurrence_document = derived.is_occurrence_document();
-            let id = if derived.answer.is_some() || occurrence_document {
-                write_statement_rows(txn, scope, derivation.session, &statement)?;
-                statement.id
-            } else {
-                statement_create(txn, scope, derivation.session, &statement, at)?
-            };
-            if derived.roles.is_some() || derived.answer.is_some() || occurrence_document {
-                let kind = if derived.answer.is_some() || occurrence_document {
-                    QUESTION_SOURCE
-                } else {
-                    CLAIM_SOURCE
-                };
-                let mut record = vec![kind];
-                put_claim_sources(&mut record, derived);
-                write_derivation_source(txn, scope, memory_id, id, &record)?;
-            }
+            let id = txn.create_canonical_statement(
+                scope,
+                derivation.session,
+                &statement,
+                &fact,
+                keys,
+                at,
+            )?;
+            facts.insert(derived.id, (id, predicate, evidence_span));
+            dispositions.insert(
+                target,
+                ExtractionCandidateDisposition::Applied(ExtractionTarget::Fact(id)),
+            );
             statements.push(id);
             counts.statements += 1;
             if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
@@ -2246,11 +2878,14 @@ fn apply_graph(
     let mut relations = Vec::with_capacity(graph.relations.len());
     if let Some(subject) = derivation.subject {
         for derived in &graph.relations {
+            let target = ExtractionTarget::Relation(derived.id);
             let (Some(from), Some(to)) = (held(derived.from), held(derived.to)) else {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::NotLive));
                 counts.dropped += 1;
                 continue;
             };
             if from == to {
+                dispositions.insert(target, apply_drop(ExtractionDropReason::Duplicate));
                 counts.dropped += 1;
                 continue;
             }
@@ -2281,83 +2916,72 @@ fn apply_graph(
             relation.valid_to_unix_nanos = derived.valid_to_unix_nanos;
             let attribution = RelationAttribution::Subject { subject, keys };
             let id = relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
-            let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
-            let to_name = entity_name(txn, keys, to)?.unwrap_or_default();
-            let predicate = predicate_intern_or_get(
-                txn,
-                DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, space_bytes),
-                RELATION_DOCUMENT_PREDICATE,
-                lsn.raw(),
-                at,
-            )?;
-            let text = format!(
-                "{from_name} {} {to_name}",
-                derived.relation_type.name().replace('_', " "),
+            dispositions.insert(
+                target,
+                ExtractionCandidateDisposition::Applied(ExtractionTarget::Relation(id)),
             );
-            for &memory in &relation.evidence {
-                let row = active_memory(txn, scope, memory)?
-                    .ok_or(SpaceDerivationError::EvidenceNotFound(memory))?;
-                let tier = row.tier().map_err(|_| {
-                    StatementOpError::InvalidArgument("evidence memory tier is unreadable")
-                })?;
-                let session = row.session();
-                let writer = WriterChannel::first_party(0);
-                let evidence = pack_evidence_ids(
-                    txn,
-                    scope,
-                    vec![memory],
-                    writer.source_group(),
-                    derived.confidence,
-                    at,
-                    derived.extractor_id,
-                )?;
-                let mut document_id = [0; 16];
-                let mut hash = blake3::Hasher::new_derive_key("brain:relation-search-document");
-                hash.update(&derived.id.to_bytes());
-                hash.update(&memory.to_be_bytes());
-                hash.finalize_xof().fill(&mut document_id);
-                if txn.open_statement_rows()?.get(&document_id)?.is_some() {
-                    return Err(SpaceDerivationCorruption::IdTaken.into());
-                }
-                let mut document = Statement::new_root(
-                    StatementId::from_bytes(document_id),
-                    StatementKind::Relation,
-                    SubjectRef::Memory(memory),
-                    predicate,
-                    StatementObject::Value(StatementValue::Text(text.clone())),
-                    Polarity::Affirmed,
-                    tier,
-                    writer,
-                    derived.confidence,
-                    evidence,
-                    derived.extractor_id,
-                    at,
-                    1,
+            if source.is_none() {
+                let from_name = entity_name(txn, keys, from)?.unwrap_or_default();
+                let to_name = entity_name(txn, keys, to)?.unwrap_or_default();
+                let mut text = format!(
+                    "{from_name} {} {to_name}",
+                    derived.relation_type.name().replace('_', " ")
                 );
-                document.asserted_by = derivation.subject;
-                document.currency = Currency::Current;
-                document.valid_from_unix_nanos = Some(at);
-                write_statement_rows(txn, scope, session, &document)?;
-                let document_id = document.id;
-                write_derivation_source(txn, scope, memory, document_id, &[RELATION_SOURCE])?;
-                documents.push(SpaceStatementDocument {
-                    space: derivation.identity.space(),
-                    id: document_id,
-                    subject_name: String::new(),
-                    predicate_id: u64::from(predicate.raw()),
-                    predicate_name: RELATION_DOCUMENT_PREDICATE.to_owned(),
-                    object_text: text.clone(),
-                    kind: StatementKind::Relation,
-                    confidence: derived.confidence,
-                    extracted_at_unix_ms: at / 1_000_000,
-                    session_id: session.raw(),
-                });
+                text.truncate(text.floor_char_boundary(text.len().min(MAX_DERIVED_TEXT_BYTES)));
+                for &memory in &relation.evidence {
+                    let row = active_memory(txn, scope, memory)?
+                        .ok_or(SpaceDerivationError::EvidenceNotFound(memory))?;
+                    let Some(source_text) = open_source_text(txn, keys, memory)? else {
+                        continue;
+                    };
+                    let Ok(evidence) = EvidenceSpan::whole(memory, source_str(&source_text)?)
+                    else {
+                        continue;
+                    };
+                    let mut hash = blake3::Hasher::new_derive_key("brain:relation-search-document");
+                    hash.update(&derived.id.to_bytes());
+                    hash.update(&memory.to_be_bytes());
+                    let mut bytes = [0; 16];
+                    hash.finalize_xof().fill(&mut bytes);
+                    let document = DerivedSearchDocument::new(
+                        StatementId::from_bytes(bytes),
+                        evidence,
+                        DerivedDocumentPath::Relationship { relation: id },
+                        Vec::new(),
+                        text.clone(),
+                    )?;
+                    documents::publish_document(
+                        txn,
+                        derivation.identity,
+                        scope,
+                        &document,
+                        row.subject(),
+                        keys,
+                    )?;
+                    search_documents.push(document);
+                }
             }
             relations.push(id);
             counts.relations += 1;
         }
     }
 
+    if let Some((memory, row)) = source {
+        apply_source_records(
+            txn,
+            derivation,
+            graph,
+            keys,
+            scope,
+            memory,
+            row,
+            source_text,
+            &held,
+            &facts,
+            &mut dispositions,
+            &mut search_documents,
+        )?;
+    }
     Ok(GraphRows {
         statements,
         entities: entities.into_iter().flatten().collect(),
@@ -2365,7 +2989,229 @@ fn apply_graph(
         retracted,
         documents,
         counts,
+        search_documents,
+        dispositions,
     })
+}
+
+fn apply_drop(reason: ExtractionDropReason) -> ExtractionCandidateDisposition {
+    ExtractionCandidateDisposition::Dropped {
+        stage: ExtractionDropStage::Apply,
+        reason,
+    }
+}
+
+fn project_source_document(
+    proposal: &DerivedStatement,
+    memory: MemoryId,
+    text: &str,
+) -> Result<Option<DerivedSearchDocument>, SpaceDerivationInvalid> {
+    let (path, span) = if let Some(answer) = proposal.answer {
+        (DerivedDocumentPath::GeneratedQuestion, answer)
+    } else if proposal.is_occurrence_document() {
+        let Some(span) = proposal.occurrence_span else {
+            return Ok(None);
+        };
+        (DerivedDocumentPath::Occurrence { event: None }, span)
+    } else {
+        return Ok(None);
+    };
+    let DerivedObject::Text(document) = &proposal.object else {
+        return Ok(None);
+    };
+    let Some(evidence) = span.in_memory(memory, text) else {
+        return Ok(None);
+    };
+    DerivedSearchDocument::new(proposal.id, evidence, path, Vec::new(), document.clone()).map(Some)
+}
+
+pub type StoredFacts = HashMap<StatementId, (StatementId, PredicateId, EvidenceSpan)>;
+
+#[allow(clippy::too_many_arguments)]
+fn apply_source_records(
+    txn: &WriteTransaction,
+    derivation: &SpaceDerivation,
+    graph: &DerivedGraph,
+    keys: &dyn SubjectDataKeys,
+    scope: RowScope,
+    memory: MemoryId,
+    source: &MemoryMetadata,
+    text: Option<&str>,
+    entity: &impl Fn(DerivedNode) -> Option<EntityId>,
+    facts: &StoredFacts,
+    dispositions: &mut HashMap<ExtractionTarget, ExtractionCandidateDisposition>,
+    search_documents: &mut Vec<DerivedSearchDocument>,
+) -> Result<(), SpaceDerivationError> {
+    let live = |id| {
+        Ok(active_memory(txn, scope, id)?.is_some_and(|row| row.subject() == source.subject()))
+    };
+    let check = |citation: DerivedCitation| {
+        if citation.source == memory {
+            return Ok(text.and_then(|text| citation.span.in_memory(memory, text)));
+        }
+        if !live(citation.source)? {
+            return Ok(None);
+        }
+        let Some(bytes) = open_source_text(txn, keys, citation.source)? else {
+            return Ok(None);
+        };
+        Ok(citation
+            .span
+            .in_memory(citation.source, source_str(&bytes)?))
+    };
+    let event_materializer = EventMaterializer {
+        txn,
+        scope,
+        facts,
+        recorded_at: derivation.derived_at_unix_nanos,
+    };
+    for event in &graph.additions.events {
+        let target = ExtractionTarget::Event(event.id());
+        let record = event_materializer.materialize(event, entity, &check, &live)?;
+        let disposition = if let Some(record) = record {
+            crate::space_occurrence::publish_event(txn, scope, &record)?;
+            ExtractionCandidateDisposition::Applied(ExtractionTarget::Event(record.event().id()))
+        } else {
+            apply_drop(ExtractionDropReason::NotLive)
+        };
+        dispositions.insert(target, disposition);
+    }
+    for document in &graph.additions.documents {
+        let target = ExtractionTarget::Document(document.id());
+        let disposition = if text
+            .and_then(|text| document.span().in_memory(memory, text))
+            .is_none()
+        {
+            apply_drop(ExtractionDropReason::InvalidQuote)
+        } else if let Some(document) =
+            documents::resolve_document_path(document, facts, dispositions)
+        {
+            documents::publish_document(
+                txn,
+                derivation.identity,
+                scope,
+                &document,
+                source.subject(),
+                keys,
+            )?;
+            search_documents.push(document);
+            ExtractionCandidateDisposition::Applied(target)
+        } else {
+            apply_drop(ExtractionDropReason::NotLive)
+        };
+        dispositions.insert(target, disposition);
+    }
+    if let Some(terms) = &graph.additions.tokens {
+        terms.publish(txn, scope, memory, keys)?;
+    }
+    Ok(())
+}
+
+struct EventMaterializer<'a> {
+    txn: &'a WriteTransaction,
+    scope: RowScope,
+    facts: &'a StoredFacts,
+    recorded_at: u64,
+}
+
+impl EventMaterializer<'_> {
+    fn materialize(
+        &self,
+        proposal: &DerivedEvent,
+        entity: &impl Fn(DerivedNode) -> Option<EntityId>,
+        citation: &impl Fn(DerivedCitation) -> Result<Option<EvidenceSpan>, SpaceDerivationError>,
+        live: &impl Fn(MemoryId) -> Result<bool, SpaceDerivationError>,
+    ) -> Result<Option<EventRecord>, SpaceDerivationError> {
+        let Some(&(fact, predicate, span)) = self.facts.get(&proposal.fact) else {
+            return Ok(None);
+        };
+        let source = EventSourceKey::new(span, proposal.key.revision(), proposal.key.candidate());
+        let distinct =
+            EventIdentity::Canonical(EventId::from_source(proposal.key.generation(), source));
+        let event = match proposal.identity.resolve(citation)? {
+            Some(EventIdentity::Canonical(id)) if id == distinct.id() => {
+                let linked = crate::space_occurrence::linked_occurrence_citation(
+                    self.txn,
+                    span.memory_id(),
+                    SourceSpan::from_evidence(span),
+                )?;
+                let mut chosen = distinct;
+                if let Some((source, span)) = linked {
+                    if let Some(proof) = citation(DerivedCitation { source, span })? {
+                        if let Some((id, _)) = crate::space_occurrence::corroborated_event(
+                            self.txn, self.scope, proof, predicate, None, None,
+                        )? {
+                            chosen = EventIdentity::Corroborated {
+                                id,
+                                citation: proof,
+                            };
+                        }
+                    }
+                }
+                chosen
+            }
+            Some(EventIdentity::Corroborated { id, citation }) => {
+                if crate::space_occurrence::corroborated_event(
+                    self.txn,
+                    self.scope,
+                    citation,
+                    predicate,
+                    Some(id),
+                    None,
+                )?
+                .is_some()
+                {
+                    EventIdentity::Corroborated { id, citation }
+                } else {
+                    distinct
+                }
+            }
+            _ => distinct,
+        };
+        let episode = match proposal
+            .episode
+            .map(|episode| episode.resolve(citation))
+            .transpose()?
+            .flatten()
+        {
+            Some(EventIdentity::Corroborated { id, citation }) => {
+                crate::space_occurrence::corroborated_event(
+                    self.txn,
+                    self.scope,
+                    citation,
+                    predicate,
+                    None,
+                    Some(id),
+                )?
+                .map(|_| EventIdentity::Corroborated { id, citation })
+            }
+            Some(EventIdentity::Canonical(_)) => Some(EventIdentity::Canonical(
+                EpisodeId::from_source(proposal.key.generation(), source),
+            )),
+            None => None,
+        };
+        let participants: Option<Vec<_>> = proposal
+            .participants
+            .iter()
+            .map(|&(node, role)| entity(node).map(|id| EventParticipant::new(id, role)))
+            .collect();
+        let Some(participants) = participants else {
+            return Ok(None);
+        };
+        let contributor = WriterChannel::first_party(0).source_group();
+        let time = proposal.time.resolve(live, citation)?;
+        let times = EventTimes::new(time, proposal.said_at_unix_nanos, self.recorded_at);
+        let record = EventRecord::new(
+            event,
+            episode,
+            predicate,
+            times,
+            participants,
+            vec![EventContribution::new(source, contributor, fact)],
+        )
+        .map_err(|_| SpaceDerivationInvalid::Event)?;
+        Ok(Some(record))
+    }
 }
 
 /// Per derived entity, whether retractions name it and no statement or
@@ -2642,13 +3488,55 @@ fn active_memory(
     scope: RowScope,
     id: MemoryId,
 ) -> Result<Option<MemoryMetadata>, SpaceDerivationError> {
+    if id.namespace() != scope.namespace() {
+        return Ok(None);
+    }
     let memories = txn.open_table(MEMORIES_TABLE)?;
     let row = memories.get(&id.to_be_bytes())?.map(|r| r.value());
     Ok(row.filter(|r| {
-        r.namespace_id == scope.namespace_id
+        r.memory_id_bytes == id.to_be_bytes()
+            && r.namespace_id == scope.namespace_id
             && r.space_id_bytes == scope.space_id_bytes
             && r.is_active()
     }))
+}
+
+fn scoped_live_source(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    id: MemoryId,
+    subject: Option<SubjectId>,
+) -> Result<bool, SpaceDerivationError> {
+    if id.namespace() != scope.namespace() {
+        return Ok(false);
+    }
+    let memories = match txn.open_table(MEMORIES_TABLE) {
+        Ok(memories) => memories,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let memory = memories.get(id.to_be_bytes())?;
+    Ok(memory.is_some_and(|row| {
+        let row = row.value();
+        row.memory_id_bytes == id.to_be_bytes()
+            && row.namespace_id == scope.namespace_id
+            && row.space_id_bytes == scope.space_id_bytes
+            && row.is_active()
+            && row.subject() == subject
+    }))
+}
+
+fn open_source_text(
+    txn: &WriteTransaction,
+    keys: &dyn SubjectDataKeys,
+    memory: MemoryId,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, SpaceDerivationError> {
+    crate::tables::memory_payload::open_text_in_write(txn, Some(keys), memory)
+        .map_err(citation_text_error)
+}
+
+fn source_str(bytes: &[u8]) -> Result<&str, SpaceDerivationError> {
+    std::str::from_utf8(bytes).map_err(|_| SpaceDerivationCorruption::BodyEncoding.into())
 }
 
 fn citation_text_error(
@@ -2692,29 +3580,6 @@ fn require_unused_ids(
     for r in &graph.relations {
         if relations.get(&r.id.to_bytes())?.is_some() {
             return Err(taken());
-        }
-    }
-    Ok(())
-}
-
-fn require_existing_entities(
-    txn: &WriteTransaction,
-    scope: RowScope,
-    graph: &DerivedGraph,
-) -> Result<(), SpaceDerivationError> {
-    let nodes = graph
-        .statements
-        .iter()
-        .flat_map(DerivedStatement::nodes)
-        .chain(graph.relations.iter().flat_map(|r| [r.from, r.to]));
-    for node in nodes {
-        if let DerivedNode::Existing(id) = node {
-            let live = entity_identity_get_inside_wtxn(txn, id)?.is_some_and(|row| {
-                row.scope() == scope && !row.is_tombstoned() && row.merged_into().is_none()
-            });
-            if !live {
-                return Err(SpaceDerivationError::EntityNotFound(id));
-            }
         }
     }
     Ok(())
@@ -2860,6 +3725,74 @@ fn entity_name(
 // Body codec, digest and receipts.
 // ---------------------------------------------------------------------------
 
+fn source_row_aad(
+    identity: SpaceIdentity,
+    source: MemoryId,
+    id: &[u8],
+    purpose: &'static str,
+) -> RowAad {
+    let mut row = format!(
+        "{}/{}/{:032x}/",
+        identity.space().0,
+        identity.generation(),
+        source.raw()
+    );
+    push_hex(&mut row, id);
+    RowAad::new(identity.namespace().to_string(), row, purpose)
+}
+
+fn seal_source_row(
+    identity: SpaceIdentity,
+    source: MemoryId,
+    id: &[u8],
+    purpose: &'static str,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+    row: &impl serde::Serialize,
+) -> Result<Vec<u8>, SpaceDerivationError> {
+    let aad = source_row_aad(identity, source, id, purpose);
+    let plain = zeroize::Zeroizing::new(
+        serde_json::to_vec(row).map_err(|_| SpaceDerivationCorruption::BodyEncoding)?,
+    );
+    let seal = match subject {
+        Some(subject) => keys
+            .seal_subject_payload(subject, &aad, &plain)
+            .map(MentionSeal::Subject),
+        None => keys
+            .seal_space_payload(&aad, &plain)
+            .map(MentionSeal::Space),
+    }
+    .map_err(SpaceDerivationError::Seal)?;
+    Ok(rkyv::to_bytes::<rkyv::rancor::Error>(&seal)
+        .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?
+        .into_vec())
+}
+
+fn open_source_row<T: serde::de::DeserializeOwned>(
+    identity: SpaceIdentity,
+    source: MemoryId,
+    id: &[u8],
+    purpose: &'static str,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+    row: &[u8],
+) -> Result<T, SpaceDerivationError> {
+    let aad = source_row_aad(identity, source, id, purpose);
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(row.len());
+    aligned.extend_from_slice(row);
+    let seal = rkyv::from_bytes::<MentionSeal, rkyv::rancor::Error>(&aligned)
+        .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+    let plain = match (subject, &seal) {
+        (Some(subject), MentionSeal::Subject(sealed)) => {
+            keys.open_subject_payload(subject, &aad, sealed)
+        }
+        (None, MentionSeal::Space(sealed)) => keys.open_space_payload(&aad, sealed),
+        _ => Err(MentionKeyError::VariantMismatch),
+    }
+    .map_err(SpaceDerivationError::Seal)?;
+    serde_json::from_slice(&plain).map_err(|_| SpaceDerivationCorruption::BodyEncoding.into())
+}
+
 fn body_aad(identity: SpaceIdentity, origin: DerivationOrigin) -> RowAad {
     let mut row = format!(
         "space-derivation/{}/{}/",
@@ -2894,7 +3827,11 @@ fn body_digest(
         }
     }
     hasher.update(&derivation.derived_at_unix_nanos.to_be_bytes());
-    hasher.update(&encode_body(derivation.session, &derivation.settlement));
+    hasher.update(&encode_body(
+        derivation.session,
+        &derivation.settlement,
+        derivation.extraction_attempt.as_ref(),
+    )?);
     let mut preimage = String::from("space-derivation:");
     push_hex(&mut preimage, hasher.finalize().as_bytes());
     keys.name_tag(DIGEST_TAG_TYPE, &preimage)
@@ -2912,7 +3849,9 @@ fn write_receipt(
 }
 
 fn encode_receipt(receipt: SpaceDerivationReceipt) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(RECEIPT_LEN);
+    let mut bytes = Vec::with_capacity(
+        RECEIPT_BASE_LEN + 8 * usize::from(receipt.extraction_revision.is_some()),
+    );
     bytes.extend_from_slice(&RECEIPT_TAG);
     bytes.extend_from_slice(receipt.identity.namespace().as_bytes());
     bytes.extend_from_slice(receipt.identity.space().0.as_bytes());
@@ -2934,6 +3873,7 @@ fn encode_receipt(receipt: SpaceDerivationReceipt) -> Vec<u8> {
         bytes.extend_from_slice(&count.to_be_bytes());
     }
     bytes.push(u8::from(receipt.stale));
+    put_opt(&mut bytes, receipt.extraction_revision);
     bytes
 }
 
@@ -2943,7 +3883,7 @@ fn decode_receipt(
     key: [u8; 17],
 ) -> Result<SpaceDerivationReceipt, SpaceDerivationError> {
     let corrupt = || SpaceDerivationError::from(SpaceDerivationCorruption::ReceiptEncoding);
-    if bytes.len() != RECEIPT_LEN || bytes[..4] != RECEIPT_TAG {
+    if bytes.len() < RECEIPT_BASE_LEN || bytes[..4] != RECEIPT_TAG {
         return Err(corrupt());
     }
     let mut reader = Reader::new(&bytes[4..]);
@@ -2981,7 +3921,12 @@ fn decode_receipt(
         Some(1) => true,
         _ => return Err(corrupt()),
     };
-    if lsn.raw() == 0 {
+    let extraction_revision = reader.opt().ok_or_else(corrupt)?;
+    if lsn.raw() == 0
+        || !reader.is_done()
+        || (extraction_revision.is_some()
+            && (stale || !matches!(origin, DerivationOrigin::Extraction { .. })))
+    {
         return Err(corrupt());
     }
     Ok(SpaceDerivationReceipt {
@@ -2992,6 +3937,7 @@ fn decode_receipt(
         lsn,
         counts,
         stale,
+        extraction_revision,
     })
 }
 
@@ -2999,15 +3945,19 @@ const NODE_DERIVED: u8 = 0;
 const NODE_EXISTING: u8 = 1;
 const NODE_MEMORY: u8 = 2;
 const SETTLE_GRAPH: u8 = 2;
-const SETTLE_OCCURRENCE_GRAPH: u8 = 3;
 const SETTLE_ABANDONED: u8 = 1;
 const OBJECT_TEXT: u8 = 0;
 const OBJECT_NODE: u8 = 1;
+const OBJECT_VALUE: u8 = 2;
 const RESOLVE_BY_TAG: u8 = 0;
 const RESOLVE_ATTACH: u8 = 1;
 const RESOLVE_PROPOSE: u8 = 2;
 
-fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8> {
+fn encode_body(
+    session: SessionId,
+    settlement: &DerivationSettlement,
+    attempt: Option<&ExtractionAttempt>,
+) -> Result<Vec<u8>, SpaceDerivationError> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&session.raw().to_be_bytes());
     match settlement {
@@ -3016,11 +3966,7 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
             put_bytes(&mut out, reason.as_bytes());
         }
         DerivationSettlement::Graph(graph) => {
-            out.push(if graph.occurrences.is_empty() {
-                SETTLE_GRAPH
-            } else {
-                SETTLE_OCCURRENCE_GRAPH
-            });
+            out.push(SETTLE_GRAPH);
             put_len(&mut out, graph.entities.len());
             for e in &graph.entities {
                 out.extend_from_slice(&e.id.to_bytes());
@@ -3040,12 +3986,13 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 out.push(s.kind.as_u8());
                 put_node(&mut out, s.subject);
                 put_bytes(&mut out, s.predicate.as_str().as_bytes());
-                put_object(&mut out, &s.object);
+                put_object(&mut out, &s.object)?;
                 out.extend_from_slice(&s.confidence.to_bits().to_be_bytes());
                 out.extend_from_slice(&s.extractor_id.raw().to_be_bytes());
                 out.push(u8::from(s.is_stateful));
                 put_opt(&mut out, s.event_at_unix_nanos);
                 put_claim_sources(&mut out, s);
+                put_json(&mut out, &s.citation)?;
             }
             put_len(&mut out, graph.relations.len());
             for r in &graph.relations {
@@ -3066,17 +4013,23 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
             for r in &graph.retractions {
                 put_node(&mut out, r.subject);
                 put_bytes(&mut out, r.predicate.as_str().as_bytes());
-                put_object(&mut out, &r.object);
+                put_object(&mut out, &r.object)?;
             }
-            if !graph.occurrences.is_empty() {
-                put_len(&mut out, graph.occurrences.len());
-                for occurrence in &graph.occurrences {
-                    put_bytes(&mut out, occurrence);
-                }
+            put_len(&mut out, graph.occurrences.len());
+            for occurrence in &graph.occurrences {
+                put_bytes(&mut out, occurrence);
             }
+            put_json(&mut out, &graph.additions)?;
         }
     }
-    out
+    put_json(&mut out, &attempt)?;
+    Ok(out)
+}
+
+fn put_json(out: &mut Vec<u8>, value: &impl serde::Serialize) -> Result<(), SpaceDerivationError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+    put_bytes(out, &bytes);
+    Ok(())
 }
 
 fn put_claim_sources(out: &mut Vec<u8>, statement: &DerivedStatement) {
@@ -3101,19 +4054,25 @@ fn put_claim_sources(out: &mut Vec<u8>, statement: &DerivedStatement) {
         }
     }
     put_span(out, statement.answer);
+    put_span(out, statement.occurrence_span);
 }
 
-fn put_object(out: &mut Vec<u8>, object: &DerivedObject) {
+fn put_object(out: &mut Vec<u8>, object: &DerivedObject) -> Result<(), SpaceDerivationError> {
     match object {
         DerivedObject::Text(text) => {
             out.push(OBJECT_TEXT);
             put_bytes(out, text.as_bytes());
+        }
+        DerivedObject::Value(value) => {
+            out.push(OBJECT_VALUE);
+            put_json(out, value)?;
         }
         DerivedObject::Node(node) => {
             out.push(OBJECT_NODE);
             put_node(out, *node);
         }
     }
+    Ok(())
 }
 
 fn put_resolution(out: &mut Vec<u8>, resolution: &FuzzyVerdict) {
@@ -3167,7 +4126,9 @@ fn put_node(out: &mut Vec<u8>, node: DerivedNode) {
     }
 }
 
-fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceDerivationError> {
+type DecodedDerivationBody = (SessionId, DerivationSettlement, Option<ExtractionAttempt>);
+
+fn decode_body(bytes: &[u8]) -> Result<DecodedDerivationBody, SpaceDerivationError> {
     let corrupt = || SpaceDerivationError::from(SpaceDerivationCorruption::BodyEncoding);
     let mut r = Reader::new(bytes);
     let session = SessionId(r.u64().ok_or_else(corrupt)?);
@@ -3175,7 +4136,7 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
         SETTLE_ABANDONED => DerivationSettlement::Abandoned {
             reason: r.string().ok_or_else(corrupt)?,
         },
-        tag @ (SETTLE_GRAPH | SETTLE_OCCURRENCE_GRAPH) => {
+        SETTLE_GRAPH => {
             let mut entities = Vec::new();
             for _ in 0..r.len().ok_or_else(corrupt)? {
                 let id = EntityId::from_bytes(r.array().ok_or_else(corrupt)?);
@@ -3274,6 +4235,9 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                     }
                     statement = question;
                 }
+                statement.occurrence_span = span(&mut r).ok_or_else(corrupt)?;
+                statement.citation = serde_json::from_slice(r.bytes().ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?;
                 statements.push(statement);
             }
             let mut relations = Vec::new();
@@ -3309,30 +4273,34 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                 let object = r.object().ok_or_else(corrupt)?;
                 retractions.push(DerivedRetraction::new(subject, predicate, object)?);
             }
-            let mut occurrences = Vec::new();
-            if tag == SETTLE_OCCURRENCE_GRAPH {
-                let count = r.len().ok_or_else(corrupt)?;
-                if !(1..=crate::MAX_OCCURRENCE_RECORDS).contains(&count) {
-                    return Err(corrupt());
-                }
-                occurrences.reserve(count);
-                for _ in 0..count {
-                    let bytes = r.bytes().ok_or_else(corrupt)?;
-                    occurrences.push(serde_json::from_slice(bytes).map_err(|_| corrupt())?);
-                }
+            let count = r.len().ok_or_else(corrupt)?;
+            if count > crate::MAX_OCCURRENCE_RECORDS {
+                return Err(corrupt());
             }
-            DerivationSettlement::Graph(
-                DerivedGraph::new(entities, statements, relations)?
-                    .with_retractions(retractions)?
-                    .with_occurrences(occurrences)?,
-            )
+            let mut occurrences = Vec::with_capacity(count);
+            for _ in 0..count {
+                let bytes = r.bytes().ok_or_else(corrupt)?;
+                occurrences.push(serde_json::from_slice(bytes).map_err(|_| corrupt())?);
+            }
+            let additions: DerivationAdditions =
+                serde_json::from_slice(r.bytes().ok_or_else(corrupt)?).map_err(|_| corrupt())?;
+            let mut graph = DerivedGraph::new(entities, statements, relations)?
+                .with_retractions(retractions)?
+                .with_occurrences(occurrences)?
+                .with_documents(additions.documents)?
+                .with_events(additions.events)?;
+            if let Some(tokens) = additions.tokens {
+                graph = graph.with_lexical_terms(tokens.terms, tokens.speaker)?;
+            }
+            DerivationSettlement::Graph(graph)
         }
         _ => return Err(corrupt()),
     };
+    let attempt = serde_json::from_slice(r.bytes().ok_or_else(corrupt)?).map_err(|_| corrupt())?;
     if !r.is_done() {
         return Err(corrupt());
     }
-    Ok((session, settlement))
+    Ok((session, settlement, attempt))
 }
 
 struct Reader<'a> {
@@ -3406,6 +4374,9 @@ impl<'a> Reader<'a> {
     fn object(&mut self) -> Option<DerivedObject> {
         match self.u8()? {
             OBJECT_TEXT => Some(DerivedObject::Text(self.string()?)),
+            OBJECT_VALUE => Some(DerivedObject::Value(
+                serde_json::from_slice(self.bytes()?).ok()?,
+            )),
             OBJECT_NODE => Some(DerivedObject::Node(self.node()?)),
             _ => None,
         }
@@ -3459,6 +4430,22 @@ fn require_text(text: &str) -> Result<(), SpaceDerivationInvalid> {
         return Err(SpaceDerivationInvalid::TextTooLong { len: text.len() });
     }
     Ok(())
+}
+
+fn validate_value(value: &StatementValue) -> Result<(), SpaceDerivationInvalid> {
+    match value {
+        StatementValue::Text(text) => require_text(text),
+        StatementValue::Float(value) if !value.is_finite() => {
+            Err(SpaceDerivationInvalid::NonFiniteValue)
+        }
+        StatementValue::Blob(bytes) if bytes.len() > MAX_DERIVED_TEXT_BYTES => {
+            Err(SpaceDerivationInvalid::TooMany {
+                what: "bytes in derived value",
+                limit: MAX_DERIVED_TEXT_BYTES,
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A confidence is finite and in [0, 1]; -0.0 is returned as 0.0, so equal
@@ -3734,7 +4721,9 @@ mod tests {
             &DerivationSettlement::Abandoned {
                 reason: "unavailable".into(),
             },
-        );
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             decode_body(&body[..body.len() - 1]),
             Err(SpaceDerivationError::Corruption(
@@ -3885,10 +4874,7 @@ mod tests {
             )
         };
         let text = || DerivedObject::Text("x".into());
-        assert!(matches!(
-            statement(StatementKind::Event, DerivedNode::Memory, text(), None),
-            Err(I::EventWithoutTime)
-        ));
+        assert!(statement(StatementKind::Event, DerivedNode::Memory, text(), None).is_ok());
         assert!(matches!(
             statement(StatementKind::Fact, DerivedNode::Memory, text(), Some(1)),
             Err(I::TimeOnNonEvent)
@@ -4234,7 +5220,30 @@ mod tests {
     #[test]
     fn space_derivation_repeat_is_exact_and_different_digest_is_corruption() {
         let (_dir, db, memory_id) = fixture();
-        let derivation = extraction(memory_id, graph());
+        let text = "Alice Johnson works at Acme Corporation.";
+        let txn = db.write_txn().unwrap();
+        crate::tables::memory_payload::put_text(
+            &txn,
+            Some(&keys()),
+            scope(),
+            memory_id,
+            text.as_bytes(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let DerivedGraph {
+            entities,
+            mut statements,
+            relations,
+            ..
+        } = graph();
+        let fact = statements
+            .remove(0)
+            .with_evidence_span(EvidenceSpan::whole(memory_id, text).unwrap());
+        let fact_id = fact.id();
+        let graph = DerivedGraph::new(entities, vec![fact], relations).unwrap();
+        let derivation = extraction(memory_id, graph.clone());
         let first = commit(&db, &derivation, 9).unwrap();
         let repeat = commit(&db, &derivation, 12).unwrap();
         assert_eq!(
@@ -4243,7 +5252,7 @@ mod tests {
         );
         assert!(repeat.entities().is_empty());
         assert!(repeat.into_documents().is_empty());
-        let mut other = graph();
+        let mut other = graph;
         other.entities[0].confidence = 0.5;
         let conflicting = extraction(memory_id, other);
         assert!(matches!(
@@ -4253,8 +5262,19 @@ mod tests {
             ))
         ));
         assert_eq!(len(&db, ENTITIES_TABLE), 2);
-        assert_eq!(statement_len(&db), 3);
-        assert_relation_document_row(&db.read_txn().unwrap(), memory_id);
+        assert_eq!(statement_len(&db), 1);
+        let txn = db.read_txn().unwrap();
+        let fact = crate::statement::statement_get(&txn, fact_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fact.subject,
+            SubjectRef::Entity(EntityId::from_bytes([0x41; 16]))
+        );
+        let relation = crate::relation::ops::relation_get(&txn, GRAPH_RELATION_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(relation.evidence, [memory_id]);
     }
 
     /// A graph whose every confidence is `confidence`, built through the
@@ -5430,10 +6450,7 @@ mod tests {
                     at,
                 )
             };
-            assert!(matches!(
-                statement(StatementKind::Event, None),
-                Err(I::EventWithoutTime)
-            ));
+            assert!(statement(StatementKind::Event, None).is_ok());
             for at in [1, AT, u64::MAX] {
                 assert!(statement(StatementKind::Event, Some(at)).is_ok());
             }

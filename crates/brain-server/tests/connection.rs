@@ -844,6 +844,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         &mut client,
         11,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            trace: false,
             memory_id: Default::default(),
             act_as: None,
         }),
@@ -885,6 +886,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         &mut client,
         7,
         RequestBody::MemoryInspect(MemoryInspectRequest {
+            trace: false,
             memory_id: write.memory_id,
             act_as: None,
         }),
@@ -986,6 +988,7 @@ async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            event_operator: None,
         }),
     )
     .await;

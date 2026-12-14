@@ -3,15 +3,18 @@ use std::num::NonZeroU32;
 use crate::config::PlannerConfig;
 use crate::cost::check_space_recall_budget;
 use crate::error::PlanError;
+use crate::plan::recall::{
+    RankedRecallWork, RecallSlotInput, RecallSlots, ScopedRecallLoweringError, StatementKindBudgets,
+};
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS,
-    STATEMENT_CANDIDATES, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::retrieval::fusion::DEFAULT_K;
 
 use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan};
 use super::super::stats::{SpacePlanContext, SpaceStats};
-use super::super::{QueryBudget, RowPredicateSummary};
+use super::super::{QueryBudget, QueryBudgetError, RowPredicateSummary};
 use super::{
     AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, PhysicalPlanError,
     QueryScope, UnaryOperator,
@@ -114,6 +117,7 @@ impl ExactRecallPlan {
 #[derive(Debug, PartialEq)]
 pub struct PlannedRecall {
     plan: ExactRecallPlan,
+    ranked_work: Option<RankedRecallWork>,
     estimated_cost_ms: f32,
 }
 
@@ -121,6 +125,12 @@ impl PlannedRecall {
     #[must_use]
     pub fn plan(&self) -> &ExactRecallPlan {
         &self.plan
+    }
+
+    /// The frozen slots and budgets that accompany the ranked pipeline.
+    #[must_use]
+    pub fn ranked_work(&self) -> Option<&RankedRecallWork> {
+        self.ranked_work.as_ref()
     }
 
     /// Cost in milliseconds, charging the cue embedding as a cache miss.
@@ -139,6 +149,8 @@ impl PlannedRecall {
 pub enum ExactRecallLoweringError {
     #[error(transparent)]
     Physical(#[from] PhysicalPlanError),
+    #[error(transparent)]
+    WorkBudget(#[from] QueryBudgetError),
     #[error("exact recall operator {operator} has an unsupported input shape: {cause}")]
     InvalidShape {
         operator: &'static str,
@@ -209,23 +221,64 @@ impl PhysicalPlan {
         claim: Option<&ClaimLookup>,
         context: &SpacePlanContext<'_>,
     ) -> Result<PlannedRecall, ExactRecallLoweringError> {
-        let plan = lower_shape(bound, logical, claim, context.stats())?;
-        let estimated_cost_ms = check_space_recall_budget(&plan, context, false)
-            .map_err(ExactRecallLoweringError::Cost)?;
-        Ok(PlannedRecall {
-            plan,
-            estimated_cost_ms,
-        })
+        lower_planned(bound, logical, claim, context, None)
     }
+
+    /// Lowers a ranked query with the inventory of its admitted generation.
+    pub fn lower_exact_recall_planned_with_inventory(
+        bound: &BoundQuery,
+        logical: &LogicalPlan,
+        claim: Option<&ClaimLookup>,
+        context: &SpacePlanContext<'_>,
+        input: &RecallSlotInput<'_>,
+    ) -> Result<PlannedRecall, ScopedRecallLoweringError> {
+        if input.scope() != bound.scope() || logical.scope() != bound.scope() {
+            return Err(ExactRecallLoweringError::from(PhysicalPlanError::ScopeMismatch).into());
+        }
+        let slots = if is_empty(logical) {
+            RecallSlots::unbound(bound.row_predicate())
+        } else {
+            input.resolve(bound)?
+        };
+        Ok(lower_planned(bound, logical, claim, context, Some(slots))?)
+    }
+}
+
+fn lower_planned(
+    bound: &BoundQuery,
+    logical: &LogicalPlan,
+    claim: Option<&ClaimLookup>,
+    context: &SpacePlanContext<'_>,
+    slots: Option<RecallSlots>,
+) -> Result<PlannedRecall, ExactRecallLoweringError> {
+    let configured = context.config().statement_candidates.get();
+    let statement_candidates = match (bound.has_cue(), slots.as_ref()) {
+        (false, _) => 0,
+        // The scoped search also visits documents that are outside the canonical claim count.
+        (true, Some(_)) => configured,
+        (true, None) => configured.min(context.stats().claims().unwrap_or_default()),
+    };
+    let slots = slots.unwrap_or_else(|| RecallSlots::unbound(bound.row_predicate()));
+    let work = RankedRecallWork::new(slots, StatementKindBudgets::new(statement_candidates));
+    let plan = lower_shape(bound, logical, claim, context, &work)?;
+    let ranked_work = plan.pipeline().is_some().then_some(work);
+    let estimated_cost_ms =
+        check_space_recall_budget(&plan, context, false).map_err(ExactRecallLoweringError::Cost)?;
+    Ok(PlannedRecall {
+        plan,
+        ranked_work,
+        estimated_cost_ms,
+    })
 }
 
 fn lower_shape(
     bound: &BoundQuery,
     logical: &LogicalPlan,
     claim: Option<&ClaimLookup>,
-    stats: &SpaceStats,
+    context: &SpacePlanContext<'_>,
+    work: &RankedRecallWork,
 ) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
-    let ranked = lower_ranked(bound, logical, stats)?;
+    let ranked = lower_ranked(bound, logical, context, work)?;
     let Some(claim) = claim else {
         return Ok(match ranked {
             Some(plan) => ExactRecallPlan::Pipeline(plan),
@@ -254,7 +307,8 @@ fn lower_shape(
 fn lower_ranked(
     bound: &BoundQuery,
     logical: &LogicalPlan,
-    stats: &SpaceStats,
+    context: &SpacePlanContext<'_>,
+    work: &RankedRecallWork,
 ) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
     if logical.scope() != bound.scope() {
         return Err(PhysicalPlanError::ScopeMismatch.into());
@@ -275,20 +329,15 @@ fn lower_ranked(
         LogicalPlan::TxnOverlay(overlay) => (overlay.input(), true),
         ranked => (ranked, false),
     };
-    let ranked = match ranked_input {
-        LogicalPlan::Fuse(fuse) => lower_fusion(bound, fuse.inputs(), stats)?,
-        lane => {
-            if matches!(lane, LogicalPlan::TxnOverlay(_)) {
-                return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
-            }
-            Some(rank_single_lane(lower_lane(bound, lane, &[], stats)?.0))
-        }
+    let lanes = match ranked_input {
+        LogicalPlan::Fuse(fuse) => fuse.inputs(),
+        lane => std::slice::from_ref(lane),
     };
-    let Some(ranked) = ranked else {
+    let Some(ranked) = lower_fusion(bound, lanes, context, work)? else {
         return Ok(None);
     };
     let candidates = limit.limit().get() as u64;
-    let returned = stats.rows().map_or(Estimate::Unknown, |rows| {
+    let returned = context.stats().rows().map_or(Estimate::Unknown, |rows| {
         Estimate::Estimated(candidates.min(rows))
     });
     let ranked = if overlay {
@@ -320,13 +369,24 @@ fn lower_ranked(
 fn lower_fusion(
     bound: &BoundQuery,
     inputs: &[LogicalPlan],
-    stats: &SpaceStats,
+    context: &SpacePlanContext<'_>,
+    work: &RankedRecallWork,
 ) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
     let lanes = inputs
         .iter()
         .filter(|input| !matches!(input, LogicalPlan::Empty(_)));
     let mut lowered = Vec::with_capacity(inputs.len());
     let mut strategies = Vec::with_capacity(inputs.len());
+    let mut retrieval = Vec::with_capacity(inputs.len() + 2);
+    let reverse = work.reverse();
+    // Passage lexical and reverse candidates share capacity in the fusion pool.
+    let lexical_candidates = LEXICAL_CANDIDATES - reverse.candidates();
+    retrieval.push(OperatorBudget::new(
+        reverse.probes(),
+        reverse.candidates(),
+        0,
+        0,
+    ));
     for lane in lanes {
         if matches!(lane, LogicalPlan::Fuse(_)) {
             return Err(invalid_shape(lane, UnsupportedShape::NotARetrievalLane));
@@ -334,33 +394,43 @@ fn lower_fusion(
         if matches!(lane, LogicalPlan::TxnOverlay(_)) {
             return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
         }
-        let (plan, strategy) = lower_lane(bound, lane, inputs, stats)?;
+        let (plan, strategy) =
+            lower_lane(bound, lane, inputs, context.stats(), lexical_candidates)?;
         if strategies.contains(&strategy) {
             return Err(ExactRecallLoweringError::InvalidFusionInputs);
+        }
+        match strategy {
+            AccessStrategy::GenerationPostings => {
+                retrieval.push(OperatorBudget::new(0, plan.budget().candidates(), 0, 0));
+            }
+            AccessStrategy::ExactVectorScan { .. } => retrieval.push(plan.budget()),
+            _ => {}
         }
         strategies.push(strategy);
         lowered.push(plan);
     }
-    let mut fusion_candidates = SCAN_ROWS + LEXICAL_CANDIDATES;
-    let k = (bound.limit().get() as u64)
-        .min(stats.claims().unwrap_or_default())
-        .min(STATEMENT_CANDIDATES);
-    if k > 0 && bound.has_cue() && !lowered.is_empty() {
-        fusion_candidates += k;
+    if lowered.is_empty() {
+        return Ok(None);
+    }
+    let statement_candidates = work.statements().total().candidates();
+    if statement_candidates > 0 {
+        let budget = OperatorBudget::new(statement_candidates, statement_candidates, 0, 0);
+        retrieval.push(budget);
         lowered.push(PhysicalPlan::leaf(
             bound,
             bound.scope(),
             AccessStrategy::StatementPostings,
-            OperatorBudget::new(k, k, 0, 0),
-            Estimate::Estimated(k),
+            budget,
+            Estimate::Estimated(statement_candidates),
         )?);
     }
-    if lowered.is_empty() {
-        return Ok(None);
-    }
+    context.budget().admit(&retrieval)?;
     if lowered.len() == 1 {
-        return Ok(lowered.pop().map(rank_single_lane));
+        return Ok(lowered
+            .pop()
+            .map(|lane| rank_single_lane(lane, reverse.candidates())));
     }
+    let fusion_candidates = SCAN_ROWS + LEXICAL_CANDIDATES + statement_candidates;
     Ok(Some(PhysicalPlan::fuse(
         lowered,
         RRF_K,
@@ -394,8 +464,8 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
     }
 }
 
-fn rank_single_lane(lane: PhysicalPlan) -> PhysicalPlan {
-    let budget = OperatorBudget::new(0, lane.budget().candidates(), 0, 0);
+fn rank_single_lane(lane: PhysicalPlan, reverse_candidates: u64) -> PhysicalPlan {
+    let budget = OperatorBudget::new(0, lane.budget().candidates() + reverse_candidates, 0, 0);
     PhysicalPlan::unary(
         lane,
         UnaryOperator::SingleLaneRrf { rrf_k: RRF_K },
@@ -410,6 +480,7 @@ fn lower_lane(
     logical: &LogicalPlan,
     siblings: &[LogicalPlan],
     stats: &SpaceStats,
+    lexical_candidates: u64,
 ) -> Result<(PhysicalPlan, AccessStrategy), ExactRecallLoweringError> {
     let (leaf, filter) = unfiltered_leaf(logical);
     let (strategy, budget, estimate) = match leaf {
@@ -442,10 +513,12 @@ fn lower_lane(
             }
             let estimate = stats
                 .lexical_postings()
-                .map_or(Estimate::Unknown, Estimate::Estimated);
+                .map_or(Estimate::Unknown, |postings| {
+                    Estimate::Estimated(postings.min(lexical_candidates))
+                });
             (
                 AccessStrategy::GenerationPostings,
-                OperatorBudget::new(u64::MAX, LEXICAL_CANDIDATES, 0, 0),
+                OperatorBudget::new(u64::MAX, lexical_candidates, 0, 0),
                 estimate,
             )
         }

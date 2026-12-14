@@ -404,25 +404,6 @@ fn source_documents(path: &std::path::Path, id: u128) -> Vec<SourceDocument> {
         .collect()
 }
 
-#[derive(Debug)]
-struct FixtureLexicalDirs {
-    memory: std::path::PathBuf,
-    statements: std::path::PathBuf,
-}
-
-impl brain_index::LexicalDirs for FixtureLexicalDirs {
-    fn dir(
-        &self,
-        _: brain_index::SpaceAddress,
-        scope: brain_index::LexicalScope,
-    ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
-        Ok(match scope {
-            brain_index::LexicalScope::MemoryText => self.memory.clone(),
-            brain_index::LexicalScope::StatementText => self.statements.clone(),
-        })
-    }
-}
-
 fn indexed_documents(
     path: &std::path::Path,
     scratch: Option<&std::path::Path>,
@@ -436,16 +417,13 @@ fn indexed_documents(
 
     let memory = brain_core::MemoryId::from_raw(source);
     let space = brain_core::SpaceId::from(SPACE.id());
-    let paths = support_derived::namespace_paths(path, SPACE.namespace, scratch).space(space);
-    let dirs = FixtureLexicalDirs {
-        memory: paths.memory_text_tantivy(),
-        statements: paths.statements_tantivy(),
-    };
-    let indexes = Arc::new(LexicalIndexes::new(
-        Arc::new(dirs),
-        1,
-        WriterPermits::new(1),
-    ));
+    let shard_dir = path.join("0");
+    let registry = brain_storage::ShardPaths::at(&shard_dir).metadata_db();
+    let registry = Arc::new(support_derived::open_store(&registry, scratch));
+    let stores = brain_planner::executor::context::NamespaceStores::try_new(registry, &shard_dir)
+        .expect("read shard catalog");
+    let dirs = support_harness::offline_lexical_dirs(stores, path);
+    let indexes = Arc::new(LexicalIndexes::new(dirs, 1, WriterPermits::new(1)));
     let reader = TantivyLexicalRetriever::new(indexes);
     [support_304::QUESTION, RELATION_CUE].map(|cue| {
         reader

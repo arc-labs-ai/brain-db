@@ -17,13 +17,10 @@ use brain_metadata::registry::{keys::InMemorySpaceKeys, space_create};
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::space::purge::space_purge;
 use brain_metadata::space_stats::OpenStatementRows;
-use brain_metadata::statement::{
-    statement_create, statement_get, statement_retract, withdrawn_by_operation, SubjectPostingKey,
-    SubjectPostingsMaintainer, SUBJECT_POSTINGS_TABLE,
-};
+use brain_metadata::statement::{statement_get, statement_retract, withdrawn_by_operation};
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::statement::subject_kind_byte;
+use brain_metadata::tables::statement::{subject_kind_byte, STATEMENTS_BY_SUBJECT_ID_TABLE};
 use brain_metadata::{
     subject_erase_phase1_live_store, DeclScope, InMemoryEntityKeys, MetadataDb, RowScope,
     StatementChange, StatementIndexMaintainer, StatementMaintainers,
@@ -72,6 +69,7 @@ fn put_entity(
 
 fn put_claim(
     db: &MetadataDb,
+    keys: &InMemoryEntityKeys,
     scope: RowScope,
     subject: EntityId,
     predicate: PredicateId,
@@ -91,7 +89,7 @@ fn put_claim(
         brain_core::MemoryKind::Episodic,
         [0; 16],
         0.5,
-        0,
+        8,
         NOW,
     );
     txn.open_table(MEMORIES_TABLE)
@@ -103,6 +101,13 @@ fn put_claim(
         scope.namespace_id,
         scope.space_id_bytes,
         memory.to_be_bytes(),
+    )
+    .unwrap();
+    brain_metadata::tables::memory_payload::put_text_self_scoped(
+        &txn,
+        Some(keys),
+        memory,
+        b"activity",
     )
     .unwrap();
     let mut claim = Statement::new_root(
@@ -127,12 +132,15 @@ fn put_claim(
         1,
     );
     claim.asserted_by = Some(FIXTURE_SUBJECT);
-    let id = statement_create(&txn, scope, SessionId::DEFAULT, &claim, NOW).unwrap();
+    let id = txn
+        .create_authored_fact(scope, SessionId::DEFAULT, &claim, keys, NOW)
+        .unwrap()
+        .stored_id(claim.id);
     txn.commit().unwrap();
     (id, memory)
 }
 
-type Posting = (SubjectPostingKey, [u8; 16]);
+type Posting = ((u32, [u8; 16], [u8; 16], u64, [u8; 16]), [u8; 16]);
 
 fn check(db: &MetadataDb, stage: &str, sibling: Posting, target_count: usize) -> Vec<Posting> {
     let txn = db.read_txn().unwrap();
@@ -168,16 +176,36 @@ fn check(db: &MetadataDb, stage: &str, sibling: Posting, target_count: usize) ->
         }
     }
     expected.sort_unstable();
-    let actual: Vec<_> = txn
-        .open_table(SUBJECT_POSTINGS_TABLE)
+    let memories = txn.open_table(MEMORIES_TABLE).unwrap();
+    let mut actual: Vec<_> = txn
+        .open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)
         .unwrap()
         .iter()
         .unwrap()
-        .map(|entry| {
-            let (key, value) = entry.unwrap();
-            (key.value(), value.value())
+        .filter_map(|entry| {
+            let ((ns, space, subject, id), _) = {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value())
+            };
+            let row = primary.get(id).unwrap().unwrap().value();
+            if row.record_invalidated_at_unix_nanos.is_none()
+                && !brain_metadata::statement::has_no_withdrawal(&row)
+            {
+                return None;
+            }
+            let source = row.canonical_citations().find(|span| {
+                memories
+                    .get(span.memory_id().to_be_bytes())
+                    .unwrap()
+                    .is_some_and(|memory| memory.value().is_active())
+            })?;
+            Some((
+                (ns, space, subject, row.extracted_at_unix_nanos, id),
+                source.memory_id().to_be_bytes(),
+            ))
         })
         .collect();
+    actual.sort_unstable();
     assert_eq!(
         actual, expected,
         "{stage}: postings differ from primary rows"
@@ -203,7 +231,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         let db = MetadataDb::open(dir.path().join("metadata.redb"))
             .unwrap()
             .with_statement_maintainers(Arc::new(StatementMaintainers::new(
-                vec![Arc::new(SubjectPostingsMaintainer), rejection.clone()],
+                vec![rejection.clone()],
                 Vec::new(),
                 0,
             )));
@@ -230,7 +258,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         txn.commit().unwrap();
 
         let other = put_entity(&db, &keys, sibling, "Sibling", MemoryId::from_raw(1));
-        let (other_claim, other_source) = put_claim(&db, sibling, other, predicate, 14);
+        let (other_claim, other_source) = put_claim(&db, &keys, sibling, other, predicate, 14);
         let sibling_posting = (
             (
                 sibling.namespace_id,
@@ -243,9 +271,9 @@ fn subject_postings_follow_withdrawal_and_merge() {
         );
         let survivor = put_entity(&db, &keys, target, "Survivor", MemoryId::from_raw(2));
         let merged = put_entity(&db, &keys, target, "Merged", MemoryId::from_raw(3));
-        let (withdrawn, _) = put_claim(&db, target, survivor, predicate, 10);
-        let (forgotten, source) = put_claim(&db, target, merged, predicate, 11);
-        let (control, _) = put_claim(&db, target, merged, predicate, 12);
+        let (withdrawn, _) = put_claim(&db, &keys, target, survivor, predicate, 10);
+        let (forgotten, source) = put_claim(&db, &keys, target, merged, predicate, 11);
+        let (control, _) = put_claim(&db, &keys, target, merged, predicate, 12);
         let initial = check(&db, "seed", sibling_posting, 3);
 
         let txn = db.statement_write_txn().unwrap();

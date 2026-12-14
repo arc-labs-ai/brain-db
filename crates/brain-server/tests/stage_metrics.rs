@@ -19,12 +19,10 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
 };
 
-use brain_server::{config, metrics, network::connection, shard};
+use brain_server::{config, export_request_traces, network::connection};
 use tracing::Instrument;
 
 mod metrics_catalog;
-#[path = "../src/request_traces.rs"]
-mod request_traces;
 mod support_harness;
 
 const FLAG_EOS: u8 = 1 << 7;
@@ -117,6 +115,7 @@ fn recall_request(cue: &str) -> RecallRequest {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     }
 }
 
@@ -537,7 +536,7 @@ async fn stalled_collector_does_not_slow_requests() {
     let addr = collector.local_addr().expect("collector address");
     let (trigger, shutdown) = connection::ShutdownSignal::channel();
     let exporter = tokio::spawn(
-        request_traces::export(
+        export_request_traces(
             std::sync::Arc::new(server.handles.clone()),
             config::TracingConfig {
                 enabled: true,
@@ -598,7 +597,7 @@ async fn idle_process_has_no_short_timer_wakeups() {
     let server = support_harness::start_with_sampled_tracing(data.path()).await;
     let (trigger, shutdown) = connection::ShutdownSignal::channel();
     let exporter = tokio::spawn(
-        request_traces::export(
+        export_request_traces(
             std::sync::Arc::new(server.handles.clone()),
             config::TracingConfig::default(),
             shutdown,
@@ -648,7 +647,7 @@ async fn sampled_request_wakes_the_trace_exporter() {
     let addr = collector.local_addr().expect("collector address");
     let (trigger, shutdown) = connection::ShutdownSignal::channel();
     let exporter = tokio::spawn(
-        request_traces::export(
+        export_request_traces(
             std::sync::Arc::new(server.handles.clone()),
             config::TracingConfig {
                 enabled: true,

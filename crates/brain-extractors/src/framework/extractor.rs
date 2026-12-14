@@ -9,6 +9,7 @@ use brain_core::ExtractorId;
 use brain_core::ExtractorKind;
 use brain_core::Memory;
 use brain_core::MemoryId;
+use brain_metadata::{ExtractionDropReason, ExtractionOverflow};
 
 use crate::classifier::model::{ClassifyBudget, ClassifyProgress};
 use crate::framework::item::ExtractedItem;
@@ -94,6 +95,12 @@ pub struct NeighborMemory {
 /// natively for HTTP calls.
 pub type ExtractionFuture<'a> = Pin<Box<dyn Future<Output = ExtractionResult> + Send + 'a>>;
 
+pub type TrackedProviderResult = (
+    ExtractionResult,
+    Vec<(u32, Result<ExtractedItem, ExtractionDropReason>)>,
+    ExtractionOverflow,
+);
+
 /// Object-safe extractor interface. The pattern, classifier and LLM
 /// impls live in the [`crate::pattern`], [`crate::classifier`] and
 /// [`crate::llm`] modules. The registry stores `Arc<dyn Extractor>`.
@@ -161,6 +168,28 @@ pub trait Extractor: Send + Sync {
                 out.push(self.run(ctx, m).await);
             }
             out
+        })
+    }
+
+    /// Return each input's result and the disposition of every emitted candidate.
+    fn run_tracked_batch<'a>(
+        &'a self,
+        ctx: &'a ExtractionContext<'a>,
+        mems: &'a [Memory],
+    ) -> Pin<Box<dyn Future<Output = Vec<TrackedProviderResult>> + Send + 'a>> {
+        Box::pin(async move {
+            self.run_batch(ctx, mems)
+                .await
+                .into_iter()
+                .map(|mut result| {
+                    let candidates = std::mem::take(&mut result.items)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(position, item)| (position as u32, Ok(item)))
+                        .collect();
+                    (result, candidates, ExtractionOverflow::None)
+                })
+                .collect()
         })
     }
 

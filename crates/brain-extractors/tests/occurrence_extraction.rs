@@ -278,11 +278,19 @@ fn extraction_binds_turn_speaker_without_replacing_narrated_actor() {
             _ => None,
         })
         .bindings()
-        .to_vec()
+        .iter()
+        .map(|&(role, entity, span)| (role, entity, span.text(turn)))
+        .collect::<Vec<_>>()
     };
     assert_eq!(assertions.len(), 2);
     assert_eq!(assertions[0].reporter_name(turn), Some("zoë"));
-    assert_eq!(actor(&assertions[0]), vec![(OccurrenceRole::Actor, 1)]);
+    assert_eq!(
+        actor(&assertions[0]),
+        vec![(OccurrenceRole::Actor, 1, Some("I"))]
+    );
     assert_eq!(assertions[1].reporter_name(turn), Some("zoë"));
-    assert_eq!(actor(&assertions[1]), vec![(OccurrenceRole::Actor, 2)]);
+    assert_eq!(
+        actor(&assertions[1]),
+        vec![(OccurrenceRole::Actor, 2, Some("Alice"))]
+    );
 }

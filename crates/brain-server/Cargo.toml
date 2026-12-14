@@ -70,6 +70,7 @@ brain-extractors = { path = "../brain-extractors" }
 # Shard startup builds the LLM model router + per-shard cache.
 brain-llm = { path = "../brain-llm" }
 brain-index = { path = "../brain-index" }
+tantivy.workspace = true
 brain-embed = { path = "../brain-embed" }
 brain-planner = { path = "../brain-planner" }
 brain-ops = { path = "../brain-ops" }

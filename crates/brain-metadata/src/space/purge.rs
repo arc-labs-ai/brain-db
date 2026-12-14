@@ -45,7 +45,6 @@
 
 use crate::entity::subject_names::{SUBJECT_NAMES_BY_ENTITY_TABLE, SUBJECT_NAMES_TABLE};
 use crate::space_stats::GraphRowTable;
-use crate::statement::SUBJECT_POSTINGS_TABLE;
 use crate::StatementWriteTransaction;
 use std::collections::BTreeSet;
 
@@ -508,17 +507,6 @@ fn collect_statements(
                 break;
             }
             ids.insert(key.3);
-        }
-    }
-    {
-        let table = wtxn.open_table(SUBJECT_POSTINGS_TABLE)?;
-        for entry in table.range((namespace_id, space_id, [0; 16], 0, [0; 16])..)? {
-            let (key, _) = entry?;
-            let key = key.value();
-            if key.0 != namespace_id || key.1 != space_id {
-                break;
-            }
-            ids.insert(key.4);
         }
     }
     {
@@ -1587,11 +1575,6 @@ mod tests {
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ))
-            .with_statement_maintainers(std::sync::Arc::new(crate::StatementMaintainers::new(
-                vec![std::sync::Arc::new(crate::statement::SubjectPostingsMaintainer)],
-                Vec::new(),
-                0,
-            )))
             // The aid cache is a sibling file, attached by whoever opened the
             // store. A purge must reach it: the aid vectors are plaintext, and
             // a purge destroys the space key before releasing anything, so an
@@ -2909,7 +2892,6 @@ mod tests {
                 crate::tables::statement::STATEMENTS_BY_CELL_TABLE
             ),
             count!("statements_by_subject_id", STATEMENTS_BY_SUBJECT_ID_TABLE),
-            count!("subject_postings", SUBJECT_POSTINGS_TABLE),
             count!("statements_by_predicate", STATEMENTS_BY_PREDICATE_TABLE),
             count!(
                 "statements_by_predicate_id",

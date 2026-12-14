@@ -42,11 +42,22 @@ fn home() -> SpaceAddress {
     SpaceAddress::new(NS, home_space())
 }
 
-fn fresh_shard_dir(registry: &[(u32, String)]) -> (TempDir, ShardLexicalDirs) {
+fn fresh_shard_dir(registry: &[(u32, String)]) -> (TempDir, std::sync::Arc<ShardLexicalDirs>) {
     let dir = TempDir::new().expect("tempdir");
     let catalog = brain_storage::NamespaceCatalog::reconcile(dir.path(), registry)
         .expect("reconcile fresh shard catalog");
-    (dir, ShardLexicalDirs::from_catalog(catalog))
+    let addresses = registry.iter().flat_map(|(raw, _)| {
+        [
+            home_space(),
+            SpaceId::from([0x3B; 16]),
+            SpaceId::from([0xD0; 16]),
+        ]
+        .map(|space| SpaceAddress::new(NamespaceId::from(*raw), space))
+    });
+    (
+        dir,
+        crate::test_support::lexical_addresses_for_tests(catalog, addresses),
+    )
 }
 
 /// Spin up a fresh lexical registry and harvest the home space's memory handle.
@@ -63,12 +74,12 @@ fn fresh_shard_with_namespaces(
     registry: &[(u32, String)],
 ) -> (
     TempDir,
-    ShardLexicalDirs,
+    std::sync::Arc<ShardLexicalDirs>,
     std::sync::Arc<brain_index::LexicalIndexes>,
     brain_index::IndexHandle,
 ) {
     let (dir, dirs) = fresh_shard_dir(registry);
-    let startup = SpaceLexical::open(&dirs, home()).expect("open");
+    let startup = SpaceLexical::open(dirs.as_ref(), home()).expect("open");
     assert!(
         matches!(startup.memory_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
@@ -614,7 +625,7 @@ fn commit_payload_survives_reopen() {
             // writer already so we're safe.
         }
 
-        let reopen = SpaceLexical::open(&dirs, home()).expect("reopen");
+        let reopen = SpaceLexical::open(dirs.as_ref(), home()).expect("reopen");
         assert!(
             matches!(reopen.memory_status, IndexStatus::Ready),
             "commit payload must round-trip as Ready, got {:?}",
@@ -767,6 +778,7 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
                     Some(std::sync::Arc::new(dispatcher.clone())),
                     None
                 ),
+                handle.identity(),
                 id,
                 vec!["Which pulsar did the team discuss?".into()],
             )
@@ -867,6 +879,7 @@ fn reindex_with_questions_skips_unknown_inactive_and_textless_memories() {
                     Some(std::sync::Arc::new(dispatcher.clone())),
                     None,
                 ),
+                handle.identity(),
                 id,
                 vec![format!("Question containing {term}")],
             )
@@ -1133,7 +1146,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         //    would fail with a LockFailure if the indexer still held it).
         //    Write beta through it, mimicking the rebuild populating the dir.
         {
-            let startup = SpaceLexical::open(&dirs, home()).expect("reopen for rebuild");
+            let startup = SpaceLexical::open(dirs.as_ref(), home()).expect("reopen for rebuild");
             let idx = &startup.lexical.memory_text.index;
             let mut w = idx
                 .writer_with_num_threads(1, 50_000_000)
@@ -1232,7 +1245,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
 
         // Hold the home space's per-directory writer lock for the whole test,
         // so the indexer cannot build a writer for it.
-        let blocked = brain_index::SpaceLexical::open(&dirs, home())
+        let blocked = brain_index::SpaceLexical::open(dirs.as_ref(), home())
             .expect("open the home space")
             .lexical;
         let lock_hog = blocked
@@ -1386,7 +1399,7 @@ async fn wait_for_count(mut probe: impl FnMut() -> usize, want: usize, budget: D
 /// A space erase removes the space's index directory before it is
 /// acknowledged, while another space's index and documents stand.
 #[test]
-fn purge_space_removes_the_space_index_directory() {
+fn closing_a_space_releases_the_cache_and_preserves_files_until_retirement() {
     run_in_glommio(|| async {
         use brain_index::{LexicalDirs, LexicalScope};
 
@@ -1430,7 +1443,7 @@ fn purge_space_removes_the_space_index_directory() {
 
         let (ack_tx, ack_rx) = flume::bounded(1);
         dispatcher
-            .dispatch(MemoryTextOp::PurgeSpace {
+            .dispatch(MemoryTextOp::CloseSpace {
                 namespace: NS,
                 space: doomed.space(),
                 ack: ack_tx,
@@ -1443,8 +1456,8 @@ fn purge_space_removes_the_space_index_directory() {
             .expect("the indexer acknowledges the space erase");
 
         assert!(
-            !doomed_dir.exists(),
-            "an erased space's index directory is removed before the ack",
+            doomed_dir.exists(),
+            "a close acknowledgment leaves file disposal to retirement",
         );
         assert!(!indexes.is_resident(doomed));
 

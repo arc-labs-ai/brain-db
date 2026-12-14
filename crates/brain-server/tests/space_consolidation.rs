@@ -168,6 +168,7 @@ async fn recall(
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        event_operator: None,
     };
     match client.call(RequestBody::Recall(request)).await {
         (_, ResponseBody::Recall(response)) => response.memories,
