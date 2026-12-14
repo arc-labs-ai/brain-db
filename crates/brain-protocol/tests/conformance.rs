@@ -2523,6 +2523,8 @@ define predicate calibrated {
         ResponseBody::SpaceState(space_state_bytes.clone()),
         &space_state_bytes,
     ));
+    let examined = (1_u64 << 53) + 5;
+    let skipped = 2;
     let space_status = SpaceStatusResponse {
         accepted_write_lsn: 43,
         settled_through_lsn: 43,
@@ -2538,10 +2540,19 @@ define predicate calibrated {
         failed_writes: 0,
         first_failure: None,
         latest_failure: None,
-        schema_rederivation: SchemaRederivationStatus::idle(STORED_SCHEMA_GENERATION),
+        schema_rederivation: SchemaRederivationStatus::new(
+            STORED_SCHEMA_GENERATION,
+            true,
+            examined,
+            examined - skipped,
+            skipped,
+            0,
+            0,
+        )
+        .expect("completed schema re-derivation progress"),
     };
     cases.push(resp_case(
-        "resp_space_status",
+        "resp_space_status_schema_rederivation",
         ResponseBody::SpaceStatus(space_status.clone()),
         &space_status,
     ));

@@ -17,10 +17,12 @@ use brain_core::nodes::{
     EventSourceKey, EventTime, EventTimes, UnresolvedEventTimeReason,
 };
 use brain_core::truth::{Polarity, WriterChannel};
+#[cfg(test)]
+use brain_core::{EdgeKindRef, NodeRef};
 use brain_core::{
-    EdgeKindRef, EntityId, EntityTypeId, ExtractorId, MemoryId, NamespaceId, NodeRef, PredicateId,
-    Relation, RelationId, RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, StatementValue, SubjectRef,
+    EntityId, EntityTypeId, ExtractorId, MemoryId, NamespaceId, PredicateId, Relation, RelationId,
+    RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef,
 };
 use brain_storage::wal::payload::{
     decode_assertion_set_rows, decode_failed_derivation_receipt, encode_assertion_set_rows,
@@ -52,6 +54,7 @@ use crate::space_assertion::{AssertionTableError, SpaceAssertionTable};
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_encode_receipt::{build_derivation_receipt, DerivationSummary};
 use crate::space_entity_vectors::entity_embed_enqueue;
+use crate::space_forget_cascade::{AssertionMentionWrites, AssertionProjectionSource};
 use crate::space_schema::{
     SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaTicketOutcome,
 };
@@ -61,10 +64,9 @@ use crate::space_settlement::{
 };
 use crate::statement::{pack_evidence_ids, StatementOpError};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
-use crate::tables::edge::{
-    derived_by, link, origin as edge_origin, zero_disambiguator, EdgeData, EdgeOpError,
-    EDGES_REVERSE_TABLE, EDGES_TABLE,
-};
+use crate::tables::edge::EdgeOpError;
+#[cfg(test)]
+use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE};
 use crate::tables::entity_mention::NameTag;
 use crate::tables::entity_mention::{
@@ -115,6 +117,8 @@ pub const MAX_DERIVED_RETRACTIONS: usize = 16;
 const MAX_REQUEST_EVIDENCE: usize = 8;
 const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
+const SUPERSEDED_RECEIPTS: TableDefinition<([u8; 17], u64), &[u8]> =
+    TableDefinition::new("__space_superseded_derivation_receipts");
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
 const RECEIPT_BASE_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 2;
 const BODY_PURPOSE: &str = "brain:space-derivation";
@@ -133,8 +137,6 @@ pub enum SpaceDerivationInvalid {
     SourceSpan,
     #[error("a derived float must be finite")]
     NonFiniteValue,
-    #[error("the active generation requires projection withdrawal before replacement")]
-    ProjectionReplacement,
     #[error("the settlement body is invalid for its derivation origin")]
     SettlementOrigin,
     #[error("invalid typed event proposal")]
@@ -228,6 +230,8 @@ pub enum SpaceDerivationCorruption {
     BodyEncoding,
     #[error("a derived id is already in use")]
     IdTaken,
+    #[error("the active assertion set is missing a projection")]
+    MissingProjection,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1470,6 +1474,37 @@ impl SpaceDerivation {
         }
     }
 
+    /// Verifies a WAL assertion entry against the receipt for its original LSN.
+    pub fn verify_assertion_receipt(
+        &self,
+        txn: &ReadTransaction,
+        lsn: Lsn,
+        keys: &dyn EntityKeys,
+    ) -> Result<bool, SpaceDerivationError> {
+        let key = self.origin.key();
+        let current = read_space_derivation_receipt(txn, self.identity, self.origin)?;
+        let receipt = if let Some(current) = current.filter(|current| current.lsn == lsn) {
+            current
+        } else {
+            let history = match txn.open_table(SUPERSEDED_RECEIPTS) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let Some(stored) = history.get((key, lsn.raw()))? else {
+                return Ok(false);
+            };
+            decode_receipt(stored.value(), self.identity, key)?
+        };
+        if receipt.lsn != lsn
+            || receipt.namespace != self.namespace
+            || receipt.body_digest != body_digest(self, keys)?
+        {
+            return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
+        }
+        Ok(true)
+    }
+
     pub fn may_queue_entities(&self) -> bool {
         match &self.body {
             DerivationBody::Graph(graph) => !graph.entities().is_empty(),
@@ -1734,6 +1769,47 @@ pub fn outstanding_extraction_write(
     Ok(has_outstanding_obligation(txn, root, obligation)?.then_some(root))
 }
 
+/// Completes the lexical publication obligation created by this derivation.
+/// Re-deriving a settled memory can publish documents without such an obligation.
+pub fn complete_derivation_lexical_publication(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    lsn: Lsn,
+    member: u32,
+    count: u64,
+) -> Result<(), SettlementError> {
+    let Some(root) = memory_write_root(txn, memory)? else {
+        return Ok(());
+    };
+    let obligation = Obligation::new(Stage::LexicalPublication, memory.to_be_bytes(), lsn.raw());
+    if !has_outstanding_obligation(txn, root, obligation)? {
+        return Ok(());
+    }
+    // The two final derivation member slots belong to lexical publication.
+    let step = member * 8 + 6;
+    apply_transition(
+        txn,
+        Transition::new(
+            WriteKey::new(lsn.raw(), step),
+            root,
+            ProgressChange::Start(obligation),
+        ),
+    )?;
+    apply_transition(
+        txn,
+        Transition::new(
+            WriteKey::new(lsn.raw(), step + 1),
+            root,
+            ProgressChange::Complete {
+                obligation,
+                count,
+                successors: Vec::new(),
+            },
+        ),
+    )?;
+    Ok(())
+}
+
 fn derivation_settlement_error(error: SettlementError) -> SpaceDerivationError {
     match error {
         SettlementError::Table(error) => error.into(),
@@ -1780,11 +1856,14 @@ pub fn apply_space_derivation_in_txn(
 }
 
 enum AssertionGeneration {
-    Ready {
-        source: MemoryMetadata,
-        previous: Option<AssertionSetRows>,
-    },
+    Ready(AssertionPredecessor),
     AlreadyPublished(SpaceDerivationApplied),
+}
+
+struct AssertionPredecessor {
+    source: MemoryMetadata,
+    previous: Option<AssertionSetRows>,
+    ticket: Option<SchemaRebuildTicket>,
 }
 
 impl SpaceDerivation {
@@ -1805,15 +1884,10 @@ impl SpaceDerivation {
         };
         match check_assertion_generation(txn, self, set, keys)? {
             AssertionGeneration::AlreadyPublished(applied) => Ok(Some(applied)),
-            AssertionGeneration::Ready { .. }
-                if set.rows.schema_generation_id() != active_schema =>
-            {
+            AssertionGeneration::Ready(_) if set.rows.schema_generation_id() != active_schema => {
                 Err(OwnerRefusal::StaleSchemaGeneration.into())
             }
-            AssertionGeneration::Ready { previous, .. } => {
-                check_projection_replacement(previous.as_ref())?;
-                Ok(None)
-            }
+            AssertionGeneration::Ready(_) => Ok(None),
         }
     }
 }
@@ -1875,6 +1949,7 @@ fn check_assertion_generation(
         return Err(OwnerRefusal::ReservationExpired.into());
     }
     check_active_schema(txn, set.rows.schema_generation_id())?;
+    let ticket = assertion_ticket(txn, derivation, set)?;
     for assertion in set.rows.assertions() {
         assertion
             .validate_for_text(text)
@@ -1888,7 +1963,11 @@ fn check_assertion_generation(
                 .map_err(AssertionTableError::from)?;
         }
     }
-    Ok(AssertionGeneration::Ready { source, previous })
+    Ok(AssertionGeneration::Ready(AssertionPredecessor {
+        source,
+        previous,
+        ticket,
+    }))
 }
 
 fn stored_derivation_receipt(
@@ -1918,10 +1997,7 @@ fn apply_space_derivation_member(
         return Err(SpaceDerivationError::MissingLsn);
     }
     let scope = derivation.scope();
-    let digest = match &derivation.body {
-        DerivationBody::Assertions(_) => [0; 32],
-        _ => body_digest(derivation, keys)?,
-    };
+    let digest = body_digest(derivation, keys)?;
     let mut receipt = SpaceDerivationReceipt {
         identity: derivation.identity,
         namespace: derivation.namespace,
@@ -1935,19 +2011,31 @@ fn apply_space_derivation_member(
     let mut extraction_receipt = None;
     let rows = match &derivation.body {
         DerivationBody::Assertions(set) => {
-            let (source, previous) = match check_assertion_generation(txn, derivation, set, keys)? {
-                AssertionGeneration::AlreadyPublished(applied) => return Ok(applied),
-                AssertionGeneration::Ready { source, previous } => (source, previous),
+            let predecessor = match check_assertion_generation(txn, derivation, set, keys) {
+                Ok(AssertionGeneration::Ready(predecessor)) => predecessor,
+                Ok(AssertionGeneration::AlreadyPublished(applied)) => return Ok(applied),
+                Err(SpaceDerivationError::Assertion(OwnerRefusal::StaleDerivationGeneration))
+                    if member.is_some() =>
+                {
+                    let key = derivation.origin.key();
+                    let history = txn.open_table(SUPERSEDED_RECEIPTS)?;
+                    let Some(stored) = history.get((key, lsn.raw()))? else {
+                        return Err(OwnerRefusal::StaleDerivationGeneration.into());
+                    };
+                    let stored = decode_receipt(stored.value(), derivation.identity, key)?;
+                    if stored.lsn != lsn
+                        || stored.namespace != derivation.namespace
+                        || stored.body_digest != digest
+                    {
+                        return Err(SpaceDerivationCorruption::ConflictingRepeat.into());
+                    }
+                    return Ok(SpaceDerivationApplied::settled(
+                        SpaceDerivationOutcome::ExactRepeat(stored),
+                    ));
+                }
+                Err(error) => return Err(error),
             };
-            let rows = apply_prepared_assertion_set(
-                txn,
-                derivation,
-                set,
-                keys,
-                lsn,
-                &source,
-                previous.as_ref(),
-            )?;
+            let rows = apply_prepared_assertion_set(txn, derivation, set, keys, lsn, predecessor)?;
             txn.open_table(FAILED_RECEIPTS)?
                 .remove(set.rows.key().memory_id().to_be_bytes())?;
             receipt.extraction_revision = Some(set.rows.source_revision());
@@ -2108,7 +2196,14 @@ fn apply_space_derivation_member(
         DerivationBody::Abandoned { .. } | DerivationBody::Failed(_)
     ) || previous.is_none_or(|prior| prior.extraction_revision.is_none())
     {
-        write_receipt(txn, derivation.origin.key(), receipt)?;
+        let key = derivation.origin.key();
+        if let Some(previous) = previous.filter(|prior| prior.extraction_revision.is_some()) {
+            txn.open_table(SUPERSEDED_RECEIPTS)?.insert(
+                (key, previous.lsn.raw()),
+                encode_receipt(previous).as_slice(),
+            )?;
+        }
+        write_receipt(txn, key, receipt)?;
     }
     if let (Some(_), Some(stage_receipt)) = (member, &extraction_receipt) {
         let (key, schema) = match &derivation.body {
@@ -2549,15 +2644,6 @@ fn apply_graph(
     Ok(rows)
 }
 
-fn check_projection_replacement(
-    previous: Option<&AssertionSetRows>,
-) -> Result<(), SpaceDerivationError> {
-    if previous.is_some_and(|rows| !rows.assertions().is_empty()) {
-        return Err(SpaceDerivationInvalid::ProjectionReplacement.into());
-    }
-    Ok(())
-}
-
 fn check_active_schema(
     txn: &WriteTransaction,
     generation: SchemaGenerationId,
@@ -2599,23 +2685,16 @@ fn schema_ticket_for_attempt(
     Ok(ticket)
 }
 
-fn apply_prepared_assertion_set(
-    txn: &StatementWriteTransaction,
+fn assertion_ticket(
+    txn: &WriteTransaction,
     derivation: &SpaceDerivation,
     set: &RecordedAssertionSet,
-    keys: &dyn EntityKeys,
-    lsn: Lsn,
-    source: &MemoryMetadata,
-    previous: Option<&AssertionSetRows>,
-) -> Result<GraphRows, SpaceDerivationError> {
-    check_projection_replacement(previous)?;
-    let scope = derivation.scope();
-    let memory = set.rows.key().memory_id();
+) -> Result<Option<SchemaRebuildTicket>, SpaceDerivationError> {
     let ticket = schema_ticket_for_attempt(
         txn,
         derivation.identity,
         derivation.namespace,
-        memory,
+        set.rows.key().memory_id(),
         set.rows.schema_generation_id(),
         set.rows.source_revision(),
     )?;
@@ -2625,6 +2704,26 @@ fn apply_prepared_assertion_set(
     if set.ticket.as_ref() != current {
         return Err(OwnerRefusal::TicketMismatch.into());
     }
+    Ok(ticket)
+}
+
+const ASSERTION_WRITER: WriterChannel = WriterChannel::first_party(0);
+
+fn apply_prepared_assertion_set(
+    txn: &StatementWriteTransaction,
+    derivation: &SpaceDerivation,
+    set: &RecordedAssertionSet,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+    predecessor: AssertionPredecessor,
+) -> Result<GraphRows, SpaceDerivationError> {
+    let AssertionPredecessor {
+        source,
+        previous,
+        ticket,
+    } = predecessor;
+    let scope = derivation.scope();
+    let memory = set.rows.key().memory_id();
     let source_bytes = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
     let text = source_str(&source_bytes)?;
     let tier = source
@@ -2633,8 +2732,33 @@ fn apply_prepared_assertion_set(
     let effects = decode_assertion_effects(&set.rows, &set.effects, ASSERTION_LIMITS.max_bytes)?;
     let at = derivation.derived_at_unix_nanos;
     let mut rows = GraphRows::default();
+    let projections = AssertionProjectionSource::new(scope, memory);
+    if let Some(previous) = previous {
+        let mut facts = HashSet::new();
+        for row in previous.rows() {
+            let document = documents::withdraw_document(
+                txn,
+                derivation.identity,
+                scope,
+                memory,
+                assertion_document_id(row.id()),
+                derivation.subject,
+                keys,
+            )?;
+            for &fact in document.facts() {
+                if facts.insert(fact)
+                    && projections.withdraw_statement(txn, fact, ASSERTION_WRITER, at)?
+                {
+                    rows.retracted.push(fact);
+                    rows.counts.retracted += 1;
+                }
+            }
+        }
+        projections.withdraw(txn, at)?;
+    }
+    let mut ownership = AssertionMentionWrites::new(projections);
     let mut entities = HashSet::new();
-    let writer = WriterChannel::first_party(0);
+    let writer = ASSERTION_WRITER;
     let extractor = ExtractorId::from(0_u32);
     if let StageState::Completed(receipt) = set.rows.receipt().admit() {
         rows.counts.dropped = receipt
@@ -2658,6 +2782,7 @@ fn apply_prepared_assertion_set(
             .first()
             .ok_or(SpaceDerivationInvalid::SourceSpan)?;
         for mention in &effects.mentions {
+            ownership.before_mention(txn, mention.entity)?;
             let mention_write = |spelling: &str| MentionWrite {
                 subject: derivation.subject,
                 session: derivation.session,
@@ -2702,7 +2827,7 @@ fn apply_prepared_assertion_set(
                 entity_mention_record(txn, keys, mention.entity, &mention_write(&mention.text))?;
             }
             if entities.insert(mention.entity) {
-                link_mention(txn, memory, mention.entity, 1.0, at)?;
+                ownership.link_mention(txn, mention.entity, at)?;
                 rows.entities.push(mention.entity);
                 rows.counts.entities += 1;
             }
@@ -2859,6 +2984,7 @@ fn apply_prepared_assertion_set(
             let attribution = RelationAttribution::Subject { subject, keys };
             let relation =
                 relation_create(txn, scope, &attribution, derivation.session, &relation, at)?;
+            projections.record_relation(txn, id, relation)?;
             rows.relations.push(relation);
             rows.counts.relations += 1;
             DerivedDocumentPath::Relationship { relation }
@@ -2886,7 +3012,7 @@ fn apply_prepared_assertion_set(
             cited_text.push_str(&citation.text[..end]);
         }
         let document = DerivedSearchDocument::new(
-            StatementId::from_bytes(projection_id(id, "brain:assertion-document")),
+            assertion_document_id(id),
             first,
             path,
             fact_id.into_iter().collect(),
@@ -2902,6 +3028,7 @@ fn apply_prepared_assertion_set(
         )?;
         rows.search_documents.push(document);
     }
+    ownership.record_mentions(txn)?;
     SpaceAssertionTable::new(
         derivation.identity,
         derivation.namespace,
@@ -2920,6 +3047,10 @@ fn apply_prepared_assertion_set(
         .map_err(schema_rebuild_error)?;
     }
     Ok(rows)
+}
+
+fn assertion_document_id(id: AssertionId) -> StatementId {
+    StatementId::from_bytes(projection_id(id, "brain:assertion-document"))
 }
 
 fn projection_id(id: AssertionId, domain: &'static str) -> [u8; 16] {
@@ -3395,34 +3526,6 @@ fn table_error(error: crate::entity::types::EntityTypeOpError) -> redb::TableErr
             redb::TableError::Storage(redb::StorageError::Corrupted("entity type registry".into()))
         }
     }
-}
-
-fn link_mention(
-    txn: &WriteTransaction,
-    memory_id: MemoryId,
-    entity_id: EntityId,
-    confidence: f32,
-    at: u64,
-) -> Result<(), SpaceDerivationError> {
-    let mut edges = txn.open_table(EDGES_TABLE)?;
-    let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
-    let data = EdgeData {
-        weight: confidence.clamp(0.0, 1.0),
-        origin: edge_origin::AUTO_DERIVED,
-        derived_by: derived_by::EXTRACTOR_WORKER,
-        created_at_unix_nanos: at,
-        annotation: None,
-    };
-    link(
-        &mut edges,
-        &mut reverse,
-        NodeRef::Memory(memory_id),
-        EdgeKindRef::Mentions,
-        NodeRef::Entity(entity_id),
-        zero_disambiguator(),
-        &data,
-    )?;
-    Ok(())
 }
 
 fn entity_name(

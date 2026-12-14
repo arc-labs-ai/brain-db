@@ -1,7 +1,9 @@
 //! Space records construction on a blocking owner. Publication, key custody,
 //! and the lifecycle lease are supplied by the coordinator.
 
-use brain_core::{MemoryId, NamespaceId, SessionId, SpaceId, SubjectId};
+use brain_core::{
+    MemoryId, NamespaceId, PredicateId, RelationTypeId, SessionId, SpaceId, SubjectId,
+};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{SchemaActivationRecordError, SchemaScanStart};
 use brain_storage::wal::Lsn;
@@ -18,13 +20,20 @@ use std::path::PathBuf;
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, VocabularyError};
-use crate::space_schema::{ActiveSchemaError, ActiveSchemaSnapshot, SchemaSnapshotLimits};
+use crate::space_schema::{
+    read_active_schema_snapshot, ActiveSchemaError, ActiveSchemaSnapshot, SchemaSnapshotLimits,
+    SpaceSchemaError,
+};
+use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
+use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
     ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::memory::{memory_scope_upper, MemoryMetadata, MemoryScopeIndexError};
-use crate::tables::scope::RowScope;
+use crate::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
+use crate::tables::relation_type::RELATION_TYPES_BY_SCOPE_TABLE;
+use crate::tables::scope::{RowScope, SPACE_BASE};
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
     GenerationKeySnapshot, PlacementState, SpaceCreateReceipt, SpacePlacement,
@@ -121,12 +130,14 @@ pub enum SpaceRecordsError {
     Metadata(#[from] MetadataDbError),
     #[error("initial effective schema: {0}")]
     InitialSchema(#[from] ActiveSchemaError),
+    #[error("active effective schema: {0}")]
+    ActiveSchema(#[from] SpaceSchemaError),
     #[error("exact-space schema generation differs from its effective declarations")]
     SchemaGenerationMismatch,
     #[error("exact-space declaration {0} has no stored ID")]
     SchemaDeclarationMissing(String),
     #[error(transparent)]
-    EntityType(#[from] crate::entity::types::EntityTypeOpError),
+    Namespace(#[from] crate::namespace::NamespaceOpError),
     #[error(transparent)]
     Predicate(#[from] crate::schema::predicate::PredicateOpError),
     #[error(transparent)]
@@ -248,78 +259,89 @@ impl<'a> GenerationRecords<'a> {
     ) -> Result<ActiveVocabulary, SpaceRecordsError> {
         use std::collections::BTreeMap;
 
-        use crate::tables::scope::{DeclScope, TypeScope};
         use brain_protocol::schema::SchemaItem;
 
         if identity.space() != self.scope.space() {
             return Err(SpaceRecordsError::WrongGeneration);
         }
-        let system = crate::system_schema::system_declarations()
-            .map_err(crate::system_schema::SystemSchemaError::from)
-            .map_err(MetadataDbError::from)?;
-        let snapshot = system.baseline().initial(identity)?;
-        let generations = self
+        let limits = SchemaSnapshotLimits::EMBEDDED;
+        let snapshot = read_active_schema_snapshot(self.txn, identity, self.scope, limits)?;
+        let entity_bindings = self
             .txn
-            .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+            .open_table(ENTITY_TYPES_BY_SCOPE_TABLE)
             .map_err(MetadataDbError::from)?;
-        let generation = generations.get(()).map_err(MetadataDbError::from)?;
-        if generation.map(|row| row.value())
-            != Some((
-                snapshot.effective_epoch(),
-                *snapshot.generation_id().as_bytes(),
-            ))
-        {
-            return Err(SpaceRecordsError::SchemaGenerationMismatch);
-        }
+        let entity_rows = self
+            .txn
+            .open_table(ENTITY_TYPES_TABLE)
+            .map_err(MetadataDbError::from)?;
+        let predicate_bindings = self
+            .txn
+            .open_table(PREDICATES_BY_SCOPE_TABLE)
+            .map_err(MetadataDbError::from)?;
+        let relation_bindings = self
+            .txn
+            .open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+            .map_err(MetadataDbError::from)?;
         let mut entities = BTreeMap::new();
         let mut predicates = BTreeMap::new();
         let mut relations = BTreeMap::new();
         for declaration in snapshot.declarations() {
+            let name = match declaration {
+                SchemaItem::EntityType(entity) => &entity.name,
+                SchemaItem::Predicate(predicate) => &predicate.name,
+                SchemaItem::RelationType(relation) => &relation.name,
+                _ => continue,
+            };
+            let missing = || SpaceRecordsError::SchemaDeclarationMissing(name.clone());
+            let (owner, local) = name.split_once(':').ok_or_else(missing)?;
+            let space = if owner == SYSTEM_SCHEMA_NAMESPACE {
+                SPACE_BASE
+            } else {
+                self.scope.space_id_bytes
+            };
             match declaration {
-                SchemaItem::EntityType(entity) => {
-                    let (_, local) = entity.name.split_once(':').ok_or_else(|| {
-                        SpaceRecordsError::SchemaDeclarationMissing(entity.name.clone())
-                    })?;
-                    let id = crate::entity::types::entity_type_lookup_rtxn(
-                        self.txn,
-                        TypeScope::base(NamespaceId::SYSTEM.raw()),
-                        local,
-                    )?
-                    .ok_or_else(|| {
-                        SpaceRecordsError::SchemaDeclarationMissing(entity.name.clone())
-                    })?
-                    .id();
-                    entities.insert(entity.name.clone(), id);
+                SchemaItem::EntityType(_) => {
+                    let namespace = crate::namespace::namespace_lookup_by_name(self.txn, owner)?
+                        .ok_or_else(missing)?
+                        .raw();
+                    let id = entity_bindings
+                        .get((namespace, space, local))
+                        .map_err(MetadataDbError::from)?
+                        .ok_or_else(missing)?
+                        .value();
+                    let entity = entity_rows
+                        .get(id)
+                        .map_err(MetadataDbError::from)?
+                        .map(|row| row.value())
+                        .filter(|row| row.namespace_id == namespace && row.name == local)
+                        .ok_or_else(missing)?;
+                    entities.insert(name.clone(), entity.id());
                 }
-                SchemaItem::Predicate(predicate) => {
-                    let (owner, local) = predicate.name.split_once(':').ok_or_else(|| {
-                        SpaceRecordsError::SchemaDeclarationMissing(predicate.name.clone())
-                    })?;
-                    let id = crate::schema::predicate::predicate_lookup_by_qname(
-                        self.txn,
-                        DeclScope::base(owner),
-                        local,
-                    )?
-                    .ok_or_else(|| {
-                        SpaceRecordsError::SchemaDeclarationMissing(predicate.name.clone())
-                    })?
-                    .id;
-                    predicates.insert(predicate.name.clone(), id);
+                SchemaItem::Predicate(_) => {
+                    let id = predicate_bindings
+                        .get((space, name.as_str()))
+                        .map_err(MetadataDbError::from)?
+                        .ok_or_else(missing)?
+                        .value();
+                    let predicate =
+                        crate::schema::predicate::predicate_get(self.txn, PredicateId::from(id))?
+                            .filter(|row| row.namespace == owner && row.name == local)
+                            .ok_or_else(missing)?;
+                    predicates.insert(name.clone(), predicate.id);
                 }
-                SchemaItem::RelationType(relation) => {
-                    let (owner, local) = relation.name.split_once(':').ok_or_else(|| {
-                        SpaceRecordsError::SchemaDeclarationMissing(relation.name.clone())
-                    })?;
-                    let id = crate::relation::types::relation_type_lookup_by_qname(
+                SchemaItem::RelationType(_) => {
+                    let id = relation_bindings
+                        .get((space, name.as_str()))
+                        .map_err(MetadataDbError::from)?
+                        .ok_or_else(missing)?
+                        .value();
+                    let relation = crate::relation::types::relation_type_get(
                         self.txn,
-                        DeclScope::base(owner),
-                        local,
+                        RelationTypeId::from(id),
                     )?
-                    .ok_or_else(|| {
-                        SpaceRecordsError::SchemaDeclarationMissing(relation.name.clone())
-                    })?
-                    .id;
-                    relations.insert(relation.name.clone(), id);
+                    .filter(|row| row.namespace == owner && row.name == local)
+                    .ok_or_else(missing)?;
+                    relations.insert(name.clone(), relation.id);
                 }
                 _ => {}
             }
@@ -327,7 +349,7 @@ impl<'a> GenerationRecords<'a> {
         Ok(ActiveVocabulary::from_snapshot(
             &snapshot,
             &DeclaredSchemaIds::new(entities, predicates, relations),
-            SchemaSnapshotLimits::EMBEDDED.view,
+            limits.view,
         )?)
     }
 

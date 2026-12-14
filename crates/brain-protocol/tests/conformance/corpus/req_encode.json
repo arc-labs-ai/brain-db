@@ -24,10 +24,36 @@
     ]
   },
   "body": {
-    "speaker": "alice",
     "text": "the sky is blue",
     "session_id": 1,
     "txn_id": null,
-    "occurred_at_unix_nanos": 1700000000000000000
+    "source_context": {
+      "said_at": {
+        "Civil": {
+          "dt": {
+            "year": 2022,
+            "month": 11,
+            "day": 11,
+            "hour": 0,
+            "minute": 6,
+            "second": 0,
+            "nanosecond": 0
+          },
+          "precision": "Minute"
+        }
+      },
+      "locale": "en-US",
+      "speaker": "alice",
+      "listener": "Bo",
+      "document": {
+        "id": "note-42"
+      },
+      "attachments": [
+        {
+          "kind": "image",
+          "caption": "Observation"
+        }
+      ]
+    }
   }
 }

@@ -13,7 +13,7 @@ use crate::recall_limits::{
 use crate::retrieval::fusion::DEFAULT_K;
 
 use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan};
-use super::super::stats::{SpacePlanContext, SpaceStats};
+use super::super::stats::{LexicalState, SpacePlanContext, SpaceStats};
 use super::super::{QueryBudget, QueryBudgetError, RowPredicateSummary};
 use super::{
     AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, PhysicalPlanError,
@@ -252,11 +252,15 @@ fn lower_planned(
     slots: Option<RecallSlots>,
 ) -> Result<PlannedRecall, ExactRecallLoweringError> {
     let configured = context.config().statement_candidates.get();
+    let stats = context.stats();
+    let cold = stats.rows() == Some(0) && stats.lexical() == Some(LexicalState::Absent);
     let statement_candidates = match (bound.has_cue(), slots.as_ref()) {
         (false, _) => 0,
+        // A cold generation has no committed source for statement search.
+        (true, Some(_)) if cold => 0,
         // The scoped search also visits documents that are outside the canonical claim count.
         (true, Some(_)) => configured,
-        (true, None) => configured.min(context.stats().claims().unwrap_or_default()),
+        (true, None) => configured.min(stats.claims().unwrap_or_default()),
     };
     let slots = slots.unwrap_or_else(|| RecallSlots::unbound(bound.row_predicate()));
     let work = RankedRecallWork::new(slots, StatementKindBudgets::new(statement_candidates));

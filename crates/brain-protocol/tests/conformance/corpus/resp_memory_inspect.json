@@ -65,7 +65,7 @@
     ]
   },
   "body": {
-    "memory_id": 33059591799037110662230,
+    "memory_id": 554597137599862185103829696512,
     "text": "niraj works on brain",
     "artifact": {
       "vector": [
@@ -75,11 +75,24 @@
         0.4
       ],
       "record": {
-        "memory_id": 33059591799037110662230,
+        "memory_id": 554597137599862185103829696512,
         "kind": 0,
         "salience": 0.5,
         "created_at_unix_nanos": 1700000000000000000,
-        "occurred_at_unix_nanos": 0,
+        "said_at": {
+          "Civil": {
+            "dt": {
+              "year": 2022,
+              "month": 11,
+              "day": 11,
+              "hour": 0,
+              "minute": 6,
+              "second": 0,
+              "nanosecond": 0
+            },
+            "precision": "Minute"
+          }
+        },
         "vector_dim": 384,
         "text_len": 20,
         "lsn": 42
@@ -144,19 +157,19 @@
               0,
               0,
               0,
-              0,
-              0,
-              0,
               7,
+              0,
+              0,
+              0,
+              0,
               0,
               42,
               0,
               0,
               0,
+              3,
               0,
-              18,
-              52,
-              86
+              0
             ],
             "predicate": "org:works_on",
             "kind": "statement",
@@ -184,6 +197,201 @@
       }
     ],
     "edge_total_count": 2,
-    "edges_truncated": false
+    "edges_truncated": false,
+    "source_context": {
+      "said_at": {
+        "Civil": {
+          "dt": {
+            "year": 2022,
+            "month": 11,
+            "day": 11,
+            "hour": 0,
+            "minute": 6,
+            "second": 0,
+            "nanosecond": 0
+          },
+          "precision": "Minute"
+        }
+      },
+      "locale": "en-US",
+      "speaker": "alice",
+      "listener": "Bo",
+      "document": {
+        "id": "note-42"
+      },
+      "attachments": [
+        {
+          "kind": "image",
+          "caption": "Observation"
+        }
+      ]
+    },
+    "assertion_inspect": {
+      "assertions": [
+        {
+          "assertion_id": {
+            "memory_id": 554597137599862185103829696512,
+            "generation": 5,
+            "ordinal": 1
+          },
+          "schema_generation_id": [
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102,
+            102
+          ],
+          "fact_type": "state",
+          "predicate": {
+            "unresolved": {
+              "surface": {
+                "start": 6,
+                "end": 14
+              }
+            }
+          },
+          "reporter": null,
+          "evidence": [
+            {
+              "start": 0,
+              "end": 20
+            }
+          ],
+          "slots": {
+            "values": [],
+            "quantities": []
+          },
+          "polarity": "affirmed",
+          "modality": "actual",
+          "time": {
+            "event_time": "observed_at",
+            "validity": null
+          }
+        }
+      ],
+      "receipt": {
+        "schema_generation_id": [
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102
+        ],
+        "detect": {
+          "completed": {
+            "findings": {
+              "rows": [],
+              "total": 0,
+              "returned": 0
+            }
+          }
+        },
+        "compose": {
+          "completed": {
+            "used": {
+              "rows": [],
+              "total": 0,
+              "returned": 0
+            },
+            "unused": {
+              "rows": [],
+              "total": 0,
+              "returned": 0
+            },
+            "outcomes": {
+              "rows": [
+                {
+                  "ordinal": 1,
+                  "outcome": "decoded"
+                }
+              ],
+              "total": 1,
+              "returned": 1
+            }
+          }
+        },
+        "admit": {
+          "completed": {
+            "outcomes": {
+              "rows": [
+                {
+                  "ordinal": 1,
+                  "disposition": {
+                    "admitted": {
+                      "memory_id": 554597137599862185103829696512,
+                      "generation": 5,
+                      "ordinal": 1
+                    }
+                  }
+                }
+              ],
+              "total": 1,
+              "returned": 1
+            },
+            "downgrades": {
+              "rows": [],
+              "total": 0,
+              "returned": 0
+            }
+          }
+        }
+      },
+      "total_assertions": 1,
+      "truncated": false
+    }
   }
 }

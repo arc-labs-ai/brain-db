@@ -239,6 +239,32 @@ impl SchemaRebuildState {
             .filter(|ticket| ticket.target() == state.target))
     }
 
+    /// An obsolete queue seat inside the active scan must be claimed by a page
+    /// before it can publish for the new target.
+    pub fn scan_precedes(
+        &self,
+        txn: &ReadTransaction,
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        memory: MemoryId,
+    ) -> Result<bool, SchemaRebuildError> {
+        let SchemaScan::Scanning { after, upper, .. } = self.scan else {
+            return Ok(false);
+        };
+        if memory > upper || after.is_some_and(|after| memory <= after) {
+            return Ok(false);
+        }
+        let tickets = match txn.open_table(TICKETS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let owner = RebuildOwner::new(identity, namespace);
+        Ok(owner
+            .find_ticket(&tickets, memory)?
+            .is_some_and(|ticket| ticket.target() != self.target))
+    }
+
     /// Settlement also visits obsolete tickets so they can release their queue seat.
     pub fn load_ticket_in_txn(
         txn: &WriteTransaction,
@@ -499,6 +525,10 @@ impl SchemaRebuildState {
         if queued > examined {
             return Err(SchemaRebuildError::InvalidCounts);
         }
+        let skipped = self
+            .skipped
+            .checked_add(examined - queued)
+            .ok_or(SchemaRebuildError::CounterOverflow)?;
         let examined = self
             .examined
             .checked_add(examined)
@@ -510,6 +540,7 @@ impl SchemaRebuildState {
 
         self.scan = scan;
         self.examined = examined;
+        self.skipped = skipped;
         self.pending = pending;
         Ok(())
     }

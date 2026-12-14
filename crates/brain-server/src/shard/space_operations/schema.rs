@@ -10,7 +10,7 @@ use std::time::Instant;
 use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::RequestId;
 use brain_metadata::space_schema::{
-    read_space_schema, read_space_schema_receipt, ActiveSchemaError, QualifiedName,
+    read_space_schema, read_space_schema_receipt, ActiveSchemaError, QualifiedName, SchemaScan,
     SchemaSnapshotLimits, SpaceSchemaCorruption, SpaceSchemaDecls, SpaceSchemaError,
     SpaceSchemaInvalid, SpaceSchemaMode, SpaceSchemaModeKind, SpaceSchemaOrigin,
     SpaceSchemaOutcome, SpaceSchemaPreparation, SpaceSchemaRefusal, SpaceSchemaRequest,
@@ -403,6 +403,40 @@ impl SchemaWrite {
                 )
             }
         };
+        let mode = if prior.is_none()
+            && matches!(&mode, SpaceSchemaMode::Merge(proposal) if !proposal.is_empty())
+        {
+            let store = ctx.stores().get(ctx.namespace()).map_err(unavailable)?;
+            let txn = store.read_txn().map_err(unavailable)?;
+            let base = brain_metadata::schema::store::effective_schema(
+                &txn,
+                brain_metadata::DeclScope::base(&answer.namespace),
+            )
+            .map_err(unavailable)?;
+            match base {
+                Some(base) => {
+                    let declarations = typed_proposal(base.schema().clone()).map_err(|error| {
+                        unavailable(format!(
+                            "invalid namespace schema declaration: {}",
+                            error.message
+                        ))
+                    })?;
+                    match mode.with_namespace_base(&declarations, &answer.namespace) {
+                        Ok(merged) => merged,
+                        Err(error) => {
+                            return Ok(Stage::Answer(refusal(
+                                answer,
+                                ResidentSpaceRecordsError::SpaceSchema(error),
+                                source.as_deref(),
+                            )))
+                        }
+                    }
+                }
+                None => mode,
+            }
+        } else {
+            mode
+        };
         let origin = SpaceSchemaOrigin {
             identity: ctx.identity(),
             namespace: ctx.namespace(),
@@ -433,11 +467,12 @@ impl SchemaWrite {
             }
             Err(error) => return Ok(Stage::Answer(refusal(answer, error, source.as_deref()))),
         };
-        let revision = sealed.activation().revision();
-        let generation = sealed
-            .activation()
-            .rebuild()
-            .map(|_| sealed.activation().snapshot().generation_id());
+        let activation = sealed.activation();
+        let revision = activation.revision();
+        let rebuild = activation.rebuild();
+        let generation = rebuild.map(|state| state.target());
+        let scan_pending =
+            rebuild.is_some_and(|state| matches!(state.scan(), SchemaScan::Scanning { .. }));
         let payload = sealed.into_record();
         let record = payload.wal_record();
         if let Some((limits, deadline)) = self.budget {
@@ -455,7 +490,8 @@ impl SchemaWrite {
         if dry_run {
             return Ok(Stage::Answer(Ok(answer.accepted(revision))));
         }
-        if generation.is_some() {
+        if scan_pending {
+            // A synced activation with a scan must remain discoverable after replay.
             ctx.mark_derivation()?;
         }
         Ok(Stage::Append {

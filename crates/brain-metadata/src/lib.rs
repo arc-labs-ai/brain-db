@@ -273,14 +273,15 @@ pub use space_claim::{
 pub use space_derivation::{
     apply_space_derivation_in_txn, apply_space_derivation_requeue, check_space_derivations,
     check_space_derivations_restarting, commit_space_derivation, commit_space_derivations,
-    preview_schema_page, preview_space_derivation_requeue, read_space_derivation_receipt,
-    DerivationOrigin, DerivationRequeue, DerivationRequeueError, DerivationRequeueOutcome,
-    DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject,
-    DerivedRelation, DerivedRetraction, DerivedStatement, QualifiedName, SpaceDerivation,
-    SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
-    SpaceDerivationError, SpaceDerivationInvalid, SpaceDerivationOutcome, SpaceDerivationReceipt,
-    SpaceStatementDocument, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES,
-    MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    complete_derivation_lexical_publication, preview_schema_page, preview_space_derivation_requeue,
+    read_space_derivation_receipt, DerivationOrigin, DerivationRequeue, DerivationRequeueError,
+    DerivationRequeueOutcome, DerivationSettlement, DerivedCounts, DerivedEntity, DerivedGraph,
+    DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
+    QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck,
+    SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
+    SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
+    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
+    MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
     bounded_source_documents, erase_derived_search_documents, project_derivation_receipt,

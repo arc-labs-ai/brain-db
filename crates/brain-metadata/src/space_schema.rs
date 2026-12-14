@@ -181,6 +181,40 @@ impl SpaceSchemaMode {
         }
     }
 
+    /// Materializes the namespace fallback with the first exact-space merge.
+    pub fn with_namespace_base(
+        self,
+        base: &SpaceSchemaDecls,
+        namespace: &str,
+    ) -> Result<Self, SpaceSchemaError> {
+        let Self::Merge(proposal) = self else {
+            return Ok(self);
+        };
+        if proposal.is_empty() {
+            return Err(SpaceSchemaInvalid::EmptyMerge.into());
+        }
+        let base_items = base.to_schema(namespace)?.items;
+        let proposed_items = proposal.to_schema(namespace)?.items;
+        let declarations: BTreeMap<_, _> = proposed_items
+            .iter()
+            .map(|item| (declaration_key(item), item))
+            .collect();
+        for item in &base_items {
+            let (kind, name) = declaration_key(item);
+            if declarations
+                .get(&(kind, name))
+                .is_some_and(|candidate| !same_declaration(item, candidate))
+            {
+                return Err(SpaceSchemaRefusal::DeclarationConflict {
+                    kind,
+                    name: name.to_owned(),
+                }
+                .into());
+            }
+        }
+        Ok(Self::Merge(base.merged(&proposal)))
+    }
+
     fn validate(&self) -> Result<(), SpaceSchemaInvalid> {
         match self {
             Self::Merge(decls) if decls.is_empty() => Err(SpaceSchemaInvalid::EmptyMerge),
@@ -617,11 +651,27 @@ impl CurrentSchema {
         limits: SchemaSnapshotLimits,
     ) -> Result<Self, SpaceSchemaError> {
         let stored = store::read(&txn.open_table(store::SCHEMAS)?, scope)?;
-        let generations = txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
+        Self::from_rows(
+            identity,
+            stored,
+            &txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?,
+            limits,
+        )
+    }
+
+    fn from_rows(
+        identity: SpaceIdentity,
+        stored: Option<ActiveSpaceSchema>,
+        generations: &impl ReadableTable<(), (u64, [u8; 32])>,
+        limits: SchemaSnapshotLimits,
+    ) -> Result<Self, SpaceSchemaError> {
         let (epoch, id) = generations
             .get(())?
             .ok_or(SpaceSchemaCorruption::SchemaEncoding)?
             .value();
+        if epoch != 0 && stored.is_none() {
+            return Err(SpaceSchemaCorruption::ActivationMismatch.into());
+        }
         let system = system_declarations()?;
         let overlay = stored
             .as_ref()
@@ -979,6 +1029,21 @@ pub fn read_space_schema(
     scope: RowScope,
 ) -> Result<Option<ActiveSpaceSchema>, SpaceSchemaError> {
     store::read(&rtxn.open_table(store::SCHEMAS)?, scope)
+}
+
+/// The checked effective schema of the exact owner pinned by this transaction.
+pub fn read_active_schema_snapshot(
+    rtxn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    limits: SchemaSnapshotLimits,
+) -> Result<ActiveSchemaSnapshot, SpaceSchemaError> {
+    if scope.space() != identity.space() {
+        return Err(SpaceSchemaCorruption::WrongOwner.into());
+    }
+    let stored = read_space_schema(rtxn, scope)?;
+    let generations = rtxn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
+    Ok(CurrentSchema::from_rows(identity, stored, &generations, limits)?.snapshot)
 }
 
 /// Classify a stored statement against the active vocabulary in its scope.

@@ -198,7 +198,9 @@
           17
         ],
         "kind": 0,
-        "label": "brain:works_at"
+        "label": "brain:works_at",
+        "polarity": "denied",
+        "modality": "scheduled"
       },
       {
         "from_id": [

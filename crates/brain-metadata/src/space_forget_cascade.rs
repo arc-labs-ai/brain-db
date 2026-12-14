@@ -28,9 +28,15 @@
 //! soft-forgotten memory discards the undo records the soft one left: the
 //! cascade can no longer be reverted.
 
+use std::collections::{btree_map::Entry, BTreeMap};
+
 use crate::StatementWriteTransaction;
-use brain_core::{MemoryId, StatementId};
-use redb::{ReadableTable, WriteTransaction};
+use brain_core::truth::WriterChannel;
+use brain_core::{
+    EdgeKindRef, EntityId, EvidenceOverflowId, EvidenceRef, MemoryId, NodeRef, RelationId,
+    RelationTypeId, StatementId, TombstoneReason,
+};
+use redb::{MultimapTableDefinition, ReadableTable, WriteTransaction};
 
 use crate::cascade::{
     cascade_forget_to_cited_statements, cascade_forget_to_relations, cascade_revert_forget,
@@ -39,16 +45,340 @@ use crate::cascade::{
 };
 use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::EntityOpError;
+use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::space_derivation::outstanding_extraction_write;
+use crate::relation::ops::relation_tombstone;
+use crate::space_derivation::{
+    outstanding_extraction_write, SpaceDerivationCorruption, SpaceDerivationError,
+};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
 use crate::space_settlement::SettlementError;
-use crate::statement::StatementOpError;
+use crate::space_stats::GraphRowTable;
+use crate::statement::{
+    pack_evidence_entries, reclaim_evidence_overflow, statement_tombstone, StatementOpError,
+};
+use crate::tables::edge::{
+    derived_by, link, origin, unlink, zero_disambiguator, EdgeData, EdgeKey, EDGES_REVERSE_TABLE,
+    EDGES_TABLE,
+};
+use crate::tables::entity_mention::{
+    citation_key_of_by_memory, remove_citation, MentionCitationKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+};
 use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
+use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
+use crate::tables::statement::{EvidenceEntryRow, STATEMENTS_BY_EVIDENCE_TABLE};
 use crate::tables::{
     AssertionForgetUndoKey, SPACE_ASSERTION_FORGET_UNDO_TABLE, SPACE_ASSERTION_SETS_TABLE,
 };
+
+const ASSERTION_CITATIONS: MultimapTableDefinition<AssertionForgetUndoKey, MentionCitationKey> =
+    MultimapTableDefinition::new("__space_assertion_mention_citations");
+const ASSERTION_MENTION_EDGES: MultimapTableDefinition<AssertionForgetUndoKey, [u8; 16]> =
+    MultimapTableDefinition::new("__space_assertion_mention_edges");
+const ASSERTION_RELATION_EVIDENCE: MultimapTableDefinition<AssertionForgetUndoKey, [u8; 16]> =
+    MultimapTableDefinition::new("__space_assertion_relation_evidence");
+
+/// Effects added by the active assertion set of one source.
+#[derive(Clone, Copy)]
+pub struct AssertionProjectionSource {
+    scope: RowScope,
+    memory: MemoryId,
+}
+
+impl AssertionProjectionSource {
+    pub fn new(scope: RowScope, memory: MemoryId) -> Self {
+        Self { scope, memory }
+    }
+
+    fn key(self) -> AssertionForgetUndoKey {
+        assertion_undo_key(self.scope, self.memory)
+    }
+
+    fn citations(
+        self,
+        txn: &WriteTransaction,
+        entity: EntityId,
+    ) -> Result<Vec<MentionCitationKey>, SpaceDerivationError> {
+        let (ns, space, source) = self.key();
+        let entity = entity.to_bytes();
+        let lo = (ns, space, source, entity, 0, [0; 16]);
+        let hi = (ns, space, source, entity, u64::MAX, [u8::MAX; 16]);
+        let index = txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        let keys = index
+            .range(lo..=hi)?
+            .map(|entry| entry.map(|(key, _)| citation_key_of_by_memory(key.value())))
+            .collect::<Result<_, _>>()?;
+        Ok(keys)
+    }
+
+    pub fn record_relation(
+        self,
+        txn: &WriteTransaction,
+        proposed: RelationId,
+        stored: RelationId,
+    ) -> Result<(), SpaceDerivationError> {
+        let mut relations = txn.open_table(RELATION_METADATA_TABLE)?;
+        let id = stored.to_bytes();
+        let mut row = relations
+            .get(id)?
+            .map(|row| row.value())
+            .ok_or(SpaceDerivationCorruption::MissingProjection)?;
+        if row.scope() != self.scope {
+            return Err(SpaceDerivationCorruption::WrongOwner.into());
+        }
+        let key = self.key();
+        if proposed != stored {
+            if row.evidence_inline.is_empty() || row.evidence_inline.contains(&key.2) {
+                return Ok(());
+            }
+            row.evidence_inline.push(key.2);
+            relations.put_graph_row(txn, &id, &row)?;
+            txn.open_table(RELATION_BY_EVIDENCE_TABLE)?
+                .insert((key.0, key.1, key.2, id), ())?;
+        }
+        txn.open_multimap_table(ASSERTION_RELATION_EVIDENCE)?
+            .insert(key, id)?;
+        Ok(())
+    }
+
+    pub fn withdraw_statement(
+        self,
+        txn: &StatementWriteTransaction,
+        id: StatementId,
+        writer: WriterChannel,
+        at: u64,
+    ) -> Result<bool, SpaceDerivationError> {
+        let mut statements = txn.open_statement_rows_mut()?;
+        let Some(mut row) = statements.get(id.to_bytes())?.map(|row| row.value()) else {
+            return Ok(false);
+        };
+        if row.scope() != self.scope {
+            return Err(SpaceDerivationCorruption::WrongOwner.into());
+        }
+        let mut evidence = read_statement_evidence_entries_w(txn, &row)?;
+        let count = evidence.len();
+        evidence.retain(|entry| entry.key() != (writer.source_group(), self.memory));
+        if evidence.len() == count {
+            return Ok(false);
+        }
+        if evidence.is_empty() {
+            drop(statements);
+            let retired = !row.is_tombstoned();
+            statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
+            return Ok(retired);
+        }
+        if !evidence.iter().any(|entry| entry.memory_id == self.memory) {
+            row.remove_canonical_citations(self.memory);
+            let (ns, space, memory) = self.key();
+            txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?.remove((
+                ns,
+                space,
+                memory,
+                id.to_bytes(),
+            ))?;
+            crate::space_occurrence::forget_event_fact(txn, id, Some(self.memory))
+                .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
+        }
+        let rescored = rescore_after_evidence_removal(&mut row, &evidence, at, 0.0);
+        let prior = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
+        let packed = pack_evidence_entries(txn, self.scope, evidence, at)?;
+        match &packed {
+            EvidenceRef::Inline(entries) => {
+                row.evidence_inline = entries.iter().map(EvidenceEntryRow::from_entry).collect();
+                row.evidence_overflow_id_bytes = None;
+            }
+            EvidenceRef::Overflow(id) => {
+                row.evidence_inline.clear();
+                row.evidence_overflow_id_bytes = Some(id.to_bytes());
+            }
+        }
+        if let Some(prior) = prior {
+            if packed != EvidenceRef::Overflow(prior) {
+                reclaim_evidence_overflow(txn, self.scope, &EvidenceRef::Overflow(prior))?;
+            }
+        }
+        statements.put_graph_row(&id.to_bytes(), &row)?;
+        drop(statements);
+        rescored.finish(txn)?;
+        Ok(false)
+    }
+
+    pub fn withdraw(
+        self,
+        txn: &StatementWriteTransaction,
+        at: u64,
+    ) -> Result<(), SpaceDerivationError> {
+        let key = self.key();
+        for entry in txn
+            .open_multimap_table(ASSERTION_CITATIONS)?
+            .remove_all(key)?
+        {
+            remove_citation(txn, self.scope, entry?.value()).map_err(EntityOpError::from)?;
+        }
+        {
+            let mut edges = txn.open_table(EDGES_TABLE)?;
+            let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+            for entry in txn
+                .open_multimap_table(ASSERTION_MENTION_EDGES)?
+                .remove_all(key)?
+            {
+                let entity = EntityId::from_bytes(entry?.value());
+                if !self.citations(txn, entity)?.is_empty() {
+                    continue;
+                }
+                unlink(
+                    &mut edges,
+                    &mut reverse,
+                    NodeRef::Memory(self.memory),
+                    EdgeKindRef::Mentions,
+                    NodeRef::Entity(entity),
+                    zero_disambiguator(),
+                )?;
+            }
+        }
+        for entry in txn
+            .open_multimap_table(ASSERTION_RELATION_EVIDENCE)?
+            .remove_all(key)?
+        {
+            self.withdraw_relation(txn, entry?.value(), at)?;
+        }
+        Ok(())
+    }
+
+    fn withdraw_relation(
+        self,
+        txn: &WriteTransaction,
+        id: [u8; 16],
+        at: u64,
+    ) -> Result<(), SpaceDerivationError> {
+        let (ns, space, memory) = self.key();
+        let mut relations = txn.open_table(RELATION_METADATA_TABLE)?;
+        let Some(mut row) = relations.get(id)?.map(|row| row.value()) else {
+            return Ok(());
+        };
+        if row.scope() != self.scope {
+            return Err(SpaceDerivationCorruption::WrongOwner.into());
+        }
+        let before = row.evidence_inline.len();
+        row.evidence_inline.retain(|source| *source != memory);
+        if row.evidence_inline.len() == before {
+            return Ok(());
+        }
+        txn.open_table(RELATION_BY_EVIDENCE_TABLE)?
+            .remove((ns, space, memory, id))?;
+        relations.put_graph_row(txn, &id, &row)?;
+        drop(relations);
+        if row.evidence_inline.is_empty() {
+            let (from, to) = row
+                .entity_endpoints()
+                .ok_or(SpaceDerivationCorruption::MissingProjection)?;
+            let kind = EdgeKindRef::Typed(RelationTypeId::from(row.relation_type_id));
+            let mut edges = txn.open_table(EDGES_TABLE)?;
+            let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+            unlink(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Entity(from),
+                kind,
+                NodeRef::Entity(to),
+                id,
+            )?;
+            if row.is_symmetric() && from != to {
+                unlink(
+                    &mut edges,
+                    &mut reverse,
+                    NodeRef::Entity(to),
+                    kind,
+                    NodeRef::Entity(from),
+                    id,
+                )?;
+            }
+            relation_tombstone(txn, RelationId::from_bytes(id), at)?;
+        }
+        Ok(())
+    }
+
+    fn discard_ownership(self, txn: &WriteTransaction) -> Result<(), SpaceForgetCascadeError> {
+        let key = self.key();
+        txn.open_multimap_table(ASSERTION_CITATIONS)?
+            .remove_all(key)?;
+        txn.open_multimap_table(ASSERTION_MENTION_EDGES)?
+            .remove_all(key)?;
+        txn.open_multimap_table(ASSERTION_RELATION_EVIDENCE)?
+            .remove_all(key)?;
+        Ok(())
+    }
+}
+
+pub struct AssertionMentionWrites {
+    source: AssertionProjectionSource,
+    previous_citations: BTreeMap<EntityId, Vec<MentionCitationKey>>,
+}
+
+impl AssertionMentionWrites {
+    pub fn new(source: AssertionProjectionSource) -> Self {
+        Self {
+            source,
+            previous_citations: BTreeMap::new(),
+        }
+    }
+
+    pub fn before_mention(
+        &mut self,
+        txn: &WriteTransaction,
+        entity: EntityId,
+    ) -> Result<(), SpaceDerivationError> {
+        if let Entry::Vacant(entry) = self.previous_citations.entry(entity) {
+            entry.insert(self.source.citations(txn, entity)?);
+        }
+        Ok(())
+    }
+
+    pub fn record_mentions(self, txn: &WriteTransaction) -> Result<(), SpaceDerivationError> {
+        let key = self.source.key();
+        let mut owned = txn.open_multimap_table(ASSERTION_CITATIONS)?;
+        for (entity, previous) in self.previous_citations {
+            for citation in self.source.citations(txn, entity)? {
+                if previous.binary_search(&citation).is_err() {
+                    owned.insert(key, citation)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn link_mention(
+        &self,
+        txn: &WriteTransaction,
+        entity: EntityId,
+        at: u64,
+    ) -> Result<(), SpaceDerivationError> {
+        let key = EdgeKey {
+            from: NodeRef::Memory(self.source.memory),
+            kind: EdgeKindRef::Mentions,
+            to: NodeRef::Entity(entity),
+            disambiguator: zero_disambiguator(),
+        };
+        let mut edges = txn.open_table(EDGES_TABLE)?;
+        if edges.get(key.encode().as_slice())?.is_none() {
+            let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+            let data = EdgeData::new(1.0, origin::AUTO_DERIVED, derived_by::EXTRACTOR_WORKER, at);
+            link(
+                &mut edges,
+                &mut reverse,
+                key.from,
+                key.kind,
+                key.to,
+                key.disambiguator,
+                &data,
+            )?;
+            txn.open_multimap_table(ASSERTION_MENTION_EDGES)?
+                .insert(self.source.key(), entity.to_bytes())?;
+        }
+        Ok(())
+    }
+}
 
 /// How a committed FORGET changed its memory, which decides its cascade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +599,7 @@ pub fn discard_source_assertions(
         .remove(memory.to_be_bytes())?;
     wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?
         .remove(assertion_undo_key(scope, memory))?;
-    Ok(())
+    AssertionProjectionSource::new(scope, memory).discard_ownership(wtxn)
 }
 
 fn assertion_undo_key(scope: RowScope, memory: MemoryId) -> AssertionForgetUndoKey {

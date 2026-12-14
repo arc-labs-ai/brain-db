@@ -15,25 +15,25 @@
     "name": "req_encode",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 237
+    "payload_len": 403
   },
   {
     "name": "req_encode_trace",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 229
+    "payload_len": 409
   },
   {
     "name": "req_encode_allow_duplicates",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 241
+    "payload_len": 421
   },
   {
     "name": "req_encode_vector_direct",
     "opcode": "0x002A",
     "kind": "request",
-    "payload_len": 133
+    "payload_len": 345
   },
   {
     "name": "req_recall",
@@ -63,7 +63,7 @@
     "name": "req_encode_act_as",
     "opcode": "0x0020",
     "kind": "request",
-    "payload_len": 277
+    "payload_len": 253
   },
   {
     "name": "req_plan_act_as",
@@ -106,6 +106,12 @@
     "opcode": "0x0120",
     "kind": "request",
     "payload_len": 94
+  },
+  {
+    "name": "req_schema_upload_user_labels",
+    "opcode": "0x0120",
+    "kind": "request",
+    "payload_len": 467
   },
   {
     "name": "req_materialize_procedural",
@@ -171,13 +177,13 @@
     "name": "resp_encode_trace",
     "opcode": "0x00A0",
     "kind": "response",
-    "payload_len": 1774
+    "payload_len": 1879
   },
   {
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 1007
+    "payload_len": 1835
   },
   {
     "name": "resp_recall_empty",
@@ -226,6 +232,12 @@
     "opcode": "0x01A0",
     "kind": "response",
     "payload_len": 210
+  },
+  {
+    "name": "resp_schema_upload_invalid_role",
+    "opcode": "0x01A0",
+    "kind": "response",
+    "payload_len": 344
   },
   {
     "name": "resp_materialize_procedural",
@@ -279,31 +291,31 @@
     "name": "resp_relation_list",
     "opcode": "0x01D4",
     "kind": "response",
-    "payload_len": 630
+    "payload_len": 664
   },
   {
     "name": "resp_memory_list",
     "opcode": "0x00A7",
     "kind": "response",
-    "payload_len": 519
+    "payload_len": 586
   },
   {
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 864
+    "payload_len": 1938
   },
   {
     "name": "resp_memory_inspect_truncated",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 866
+    "payload_len": 1526
   },
   {
     "name": "resp_graph_fetch",
     "opcode": "0x01E3",
     "kind": "response",
-    "payload_len": 794
+    "payload_len": 829
   },
   {
     "name": "resp_plan",
@@ -430,6 +442,12 @@
     "opcode": "0x00FD",
     "kind": "response",
     "payload_len": 289
+  },
+  {
+    "name": "resp_space_status_schema_rederivation",
+    "opcode": "0x00E0",
+    "kind": "response",
+    "payload_len": 634
   },
   {
     "name": "req_receipt_lookup",
@@ -771,13 +789,13 @@
     "name": "frame_encode",
     "opcode": "0x0020",
     "kind": "frame",
-    "payload_len": 254
+    "payload_len": 434
   },
   {
     "name": "frame_encode_vector_direct",
     "opcode": "0x002A",
     "kind": "frame",
-    "payload_len": 164
+    "payload_len": 376
   },
   {
     "name": "frame_error",
@@ -915,7 +933,7 @@
     "name": "resp_relation_get",
     "opcode": "0x01D1",
     "kind": "response",
-    "payload_len": 678
+    "payload_len": 712
   },
   {
     "name": "resp_relation_supersede",
@@ -933,13 +951,13 @@
     "name": "resp_relation_list_to",
     "opcode": "0x01D5",
     "kind": "response",
-    "payload_len": 1173
+    "payload_len": 1241
   },
   {
     "name": "resp_relation_traverse",
     "opcode": "0x01D6",
     "kind": "response",
-    "payload_len": 546
+    "payload_len": 648
   },
   {
     "name": "req_statement_get",

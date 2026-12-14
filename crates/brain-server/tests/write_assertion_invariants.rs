@@ -1,0 +1,793 @@
+#![cfg(target_os = "linux")]
+
+use brain_core::nodes::assertion::{FactType, Predicate, SlotCitation, SlotRole, SlotValue};
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDisposition, AdmissionReason, ComposeDisposition, ComposeReason, DowngradeReason,
+};
+use brain_core::nodes::source_context::{
+    SourceAttachment, SourceContext, SourceDocument, SourceIdentity,
+};
+use brain_core::time::{
+    Alignment, AnchorFailure, Bound, CivilDateTime, Direction, EventTime, RelativeAnchor, Season,
+    SourceTime, Span, TimeAnchor, TimeInterval, TimePoint, TimePrecision, TimeUnit,
+    UnknownTimeReason,
+};
+use brain_protocol::ops::assertion_read::{
+    AdmitReceiptView, ComposeReceiptView, DetectReceiptView,
+};
+use serde_json::{json, Value};
+
+use brain_server::config;
+#[allow(dead_code, unused_imports)]
+mod support_304;
+mod support_assertions;
+mod support_derived;
+mod support_harness;
+
+use support_assertions::{
+    assert_hidden, assertions, candidate, citation, declared_candidate, encode, finding, inspect,
+    literal, quote, relations_from, settled, wait_for_inspect, Script, SPACE,
+};
+use support_derived::Space;
+
+const D29: &str = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
+const SIBLING: Space = Space::new(SPACE.namespace, "sibling");
+
+fn date(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> CivilDateTime {
+    CivilDateTime::new(year, month, day, hour, minute, 0, 0).unwrap()
+}
+
+fn source(
+    said_at: Option<SourceTime>,
+    speaker: Option<&str>,
+    listener: Option<&str>,
+) -> SourceContext {
+    let identity = |name: &str| SourceIdentity::new(name.into()).unwrap();
+    SourceContext::new(
+        said_at,
+        None,
+        speaker.map(identity),
+        listener.map(identity),
+        Some(
+            SourceDocument::new(Some("source-document".into()), Some("Quartz ledger".into()))
+                .unwrap(),
+        ),
+        vec![SourceAttachment::new("image".into(), Some("Vermilion photograph".into())).unwrap()],
+    )
+    .unwrap()
+}
+
+fn d29_source() -> SourceContext {
+    source(
+        Some(SourceTime::Civil {
+            dt: date(2022, 11, 11, 0, 6),
+            precision: TimePrecision::Minute,
+        }),
+        Some("Nate"),
+        Some("Joanna"),
+    )
+}
+
+fn relative(text: &str, surface: &str, align: Alignment) -> Value {
+    json!({"relative": {
+        "anchor": RelativeAnchor::SaidAt,
+        "offset": 1, "unit": TimeUnit::Day, "align": align,
+        "direction": Direction::Past, "extent": "point", "approximate": false,
+        "use_as": "event", "quote": citation(text, surface)
+    }})
+}
+
+fn movement(prompt: &Value) -> Value {
+    let mut row = declared_candidate(
+        prompt,
+        "brain:move",
+        "took",
+        FactType::Event,
+        &[
+            ("mover", json!({"source_role": "speaker"})),
+            ("movement", literal(D29, "took")),
+            ("patient", finding(prompt, "turtles")),
+            ("destination", finding(prompt, "beach")),
+        ],
+    );
+    row["evidence"] = json!([citation(
+        D29,
+        "I took my turtles to the beach in Tampa yesterday"
+    )]);
+    row["times"] = json!([relative(D29, "yesterday", Alignment::None)]);
+    row
+}
+
+fn relationship(
+    prompt: &Value,
+    predicate: &str,
+    surface: &str,
+    endpoints: &[(&str, &str); 2],
+) -> Value {
+    let bindings = endpoints.map(|(role, surface)| (role, finding(prompt, surface)));
+    declared_candidate(
+        prompt,
+        predicate,
+        surface,
+        FactType::Relationship,
+        &bindings,
+    )
+}
+
+fn ownership(prompt: &Value) -> Value {
+    declared_candidate(
+        prompt,
+        "brain:owned_by",
+        "my",
+        FactType::Relationship,
+        &[
+            ("holding", finding(prompt, "turtles")),
+            ("owner", json!({"source_role": "speaker"})),
+        ],
+    )
+}
+
+fn d29_detections() -> [(&'static str, &'static str); 4] {
+    [
+        ("turtles", "animal"),
+        ("beach", "place"),
+        ("Tampa", "place"),
+        ("yesterday", "time_expression"),
+    ]
+}
+
+#[tokio::test]
+async fn assertion_times_anchor_on_said_at() {
+    let script = Script::new().await;
+    script.set(D29, &d29_detections(), |prompt| vec![movement(prompt)]);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let context = d29_source();
+    let memory = encode(&mut client, D29, Some(context.clone())).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let record = inspected.artifact.record.as_ref().unwrap();
+    assert_eq!(record.said_at.as_ref(), context.said_at());
+    assert!(record.created_at_unix_nanos > 0);
+    let [row] = assertions(&inspected).assertions() else {
+        panic!("{inspected:?}")
+    };
+    let interval = TimeInterval::new(
+        Bound::Closed(TimePoint::Civil(date(2022, 11, 10, 0, 0))),
+        Bound::Closed(TimePoint::Civil(date(2022, 11, 11, 0, 0))),
+    )
+    .unwrap();
+    let expected = EventTime::Resolved {
+        interval,
+        precision: TimePrecision::Day,
+        approximate: false,
+        quote: quote(D29, "yesterday"),
+        anchor: TimeAnchor::SaidAt,
+    };
+    assert_eq!(*row.time.event_time(), expected);
+    assert_eq!(row.time.validity(), None);
+    let event_memory = memory;
+    let event_assertion = row.assertion_id;
+
+    const UNKNOWN: &str = "Élan moved last spring without a timestamp.";
+    script.set(UNKNOWN, &[], |_| {
+        let plain = candidate(UNKNOWN, "moved", FactType::Event);
+        let mut anchored = plain.clone();
+        anchored["times"] = json!([relative(UNKNOWN, "last spring", Alignment::None)]);
+        let mut unsupported = plain.clone();
+        unsupported["times"] = json!([{"absolute": {
+            "value": {"instant": i128::MAX.to_string()},
+            "precision": TimePrecision::Nanos, "use_as": "event", "quote": citation(UNKNOWN, "last spring")
+        }}]);
+        let mut ambiguous = plain.clone();
+        ambiguous["times"] = json!([{
+            "relative": {
+                "anchor": RelativeAnchor::SaidAt, "offset": 1, "unit": TimeUnit::Year,
+                "align": Alignment::Season(Season::Spring), "direction": Direction::Past,
+                "extent": "point", "approximate": false,
+                "use_as": "event", "quote": citation(UNKNOWN, "last spring")
+            }
+        }]);
+        let mut bad_span = plain.clone();
+        bad_span["evidence"] = json!([{"span": Span::new(1, 3).unwrap()}]);
+        vec![plain, anchored, ambiguous, bad_span, unsupported]
+    });
+    let memory = encode(&mut client, UNKNOWN, None).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let rows = assertions(&inspected);
+    assert!(
+        inspected
+            .artifact
+            .record
+            .as_ref()
+            .unwrap()
+            .created_at_unix_nanos
+            > 0
+    );
+    assert_eq!(inspected.artifact.record.as_ref().unwrap().said_at, None);
+    assert_eq!(
+        *rows.assertions()[0].time.event_time(),
+        EventTime::Unknown(UnknownTimeReason::NoExpression)
+    );
+    assert_eq!(
+        *rows.assertions()[1].time.event_time(),
+        EventTime::Unknown(UnknownTimeReason::MissingAnchor(AnchorFailure::Absent))
+    );
+    let AdmitReceiptView::Completed { outcomes, .. } = &rows.receipt.as_ref().unwrap().admit else {
+        panic!("admission receipt missing");
+    };
+    let unsupported = rows
+        .assertions()
+        .iter()
+        .find(|row| row.assertion_id.ordinal() == 4)
+        .unwrap();
+    assert_eq!(
+        *unsupported.time.event_time(),
+        EventTime::Unknown(UnknownTimeReason::Unsupported)
+    );
+    assert_eq!(outcomes.rows()[3].ordinal, 3);
+    assert_eq!(
+        outcomes.rows()[3].disposition,
+        AdmissionDisposition::Dropped(AdmissionReason::InvalidCitation)
+    );
+
+    let anchor = source(
+        Some(SourceTime::Civil {
+            dt: date(2025, 6, 1, 12, 0),
+            precision: TimePrecision::Minute,
+        }),
+        None,
+        None,
+    );
+    let memory = encode(&mut client, UNKNOWN, Some(anchor)).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let row = assertions(&inspected)
+        .assertions()
+        .iter()
+        .find(|row| row.assertion_id.ordinal() == 2)
+        .unwrap();
+    assert_eq!(
+        *row.time.event_time(),
+        EventTime::Unknown(UnknownTimeReason::Ambiguous)
+    );
+    server.stop().await;
+    let (_, records) = support_derived::active_records(dir.path(), SPACE, None);
+    let db = brain_metadata::MetadataDb::open(records).unwrap();
+    let txn = db.read_txn().unwrap();
+    let postings = support_assertions::source_events(&txn, event_memory);
+    let [posting] = postings.as_slice() else {
+        panic!("{postings:?}")
+    };
+    let packed = posting.assertion_time().unwrap();
+    assert_eq!(packed.assertion_id(event_memory).unwrap(), event_assertion);
+    assert_eq!(packed.event_time().unwrap(), Some(expected));
+    assert_eq!(posting.said_at_unix_nanos(), None);
+    assert!(posting.recorded_at_unix_nanos() >= record.created_at_unix_nanos);
+}
+
+#[tokio::test]
+async fn every_candidate_is_admitted_or_receipted() {
+    const TEXT: &str = "Élan moved yesterday under the awning.";
+    let script = Script::new().await;
+    script.set(
+        TEXT,
+        &[("yesterday", "time_expression"), ("awning", "place")],
+        |prompt| {
+            let mut good = candidate(TEXT, "moved", FactType::Event);
+            good["times"] = json!([{"unanchored": {"quote": finding(prompt, "yesterday")}}]);
+            let mut malformed = good.clone();
+            malformed["times"] = json!([{"relative": {"quote": citation(TEXT, "yesterday")}}]);
+            let mut bad_ref = good.clone();
+            bad_ref["evidence"] = json!([{"span_id": 999}]);
+            let mut duplicate_role = good.clone();
+            duplicate_role["roles"] = json!([
+                {"role": 0, "value": literal(TEXT, "awning")},
+                {"role": 0, "value": literal(TEXT, "awning")}
+            ]);
+            vec![good, malformed, bad_ref, duplicate_role, json!(false)]
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, TEXT, None).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&inspected);
+    assert_eq!(view.total_assertions(), 1);
+    let receipt = view.receipt.as_ref().unwrap();
+    let DetectReceiptView::Completed { findings } = &receipt.detect else {
+        panic!("{receipt:?}")
+    };
+    let ComposeReceiptView::Completed {
+        used,
+        unused,
+        outcomes,
+    } = &receipt.compose
+    else {
+        panic!("{receipt:?}")
+    };
+    assert_eq!(
+        findings
+            .rows()
+            .iter()
+            .map(|row| row.span.slice(TEXT).unwrap())
+            .collect::<Vec<_>>(),
+        ["yesterday", "awning"]
+    );
+    assert_eq!(used.rows(), &[findings.rows()[0].id]);
+    assert_eq!(unused.rows(), &[findings.rows()[1].id]);
+    assert_eq!(
+        outcomes
+            .rows()
+            .iter()
+            .map(|row| (row.ordinal, row.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (0, ComposeDisposition::Decoded),
+            (
+                1,
+                ComposeDisposition::Rejected(ComposeReason::MalformedTime)
+            ),
+            (2, ComposeDisposition::Decoded),
+            (
+                3,
+                ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+            ),
+            (
+                4,
+                ComposeDisposition::Rejected(ComposeReason::MalformedCandidate)
+            ),
+        ]
+    );
+    let AdmitReceiptView::Completed {
+        outcomes,
+        downgrades,
+    } = &receipt.admit
+    else {
+        panic!("{receipt:?}")
+    };
+    assert_eq!(
+        outcomes
+            .rows()
+            .iter()
+            .map(|row| (row.ordinal, row.disposition))
+            .collect::<Vec<_>>(),
+        [
+            (
+                0,
+                AdmissionDisposition::Admitted(view.assertions()[0].assertion_id)
+            ),
+            (
+                1,
+                AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    ComposeReason::MalformedTime
+                ))
+            ),
+            (
+                2,
+                AdmissionDisposition::Dropped(AdmissionReason::InvalidCitation)
+            ),
+            (
+                3,
+                AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    ComposeReason::MalformedCandidate
+                ))
+            ),
+            (
+                4,
+                AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    ComposeReason::MalformedCandidate
+                ))
+            ),
+        ]
+    );
+    assert!(downgrades.rows().is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn literals_never_become_entities() {
+    let script = Script::new().await;
+    script.set(
+        D29,
+        &[
+            ("turtles", "animal"),
+            ("peace", "state"),
+            ("in the craziness of life", "condition"),
+        ],
+        |prompt| {
+            vec![declared_candidate(
+                prompt,
+                "brain:affect",
+                "bring",
+                FactType::State,
+                &[
+                    ("cause", finding(prompt, "turtles")),
+                    ("effect", finding(prompt, "peace")),
+                    ("experiencer", json!({"source_role": "speaker"})),
+                    ("condition", literal(D29, "in the craziness of life")),
+                ],
+            )]
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&inspected);
+    let [row] = view.assertions() else {
+        panic!("{view:?}")
+    };
+    assert!(matches!(row.slots.values()[0].1, SlotValue::Entity { .. }));
+    let literal_slots: Vec<_> = row
+        .slots
+        .values()
+        .iter()
+        .filter_map(|(_, slot)| match slot {
+            SlotValue::Literal {
+                citation: SlotCitation::Span(span),
+                ..
+            } => Some(span.slice(D29).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(literal_slots, ["peace", "in the craziness of life"]);
+    let AdmitReceiptView::Completed { downgrades, .. } = &view.receipt.as_ref().unwrap().admit
+    else {
+        panic!("admission receipt missing");
+    };
+    assert_eq!(downgrades.rows().len(), 1);
+    assert_eq!(downgrades.rows()[0].role, SlotRole::new(1));
+    assert_eq!(
+        downgrades.rows()[0].reason,
+        DowngradeReason::MissingEntityEvidence
+    );
+    for surface in ["peace", "in the craziness of life", "moments of joy"] {
+        let resolved = client.resolve(SPACE, surface, 0).await;
+        assert!(
+            resolved.candidate_ids.is_empty() && resolved.resolved_entity == [0; 16],
+            "{surface}: {resolved:?}"
+        );
+    }
+    server.stop().await;
+}
+
+const LEXICAL_CASES: &[(&str, &str, &str, FactType)] = &[
+    ("F01", "Ran 5 km in 27 minutes this morning along the Charles River trail.", "Ran", FactType::Event),
+    ("F02", "My order #A-7731 arrived yesterday but the blender lid was cracked.", "arrived", FactType::Event),
+    ("F03", "The payments-api deploy at 02:10 UTC rolled out v4.2, and checkout error rates rose to 7% until Marco rolled it back about forty minutes later.", "rolled out", FactType::Event),
+    ("F04", "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs; denies fever.", "denies", FactType::State),
+    ("F05", "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st, and the parking spot is no longer included.", "goes up", FactType::Attribute),
+    ("F06", "Either party may terminate this Agreement on 60 days' written notice, except that Supplier may not terminate during the first contract year.", "terminate", FactType::Rule),
+    ("F07", "Ana turned down our offer last Friday — she's going with Stripe instead, but said she'd reconsider if we could match the remote policy.", "turned down", FactType::Event),
+    ("F08", "Truck 12 left the Memphis depot at noon with 18 pallets; 3 of them were for Acme and will be dropped at their Dallas warehouse tomorrow.", "left", FactType::Event),
+    ("F09", "My brother told me Dad didn't actually sell the cabin in Tahoe last spring like we thought — he only listed it, and pulled the listing after Mom's surgery in June.", "sell", FactType::Event),
+    ("F10", "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles, unlike batch 5, which held steady; if this holds for batch 8 we'll switch storage to −80 °C next week.", "lost", FactType::State),
+];
+
+#[tokio::test]
+async fn predicates_resolve_to_declared_vocabulary() {
+    let script = Script::new().await;
+    for &(_, text, surface, fact_type) in LEXICAL_CASES {
+        script.set(text, &[], move |_| {
+            let mut row = candidate(text, surface, fact_type);
+            row["evidence"] = json!([citation(text, text)]);
+            vec![row]
+        });
+    }
+    const ALIASED: &str = "The rotor is a constituent of Pump 7.";
+    script.set(
+        ALIASED,
+        &[("rotor", "item"), ("Pump 7", "item")],
+        |prompt| {
+            let alias = relationship(
+                prompt,
+                "brain:part_of",
+                "is a constituent of",
+                &[("part", "rotor"), ("whole", "Pump 7")],
+            );
+            let mut conflicting = alias.clone();
+            let declaration = prompt["predicates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == "brain:located_in")
+                .unwrap();
+            conflicting["predicate_id"] = declaration["id"].clone();
+            vec![alias, conflicting]
+        },
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    for &(id, text, surface, fact_type) in LEXICAL_CASES {
+        let memory = encode(&mut client, text, None).await;
+        let inspected = settled(&mut client, &mut events, memory).await;
+        let [row] = assertions(&inspected).assertions() else {
+            panic!("{id}: {inspected:?}")
+        };
+        assert_eq!(
+            row.predicate,
+            Predicate::Unresolved {
+                surface: quote(text, surface)
+            },
+            "{id}"
+        );
+        assert_eq!(row.fact_type, fact_type, "{id}");
+        if id == "F10" {
+            assert!(
+                inspected.artifact.keyword_fields.iter().any(|field| {
+                    field.field == "memory_text" && field.terms.iter().any(|term| term == surface)
+                }),
+                "{id}: lexical evidence for {surface:?}"
+            );
+        }
+        assert!(
+            inspected
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .relationships
+                .as_ref()
+                .is_none_or(|section| section.rows.is_empty()),
+            "{id}"
+        );
+    }
+
+    let memory = encode(&mut client, ALIASED, None).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let view = assertions(&inspected);
+    let [row] = view.assertions() else {
+        panic!("{view:?}")
+    };
+    assert!(matches!(row.predicate, Predicate::Canonical(_)));
+    let diagnostics = inspected.diagnostics.as_ref().unwrap();
+    let docs = &diagnostics.relationships.as_ref().unwrap().rows;
+    let [doc] = docs.as_slice() else {
+        panic!("{docs:?}")
+    };
+    let rotor = client.extracted_entity(SPACE, "rotor").await.0;
+    let pump = client.extracted_entity(SPACE, "Pump 7").await.0;
+    assert_eq!((doc.subject_id, doc.object_id), (rotor, pump));
+    let edges = relations_from(&mut client, rotor, "brain:part_of").await;
+    let [edge] = edges.as_slice() else {
+        panic!("{edges:?}")
+    };
+    assert_eq!((edge.from_entity, edge.to_entity), (rotor, pump));
+    assert_eq!(edge.relation_type, "brain:part_of");
+    let AdmitReceiptView::Completed { outcomes, .. } = &view.receipt.as_ref().unwrap().admit else {
+        panic!("{view:?}")
+    };
+    assert_eq!(
+        outcomes.rows()[1].disposition,
+        AdmissionDisposition::Dropped(AdmissionReason::InvalidReference)
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn directional_predicates_keep_role_order() {
+    let script = Script::new().await;
+    script.set(D29, &d29_detections(), |prompt| {
+        vec![
+            relationship(
+                prompt,
+                "brain:part_of",
+                "beach in Tampa",
+                &[("whole", "Tampa"), ("part", "beach")],
+            ),
+            relationship(
+                prompt,
+                "brain:contains_place",
+                "beach in Tampa",
+                &[("site", "beach"), ("enclosure", "Tampa")],
+            ),
+            ownership(prompt),
+        ]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    let beach = client.extracted_entity(SPACE, "beach").await.0;
+    let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
+    let nate = client.extracted_entity(SPACE, "Nate").await.0;
+    let turtles = client.extracted_entity(SPACE, "turtles").await.0;
+    let view = assertions(&inspected);
+    let docs = &inspected
+        .diagnostics
+        .as_ref()
+        .unwrap()
+        .relationships
+        .as_ref()
+        .unwrap()
+        .rows;
+    assert_eq!(view.total_assertions(), 3);
+    assert_eq!(docs.len(), 3);
+    for (row, (key, expected_from, expected_to)) in view.assertions().iter().zip([
+        ("brain:part_of", beach, tampa),
+        ("brain:located_in", beach, tampa),
+        ("brain:owns", nate, turtles),
+    ]) {
+        let [(from_role, SlotValue::Entity { id: from, .. }), (to_role, SlotValue::Entity { id: to, .. })] =
+            row.slots.values()
+        else {
+            panic!("{row:?}")
+        };
+        assert_eq!((*from_role, *to_role), (SlotRole::new(0), SlotRole::new(1)));
+        assert_eq!(
+            (from.to_bytes(), to.to_bytes()),
+            (expected_from, expected_to)
+        );
+        assert!(matches!(row.predicate, Predicate::Canonical(_)));
+        let edges = relations_from(&mut client, expected_from, key).await;
+        let [edge] = edges.as_slice() else {
+            panic!("{key}: {edges:?}")
+        };
+        assert_eq!(
+            (edge.from_entity, edge.to_entity),
+            (expected_from, expected_to)
+        );
+        assert!(relations_from(&mut client, expected_to, key)
+            .await
+            .is_empty());
+    }
+    let mut document_endpoints: Vec<_> = docs
+        .iter()
+        .map(|doc| (doc.subject_id, doc.object_id))
+        .collect();
+    let mut expected_endpoints = [(beach, tampa), (beach, tampa), (nate, turtles)];
+    document_endpoints.sort_unstable();
+    expected_endpoints.sort_unstable();
+    assert_eq!(document_endpoints, expected_endpoints);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn derivations_follow_assertion_lifecycle() {
+    let script = Script::new().await;
+    script.set(D29, &d29_detections(), |prompt| {
+        vec![movement(prompt), ownership(prompt)]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    let memory = encode(&mut client, D29, Some(d29_source())).await;
+    let before = settled(&mut client, &mut events, memory).await;
+    assert_eq!(assertions(&before).total_assertions(), 2);
+    assert_eq!(
+        assertions(&before).assertions()[0]
+            .assertion_id
+            .generation()
+            .get(),
+        1
+    );
+    assert_eq!(
+        before
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .relationships
+            .as_ref()
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    server.stop().await;
+    let (_, records) = support_derived::active_records(dir.path(), SPACE, None);
+    let prior_records = dir.path().join("before-replace.redb");
+    std::fs::copy(records, &prior_records).unwrap();
+
+    let calls = script.calls();
+    script.set(D29, &[], |_| vec![]);
+    let (server, mut client) = script.boot(dir.path()).await;
+    let recovered = inspect(&mut client, memory).await;
+    assert_eq!(assertions(&recovered), assertions(&before));
+    assert_eq!(script.calls(), calls);
+
+    server.stop().await;
+    support_assertions::seed_retry(
+        dir.path(),
+        memory,
+        before
+            .artifact
+            .record
+            .as_ref()
+            .unwrap()
+            .created_at_unix_nanos,
+    );
+    let (server, mut client) = script.boot(dir.path()).await;
+    let Some(replaced) = wait_for_inspect(&mut client, memory, |value| {
+        value
+            .assertion_inspect
+            .as_ref()
+            .is_some_and(|view| view.total_assertions() == 0)
+    })
+    .await
+    else {
+        server.stop().await;
+        support_assertions::check_stalled_retry(dir.path(), &prior_records, memory, D29);
+        panic!("native inspection did not publish the replacement for {memory:?}");
+    };
+
+    assert_eq!(script.calls(), calls + 1);
+    let before_receipt = assertions(&before).receipt.as_ref().unwrap();
+    let replacement_receipt = assertions(&replaced).receipt.as_ref().unwrap();
+    assert_ne!(replacement_receipt, before_receipt);
+    let projection = replaced.diagnostics.as_ref().unwrap();
+    assert!(projection
+        .occurrences
+        .as_ref()
+        .is_none_or(|section| section.rows.is_empty()));
+    assert!(projection
+        .relationships
+        .as_ref()
+        .is_none_or(|section| section.rows.is_empty()));
+    server.stop().await;
+
+    let (server, mut client) = script.boot(dir.path()).await;
+    assert_eq!(
+        assertions(&inspect(&mut client, memory).await),
+        assertions(&replaced)
+    );
+    assert_eq!(script.calls(), calls + 1);
+    script.set(D29, &d29_detections(), |prompt| {
+        vec![movement(prompt), ownership(prompt)]
+    });
+    let mut events = support_derived::Subscription::open(&server, SPACE).await;
+    let populated = encode(&mut client, D29, Some(d29_source())).await;
+    let populated_inspection = settled(&mut client, &mut events, populated).await;
+    assert_eq!(assertions(&populated_inspection).total_assertions(), 2);
+    for id in [memory, populated] {
+        client.forget(SPACE, "test-reader", id.raw()).await;
+        assert_hidden(&mut client, SPACE, id).await;
+        support_assertions::forget_hard(&mut client, id).await;
+    }
+    server.stop().await;
+    support_assertions::replay_replacement(dir.path(), &prior_records, memory, populated, D29);
+
+    let (server, mut client) = script.boot(dir.path()).await;
+    assert_hidden(&mut client, SPACE, memory).await;
+    assert_hidden(&mut client, SPACE, populated).await;
+    assert_eq!(script.calls(), calls + 2);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn memory_fields_not_in_text() {
+    let script = Script::new().await;
+    script.set(D29, &[], |_| vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+    client.create_space(SIBLING, "test-reader").await;
+    let context = d29_source();
+    let memory = encode(&mut client, D29, Some(context.clone())).await;
+    let inspected = settled(&mut client, &mut events, memory).await;
+    assert_eq!(inspected.text, D29);
+    assert_eq!(inspected.source_context.as_ref(), Some(&context));
+    let record = inspected.artifact.record.as_ref().unwrap();
+    assert_eq!(record.text_len as usize, D29.len());
+    assert_eq!(record.said_at.as_ref(), context.said_at());
+    let memory_terms = &inspected
+        .artifact
+        .keyword_fields
+        .iter()
+        .find(|field| field.field == "memory_text")
+        .unwrap()
+        .terms;
+    assert!(
+        memory_terms.iter().any(|term| term == "beach"),
+        "{memory_terms:?}"
+    );
+    assert_hidden(&mut client, SIBLING, memory).await;
+
+    let control = encode(&mut client, D29, None).await;
+    let control = settled(&mut client, &mut events, control).await;
+    assert_eq!(control.text, D29);
+    assert_eq!(control.source_context, None);
+    assert_eq!(
+        inspected.artifact.keyword_fields,
+        control.artifact.keyword_fields
+    );
+    assert_eq!(inspected.artifact.vector, control.artifact.vector);
+    assert_eq!(script.embedding_inputs(), [D29, D29]);
+    server.stop().await;
+}

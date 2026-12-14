@@ -91,7 +91,20 @@
         "kind": 0,
         "state": 0,
         "created_at_unix_nanos": 1700000000000000000,
-        "occurred_at_unix_nanos": 0,
+        "said_at": {
+          "Civil": {
+            "dt": {
+              "year": 2022,
+              "month": 11,
+              "day": 11,
+              "hour": 0,
+              "minute": 6,
+              "second": 0,
+              "nanosecond": 0
+            },
+            "precision": "Minute"
+          }
+        },
         "last_accessed_at_unix_nanos": 1700000001000000000,
         "salience": 0.5,
         "access_count": 3,

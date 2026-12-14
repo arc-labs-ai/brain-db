@@ -27,7 +27,6 @@
     "text": "on behalf of a tenant",
     "session_id": 1,
     "txn_id": null,
-    "occurred_at_unix_nanos": null,
     "act_as": {
       "namespace": "tenant-acme",
       "space": "support-bot:user123"

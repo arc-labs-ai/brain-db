@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use brain_core::{MemoryId, StatementKind, SubjectRef};
+use brain_core::{MemoryId, StatementId, StatementKind};
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::ops::space_state::{Known, SpaceStateRequest, SpaceStateResponse};
 use brain_protocol::{ErrorCodeWire, SpaceDeleteRequest};
@@ -152,14 +152,13 @@ async fn space_state_wire_matches_mixed_write_recount() {
         }))
         .await
         .1;
-    assert!(
-        matches!(response, ResponseBody::RelationCreate(_)),
-        "{response:?}"
-    );
+    let ResponseBody::RelationCreate(relation) = response else {
+        panic!("{response:?}");
+    };
     let claim = |value: &str| StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject: alice,
-        predicate: "facts:likes".into(),
+        predicate: "brain:affect".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
         confidence: 0.8,
         evidence: evidence(),
@@ -172,7 +171,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
         act_as: act_as(),
     };
     let response = client
-        .call(RequestBody::StatementCreate(claim("tea")))
+        .call(RequestBody::StatementCreate(claim("a calmer mood")))
         .await
         .1;
     let ResponseBody::StatementCreate(created) = response else {
@@ -194,7 +193,13 @@ async fn space_state_wire_matches_mixed_write_recount() {
     assert!(matches!(populated.counts, Known::Exact { value }
         if value.memories == 2 && value.entities == 2 && value.relations == 1
             && value.sessions == before_session.sessions + 1));
-    assert_recount(&records, &populated, retained_memory, 1);
+    assert_recount(
+        &records,
+        &populated,
+        retained_memory,
+        relation.relation_id,
+        1,
+    );
     let snapshot = open_copy(&records, scratch.path()).expect("open linked generation");
     assert_eq!(
         edges_from(&snapshot, source, brain_core::EdgeKind::Supports),
@@ -205,7 +210,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
     let response = client
         .call(RequestBody::StatementSupersede(StatementSupersedeRequest {
             old_statement_id: created.statement_id,
-            new_statement: claim("green tea"),
+            new_statement: claim("a steadier mood"),
             act_as: act_as(),
         }))
         .await
@@ -217,6 +222,7 @@ async fn space_state_wire_matches_mixed_write_recount() {
         &records,
         &exact_state(&mut client).await,
         retained_memory,
+        relation.relation_id,
         1,
     );
 
@@ -244,21 +250,25 @@ async fn space_state_wire_matches_mixed_write_recount() {
     assert!(matches!(final_state.counts, Known::Exact { value }
         if value.memories == 1 && value.sessions == before_session.sessions));
     server.stop().await;
-    assert_recount(&records, &final_state, retained_memory, 0);
+    assert_recount(
+        &records,
+        &final_state,
+        retained_memory,
+        relation.relation_id,
+        0,
+    );
 }
 
 fn assert_recount(
     path: &std::path::Path,
     state: &SpaceStateResponse,
     retained_memory: MemoryId,
+    relation_id: [u8; 16],
     live_claims: u64,
 ) {
     use brain_metadata::tables::{
-        entity::ENTITIES_TABLE,
-        memory::MEMORIES_TABLE,
-        relation::RELATION_METADATA_TABLE,
-        session::SESSIONS_TABLE,
-        statement::{subject_from_bytes, OpenStatementRows},
+        entity::ENTITIES_TABLE, memory::MEMORIES_TABLE, relation::RELATION_METADATA_TABLE,
+        session::SESSIONS_TABLE, statement::OpenStatementRows,
         vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
     };
     use brain_protocol::ops::space_state::{SpaceCounts, StoreClassBytes};
@@ -310,27 +320,26 @@ fn assert_recount(
         }
     }
     let mut claims = 0;
-    let mut relation_documents = 0;
     for entry in read.open_statement_rows().unwrap().iter().unwrap() {
         let (_, cell) = entry.unwrap();
         let row = cell.value();
         if row.is_current() && row.is_readable() {
-            match row.kind() {
-                Some(StatementKind::Fact) => claims += 1,
-                Some(StatementKind::Relation) => {
-                    assert_eq!(
-                        subject_from_bytes(row.subject_entity_bytes, row.subject_kind),
-                        Some(SubjectRef::Memory(retained_memory))
-                    );
-                    relation_documents += 1;
-                }
-                kind => panic!("unexpected current statement kind: {kind:?}"),
-            }
+            assert_eq!(row.kind(), Some(StatementKind::Fact));
+            claims += 1;
             bytes.graph += encoded_size(&row);
         }
     }
     assert_eq!(claims, live_claims);
-    assert_eq!(relation_documents, 1);
+    let scope = brain_metadata::RowScope::from_bytes(retained_memory.namespace().raw(), SPACE.id());
+    let mut document_id = blake3::Hasher::new_derive_key("brain:relation-search-document");
+    document_id.update(&relation_id);
+    document_id.update(&retained_memory.to_be_bytes());
+    let mut id = [0; 16];
+    document_id.finalize_xof().fill(&mut id);
+    assert_eq!(
+        brain_metadata::read_space_search_documents(&read, scope, retained_memory).unwrap(),
+        [StatementId::from_bytes(id)]
+    );
     for entry in read.open_table(SESSIONS_TABLE).unwrap().iter().unwrap() {
         let (_key, _row) = entry.expect("read session");
         counts.sessions += 1;

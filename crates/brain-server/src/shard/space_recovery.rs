@@ -39,20 +39,22 @@
 mod consolidation;
 mod replay_generations;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
-use brain_core::{NamespaceId, RequestId, SpaceId, SubjectId};
+use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    abort_space_retirement, check_space_entity_vectors, check_space_link,
-    check_space_statement_vectors, commit_space_claim, commit_space_derivations,
+    abort_space_retirement, apply_space_derivation_in_txn, check_space_entity_vectors,
+    check_space_link, check_space_statement_vectors, commit_space_claim, commit_space_derivations,
     commit_space_entity_vectors, commit_space_link, commit_space_statement_vectors,
     open_derived_vectors, read_space_claim_receipt, read_space_derivation_receipt,
-    read_space_encode_receipt,
+    read_space_encode_receipt, read_space_txn_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
     space_edit::{commit_space_edit, read_space_edit_receipt, SpaceEditError},
@@ -65,8 +67,8 @@ use brain_metadata::{
         SpaceUsageError,
     },
     tables::{
-        extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
-        statement::OpenStatementRows,
+        extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MemoryMetadata, memory::MEMORIES_TABLE,
+        next_lsn::NEXT_LSN_TABLE, statement::OpenStatementRows,
     },
     DerivationOrigin, DerivedVectorRecord, EntityOpError, ExtractionQueueError, GenerationKeyState,
     GenerationReadKeys, GenerationRootKeys, LexicalIndexing, MentionKeyError, MetadataDb,
@@ -75,8 +77,8 @@ use brain_metadata::{
     SpaceEncodeReceipt, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
     SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption, SpaceLinkError,
     SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent, SpaceRepairJournal,
-    SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError, SubjectDataKeys,
-    SubjectKeyState, SubjectSweep,
+    SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError, SpaceTxnReceipt,
+    SubjectDataKeys, SubjectKeyState, SubjectSweep,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
@@ -86,13 +88,13 @@ use brain_storage::recovery::{
 };
 use brain_storage::wal::{
     payload::{
-        SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEditPayload,
-        SpaceEncodePayload, SpaceEntityVectorsPayload, SpaceLinkPayload, SpaceRetirePayload,
-        SpaceSchemaPayload, SpaceSubjectErasePayload, SpaceTransactionOperationPayload,
-        SpaceTransactionPayload, SpaceUsagePayload,
+        ForgetMode, SpaceClaimPayload, SpaceDerivationBody, SpaceDerivationOrigin,
+        SpaceDerivationPayload, SpaceEditPayload, SpaceEncodePayload, SpaceEntityVectorsPayload,
+        SpaceLinkPayload, SpaceRetirePayload, SpaceSchemaPayload, SpaceSubjectErasePayload,
+        SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceUsagePayload,
     },
     record::Lsn,
-    WalReader, WalRecord,
+    WalReader, WalRecord, WalRecordKind,
 };
 use brain_storage::{NamespaceCatalog, NamespaceUuid, ShardPaths, SpaceIdentity};
 use redb::ReadableTable;
@@ -158,9 +160,15 @@ impl ReconciledSpaceWal {
                     }
                     require_repair_prefix(Some(required), Lsn(found))?;
                 }
-                let sinks = ShardRecoverySinks::new(stores.clone())
+                let mut sinks = ShardRecoverySinks::new(stores.clone())
                     .with_holds(Arc::clone(quarantine))
                     .with_space_custody(custody, pending, repair_capacity)?;
+                if let Some(space) = &mut sinks.space {
+                    space.derivation_log = Some(DerivationReplayLog::Wal {
+                        directory: wal_dir.clone(),
+                        shard_uuid,
+                    });
+                }
                 let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
                 let (skipped, repairs) = match sinks.space {
                     Some(space) => (space.finish(stores)?, space.records_repairs.into_inner()),
@@ -254,7 +262,7 @@ pub fn replay_held_namespace(
         .lookup(namespace)
         .filter(|p| p.uuid() == address)
         .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
-    let records: Vec<WalRecord> = HeldRecords::load(&ns_paths)?.into_values().collect();
+    let records: Arc<[WalRecord]> = HeldRecords::load(&ns_paths)?.into_values().collect();
     if records.is_empty() {
         return Ok((0, HashSet::new()));
     }
@@ -264,11 +272,14 @@ pub fn replay_held_namespace(
         .into_iter()
         .filter(|intent| intent.target().namespace() == namespace)
         .collect();
-    let sinks = ShardRecoverySinks::new(view.clone()).with_space_custody(
+    let mut sinks = ShardRecoverySinks::new(view.clone()).with_space_custody(
         Some(custody),
         pending,
         resident,
     )?;
+    if let Some(space) = &mut sinks.space {
+        space.derivation_log = Some(DerivationReplayLog::Held(Arc::clone(&records)));
+    }
     let n = brain_storage::recovery::replay_held(&sinks, &records)?;
     let repairs = match sinks.space {
         Some(space) => {
@@ -385,6 +396,83 @@ pub struct SpaceRecovery {
     erased_skipped: Cell<u64>,
     /// The generations whose replay left out an erased subject's entries.
     left_out_rows: RefCell<HashSet<SpaceIdentity>>,
+    derivation_log: Option<DerivationReplayLog>,
+}
+
+enum DerivationReplayLog {
+    Wal {
+        directory: PathBuf,
+        shard_uuid: [u8; 16],
+    },
+    Held(Arc<[WalRecord]>),
+}
+
+impl DerivationReplayLog {
+    fn after(
+        &self,
+        lsn: Lsn,
+    ) -> Result<
+        impl Iterator<Item = Result<Cow<'_, WalRecord>, MetadataSinkError>>,
+        MetadataSinkError,
+    > {
+        let records: Box<dyn Iterator<Item = _>> = match self {
+            Self::Wal {
+                directory,
+                shard_uuid,
+            } => Box::new(
+                WalReader::iter_from(directory, *shard_uuid, lsn.next().raw())
+                    .map_err(unavailable)?
+                    .map(|entry| entry.map(Cow::Owned).map_err(scope)),
+            ),
+            Self::Held(records) => {
+                let after = records.partition_point(|record| record.lsn <= lsn);
+                Box::new(
+                    records[after..]
+                        .iter()
+                        .map(|record| Ok(Cow::Borrowed(record))),
+                )
+            }
+        };
+        Ok(records)
+    }
+}
+
+struct WithdrawalCandidate {
+    memory: MemoryId,
+    source: Option<MemoryMetadata>,
+    receipt_lsn: Lsn,
+}
+
+impl WithdrawalCandidate {
+    fn matches_forget(&self, transaction: &SpaceTransactionPayload) -> bool {
+        transaction.members().iter().any(|member| {
+            let mode = match member.payload() {
+                SpaceTransactionOperationPayload::Forget(payload)
+                    if payload.memory_id == self.memory =>
+                {
+                    payload.mode
+                }
+                SpaceTransactionOperationPayload::ForgetSession {
+                    session_id,
+                    mode,
+                    memories,
+                    ..
+                } if memories.contains(&self.memory)
+                    && self
+                        .source
+                        .as_ref()
+                        .is_none_or(|row| row.session() == *session_id) =>
+                {
+                    *mode
+                }
+                _ => return false,
+            };
+            self.source.as_ref().is_none_or(|row| {
+                row.tombstoned_at_unix_nanos == Some(member.created_at_unix_nanos())
+                    && (mode != ForgetMode::Hard || row.is_hard_forgotten())
+            })
+        })
+    }
 }
 
 /// The WAL transactions a pending repair covers for its target space, in LSN
@@ -462,6 +550,7 @@ impl SpaceRecovery {
             records_repairs: RefCell::new(HashSet::new()),
             erased_skipped: Cell::new(0),
             left_out_rows: RefCell::new(HashSet::new()),
+            derivation_log: None,
         })
     }
 
@@ -707,7 +796,7 @@ impl SpaceRecovery {
         else {
             return Ok(());
         };
-        let erased = owner.apply_derivation(lsn, record)?;
+        let erased = owner.apply_derivation(lsn, record, self.derivation_log.as_ref())?;
         drop(owner);
         self.count_erased(record.identity(), erased);
         Ok(())
@@ -1183,11 +1272,16 @@ impl ReplayGeneration {
         &mut self,
         lsn: Lsn,
         record: &SpaceDerivationPayload,
+        log: Option<&DerivationReplayLog>,
     ) -> Result<u64, MetadataSinkError> {
-        if let Some(ceiling) = self.verify_through {
-            if lsn.raw() > ceiling.raw() {
-                return Err(scope("WAL record exceeds its pending space repair ceiling"));
-            }
+        if self.verify_through.is_some_and(|ceiling| lsn > ceiling) {
+            return Err(scope("WAL record exceeds its pending space repair ceiling"));
+        }
+        let withdrawn = log
+            .map(|log| self.derivation_withdrawals(lsn, record, log))
+            .transpose()?
+            .flatten();
+        if self.verify_through.is_some() && withdrawn.is_none() {
             return self.verify_derivation(lsn, record).map(|()| 0);
         }
         let identity = self.pin.identity();
@@ -1202,7 +1296,12 @@ impl ReplayGeneration {
         let keys = &*self.entity_keys.insert(keys);
         let mut derivations = Vec::with_capacity(record.entries().len());
         let mut erased = 0;
-        for entry in record.entries() {
+        let proof = if withdrawn.is_some() {
+            Some(self.db.read_txn().map_err(unavailable)?)
+        } else {
+            None
+        };
+        for (index, entry) in record.entries().iter().enumerate() {
             let subject = entry.subject().map(SubjectId::from_bytes);
             let opened = SpaceDerivation::open_wal_entry(
                 identity,
@@ -1212,7 +1311,44 @@ impl ReplayGeneration {
                 keys,
             );
             match opened {
-                Ok(derivation) => derivations.push(derivation),
+                Ok(derivation) => {
+                    if let (Some(withdrawn), Some(proof)) = (&withdrawn, &proof) {
+                        if withdrawn[index] {
+                            let DerivationOrigin::Extraction { memory_id } = derivation.origin()
+                            else {
+                                return Err(unproven_derivation(identity, lsn));
+                            };
+                            let sources = proof.open_table(MEMORIES_TABLE).map_err(unavailable)?;
+                            if sources
+                                .get(memory_id.to_be_bytes())
+                                .map_err(unavailable)?
+                                .is_some_and(|row| {
+                                    let row = row.value();
+                                    row.subject() != derivation.subject()
+                                        || row.session() != derivation.session()
+                                })
+                            {
+                                return Err(unproven_derivation(identity, lsn));
+                            }
+                            if matches!(entry.body(), SpaceDerivationBody::AssertionSet(_))
+                                && !derivation
+                                    .verify_assertion_receipt(proof, lsn, keys)
+                                    .map_err(refused)?
+                            {
+                                return Err(unproven_derivation(identity, lsn));
+                            }
+                        } else if !derivation_committed(
+                            proof,
+                            identity,
+                            derivation.origin(),
+                            lsn,
+                            entry.body(),
+                        )? {
+                            return Err(unproven_derivation(identity, lsn));
+                        }
+                    }
+                    derivations.push(derivation);
+                }
                 Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
                     if subject_erased(keys, subject) =>
                 {
@@ -1235,8 +1371,153 @@ impl ReplayGeneration {
         let txn = self.db.statement_write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        if withdrawn.is_some() {
+            // A committed batch retains its member positions. Authored entries
+            // must also match the body digest from their exact-repeat receipt.
+            for derivation in derivations
+                .iter()
+                .filter(|entry| entry.authored_graph().is_some())
+            {
+                let applied =
+                    apply_space_derivation_in_txn(&txn, derivation, keys, lsn).map_err(refused)?;
+                if !matches!(
+                    applied.outcome(),
+                    brain_metadata::SpaceDerivationOutcome::ExactRepeat(receipt)
+                        if receipt.lsn() == lsn
+                ) {
+                    return Err(unproven_derivation(identity, lsn));
+                }
+            }
+            return Ok(erased);
+        }
         commit_space_derivations(txn, &derivations, keys, lsn).map_err(refused)?;
         Ok(erased)
+    }
+
+    /// A withdrawn extraction can settle only against a later committed
+    /// FORGET of its source in this owner. The entire derivation record was
+    /// committed together, so its siblings must verify at the original LSN.
+    fn derivation_withdrawals(
+        &self,
+        lsn: Lsn,
+        record: &SpaceDerivationPayload,
+        log: &DerivationReplayLog,
+    ) -> Result<Option<Vec<bool>>, MetadataSinkError> {
+        let identity = self.pin.identity();
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let sources = txn.open_table(MEMORIES_TABLE).map_err(unavailable)?;
+        let mut candidates = Vec::with_capacity(record.entries().len());
+        for entry in record.entries() {
+            let origin = derivation_origin(entry.origin());
+            let DerivationOrigin::Extraction { memory_id: memory } = origin else {
+                candidates.push(None);
+                continue;
+            };
+            let source = sources
+                .get(memory.to_be_bytes())
+                .map_err(unavailable)?
+                .map(|row| row.value());
+            let receipt_lsn = match source.as_ref() {
+                Some(row)
+                    if row.is_active()
+                        || row.memory_id() != memory
+                        || row.namespace() != self.namespace
+                        || row.space_id() != identity.space()
+                        || row.subject().map(SubjectId::to_bytes) != entry.subject() =>
+                {
+                    None
+                }
+                _ => withdrawn_receipt_lsn(
+                    &txn,
+                    identity,
+                    origin,
+                    entry.body(),
+                    source.as_ref(),
+                    lsn,
+                )?,
+            };
+            let candidate = receipt_lsn.map(|receipt_lsn| WithdrawalCandidate {
+                memory,
+                source,
+                receipt_lsn,
+            });
+            candidates.push(candidate);
+        }
+        if candidates.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let through = txn
+            .open_table(NEXT_LSN_TABLE)
+            .map_err(unavailable)?
+            .get(())
+            .map_err(unavailable)?
+            .map_or(Lsn::ZERO, |row| Lsn(row.value().saturating_sub(1)));
+        let through = self
+            .verify_through
+            .map_or(through, |ceiling| ceiling.min(through));
+        let mut pending = candidates.iter().flatten().count();
+        let mut withdrawn = vec![false; candidates.len()];
+        for frame in log.after(lsn)? {
+            let frame = frame?;
+            if frame.lsn > through {
+                break;
+            }
+            if frame.kind != WalRecordKind::SpaceTransaction
+                || frame.flags != 0
+                || frame.space_id_lo64 != identity.space().0.as_u128() as u64
+            {
+                continue;
+            }
+            let transaction = SpaceTransactionPayload::decode(&frame.payload).map_err(scope)?;
+            if transaction.identity() != identity || transaction.local_namespace() != self.namespace
+            {
+                continue;
+            }
+            let matching = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, candidate)| {
+                    !withdrawn[*index]
+                        && candidate.as_ref().is_some_and(|candidate| {
+                            candidate.receipt_lsn < frame.lsn
+                                && candidate.matches_forget(&transaction)
+                        })
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                continue;
+            }
+            let expected = SpaceTxnReceipt::from_transaction(identity, frame.lsn, &transaction)
+                .map_err(scope)?;
+            let committed = read_space_txn_receipt(&txn, identity, transaction.transaction_id())
+                .map_err(|error| match error {
+                    brain_metadata::SpaceTxnReceiptError::Table(_)
+                    | brain_metadata::SpaceTxnReceiptError::Storage(_) => unavailable(error),
+                    _ => scope(error),
+                })?;
+            match committed {
+                Some(receipt) if receipt == expected => {
+                    for index in matching {
+                        withdrawn[index] = true;
+                        pending -= 1;
+                    }
+                    if pending == 0 {
+                        break;
+                    }
+                }
+                Some(_) => {
+                    return Err(scope(
+                        "FORGET transaction receipt conflicts with its WAL record",
+                    ))
+                }
+                None => {}
+            }
+        }
+        Ok(withdrawn
+            .iter()
+            .any(|&matched| matched)
+            .then_some(withdrawn))
     }
 
     /// A derivation record inside a pending repair must already hold every
@@ -1253,11 +1534,7 @@ impl ReplayGeneration {
             let origin = derivation_origin(entry.origin());
             let body = entry.body();
             if !derivation_committed(&txn, identity, origin, lsn, body)? {
-                return Err(scope(format!(
-                    "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
-                    identity.generation(),
-                    lsn.raw()
-                )));
+                return Err(unproven_derivation(identity, lsn));
             }
         }
         Ok(())
@@ -1749,6 +2026,50 @@ impl ReplayGeneration {
 /// the generation `keys` open. The space payload key is never erased this way.
 fn subject_erased(keys: &dyn SubjectDataKeys, subject: Option<SubjectId>) -> bool {
     subject.is_some_and(|subject| keys.subject_key_state(subject) == SubjectKeyState::Erased)
+}
+
+fn withdrawn_receipt_lsn(
+    txn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    origin: DerivationOrigin,
+    body: &SpaceDerivationBody,
+    source: Option<&MemoryMetadata>,
+    lsn: Lsn,
+) -> Result<Option<Lsn>, MetadataSinkError> {
+    let refused = |error| derivation_refusal(identity, lsn, error);
+    let receipt = read_space_derivation_receipt(txn, identity, origin).map_err(refused)?;
+    match body {
+        SpaceDerivationBody::AssertionSet(_) => Ok(receipt
+            .filter(|receipt| {
+                receipt.origin() == origin
+                    && receipt.lsn() >= lsn
+                    && receipt.extraction_revision().is_some_and(|revision| {
+                        revision < lsn.raw()
+                            && source.is_none_or(|row| row.encoded_at_lsn == revision)
+                    })
+            })
+            .map(|receipt| receipt.lsn())),
+        SpaceDerivationBody::TerminalSettlement(_) => {
+            if receipt.is_some_and(|receipt| receipt.lsn() == lsn && !receipt.is_stale()) {
+                return Ok(Some(lsn));
+            }
+            let DerivationOrigin::Extraction { memory_id } = origin else {
+                return Ok(None);
+            };
+            let failed =
+                brain_metadata::read_failed_derivation_lsn(txn, memory_id).map_err(refused)?;
+            Ok(failed.filter(|&failed| failed == lsn))
+        }
+        SpaceDerivationBody::AuthoredGraph(_) => Ok(None),
+    }
+}
+
+fn unproven_derivation(identity: SpaceIdentity, lsn: Lsn) -> MetadataSinkError {
+    scope(format!(
+        "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
+        identity.generation(),
+        lsn.raw()
+    ))
 }
 
 /// Whether `origin`'s receipt in this generation records `lsn`, with an

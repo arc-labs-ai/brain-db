@@ -32,11 +32,27 @@ Agents can store MemoryIds and refer to them in future operations.
 
 ## 3. Time and ordering
 
-Each memory has a `created_at` timestamp (the server's write time, set by Brain, not the agent). Within a shard, memory creation times are monotonic — later-created memories have later timestamps.
+Memory text contains only the utterance. Citations address UTF-8 byte spans
+within that text. The optional `source_context` holds structured `said_at`,
+speaker, listener, document, attachments and locale as separate fields.
 
-A memory also carries an optional `occurred_at_unix_nanos` — the client's **event** time, when the content actually happened. It is the one time field the agent owns, and it is what recency ranking measures age from.
+- **Source time** (`said_at`) is when the utterance was said or recorded by its
+  source. It can be a civil date-time or an instant with an optional offset.
+  Both carry the source's stated precision. If the source supplies no time,
+  `said_at` is absent.
+- **Event time** belongs to each extracted assertion. A memory can contain
+  several assertions with different event times. Recall can project the
+  promoting assertion's resolved interval and provenance as `event_time` on
+  a hit or exchange member.
+- **Record time** (`created_at_unix_nanos` on native recall results) is the
+  server's timestamp for the memory write.
 
-Across shards, timestamps are local; they're not synchronized via NTP or similar. Cross-shard time comparison can be off by milliseconds.
+RECALL can add a recency boost for memory hits when the query has an explicit
+time filter, a temporal cue recognized by the router or an as-of record time.
+Age runs from the start of the `said_at` precision interval to
+`as_of_record_time_unix_nanos` when supplied, or to the server's current time
+otherwise. Absent, civil or otherwise unresolvable source times contribute
+zero boost.
 
 ## 4. Embedding determinism
 

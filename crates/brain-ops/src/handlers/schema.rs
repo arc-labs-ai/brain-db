@@ -1,18 +1,14 @@
 //! Schema reads from the caller's exact generation.
 
-use brain_core::StatementKind;
 use brain_metadata::schema::store::{
     declaring_scope, effective_schema, schema_list, schema_version_ast, EffectiveSchemaError,
 };
-use brain_metadata::space_schema::{read_space_schema, SpaceSchemaDecls};
+use brain_metadata::space_schema::read_space_schema;
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::tables::scope::SPACE_BASE;
 use brain_metadata::{DeclScope, RowScope, SchemaVersionRow};
 use brain_protocol::schema::render::render_schema_verified;
-use brain_protocol::schema::{
-    CardinalityAst, EntityTypeDef, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema,
-    SchemaItem, StatementKindAst,
-};
+use brain_protocol::schema::Schema;
 use brain_protocol::{
     SchemaGetRequest, SchemaGetResponse, SchemaListItemWire, SchemaListRequest,
     SchemaListResponseFrame,
@@ -61,7 +57,11 @@ pub fn schema_get_in(
             detail: format!("namespace={namespace:?} version={}", req.version),
         });
     }
-    let schema_document = render_space_schema(&namespace, active.decls())?;
+    let schema = active
+        .decls()
+        .to_schema(&namespace)
+        .map_err(|e| OpError::Internal(format!("space schema declaration: {e}")))?;
+    let schema_document = render_schema_document(&schema)?;
     Ok(SchemaGetResponse {
         namespace,
         schema_version: active.version(),
@@ -153,79 +153,6 @@ fn map_effective_schema_error(err: EffectiveSchemaError) -> OpError {
     }
 }
 
-/// The space's declarations qualified under `namespace`, as one schema
-/// document. A predicate states its kind (`Any` when unconstrained), `object:
-/// Any`, its statefulness and volatility; a relation type names each endpoint
-/// by its local name, `Any` when unconstrained, at `many_to_many`.
-///
-/// # Errors
-/// Internal when the document does not parse back to the same declarations.
-fn render_space_schema(namespace: &str, decls: &SpaceSchemaDecls) -> Result<String, OpError> {
-    let local = |qualified: &str| -> Option<String> {
-        qualified
-            .split_once(':')
-            .filter(|(owner, _)| *owner == namespace)
-            .map(|(_, name)| name.to_owned())
-    };
-    let endpoint = |name: Option<&str>| {
-        name.and_then(|name| name.split_once(':'))
-            .map_or_else(|| "Any".to_owned(), |(_, local)| local.to_owned())
-    };
-    let entity_types = decls.entity_types().filter_map(|name| {
-        local(name.as_str()).map(|name| {
-            SchemaItem::EntityType(EntityTypeDef {
-                name,
-                attributes: Vec::new(),
-                gliner_label: None,
-            })
-        })
-    });
-    let predicates = decls.predicates().filter_map(|decl| {
-        local(decl.name().as_str()).map(|name| {
-            SchemaItem::Predicate(PredicateDef {
-                name,
-                kind: decl
-                    .kind()
-                    .map_or(StatementKindAst::Any, statement_kind_ast),
-                subject: None,
-                object: ObjectTypeDecl::Any,
-                stateful: Some(decl.is_stateful()),
-                volatile: decl.volatile(),
-                description: None,
-                retention: None,
-                roles: Vec::new(),
-                aliases: Vec::new(),
-                inverse: None,
-                relation: None,
-                fact_types: Vec::new(),
-            })
-        })
-    });
-    let relation_types = decls.relation_types().filter_map(|decl| {
-        local(decl.name().as_str()).map(|name| {
-            SchemaItem::RelationType(RelationTypeDef {
-                name,
-                from_type: endpoint(decl.from()),
-                to_type: endpoint(decl.to()),
-                cardinality: CardinalityAst::ManyToMany,
-                symmetric: false,
-                hierarchy: None,
-                properties: Vec::new(),
-                description: None,
-            })
-        })
-    });
-    let schema = Schema {
-        namespace: namespace.to_owned(),
-        items: entity_types
-            .chain(predicates)
-            .chain(relation_types)
-            .collect(),
-        source: None,
-    };
-    render_schema_document(&schema)
-}
-
 fn render_schema_document(schema: &Schema) -> Result<String, OpError> {
     render_schema_verified(schema).ok_or_else(|| {
         OpError::Internal(format!(
@@ -233,19 +160,6 @@ fn render_schema_document(schema: &Schema) -> Result<String, OpError> {
             schema.namespace,
         ))
     })
-}
-
-fn statement_kind_ast(kind: StatementKind) -> StatementKindAst {
-    match kind {
-        StatementKind::Fact => StatementKindAst::Fact,
-        StatementKind::Preference => StatementKindAst::Preference,
-        StatementKind::Event => StatementKindAst::Event,
-        StatementKind::Attribute => StatementKindAst::Attribute,
-        StatementKind::Relation => StatementKindAst::Relation,
-        StatementKind::Directive => StatementKindAst::Directive,
-        // A space schema admits built-in kinds only.
-        StatementKind::Custom(_) => StatementKindAst::Any,
-    }
 }
 
 // ---------------------------------------------------------------------------

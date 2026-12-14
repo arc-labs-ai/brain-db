@@ -17,8 +17,7 @@ use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier
 use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
-    apply_transition, Obligation, PlacementState, ProgressChange, SpacePlacement, SpacePlacements,
-    Stage, Transition, WriteKey,
+    complete_derivation_lexical_publication, PlacementState, SpacePlacement, SpacePlacements, Stage,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
@@ -1499,47 +1498,8 @@ struct LexicalMember {
 
 impl LexicalMember {
     fn complete(self, txn: &redb::WriteTransaction, lsn: Lsn) -> Result<(), String> {
-        const MEMORY_WRITES: redb::TableDefinition<[u8; 16], (u64, u32)> =
-            redb::TableDefinition::new("__space_settlement_memory_writes");
-
-        let item = self.memory_id.to_be_bytes();
-        let table = txn
-            .open_table(MEMORY_WRITES)
-            .map_err(|error| error.to_string())?;
-        let root = table
-            .get(item)
-            .map_err(|error| error.to_string())?
-            .map(|row| row.value());
-        drop(table);
-        let Some((root_lsn, root_member)) = root else {
-            return Ok(());
-        };
-        let root = WriteKey::new(root_lsn, root_member);
-        let obligation = Obligation::new(Stage::LexicalPublication, item, lsn.raw());
-        // The two final derivation member slots belong to lexical publication.
-        let step = self.member * 8 + 6;
-        apply_transition(
-            txn,
-            Transition::new(
-                WriteKey::new(lsn.raw(), step),
-                root,
-                ProgressChange::Start(obligation),
-            ),
-        )
-        .map_err(|error| error.to_string())?;
-        apply_transition(
-            txn,
-            Transition::new(
-                WriteKey::new(lsn.raw(), step + 1),
-                root,
-                ProgressChange::Complete {
-                    obligation,
-                    count: self.count,
-                    successors: Vec::new(),
-                },
-            ),
-        )
-        .map_err(|error| error.to_string())
+        complete_derivation_lexical_publication(txn, self.memory_id, lsn, self.member, self.count)
+            .map_err(|error| error.to_string())
     }
 }
 

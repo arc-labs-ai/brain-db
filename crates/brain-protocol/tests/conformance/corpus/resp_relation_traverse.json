@@ -124,6 +124,8 @@
               115
             ],
             "relation_type": "org:mentors",
+            "polarity": "affirmed",
+            "modality": "actual",
             "depth": 1
           },
           {
@@ -182,6 +184,8 @@
               85
             ],
             "relation_type": "org:reports_to",
+            "polarity": "affirmed",
+            "modality": "actual",
             "depth": 2
           }
         ]
@@ -244,6 +248,8 @@
               85
             ],
             "relation_type": "org:collaborates_with",
+            "polarity": "affirmed",
+            "modality": "actual",
             "depth": 1
           }
         ]

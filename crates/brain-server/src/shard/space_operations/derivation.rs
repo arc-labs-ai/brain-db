@@ -3,6 +3,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::nodes::assertion_derivation::{
     DerivationAttemptContext, DerivationGeneration, DerivationKey,
@@ -15,10 +16,11 @@ use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
-    extraction_queue_len, read_space_derivation_receipt, AdmissionInput, DerivationOrigin,
-    DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
-    ExtractionQueueError, MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation,
-    SpaceDerivationApplied, SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
+    extraction_queue_drain, extraction_queue_len, preview_schema_page,
+    read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
+    DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, ExtractionQueueError,
+    MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation, SpaceDerivationApplied,
+    SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -50,14 +52,15 @@ use brain_workers::workers::{
 
 use redb::ReadableTable;
 
+use super::admin::SchemaPageWrite;
 use super::custody::CustodyError;
 use super::errors::{
     claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, port_error,
-    port_unavailable, unavailable,
+    port_unavailable, unavailable, use_refusal,
 };
-use super::registry::{JobClass, SlotKey};
+use super::registry::{JobClass, SlotKey, SlotRead};
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
-use super::{now_unix_nanos, require_scope, SpaceOperations};
+use super::{now_unix_nanos, require_scope, SchemaAdmission, SpaceOperations};
 
 /// A STATEMENT_CREATE as a claim of the caller's generation.
 pub struct ClaimWrite {
@@ -115,6 +118,11 @@ impl HintClear {
     pub fn of(kind: SpaceWork) -> Self {
         Self { kind }
     }
+}
+
+enum DerivationQueueRead {
+    Inputs(Vec<SpaceDerivationInput>),
+    Scan(SlotRead),
 }
 
 /// The members of one staged derivation record, in record order.
@@ -303,37 +311,64 @@ impl SpaceOperations {
         SlotKey::new(namespace, space).map(Some).map_err(port_error)
     }
 
-    /// At most `limit` queued memories of the target's generation, with their
-    /// plaintext. An empty batch checks whether the owner can clear the hint.
+    /// Load at most `limit` queued memories and admit at most one rebuild page.
     pub async fn derivation_inputs(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let read = match self
-            .registry
-            .acquire_read(key, self.wait_until(None), None)
-            .await
-        {
-            Ok((_published, read)) => read,
-            Err(error) => return Err(self.port_refusal(target, error).await),
-        };
-        let operations = Arc::clone(&self);
-        let span = tracing::Span::current();
-        let inputs = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let queued = read
-                        .records()
-                        .derivation_queue(limit.get())
-                        .map_err(port_unavailable)?;
-                    operations.load_inputs(&read, target, queued)
+        let deadline = self.wait_until(None);
+        let mut page_admission = self.schema_admission.as_ref();
+        loop {
+            let read = match self.registry.acquire_read(key, deadline, None).await {
+                Ok((_published, read)) => read,
+                Err(error) => return Err(self.port_refusal(target, error).await),
+            };
+            let can_scan = page_admission.is_some();
+            let operations = Arc::clone(&self);
+            let span = tracing::Span::current();
+            let queue = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        let records = read.records();
+                        let queued = records
+                            .derivation_queue(limit.get())
+                            .map_err(port_unavailable)?;
+                        if can_scan {
+                            let page_first =
+                                records.with_scoped_snapshot(port_unavailable, |txn, scope| {
+                                    schema_page_precedes(
+                                        txn,
+                                        scope,
+                                        records.identity(),
+                                        queued.first().copied(),
+                                    )
+                                    .map_err(port_unavailable)
+                                })?;
+                            if page_first {
+                                return Ok(DerivationQueueRead::Scan(read));
+                            }
+                        }
+                        operations
+                            .load_inputs(&read, target, queued)
+                            .map(DerivationQueueRead::Inputs)
+                    })
                 })
-            })
-            .await?;
-        if !inputs.is_empty() {
-            return Ok(inputs);
+                .await?;
+            match queue {
+                DerivationQueueRead::Inputs(inputs) if !inputs.is_empty() => return Ok(inputs),
+                DerivationQueueRead::Inputs(_) => break,
+                DerivationQueueRead::Scan(read) => {
+                    let admission = page_admission.take().expect("a scan needs page admission");
+                    if !self
+                        .stage_schema_page(key, read, deadline, admission)
+                        .await?
+                    {
+                        break;
+                    }
+                }
+            }
         }
         match self
             .submit(
@@ -347,6 +382,53 @@ impl SpaceOperations {
             Ok(_) => Ok(Vec::new()),
             Err(error) => Err(self.port_refusal(target, error).await),
         }
+    }
+
+    async fn stage_schema_page(
+        self: &Arc<Self>,
+        key: SlotKey,
+        read: SlotRead,
+        deadline: Instant,
+        admission: &SchemaAdmission,
+    ) -> Result<bool, SpaceDerivationPortError> {
+        let worker_admits = brain_core::bounds::active().inflight_memories;
+        let (page, reservation) = admission
+            .prepare(deadline, move |limits, _, _| {
+                let records = read.records();
+                records.with_scoped_snapshot(use_refusal, |txn, scope| {
+                    // Fresh derivations have priority at page admission.
+                    let head = match extraction_queue_drain(txn, 1) {
+                        Ok(rows) => rows.first().map(|(memory, _)| *memory),
+                        Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(
+                            _,
+                        ))) => None,
+                        Err(error) => return Err(unavailable(error)),
+                    };
+                    if !schema_page_precedes(txn, scope, records.identity(), head)
+                        .map_err(unavailable)?
+                    {
+                        return Ok(None);
+                    }
+                    let Some(limit) = limits.page_rows(
+                        worker_admits,
+                        limits.snapshot().max_preparation_bytes,
+                        worker_admits,
+                    ) else {
+                        return Ok(None);
+                    };
+                    preview_schema_page(txn, scope, records.identity(), limit).map_err(unavailable)
+                })
+            })
+            .await
+            .map_err(port_error)?;
+        let Some(page) = page else {
+            return Ok(false);
+        };
+        let write = SchemaPageWrite::new(page, deadline, reservation);
+        self.submit(key, write, JobClass::Background, Some(deadline))
+            .await
+            .map_err(port_error)?;
+        Ok(true)
     }
 
     /// Read only the requested memories still queued in the target generation.
@@ -472,6 +554,8 @@ impl SpaceOperations {
             .namespace_name(target.namespace())
             .map_err(port_error)?;
         records.with_scoped_snapshot(port_unavailable, |txn, scope| {
+            let rebuild = SchemaRebuildState::load_for_owner(txn, records.identity(), scope)
+                .map_err(port_unavailable)?;
             let vocabulary = MetadataDb::generation_records(txn, scope)
                 .assertion_vocabulary(records.identity())
                 .map_err(port_unavailable)?;
@@ -483,6 +567,14 @@ impl SpaceOperations {
             let memories = txn.open_table(MEMORIES_TABLE).map_err(port_unavailable)?;
             let mut inputs = Vec::with_capacity(queued.len());
             for memory in queued {
+                if let Some(rebuild) = &rebuild {
+                    if rebuild
+                        .scan_precedes(txn, records.identity(), scope.namespace(), memory)
+                        .map_err(port_unavailable)?
+                    {
+                        continue;
+                    }
+                }
                 let row = memories
                     .get(memory.to_be_bytes())
                     .map_err(port_unavailable)?
@@ -1101,17 +1193,35 @@ fn queue_empty(ctx: &LaneCtx<'_>, kind: SpaceWork) -> Result<bool, OpError> {
     }
 }
 
+fn schema_page_precedes(
+    txn: &redb::ReadTransaction,
+    scope: brain_metadata::tables::scope::RowScope,
+    identity: SpaceIdentity,
+    head: Option<MemoryId>,
+) -> Result<bool, brain_metadata::space_schema::SchemaRebuildError> {
+    let Some(rebuild) = SchemaRebuildState::load_for_owner(txn, identity, scope)? else {
+        return Ok(false);
+    };
+    match head {
+        Some(memory) => rebuild.scan_precedes(txn, identity, scope.namespace(), memory),
+        None => Ok(matches!(rebuild.scan(), SchemaScan::Scanning { .. })),
+    }
+}
+
 fn derivation_work_pending(ctx: &LaneCtx<'_>) -> Result<bool, OpError> {
-    ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
-        match extraction_queue_len(txn) {
-            Ok(0) | Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => {}
-            Ok(_) => return Ok(true),
-            Err(error) => return Err(unavailable(error)),
-        }
-        let rebuild = SchemaRebuildState::load(txn).map_err(unavailable)?;
-        Ok(rebuild
-            .is_some_and(|state| state.scan() != SchemaScan::Exhausted || state.pending() > 0))
-    })
+    ctx.records()
+        .with_scoped_snapshot(unavailable, |txn, scope| {
+            match extraction_queue_len(txn) {
+                Ok(0)
+                | Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => {}
+                Ok(_) => return Ok(true),
+                Err(error) => return Err(unavailable(error)),
+            }
+            let rebuild = SchemaRebuildState::load_for_owner(txn, ctx.identity(), scope)
+                .map_err(unavailable)?;
+            Ok(rebuild
+                .is_some_and(|state| state.scan() != SchemaScan::Exhausted || state.pending() > 0))
+        })
 }
 
 /// Whether applying `members` can queue entities for a vector: some member

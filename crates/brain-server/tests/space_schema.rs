@@ -621,7 +621,7 @@ async fn an_override_survives_restart_and_dies_with_its_space() {
     }
 
     let dependent_document = format!(
-        "namespace {NAMESPACE}\ndefine relation_type reports_to {{\nfrom: Department\nto: Department\ncardinality: many-to-one\n}}"
+        "namespace {NAMESPACE}\ndefine relation_type department_subunit_of {{\nfrom: Department\nto: Department\ncardinality: many-to-one\n}}"
     );
     let against_department = |space| {
         RequestBody::SchemaValidate(SchemaValidateRequest {
@@ -642,8 +642,19 @@ async fn an_override_survives_restart_and_dies_with_its_space() {
         assert!(validation.validation_errors.is_empty(), "{validation:?}");
         assert_eq!(validation.would_be_version, 1);
     }
-    svc.upload(TARGET, *uuid::Uuid::now_v7().as_bytes(), ROLES, false)
+    let override_result = svc
+        .call(RequestBody::SchemaReplace(SchemaReplaceRequest {
+            schema_document: ROLES.into(),
+            force_drop_existing: true,
+            act_as: act_as(TARGET),
+            scope: SchemaScope::Space,
+        }))
         .await;
+    assert!(
+        matches!(&override_result, ResponseBody::SchemaReplace(result)
+            if result.schema_version == 1 && result.validation_errors.is_empty()),
+        "{override_result:?}"
+    );
     server.stop().await;
 
     let server = start_with_real_keystore(data_dir.path()).await;
@@ -706,7 +717,10 @@ async fn an_override_survives_restart_and_dies_with_its_space() {
         1
     );
     let read = svc.get(TARGET).await.unwrap();
-    assert!(read.schema_document.contains("reports_to"), "{read:?}");
+    assert!(
+        read.schema_document.contains("department_subunit_of"),
+        "{read:?}"
+    );
     assert!(read.schema_document.contains("Department"), "{read:?}");
     let replaced = svc
         .call(RequestBody::SchemaReplace(SchemaReplaceRequest {

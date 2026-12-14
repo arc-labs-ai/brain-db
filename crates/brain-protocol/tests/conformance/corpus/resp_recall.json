@@ -73,8 +73,8 @@
     "memories": [
       {
         "speaker": "alice",
-        "memory_id": 33059591799037110662230,
-        "text": "Ana likes coffee",
+        "memory_id": 554597137599862466578806341632,
+        "text": "Ana likes coffee since yesterday",
         "matched_statements": [
           {
             "text": "Ana likes coffee",
@@ -84,17 +84,79 @@
         ],
         "exchange": [
           {
-            "memory_id": 33059591799037110662229,
+            "memory_id": 554597137599862185103829630976,
             "text": "What does Ana like?",
-            "occurred_at_unix_nanos": 7,
+            "said_at": {
+              "Instant": {
+                "nanos": 7,
+                "precision": "Nanos",
+                "zone": 0
+              }
+            },
             "created_at_unix_nanos": 0,
             "speaker": "Bo",
             "matched": false
           },
           {
-            "memory_id": 33059591799037110662230,
-            "text": "Ana likes coffee",
-            "occurred_at_unix_nanos": null,
+            "memory_id": 554597137599862466578806341632,
+            "text": "Ana likes coffee since yesterday",
+            "said_at": {
+              "Civil": {
+                "dt": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 11,
+                  "hour": 0,
+                  "minute": 6,
+                  "second": 0,
+                  "nanosecond": 0
+                },
+                "precision": "Minute"
+              }
+            },
+            "event_time": {
+              "assertion_id": {
+                "memory_id": 554597137599862466578806341632,
+                "generation": 3,
+                "ordinal": 2
+              },
+              "interval": {
+                "start": {
+                  "Closed": {
+                    "Civil": {
+                      "year": 2022,
+                      "month": 11,
+                      "day": 10,
+                      "hour": 0,
+                      "minute": 0,
+                      "second": 0,
+                      "nanosecond": 0
+                    }
+                  }
+                },
+                "end": {
+                  "Closed": {
+                    "Civil": {
+                      "year": 2022,
+                      "month": 11,
+                      "day": 11,
+                      "hour": 0,
+                      "minute": 0,
+                      "second": 0,
+                      "nanosecond": 0
+                    }
+                  }
+                }
+              },
+              "precision": "Day",
+              "approximate": false,
+              "quote_span": {
+                "start": 23,
+                "end": 32
+              },
+              "anchor": "SaidAt",
+              "quote": "yesterday"
+            },
             "created_at_unix_nanos": 0,
             "speaker": null,
             "matched": true
@@ -136,7 +198,63 @@
         "lsn": 0,
         "flags": 1,
         "consolidated_at_unix_nanos": null,
-        "occurred_at_unix_nanos": null,
+        "said_at": {
+          "Civil": {
+            "dt": {
+              "year": 2022,
+              "month": 11,
+              "day": 11,
+              "hour": 0,
+              "minute": 6,
+              "second": 0,
+              "nanosecond": 0
+            },
+            "precision": "Minute"
+          }
+        },
+        "event_time": {
+          "assertion_id": {
+            "memory_id": 554597137599862466578806341632,
+            "generation": 3,
+            "ordinal": 2
+          },
+          "interval": {
+            "start": {
+              "Closed": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 10,
+                  "hour": 0,
+                  "minute": 0,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              }
+            },
+            "end": {
+              "Closed": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 11,
+                  "hour": 0,
+                  "minute": 0,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              }
+            }
+          },
+          "precision": "Day",
+          "approximate": false,
+          "quote_span": {
+            "start": 23,
+            "end": 32
+          },
+          "anchor": "SaidAt",
+          "quote": "yesterday"
+        },
         "edges_out_count": 0,
         "edges_in_count": 0,
         "graph": null

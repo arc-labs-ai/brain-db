@@ -303,20 +303,27 @@ How the planner builds an execution plan for an ENCODE request.
 
 ### 1. The ENCODE request shape
 
-The wire request is deliberately small (`crates/brain-protocol/src/ops/memory.rs:63`):
+The native ENCODE body is `EncodeRequest` in `crates/brain-protocol/src/ops/memory.rs`.
 
 ```rust
 pub struct EncodeRequest {
     pub text: String,
     pub session_id: WireSessionId,
-    pub request_id: WireUuid,              // required; the idempotency key
     pub txn_id: Option<WireUuid>,
-    pub occurred_at_unix_nanos: Option<u64>,  // event time, distinct from write time
+    pub source_context: Option<SourceContext>,
     pub act_as: Option<ActAs>,
     pub wait: WaitMode,                    // Ack (default) | Derived
     pub allow_duplicates: bool,            // opt out of content dedup
 }
 ```
+
+`text` carries the utterance alone. Optional [`source_context`](../04_wire_protocol/05_frame_layouts.md#11-source-context)
+carries structured `said_at` at its stated precision, along with any speaker,
+listener, document, attachments and locale. Brain records the write time
+separately. Each extracted assertion has its own event time. When an assertion
+with a resolved event interval promotes a recall hit or exchange member, the
+projected `event_time` describes that assertion, alongside the memory's optional
+`said_at` and server write timestamp.
 
 Four things a caller might expect are **not** on it. There is no `space_id` —
 the space comes from the authenticated connection's scope. There is no `kind`
@@ -369,21 +376,9 @@ handler does not execute it: it binds the plan to `_` and does the work itself
 
 ### 4. Phase 1: Idempotency check
 
-Before doing work, check if this RequestId has been seen:
-
-```rust
-fn idempotency_check(req: &EncodeRequest) -> Either<EncodeResponse, ()> {
-    let cached = idempotency.get(&req.request_id);
-    match cached {
-        Some(entry) => Left(entry.cached_response),  // Replay
-        None => Right(()),                            // Proceed
-    }
-}
-```
-
-If a cached response exists, return it; skip the rest of the plan. If not, proceed.
-
-This check runs in a brief read transaction.
+For an idempotent retry, reuse the request envelope's `idempotency_key`. Brain
+returns the original response for a matching request and returns
+`IdempotencyConflict` if the same key is reused with a different request.
 
 ### 5. Phase 2: Embedding
 

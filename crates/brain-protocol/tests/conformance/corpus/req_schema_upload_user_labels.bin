@@ -1,0 +1,16 @@
+ £oschema_documenty®namespace observatory
+define entity_type Instrument {
+    gliner_label: "observing instrument"
+    attributes {}
+}
+define label_group instruments {
+    kind: Entity
+    labels: [instrument: "observing instrument" -> Instrument]
+}
+define predicate calibrated {
+    kind: Event
+    subject: Entity<Instrument>
+    object: Value<text>
+    roles: [subject: required Entity<Instrument>, object: required text, method: optional text]
+}
+gdry_runôescope

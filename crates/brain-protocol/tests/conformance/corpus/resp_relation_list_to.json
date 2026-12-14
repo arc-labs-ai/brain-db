@@ -104,6 +104,8 @@
           111
         ],
         "relation_type": "org:reports_to",
+        "polarity": "affirmed",
+        "modality": "actual",
         "from_entity": [
           68,
           68,
@@ -257,6 +259,8 @@
           111
         ],
         "relation_type": "org:mentors",
+        "polarity": "affirmed",
+        "modality": "actual",
         "from_entity": [
           115,
           115,

@@ -158,6 +158,23 @@ pub fn publish_document(
     Ok(())
 }
 
+pub fn withdraw_document(
+    txn: &WriteTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    source: MemoryId,
+    id: StatementId,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+) -> Result<DerivedSearchDocument, SpaceDerivationError> {
+    let raw_id = id.to_bytes();
+    let mut table = txn.open_table(DOCUMENTS)?;
+    let row = table
+        .remove(key(scope, source, raw_id))?
+        .ok_or(SpaceDerivationCorruption::MissingProjection)?;
+    decode_document(identity, source, id, subject, keys, row.value())
+}
+
 /// Loads a document in an authorized source's pinned records view.
 pub fn read_derived_search_document(
     txn: &ReadTransaction,
@@ -180,19 +197,30 @@ pub fn read_derived_search_document(
     let Some(row) = table.get(key(scope, source, raw_id))? else {
         return Ok(None);
     };
+    decode_document(identity, source, id, subject, keys, row.value()).map(Some)
+}
+
+fn decode_document(
+    identity: SpaceIdentity,
+    source: MemoryId,
+    id: StatementId,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+    sealed: &[u8],
+) -> Result<DerivedSearchDocument, SpaceDerivationError> {
     let document: DerivedSearchDocument = open_source_row(
         identity,
         source,
-        &raw_id,
+        &id.to_bytes(),
         DOCUMENT_PURPOSE,
         subject,
         keys,
-        row.value(),
+        sealed,
     )?;
     if document.source() != source || document.id() != id || document.validate().is_err() {
         return Err(SpaceDerivationCorruption::BodyEncoding.into());
     }
-    Ok(Some(document))
+    Ok(document)
 }
 
 /// Document identities for source lifecycle and index invalidation.
